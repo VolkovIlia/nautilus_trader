@@ -20,7 +20,7 @@ use std::{collections::HashMap, time::Duration};
 use nautilus_core::{datetime::get_timezone, python::to_pyvalue_err};
 use nautilus_model::{
     enums::{BarAggregation, BarIntervalType},
-    identifiers::ClientId,
+    identifiers::{ClientId, InstrumentId},
 };
 use pyo3::{Py, PyAny, PyResult, Python, prelude::PyAnyMethods, pymethods};
 
@@ -71,6 +71,7 @@ impl DataEngineConfig {
         debug = None,
         disable_historical_cache = None,
         time_bars_time_zone = None,
+        option_chain_trade_sources = None,
     ))]
     fn py_new(
         time_bars_build_with_no_updates: Option<bool>,
@@ -87,6 +88,7 @@ impl DataEngineConfig {
         debug: Option<bool>,
         disable_historical_cache: Option<bool>,
         time_bars_time_zone: Option<String>,
+        option_chain_trade_sources: Option<HashMap<InstrumentId, (InstrumentId, u64)>>,
     ) -> PyResult<Self> {
         if let Some(name) = &time_bars_time_zone {
             get_timezone(name).map_err(to_pyvalue_err)?;
@@ -115,6 +117,7 @@ impl DataEngineConfig {
             .maybe_disable_historical_cache(disable_historical_cache)
             .maybe_time_bars_time_zone(time_bars_time_zone)
             .maybe_external_clients(external_clients)
+            .maybe_option_chain_trade_sources(option_chain_trade_sources)
             .maybe_debug(debug)
             .build())
     }
@@ -192,6 +195,13 @@ impl DataEngineConfig {
     #[pyo3(name = "external_clients")]
     fn py_external_clients(&self) -> Option<Vec<ClientId>> {
         self.external_clients.clone()
+    }
+
+    /// Replay leg IDs mapped to (underlying trade instrument, exclusive last trade ns).
+    #[getter]
+    #[pyo3(name = "option_chain_trade_sources")]
+    fn py_option_chain_trade_sources(&self) -> HashMap<InstrumentId, (InstrumentId, u64)> {
+        self.option_chain_trade_sources.clone()
     }
 
     #[getter]

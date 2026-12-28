@@ -34,7 +34,7 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, correctness::FAILED};
 use nautilus_model::{
     data::{
-        QuoteTick,
+        QuoteTick, TradeTick,
         option_chain::{OptionGreeks, StrikeRange},
     },
     enums::{GreeksConvention, OptionKind},
@@ -47,6 +47,7 @@ use ustr::Ustr;
 use super::{
     AtmTracker, OptionChainAggregator, RebalanceAction,
     handlers::{OptionChainGreeksHandler, OptionChainQuoteHandler, OptionChainSlicePublisher},
+    trade_reference::TradeReference,
 };
 use crate::{
     client::DataClientAdapter,
@@ -72,6 +73,7 @@ pub struct OptionChainManager {
     timer_name: Option<Ustr>,
     reference_timer: Option<Ustr>,
     awaiting_reference: bool,
+    trade_reference: Option<(TradeReference, TypedHandler<TradeTick>)>,
     msgbus_priority: u32,
     bootstrapped: bool,
     deferred_cmd_queue: DeferredCommandQueue,
@@ -141,6 +143,7 @@ impl OptionChainManager {
             timer_name: None,
             reference_timer: None,
             awaiting_reference: false,
+            trade_reference: None,
             msgbus_priority,
             bootstrapped,
             deferred_cmd_queue,
@@ -316,6 +319,38 @@ impl OptionChainManager {
         timer_name
     }
 
+    pub(crate) fn use_trade_reference(manager: &Rc<RefCell<Self>>, source: TradeReference) {
+        let weak = Rc::downgrade(manager);
+        let mut manager = manager.borrow_mut();
+        let series = manager.aggregator.series_id();
+        let handler = TypedHandler::from_with_id(
+            format!("OptionChainTrade({series},{})", manager.slot),
+            move |trade: &TradeTick| {
+                if let Some(manager) = weak.upgrade() {
+                    manager.borrow_mut().handle_reference_trade(trade);
+                }
+            },
+        );
+        let topic = switchboard::get_trades_topic(source.instrument_id);
+        msgbus::subscribe_trades(topic.into(), handler.clone(), Some(manager.msgbus_priority));
+        manager.trade_reference = Some((source, handler));
+        manager.subscribe_greeks = false;
+    }
+
+    fn handle_reference_trade(&mut self, trade: &TradeTick) {
+        let now = self.clock.borrow().timestamp_ns();
+
+        if let Some((source, _)) = &mut self.trade_reference
+            && source.observe(trade, now)
+        {
+            self.aggregator
+                .atm_tracker_mut()
+                .set_initial_price(trade.price);
+            self.maybe_bootstrap();
+            self.maybe_rebalance(now);
+        }
+    }
+
     pub(crate) fn start_reference_timer(
         &mut self,
         callback: TimeEventCallback,
@@ -394,6 +429,11 @@ impl OptionChainManager {
         // Unsubscribe from all currently active instruments
         let instrument_ids = self.aggregator.instrument_ids();
 
+        if let Some((source, handler)) = self.trade_reference.take() {
+            let topic = switchboard::get_trades_topic(source.instrument_id);
+            msgbus::unsubscribe_trades(topic.into(), &handler);
+        }
+
         // Unregister quote handlers
         if let Some(handler) = self.quote_handlers.first() {
             for instrument_id in &instrument_ids {
@@ -440,7 +480,10 @@ impl OptionChainManager {
             return;
         }
 
-        if self.reference_timer.is_some() || greeks.convention != self.greeks_convention {
+        if self.trade_reference.is_some()
+            || self.reference_timer.is_some()
+            || greeks.convention != self.greeks_convention
+        {
             return;
         }
 
@@ -589,7 +632,10 @@ impl OptionChainManager {
         client: Option<&mut DataClientAdapter>,
         _clock: &Rc<RefCell<dyn Clock>>,
     ) -> bool {
-        if !self.aggregator.add_instrument(instrument_id, strike, kind) {
+        // Trade replay is restricted to the catalog verified at subscription.
+        if self.trade_reference.is_some()
+            || !self.aggregator.add_instrument(instrument_id, strike, kind)
+        {
             return false;
         }
 
@@ -764,6 +810,15 @@ impl OptionChainManager {
         }
 
         let ts_init = self.clock.borrow().timestamp_ns();
+
+        if self
+            .trade_reference
+            .as_ref()
+            .is_some_and(|(source, _)| !source.ready(ts_init))
+        {
+            return;
+        }
+
         let rebalance_time = if self.aggregator.is_delta() {
             ts_init
         } else {
@@ -875,6 +930,7 @@ mod tests {
             timer_name: None,
             reference_timer: None,
             awaiting_reference: false,
+            trade_reference: None,
             msgbus_priority: 0,
             bootstrapped: true,
             deferred_cmd_queue: Rc::clone(&queue),
@@ -958,6 +1014,7 @@ mod tests {
             timer_name: None,
             reference_timer: None,
             awaiting_reference: false,
+            trade_reference: None,
             msgbus_priority: 0,
             bootstrapped: false,
             deferred_cmd_queue: Rc::clone(&queue),
@@ -1273,6 +1330,7 @@ mod tests {
             timer_name: None,
             reference_timer: None,
             awaiting_reference: false,
+            trade_reference: None,
             msgbus_priority: 0,
             bootstrapped: true,
             deferred_cmd_queue: queue,

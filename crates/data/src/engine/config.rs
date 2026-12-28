@@ -17,7 +17,7 @@ use std::{collections::HashMap, time::Duration};
 
 use nautilus_model::{
     enums::{BarAggregation, BarIntervalType},
-    identifiers::ClientId,
+    identifiers::{ClientId, InstrumentId},
 };
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,11 @@ pub struct DataEngineConfig {
     /// The client IDs declared for external stream processing.
     /// The data engine will not attempt to send data commands to these client IDs.
     pub external_clients: Option<Vec<ClientId>>,
+    /// Replay option leg IDs mapped to the underlying trade instrument and
+    /// exclusive last trading time in UNIX nanoseconds. A dynamic series
+    /// needs all legs mapped to the same underlying. Empty by default.
+    #[builder(default)]
+    pub option_chain_trade_sources: HashMap<InstrumentId, (InstrumentId, u64)>,
     /// If debug mode is active (will provide extra debug logging).
     #[builder(default)]
     pub debug: bool,

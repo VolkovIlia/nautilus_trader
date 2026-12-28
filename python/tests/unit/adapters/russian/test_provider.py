@@ -104,6 +104,8 @@ from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import OptionChainSlice
+from nautilus_trader.model import OptionSeriesId
 from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderBook
 from nautilus_trader.model import OrderBookDelta
@@ -132,6 +134,7 @@ from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import RecordFlag
 from nautilus_trader.model import StopLimitOrder
 from nautilus_trader.model import StrategyId
+from nautilus_trader.model import StrikeRange
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
@@ -4790,6 +4793,187 @@ def test_derivative_underlying_id_requires_unique_verified_position(family: str)
     missing = TBankInstrumentProvider.from_listings(json.dumps(rows), 100)
     with pytest.raises(ValueError, match="missing verified underlying"):
         missing.derivative_underlying_id(contract)
+
+
+class _OptionTradeReplay(Strategy):
+    series: OptionSeriesId
+    interval: int | None
+    seen: list[tuple[int, Decimal, InstrumentId]]
+
+    def on_start(self) -> None:
+        self.subscribe_option_chain(self.series, StrikeRange.atm_relative(0, 0), self.interval)
+
+    def on_option_chain(self, chain: OptionChainSlice) -> None:
+        assert chain.series_id == self.series
+        assert chain.atm_strike is not None
+        leg = chain.get_put(chain.atm_strike)
+        assert leg is not None
+        assert leg.greeks is None
+        self.seen.append((chain.ts_init, chain.atm_strike.as_decimal(), leg.quote.instrument_id))
+
+
+@pytest.mark.parametrize("runner", ["engine", "node", "stream"])
+@pytest.mark.parametrize(("incomplete", "interval"), [(False, None), (False, 1000), (True, None)])
+def test_option_chain_trade_replay(
+    tmp_path: Path,
+    runner: str,
+    incomplete: bool,
+    interval: int | None,
+) -> None:
+    """
+    Replay the same strategy with a frozen broker catalog and underlying trades.
+    """
+    rows = [
+        _premium_option_listing()
+        | {
+            "uid": f"option-{strike}",
+            "ticker": f"PUT{strike}",
+            "positionUid": f"position-{strike}",
+            "basicAssetPositionUid": SHARE["positionUid"],
+            "strikePrice": {"units": str(strike), "currency": "rub"},
+            "lastTradeDate": "1970-01-01T00:01:00Z",
+        }
+        for strike in (270, 280)
+    ]
+    snapshot = TBankInstrumentProvider.from_listings(
+        json.dumps([["share", SHARE], *[["option", row] for row in rows]]),
+        100,
+    )
+    provider = TBankInstrumentProvider.from_snapshot_json(snapshot.snapshot_json())
+    instruments = [
+        provider.load_reference(
+            provider.id_by_uid(row["uid"]),
+            json.dumps({"instrument": row}),
+            101,
+        )
+        for row in [SHARE, *rows]
+    ]
+    equity, low, high = instruments
+    sources = {}
+
+    for leg in (low, high):
+        window = provider.derivative_trading_window_ns(leg.id)
+        assert window is not None
+        sources[leg.id] = (provider.derivative_underlying_id(leg.id), window[1])
+
+    if incomplete:
+        del sources[high.id]
+    data_engine = DataEngineConfig(option_chain_trade_sources=sources)
+    assert data_engine.option_chain_trade_sources == sources
+    config = BacktestEngineConfig(bypass_logging=True, run_analysis=False, data_engine=data_engine)
+    strategy = _OptionTradeReplay(StrategyConfig())
+    strategy.series = OptionSeriesId("MOEX", "SBER", "RUB", low.expiration_ns)
+    strategy.interval = interval
+    strategy.seen = []
+    second = 1_000_000_000
+    trades = [
+        TradeTick(
+            equity.id,
+            Price.from_str(price),
+            Quantity.from_int(10),
+            AggressorSide.BUY,
+            TradeId(str(at)),
+            at * second - 1,
+            at * second,
+        )
+        for at, price in [(2, "270.00"), (9, "280.00"), (50, "270.00")]
+    ]
+    size = Quantity.from_int(1)
+    quotes = [
+        QuoteTick(leg.id, Price.from_str("1.00"), Price.from_str("1.01"), size, size, ts, ts)
+        for at in (1, 3, 10, 40, 51, 60)
+        for offset, leg in enumerate((low, high))
+        for ts in [at * second + offset]
+    ]
+    fee = MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0))
+    rub = Currency.from_str("RUB")
+
+    if runner == "engine":
+        engine = BacktestEngine(config)
+        try:
+            engine.add_venue(
+                venue=equity.id.venue,
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.MARGIN,
+                base_currency=rub,
+                starting_balances=[Money.from_str("10000 RUB")],
+                fee_model=fee,
+            )
+
+            for instrument in instruments:
+                engine.add_instrument(instrument)
+            engine.add_strategy(strategy)
+            engine.add_data(trades)
+            engine.add_data(quotes)
+            engine.run()
+        finally:
+            engine.dispose()
+    else:
+        catalog = ParquetDataCatalog(str(tmp_path))
+        catalog.write_instruments(instruments)
+        catalog.write_trades(trades)
+        for leg in (low, high):
+            catalog.write_quotes([q for q in quotes if q.instrument_id == leg.id])
+
+        run = BacktestRunConfig(
+            venues=[
+                BacktestVenueConfig(
+                    name="MOEX",
+                    oms_type=OmsType.NETTING,
+                    account_type=AccountType.MARGIN,
+                    base_currency=rub,
+                    starting_balances=["10000 RUB"],
+                    fee_model=fee,
+                ),
+            ],
+            data=[
+                BacktestDataConfig(
+                    data_type=kind,
+                    catalog=DataCatalogConfig(path=str(tmp_path)),
+                    instrument_id=item.id,
+                )
+                for item in instruments
+                for kind in (
+                    NautilusDataType.Instrument,
+                    NautilusDataType.TradeTick
+                    if item.id == equity.id
+                    else NautilusDataType.QuoteTick,
+                )
+            ],
+            engine=config,
+            start=150,
+            end=61 * second,
+            chunk_size=1 if runner == "stream" else None,
+            raise_exception=True,
+            dispose_on_completion=False,
+        )
+
+        node = BacktestNode([run])
+        try:
+            node.build()
+            node.add_strategy(run.id, strategy)
+            assert len(node.run()) == 1
+        finally:
+            node.dispose()
+
+    expected = [
+        (3 * second, Decimal(270), low.id),
+        (10 * second + 1, Decimal(280), high.id),
+        (51 * second, Decimal(270), low.id),
+    ]
+
+    if interval is None:
+        assert strategy.seen == ([] if incomplete else expected)
+    else:
+        changes = []
+
+        for at, strike, instrument in strategy.seen:
+            assert 3 * second <= at < 60 * second
+            assert not 39 * second <= at < 50 * second
+
+            if not changes or changes[-1] != (strike, instrument):
+                changes.append((strike, instrument))
+        assert changes == [(strike, instrument) for _, strike, instrument in expected]
 
 
 def test_derivative_trading_window_keeps_original_contract_after_restart() -> None:

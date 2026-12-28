@@ -36,6 +36,10 @@ class DataEngineConfig:
     @property
     def external_clients(self) -> list[model.ClientId] | None: ...
     @property
+    def option_chain_trade_sources(
+        self,
+    ) -> dict[model.InstrumentId, tuple[model.InstrumentId, int]]: ...
+    @property
     def debug(self) -> bool: ...
     @property
     def time_bars_time_zone(self) -> str | None: ...
@@ -55,4 +59,8 @@ class DataEngineConfig:
         debug: bool | None = None,
         disable_historical_cache: bool | None = None,
         time_bars_time_zone: str | None = None,
+        option_chain_trade_sources: typing.Mapping[
+            model.InstrumentId, tuple[model.InstrumentId, int]
+        ]
+        | None = None,
     ) -> DataEngineConfig: ...

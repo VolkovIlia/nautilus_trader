@@ -27,6 +27,7 @@ use super::{
     UnsubscribeOptionGreeks, VecDeque, Venue, WeakCell, mem, msgbus, publish_external_data_command,
     switchboard,
 };
+use crate::option_chains::trade_reference::TradeReference;
 
 const OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT: DurationNanos = DurationNanos::from_secs(30);
 const OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT_TIMER: &str = "option-chain-reference-price-timeout";
@@ -424,6 +425,41 @@ impl DataEngine {
                 "Ignoring duplicate option chain subscription for {series_id}, owner={owner_id}"
             );
             return;
+        }
+
+        if !self.config.option_chain_trade_sources.is_empty()
+            && matches!(
+                cmd.strike_range,
+                StrikeRange::AtmRelative { .. } | StrikeRange::AtmPercent { .. }
+            )
+        {
+            let instruments = OptionChainManager::resolve_instruments(
+                &self.cache,
+                &series_id,
+                &self.option_chain_instruments_expired,
+            );
+            let reference = TradeReference::resolve(
+                &self.cache.borrow(),
+                series_id,
+                instruments.into_keys(),
+                &self.config.option_chain_trade_sources,
+            );
+
+            match reference {
+                Ok(Some(source)) => {
+                    if let Some(manager) =
+                        self.create_option_chain_manager(cmd, None, greeks_convention)
+                    {
+                        OptionChainManager::use_trade_reference(&manager, source);
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::error!("Cannot replay {series_id} from underlying trades: {e}");
+                    return;
+                }
+            }
         }
 
         // For dynamic strike ranges, request a reference price from the adapter

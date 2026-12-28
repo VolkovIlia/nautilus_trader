@@ -188,6 +188,34 @@ price per single deliverable unit. The option contract size and spot lot
 do not scale that price. A multi-unit nominal requires separate evidence
 of the strike convention and is rejected.
 
+To replay the same ATM subscription in BacktestEngine or BacktestNode,
+load the option definitions, their quotes and the underlying TradeTicks.
+In Rust and Python, set `DataEngineConfig.option_chain_trade_sources`
+from the archived provider for the run. Each entry maps one option ID to
+its underlying ID and exclusive last trading time in UNIX nanoseconds.
+
+```python
+sources = {}
+for option_id in option_ids:
+    window = provider.derivative_trading_window_ns(option_id)
+    if window is None:
+        raise ValueError(f"Missing trading window for {option_id}")
+    sources[option_id] = (provider.derivative_underlying_id(option_id), window[1])
+
+engine_config = BacktestEngineConfig(
+    data_engine=DataEngineConfig(option_chain_trade_sources=sources),
+)
+```
+
+Include every leg in the series and use one verified underlying listing.
+The replay catalog is fixed at subscription. A partial mapping or conflicting
+underlying prevents activation. Replay follows each eligible trade received
+after subscription, using the engine clock, the exchange tick grid, the
+intersection of contract windows and a 30-second reference age limit.
+No slices are published with a stale reference. Historical ticks and the
+live polling interval can produce different observation times. This setting
+does not alter archived contracts or enable live polling.
+
 A change to the captured final trading time, futures delivery type or underlying
 position UID requires a reviewed reference. Existing snapshots without these
 fields retain their original publication times. A legacy explicit live pin can

@@ -171,6 +171,7 @@ impl From<LiveDataEngineConfig> for DataEngineConfig {
             emit_quotes_from_book_depths: config.emit_quotes_from_book_depths,
             disable_historical_cache: false,
             external_clients: config.external_clients,
+            option_chain_trade_sources: HashMap::new(),
             debug: config.debug,
         }
     }

@@ -1842,7 +1842,13 @@ impl DataEngine {
                 self.handle_quote(*quote);
                 self.drain_deferred_commands();
             }
-            DataRef::Trade(trade) => self.handle_trade(*trade),
+            DataRef::Trade(trade) => {
+                self.handle_trade(*trade);
+
+                if !self.config.option_chain_trade_sources.is_empty() {
+                    self.drain_deferred_commands();
+                }
+            }
             DataRef::Bar(bar) => self.handle_bar(*bar),
             DataRef::MarkPrice(mark_price) => {
                 self.handle_mark_price(*mark_price);
