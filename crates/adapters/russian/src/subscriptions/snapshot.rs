@@ -354,8 +354,11 @@ impl Observation {
         kind: Kind,
     ) -> Option<Self> {
         if kind == Kind::Close {
-            return match client.session_close(mapping).await {
-                Ok(close) => Some(Self::Close(close)),
+            return match client
+                .session_close_snapshot(std::slice::from_ref(mapping))
+                .await
+            {
+                Ok(mut rows) => rows.pop().flatten().map(Self::Close),
                 Err(e) => {
                     log::warn!(
                         "T-Bank session close unavailable for {}: {e:#}",

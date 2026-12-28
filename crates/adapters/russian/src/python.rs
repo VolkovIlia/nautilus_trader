@@ -1496,6 +1496,24 @@ impl PyTBankTradingStatus {
     }
 }
 
+fn close_mappings(
+    provider: &PyTBankInstrumentProvider,
+    instrument_ids: Vec<InstrumentId>,
+) -> PyResult<Vec<MarketMapping>> {
+    let mappings = instrument_ids
+        .into_iter()
+        .map(|id| {
+            provider
+                .universe
+                .mapping(id)
+                .cloned()
+                .ok_or_else(|| to_pyvalue_err("unmapped T-Bank instrument"))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    crate::market::validate_snapshot_batch(&mappings).map_err(to_pyvalue_err)?;
+    Ok(mappings)
+}
+
 fn snapshot_mappings(
     instruments: Vec<(PyRussianBarMapping, String)>,
 ) -> PyResult<Vec<MarketMapping>> {
@@ -2508,21 +2526,30 @@ impl PyTBankHistoryClient {
         provider: &PyTBankInstrumentProvider,
         instrument_ids: Vec<InstrumentId>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mappings = instrument_ids
-            .into_iter()
-            .map(|id| {
-                provider
-                    .universe
-                    .mapping(id)
-                    .cloned()
-                    .ok_or_else(|| to_pyvalue_err("unmapped T-Bank instrument"))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        crate::market::validate_snapshot_batch(&mappings).map_err(to_pyvalue_err)?;
+        let mappings = close_mappings(provider, instrument_ids)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .session_closes(&mappings)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Return closes in request order, with None for a UID without price and time.
+    /// Missing UIDs and incomplete or invalid prices still fail the entire read.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.InstrumentClose | None]]", imports = ("typing", "nautilus_trader.model")))]
+    fn session_close_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_ids: Vec<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = close_mappings(provider, instrument_ids)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .session_close_snapshot(&mappings)
                 .await
                 .map_err(to_pyruntime_err)
         })

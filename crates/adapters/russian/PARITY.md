@@ -3099,6 +3099,16 @@ or `TBankClient::session_closes` in Rust. This read fails on missing, duplicate,
 unexpected or invalid rows. The returned closes follow request order and
 share a receipt time. Each keeps its own session timestamp.
 
+For coverage checks use `await client.session_close_snapshot(provider, instrument_ids)`
+or `TBankClient::session_close_snapshot` in Rust. Each of the 1 to 16 requested
+instruments has a slot in request order. A broker row with the matching UID
+and neither price nor time yields `None`. A missing row, duplicate or unexpected
+UID, explicit null, incomplete pair or invalid value fails the request.
+The live subscription uses this same read. It publishes only verified closes,
+without extra requests for unpriced members of a valid response. An unavailable
+observation leaves the previous cached close unchanged. Check its exchange age
+before use.
+
 For a single read use `await client.session_close(provider, instrument_id)`
 on `TBankHistoryClient` or `TBankClient::session_close` in Rust. Both use
 the configured UID and exact native price precision. The returned

@@ -1164,25 +1164,29 @@ async fn refresh_snapshots(
                         .into_iter()
                         .map(|status| {
                             let at = status.observed_at;
-                            Observation::Status(status.source_status, at, at)
+                            Some(Observation::Status(status.source_status, at, at))
                         })
                         .collect::<Vec<_>>()
                 }),
-                Kind::Index => client
-                    .last_prices(&active)
-                    .await
-                    .map(|prices| prices.into_iter().map(Observation::Index).collect()),
-                Kind::Close => client
-                    .session_closes(&active)
-                    .await
-                    .map(|closes| closes.into_iter().map(Observation::Close).collect()),
+                Kind::Index => client.last_prices(&active).await.map(|prices| {
+                    prices
+                        .into_iter()
+                        .map(|price| Some(Observation::Index(price)))
+                        .collect()
+                }),
+                Kind::Close => client.session_close_snapshot(&active).await.map(|closes| {
+                    closes
+                        .into_iter()
+                        .map(|close| close.map(Observation::Close))
+                        .collect()
+                }),
             };
 
             match batch {
                 Ok(events) => {
                     return routes.into_iter().zip(active).zip(events).all(
                         |((member, mapping), event)| {
-                            member.publish(mapping.instrument, Some(event), cancel, sender)
+                            member.publish(mapping.instrument, event, cancel, sender)
                         },
                     );
                 }

@@ -5919,6 +5919,22 @@ def test_session_closes_require_distinct_mapped_instruments_before_network_acces
         client.session_closes(provider, [instrument, InstrumentId.from_str("OTHER.MOEX")])
 
 
+def test_session_close_snapshot_requires_distinct_verified_ids_before_io() -> None:
+    """
+    Reject ambiguous selections even when a close can be unavailable.
+    """
+    provider = _dated_share_provider(1_800_000_000_000_000_000)
+    client = TBankHistoryClient("sandbox", "test-token")
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+
+    with pytest.raises(ValueError, match="1 to 16"):
+        client.session_close_snapshot(provider, [])
+    with pytest.raises(ValueError, match="duplicate"):
+        client.session_close_snapshot(provider, [instrument, instrument])
+    with pytest.raises(ValueError, match="unmapped"):
+        client.session_close_snapshot(provider, [instrument, InstrumentId.from_str("OTHER.MOEX")])
+
+
 def test_session_close_requires_a_mapped_instrument_before_network_access() -> None:
     """
     Reject an unknown close request before opening a transport.
