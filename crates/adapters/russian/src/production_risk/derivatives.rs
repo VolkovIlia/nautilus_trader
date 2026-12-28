@@ -808,7 +808,7 @@ impl DerivativeAdmission {
         Ok(())
     }
 
-    pub(crate) fn cumulative_debit(&self) -> Decimal {
+    fn cumulative_debit(&self) -> Decimal {
         self.funding.debit
     }
 
@@ -1070,6 +1070,36 @@ impl DerivativeAdmission {
                     == Some(Decimal::try_from_i128_with_scale(opening.cash_nanos, 9)?)
                 && funding.debit > Decimal::try_from_i128_with_scale(funding.fees_nanos, 9)?,
             "production derivative funding differs from the verified opening"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn day_reserve(&self, previous: Option<&Self>) -> anyhow::Result<Decimal> {
+        anyhow::ensure!(
+            self.instruction == OrderInstruction::LimitDay
+                && self.reduction.is_none()
+                && self.funding.held == 0,
+            "expected opening DAY purchase"
+        );
+        Ok(self.incremental_charge(previous)?.0)
+    }
+
+    pub(crate) fn verify_day_wallet(
+        &self,
+        balance: AccountBalance,
+        released: Decimal,
+    ) -> anyhow::Result<()> {
+        let funds = &self.funding;
+        anyhow::ensure!(
+            !released.is_sign_negative()
+                && released <= funds.debit
+                && balance.total.currency == Currency::RUB()
+                && balance.locked.currency == Currency::RUB()
+                && balance.free.currency == Currency::RUB()
+                && Some(balance.locked.as_decimal()) == funds.debit.checked_sub(released)
+                && Some(balance.free.as_decimal()) == funds.remaining.checked_add(released)
+                && Some(balance.total.as_decimal()) == funds.debit.checked_add(funds.remaining),
+            "working DAY wallet differs from admitted reserves"
         );
         Ok(())
     }

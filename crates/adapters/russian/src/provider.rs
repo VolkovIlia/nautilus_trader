@@ -1022,6 +1022,13 @@ fn moex_identities(
     kind: InstrumentKind,
     rows: &[Value],
 ) -> anyhow::Result<Vec<(Option<InstrumentId>, CatalogIdentity)>> {
+    // During a reference refresh the broker can return HTTP 200 with
+    // zero rows even for the full catalog, which includes expired contracts.
+    anyhow::ensure!(
+        !rows.is_empty() || !matches!(kind, InstrumentKind::Futures | InstrumentKind::Options),
+        "empty T-Bank {} catalog",
+        kind.method()
+    );
     let mut identities = Vec::new();
     let mut ids = HashSet::new();
     let mut uids = HashSet::new();
@@ -3359,6 +3366,22 @@ pub(crate) mod tests {
             current["lastTradeDate"] = invalid;
             assert!(active_derivatives(family, &[current.clone()], 10.into()).is_err());
         }
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentKind::Options)]
+    #[case(InstrumentKind::Futures)]
+    fn empty_derivative_catalog_is_not_a_successful_refresh(#[case] kind: InstrumentKind) {
+        let err = moex_identities(kind, &[]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("empty T-Bank {} catalog", kind.method())
+        );
+        assert!(
+            moex_identities(InstrumentKind::Indicatives, &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[rstest::rstest]

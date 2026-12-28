@@ -670,6 +670,10 @@ The other accepted catalog methods are `Etfs`, `Currencies`, `Bonds`,
 `Futures`, `Options`, `StructuredNotes`, `Dfas` and `Indicatives`. Rust
 `TBankClient::moex_catalog` takes an `InstrumentKind` and returns the
 optional native ID paired with the original `CatalogIdentity`.
+For futures and options, an empty broker response to the full catalog
+request raises an error even on HTTP 200. Keep the last snapshot for
+historical use and retry discovery before trading. A nonempty response
+alone cannot establish that the broker returned every listing.
 
 For a current derivatives provider use
 `await client.moex_active_derivatives("Futures")` or
@@ -5798,6 +5802,14 @@ each individual reserve and fee. Cancellation releases only that order's
 reserve. Both active lists must agree with the individual broker states,
 operations, collateral and wallet. Native recovery verifies every order
 and venue alias before publishing balances.
+
+On a flat account with unfilled DAY purchases, the adapter checks
+total, locked and free RUB against the last cumulative decision. Every
+order must follow its immediate predecessor in the journal. Keep canceled
+and rejected orders in that sequence when calculating individual charges.
+Their released amounts return to free cash. A confirmed reopening starts
+a new reserve calculation. After a partial fill the adapter uses the
+broker valuation of the remaining lots and reconciles the position.
 
 A group receipt preserves the operation ledger, active orders and individual
 outcomes together. Recovery requires one local owner for every new execution.

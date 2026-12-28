@@ -594,6 +594,12 @@ impl ClassCut {
                 },
             "contract group wallet differs from open purchases"
         );
+
+        // A partial execution needs the fresh remaining-lot valuation
+        // above. With a flat account, also match the journal's exact split.
+        if !reserve.requests.is_empty() && inventory.holdings.is_empty() {
+            journal.verify_day_wallet(requests, *wallet)?;
+        }
         let mut orders = Vec::with_capacity(requests.len());
         let mut expected = HashMap::new();
         let mut held = HashMap::new();
@@ -699,6 +705,7 @@ impl ClassCut {
                 && crate::execution::money_nanos(balance.locked)? == reserve.total,
             "working contract order or reserve differs from broker"
         );
+        journal.verify_day_wallet(&[id], *balance)?;
         self.orders
             .push(reports::order_report(account, order, state)?);
         Ok(())

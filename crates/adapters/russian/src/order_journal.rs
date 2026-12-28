@@ -32,7 +32,7 @@ use nautilus_model::{
     },
     orders::Order,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
-    types::{Price, Quantity},
+    types::{AccountBalance, Price, Quantity},
 };
 use serde::{Deserialize, Serialize};
 
@@ -5637,13 +5637,88 @@ impl OrderJournal {
         total: i128,
         fee: i128,
     ) -> anyhow::Result<()> {
-        let admission = |request| {
-            self.entries
-                .get(&request)
-                .and_then(|entry| entry.admission.as_deref())
-                .context("missing working contract admission")
-        };
-        admission(id)?.verify_working_charge(total, fee, previous.map(admission).transpose()?)
+        let entry = self.entries.get(&id).context("missing working contract")?;
+        let prior = previous
+            .map(|request| {
+                let peer = self
+                    .entries
+                    .get(&request)
+                    .context("missing preceding contract")?;
+                anyhow::ensure!(
+                    peer.sequence.checked_add(1) == Some(entry.sequence),
+                    "working reserve predecessor changed"
+                );
+                peer.admission
+                    .as_deref()
+                    .context("missing preceding contract admission")
+            })
+            .transpose()?;
+        anyhow::ensure!(
+            prior.is_some() || entry.sequence == 0,
+            "missing reserve predecessor"
+        );
+        entry
+            .admission
+            .as_deref()
+            .context("missing working contract admission")?
+            .verify_working_charge(total, fee, prior)
+    }
+
+    // A canceled or rejected order releases only its own incremental
+    // charge. Keep it in the sequence when deriving the next charge.
+    pub(crate) fn verify_day_wallet(
+        &self,
+        requests: &[UUID4],
+        balance: AccountBalance,
+    ) -> anyhow::Result<()> {
+        use crate::orders::BrokerOrderStatus;
+
+        anyhow::ensure!(
+            requests == self.ordered_contracts()?,
+            "incomplete DAY reserve inventory"
+        );
+        let start = requests
+            .iter()
+            .rposition(|id| {
+                self.entries[id]
+                    .admission
+                    .as_deref()
+                    .is_some_and(|proof| proof.reopening().is_some())
+            })
+            .unwrap_or(0);
+        let mut previous = None;
+        let mut released = rust_decimal::Decimal::ZERO;
+
+        for id in &requests[start..] {
+            let entry = &self.entries[id];
+            let state = entry
+                .latest
+                .as_ref()
+                .context("missing working DAY status")?;
+            let proof = entry
+                .admission
+                .as_deref()
+                .context("missing DAY admission")?;
+            anyhow::ensure!(
+                entry.order.side() == OrderSide::Buy && state.lots_executed == 0,
+                "DAY reserve requires unfilled purchases"
+            );
+            let charge = proof.day_reserve(previous)?;
+
+            match state.status {
+                BrokerOrderStatus::New => {}
+                BrokerOrderStatus::Cancelled | BrokerOrderStatus::Rejected => {
+                    released = released
+                        .checked_add(charge)
+                        .context("DAY release overflow")?;
+                }
+                _ => anyhow::bail!("unexpected unfilled DAY status"),
+            }
+            previous = Some(proof);
+        }
+        previous
+            .context("missing working DAY purchase")?
+            .verify_day_wallet(balance, released)
     }
 
     pub(crate) fn verify_working_contract_charge(
@@ -5774,9 +5849,7 @@ impl OrderJournal {
                 "expected acknowledged unfilled DAY purchases for one trader"
             );
 
-            if previous.is_none_or(|prior: &DerivativeAdmission| {
-                peer.cumulative_debit() > prior.cumulative_debit()
-            }) {
+            if entry.sequence.checked_add(1) == Some(self.entries.len()) {
                 previous = Some(peer);
             }
         }
@@ -8811,6 +8884,28 @@ mod tests {
             journal
                 .observe_unfilled_contract(id, row.clone(), (now.as_u64() + 1).into())
                 .unwrap();
+            let ids = journal.production_contract_requests().unwrap();
+            let balance = |total, locked| {
+                AccountBalance::new_checked(rub(total), rub(locked), rub(total - locked)).unwrap()
+            };
+            journal
+                .verify_day_wallet(&ids, balance(10_000, 2501 * n))
+                .unwrap();
+            assert!(
+                journal
+                    .verify_day_wallet(&ids, balance(10_001, 2501 * n))
+                    .is_err()
+            );
+            assert!(
+                journal
+                    .verify_day_wallet(&ids, balance(10_000, 2501 * n - 1))
+                    .is_err()
+            );
+            assert!(
+                journal
+                    .verify_day_wallet(&ids[..index], balance(10_000, 2501 * n))
+                    .is_err()
+            );
             rows.push((id, row));
         }
         let scope = crate::class_recovery::ClassScope {
@@ -8848,6 +8943,29 @@ mod tests {
             assert_eq!(
                 journal.production_contract_requests().unwrap(),
                 rows.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+            );
+            let ids = journal.production_contract_requests().unwrap();
+            let locked = i64::try_from(journal.pending().len()).unwrap() * 2501;
+            let wallet = |locked| {
+                AccountBalance::new_checked(rub(10_000), rub(locked), rub(10_000 - locked)).unwrap()
+            };
+            journal.verify_day_wallet(&ids, wallet(locked)).unwrap();
+            assert!(journal.verify_day_wallet(&ids, wallet(locked + 1)).is_err());
+
+            if index.is_some() {
+                assert!(journal.verify_day_wallet(&ids, wallet(7503)).is_err());
+            }
+            // The combined cost of two legs is not a valid quote for the
+            // last order, even if it matches the difference from an older reserve.
+            assert!(
+                journal
+                    .verify_contract_charge(ids[2], Some(ids[0]), 50_020_000_000, 20_000_000)
+                    .is_err()
+            );
+            assert!(
+                journal
+                    .verify_contract_charge(ids[2], None, 75_030_000_000, 30_000_000)
+                    .is_err()
             );
             let mut prior = None;
 
