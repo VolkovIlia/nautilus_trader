@@ -8286,7 +8286,7 @@ mod tests {
         #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
-        verify_contract_submission(family, tif, 10);
+        verify_contract_submission(family, tif, 10, None);
     }
 
     #[rstest::rstest]
@@ -8294,7 +8294,7 @@ mod tests {
         #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
-        verify_contract_submission(family, tif, 5);
+        verify_contract_submission(family, tif, 5, None);
     }
 
     #[rstest::rstest]
@@ -8655,7 +8655,32 @@ mod tests {
         }
     }
 
-    fn verify_contract_submission(family: InstrumentFamily, tif: TimeInForce, lot_size: u32) {
+    #[cfg(feature = "production-node")]
+    #[rstest::rstest]
+    #[case::future_partial(InstrumentFamily::Future, TimeInForce::Day, 1)]
+    #[case::future_full(InstrumentFamily::Future, TimeInForce::Ioc, 2)]
+    #[case::option_partial(InstrumentFamily::Option, TimeInForce::Ioc, 1)]
+    #[case::option_full(InstrumentFamily::Option, TimeInForce::Day, 2)]
+    #[ignore = "each case requires an empty, isolated PostgreSQL database named nautilus_moex_test"]
+    fn production_derivative_sale_postgres_restart(
+        #[case] family: InstrumentFamily,
+        #[case] tif: TimeInForce,
+        #[case] filled: i64,
+    ) {
+        verify_contract_submission(
+            family,
+            tif,
+            5,
+            Some((filled, crate::class_execution::postgres::restart_long_only)),
+        );
+    }
+
+    fn verify_contract_submission(
+        family: InstrumentFamily,
+        tif: TimeInForce,
+        lot_size: u32,
+        snapshot: Option<crate::history_recovery::tests::LongSnapshot>,
+    ) {
         use nautilus_model::{
             enums::OrderType,
             financial::QuoteConvention,
@@ -8921,6 +8946,7 @@ mod tests {
                 &order,
                 &risk,
                 &cache,
+                snapshot,
             );
         }
         verify_contract_factory(&path, item, terms, native.trader_id(), &risk);

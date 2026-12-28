@@ -2864,14 +2864,26 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) type LongSnapshot = (
+        i64,
+        fn(
+            &std::path::Path,
+            &crate::class_recovery::ClassScope,
+            &Cache,
+            AccountState,
+            ExecutionMassStatus,
+            &crate::production_risk::ProductionDerivativeRisk,
+        ),
+    );
+
     fn verify_contract_exit(
         source: &std::path::Path,
         class: &crate::class_recovery::ClassScope,
         opening: &ReconciledSpotHistory,
         risk: &crate::production_risk::ProductionDerivativeRisk,
         original: &Cache,
-        rows: &[Value],
-        buy: &Value,
+        (rows, buy): (&[Value], &Value),
+        snapshot: Option<LongSnapshot>,
     ) {
         use nautilus_common::{cache::netting_position_id, messages::execution::SubmitOrder};
         use nautilus_model::{
@@ -3216,7 +3228,7 @@ pub(crate) mod tests {
             } else {
                 assert!(held.is_err());
             }
-            let retained = crate::class_recovery::check_local_contract_replay(
+            let (retained, state, status) = crate::class_recovery::contract_replay_snapshot(
                 &path,
                 class,
                 &restored,
@@ -3224,6 +3236,12 @@ pub(crate) mod tests {
                 &[],
                 &cache,
             );
+
+            if let Some((selected, restart)) = snapshot
+                && selected == filled
+            {
+                restart(&path, class, &cache, state, status, risk);
+            }
 
             if filled == 1 {
                 crate::class_execution::tests::check_long_only_exit(
@@ -3244,6 +3262,7 @@ pub(crate) mod tests {
         order: &crate::orders::PreparedOrder,
         risk: &crate::production_risk::ProductionDerivativeRisk,
         cache: &Cache,
+        snapshot: Option<LongSnapshot>,
     ) {
         use nautilus_common::messages::execution::GenerateFillReports;
 
@@ -3539,9 +3558,6 @@ pub(crate) mod tests {
             let mut journal = open();
             assert!(journal.pending().is_empty());
             check_contract_reductions(path, &journal, &class, &history, true);
-            if filled == 2 {
-                verify_contract_exit(path, &class, &history, risk, cache, &rows, &wire);
-            }
             let latest = journal.latest(id).unwrap();
             assert_eq!(latest.lots_executed, filled);
             assert_eq!(
@@ -3552,9 +3568,24 @@ pub(crate) mod tests {
                     crate::orders::BrokerOrderStatus::Cancelled
                 }
             );
-            let retained = crate::class_recovery::check_local_contract_replay(
+            let (retained, state, status) = crate::class_recovery::contract_replay_snapshot(
                 path, &class, &journal, &history, &fills, cache,
             );
+
+            if filled == 2 {
+                if let Some((_, restart)) = snapshot {
+                    restart(path, &class, cache, state, status, risk);
+                }
+                verify_contract_exit(
+                    path,
+                    &class,
+                    &history,
+                    risk,
+                    cache,
+                    (&rows, &wire),
+                    snapshot,
+                );
+            }
 
             crate::class_execution::tests::check_long_only_exit(
                 path,

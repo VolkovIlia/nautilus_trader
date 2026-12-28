@@ -5887,6 +5887,26 @@ records and requires a fresh database for another run.
 cargo test -p nautilus-russian --features production-node --lib production_derivative_group_postgres_restart -- --ignored
 ```
 
+The four cases of `production_derivative_sale_postgres_restart` use the
+long-only production factory with model broker responses. Each case runs
+six LiveNode instances against its own isolated database. The node recovers
+a two-fill purchase and reloads it twice. The next node restores an
+initialized IOC sale with its original netting target before applying any
+sale fills. Two more restarts verify the execution identities, final fees,
+RUB balance and open position index before and after reconciliation.
+Partial exits leave five native units. Complete exits leave no open position.
+These tests do not send broker orders.
+
+Use the same database setup as above with a **fresh database for each
+case**. For example, run the following for the partial futures exit.
+
+```bash
+cargo test -p nautilus-russian --features production-node --lib production_derivative_sale_postgres_restart::case_1_future_partial -- --ignored
+```
+
+The other case suffixes are `case_2_future_full`, `case_3_option_partial`
+and `case_4_option_full`.
+
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native
 submission event. On replay it checks the account, strategy, authorized

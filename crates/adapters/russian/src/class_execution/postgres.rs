@@ -29,6 +29,9 @@ enum Prior {
     Settled,
     ExitInitialized,
     ExitDenied,
+    EntryInitialized,
+    SaleInitialized,
+    LongSettled,
 }
 
 impl ExecutionClientFactory for ReplayFactory {
@@ -106,10 +109,48 @@ impl ExecutionClient for ReplayClient {
         // response. A fresh replay alone could mask lost persistent state.
         let cache = self.cache.try_borrow()?;
         let facts = cache.load_execution_fact_deltas()?;
+
         let (count, pending) = match self.prior {
             Prior::Initialized => (0, 0),
             Prior::Partial => (4, 2),
             Prior::Settled | Prior::ExitInitialized | Prior::ExitDenied => (5, 0),
+            Prior::EntryInitialized | Prior::SaleInitialized | Prior::LongSettled => {
+                assert!(self.adapter.requires_netting_reduction_target());
+
+                if self.prior == Prior::LongSettled {
+                    check_recovery(&cache, &self.state, &self.status);
+                } else {
+                    let selling = self.prior == Prior::SaleInitialized;
+                    assert_eq!(facts.len(), if selling { 2 } else { 0 });
+
+                    for report in self.status.order_reports().values() {
+                        let id = report.client_order_id.unwrap();
+                        let order = cache.try_order_owned(&id)?;
+                        assert_eq!(cache.client_id(&id), Some(&self.client_id()));
+                        if selling {
+                            let target = nautilus_common::cache::netting_position_id(
+                                order.instrument_id(),
+                                order.strategy_id(),
+                            );
+                            assert_eq!(cache.position_id(&id), Some(&target));
+                            let position = cache.position(&target).unwrap();
+                            assert_eq!(position.signed_qty, Decimal::from(10));
+                            assert_eq!(position.events.len(), 2);
+                            if !order.is_reduce_only() {
+                                assert_eq!(order.status(), OrderStatus::Filled);
+                                assert_eq!(order.trade_ids().len(), 2);
+                                continue;
+                            }
+                        } else {
+                            assert!(cache.position_id(&id).is_none());
+                        }
+                        assert_eq!(order.status(), OrderStatus::Initialized);
+                        assert!(order.trade_ids().is_empty());
+                    }
+                }
+                self.connected = true;
+                return Ok(());
+            }
         };
         assert_eq!(facts.len(), count);
         assert_eq!(
@@ -193,6 +234,9 @@ impl ExecutionClient for ReplayClient {
         _: Option<Params>,
     ) -> anyhow::Result<()> {
         anyhow::bail!("unexpected account generation")
+    }
+    fn requires_netting_reduction_target(&self) -> bool {
+        self.adapter.requires_netting_reduction_target()
     }
     fn requires_authoritative_fills(&self) -> bool {
         self.adapter.requires_authoritative_fills()
@@ -310,6 +354,30 @@ pub(crate) fn restart(
     state: AccountState,
     status: ExecutionMassStatus,
 ) {
+    restart_cuts(path, scope, original, state, status, None);
+}
+
+// Replay a settled opening, then restore its targeted sale in the same database.
+// Check the previous persisted position before each new broker cut is applied.
+pub(crate) fn restart_long_only(
+    path: &Path,
+    scope: &ClassScope,
+    original: &Cache,
+    state: AccountState,
+    status: ExecutionMassStatus,
+    risk: &crate::production_risk::ProductionDerivativeRisk,
+) {
+    restart_cuts(path, scope, original, state, status, Some(risk));
+}
+
+fn restart_cuts(
+    path: &Path,
+    scope: &ClassScope,
+    original: &Cache,
+    state: AccountState,
+    status: ExecutionMassStatus,
+    risk: Option<&crate::production_risk::ProductionDerivativeRisk>,
+) {
     assert_eq!(
         std::env::var("POSTGRES_DATABASE").as_deref(),
         Ok("nautilus_moex_test")
@@ -343,35 +411,58 @@ pub(crate) fn restart(
                 .unwrap()
         })
         .collect();
-    orders.sort_by_key(|order| order.client_order_id());
-    orders.push(interrupted_purchase(&config, status.client_id, &orders[0]));
-    let initial = status
-        .execution_facts()
-        .iter()
-        .any(|row| row.commission == FillCommission::Unknown);
+    let attempts: &[Prior] = if risk.is_some() {
+        assert_eq!(scope.instruments().len(), 1);
+        orders.sort_by_key(|order| order.is_reduce_only());
+        match orders.as_slice() {
+            [entry] if !entry.is_reduce_only() => &[
+                Prior::EntryInitialized,
+                Prior::LongSettled,
+                Prior::LongSettled,
+            ],
+            [entry, exit] if !entry.is_reduce_only() && exit.is_reduce_only() => &[
+                Prior::SaleInitialized,
+                Prior::LongSettled,
+                Prior::LongSettled,
+            ],
+            _ => panic!("expected a purchase and an optional targeted sale"),
+        }
+    } else {
+        orders.sort_by_key(|order| order.client_order_id());
+        orders.push(interrupted_purchase(&config, status.client_id, &orders[0]));
+        assert_eq!(orders.len(), 4);
+        assert_eq!(scope.instruments().len(), 2);
+
+        if status
+            .execution_facts()
+            .iter()
+            .any(|row| row.commission == FillCommission::Unknown)
+        {
+            &[Prior::Initialized, Prior::Partial]
+        } else {
+            &[
+                Prior::Partial,
+                Prior::Settled,
+                Prior::ExitInitialized,
+                Prior::ExitDenied,
+            ]
+        }
+    };
 
     // A new owner thread also gives each node a fresh message bus and clock.
-    let attempts = if initial { 2 } else { 4 };
-    for attempt in 0..attempts {
+    for &prior in attempts {
         let config = config.clone();
         let state = state.clone();
         let status = status.clone();
         let orders = orders.clone();
-
-        let prior = match (initial, attempt) {
-            (true, 0) => Prior::Initialized,
-            (false, 1) => Prior::Settled,
-            (false, 2) => Prior::ExitInitialized,
-            (false, 3) => Prior::ExitDenied,
-            _ => Prior::Partial,
-        };
-
+        let risk = risk.cloned();
         std::thread::spawn(move || {
+            let policy = risk.map(|risk| config.clone().with_derivative_long_only(risk).unwrap());
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(run_node(config, orders, state, status, prior));
+                .block_on(run_node(config, orders, state, status, prior, policy));
         })
         .join()
         .unwrap();
@@ -384,12 +475,29 @@ async fn run_node(
     state: AccountState,
     status: ExecutionMassStatus,
     prior: Prior,
+    policy: Option<Box<dyn ClientConfig>>,
 ) {
     let trader = orders[0].trader_id();
     let db = PostgresCacheConfig::default();
 
-    if prior == Prior::Initialized {
+    if matches!(prior, Prior::Initialized | Prior::EntryInitialized) {
         seed_cache(&db, &config, &orders, &state, status.client_id).await;
+    } else if prior == Prior::SaleInitialized {
+        let exit = &orders[1];
+        assert!(exit.is_reduce_only());
+        let target =
+            nautilus_common::cache::netting_position_id(exit.instrument_id(), exit.strategy_id());
+        let mut writer = db
+            .create(trader, UUID4::new(), CacheConfig::default())
+            .await
+            .unwrap();
+        writer.add_order(exit, Some(status.client_id)).unwrap();
+        writer
+            .index_order_position(exit.client_order_id(), target)
+            .unwrap();
+        let loaded = writer.load_full_recovery().await.unwrap();
+        assert_eq!(loaded.cache.orders.len(), 2);
+        writer.close().unwrap();
     } else if prior == Prior::ExitInitialized {
         seed_exit(&db, &config, &orders[0], status.client_id).await;
     }
@@ -410,12 +518,18 @@ async fn run_node(
                 status: status.clone(),
                 prior,
             }),
-            Box::new(config),
+            policy.unwrap_or_else(|| Box::new(config)),
         )
         .unwrap()
         .build()
         .unwrap();
     node.start().await.unwrap();
+    if !matches!(
+        prior,
+        Prior::EntryInitialized | Prior::SaleInitialized | Prior::LongSettled
+    ) {
+        check_interrupted(&node.kernel().cache().borrow());
+    }
     check_recovery(&node.kernel().cache().borrow(), &state, &status);
     if matches!(prior, Prior::ExitInitialized | Prior::ExitDenied) {
         let shared = node.kernel().cache();
@@ -545,12 +659,15 @@ async fn seed_cache(
         writer.add_order(order, Some(client)).unwrap();
     }
     let loaded = writer.load_full_recovery().await.unwrap();
-    assert_eq!(loaded.cache.orders.len(), 4);
-    assert_eq!(loaded.cache.instruments.len(), 2);
+    assert_eq!(loaded.cache.orders.len(), orders.len());
+    assert_eq!(
+        loaded.cache.instruments.len(),
+        config.reconciliation.instruments.len()
+    );
     writer.close().unwrap();
 }
 
-fn check_recovery(cache: &Cache, state: &AccountState, status: &ExecutionMassStatus) {
+fn check_interrupted(cache: &Cache) {
     let interrupted = cache
         .try_order_owned(&ClientOrderId::from("INTERRUPTED"))
         .unwrap();
@@ -565,10 +682,19 @@ fn check_recovery(cache: &Cache, state: &AccountState, status: &ExecutionMassSta
     assert_eq!(denied.causation_id, Some(init.event_id));
     assert!(interrupted.venue_order_id().is_none());
     assert!(interrupted.position_id().is_none());
-    assert_eq!(
-        cache.load_execution_fact_deltas().unwrap().len(),
-        status.execution_facts().len()
-    );
+}
+
+fn check_recovery(cache: &Cache, state: &AccountState, status: &ExecutionMassStatus) {
+    let saved = cache.load_execution_fact_deltas().unwrap();
+    assert_eq!(saved.len(), status.execution_facts().len());
+    for fact in status.execution_facts() {
+        let mut matches = saved
+            .iter()
+            .filter(|(client, row)| *client == status.client_id && fact.same_execution(row));
+        let (_, row) = matches.next().expect("missing stored execution");
+        assert_eq!(row.commission, fact.commission);
+        assert!(matches.next().is_none());
+    }
 
     for report in status.order_reports().values() {
         let id = report.client_order_id.unwrap();
@@ -595,6 +721,17 @@ fn check_recovery(cache: &Cache, state: &AccountState, status: &ExecutionMassSta
             position.signed_qty,
             status.position_reports()[&report.instrument_id][0].signed_decimal_qty
         );
+
+        let flat = position.signed_qty.is_zero();
+        assert_eq!(position.is_closed(), flat);
+        let open = cache.positions_open(
+            None,
+            Some(&report.instrument_id),
+            None,
+            Some(&state.account_id),
+            None,
+        );
+        assert_eq!(open.len(), usize::from(!flat));
 
         for fact in facts {
             let fill = position
