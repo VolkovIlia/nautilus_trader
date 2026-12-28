@@ -508,8 +508,8 @@ impl DerivativeAdmission {
     }
 
     // Re-evaluate the exact funded order after rate limiting. Changes to
-    // unrelated instruments in a large profile do not affect this purchase.
-    pub(crate) fn recheck_purchase(
+    // unrelated instruments in a large profile do not affect this order.
+    pub(crate) fn recheck_contract(
         self,
         profile: &ProductionDerivativeRisk,
         order: &PreparedOrder,
@@ -517,8 +517,18 @@ impl DerivativeAdmission {
     ) -> anyhow::Result<Self> {
         self.verify(order, None)?;
         anyhow::ensure!(at >= self.checked_at, "contract admission clock regressed");
-        let current = Self::new(profile, order, self.funding, at)?;
+        let mut current = Self::new(profile, order, self.funding, at)?;
         anyhow::ensure!(self.risk == current.risk, "contract risk profile changed");
+        anyhow::ensure!(
+            self.reduction.is_some() == order.reduction.is_some(),
+            "contract reduction evidence mismatch"
+        );
+
+        if let Some(quote) = self.reduction {
+            let multiplier = quote.multiplier;
+            current.reduction = Some(quote);
+            current.verify_production_reduction(order, current.funding.held, multiplier)?;
+        }
         Ok(current)
     }
 
@@ -797,8 +807,17 @@ impl DerivativeAdmission {
         anyhow::ensure!(
             order.is_derivative_ioc()
                 && order.side() == OrderSide::Sell
-                && order.reduction.is_some()
-                && order.direct_submission().is_some()
+                && order.reduction
+                    == Some((
+                        self.risk.profile.strategy_id,
+                        nautilus_common::cache::netting_position_id(
+                            order.instrument(),
+                            self.risk.profile.strategy_id
+                        ),
+                    ))
+                && order
+                    .direct_submission()
+                    .is_some_and(|event| event.causation_id.is_some())
                 && order.short_strategy.is_none()
                 && evidence.locked_nanos >= 0
                 && evidence.observed_at <= order.prepared_at()

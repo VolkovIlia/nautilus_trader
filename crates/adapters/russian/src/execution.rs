@@ -204,18 +204,64 @@ pub(crate) struct CashSubmissionRisk<'a> {
 pub(crate) enum SubmissionRisk<'a> {
     Cash(CashSubmissionRisk<'a>),
     Derivative(DerivativeFunding),
-    OpeningPurchase(Box<OpeningPurchase>),
+    PricedContract(Box<PricedContract>),
 }
 
 // A sandbox funding projection alone cannot authorize production dispatch.
 // Keep the exact priced order, including its native event, across pacing.
-pub(crate) struct OpeningPurchase {
+pub(crate) struct PricedContract {
     order: PreparedOrder,
     admission: DerivativeAdmission,
     quote_at: UnixNanos,
 }
 
+impl PricedContract {
+    pub(crate) fn recheck(
+        self,
+        profile: &crate::production_risk::ProductionDerivativeRisk,
+        order: &PreparedOrder,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<DerivativeAdmission> {
+        use crate::production_risk::AdmissionDenied;
+
+        anyhow::ensure!(self.order == *order, AdmissionDenied::Risk);
+        crate::orders::command_time_left(self.quote_at, at, max_age_ns)
+            .context(AdmissionDenied::Stale)?;
+        self.admission
+            .recheck_contract(profile, order, at)
+            .context(AdmissionDenied::Risk)
+    }
+}
+
 impl SubmissionRisk<'static> {
+    pub(crate) fn contract_reduction(
+        profile: &crate::production_risk::ProductionDerivativeRisk,
+        history: &crate::history_recovery::ReconciledSpotHistory,
+        item: &crate::provider::VerifiedInstrument,
+        order: &PreparedOrder,
+        quote: &crate::provider::DerivativeOrderPreview,
+        equity: i128,
+        balance: AccountBalance,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            order.matches_listing(item),
+            "contract reduction listing changed"
+        );
+        let multiplier = item
+            .manifest
+            .expected_underlying_units
+            .filter(|_| item.manifest.family == crate::provider::InstrumentFamily::Option);
+        let admission = DerivativeAdmission::production_reduction(
+            profile, order, quote, history, balance, equity, multiplier,
+        )?;
+        Ok(Self::PricedContract(Box::new(PricedContract {
+            order: order.clone(),
+            admission,
+            quote_at: quote.observed_at,
+        })))
+    }
+
     pub(crate) fn opening_purchase(
         profile: &crate::production_risk::ProductionDerivativeRisk,
         opening: &crate::history_recovery::ReconciledSpotHistory,
@@ -257,7 +303,7 @@ impl SubmissionRisk<'static> {
             None,
             item.manifest.expected_underlying_units,
         )?;
-        Ok(Self::OpeningPurchase(Box::new(OpeningPurchase {
+        Ok(Self::PricedContract(Box::new(PricedContract {
             order: order.clone(),
             admission,
             quote_at: quote.observed_at,
@@ -3230,7 +3276,7 @@ impl SandboxOrderClient {
                     .context(crate::production_risk::AdmissionDenied::Risk)?;
                 (None, Some(proof))
             }
-            (Some(profile), Some(SubmissionRisk::OpeningPurchase(purchase)))
+            (Some(profile), Some(SubmissionRisk::PricedContract(priced)))
                 if self.environment() == Environment::Production =>
             {
                 use crate::{
@@ -3247,22 +3293,18 @@ impl SandboxOrderClient {
                 };
                 anyhow::ensure!(
                     enabled
-                        && command.is_some_and(|(start, _)| start <= purchase.quote_at)
+                        && command.is_some_and(|(start, _)| start <= priced.quote_at)
                         && self.require_exchange_session
                         && self.class_terms.is_some()
                         && self.risk.is_none()
                         && self.contract_cancellation.is_none()
                         && self.journal.production_instrument() == Some(order.instrument())
                         && self.journal.requests().is_empty()
-                        && purchase.order == order,
+                        && order.reduction.is_none()
+                        && order.side() == OrderSide::Buy,
                     AdmissionDenied::Risk
                 );
-                crate::orders::command_time_left(purchase.quote_at, at, max_age_ns)
-                    .context(AdmissionDenied::Stale)?;
-                let proof = purchase
-                    .admission
-                    .recheck_purchase(profile, &order, at)
-                    .context(AdmissionDenied::Risk)?;
+                let proof = priced.recheck(profile, &order, at, max_age_ns)?;
                 (None, Some(proof))
             }
             (None, Some(SubmissionRisk::Cash(evidence))) => (Some(evidence), None),

@@ -1534,7 +1534,7 @@ impl Batch {
                 Some(self.id),
             )
             .await?;
-            let (order, evidence) = pricing.purchase.context("contract purchase unavailable")?;
+            let (order, evidence) = pricing.priced.context("contract purchase unavailable")?;
             snapshot.verify(&pricing.cut)?;
             verify_other_inventory(&self.scope, &pricing.cut, &snapshot.other)?;
             let slot = owner

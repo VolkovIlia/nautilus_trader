@@ -549,6 +549,31 @@ impl ClassCut {
         requests: &[UUID4],
         reserve: &PurchaseReserve,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            requests == journal.production_contract_requests()?,
+            "unexpected contract group"
+        );
+        self.bind_contract_reports(journal, account, requests, reserve)
+    }
+
+    pub(crate) fn bind_settled_contracts(
+        &mut self,
+        journal: &OrderJournal,
+        account: AccountId,
+        history: &ReconciledSpotHistory,
+        held: &HashMap<InstrumentId, i64>,
+    ) -> anyhow::Result<()> {
+        let requests = journal.verify_settled_contracts(history, held)?;
+        self.bind_contract_reports(journal, account, &requests, &PurchaseReserve::default())
+    }
+
+    fn bind_contract_reports(
+        &mut self,
+        journal: &OrderJournal,
+        account: AccountId,
+        requests: &[UUID4],
+        reserve: &PurchaseReserve,
+    ) -> anyhow::Result<()> {
         let [wallet] = self.balances.as_slice() else {
             anyhow::bail!("expected a single contract group wallet");
         };
@@ -560,7 +585,6 @@ impl ClassCut {
         anyhow::ensure!(
             self.orders.is_empty()
                 && self.facts.is_empty()
-                && requests == journal.production_contract_requests()?
                 && if inventory.holdings.is_empty() {
                     locked == reserve.total
                 } else {
@@ -1989,21 +2013,26 @@ pub(super) mod tests {
         } else {
             inventory.recovery_cash_balance(history.cash_nanos).unwrap()
         };
-        let audit = ProductionCashAudit {
-            access: AccountAccess {
-                account: "account".into(),
-                full_access: false,
-                opened_at: Some(history.opened_at),
-                window: window(2),
-            },
-            balance,
-            inventory,
+        let snapshot = |reserve: &PurchaseReserve| {
+            let audit = ProductionCashAudit {
+                access: AccountAccess {
+                    account: "account".into(),
+                    full_access: false,
+                    opened_at: Some(history.opened_at),
+                    window: window(2),
+                },
+                balance,
+                inventory: inventory.clone(),
+            };
+            let mut cut = scope
+                .observed_derivative_cut(audit, history.as_of, (at + 8).into())
+                .unwrap();
+            cut.attach_contract_opening(scope, history, working.then_some(reserve))
+                .unwrap();
+
+            cut
         };
-        let mut cut = scope
-            .observed_derivative_cut(audit, history.as_of, (at + 8).into())
-            .unwrap();
-        cut.attach_contract_opening(scope, history, working.then_some(&reserve))
-            .unwrap();
+        let mut cut = snapshot(&reserve);
 
         if !fills.is_empty() {
             let mut wrong = fills.to_vec();
@@ -2105,6 +2134,23 @@ pub(super) mod tests {
         } else {
             cut.bind_local_contract(journal, account, fills).unwrap();
         }
+
+        if !working && !history.positions.is_empty() {
+            let held = history
+                .positions
+                .iter()
+                .map(|(&id, &qty)| (id, i64::try_from(qty).unwrap()))
+                .collect();
+            let mut repriced = snapshot(&reserve);
+            repriced
+                .bind_settled_contracts(journal, account, history, &held)
+                .unwrap();
+            assert_eq!(repriced.local_units, cut.local_units);
+            assert_eq!(repriced.facts, cut.facts);
+            assert_eq!(repriced.orders.len(), cut.orders.len());
+            assert!(repriced.opening.is_empty());
+        }
+
         assert!(cut.opening.is_empty());
         assert_eq!(cut.facts.len(), count);
         assert!(cut.bind_local_contract(journal, account, fills).is_err());

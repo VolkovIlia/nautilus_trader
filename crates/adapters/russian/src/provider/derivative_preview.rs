@@ -443,12 +443,14 @@ impl<'a> DerivativeBatch<'a> {
                 // The broker prices an ordinary IOC. Keep the native intent in
                 // the batch until the reconciled holding is available.
                 command.order_init.reduce_only = false;
+                command.position_id = None;
             }
             anyhow::ensure!(
                 PreparedOrder::check_command(&command, id, now)? == instruction,
                 "expected independent derivative {tif} limit"
             );
             command.order_init.reduce_only = init.reduce_only;
+            command.position_id = original.and_then(|cmd| cmd.position_id);
             check_native_precision(init, item)?;
             let quantity = init.quantity.as_decimal();
             let lot = Decimal::from(item.manifest.mapping.lot_size);
@@ -480,6 +482,33 @@ impl<'a> DerivativeBatch<'a> {
                 instruction,
             },
         ))
+    }
+
+    pub(crate) fn reduction(
+        cmd: &SubmitOrder,
+        listings: &[VerifiedInstrument],
+    ) -> anyhow::Result<Self> {
+        let init = &cmd.order_init;
+        anyhow::ensure!(
+            init.reduce_only
+                && init.order_side == OrderSide::Sell
+                && init.order_list_id.is_none()
+                && cmd.ts_init >= init.ts_init
+                && cmd.ts_init >= init.ts_event
+                && cmd.position_id
+                    == Some(nautilus_common::cache::netting_position_id(
+                        cmd.instrument_id,
+                        cmd.strategy_id,
+                    )),
+            "expected targeted reduce-only contract sale"
+        );
+        let (_, batch) = Self::from_native(
+            OrderInstruction::LimitIoc,
+            std::slice::from_ref(init),
+            listings,
+            Some(cmd),
+        )?;
+        Ok(batch)
     }
 
     pub(crate) fn purchase(
@@ -709,7 +738,9 @@ impl<'a> DerivativeBatch<'a> {
                     && next.unsigned_abs() < held.unsigned_abs(),
                 "reduce-only IOC must decrease the observed derivative position"
             );
-            wire.to_mut().order_init.reduce_only = false;
+            let wire = wire.to_mut();
+            wire.order_init.reduce_only = false;
+            wire.position_id = None;
         }
         let order = PreparedOrder::from_command(account, &wire, item, terms, at, age)?;
         anyhow::ensure!(

@@ -1932,18 +1932,24 @@ impl OrderJournal {
     ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
         self.verify_private_recovery_inventory()?;
-        let instruction = PreparedOrder::check_command(
-            cmd,
-            item.manifest.mapping.instrument,
-            crate::class_recovery::clock(),
-        )?;
+        let closing = cmd.order_init.reduce_only;
+        let instruction = if closing {
+            crate::provider::DerivativeBatch::reduction(cmd, std::slice::from_ref(item))?
+                .instruction()
+        } else {
+            PreparedOrder::check_command(
+                cmd,
+                item.manifest.mapping.instrument,
+                crate::class_recovery::clock(),
+            )?
+        };
         let opening = self
             .rest_spot_baseline()
             .context("missing contract opening")?;
         anyhow::ensure!(
             self.production_instrument == Some(cmd.instrument_id)
                 && self.production_scope.len() == 1
-                && self.entries.is_empty()
+                && self.entries.is_empty() != closing
                 && opening.positions.is_empty()
                 && opening.contract_postings.is_some()
                 && opening.transfers.is_some()
@@ -1957,11 +1963,17 @@ impl OrderJournal {
         let row = writer
             .queued
             .get(&cmd.client_order_id)
-            .context("missing native purchase receipt")?;
+            .context("missing native contract receipt")?;
         row.check_contract_receipt()?;
-        let terms = row.direct.context("missing purchase terms")?;
+        let terms = row.direct.context("missing contract terms")?;
         anyhow::ensure!(
-            row.reduction.is_none()
+            row.reduction.is_some() == closing
+                && row.reduction.as_ref().is_none_or(|origin| {
+                    origin.ts_init == cmd.order_init.ts_init
+                        && origin.ts_event == cmd.order_init.ts_event
+                })
+                && terms.position == cmd.position_id
+                && terms.reduce_only == closing
                 && writer.recovering_contract.is_none()
                 && !writer.interrupted.contains(&cmd.command_id)
                 && writer.queued.len() == writer.interrupted.len() + 1
@@ -5695,9 +5707,17 @@ impl OrderJournal {
     pub(crate) fn settled_contract_units(
         &self,
         batch: &crate::provider::DerivativeBatch<'_>,
+        admitted: Option<(ClientId, &VerifiedInstrument)>,
     ) -> anyhow::Result<HashMap<InstrumentId, i64>> {
         let commands = batch.reduction_commands()?;
-        anyhow::ensure!(self.contract_queue_resolved(false)?, "unresolved reduction");
+        if let Some((client, item)) = admitted {
+            let [cmd] = commands else {
+                anyhow::bail!("expected a standalone contract sale");
+            };
+            self.check_contract_command(client, cmd, item)?;
+        } else {
+            anyhow::ensure!(self.contract_queue_resolved(false)?, "unresolved reduction");
+        }
         let first = &commands[0].order_init;
         let at = commands
             .iter()
@@ -5705,7 +5725,7 @@ impl OrderJournal {
             .min()
             .context("missing reduction time")?;
         let held = self.purchase_holdings(
-            &self.production_contract_requests()?,
+            &self.ordered_contracts()?,
             first.trader_id,
             first.strategy_id,
             at,
@@ -5810,12 +5830,13 @@ impl OrderJournal {
         &self,
         history: &ReconciledSpotHistory,
         held: &HashMap<InstrumentId, i64>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<UUID4>> {
         history.verify_contract_payments()?;
         let mut later = self.contract_extension(history)?;
         let mut previous = None;
 
-        for id in self.production_contract_requests()? {
+        let requests = self.ordered_contracts()?;
+        for &id in &requests {
             let entry = &self.entries[&id];
             let state = entry.latest.as_ref().context("missing purchase state")?;
             if state.lots_executed > 0 {
@@ -5843,7 +5864,7 @@ impl OrderJournal {
                     .all(|(id, units)| history.positions.get(id) == Some(&(*units).into())),
             "contract inventory differs from settled purchases"
         );
-        Ok(())
+        Ok(requests)
     }
 
     fn contract_extension(
@@ -7765,20 +7786,11 @@ impl OrderJournal {
         {
             crate::order_list::check_unsubmitted(cache, client, cmd)?;
             anyhow::ensure!(
-                cmd.client_id.is_none_or(|id| id == client)
-                    && cmd.params.is_none()
-                    && cmd.exec_algorithm_id.is_none()
-                    && cmd.ts_init >= cmd.order_init.ts_init
-                    && cmd.ts_init >= cmd.order_init.ts_event,
-                "invalid contract reduction command"
+                cmd.client_id.is_none_or(|id| id == client),
+                "invalid contract reduction client"
             );
             let init = &cmd.order_init;
-            let (_, batch) = crate::provider::DerivativeBatch::native_limits(
-                OrderInstruction::LimitIoc,
-                std::slice::from_ref(init),
-                std::slice::from_ref(item),
-            )?;
-            batch.reduction_commands()?;
+            crate::provider::DerivativeBatch::reduction(cmd, std::slice::from_ref(item))?;
             let purchases = self.reduction_sources(&receipt, init.ts_init.min(init.ts_event))?;
             receipt.reduction = Some(Box::new(ContractReduction {
                 purchases,

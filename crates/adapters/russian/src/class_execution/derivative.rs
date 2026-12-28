@@ -1771,7 +1771,7 @@ impl ClassExecutionClient {
 
 pub(super) struct ContractPricing {
     previews: Vec<crate::provider::DerivativeOrderPreview>,
-    pub(super) purchase: Option<(PreparedOrder, crate::execution::SubmissionRisk<'static>)>,
+    pub(super) priced: Option<(PreparedOrder, crate::execution::SubmissionRisk<'static>)>,
     pub(super) cut: ClassCut,
 }
 
@@ -1804,16 +1804,16 @@ pub(super) async fn price_contracts(
     };
 
     let journal = owner.journal();
-    let settled = if let Some(client) = admitted {
-        check_receipt(scope, client)?;
+    if admitted.is_none() {
+        batch.check_journal(journal)?;
+    }
+    let settled = if journal.requests().is_empty() {
+        if let Some(client) = admitted {
+            check_receipt(scope, client)?;
+        }
         None
     } else {
-        batch.check_journal(journal)?;
-        if journal.requests().is_empty() {
-            None
-        } else {
-            Some(journal.settled_contract_units(batch)?)
-        }
+        Some(journal.settled_contract_units(batch, admitted.map(|id| (id, &scope.verified)))?)
     };
     let prior = owner
         .journal()
@@ -1833,23 +1833,22 @@ pub(super) async fn price_contracts(
                 prior.opening_execution_facts(owner.account_id()?, scope.instruments())?;
             } else if settled.is_some() {
                 prior.opening_execution_facts(owner.account_id()?, scope.instruments())?;
-
-                for id in journal.production_contract_requests()? {
-                    let order = journal.order(id).context("missing purchase")?;
-                    anyhow::ensure!(
-                        order.matches_listing(scope.listing(order.instrument())?),
-                        "contract purchase listing changed"
-                    );
-                }
             } else {
                 scope.check_derivative_journal(journal)?;
             }
-            let (history, cut, _) = scope
+            let (history, mut cut, _) = scope
                 .verified_contract_history(&client, owner, &HashSet::new())
                 .await?;
 
             if let Some(held) = &settled {
-                journal.verify_settled_contracts(&history, held)?;
+                cut.bind_settled_contracts(journal, owner.account_id()?, &history, held)?;
+                for id in journal.requests() {
+                    let order = journal.order(id).context("missing local order")?;
+                    anyhow::ensure!(
+                        order.matches_listing(scope.listing(order.instrument())?),
+                        "contract listing changed"
+                    );
+                }
                 anyhow::ensure!(
                     previews.iter().all(|row| {
                         held.get(&row.instrument_id) == Some(&row.position_units)
@@ -1972,14 +1971,20 @@ pub(super) async fn price_contracts(
                 let target = nautilus_common::cache::netting_position_id(id, strategy);
                 priced.reduction = Some((strategy, target));
                 priced.initial_submission_event(command, quote.account_id, None, end);
-                let item = scope.listing(id)?;
-                let multiplier = item
-                    .manifest
-                    .expected_underlying_units
-                    .filter(|_| item.manifest.family == InstrumentFamily::Option);
-                crate::production_risk::DerivativeAdmission::production_reduction(
-                    risk, &priced, quote, &history, balance, equity, multiplier,
+                let evidence = crate::execution::SubmissionRisk::contract_reduction(
+                    risk,
+                    &history,
+                    scope.listing(id)?,
+                    &priced,
+                    quote,
+                    equity,
+                    balance,
                 )?;
+                return Ok(ContractPricing {
+                    previews,
+                    priced: Some((priced, evidence)),
+                    cut,
+                });
             }
             // Use free cash even when other assets contribute to equity.
             // A short cover has different collateral rules from a purchase.
@@ -2013,7 +2018,7 @@ pub(super) async fn price_contracts(
                     )?;
                     return Ok(ContractPricing {
                         previews,
-                        purchase: Some((priced, evidence)),
+                        priced: Some((priced, evidence)),
                         cut,
                     });
                 }
@@ -2034,7 +2039,7 @@ pub(super) async fn price_contracts(
             }
             Ok(ContractPricing {
                 previews,
-                purchase: None,
+                priced: None,
                 cut,
             })
         }),

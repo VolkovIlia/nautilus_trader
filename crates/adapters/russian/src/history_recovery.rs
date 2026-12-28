@@ -2516,7 +2516,7 @@ pub(crate) mod tests {
                 class.instruments(),
             )?;
             batch.check_journal(journal)?;
-            journal.settled_contract_units(&batch)
+            journal.settled_contract_units(&batch, None)
         };
 
         if !terminal {
@@ -2882,8 +2882,9 @@ pub(crate) mod tests {
         };
 
         use crate::{
-            order_journal::OrderJournal, orders::PreparedOrder,
-            production_risk::DerivativeAdmission, provider::DerivativeOrderPreview,
+            execution::SubmissionRisk,
+            order_journal::OrderJournal,
+            provider::{DerivativeBatch, DerivativeOrderPreview},
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -2928,18 +2929,49 @@ pub(crate) mod tests {
         journal
             .retain_admission(&cache, client, &cmd, item)
             .unwrap();
-        let mut wire = cmd.clone();
-        wire.order_init.reduce_only = false;
-        wire.position_id = None;
-        let mut sale = PreparedOrder::from_command(
-            "account",
-            &wire,
-            item,
-            class.book.resolve(instrument, at, at).unwrap(),
-            at,
-            1_000,
-        )
-        .unwrap();
+        let batch = DerivativeBatch::reduction(&cmd, class.instruments()).unwrap();
+        let held = journal
+            .settled_contract_units(&batch, Some((client, item)))
+            .unwrap();
+        assert_eq!(held[&instrument], 10);
+        journal.verify_settled_contracts(opening, &held).unwrap();
+        assert!(journal.settled_contract_units(&batch, None).is_err());
+        assert_eq!(
+            batch.standalone_command().unwrap().position_id,
+            Some(target)
+        );
+
+        for case in 0..10 {
+            let mut other = cmd.clone();
+            match case {
+                0 => other.position_id = None,
+                1 => other.order_init.reduce_only = false,
+                2 => other.command_id = UUID4::new(),
+                3 => other.order_init.event_id = UUID4::new(),
+                4 => other.order_init.ts_init = 1.into(),
+                5 => other.order_init.ts_event = 1.into(),
+                6 => other.order_init.quantity = Quantity::from(5),
+                7 => other.order_init.price = Some(Price::from("1.50")),
+                8 => other.order_init.time_in_force = TimeInForce::Day,
+                _ => other.client_id = Some(ClientId::from("OTHER")),
+            }
+            assert!(
+                journal
+                    .check_contract_command(client, &other, item)
+                    .is_err(),
+                "accepted changed sale {case}"
+            );
+        }
+        let mut sale = batch
+            .prepare(
+                0,
+                "account",
+                item,
+                class.book.resolve(instrument, at, at).unwrap(),
+                10,
+                (at, 1_000),
+            )
+            .unwrap();
         sale.reduction = Some((cmd.strategy_id, target));
         sale.initial_submission_event(&cmd, account, None, at);
         let rub = |nanos| {
@@ -2973,14 +3005,14 @@ pub(crate) mod tests {
             observed_at: at,
         };
         let proof = |quote: &DerivativeOrderPreview, history: &ReconciledSpotHistory| {
-            DerivativeAdmission::production_reduction(
+            SubmissionRisk::contract_reduction(
                 risk,
+                history,
+                item,
                 &sale,
                 quote,
-                history,
-                wallet,
                 100_000_000_000,
-                item.manifest.expected_underlying_units,
+                wallet,
             )
         };
         let mut changed = opening.clone();
@@ -2992,7 +3024,22 @@ pub(crate) mod tests {
         let mut wrong = quote;
         wrong.remaining_cash = Money::from("60 RUB");
         assert!(proof(&wrong, opening).is_err());
-        let admission = proof(&quote, opening).unwrap();
+        let priced = || {
+            let SubmissionRisk::PricedContract(priced) = proof(&quote, opening).unwrap() else {
+                panic!("expected priced contract");
+            };
+            priced
+        };
+        let later = UnixNanos::from(at.as_u64() + 1);
+        let mut changed = risk.clone();
+        changed.min_free_rub_nanos += 1;
+        assert!(priced().recheck(&changed, &sale, later, 1_000).is_err());
+        let mut changed = sale.clone();
+        changed.initial_submission_event(&cmd, account, None, at);
+        assert!(priced().recheck(risk, &changed, later, 1_000).is_err());
+        let stale = UnixNanos::from(at.as_u64() + 1_001);
+        assert!(priced().recheck(risk, &sale, stale, 1_000).is_err());
+        let admission = priced().recheck(risk, &sale, later, 1_000).unwrap();
         journal
             .admit_derivative(sale.clone(), admission.clone())
             .unwrap();
@@ -3132,7 +3179,7 @@ pub(crate) mod tests {
                 class.instruments(),
             )
             .unwrap();
-            let held = restored.settled_contract_units(&batch);
+            let held = restored.settled_contract_units(&batch, None);
             if filled == 1 {
                 let held = held.unwrap();
                 assert_eq!(held[&instrument], 5);
