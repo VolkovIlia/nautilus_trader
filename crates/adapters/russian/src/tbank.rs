@@ -1343,6 +1343,7 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
             "InstrumentsService",
             "TradingSchedules"
             | "GetInstrumentBy"
+            | "StructuredNoteBy"
             | "ShareBy"
             | "BondBy"
             | "EtfBy"
@@ -3238,6 +3239,7 @@ mod tests {
             ("SandboxService", "GetSandboxMaxLots"),
             ("OrdersService", "GetOrderPrice"),
             ("InstrumentsService", "GetInstrumentBy"),
+            ("InstrumentsService", "StructuredNoteBy"),
             ("InstrumentsService", "BondBy"),
             ("InstrumentsService", "GetAccruedInterests"),
             ("InstrumentsService", "GetBondEvents"),

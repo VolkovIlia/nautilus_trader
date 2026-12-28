@@ -49,6 +49,7 @@ from nautilus_trader.adapters.russian import TBankOrderJournal
 from nautilus_trader.adapters.russian import TBankOrderSubmission
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
+from nautilus_trader.adapters.russian import TBankStructuredNote
 from nautilus_trader.adapters.russian import TBankTradeHistory
 from nautilus_trader.adapters.russian import TBankVariationMarginPosting
 from nautilus_trader.analysis import PortfolioAnalyzer
@@ -12705,6 +12706,72 @@ async def test_opening_order_batch_requires_valid_bounds_and_baseline(tmp_path: 
         await config.opening_order_status_reports()
     assert config.retained_order_status_reports() == []
     assert path.read_bytes() == original
+
+
+def test_structured_note_catalog_keeps_exact_terms_and_venue() -> None:
+    """
+    Preserve off-exchange listings without inventing a tradable price increment.
+    """
+    issue = {
+        "uid": "note",
+        "positionUid": "position",
+        "ticker": "TEST",
+        "classCode": "OCBR",
+        "figi": "reference",
+        "isin": "ISIN",
+        "name": "Note",
+        "realExchange": "REAL_EXCHANGE_OTC",
+        "exchange": "MOEX_STCKS",
+        "type": "non_deliverable",
+        "issueKind": "non_documentary",
+        "currency": "rub",
+        "nominal": {"currency": "rub", "units": "1000", "nano": 1},
+        "lot": 1,
+        "placementDate": "2025-01-01T00:00:00Z",
+        "initialPriceFixingDate": "2025-01-02T00:00:00Z",
+        "maturityDate": "2030-01-01T00:00:00Z",
+        "safetyBarrier": {"units": "95"},
+        "observationPrinciple": "OBSERVATION_PRINCIPLE_SINGLE_BASIC_ASSET_PERFORMANCE",
+        "observationFrequency": "",
+        "logicPortfolio": "LOGIC_PORTFOLIO_CORRELATION",
+        "couponPeriodBase": "A/365",
+        "couponSavingFlag": True,
+        "forQualInvestorFlag": True,
+        "basicAssets": [{"uid": "asset", "type": "ASSET_TYPE_INDEX", "initialPrice": {"nano": 1}}],
+        "yield": [{"type": "YIELD_TYPE_PARTICIPATION", "value": {"units": "20", "nano": 1}}],
+        "requiredTests": ["structured_income_bonds"],
+        "apiTradeAvailableFlag": False,
+        "buyAvailableFlag": False,
+        "sellAvailableFlag": False,
+        "tradingStatus": "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
+    }
+
+    (row,) = TBankStructuredNote.from_catalog_json(json.dumps({"instruments": [issue]}))
+    assert row.real_exchange == "REAL_EXCHANGE_OTC"
+    assert row.exchange == "MOEX_STCKS"
+    assert row.currency == "RUB"
+    assert row.nominal == "1000.000000001"
+    assert row.price_increment is None
+    assert row.basic_assets == [("asset", "ASSET_TYPE_INDEX", "0.000000001")]
+    assert row.yields == [("YIELD_TYPE_PARTICIPATION", "20.000000001")]
+    assert row.placement_ns < row.initial_fixing_ns < row.maturity_ns
+    assert Decimal(row.safety_barrier_percent) == 95
+    assert row.qualified_only
+    assert row.coupon_saving
+    assert not row.api_trade_available
+    assert row.required_tests == ["structured_income_bonds"]
+    with pytest.raises(ValueError, match="duplicate structured note UID"):
+        TBankStructuredNote.from_catalog_json(json.dumps({"instruments": [issue, issue]}))
+
+
+@pytest.mark.asyncio
+async def test_structured_note_catalog_rejects_malformed_uid_before_io() -> None:
+    """
+    Validate the reference identifier before the direct broker lookup.
+    """
+    history = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match="invalid instrument"):
+        await history.structured_note_by_uid("../note")
 
 
 def test_dfa_catalog_replay_and_data_config() -> None:

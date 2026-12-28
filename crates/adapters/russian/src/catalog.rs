@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::tbank::Quotation;
 
 pub mod dfa;
+pub mod structured;
 
 /// Current broker specifications. These are not dated execution terms.
 #[derive(Clone, Debug, Deserialize, Serialize)]

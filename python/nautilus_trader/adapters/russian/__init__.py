@@ -59,6 +59,7 @@ __all__ = [
     "TBankSandboxAccount",
     "TBankSandboxExecutionClientConfig",
     "TBankSandboxExecutionClientFactory",
+    "TBankStructuredNote",
     "TBankTradeHistory",
     "TBankTradingStatus",
     "TBankVariationMarginPosting",

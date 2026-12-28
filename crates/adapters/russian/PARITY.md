@@ -722,6 +722,22 @@ for journal recovery after contracts leave the active selection. This check
 cannot detect contracts omitted from both observations or establish permission
 to trade.
 
+For structured notes use `await client.structured_notes()` and
+`await client.structured_note_by_uid(uid)` in Python or the corresponding
+Rust methods on `TBankClient`. Replay the original response with
+`TBankStructuredNote.from_catalog_json(raw)` or Rust
+`catalog::structured::StructuredNote::from_catalog`. Keep the UID for each
+listing. Multiple listings may share an ISIN or position UID. An exchange
+label such as `MOEX_STCKS` does not override `REAL_EXCHANGE_OTC`.
+
+Python returns decimal strings, UTC nanoseconds, underlying tuples
+`(uid, kind, initial_price)` and yield tuples `(kind, value)` in broker order.
+Zero nominal, tick or initial fixing values are unavailable for calculation
+and appear as `None`. A zero safety barrier remains zero. Observation rules,
+coupon terms and annual yield components describe the issue. They do not
+establish a current valuation, future payment or account permission.
+See the [T-Bank instrument fields](https://developer.tbank.ru/invest/services/instruments/methods#structurednote).
+
 For full broker reference data use Rust `TBankClient::instrument_catalog` or
 Python `json.loads(await client.instrument_catalog_json("StructuredNotes"))`.
 These return the broker response including rows outside MOEX. The same

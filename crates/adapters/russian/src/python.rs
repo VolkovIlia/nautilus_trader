@@ -42,7 +42,7 @@ use crate::{
     BarMapping,
     broker_report::{BrokerReportCoverage, BrokerReportPeriod, BrokerReportTask},
     calendar::{CoverageReport, HistoricalCalendar, TradingSession},
-    catalog::{CatalogIdentity, dfa::DfaListing},
+    catalog::{CatalogIdentity, dfa::DfaListing, structured::StructuredNote},
     data::{
         CalendarPolicy, HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig,
         MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
@@ -1024,6 +1024,210 @@ fn schedule_result(evidence: TradingScheduleEvidence) -> anyhow::Result<Schedule
     Ok((evidence.sha256, evidence.received_at.as_u64(), days))
 }
 
+/// Broker structured note terms, including OTC and matured listings.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankStructuredNote",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+pub struct PyTBankStructuredNote {
+    inner: StructuredNote,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankStructuredNote {
+    /// Decode a captured `StructuredNotes` response in broker order.
+    #[staticmethod]
+    fn from_catalog_json(response: &str) -> PyResult<Vec<Self>> {
+        let response = serde_json::from_str(response).map_err(to_pyvalue_err)?;
+        Ok(StructuredNote::from_catalog(response)
+            .map_err(to_pyvalue_err)?
+            .into_iter()
+            .map(|inner| Self { inner })
+            .collect())
+    }
+
+    #[getter]
+    fn uid(&self) -> &str {
+        &self.inner.uid
+    }
+
+    #[getter]
+    fn position_uid(&self) -> &str {
+        &self.inner.position_uid
+    }
+
+    #[getter]
+    fn ticker(&self) -> &str {
+        &self.inner.ticker
+    }
+
+    #[getter]
+    fn class_code(&self) -> &str {
+        &self.inner.class_code
+    }
+
+    #[getter]
+    fn figi(&self) -> &str {
+        &self.inner.figi
+    }
+
+    #[getter]
+    fn isin(&self) -> &str {
+        &self.inner.isin
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    #[getter]
+    fn real_exchange(&self) -> &str {
+        &self.inner.real_exchange
+    }
+
+    #[getter]
+    fn exchange(&self) -> &str {
+        &self.inner.exchange
+    }
+
+    #[getter]
+    fn kind(&self) -> &str {
+        &self.inner.kind
+    }
+
+    #[getter]
+    fn issue_kind(&self) -> &str {
+        &self.inner.issue_kind
+    }
+
+    #[getter]
+    fn currency(&self) -> &str {
+        &self.inner.currency
+    }
+
+    #[getter]
+    fn nominal(&self) -> Option<String> {
+        self.inner.nominal.map(|v| v.to_string())
+    }
+
+    #[getter]
+    fn lot_size(&self) -> u32 {
+        self.inner.lot_size
+    }
+
+    #[getter]
+    fn price_increment(&self) -> Option<String> {
+        self.inner.price_increment.map(|v| v.to_string())
+    }
+
+    #[getter]
+    fn placement_ns(&self) -> Option<u64> {
+        self.inner.placement_ns.map(|v| v.as_u64())
+    }
+
+    #[getter]
+    fn initial_fixing_ns(&self) -> Option<u64> {
+        self.inner.initial_fixing_ns.map(|v| v.as_u64())
+    }
+
+    #[getter]
+    fn maturity_ns(&self) -> u64 {
+        self.inner.maturity_ns.as_u64()
+    }
+
+    #[getter]
+    fn safety_barrier_percent(&self) -> String {
+        self.inner.safety_barrier_percent.to_string()
+    }
+
+    #[getter]
+    fn observation_principle(&self) -> &str {
+        &self.inner.observation_principle
+    }
+
+    #[getter]
+    fn observation_frequency(&self) -> &str {
+        &self.inner.observation_frequency
+    }
+
+    #[getter]
+    fn portfolio_logic(&self) -> &str {
+        &self.inner.portfolio_logic
+    }
+
+    #[getter]
+    fn coupon_period_base(&self) -> &str {
+        &self.inner.coupon_period_base
+    }
+
+    #[getter]
+    fn coupon_saving(&self) -> bool {
+        self.inner.coupon_saving
+    }
+
+    /// Underlying UID, asset type and optional initial price.
+    #[getter]
+    fn basic_assets(&self) -> Vec<(String, String, Option<String>)> {
+        self.inner
+            .basic_assets
+            .iter()
+            .map(|asset| {
+                (
+                    asset.uid.clone(),
+                    asset.kind.clone(),
+                    asset.initial_price.map(|v| v.to_string()),
+                )
+            })
+            .collect()
+    }
+
+    /// Yield type and exact published value in broker order.
+    #[getter]
+    fn yields(&self) -> Vec<(String, String)> {
+        self.inner
+            .yields
+            .iter()
+            .map(|item| (item.kind.clone(), item.value.to_string()))
+            .collect()
+    }
+
+    #[getter]
+    fn qualified_only(&self) -> bool {
+        self.inner.qualified_only
+    }
+
+    #[getter]
+    fn required_tests(&self) -> Vec<String> {
+        self.inner.required_tests.clone()
+    }
+
+    #[getter]
+    fn api_trade_available(&self) -> bool {
+        self.inner.api_trade_available
+    }
+
+    #[getter]
+    fn buy_available(&self) -> bool {
+        self.inner.buy_available
+    }
+
+    #[getter]
+    fn sell_available(&self) -> bool {
+        self.inner.sell_available
+    }
+
+    #[getter]
+    fn trading_status(&self) -> &str {
+        &self.inner.trading_status
+    }
+}
+
 /// Digital financial asset reference for data subscriptions only.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -1434,6 +1638,36 @@ impl PyTBankHistoryClient {
         Self {
             inner: self.inner.clone().with_direct_lookups(),
         }
+    }
+
+    /// Return current and matured structured notes in broker order.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankStructuredNote]]", imports = ("typing",)))]
+    fn structured_notes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let rows = client.structured_notes().await.map_err(to_pyruntime_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|inner| PyTBankStructuredNote { inner })
+                .collect::<Vec<_>>())
+        })
+    }
+
+    /// Return a single structured note by broker UID.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankStructuredNote]", imports = ("typing",)))]
+    fn structured_note_by_uid<'py>(
+        &self,
+        py: Python<'py>,
+        uid: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .structured_note_by_uid(&uid)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankStructuredNote { inner })
+        })
     }
 
     /// Return current and matured RUB DFAs in catalog order.
@@ -7027,6 +7261,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankCandleHistory>()?;
     m.add_class::<PyTBankTradeHistory>()?;
     m.add_class::<PyTBankDfa>()?;
+    m.add_class::<PyTBankStructuredNote>()?;
     m.add_class::<PyTBankTradingStatus>()?;
     m.add_class::<PyTBankDerivativeOrderPreview>()?;
     m.add_class::<PyTBankFuturesOrderMargin>()?;
