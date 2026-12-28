@@ -3344,16 +3344,70 @@ pub(crate) mod tests {
                     let reopen = || {
                         OrderJournal::reopen_scoped(&branch, "account", Some(instrument)).unwrap()
                     };
-                    let mut journal = reopen();
+                    let resume = |entries| {
+                        let mut owner = crate::execution::SandboxOrderClient::reopen_production(
+                            &branch,
+                            "account",
+                            "fixture".into(),
+                            1,
+                            instrument,
+                            None,
+                        )
+                        .unwrap();
+                        owner
+                            .enable_contract_cycles(
+                                risk.clone(),
+                                candidate.trader_id,
+                                class,
+                                entries,
+                            )
+                            .unwrap();
+                        owner
+                    };
+                    let prior = vec![purchase, cmd.command_id];
+                    let priced = || {
+                        let mut priced = price(&estimate, cash, cash).unwrap();
+                        priced
+                            .bind_reopening(prior.clone(), history.clone())
+                            .unwrap();
+                        let SubmissionRisk::PricedContract(priced) = priced else {
+                            panic!("expected priced reopening");
+                        };
+                        *priced
+                    };
+                    let timing = Some((candidate.ts_init, 1_000));
+                    let single = resume(1);
+                    assert!(!single.allows_contract_reopening());
+                    assert!(
+                        single
+                            .recheck_priced_contract(priced(), &order, timing, now, 1_000)
+                            .is_err()
+                    );
+                    drop(single);
+                    let bounded = resume(2);
+                    assert!(bounded.allows_contract_reopening());
+                    bounded
+                        .journal()
+                        .check_flat_contract_preview(candidate)
+                        .unwrap();
                     let mut fresh_cache = Cache::default();
                     let new_order = OrderAny::try_from(candidate.order_init.clone()).unwrap();
                     fresh_cache
                         .add_order(new_order, None, Some(client), false)
                         .unwrap();
-                    journal
+                    bounded
+                        .journal()
                         .retain_admission(&fresh_cache, client, candidate, item)
                         .unwrap();
-                    let prior = vec![purchase, cmd.command_id];
+                    bounded
+                        .journal()
+                        .check_contract_command(client, candidate, item)
+                        .unwrap();
+                    let admitted = bounded
+                        .recheck_priced_contract(priced(), &order, timing, now, 1_000)
+                        .unwrap();
+                    drop(bounded);
+                    let mut journal = reopen();
                     let proof = |ids, snapshot| {
                         let mut priced = price(&estimate, cash, cash).unwrap();
                         priced.bind_reopening(ids, snapshot).unwrap();
@@ -3374,10 +3428,16 @@ pub(crate) mod tests {
                         assert!(journal.admit_derivative(order.clone(), changed).is_err());
                         assert_eq!(std::fs::read(&branch).unwrap(), bytes);
                     }
-                    journal
-                        .admit_derivative(order.clone(), proof(prior, history.clone()))
-                        .unwrap();
+                    journal.admit_derivative(order.clone(), admitted).unwrap();
                     drop(journal);
+                    let resumed = resume(2);
+                    assert!(!resumed.allows_contract_reopening());
+                    assert!(
+                        resumed
+                            .recheck_priced_contract(priced(), &order, timing, now, 1_000)
+                            .is_err()
+                    );
+                    drop(resumed);
                     let replay = reopen();
                     assert_eq!(
                         replay.production_contract_requests().unwrap(),

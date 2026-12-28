@@ -4069,6 +4069,7 @@ pub(crate) enum ContractPolicy {
     CancelOnly,
     OpeningPurchase,
     LongOnly,
+    Cycles(u32),
 }
 
 #[derive(Debug)]
@@ -4414,11 +4415,29 @@ impl TBankProductionExecutionConfig {
         self.with_contract_policy(ContractPolicy::LongOnly, risk)
     }
 
+    /// Permit up to `max_entries` opening purchases in the original journal.
+    /// Each new DAY or IOC purchase requires a confirmed flat account after
+    /// settlement. Unfilled terminal purchases also consume an entry. Sales
+    /// must reduce this strategy's settled long position using IOC.
+    ///
+    /// # Errors
+    /// Returns an error if the limit is below two or the inventory or risk profile is invalid.
+    pub fn with_derivative_cycles(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+        max_entries: u32,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_contract_policy(ContractPolicy::Cycles(max_entries), risk)
+    }
+
     pub(crate) fn with_contract_policy(
         self,
         policy: ContractPolicy,
         risk: crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        if let ContractPolicy::Cycles(limit) = policy {
+            anyhow::ensure!(limit >= 2, "expected at least two contract entries");
+        }
         let scope = self.derivative_scope()?;
         risk.validate_scope(
             &self.reconciliation.broker_account,
@@ -4435,7 +4454,7 @@ impl TBankProductionExecutionConfig {
 
         if matches!(
             policy,
-            ContractPolicy::OpeningPurchase | ContractPolicy::LongOnly
+            ContractPolicy::OpeningPurchase | ContractPolicy::LongOnly | ContractPolicy::Cycles(_)
         ) {
             anyhow::ensure!(
                 risk.profile.limits.contains_key(&self.instrument)
@@ -4718,6 +4737,9 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                     }
                     ContractPolicy::OpeningPurchase => {
                         client.with_contract_purchase(config.risk.clone())?
+                    }
+                    ContractPolicy::Cycles(limit) => {
+                        client.with_contract_cycles(config.risk.clone(), limit)?
                     }
                     ContractPolicy::LongOnly => {
                         client.with_contract_long_only(config.risk.clone())?

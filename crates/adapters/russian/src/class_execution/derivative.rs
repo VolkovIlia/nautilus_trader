@@ -577,6 +577,28 @@ impl ClassExecutionClient {
         Ok(self)
     }
 
+    pub(crate) fn with_contract_cycles(
+        mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+        max_entries: u32,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.observes_production_derivative() && self.submission_disabled() && max_entries >= 2,
+            "expected production contract observer and bounded opening count"
+        );
+        let profile = risk.profile.clone();
+        self.owner()?.try_lock()?.enable_contract_cycles(
+            risk,
+            self.trader,
+            &self.scope,
+            max_entries,
+        )?;
+        self.derivative_cancel_profile = Some(profile);
+        self.derivative_mode = DerivativeMode::DayAndIoc;
+        self.contract_reductions = true;
+        Ok(self)
+    }
+
     pub(crate) fn with_contract_purchase(
         mut self,
         risk: crate::production_risk::ProductionDerivativeRisk,
@@ -1829,11 +1851,18 @@ pub(super) async fn price_contracts(
             batch.check_journal(journal)?;
         }
         None
-    } else if admitted.is_none()
-        && let Some(cmd) = batch.standalone_command()
+    } else if let Some(cmd) = batch.standalone_command()
         && cmd.order_init.order_side == OrderSide::Buy
     {
-        journal.check_flat_contract_preview(cmd)?;
+        if let Some(client) = admitted {
+            anyhow::ensure!(
+                owner.allows_contract_reopening(),
+                "contract entry limit reached"
+            );
+            check_receipt(scope, client)?;
+        } else {
+            journal.check_flat_contract_preview(cmd)?;
+        }
         Some(HashMap::new())
     } else {
         if admitted.is_none() {
@@ -2057,8 +2086,7 @@ pub(super) async fn price_contracts(
                     )?;
 
                     if settled.is_some() {
-                        evidence
-                            .bind_reopening(journal.production_contract_requests()?, history)?;
+                        evidence.bind_reopening(journal.ordered_contracts()?, history)?;
                     }
                     return Ok(ContractPricing {
                         previews,

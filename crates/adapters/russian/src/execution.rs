@@ -146,6 +146,7 @@ pub struct SandboxOrderClient {
     class_terms: Option<Arc<TermsBook>>,
     contract_cancellation: Option<ContractCancellation>,
     pub(crate) contract_reductions: bool,
+    contract_entry_limit: u32,
     risk: Option<crate::production_risk::ProductionAdmissionRisk>,
 }
 
@@ -552,6 +553,7 @@ impl SandboxOrderClient {
             class_terms: None,
             contract_cancellation: None,
             contract_reductions: false,
+            contract_entry_limit: 1,
         })
     }
 
@@ -579,6 +581,7 @@ impl SandboxOrderClient {
             class_terms: None,
             contract_cancellation: None,
             contract_reductions: false,
+            contract_entry_limit: 1,
         })
     }
 
@@ -617,6 +620,7 @@ impl SandboxOrderClient {
             class_terms: None,
             contract_cancellation: None,
             contract_reductions: false,
+            contract_entry_limit: 1,
         })
     }
 
@@ -3258,6 +3262,12 @@ impl SandboxOrderClient {
         })
     }
 
+    pub(crate) fn allows_contract_reopening(&self) -> bool {
+        self.contract_reductions
+            && self.contract_entry_limit > 1
+            && self.journal.purchase_count() < self.contract_entry_limit as usize
+    }
+
     pub(crate) fn recheck_priced_contract(
         &self,
         priced: PricedContract,
@@ -3293,9 +3303,14 @@ impl SandboxOrderClient {
                             && order.reduction.is_some()
                             && !self.journal.requests().is_empty(),
                     OrderSide::Buy =>
-                        self.contract_cancellation.is_none()
-                            && self.journal.requests().is_empty()
-                            && order.reduction.is_none(),
+                        order.reduction.is_none()
+                            && if self.journal.requests().is_empty() {
+                                self.contract_cancellation.is_none()
+                                    && priced.admission.reopening().is_none()
+                            } else {
+                                self.allows_contract_reopening()
+                                    && priced.admission.reopening().is_some()
+                            },
                 },
             AdmissionDenied::Risk
         );
@@ -3381,6 +3396,7 @@ impl SandboxOrderClient {
 
             if self.environment() == Environment::Production
                 && order.instruction() == crate::orders::OrderInstruction::LimitDay
+                && self.contract_cancellation.is_none()
             {
                 self.enable_contract_cancellation(
                     self.derivative_risk
@@ -4085,6 +4101,17 @@ impl SandboxOrderClient {
         trader: TraderId,
         scope: &crate::class_recovery::ClassScope,
     ) -> anyhow::Result<()> {
+        self.enable_contract_cycles(risk, trader, scope, 1)
+    }
+
+    pub(crate) fn enable_contract_cycles(
+        &mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+        trader: TraderId,
+        scope: &crate::class_recovery::ClassScope,
+        max_entries: u32,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(max_entries > 0, "missing contract entry limit");
         let book = Arc::clone(&scope.book);
         if self.journal.requests().is_empty() {
             self.enable_contract_purchase(risk, book)?;
@@ -4096,9 +4123,13 @@ impl SandboxOrderClient {
                     && self.derivative_risk.is_none(),
                 "invalid production contract policy"
             );
-            let day = self
-                .journal
-                .verify_long_only_history(&risk, trader, &scope.verified)?;
+            let day = if max_entries == 1 {
+                self.journal
+                    .verify_long_only_history(&risk, trader, &scope.verified)?
+            } else {
+                self.journal
+                    .verify_cycle_history(&risk, trader, &scope.verified, max_entries)?
+            };
 
             if day {
                 self.enable_contract_cancellation(
@@ -4112,6 +4143,7 @@ impl SandboxOrderClient {
             self.require_exchange_session = true;
             self.class_terms = Some(book);
         }
+        self.contract_entry_limit = max_entries;
         self.contract_reductions = true;
         Ok(())
     }

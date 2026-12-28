@@ -5835,6 +5835,17 @@ pub(crate) fn check_cancellation_policy(
     let invalid = serde_json::to_string(&foreign).unwrap();
     assert!(observer.with_derivative_cancellation(&invalid).is_err());
     assert!(observer.with_derivative_cancellation("{}").is_err());
+    let cycles = observer.with_derivative_cycles(&profile, 2).unwrap();
+    assert_eq!(
+        cycles.authorized_strategy_id(),
+        Some(risk.profile.strategy_id)
+    );
+    assert!(observer.with_derivative_cycles(&profile, 0).is_err());
+    assert!(observer.with_derivative_cycles(&profile, 1).is_err());
+    assert!(observer.with_derivative_cycles(&invalid, 2).is_err());
+    assert!(cycles.with_derivative_cycles(&profile, 3).is_err());
+    assert!(cycles.with_derivative_long_only(&profile).is_err());
+    assert!(policy.with_derivative_cycles(&profile, 2).is_err());
     let long = observer.with_derivative_long_only(&profile).unwrap();
     assert_eq!(
         long.authorized_strategy_id(),
@@ -6141,9 +6152,12 @@ impl PyTBankProductionExecutionClientConfig {
     #[getter]
     fn authorized_strategy_id(&self) -> Option<StrategyId> {
         match &self.contract_policy {
-            Some((ContractPolicy::OpeningPurchase | ContractPolicy::LongOnly, risk)) => {
-                Some(risk.profile.strategy_id)
-            }
+            Some((
+                ContractPolicy::OpeningPurchase
+                | ContractPolicy::LongOnly
+                | ContractPolicy::Cycles(_),
+                risk,
+            )) => Some(risk.profile.strategy_id),
             _ => self.risk.as_ref().map(|profile| profile.strategy_id),
         }
     }
@@ -6577,6 +6591,14 @@ impl PyTBankProductionExecutionClientConfig {
     /// can be reduced. Rebooting does not renew the opening permission.
     fn with_derivative_long_only(&self, risk_profile_json: &str) -> PyResult<Self> {
         self.with_contract_policy(ContractPolicy::LongOnly, risk_profile_json)
+    }
+
+    /// Permit repeated DAY or IOC purchases only after confirmed flat settlement.
+    /// The original journal counts every submitted purchase, including unfilled
+    /// cancellations and rejections. Require at least two entries. Sales must
+    /// reduce this strategy's settled long position using IOC.
+    fn with_derivative_cycles(&self, risk_profile_json: &str, max_entries: u32) -> PyResult<Self> {
+        self.with_contract_policy(ContractPolicy::Cycles(max_entries), risk_profile_json)
     }
 
     /// Permit one opening DAY or IOC limit purchase of the anchor future or option.

@@ -5711,6 +5711,22 @@ sale to settle. Reopening the journal never grants a second purchase.
 The policy excludes short sales, lists, replacement and emulator releases.
 A new trading day requires a separate authorization and recovery review.
 
+To authorize multiple entries, use
+`config.with_derivative_cycles(risk, max_entries)?` in Rust or
+`config.with_derivative_cycles(risk_profile_json, max_entries)` in Python
+on the original production configuration. This policy can send real
+orders. Set an explicit limit of at least two purchases. Keep the same
+journal on restart. Every recorded purchase intent counts, including
+an unfilled cancellation or rejection. A preview consumes no entry.
+At the limit, the strategy can still cancel a working DAY order or
+reduce its settled long position.
+
+Before each new entry, wait for terminal orders, final fees and a flat
+account. Submit a new standalone DAY or IOC limit buy of the same
+contract with a fresh client order ID and no position ID. The adapter
+checks ownership, prior executions, the refreshed wallet and limits
+again. Neither an outstanding order nor a partial exit permits entry.
+
 Model broker responses cover partial and complete sales after both DAY
 and IOC purchases. Live broker execution of this policy remains unverified.
 

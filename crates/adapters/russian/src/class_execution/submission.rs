@@ -1026,7 +1026,7 @@ impl ClassExecutionClient {
             .try_borrow()?
             .require_clear(&cache, self.account)?;
         let production_contract = self.observes_production_derivative();
-        let closing = production_contract && self.local_contracts.active();
+        let closing = production_contract && cmd.order_init.reduce_only;
         if production_contract {
             anyhow::ensure!(
                 !list
@@ -1040,10 +1040,21 @@ impl ClassExecutionClient {
             );
 
             if closing {
-                anyhow::ensure!(self.contract_reductions, "contract sales disabled");
+                anyhow::ensure!(
+                    self.local_contracts.active() && self.contract_reductions,
+                    "contract sales disabled"
+                );
                 crate::provider::DerivativeBatch::reduction(cmd, self.scope.instruments())?;
                 crate::order_list::check_unsubmitted(&cache, self.id, cmd)?;
             } else {
+                if self.local_contracts.active() {
+                    let owner = self.owner()?.try_lock()?;
+                    anyhow::ensure!(
+                        owner.allows_contract_reopening(),
+                        "contract entry limit reached"
+                    );
+                    owner.journal().check_flat_contract_preview(cmd)?;
+                }
                 check_waiting(&cache, self.id, cmd)?;
                 crate::provider::DerivativeBatch::purchase(cmd, self.scope.instruments())?;
             }

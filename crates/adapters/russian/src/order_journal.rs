@@ -1988,13 +1988,17 @@ impl OrderJournal {
         anyhow::ensure!(
             self.production_instrument == Some(cmd.instrument_id)
                 && self.production_scope.len() == 1
-                && self.entries.is_empty() != closing
+                && (!closing || !self.entries.is_empty())
                 && opening.positions.is_empty()
                 && opening.contract_postings.is_some()
                 && opening.transfers.is_some()
                 && !self.has_pending_list_members()?,
             "expected flat production contract opening"
         );
+
+        if !closing && !self.entries.is_empty() {
+            self.check_flat_purchase(cmd)?;
+        }
         let writer = self
             .writer
             .lock()
@@ -5424,6 +5428,27 @@ impl OrderJournal {
         trader: TraderId,
         item: &VerifiedInstrument,
     ) -> anyhow::Result<bool> {
+        self.verify_cycle_history(risk, trader, item, 1)
+    }
+
+    pub(crate) fn purchase_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.order.side() == OrderSide::Buy)
+            .count()
+    }
+
+    pub(crate) fn verify_cycle_history(
+        &self,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        trader: TraderId,
+        item: &VerifiedInstrument,
+        max_entries: u32,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            self.purchase_count() <= max_entries as usize,
+            "contract entry limit exceeded"
+        );
         let requests = self.production_contract_requests()?;
         let mut day = false;
 
@@ -5437,8 +5462,12 @@ impl OrderJournal {
                 self.production_instrument == Some(order.instrument())
                     && event.trader_id == trader
                     && order.matches_listing(item)
-                    && if index == 0 {
-                        order.side() == OrderSide::Buy
+                    && if order.side() == OrderSide::Buy {
+                        (index == 0)
+                            == entry
+                                .admission
+                                .as_deref()
+                                .is_some_and(|proof| proof.reopening().is_none())
                     } else {
                         order.side() == OrderSide::Sell
                             && order.reduction.is_some()
@@ -5580,7 +5609,7 @@ impl OrderJournal {
         self.ordered_contracts()
     }
 
-    fn ordered_contracts(&self) -> anyhow::Result<Vec<UUID4>> {
+    pub(crate) fn ordered_contracts(&self) -> anyhow::Result<Vec<UUID4>> {
         self.require_consistent_executions()?;
         let mut ids = self.requests();
         anyhow::ensure!(!ids.is_empty(), "expected one retained production contract");
@@ -5808,8 +5837,15 @@ impl OrderJournal {
     pub(crate) fn check_flat_contract_preview(&self, cmd: &SubmitOrder) -> anyhow::Result<()> {
         self.check_preview_identity(cmd, None)?;
         anyhow::ensure!(
+            self.contract_queue_resolved(false)?,
+            "unresolved contract admission"
+        );
+        self.check_flat_purchase(cmd)
+    }
+
+    fn check_flat_purchase(&self, cmd: &SubmitOrder) -> anyhow::Result<()> {
+        anyhow::ensure!(
             self.production_instrument == Some(cmd.instrument_id)
-                && self.contract_queue_resolved(false)?
                 && cmd.order_init.order_side == OrderSide::Buy
                 && cmd.ts_init >= cmd.order_init.ts_init
                 && cmd.ts_init >= cmd.order_init.ts_event
@@ -5825,7 +5861,7 @@ impl OrderJournal {
         );
         let at = cmd.order_init.ts_init.min(cmd.order_init.ts_event);
         let held = self.purchase_holdings(
-            &self.production_contract_requests()?,
+            &self.ordered_contracts()?,
             cmd.trader_id,
             cmd.strategy_id,
             at,
@@ -9363,6 +9399,28 @@ mod tests {
         let resumed = resume(risk.clone()).unwrap();
         assert!(resumed.requires_netting_reduction_target());
         drop(resumed);
+        assert!(
+            config
+                .clone()
+                .with_derivative_cycles(risk.clone(), 1)
+                .is_err()
+        );
+        let cycles = config
+            .clone()
+            .with_derivative_cycles(risk.clone(), 2)
+            .unwrap();
+        let bounded = TBankProductionExecutionFactory
+            .create(
+                trader,
+                "TBANK",
+                cycles.as_ref(),
+                CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .unwrap();
+        assert!(bounded.requires_netting_reduction_target());
+        assert!(bounded.requires_durable_execution_facts());
+        drop(bounded);
         let mut altered = risk.clone();
         altered.min_free_rub_nanos += 1;
         assert!(resume(altered).is_err());
