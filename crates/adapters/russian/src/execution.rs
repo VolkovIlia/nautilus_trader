@@ -3293,18 +3293,32 @@ impl SandboxOrderClient {
         })
     }
 
-    pub(crate) fn allows_day_addition(&self) -> bool {
+    fn matches_day_group(&self) -> bool {
         self.environment() == Environment::Production
             && self.derivative_mode == crate::execution_client::DerivativeMode::Day
             && self.journal.day_group().is_some_and(|group| {
                 group.max_orders == self.contract_entry_limit
                     && self.derivative_risk.as_ref() == Some(&group.risk)
-                    && self.journal.purchase_count() < group.max_orders as usize
+                    && self.contract_reductions == group.reductions
             })
+    }
+
+    pub(crate) fn allows_day_addition(&self) -> bool {
+        self.matches_day_group()
+            && self.journal.purchase_count() < self.contract_entry_limit as usize
+            && self
+                .journal
+                .verify_working_limits(&self.journal.requests())
+                .is_ok()
+    }
+
+    pub(crate) fn allows_day_reduction(&self) -> bool {
+        self.contract_reductions && self.matches_day_group() && self.journal.pending().is_empty()
     }
 
     pub(crate) fn allows_contract_reopening(&self) -> bool {
         self.contract_reductions
+            && self.derivative_mode != crate::execution_client::DerivativeMode::Day
             && self.contract_entry_limit > 1
             && self.journal.purchase_count() < self.contract_entry_limit as usize
     }
@@ -3321,12 +3335,16 @@ impl SandboxOrderClient {
             execution_client::DerivativeMode, orders::OrderInstruction,
             production_risk::AdmissionDenied,
         };
+        let group_sale = order.side() == OrderSide::Sell && self.allows_day_reduction();
         let enabled = match order.instruction() {
             OrderInstruction::LimitDay => self.derivative_mode.allows_day(),
-            OrderInstruction::LimitIoc => matches!(
-                self.derivative_mode,
-                DerivativeMode::Ioc | DerivativeMode::DayAndIoc
-            ),
+            OrderInstruction::LimitIoc => {
+                group_sale
+                    || matches!(
+                        self.derivative_mode,
+                        DerivativeMode::Ioc | DerivativeMode::DayAndIoc
+                    )
+            }
             _ => false,
         };
         anyhow::ensure!(
@@ -3345,7 +3363,7 @@ impl SandboxOrderClient {
                 && self.class_terms.is_some()
                 && self.risk.is_none()
                 && (self.journal.production_instrument() == Some(order.instrument())
-                    || self.allows_day_addition()
+                    || (self.allows_day_addition() || group_sale)
                         && self
                             .journal
                             .production_scope()
@@ -3395,6 +3413,7 @@ impl SandboxOrderClient {
             proof.day_group = Some(Box::new(crate::production_risk::DayGroup {
                 risk: profile.clone(),
                 max_orders: self.contract_entry_limit,
+                reductions: self.contract_reductions,
             }));
         }
         Ok(proof)
@@ -4197,13 +4216,15 @@ impl SandboxOrderClient {
         trader: TraderId,
         scope: &crate::class_recovery::ClassScope,
         max_orders: u32,
+        reductions: bool,
     ) -> anyhow::Result<()> {
         crate::production_risk::DayGroup::check_limit(max_orders)?;
         let book = Arc::clone(&scope.book);
         if self.journal.requests().is_empty() {
             self.enable_contract_purchase(risk, book)?;
         } else {
-            self.journal.verify_day_group(trader, &risk, max_orders)?;
+            self.journal
+                .verify_day_group(trader, &risk, max_orders, reductions)?;
             self.enable_contract_cancellation(risk.clone(), Arc::clone(&book), scope.max_age_ns)?;
             self.derivative_risk = Some(risk);
             self.require_exchange_session = true;
@@ -4211,6 +4232,7 @@ impl SandboxOrderClient {
         }
         self.derivative_mode = crate::execution_client::DerivativeMode::Day;
         self.contract_entry_limit = max_orders;
+        self.contract_reductions = reductions;
         Ok(())
     }
 

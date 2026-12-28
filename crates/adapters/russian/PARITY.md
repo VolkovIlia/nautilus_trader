@@ -3154,7 +3154,7 @@ the client checks the idle command lane, session window, journal and
 netting inventory. A production sale also requires agreement between
 the settled journal quantity and the native position. Pass the actual
 netting target when submitting a sale. For an additional standalone
-purchase under `with_derivative_day_orders`, readiness checks each
+purchase under either DAY group policy, readiness checks each
 native acceptance against the retained submission, account, client,
 venue ID and time. The RUB balance and locked amount must match the
 journal. Working quantities count toward the position limit on their
@@ -6001,6 +6001,18 @@ This policy excludes sales, replacements, order lists, local trigger
 releases and IOC orders. Model tests cover admission, recovery and
 cancellation planning. Live acceptance and cancellation of concurrent
 DAY orders remain unverified.
+
+For a group that also permits exits, configure
+`with_derivative_day_long_only(risk, max_orders)` in Rust or
+`with_derivative_day_long_only(risk_profile_json, max_orders)` in Python
+before the first purchase. The same DAY entry and cancellation rules
+apply. Once every order has reached a terminal state and all execution
+costs have been reconciled, submit one reduce-only IOC limit sale at a
+time. Use the strategy's netting position ID for the selected contract.
+The sale cannot exceed the remaining settled units of that contract.
+Wait for reconciliation before the next sale. Sales never allow reentry.
+The original journal binds the exit permission. Older groups retain
+purchase-only authority. Live group exits remain unverified.
 
 The production journal can retain a first standalone DAY or IOC purchase
 of its anchor future or option. Replay requires the original native

@@ -4098,6 +4098,7 @@ pub(crate) enum ContractPolicy {
     LongOnly,
     Cycles(u32),
     DayGroup(u32),
+    DayGroupLongOnly(u32),
 }
 
 #[derive(Debug)]
@@ -4494,6 +4495,21 @@ impl TBankProductionExecutionConfig {
         self.with_contract_policy(ContractPolicy::DayGroup(max_orders), risk)
     }
 
+    /// Permit a group of DAY purchases followed by reduce-only IOC limit sales.
+    /// Each additional purchase requires all earlier purchases to be working and
+    /// unfilled. Sales require all orders to have settled and target the original
+    /// strategy's net position. A sale never restores purchase capacity.
+    ///
+    /// # Errors
+    /// Returns an error if the limit is outside 2..=128 or the inventory or risk profile is invalid.
+    pub fn with_derivative_day_long_only(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+        max_orders: u32,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_contract_policy(ContractPolicy::DayGroupLongOnly(max_orders), risk)
+    }
+
     /// Permit up to `max_entries` opening purchases in the original journal.
     /// Each new DAY or IOC purchase requires a confirmed flat account after
     /// settlement. Unfilled terminal purchases also consume an entry. Sales
@@ -4514,7 +4530,7 @@ impl TBankProductionExecutionConfig {
         policy: ContractPolicy,
         risk: crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Box<dyn ClientConfig>> {
-        if let ContractPolicy::DayGroup(limit) = policy {
+        if let ContractPolicy::DayGroup(limit) | ContractPolicy::DayGroupLongOnly(limit) = policy {
             crate::production_risk::DayGroup::check_limit(limit)?;
         }
 
@@ -4544,6 +4560,7 @@ impl TBankProductionExecutionConfig {
                 | ContractPolicy::LongOnly
                 | ContractPolicy::Cycles(_)
                 | ContractPolicy::DayGroup(_)
+                | ContractPolicy::DayGroupLongOnly(_)
         ) {
             anyhow::ensure!(
                 risk.profile.limits.contains_key(&self.instrument)
@@ -4831,7 +4848,10 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                         client.with_contract_purchase(config.risk.clone())?
                     }
                     ContractPolicy::DayGroup(limit) => {
-                        client.with_contract_day_group(config.risk.clone(), limit)?
+                        client.with_contract_day_group(config.risk.clone(), limit, false)?
+                    }
+                    ContractPolicy::DayGroupLongOnly(limit) => {
+                        client.with_contract_day_group(config.risk.clone(), limit, true)?
                     }
                     ContractPolicy::Cycles(limit) => {
                         client.with_contract_cycles(config.risk.clone(), limit)?

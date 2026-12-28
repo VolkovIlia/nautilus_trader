@@ -138,8 +138,9 @@ impl ContractPolicy {
             Self::LongOnly => (1, ContractTriggers::None, true),
             Self::Cycles(count) => (count, ContractTriggers::None, true),
             Self::DayGroup(count) => (count, ContractTriggers::None, false),
+            Self::DayGroupLongOnly(count) => (count, ContractTriggers::None, true),
         };
-        let working_day_group = matches!(self, Self::DayGroup(_));
+        let working_day_group = matches!(self, Self::DayGroup(_) | Self::DayGroupLongOnly(_));
         let profile = &risk.profile;
         let account_id =
             Environment::Production.account_id(&config.reconciliation.broker_account)?;
@@ -336,6 +337,7 @@ mod tests {
             ContractPolicy::TriggerLongOnly,
             ContractPolicy::Cycles(3),
             ContractPolicy::DayGroup(4),
+            ContractPolicy::DayGroupLongOnly(4),
             ContractPolicy::CancelOnly
         )]
         policy: ContractPolicy,
@@ -432,6 +434,9 @@ mod tests {
                         ContractPolicy::CancelOnly => false,
                         ContractPolicy::DayGroup(_) => {
                             !closing && tif == TimeInForce::Day && !local
+                        }
+                        ContractPolicy::DayGroupLongOnly(_) => {
+                            !local && (closing || tif == TimeInForce::Day)
                         }
                         ContractPolicy::OpeningPurchase => !closing && !local,
                         ContractPolicy::TriggerPurchase => !closing && local,

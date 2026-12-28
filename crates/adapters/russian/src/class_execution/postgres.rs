@@ -592,10 +592,16 @@ fn restart_cuts(
                 assert_eq!(group.max_orders, 3);
                 assert!(risk.is_none());
                 Some(
-                    config
-                        .clone()
-                        .with_derivative_day_orders(group.risk, group.max_orders)
-                        .unwrap(),
+                    if group.reductions {
+                        config
+                            .clone()
+                            .with_derivative_day_long_only(group.risk, group.max_orders)
+                    } else {
+                        config
+                            .clone()
+                            .with_derivative_day_orders(group.risk, group.max_orders)
+                    }
+                    .unwrap(),
                 )
             } else {
                 risk.map(|risk| {

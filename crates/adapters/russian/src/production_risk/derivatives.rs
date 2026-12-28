@@ -633,6 +633,8 @@ pub(crate) struct DerivativeAdmission {
 pub(crate) struct DayGroup {
     pub(crate) risk: ProductionDerivativeRisk,
     pub(crate) max_orders: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) reductions: bool,
 }
 
 impl DayGroup {

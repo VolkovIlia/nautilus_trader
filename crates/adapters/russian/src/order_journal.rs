@@ -2157,6 +2157,7 @@ impl OrderJournal {
         trader: TraderId,
         risk: &crate::production_risk::ProductionDerivativeRisk,
         max_orders: u32,
+        reductions: bool,
     ) -> anyhow::Result<()> {
         let group = self
             .day_group()
@@ -2164,7 +2165,8 @@ impl OrderJournal {
         anyhow::ensure!(
             group.max_orders == max_orders
                 && &group.risk == risk
-                && self.entries.len() <= max_orders as usize
+                && group.reductions == reductions
+                && self.purchase_count() <= max_orders as usize
                 && self.production_scope.len() == risk.profile.limits.len()
                 && self
                     .production_scope
@@ -2173,15 +2175,24 @@ impl OrderJournal {
             "DAY purchase policy or scope changed"
         );
 
+        let mut exiting = false;
+
         for request in self.production_contract_requests()? {
             let entry = &self.entries[&request];
             let order = &entry.order;
+            exiting |= order.side() == OrderSide::Sell;
             anyhow::ensure!(
-                order.side() == OrderSide::Buy
-                    && order.instruction() == OrderInstruction::LimitDay
-                    && order
-                        .direct_submission()
-                        .is_some_and(|event| event.trader_id == trader),
+                (if exiting {
+                    reductions
+                        && order.side() == OrderSide::Sell
+                        && order.is_derivative_ioc()
+                        && order.reduction.is_some()
+                } else {
+                    order.side() == OrderSide::Buy
+                        && order.instruction() == OrderInstruction::LimitDay
+                }) && order
+                    .direct_submission()
+                    .is_some_and(|event| event.trader_id == trader),
                 "DAY group owner or instruction changed"
             );
             entry
@@ -2212,15 +2223,18 @@ impl OrderJournal {
                 crate::class_recovery::clock(),
             )?
         };
-        let additional = self.day_group().is_some();
+        let group = self.day_group();
         let opening = self
             .rest_spot_baseline()
             .context("missing contract opening")?;
         anyhow::ensure!(
-            (if additional {
-                !closing
-                    && self.production_scope.contains(&cmd.instrument_id)
-                    && instruction == OrderInstruction::LimitDay
+            (if let Some(group) = group {
+                self.production_scope.contains(&cmd.instrument_id)
+                    && if closing {
+                        group.reductions && instruction == OrderInstruction::LimitIoc
+                    } else {
+                        instruction == OrderInstruction::LimitDay
+                    }
             } else {
                 self.production_instrument == Some(cmd.instrument_id)
                     && self.production_scope.len() == 1
@@ -2232,7 +2246,7 @@ impl OrderJournal {
             "expected flat production contract opening"
         );
 
-        if additional {
+        if group.is_some() && !closing {
             self.working_day_orders(cmd)?;
         } else if !closing && !self.entries.is_empty() {
             self.check_flat_purchase(cmd)?;
@@ -7280,8 +7294,7 @@ impl OrderJournal {
                         (self.production_instrument.is_some() || admission.reopening().is_none())
                             && (admission.day_group.is_none()
                                 || self.production_instrument.is_some()
-                                    && order.reduction.is_none())
-                            && (self.day_group().is_none() || order.reduction.is_none()),
+                                    && order.reduction.is_none()),
                         "invalid contract group or reopening"
                     );
                     admission.verify(order, None)?;
@@ -7326,6 +7339,15 @@ impl OrderJournal {
                     && let Record::DerivativeSubmit { admission, .. } = record
                 {
                     if order.reduction.is_some() {
+                        if let Some(group) = self.day_group() {
+                            anyhow::ensure!(
+                                group.reductions
+                                    && order.direct_submission().is_some()
+                                    && self.production_scope.contains(&order.instrument()),
+                                "DAY group sale disabled"
+                            );
+                            admission.verify_profile(order, &group.risk)?;
+                        }
                         self.verify_production_reduction(order, admission)?;
                     } else {
                         self.verify_production_purchase(order, admission)?;
@@ -9160,20 +9182,21 @@ mod tests {
     fn production_derivative_group_binds_day_policy_across_restart(
         #[values(false, true)] option_first: bool,
         #[values(5, 10)] lot_size: u32,
+        #[values(false, true)] reductions: bool,
     ) {
-        verify_contract_group_purchases(option_first, lot_size, None, true);
+        verify_contract_group_purchases(option_first, lot_size, None, Some(reductions));
     }
 
     #[rstest::rstest]
     fn production_derivative_group_replays_day_purchases(
         #[values(false, true)] option_first: bool,
     ) {
-        verify_contract_group_purchases(option_first, 10, None, false);
+        verify_contract_group_purchases(option_first, 10, None, None);
     }
 
     #[rstest::rstest]
     fn production_derivative_group_recovers_executions(#[values(false, true)] option_first: bool) {
-        verify_contract_group_purchases(option_first, 5, None, false);
+        verify_contract_group_purchases(option_first, 5, None, None);
     }
 
     #[cfg(feature = "production-node")]
@@ -9184,7 +9207,7 @@ mod tests {
             false,
             5,
             Some(crate::class_execution::postgres::restart),
-            false,
+            None,
         );
     }
 
@@ -9196,7 +9219,19 @@ mod tests {
             true,
             5,
             Some(crate::class_execution::postgres::restart),
-            true,
+            Some(false),
+        );
+    }
+
+    #[cfg(feature = "production-node")]
+    #[rstest::rstest]
+    #[ignore = "requires an empty, isolated PostgreSQL database named nautilus_moex_test"]
+    fn production_derivative_day_long_postgres_restart() {
+        verify_contract_group_purchases(
+            false,
+            5,
+            Some(crate::class_execution::postgres::restart),
+            Some(true),
         );
     }
 
@@ -9204,7 +9239,7 @@ mod tests {
         option_first: bool,
         lot_size: u32,
         snapshot: Option<crate::history_recovery::tests::GroupSnapshot>,
-        bounded: bool,
+        day_policy: Option<bool>,
     ) {
         use nautilus_model::{
             enums::OrderType,
@@ -9274,7 +9309,7 @@ mod tests {
             amount_nanos: history.cash_nanos,
         }]);
         journal.retain_rest_spot_baseline(history.clone()).unwrap();
-        if !bounded {
+        if day_policy.is_none() {
             journal
                 .extend_production_scope(&versions.iter().map(|terms| terms.instrument).collect())
                 .unwrap();
@@ -9476,7 +9511,7 @@ mod tests {
                 assert!(journal.working_day_preview(&changed).is_err());
                 assert_eq!(std::fs::read(&path).unwrap(), saved);
             }
-            let policy_proof = if bounded {
+            let policy_proof = if let Some(reductions) = day_policy {
                 use crate::execution::{SandboxOrderClient, SubmissionRisk};
                 let copy = dir.path().join("policy.jsonl");
                 std::fs::copy(&path, &copy).unwrap();
@@ -9493,7 +9528,24 @@ mod tests {
                 if index > 0 {
                     assert!(
                         owner
-                            .enable_day_group(risk.clone(), cmd.trader_id, &configured, 4)
+                            .enable_day_group(
+                                risk.clone(),
+                                cmd.trader_id,
+                                &configured,
+                                3,
+                                !reductions
+                            )
+                            .is_err()
+                    );
+                    assert!(
+                        owner
+                            .enable_day_group(
+                                risk.clone(),
+                                cmd.trader_id,
+                                &configured,
+                                4,
+                                reductions
+                            )
                             .is_err()
                     );
                     let mut changed = risk.clone();
@@ -9505,7 +9557,7 @@ mod tests {
                         .max_position_units += 10;
                     assert!(
                         owner
-                            .enable_day_group(changed, cmd.trader_id, &configured, 3)
+                            .enable_day_group(changed, cmd.trader_id, &configured, 3, reductions)
                             .is_err()
                     );
                     assert!(
@@ -9514,13 +9566,14 @@ mod tests {
                                 risk.clone(),
                                 TraderId::from("OTHER-001"),
                                 &configured,
-                                3
+                                3,
+                                reductions,
                             )
                             .is_err()
                     );
                 }
                 owner
-                    .enable_day_group(risk.clone(), cmd.trader_id, &configured, 3)
+                    .enable_day_group(risk.clone(), cmd.trader_id, &configured, 3, reductions)
                     .unwrap();
                 assert_eq!(owner.allows_day_addition(), index > 0);
                 assert!(!owner.allows_contract_reopening());
@@ -9787,7 +9840,7 @@ mod tests {
                     .is_err()
             );
 
-            if bounded {
+            if let Some(reductions) = day_policy {
                 let copy = dir.path().join("resumed.jsonl");
                 std::fs::copy(&path, &copy).unwrap();
                 let mut resumed = crate::execution::SandboxOrderClient::reopen_production(
@@ -9800,7 +9853,7 @@ mod tests {
                 )
                 .unwrap();
                 resumed
-                    .enable_day_group(risk.clone(), cmd.trader_id, &configured, 3)
+                    .enable_day_group(risk.clone(), cmd.trader_id, &configured, 3, reductions)
                     .unwrap();
                 assert_eq!(resumed.allows_day_addition(), index < 2);
                 assert_eq!(resumed.journal().production_scope().len(), 2);

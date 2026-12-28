@@ -909,7 +909,8 @@ pub(super) fn check_direct_contract(
             && (mode == DerivativeMode::Standard
                 || mode == DerivativeMode::DayAndIoc
                 || mode == DerivativeMode::Day && init.time_in_force == TimeInForce::Day
-                || mode == DerivativeMode::Ioc && init.time_in_force == TimeInForce::Ioc)
+                || (mode == DerivativeMode::Ioc || closing && owner.allows_day_reduction())
+                    && init.time_in_force == TimeInForce::Ioc)
             && (addition
                 || journal.pending().is_empty()
                     && !cache.has_orders_open(None, None, None, Some(&account), None))
@@ -1236,6 +1237,14 @@ impl ClassExecutionClient {
         );
 
         let mode = match self.derivative_mode {
+            DerivativeMode::Day
+                if self.contract_reductions
+                    && commands
+                        .first()
+                        .is_some_and(|cmd| cmd.order_init.reduce_only) =>
+            {
+                DerivativeMode::Ioc
+            }
             DerivativeMode::DayAndIoc => {
                 match commands.first().map(|cmd| cmd.order_init.time_in_force) {
                     Some(TimeInForce::Day) => DerivativeMode::Day,

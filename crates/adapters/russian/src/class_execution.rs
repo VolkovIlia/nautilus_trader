@@ -10289,10 +10289,20 @@ pub(crate) mod tests {
         };
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let group = journal.day_group().map(|policy| {
-            let changed = config
-                .clone()
-                .with_derivative_day_orders(policy.risk.clone(), policy.max_orders + 1)
-                .unwrap();
+            let configure = |limit| {
+                if policy.reductions {
+                    config
+                        .clone()
+                        .with_derivative_day_long_only(policy.risk.clone(), limit)
+                        .unwrap()
+                } else {
+                    config
+                        .clone()
+                        .with_derivative_day_orders(policy.risk.clone(), limit)
+                        .unwrap()
+                }
+            };
+            let changed = configure(policy.max_orders + 1);
             assert!(
                 TBankProductionExecutionFactory
                     .create(
@@ -10304,10 +10314,7 @@ pub(crate) mod tests {
                     )
                     .is_err()
             );
-            config
-                .clone()
-                .with_derivative_day_orders(policy.risk.clone(), policy.max_orders)
-                .unwrap()
+            configure(policy.max_orders)
         });
         let adapter = TBankProductionExecutionFactory
             .create(
@@ -10475,9 +10482,7 @@ pub(crate) mod tests {
             check_group_queries(journal, client, &cache.borrow(), cut);
         }
 
-        if let Some(policy) = journal.day_group()
-            && cut.orders.iter().any(|row| row.order_status.is_open())
-        {
+        if let Some(policy) = journal.day_group() {
             let mut config = config;
             let copy = path.with_file_name("day-cancels.jsonl");
             std::fs::copy(path, &copy).unwrap();
@@ -10490,14 +10495,53 @@ pub(crate) mod tests {
                 ClassMode::ProductionDerivative(&config),
             )
             .unwrap()
-            .with_contract_day_group(policy.risk.clone(), policy.max_orders)
+            .with_contract_day_group(policy.risk.clone(), policy.max_orders, policy.reductions)
             .unwrap();
             let last = *journal
                 .production_contract_requests()
                 .unwrap()
                 .last()
                 .unwrap();
-            check_day_cancels(&adapter, cut, last);
+
+            if cut.orders.iter().any(|row| row.order_status.is_open()) {
+                check_day_cancels(&adapter, cut, last);
+            }
+
+            let cache = cache.borrow();
+            for position in cache.positions_open(None, None, None, Some(&account), None) {
+                use nautilus_model::{
+                    enums::{OrderType, TimeInForce},
+                    orders::OrderTestBuilder,
+                    types::{Price, Quantity},
+                };
+                let exit = OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(position.instrument_id)
+                    .strategy_id(position.strategy_id)
+                    .trader_id(trader)
+                    .client_order_id(ClientOrderId::from("GROUP-EXIT"))
+                    .side(OrderSide::Sell)
+                    .time_in_force(TimeInForce::Ioc)
+                    .reduce_only(true)
+                    .price(Price::from("1.25"))
+                    .quantity(Quantity::from(5))
+                    .ts_init(cut.at)
+                    .build();
+                let owner = adapter.owner().unwrap().try_lock().unwrap();
+                let ready = submission::check_direct_contract(
+                    &cache,
+                    &exit,
+                    &owner,
+                    client,
+                    account,
+                    scope.instruments(),
+                    cut.at,
+                );
+                assert_eq!(
+                    ready.is_ok(),
+                    policy.reductions && journal.pending().is_empty(),
+                    "{ready:?}"
+                );
+            }
             assert_eq!(std::fs::read(path).unwrap(), std::fs::read(copy).unwrap());
         }
 

@@ -581,15 +581,21 @@ impl ClassExecutionClient {
         mut self,
         risk: crate::production_risk::ProductionDerivativeRisk,
         max_orders: u32,
+        reductions: bool,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             self.observes_production_derivative() && self.submission_disabled(),
             "expected production contract observer"
         );
         let profile = risk.profile.clone();
-        self.owner()?
-            .try_lock()?
-            .enable_day_group(risk, self.trader, &self.scope, max_orders)?;
+        self.owner()?.try_lock()?.enable_day_group(
+            risk,
+            self.trader,
+            &self.scope,
+            max_orders,
+            reductions,
+        )?;
+        self.contract_reductions = reductions;
         self.derivative_cancel_profile = Some(profile);
         self.derivative_mode = DerivativeMode::Day;
         Ok(self)

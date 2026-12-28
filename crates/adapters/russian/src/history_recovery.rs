@@ -2475,6 +2475,160 @@ pub(crate) mod tests {
         assert!(OrderJournal::reopen_scoped(&copy, "account", Some(class.instrument())).is_err());
     }
 
+    fn check_group_sale(
+        source: &std::path::Path,
+        class: &crate::class_recovery::ClassScope,
+        history: &ReconciledSpotHistory,
+        group: &crate::production_risk::DayGroup,
+        order: &OrderAny,
+    ) {
+        use nautilus_common::{cache::netting_position_id, messages::execution::SubmitOrder};
+        use nautilus_model::{
+            identifiers::ClientId,
+            orders::Order,
+            types::{AccountBalance, Money},
+        };
+
+        use crate::{
+            execution::{SandboxOrderClient, SubmissionRisk},
+            order_journal::OrderJournal,
+            provider::{DerivativeBatch, DerivativeOrderPreview},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group-sale.jsonl");
+        std::fs::copy(source, &path).unwrap();
+        let resume = || {
+            let mut owner = SandboxOrderClient::reopen_production(
+                &path,
+                "account",
+                "fixture".into(),
+                1,
+                class.instrument(),
+                None,
+            )
+            .unwrap();
+            owner
+                .enable_day_group(
+                    group.risk.clone(),
+                    order.trader_id(),
+                    class,
+                    group.max_orders,
+                    group.reductions,
+                )
+                .unwrap();
+            assert!(!owner.allows_day_addition());
+            assert!(!owner.allows_contract_reopening());
+            owner
+        };
+        let owner = resume();
+        assert_eq!(owner.allows_day_reduction(), group.reductions);
+        assert!(
+            owner
+                .journal()
+                .verify_working_limits(&owner.journal().requests())
+                .is_err()
+        );
+        let id = order.instrument_id();
+        let item = class.listing(id).unwrap();
+        let client = ClientId::from("TBANK");
+        let account = Environment::Production.account_id("account").unwrap();
+        let target = netting_position_id(id, order.strategy_id());
+        let cmd = SubmitOrder::from_order(
+            order,
+            order.trader_id(),
+            Some(client),
+            Some(target),
+            UUID4::new(),
+            history.as_of,
+        );
+        let mut cache = Cache::default();
+        cache
+            .add_order(order.clone(), Some(target), Some(client), false)
+            .unwrap();
+        let journal = owner.journal();
+        journal
+            .retain_admission(&cache, client, &cmd, item)
+            .unwrap();
+        let batch = DerivativeBatch::reduction(&cmd, class.instruments()).unwrap();
+        let check = journal.settled_contract_units(&batch, Some((client, item)));
+        if !group.reductions {
+            assert!(check.is_err());
+            return;
+        }
+        let held = check.unwrap();
+        journal.verify_settled_contracts(history, &held).unwrap();
+        let at = UnixNanos::from(history.as_of.as_u64() + 1);
+        let mut sale = batch
+            .prepare(
+                0,
+                "account",
+                item,
+                class.book.resolve(id, at, at).unwrap(),
+                held[&id],
+                (at, 1_000),
+            )
+            .unwrap();
+        sale.reduction = Some((order.strategy_id(), target));
+        sale.initial_submission_event(&cmd, account, None, at);
+        let rub = |nanos| {
+            Money::from_decimal_exact(
+                Decimal::try_from_i128_with_scale(nanos, 9).unwrap(),
+                Currency::RUB(),
+            )
+            .unwrap()
+        };
+        let free = history.cash_nanos - 10_000_000_000;
+        let wallet =
+            AccountBalance::new_checked(rub(history.cash_nanos), rub(10_000_000_000), rub(free))
+                .unwrap();
+        let quote = DerivativeOrderPreview {
+            account_id: account,
+            instrument_id: id,
+            side: OrderSide::Sell,
+            lots: sale.lots(),
+            max_lots: sale.lots(),
+            position_units: held[&id],
+            projected_units: 0,
+            required_cash: rub(10_000_000),
+            commission: rub(10_000_000),
+            remaining_cash: rub(free - 10_000_000),
+            exchange_limit_orders: true,
+            observed_at: at,
+        };
+        let SubmissionRisk::PricedContract(priced) = SubmissionRisk::contract_reduction(
+            &group.risk,
+            history,
+            item,
+            &sale,
+            &quote,
+            100_000_000_000,
+            wallet,
+        )
+        .unwrap() else {
+            panic!("expected priced group sale");
+        };
+        let proof = owner
+            .recheck_priced_contract(*priced, &sale, Some((cmd.ts_init, 1_000)), at, 1_000)
+            .unwrap();
+        drop(owner);
+        let mut journal =
+            OrderJournal::reopen_scoped(&path, "account", Some(class.instrument())).unwrap();
+        journal.admit_derivative(sale, proof).unwrap();
+        drop(journal);
+        let resumed = resume();
+        assert!(!resumed.allows_day_reduction());
+        assert_eq!(resumed.journal().purchase_count(), 3);
+        assert_eq!(
+            resumed
+                .journal()
+                .production_contract_requests()
+                .unwrap()
+                .last(),
+            Some(&cmd.command_id)
+        );
+    }
+
     fn check_contract_reductions(
         path: &std::path::Path,
         journal: &crate::order_journal::OrderJournal,
@@ -2506,6 +2660,10 @@ pub(crate) mod tests {
                 .reduce_only(true)
                 .ts_init(history.as_of)
                 .build();
+
+            if terminal && let Some(group) = journal.day_group() {
+                check_group_sale(path, class, history, group, &order);
+            }
             exits.push(order.init_event().clone());
             check_interrupted_reduction(path, class, &order, terminal);
         }
