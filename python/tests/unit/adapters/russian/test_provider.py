@@ -15406,6 +15406,119 @@ def test_offline_journal_late_production_trades(tmp_path: Path, filled: bool) ->
         assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("private", [False, True])
+def test_offline_journal_delivery_nominal(tmp_path: Path, private: bool) -> None:
+    """
+    Recover both deliveries at the native quote and reject a changed nominal.
+    """
+    path = tmp_path / "delivery.jsonl"
+    row = currency_listing("kzt", 100)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    instrument = provider.mappings[0][0]
+    pair = provider.load_reference(instrument, json.dumps({"instrument": row}), 100)
+    terms = json.loads(provider.snapshot_json())["selection"]["terms"][0]
+    header = {"version": 2, "environment": f"production:{instrument}", "account": "demo"}
+    deposit = 5_000_000_000_000
+
+    baseline = {
+        "account": "demo",
+        "opened_at": 1,
+        "as_of": 10,
+        "cash_nanos": deposit,
+        "positions": {},
+        "executions": [],
+        "orders": {},
+        "transfers": [{"operation_id": "deposit", "at": 2, "amount_nanos": deposit}],
+    }
+
+    request = str(UUID4())
+
+    order = {
+        "account": "demo",
+        "request_id": request,
+        "client_order_id": "BUY-1",
+        "instrument": str(instrument),
+        "uid": row["uid"],
+        "terms_id": terms["id"],
+        "listing": {"position_uid": row["positionUid"], "increment": "0.0025"},
+        "side": "BUY",
+        "instruction": "LimitFok",
+        "lots": 2,
+        "lot_size": row["lot"],
+        "family": "currency",
+        "price_unit": "Currency",
+        "native_price": "100.25",
+        "price_precision": pair.price_precision,
+        "size_precision": pair.size_precision,
+        "price_nanos": 1_002_500_000,
+        "prepared_at": 101,
+        "production_delivery_nominal": "100",
+        "direct_submission": {
+            "type": "OrderSubmitted",
+            "trader_id": "TESTER-001",
+            "strategy_id": "TEST-001",
+            "instrument_id": str(instrument),
+            "client_order_id": "BUY-1",
+            "account_id": "TBANK_PRODUCTION-demo",
+            "event_id": str(UUID4()),
+            "ts_event": 101,
+            "ts_init": 101,
+            "causation_id": str(UUID4()),
+        },
+    }
+
+    stages = [
+        {
+            "trade_id": trade,
+            "lots": 1,
+            "price": {"currency": "RUB", "amount_nanos": order["price_nanos"]},
+            "execution_at": 102,
+        }
+        for trade in ("one", "two")
+    ]
+
+    terminal = {
+        "request_id": request,
+        "venue_order_id": "venue",
+        "status": "EXECUTION_REPORT_STATUS_FILL",
+        "lots_requested": 2,
+        "lots_executed": 2,
+        "actual_commission": {"currency": "RUB", "amount_nanos": 1_000_000_000},
+        "stages": stages,
+        "observed_at": 105,
+        "order_date": 101,
+    }
+
+    matched = {
+        "operation_id": "venue",
+        "costs": [
+            {"stage": stage, "commission": {"currency": "RUB", "amount_nanos": 500_000_000}}
+            for stage in stages
+        ],
+    }
+
+    records = [{"Header": header}, {"RestSpotBaseline": baseline}, {"Submit": order}]
+    if private:
+        batch = _private_trade_batch(order, "venue", "two")
+        batch["trades"][0]["quantity"] = row["lot"]
+        records.append({"PrivateTrades": batch})
+    records.extend([{"Observe": terminal}, {"Costs": {"request_id": request, "matched": matched}}])
+    data = "".join(json.dumps(record, separators=(",", ":")) + "\n" for record in records).encode()
+    path.write_bytes(data)
+    journal = TBankOrderJournal(path, "demo", production_instrument=instrument)
+    for result in (journal.read_execution_facts(provider), journal.read_fill_reports()):
+        assert sorted(str(fill.trade_id) for fill in result) == ["one", "two"]
+        for fill in result:
+            assert fill.last_px == Price.from_str("100.25")
+            assert fill.last_qty == Quantity.from_int(row["lot"])
+            assert str(fill.commission) == "0.50 RUB"
+    changed = currency_listing("kzt", 1)
+    other = TBankInstrumentProvider.from_listings(json.dumps([["currency", changed]]), 100)
+    with pytest.raises(RuntimeError, match="retained delivery nominal mismatch"):
+        journal.read_execution_facts(other)
+    assert path.read_bytes() == data
+
+
 def test_offline_journal_waits_for_status_after_private_trade(tmp_path: Path) -> None:
     """
     Refuse stale open reports until the broker confirms the privately observed fill.

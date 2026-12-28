@@ -8667,6 +8667,11 @@ A partial FOK execution prevents reconciliation. For an IOC with a
 canceled remainder, only executed lots affect positions and balances.
 While the IOC is settling, the client withholds fills and further submissions
 until it confirms the final order status, commissions and wallet balances.
+The client can reconcile a private trade stream that started mid-order
+once all delivery trades and final costs are confirmed. It checks each
+private price against the broker's per-unit execution price. Reports
+apply the retained quote nominal only after verifying the listing.
+A changed nominal or missing execution stops recovery.
 Mixed securities and
 delivery accounts, margin, order lists, replacements and resting delivery
 orders remain unsupported on this route. Live execution with real funds

@@ -132,6 +132,14 @@ impl TBankInstrumentUniverse {
                 "retained bond nominal mismatch"
             );
         }
+
+        if let Some(expected) = order.production_delivery_nominal() {
+            anyhow::ensure!(
+                matches!(terms.money.quotation, QuoteConvention::CurrencyPerQuoteNominal { quote_nominal }
+                    if quote_nominal == expected),
+                "retained delivery nominal mismatch"
+            );
+        }
         Ok(terms)
     }
 

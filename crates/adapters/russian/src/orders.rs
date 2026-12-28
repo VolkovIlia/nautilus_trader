@@ -1678,6 +1678,10 @@ impl PreparedOrder {
         self.verify_production_delivery(verified)
     }
 
+    pub(crate) const fn production_delivery_nominal(&self) -> Option<Decimal> {
+        self.production_delivery_nominal
+    }
+
     pub(crate) fn is_production_delivery(&self) -> bool {
         self.production_delivery_nominal.is_some()
     }

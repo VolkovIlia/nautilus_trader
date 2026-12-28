@@ -6222,9 +6222,68 @@ pub(crate) mod tests {
         assert_eq!(report.filled_qty, Quantity::from(20));
     }
 
+    fn check_private_delivery(
+        path: &std::path::Path,
+        journal: &mut OrderJournal,
+        order: &PreparedOrder,
+        verified: &crate::provider::VerifiedInstrument,
+        matched: &crate::reports::MatchedCosts,
+    ) {
+        use crate::private_stream::{PrivateTrade, PrivateTradeBatch};
+
+        let id = order.request_id();
+        let stages = journal.complete_execution_prefix(id).unwrap();
+        let last = stages.last().unwrap();
+        let obs = journal.latest(id).unwrap();
+        let batch = PrivateTradeBatch {
+            session: UUID4::new(),
+            ordinal: 1,
+            stream_id: "delivery".into(),
+            account: order.account().into(),
+            venue_order_id: obs.venue_order_id.clone(),
+            instrument_uid: order.uid().into(),
+            side: order.side(),
+            created_at: last.execution_at,
+            received_at: obs.observed_at,
+            trades: vec![PrivateTrade {
+                trade_id: last.trade_id.clone(),
+                quantity: order.native_units(last.lots).unwrap(),
+                quote_nanos: last.price.amount_nanos,
+                execution_at: last.execution_at,
+            }],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("conflict.jsonl");
+        std::fs::copy(path, &copy).unwrap();
+        let mut isolated =
+            OrderJournal::reopen_scoped(&copy, order.account(), Some(order.instrument())).unwrap();
+        let mut wrong = batch.clone();
+        wrong.trades[0].quote_nanos += 1;
+        assert!(isolated.observe_private(wrong).is_err());
+        assert!(isolated.execution_conflict().is_some());
+        assert!(isolated.verify_private_recovery_inventory().is_err());
+        journal.observe_private(batch).unwrap();
+        assert!(
+            journal
+                .verify_private_spot_stages(id, &stages, verified, None)
+                .is_err()
+        );
+        let mut listing = verified.clone();
+        listing.source["instrument"]["nominal"]["units"] = serde_json::json!("1");
+        assert!(
+            journal
+                .verify_private_spot_stages(id, &stages, &listing, Some(matched))
+                .is_err()
+        );
+        journal
+            .verify_private_spot_stages(id, &stages, verified, Some(matched))
+            .unwrap();
+    }
+
     #[rstest::rstest]
     fn production_delivery_ioc_restores_only_executed_lots_and_final_fees(
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(false, true)] private: bool,
     ) {
         use nautilus_model::{
             enums::OrderStatus,
@@ -6374,6 +6433,10 @@ pub(crate) mod tests {
         shifted.costs[1].commission.amount_nanos -= 1;
         assert!(crate::reports::fill_reports(account, &order, &obs, &shifted).is_err());
         assert!(owner.journal.retain_costs(id, shifted).is_err());
+
+        if private {
+            check_private_delivery(&path, &mut owner.journal, &order, &verified, &matched);
+        }
         owner.journal.retain_costs(id, matched).unwrap();
         drop(owner);
 
@@ -6385,6 +6448,7 @@ pub(crate) mod tests {
         assert_eq!(report.time_in_force, TimeInForce::Ioc);
         assert_eq!(report.quantity, Quantity::from(30));
         assert_eq!(report.filled_qty, Quantity::from(20));
+        owner.journal.verify_private_inventory().unwrap();
         let facts = owner
             .journal
             .spot_execution_facts(account, id, &verified)
@@ -6400,9 +6464,13 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    #[case::empty(false, false)]
+    #[case::filled(true, false)]
+    #[case::private(true, true)]
     fn production_delivery_checks_wallet_before_durable_fok_recovery(
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
-        #[values(false, true)] filled: bool,
+        #[case] filled: bool,
+        #[case] private: bool,
     ) {
         use nautilus_model::{
             enums::OrderType,
@@ -6569,9 +6637,14 @@ pub(crate) mod tests {
                 false,
             )
             .unwrap();
+
+            if private {
+                check_private_delivery(&path, &mut owner.journal, &order, &verified, &costs);
+            }
             owner.journal.retain_costs(id, costs).unwrap();
             drop(owner);
             let owner = reopen_working(&path, true, strategy, 1);
+            owner.journal.verify_private_inventory().unwrap();
             let facts = owner
                 .journal
                 .spot_execution_facts(working_account(true), id, &verified)

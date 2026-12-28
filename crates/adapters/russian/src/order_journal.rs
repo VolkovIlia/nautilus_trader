@@ -382,11 +382,12 @@ struct Entry {
 
 impl Entry {
     fn is_cash_spot(&self) -> bool {
-        matches!(
-            self.order.family(),
-            Some(InstrumentFamily::Share | InstrumentFamily::Fund)
-        ) || (self.order.family() == Some(InstrumentFamily::Bond)
-            && self.order.production_bond_nominal().is_some())
+        match self.order.family() {
+            Some(InstrumentFamily::Share | InstrumentFamily::Fund) => true,
+            Some(InstrumentFamily::Bond) => self.order.production_bond_nominal().is_some(),
+            Some(InstrumentFamily::Currency) => self.order.is_production_delivery(),
+            _ => false,
+        }
     }
 
     fn verify_ioc_payment(&self, total: Option<i128>, payment: i128) -> anyhow::Result<()> {
@@ -2999,6 +3000,10 @@ impl OrderJournal {
                 entry.order.matches_listing(verified),
                 "spot listing mismatch"
             );
+
+            if entry.order.is_production_delivery() {
+                entry.order.verify_production_delivery(verified)?;
+            }
             let obs = entry
                 .latest
                 .as_ref()
