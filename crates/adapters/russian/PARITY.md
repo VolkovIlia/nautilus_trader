@@ -7327,6 +7327,26 @@ until terminal reconciliation. Offline journal queries never fetch missing
 data. Live clients use `max_operation_pages` for the lookup. The standalone
 Rust `SandboxOrderClient::recover_execution_facts` uses ten pages.
 
+For a partially filled production DAY order on a share, fund or bond,
+the client can recover omitted stages using the complete retained
+private trade stream and an independently matched executed operation.
+This also covers a filled or partially executed and canceled bond order.
+The client requires the original order date and listing terms, checks
+every trade against the limit, verifies payment and matches the aggregate
+commission to the fee debit. For bonds it checks the retained nominal
+and the sum of clean consideration and accrued interest. Operations may
+truncate a trade time to milliseconds. The journal preserves earlier
+order stages and uses private trade timestamps for missing stages.
+Incomplete or contradictory evidence stops recovery. Per-trade fees
+remain unknown until terminal cost reconciliation.
+
+The active cash order list also checks production bonds against their
+individual order states and retained executions. The initial limit must
+match the submitted clean percentage in points or its exact clean RUB
+value per security. An explicit price type must agree with the unit.
+These recovery paths have local restart coverage. Live incomplete
+production reports still require broker confirmation.
+
 For class sandbox orders, Rust exposes
 `OrderJournal::read_sandbox_execution_facts` with the dated terms book.
 The sandbox config supplies it automatically in Python. Complete trade

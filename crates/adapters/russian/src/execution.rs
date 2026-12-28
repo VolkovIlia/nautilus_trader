@@ -5010,7 +5010,7 @@ impl SandboxOrderClient {
 
     /// Refresh the original broker order and return its verified execution prefix,
     /// including partial trades with unknown fees. This is order-scoped evidence,
-    /// not proof of complete account history. Sparse sandbox spot orders
+    /// not proof of complete account history. Sparse spot orders
     /// use at most ten pages of operations for this standalone request.
     ///
     /// # Errors
@@ -5031,28 +5031,37 @@ impl SandboxOrderClient {
         verified: &crate::provider::VerifiedInstrument,
         max_pages: usize,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
-        if self.environment() == Environment::Sandbox
-            && self.class_terms.is_none()
+        if self.class_terms.is_none()
             && let Some(obs) = self.journal.latest(id)
             && obs.status == crate::orders::BrokerOrderStatus::Partial
             && !self.journal.has_complete_execution_prefix(id)?
         {
-            let order = self.journal.order(id).context("unknown working order")?;
-            let (operation, debit) = crate::reconciliation::sandbox_operation_and_fee(
-                &self.client,
-                order,
-                obs,
-                max_pages,
-            )
-            .await?;
-            self.journal
-                .retain_working_spot_operation(id, verified, operation, debit.as_ref())?;
+            if self.environment() == Environment::Production {
+                self.journal
+                    .recover_production_spot_stages(&self.client, id, verified, max_pages)
+                    .await?;
+            } else {
+                let order = self.journal.order(id).context("unknown working order")?;
+                let (operation, debit) = crate::reconciliation::sandbox_operation_and_fee(
+                    &self.client,
+                    order,
+                    obs,
+                    max_pages,
+                )
+                .await?;
+                self.journal.retain_working_spot_operation(
+                    id,
+                    verified,
+                    operation,
+                    debit.as_ref(),
+                )?;
+            }
         }
         self.retained_execution_facts(id, verified)
     }
 
     /// Collect actual-cost reports for a terminal spot order from authenticated
-    /// sandbox operations, requiring complete pagination and exact stage matching.
+    /// broker operations, requiring complete pagination and exact stage matching.
     pub async fn recover_fills(
         &mut self,
         account: AccountId,
@@ -5097,15 +5106,26 @@ impl SandboxOrderClient {
             return Ok(Vec::new());
         }
         let mut observation = obs.clone();
-        if observation.status.is_terminal() {
-            let retained = self
-                .journal
-                .stages(request_id)
-                .context("missing execution stage inventory")?;
+        if observation.status.is_terminal()
+            && !self.journal.has_complete_execution_prefix(request_id)?
+        {
+            if order.production_bond_nominal().is_some() {
+                self.journal
+                    .recover_production_spot_stages(&self.client, request_id, verified, max_pages)
+                    .await?;
+                observation = self
+                    .journal
+                    .latest(request_id)
+                    .context("missing production bond observation")?
+                    .clone();
+            } else {
+                let retained = self
+                    .journal
+                    .stages(request_id)
+                    .context("missing execution stage inventory")?;
 
-            if !self.journal.has_complete_execution_prefix(request_id)? {
                 anyhow::ensure!(
-                    order.production_bond_nominal().is_none() && !order.is_production_delivery(),
+                    !order.is_production_delivery(),
                     "production order awaiting complete authenticated order stages"
                 );
                 let recovered = crate::reconciliation::terminal_operation_stages(

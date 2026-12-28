@@ -1103,6 +1103,68 @@ pub(crate) fn working_spot_stages(
     Ok(stages)
 }
 
+// A production operation can truncate execution times to milliseconds.
+// Preserve an existing order stage verbatim. For a missing stage, require
+// the private trade clock and corroborate every field against Operations.
+pub(crate) fn production_spot_stages(
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    verified: &VerifiedInstrument,
+    retained: &[BrokerFillStage],
+    private: &[crate::private_stream::PrivateTrade],
+    operation: &Value,
+) -> anyhow::Result<Vec<BrokerFillStage>> {
+    observation.validate_retained(order)?;
+    let placed_at = observation
+        .order_date
+        .context("missing production order date")?;
+    let op = Operation::deserialize(operation)?;
+    anyhow::ensure!(
+        observation.lots_executed > 0
+            && order.instruction() == OrderInstruction::LimitDay
+            && order.terms_id() == verified.terms_id
+            && order.matches_listing(verified)
+            && order.native_units(order.lots())? == integer(&op.quantity)?
+            && !private.is_empty()
+            && match verified.manifest.family {
+                InstrumentFamily::Bond =>
+                    order.production_bond_nominal()
+                        == Some(verified.production_bond_history_nominal()?),
+                InstrumentFamily::Share | InstrumentFamily::Fund =>
+                    observation.status == BrokerOrderStatus::Partial,
+                _ => false,
+            },
+        "missing production spot order or trade authority"
+    );
+    let mut stages = spot_operation_trades(order, observation, &op)?;
+    let clocks: HashMap<_, _> = private
+        .iter()
+        .map(|trade| (trade.trade_id.as_str(), trade.execution_at))
+        .collect();
+    let earlier: HashMap<_, _> = retained
+        .iter()
+        .map(|stage| (stage.trade_id.as_str(), stage.execution_at))
+        .collect();
+
+    for stage in &mut stages {
+        let id = stage.trade_id.as_str();
+        stage.execution_at = *earlier
+            .get(id)
+            .or_else(|| clocks.get(id))
+            .context("missing production trade timestamp")?;
+        anyhow::ensure!(
+            stage.execution_at >= placed_at,
+            "private trade precedes production order"
+        );
+    }
+    stages
+        .sort_unstable_by(|a, b| (a.execution_at, &a.trade_id).cmp(&(b.execution_at, &b.trade_id)));
+    verify_execution_prefix_extension(retained, &stages)?;
+    verify_private_spot(order, &stages, private, verified)?;
+    verify_spot_operation(order, observation, &stages, verified, op, true, false)?;
+    Ok(stages)
+}
+
 pub(crate) fn sandbox_operation_stages(
     order: &PreparedOrder,
     observation: &BrokerOrderObservation,
@@ -1135,7 +1197,7 @@ fn spot_operation_trades(
                 && units % lot_size == 0
                 && quote.currency.code.as_str() == "RUB"
                 && quote.amount_nanos > 0,
-            "invalid sandbox operation trade quantity, price or currency"
+            "invalid spot operation trade quantity, price or currency"
         );
         stages.push(BrokerFillStage {
             trade_id: trade.num.clone(),

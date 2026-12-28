@@ -2691,6 +2691,34 @@ impl PreparedOrder {
         Ok(price.amount_nanos)
     }
 
+    // GetOrders may express a bond limit in points or clean RUB per security.
+    // Bind either representation to the nominal retained at submission.
+    pub(crate) fn verify_active_bond_limit(&self, raw: &Value) -> anyhow::Result<()> {
+        let price: WireMoney = serde_json::from_value(raw["initialSecurityPrice"].clone())?;
+        let (unit, expected) = if price.currency.eq_ignore_ascii_case("pt.") {
+            (PriceUnit::Points, self.price_nanos)
+        } else {
+            anyhow::ensure!(
+                price.currency.eq_ignore_ascii_case("rub"),
+                "unexpected bond limit currency"
+            );
+            (PriceUnit::Currency, self.cash_price_nanos()?)
+        };
+        anyhow::ensure!(
+            self.production_bond_nominal.is_some()
+                && self.instruction == OrderInstruction::LimitDay
+                && raw.get("accountId").is_none_or(|id| id == self.account())
+                && raw.get("positionUid").is_none_or(|uid| self
+                    .listing
+                    .as_ref()
+                    .is_some_and(|listing| uid == listing.position_uid()))
+                && raw.get("priceType").is_none_or(|kind| kind == unit.wire())
+                && Some(price.value.decimal()?.mantissa()) == expected,
+            "active bond listing or limit differs from durable intent"
+        );
+        Ok(())
+    }
+
     pub(crate) fn verify_cash_limit_price(&self, raw: &Value) -> anyhow::Result<()> {
         anyhow::ensure!(
             Some(Self::reported_cash_price(raw)?) == self.cash_price_nanos()?,
