@@ -3205,12 +3205,22 @@ It checks free RUB and projected units. Dispatch reprices working
 orders against the broker wallet. IOC and local triggers still require
 an idle account.
 
-After the cutoff, each fresh quote can cancel one outstanding purchase.
+At the cutoff, a strategy clock alert requests cancellation of each
+matching accepted or partially filled DAY purchase, even during a quote
+outage. Startup and resume check for overdue orders. Late acceptances
+and partial fills schedule another check. A fresh quote can also expose
+a working order restored by reconciliation. Pending cancellations are
+skipped. A broker rejection or a local denial confirming the request
+was never dispatched schedules a retry after the configured interval.
+The attempt limit per order defaults to three, including the first
+request. Save and restore the strategy state and native cache together.
+Older checkpoints record only the last request time for each order,
+which counts as one attempt on migration.
+
 Once all orders are terminal the strategy sells the verified remainder
-of the quoted contract at the bid, subject to its floor and per-contract
-attempt limit. Persist the strategy state and native cache as above.
-The strategy needs quotes to cancel and exit. A feed outage, low bid
-or exhausted retries can leave working orders or open positions.
+of the quoted contract at a fresh bid, subject to its floor and per-contract
+attempt limit. A feed outage, low bid or exhausted retries can leave
+working orders or open positions.
 Stopping the strategy unsubscribes from quotes and leaves orders intact.
 Monitor the account independently.
 

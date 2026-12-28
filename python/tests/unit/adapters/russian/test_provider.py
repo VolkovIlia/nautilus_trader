@@ -29,6 +29,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -106,6 +107,8 @@ from nautilus_trader.model import OrderBook
 from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderBookDeltas
 from nautilus_trader.model import OrderBookDepth
+from nautilus_trader.model import OrderCancelDenied
+from nautilus_trader.model import OrderCancelRejected
 from nautilus_trader.model import OrderEmulated
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderInitialized
@@ -2352,22 +2355,16 @@ def test_contract_window_native_round_trip(
         node.dispose()
 
 
-@pytest.mark.parametrize("chunk_size", [None, 1])
-@pytest.mark.parametrize("option_first", [False, True])
-@pytest.mark.parametrize(("cancel_second", "early"), [(False, False), (True, False), (False, True)])
-def test_contract_window_group_replay(
+def _contract_group_run(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     chunk_size: int | None,
     option_first: bool,
     cancel_second: bool,
     early: bool,
-) -> None:
-    """
-    Run grouped DAY entries and targeted IOC sales on a mixed native portfolio.
-    """
-    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
-    from contract_window import ContractGroupWindow
+    *,
+    quiet: bool = False,
+    delay: int = 0,
+) -> tuple[BacktestRunConfig, Any]:
     from contract_window import ContractGroupWindowConfig
     from contract_window import DayContract
 
@@ -2400,23 +2397,27 @@ def test_contract_window_group_replay(
             else provider.load_futures_reference(source, 101, quote(key, 101, "1.00", "1.01"))
         )
         catalog.write_instruments([native])
-        catalog.write_quotes(
-            [
-                quote(key, 200 + index, "1.04", "1.05"),
-                quote(key, 300 + index * 10, "1.00", "1.05"),
-                quote(key, 305 + index * 10, "1.00", "1.01" if early else "1.05"),
-                quote(
-                    key,
-                    400 + index * 10,
-                    "1.00",
-                    "1.05" if early or (cancel_second and index) else "1.01",
-                ),
-                quote(key, 500 + index * 10, "1.01", "1.06"),
-                quote(key, 600 + index * 10, "1.03", "1.06", 1),
-                quote(key, 700 + index * 10, "1.04", "1.06"),
-                quote(key, 800 + index * 10, "1.04", "1.06"),
-            ],
-        )
+
+        quotes = [
+            quote(key, 200 + index, "1.04", "1.05"),
+            quote(key, 300 + index * 10, "1.00", "1.05"),
+            quote(key, 305 + index * 10, "1.00", "1.01" if early else "1.05"),
+            quote(
+                key,
+                400 + index * 10,
+                "1.00",
+                "1.05" if early or (cancel_second and index) else "1.01",
+            ),
+            quote(key, 500 + index * 10, "1.01", "1.06"),
+            quote(key, 600 + index * 10, "1.03", "1.06", 1),
+            quote(key, 700 + index * 10, "1.04", "1.06"),
+            quote(key, 800 + index * 10, "1.04", "1.06"),
+        ]
+
+        if quiet:
+            # Nothing in the market data stream can initiate cancellation at the cutoff.
+            quotes = [q for q in quotes if q.ts_event < 400 or q.ts_event >= 800]
+        catalog.write_quotes(quotes)
         legs.append(DayContract(key, 2, Price.from_str("1.01"), Price.from_str("1.02")))
         data.extend(
             BacktestDataConfig(
@@ -2435,6 +2436,7 @@ def test_contract_window_group_replay(
                 account_type=AccountType.MARGIN,
                 book_type=BookType.L1_MBP,
                 liquidity_consumption=True,
+                latency_model=StaticLatencyModel(insert_latency_nanos=delay) if delay else None,
                 base_currency=Currency.from_str("RUB"),
                 starting_balances=["10000 RUB"],
                 fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
@@ -2460,6 +2462,27 @@ def test_contract_window_group_replay(
         max_exits=2,
     )
 
+    return run, config
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("option_first", [False, True])
+@pytest.mark.parametrize(("cancel_second", "early"), [(False, False), (True, False), (False, True)])
+def test_contract_window_group_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chunk_size: int | None,
+    option_first: bool,
+    cancel_second: bool,
+    early: bool,
+) -> None:
+    """
+    Run grouped DAY entries and targeted IOC sales on a mixed native portfolio.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from contract_window import ContractGroupWindow
+
+    run, config = _contract_group_run(tmp_path, chunk_size, option_first, cancel_second, early)
     strategy = ContractGroupWindow(config)
     node = BacktestNode([run])
     try:
@@ -2498,6 +2521,141 @@ def test_contract_window_group_replay(
         assert restored.save() == saved
         assert len(node.run()) == 1
         assert not node.get_engine_cache(run.id).orders()
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize(("delay", "settlement"), [(0, None), (250, 550), (250, None)])
+def test_contract_window_cancels_without_quotes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chunk_size: int | None,
+    delay: int,
+    settlement: int | None,
+) -> None:
+    """
+    Expire both resting DAY orders or a late acceptance during a gap in quotes.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from contract_window import ContractGroupWindow
+
+    class SettlementTimer(Strategy):
+        def on_start(self) -> None:
+            # BacktestEngine releases delayed commands at the next settlement
+            # point. This independent timer provides one without market data.
+            self.clock.set_time_alert_ns("settle", 550)
+
+    run, config = _contract_group_run(
+        tmp_path,
+        chunk_size,
+        False,
+        False,
+        False,
+        quiet=True,
+        delay=delay,
+    )
+    strategy = ContractGroupWindow(config)
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, strategy)
+        if settlement is not None:
+            node.add_strategy(run.id, SettlementTimer(StrategyConfig()))
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(run.id)
+        orders = cache.orders()
+        assert len(orders) == (1 if delay else 2)
+        assert all(o.status == OrderStatus.CANCELED and o.is_buy for o in orders)
+        if delay:
+            assert orders[0].ts_accepted == (settlement or 800)
+        canceled_at = orders[0].ts_accepted + 1 if delay else config.exit_from
+        assert all(o.ts_last == canceled_at for o in orders)
+        assert not cache.positions_open()
+        saved = strategy.save()
+        assert json.loads(saved["cancel-counts"]) == {str(o.client_order_id): 1 for o in orders}
+        assert set(json.loads(saved["cancels"]).values()) == {canceled_at}
+    finally:
+        node.dispose()
+
+    restored = ContractGroupWindow(config)
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, restored)
+        with pytest.raises(RuntimeError, match="cancellation limit mismatch"):
+            restored.load(saved | {"cancel-limit": b"9"})
+        with pytest.raises(RuntimeError, match="invalid DAY group cancellation counts"):
+            restored.load(saved | {"cancel-counts": b"{}"})
+        legacy = {
+            key: value
+            for key, value in saved.items()
+            if key not in ("cancel-limit", "cancel-counts")
+        }
+        restored.load(legacy)
+        assert restored.save() == saved
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_contract_window_bounds_rejected_cancels(
+    dispatched: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject both cancellations repeatedly while market data is silent.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from contract_window import ContractGroupWindow
+
+    calls: dict[ClientOrderId, list[int]] = {}
+
+    class RejectingWindow(ContractGroupWindow):
+        def cancel_order(
+            self,
+            client_order_id: ClientOrderId,
+            client_id: ClientId | None = None,
+            params: dict | None = None,
+        ) -> None:
+            assert client_id is None
+            assert params is None
+            order = self.cache.order(client_order_id)
+            assert order is not None
+            now = self.clock.timestamp_ns()
+            calls.setdefault(client_order_id, []).append(now)
+
+            args = (
+                self.trader_id,
+                self.strategy_id,
+                order.instrument_id,
+                client_order_id,
+                "Rejected" if dispatched else "Not dispatched",
+                UUID4(),
+                now,
+                now,
+            )
+
+            if dispatched:
+                self.on_order_cancel_rejected(
+                    OrderCancelRejected(*args, False, order.venue_order_id, order.account_id),
+                )
+            else:
+                self.on_order_cancel_denied(
+                    OrderCancelDenied(*args, order.venue_order_id, order.account_id),
+                )
+
+    run, config = _contract_group_run(tmp_path, None, False, False, False, quiet=True)
+    strategy = RejectingWindow(config)
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, strategy)
+        assert len(node.run()) == 1
+        assert len(calls) == 2
+        assert all(times == [500, 550, 600] for times in calls.values())
+        assert json.loads(strategy.save()["cancel-counts"]) == {str(key): 3 for key in calls}
     finally:
         node.dispose()
 

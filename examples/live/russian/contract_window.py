@@ -26,6 +26,7 @@ from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfi
 from nautilus_trader.adapters.russian import TBankProductionExecutionClientFactory
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
+from nautilus_trader.common import TimeEvent
 from nautilus_trader.common import netting_position_id
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.model import AccountId
@@ -34,8 +35,13 @@ from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OptionContract
+from nautilus_trader.model import OrderAccepted
+from nautilus_trader.model import OrderCancelDenied
+from nautilus_trader.model import OrderCancelRejected
+from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
+from nautilus_trader.model import OrderType
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
@@ -495,6 +501,7 @@ class ContractGroupWindowConfig(StrategyConfig):
         max_quote_age_ns: int,
         retry_interval_ns: int,
         max_exits: int,
+        max_cancel_attempts: int = 3,
         account_id: AccountId | None = None,
         data_client: ClientId | None = None,
         exec_client: ClientId | None = None,
@@ -520,7 +527,7 @@ class ContractGroupWindowConfig(StrategyConfig):
             or not 0 <= first_trade < exit_from < 2**64
             or any(
                 type(n) is not int or n <= 0
-                for n in (max_quote_age_ns, retry_interval_ns, max_exits)
+                for n in (max_quote_age_ns, retry_interval_ns, max_exits, max_cancel_attempts)
             )
         ):
             raise ValueError("invalid DAY group window or retry limits")
@@ -537,6 +544,7 @@ class ContractGroupWindowConfig(StrategyConfig):
         self.max_quote_age_ns = max_quote_age_ns
         self.retry_interval_ns = retry_interval_ns
         self.max_exits = max_exits
+        self.max_cancel_attempts = max_cancel_attempts
         self.account_id = account_id
         self.data_client = data_client
         self.exec_client = exec_client
@@ -546,8 +554,8 @@ class ContractGroupWindow(Strategy):
     """
     Stage resting DAY buys and unwind settled fills using targeted IOC limits.
 
-    The first fill ends entry. At the exit window, each fresh quote can cancel one
-    outstanding buy. Sales wait for all orders to become terminal.
+    The first fill ends entry. A clock alert cancels working buys even if quotes stop.
+    Sales require fresh bids and terminal orders.
 
     """
 
@@ -561,11 +569,19 @@ class ContractGroupWindow(Strategy):
         self._quotes: dict[InstrumentId, int] = {}
         self._attempts: set[str] = set()
         self._cancel_at: dict[str, int] = {}
+        self._cancel_counts: dict[str, int] = {}
+        self._alert = f"day-cutoff-{config.strategy_id}"
 
     def on_start(self) -> None:
         """
         Subscribe to all contracts through the configured data client.
         """
+        now = self.clock.timestamp_ns()
+        if now >= self.window.exit_from:
+            self._cancel_due(now)
+        else:
+            self._schedule(self.window.exit_from)
+
         for key in self._legs:
             self.subscribe_quotes(key, client_id=self.window.data_client)
 
@@ -577,10 +593,72 @@ class ContractGroupWindow(Strategy):
 
     def on_stop(self) -> None:
         """
-        Release all quote subscriptions.
+        Release the cutoff alert and quote subscriptions.
         """
+        if self._alert in self.clock.timer_names():
+            self.clock.cancel_timer(self._alert)
+
         for key in self._legs:
             self.unsubscribe_quotes(key, client_id=self.window.data_client)
+
+    def _schedule(self, when: int) -> None:
+        if when >= 2**64:
+            return
+
+        if self._alert in self.clock.timer_names():
+            pending = self.clock.next_time_ns(self._alert)
+            if pending is not None and pending <= when:
+                return
+            self.clock.cancel_timer(self._alert)
+        self.clock.set_time_alert_ns(self._alert, when, allow_past=True)
+
+    def on_time_event(self, event: TimeEvent) -> None:
+        """
+        Cancel eligible DAY orders without requiring a quote or opening a new position.
+        """
+        if event.name == self._alert:
+            self._cancel_due(self.clock.timestamp_ns())
+
+    def on_order_accepted(self, event: OrderAccepted) -> None:
+        """
+        Recheck an acknowledgement that arrived after the cutoff.
+        """
+        self._check_late_entry(event)
+
+    def on_order_filled(self, event: OrderFilled) -> None:
+        """
+        Recheck a partial fill that reached the cache after the cutoff.
+        """
+        self._check_late_entry(event)
+
+    def _check_late_entry(self, event: OrderAccepted | OrderFilled) -> None:
+        now = self.clock.timestamp_ns()
+        if now >= self.window.exit_from and event.instrument_id in self._legs:
+            order = self.cache.order(event.client_order_id)
+            if order is not None and self._owns_entry(order):
+                self._schedule(now + 1)
+
+    def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
+        """
+        Retry only a known request, after the configured delay.
+        """
+        self._retry_cancel(event)
+
+    def on_order_cancel_denied(self, event: OrderCancelDenied) -> None:
+        """
+        Retry a request the adapter confirmed was never dispatched.
+        """
+        self._retry_cancel(event)
+
+    def _retry_cancel(self, event: OrderCancelDenied | OrderCancelRejected) -> None:
+        key = str(event.client_order_id)
+        if key in self._cancel_at and self._cancel_counts[key] < self.window.max_cancel_attempts:
+            self._schedule(
+                max(
+                    self.clock.timestamp_ns() + 1,
+                    self._cancel_at[key] + self.window.retry_interval_ns,
+                ),
+            )
 
     def _binding(self) -> bytes:
         cfg = self.window
@@ -610,6 +688,8 @@ class ContractGroupWindow(Strategy):
             "attempts": json.dumps(sorted(self._attempts)).encode(),
             "quotes": json.dumps([self._quotes.get(key) for key in self._legs]).encode(),
             "cancels": json.dumps(self._cancel_at, sort_keys=True).encode(),
+            "cancel-limit": str(self.window.max_cancel_attempts).encode(),
+            "cancel-counts": json.dumps(self._cancel_counts, sort_keys=True).encode(),
         }
 
     def on_load(self, state: dict[str, bytes]) -> None:
@@ -619,8 +699,13 @@ class ContractGroupWindow(Strategy):
         if self._quotes or self._attempts or state.get("day-group-v1") != self._binding():
             raise ValueError("DAY group configuration mismatch")
 
-        if state.keys() != {"day-group-v1", "attempts", "quotes", "cancels"}:
+        original = {"day-group-v1", "attempts", "quotes", "cancels"}
+        legacy = state.keys() == original
+        if not legacy and state.keys() != original | {"cancel-limit", "cancel-counts"}:
             raise ValueError("incomplete DAY group state")
+
+        if not legacy and state["cancel-limit"] != str(self.window.max_cancel_attempts).encode():
+            raise ValueError("DAY group cancellation limit mismatch")
         attempts = json.loads(state["attempts"])
         quotes = json.loads(state["quotes"])
         cancels = json.loads(state["cancels"])
@@ -644,13 +729,27 @@ class ContractGroupWindow(Strategy):
             )
         ):
             raise ValueError("invalid DAY group state")
+        # Legacy checkpoints contain only the last request time. Count it
+        # as one attempt so a working remainder can still be cancelled.
+        counts = dict.fromkeys(cancels, 1) if legacy else json.loads(state["cancel-counts"])
+
+        if (
+            not isinstance(counts, dict)
+            or counts.keys() != cancels.keys()
+            or any(
+                type(n) is not int or not 1 <= n <= self.window.max_cancel_attempts
+                for n in counts.values()
+            )
+        ):
+            raise ValueError("invalid DAY group cancellation counts")
+        self._cancel_counts = counts
         self._attempts = set(attempts)
         self._quotes = {k: t for k, t in zip(self._legs, quotes, strict=True) if t is not None}
         self._cancel_at = cancels
 
     def on_quote(self, quote: QuoteTick) -> None:
         """
-        Use a fresh quote to advance at most one order or cancellation.
+        Use a fresh quote to submit at most one entry or exit.
         """
         cfg = self.window
         key = quote.instrument_id
@@ -677,13 +776,12 @@ class ContractGroupWindow(Strategy):
             if quote.ts_event < cfg.exit_from:
                 return
 
-            for order in buys:
-                if not order.is_closed:
-                    self._cancel(order, now)
-                    return
-
             if all(o.is_closed for o in orders):
                 self._exit(quote, now, orders)
+            elif self._alert not in self.clock.timer_names():
+                # Reconciliation may have restored a working order without
+                # delivering an acceptance to this strategy.
+                self._cancel_due(now)
         elif (
             len(orders) == len(buys) < len(cfg.contracts)
             and cfg.contracts[len(buys)].instrument_id == key
@@ -716,14 +814,50 @@ class ContractGroupWindow(Strategy):
         self._attempts.update(known)
         return True
 
-    def _cancel(self, order: Any, now: int) -> None:
-        if order.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
+    def _cancel_due(self, now: int) -> None:
+        cfg = self.window
+        if now < cfg.exit_from:
             return
-        key = str(order.client_order_id)
-        if key in self._cancel_at and now - self._cancel_at[key] < self.window.retry_interval_ns:
-            return
-        self._cancel_at[key] = now
-        self.cancel_order(order.client_order_id, client_id=self.window.exec_client)
+
+        for order in self.cache.orders_open(
+            strategy_id=self.strategy_id,
+            account_id=cfg.account_id,
+        ):
+            if not self._owns_entry(order):
+                continue
+            key = str(order.client_order_id)
+            count = self._cancel_counts.get(key, 0)
+            if count >= cfg.max_cancel_attempts:
+                continue
+
+            if count and now < self._cancel_at[key] + cfg.retry_interval_ns:
+                self._schedule(self._cancel_at[key] + cfg.retry_interval_ns)
+                continue
+            self._attempts.add(key)
+            self._cancel_counts[key] = count + 1
+            self._cancel_at[key] = now
+            self.cancel_order(order.client_order_id, client_id=cfg.exec_client)
+
+    def _owns_entry(self, order: Any) -> bool:
+        cfg = self.window
+        leg = self._legs.get(order.instrument_id)
+        return (
+            leg is not None
+            and order.trader_id == self.trader_id
+            and order.strategy_id == self.strategy_id
+            and (cfg.account_id is None or order.account_id == cfg.account_id)
+            and (
+                cfg.exec_client is None
+                or self.cache.client_id(order.client_order_id) == cfg.exec_client
+            )
+            and order.status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED)
+            and order.is_buy
+            and not order.is_reduce_only
+            and order.order_type == OrderType.LIMIT
+            and order.time_in_force == TimeInForce.DAY
+            and order.price == leg.entry_cap
+            and cfg.first_trade <= order.ts_init < cfg.exit_from
+        )
 
     def _exit(self, quote: QuoteTick, now: int, orders: list[Any]) -> None:
         key = quote.instrument_id
