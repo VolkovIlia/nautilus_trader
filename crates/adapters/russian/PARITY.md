@@ -8645,3 +8645,13 @@ original broker observation. A missing transfer history or a transfer
 newer than the equity observation prevents the adjusted check. This
 requires a complete reconciliation and does not detect unreported cash
 movements. The production path still requires live verification.
+
+For production submissions and replacements, the command timestamp,
+preparation time and final admission must fall within the same authorized
+Moscow day. For emulated orders the command clock starts at release.
+The client checks the day again after journaling, immediately before
+calling the broker. If the day expired during the journal write or event
+publication, the client skips the call and retains the intent for
+reconciliation. It does not publish a second decision or resend the order.
+These checks do not restrict cancellations or guarantee when the broker
+will receive a request.

@@ -377,6 +377,19 @@ impl DispatchSlot {
             crate::orders::command_time_left(start, at, age).context(AdmissionDenied::Stale)?;
         }
 
+        // A fresh command can still belong to yesterday's risk budget. Verify
+        // the effective command clock (release for emulated orders) and the
+        // prepared revision again after pacing, before either journal write.
+        if owner.environment() == Environment::Production {
+            let (start, _) = self.command.context(AdmissionDenied::Risk)?;
+
+            for timestamp in [start, order.prepared_at(), at] {
+                owner
+                    .check_dispatch_day(timestamp)
+                    .context(AdmissionDenied::Risk)?;
+            }
+        }
+
         if owner.requires_bond_sale_quote(order) {
             let quote = self.bond_sale.context(AdmissionDenied::Risk)?;
             let references = owner.bonds.as_ref().context(AdmissionDenied::Risk)?;
@@ -798,6 +811,20 @@ impl SandboxOrderClient {
 
     pub(crate) fn environment(&self) -> Environment {
         self.client.environment()
+    }
+
+    // After journaling, leave the intent for reconciliation on failure.
+    // Only the pre-journal check may translate this into AdmissionDenied.
+    fn check_dispatch_day(&self, at: UnixNanos) -> anyhow::Result<()> {
+        if self.environment() == Environment::Sandbox {
+            return Ok(());
+        }
+        let profile = match (&self.risk, &self.derivative_risk) {
+            (Some(risk), None) => &risk.profile,
+            (None, Some(risk)) => &risk.profile,
+            _ => anyhow::bail!("expected exactly one production dispatch profile"),
+        };
+        profile.check_day(at)
     }
 
     pub(crate) fn account_id(&self) -> anyhow::Result<AccountId> {
@@ -3772,6 +3799,7 @@ impl SandboxOrderClient {
             self.journal.admit_submit(order.clone())?;
         }
         admitted()?;
+        self.check_dispatch_day(now())?;
         let raw = slot.apply(&self.client, OrderRequest::Submit, body).await;
 
         // IOC/FOK may already be cancelled when PostOrder returns, even
@@ -4288,6 +4316,7 @@ impl SandboxOrderClient {
         self.admit_replacement(target, revised, reduction, funding, at)?;
         // The reply can be lost after the mutation. Recovery reads both retained
         // identities and never repeats this RPC.
+        self.check_dispatch_day(now())?;
         let reply = slot.apply(&self.client, OrderRequest::Replace, body).await;
 
         match self.reconcile_replacement().await {
@@ -8500,6 +8529,81 @@ pub(crate) mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn production_dispatch_requires_command_preparation_and_final_check_on_profile_day() {
+        use crate::production_risk::{AdmissionDenied, ProductionAdmissionRisk};
+
+        let (profile, _, midnight) = crate::production_risk::tests::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cash.journal");
+        let (mut verified, terms) = crate::orders::tests::fixture();
+        drop(OrderJournal::create_scoped(&path, "account", Some(terms.instrument)).unwrap());
+        let owner = SandboxOrderClient::reopen_production(
+            &path,
+            "account",
+            "fixture".into(),
+            10,
+            terms.instrument,
+            Some(ProductionAdmissionRisk {
+                profile,
+                max_working_orders: 1,
+                max_working_orders_per_instrument: 1,
+                allow_order_lists: false,
+                allow_mixed_cash_lists: false,
+                allow_immediate_limits: false,
+                exposure: None,
+            }),
+        )
+        .unwrap();
+        let start = midnight.as_u64();
+        let end = start + 86_400_000_000_000;
+        let age = 10;
+
+        for (command, prepared, checked, allowed) in [
+            (Some(start), start, start, true),
+            (Some(end - 2), end - 1, end - 1, true),
+            (None, start, start, false),
+            (Some(start - 1), start, start, false),
+            (Some(start - 1), start - 1, start, false),
+            (Some(start), start - 1, start, false),
+            (Some(end - 2), end - 1, end, false),
+        ] {
+            verified.observed_at = prepared.into();
+            let order = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("client"),
+                &verified,
+                &terms,
+                OrderSide::Buy,
+                crate::orders::OrderInstruction::LimitDay,
+                20.into(),
+                Some(100.into()),
+                prepared.into(),
+                age,
+            )
+            .unwrap();
+            let slot = DispatchSlot {
+                slot: owner.client.reserve_order().await,
+                command: command.map(|at| (at.into(), age)),
+                bond_sale: None,
+            };
+            let result = slot.verify(&owner, &order, checked.into());
+            if allowed {
+                result.unwrap();
+            } else {
+                assert!(
+                    result.err().is_some_and(|e| e.is::<AdmissionDenied>()),
+                    "{command:?} {prepared} {checked}"
+                );
+            }
+        }
+        owner.check_dispatch_day((end - 1).into()).unwrap();
+        let expired = owner.check_dispatch_day(end.into()).unwrap_err();
+        assert!(!expired.is::<AdmissionDenied>());
+        assert!(owner.journal().requests().is_empty());
     }
 
     #[tokio::test]
