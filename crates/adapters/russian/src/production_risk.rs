@@ -6,7 +6,9 @@ use std::{borrow::Cow, collections::HashMap, fmt::Display};
 
 use anyhow::Context;
 pub use derivatives::ProductionDerivativeRisk;
-pub(crate) use derivatives::{DerivativeAdmission, DerivativeFunding, verify_option_charge};
+pub(crate) use derivatives::{
+    DayGroup, DerivativeAdmission, DerivativeFunding, verify_option_charge,
+};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::OrderSide,
@@ -51,6 +53,7 @@ pub struct ProductionCashRisk {
     pub day_start_secs: u64,
     pub opening_equity_rub_nanos: i128,
     pub max_daily_loss_rub_nanos: i128,
+    #[serde(serialize_with = "crate::history_recovery::serialize_sorted_map")]
     pub limits: HashMap<InstrumentId, CashPositionLimits>,
 }
 

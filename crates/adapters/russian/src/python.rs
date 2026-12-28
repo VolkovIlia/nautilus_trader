@@ -5835,6 +5835,27 @@ pub(crate) fn check_cancellation_policy(
     let invalid = serde_json::to_string(&foreign).unwrap();
     assert!(observer.with_derivative_cancellation(&invalid).is_err());
     assert!(observer.with_derivative_cancellation("{}").is_err());
+    for count in [2, 128] {
+        let group = observer
+            .with_derivative_day_orders(&profile, count)
+            .unwrap();
+        assert_eq!(
+            group.authorized_strategy_id(),
+            Some(risk.profile.strategy_id)
+        );
+        assert!(group.with_derivative_cycles(&profile, 3).is_err());
+        assert!(group.with_derivative_day_orders(&profile, 4).is_err());
+    }
+
+    for count in [0, 1, 129] {
+        assert!(
+            observer
+                .with_derivative_day_orders(&profile, count)
+                .is_err()
+        );
+    }
+    assert!(observer.with_derivative_day_orders(&invalid, 3).is_err());
+    assert!(policy.with_derivative_day_orders(&profile, 3).is_err());
     let cycles = observer.with_derivative_cycles(&profile, 2).unwrap();
     assert_eq!(
         cycles.authorized_strategy_id(),
@@ -6155,7 +6176,8 @@ impl PyTBankProductionExecutionClientConfig {
             Some((
                 ContractPolicy::OpeningPurchase
                 | ContractPolicy::LongOnly
-                | ContractPolicy::Cycles(_),
+                | ContractPolicy::Cycles(_)
+                | ContractPolicy::DayGroup(_),
                 risk,
             )) => Some(risk.profile.strategy_id),
             _ => self.risk.as_ref().map(|profile| profile.strategy_id),
@@ -6591,6 +6613,17 @@ impl PyTBankProductionExecutionClientConfig {
     /// can be reduced. Rebooting does not renew the opening permission.
     fn with_derivative_long_only(&self, risk_profile_json: &str) -> PyResult<Self> {
         self.with_contract_policy(ContractPolicy::LongOnly, risk_profile_json)
+    }
+
+    /// Permit 2 to 128 independent DAY purchases under one immutable risk profile.
+    /// Start with the anchor. All prior orders must remain accepted and unfilled.
+    /// Cancellation is allowed. Restarting does not renew the order count.
+    fn with_derivative_day_orders(
+        &self,
+        risk_profile_json: &str,
+        max_orders: u32,
+    ) -> PyResult<Self> {
+        self.with_contract_policy(ContractPolicy::DayGroup(max_orders), risk_profile_json)
     }
 
     /// Permit repeated DAY or IOC purchases only after confirmed flat settlement.

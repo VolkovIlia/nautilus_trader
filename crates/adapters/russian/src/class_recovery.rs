@@ -730,8 +730,18 @@ impl ClassScope {
 
     pub(crate) fn select(&self, id: InstrumentId) -> anyhow::Result<Self> {
         let mut selected = self.clone();
+
         if self.instrument() != id {
-            selected.verified = self.listing(id)?.clone();
+            let index = self
+                .listings
+                .iter()
+                .position(|row| row.manifest.mapping.instrument == id)
+                .context("instrument outside sandbox execution scope")?;
+            // Refresh uses the selected listing first and then its peers.
+            // Keep the original account scope unchanged for other commands.
+            let listings = Arc::make_mut(&mut selected.listings);
+            listings.swap(0, index);
+            selected.verified = listings[0].clone();
             if !self.multiple_contracts() {
                 selected.asset_wallet = Some(crate::accounts::delivery_asset(&selected.verified)?);
             }

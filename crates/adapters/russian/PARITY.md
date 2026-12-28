@@ -5672,6 +5672,26 @@ and cancellation of the local DAY order under its original limits.
 Reopening the same journal cannot authorize another purchase, including
 after a rejection or cancellation.
 
+For a group of live DAY purchases, use
+`config.with_derivative_day_orders(risk, max_orders)?` in Rust or
+`config.with_derivative_day_orders(risk_profile_json, max_orders)` in Python.
+This opt-in policy can send real orders. Choose a limit from 2 through 128.
+Use a reconciled flat opening and submit one standalone DAY limit at a
+time. Start with the journal anchor. Wait for acceptance and account
+reconciliation before the next submission. Subsequent orders may repeat
+a contract or select another future or option covered by the same limits.
+
+The first durable submission records the full profile and order count.
+Keep the original journal, trader, strategy and cache on restart. The
+client checks every prior order against the broker and native cache.
+All must still be accepted, unfilled and free of cancellation requests.
+The limit counts submitted purchases and cannot be increased on restart.
+A fill, rejection or cancellation ends further purchases in the group.
+Cancellation and recovery remain available. This policy excludes sales,
+replacements, order lists, local trigger releases and IOC orders.
+Model tests cover recovery and admission. Live broker acceptance of
+concurrent DAY orders remains unverified.
+
 The production journal can retain a first standalone DAY or IOC purchase
 of its anchor future or option. Replay requires the original native
 receipt, matching listing and order terms, an explicit risk profile and

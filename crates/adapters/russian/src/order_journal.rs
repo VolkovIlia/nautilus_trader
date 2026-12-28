@@ -1963,6 +1963,57 @@ impl OrderJournal {
 
     // A live reprice must own the single outstanding admission. A new
     // observer preview must instead pass check_preview_identity.
+    pub(crate) fn day_group(&self) -> Option<&crate::production_risk::DayGroup> {
+        self.entries
+            .values()
+            .find(|row| row.sequence == 0)?
+            .admission
+            .as_deref()?
+            .day_group
+            .as_deref()
+    }
+
+    pub(crate) fn verify_day_group(
+        &self,
+        trader: TraderId,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        max_orders: u32,
+    ) -> anyhow::Result<()> {
+        let group = self
+            .day_group()
+            .context("missing original DAY purchase policy")?;
+        anyhow::ensure!(
+            group.max_orders == max_orders
+                && &group.risk == risk
+                && self.entries.len() <= max_orders as usize
+                && self.production_scope.len() == risk.profile.limits.len()
+                && self
+                    .production_scope
+                    .iter()
+                    .all(|id| risk.profile.limits.contains_key(id)),
+            "DAY purchase policy or scope changed"
+        );
+
+        for request in self.production_contract_requests()? {
+            let entry = &self.entries[&request];
+            let order = &entry.order;
+            anyhow::ensure!(
+                order.side() == OrderSide::Buy
+                    && order.instruction() == OrderInstruction::LimitDay
+                    && order
+                        .direct_submission()
+                        .is_some_and(|event| event.trader_id == trader),
+                "DAY group owner or instruction changed"
+            );
+            entry
+                .admission
+                .as_deref()
+                .context("missing DAY admission")?
+                .verify_profile(order, risk)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_contract_command(
         &self,
         client: ClientId,
@@ -1982,13 +2033,19 @@ impl OrderJournal {
                 crate::class_recovery::clock(),
             )?
         };
+        let additional = self.day_group().is_some();
         let opening = self
             .rest_spot_baseline()
             .context("missing contract opening")?;
         anyhow::ensure!(
-            self.production_instrument == Some(cmd.instrument_id)
-                && self.production_scope.len() == 1
-                && (!closing || !self.entries.is_empty())
+            (if additional {
+                !closing
+                    && self.production_scope.contains(&cmd.instrument_id)
+                    && instruction == OrderInstruction::LimitDay
+            } else {
+                self.production_instrument == Some(cmd.instrument_id)
+                    && self.production_scope.len() == 1
+            }) && (!closing || !self.entries.is_empty())
                 && opening.positions.is_empty()
                 && opening.contract_postings.is_some()
                 && opening.transfers.is_some()
@@ -1996,7 +2053,9 @@ impl OrderJournal {
             "expected flat production contract opening"
         );
 
-        if !closing && !self.entries.is_empty() {
+        if additional {
+            self.working_day_orders(cmd)?;
+        } else if !closing && !self.entries.is_empty() {
             self.check_flat_purchase(cmd)?;
         }
         let writer = self
@@ -5446,6 +5505,10 @@ impl OrderJournal {
         max_entries: u32,
     ) -> anyhow::Result<bool> {
         anyhow::ensure!(
+            self.day_group().is_none(),
+            "DAY purchase group cannot become a cycle"
+        );
+        anyhow::ensure!(
             self.purchase_count() <= max_entries as usize,
             "contract entry limit exceeded"
         );
@@ -5790,6 +5853,27 @@ impl OrderJournal {
                 && order.side() == OrderSide::Buy,
             "purchase outside production contract scope"
         );
+
+        if let Some(group) = &admission.day_group {
+            crate::production_risk::DayGroup::check_limit(group.max_orders)?;
+            anyhow::ensure!(
+                self.entries.is_empty()
+                    && self.production_scope.len() == 1
+                    && order.instruction() == OrderInstruction::LimitDay
+                    && admission.reopening().is_none()
+                    && group.risk.profile.limits.contains_key(&order.instrument()),
+                "invalid first DAY admission"
+            );
+            admission.verify_profile(order, &group.risk)?;
+        }
+
+        if let Some(group) = self.day_group() {
+            anyhow::ensure!(
+                self.entries.len() < group.max_orders as usize && admission.reopening().is_none(),
+                "DAY purchase limit reached"
+            );
+            admission.verify_profile(order, &group.risk)?;
+        }
         let multiplier = self
             .writer
             .lock()
@@ -5933,10 +6017,11 @@ impl OrderJournal {
         funding: crate::production_risk::DerivativeFunding,
         end: UnixNanos,
         multiplier: Option<rust_decimal::Decimal>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<DerivativeAdmission> {
         let proof = DerivativeAdmission::new(risk, order, funding, end)?;
         self.verify_derivative_exposure(None, order, &self.pending(), &proof)?;
-        self.verify_day_purchase(order, &proof, multiplier)
+        self.verify_day_purchase(order, &proof, multiplier)?;
+        Ok(proof)
     }
 
     pub(crate) fn price_working_day(
@@ -5946,6 +6031,12 @@ impl OrderJournal {
         quote: &crate::provider::DerivativeOrderPreview,
         balance: AccountBalance,
     ) -> anyhow::Result<crate::production_risk::DerivativeFunding> {
+        if let Some(group) = self.day_group() {
+            anyhow::ensure!(
+                &group.risk == risk && requests.len() < group.max_orders as usize,
+                "DAY limit reached or risk policy changed"
+            );
+        }
         self.verify_day_wallet(requests, balance)?;
         self.verify_working_limits(requests)?;
         let mut prior = None;
@@ -5982,8 +6073,18 @@ impl OrderJournal {
     ) -> anyhow::Result<(Vec<UUID4>, HashMap<InstrumentId, i64>)> {
         self.check_preview_identity(cmd, None)?;
         anyhow::ensure!(
+            self.contract_queue_resolved(false)?,
+            "unresolved DAY command"
+        );
+        self.working_day_orders(cmd)
+    }
+
+    pub(crate) fn working_day_orders(
+        &self,
+        cmd: &SubmitOrder,
+    ) -> anyhow::Result<(Vec<UUID4>, HashMap<InstrumentId, i64>)> {
+        anyhow::ensure!(
             self.production_scope().contains(&cmd.instrument_id)
-                && self.contract_queue_resolved(false)?
                 && cmd.order_init.order_side == OrderSide::Buy
                 && cmd.ts_init >= cmd.order_init.ts_init
                 && cmd.ts_init >= cmd.order_init.ts_event
@@ -6868,8 +6969,12 @@ impl OrderJournal {
 
                 if let Record::DerivativeSubmit { admission, .. } = record {
                     anyhow::ensure!(
-                        self.production_instrument.is_some() || admission.reopening().is_none(),
-                        "unexpected sandbox reopening"
+                        (self.production_instrument.is_some() || admission.reopening().is_none())
+                            && (admission.day_group.is_none()
+                                || self.production_instrument.is_some()
+                                    && order.reduction.is_none())
+                            && (self.day_group().is_none() || order.reduction.is_none()),
+                        "invalid contract group or reopening"
                     );
                     admission.verify(order, None)?;
                     self.verify_derivative_exposure(None, order, &self.pending(), admission)?;
@@ -7891,6 +7996,10 @@ impl OrderJournal {
             }
             Record::DerivativeSubmit { order, admission } => {
                 if self.production_instrument.is_some() {
+                    if let Some(group) = &admission.day_group {
+                        self.production_scope
+                            .extend(group.risk.profile.limits.keys().copied());
+                    }
                     self.local_contracts.record(&order);
                 }
                 self.install_submission(order, Some(admission));
@@ -8674,28 +8783,42 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn production_derivative_group_binds_day_policy_across_restart(
+        #[values(false, true)] option_first: bool,
+        #[values(5, 10)] lot_size: u32,
+    ) {
+        verify_contract_group_purchases(option_first, lot_size, None, true);
+    }
+
+    #[rstest::rstest]
     fn production_derivative_group_replays_day_purchases(
         #[values(false, true)] option_first: bool,
     ) {
-        verify_contract_group_purchases(option_first, 10, None);
+        verify_contract_group_purchases(option_first, 10, None, false);
     }
 
     #[rstest::rstest]
     fn production_derivative_group_recovers_executions(#[values(false, true)] option_first: bool) {
-        verify_contract_group_purchases(option_first, 5, None);
+        verify_contract_group_purchases(option_first, 5, None, false);
     }
 
     #[cfg(feature = "production-node")]
     #[rstest::rstest]
     #[ignore = "requires an empty, isolated PostgreSQL database named nautilus_moex_test"]
     fn production_derivative_group_postgres_restart() {
-        verify_contract_group_purchases(false, 5, Some(crate::class_execution::postgres::restart));
+        verify_contract_group_purchases(
+            false,
+            5,
+            Some(crate::class_execution::postgres::restart),
+            false,
+        );
     }
 
     fn verify_contract_group_purchases(
         option_first: bool,
         lot_size: u32,
         snapshot: Option<crate::history_recovery::tests::GroupSnapshot>,
+        bounded: bool,
     ) {
         use nautilus_model::{
             enums::OrderType,
@@ -8765,9 +8888,20 @@ mod tests {
             amount_nanos: history.cash_nanos,
         }]);
         journal.retain_rest_spot_baseline(history.clone()).unwrap();
-        journal
-            .extend_production_scope(&versions.iter().map(|terms| terms.instrument).collect())
-            .unwrap();
+        if !bounded {
+            journal
+                .extend_production_scope(&versions.iter().map(|terms| terms.instrument).collect())
+                .unwrap();
+        }
+        let configured = crate::class_recovery::ClassScope {
+            verified: listings[0].clone(),
+            book: std::sync::Arc::new(TermsBook::new(versions.clone()).unwrap()),
+            listings: listings.clone().into(),
+            max_short_lots: None,
+            asset_wallet: None,
+            max_age_ns: 1_000,
+            max_pages: 1,
+        };
         let mut cache = Cache::default();
         profile.opening_equity_rub_nanos = history.cash_nanos;
         profile.max_daily_loss_rub_nanos = 1_000_000_000;
@@ -8956,6 +9090,123 @@ mod tests {
                 assert!(journal.working_day_preview(&changed).is_err());
                 assert_eq!(std::fs::read(&path).unwrap(), saved);
             }
+            let policy_proof = if bounded {
+                use crate::execution::{SandboxOrderClient, SubmissionRisk};
+                let copy = dir.path().join("policy.jsonl");
+                std::fs::copy(&path, &copy).unwrap();
+                let mut owner = SandboxOrderClient::reopen_production(
+                    &copy,
+                    "account",
+                    "fixture".into(),
+                    1,
+                    versions[0].instrument,
+                    None,
+                )
+                .unwrap();
+
+                if index > 0 {
+                    assert!(
+                        owner
+                            .enable_day_group(risk.clone(), cmd.trader_id, &configured, 4)
+                            .is_err()
+                    );
+                    let mut changed = risk.clone();
+                    changed
+                        .profile
+                        .limits
+                        .get_mut(&versions[1].instrument)
+                        .unwrap()
+                        .max_position_units += 10;
+                    assert!(
+                        owner
+                            .enable_day_group(changed, cmd.trader_id, &configured, 3)
+                            .is_err()
+                    );
+                    assert!(
+                        owner
+                            .enable_day_group(
+                                risk.clone(),
+                                TraderId::from("OTHER-001"),
+                                &configured,
+                                3
+                            )
+                            .is_err()
+                    );
+                }
+                owner
+                    .enable_day_group(risk.clone(), cmd.trader_id, &configured, 3)
+                    .unwrap();
+                assert_eq!(owner.allows_day_addition(), index > 0);
+                assert!(!owner.allows_contract_reopening());
+                let selected = configured.select(cmd.instrument_id).unwrap();
+                assert_eq!(
+                    selected.instruments()[0].manifest.mapping.instrument,
+                    cmd.instrument_id
+                );
+                assert_ne!(
+                    selected.instruments()[1].manifest.mapping.instrument,
+                    cmd.instrument_id
+                );
+                assert_eq!(configured.instrument(), versions[0].instrument);
+                let local = owner.journal();
+                assert!(local.check_contract_command(client, &cmd, item).is_err());
+                local.retain_admission(&cache, client, &cmd, item).unwrap();
+                local.check_contract_command(client, &cmd, item).unwrap();
+                let mut altered = cmd.clone();
+                altered.order_init.price = Some(Price::from("1.26"));
+                assert!(
+                    local
+                        .check_contract_command(client, &altered, item)
+                        .is_err()
+                );
+                assert!(local.production_contract_requests().is_err());
+                let evidence = if index == 0 {
+                    SubmissionRisk::opening_purchase(
+                        &risk,
+                        &history,
+                        item,
+                        &order,
+                        &quotes[index],
+                        history.cash_nanos,
+                        rub(10_000),
+                    )
+                    .unwrap()
+                } else {
+                    let (requests, _) = local.working_day_orders(&cmd).unwrap();
+                    let locked = 2501 * (n - 1);
+                    let wallet =
+                        AccountBalance::new_checked(rub(10_000), rub(locked), rub(10_000 - locked))
+                            .unwrap();
+                    let priced = local
+                        .price_working_day(&requests, &risk, &quotes[index], wallet)
+                        .unwrap();
+                    let proof = local
+                        .verify_day_preview(
+                            &order,
+                            &risk,
+                            priced,
+                            now,
+                            item.manifest.expected_underlying_units,
+                        )
+                        .unwrap();
+                    let mut closed = quotes[index];
+                    closed.exchange_limit_orders = false;
+                    assert!(
+                        SubmissionRisk::working_purchase(&order, &closed, proof.clone()).is_err()
+                    );
+                    SubmissionRisk::working_purchase(&order, &quotes[index], proof).unwrap()
+                };
+                let SubmissionRisk::PricedContract(priced) = evidence else {
+                    panic!("expected priced DAY contract");
+                };
+                Some(
+                    owner
+                        .recheck_priced_contract(*priced, &order, Some((now, 100)), now, 100)
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
             journal
                 .retain_admission(&cache, client, &cmd, item)
                 .unwrap();
@@ -9092,7 +9343,10 @@ mod tests {
                 assert_eq!(std::fs::read(&path).unwrap(), before);
             }
             journal
-                .admit_derivative(order.clone(), proof(&risk, funding))
+                .admit_derivative(
+                    order.clone(),
+                    policy_proof.unwrap_or_else(|| proof(&risk, funding)),
+                )
                 .unwrap();
             assert!(routing.active());
             assert!(routing.has_day(versions[0].instrument));
@@ -9132,6 +9386,25 @@ mod tests {
                     .verify_day_wallet(&ids[..index], balance(10_000, 2501 * n))
                     .is_err()
             );
+
+            if bounded {
+                let copy = dir.path().join("resumed.jsonl");
+                std::fs::copy(&path, &copy).unwrap();
+                let mut resumed = crate::execution::SandboxOrderClient::reopen_production(
+                    &copy,
+                    "account",
+                    "fixture".into(),
+                    1,
+                    versions[0].instrument,
+                    None,
+                )
+                .unwrap();
+                resumed
+                    .enable_day_group(risk.clone(), cmd.trader_id, &configured, 3)
+                    .unwrap();
+                assert_eq!(resumed.allows_day_addition(), index < 2);
+                assert_eq!(resumed.journal().production_scope().len(), 2);
+            }
             rows.push((id, row));
         }
         let scope = crate::class_recovery::ClassScope {

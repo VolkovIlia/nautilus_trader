@@ -28,7 +28,7 @@ fn verify_contract_group(
     anyhow::ensure!(
         listed.len() == active.len()
             && listed.len() == reserve.requests.len()
-            && requests == journal.production_contract_requests()?,
+            && requests == journal.ordered_contracts()?,
         "incomplete DAY purchase inventory"
     );
     let mut remaining = reserve.requests.clone();

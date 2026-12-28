@@ -577,6 +577,24 @@ impl ClassExecutionClient {
         Ok(self)
     }
 
+    pub(crate) fn with_contract_day_group(
+        mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+        max_orders: u32,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.observes_production_derivative() && self.submission_disabled(),
+            "expected production contract observer"
+        );
+        let profile = risk.profile.clone();
+        self.owner()?
+            .try_lock()?
+            .enable_day_group(risk, self.trader, &self.scope, max_orders)?;
+        self.derivative_cancel_profile = Some(profile);
+        self.derivative_mode = DerivativeMode::Day;
+        Ok(self)
+    }
+
     pub(crate) fn with_contract_cycles(
         mut self,
         risk: crate::production_risk::ProductionDerivativeRisk,
@@ -1815,19 +1833,29 @@ pub(super) struct ContractPricing {
     pub(super) cut: ClassCut,
 }
 
-// A stopped-node preview can inspect active purchases. It must not
-// recover, admit or dispatch anything through the journal writer.
-async fn preview_working_day(
+// Preview and dispatch share broker checks. Only the live client may
+// present a retained receipt and receive a dispatchable price.
+async fn price_working_day(
     scope: &mut ClassScope,
     owner: &SandboxOrderClient,
     batch: &DerivativeBatch<'_>,
     risk: &crate::production_risk::ProductionDerivativeRisk,
+    admitted: Option<ClientId>,
 ) -> anyhow::Result<ContractPricing> {
     let cmd = batch
         .standalone_command()
         .context("expected one additional DAY purchase")?;
     let journal = owner.journal();
-    let (requests, mut units) = journal.working_day_preview(cmd)?;
+    let (requests, mut units) = if let Some(client) = admitted {
+        anyhow::ensure!(
+            owner.allows_day_addition(),
+            "additional DAY purchase disabled"
+        );
+        journal.check_contract_command(client, cmd, &scope.verified)?;
+        journal.working_day_orders(cmd)?
+    } else {
+        journal.working_day_preview(cmd)?
+    };
     let history = journal
         .rest_spot_baseline()
         .context("missing working DAY opening")?;
@@ -1924,16 +1952,24 @@ async fn preview_working_day(
     );
     let mut order = orders.into_iter().next().context("missing DAY order")?;
     order.initial_submission_event(cmd, quote.account_id, None, end);
-    journal.verify_day_preview(
+    let admission = journal.verify_day_preview(
         &order,
         risk,
         funding,
         end,
         scope.listing(id)?.manifest.expected_underlying_units,
     )?;
+    let priced = if let Some(client) = admitted {
+        journal.check_contract_command(client, cmd, &scope.verified)?;
+        let evidence =
+            crate::execution::SubmissionRisk::working_purchase(&order, &quote, admission)?;
+        Some((order, evidence))
+    } else {
+        None
+    };
     Ok(ContractPricing {
         previews: vec![quote],
-        priced: None,
+        priced,
         cut,
     })
 }
@@ -1968,13 +2004,13 @@ pub(super) async fn price_contracts(
 
     let journal = owner.journal();
 
-    if admitted.is_none()
+    if (admitted.is_none() || owner.allows_day_addition())
         && batch.instruction() == OrderInstruction::LimitDay
         && !journal.pending().is_empty()
     {
         return tokio::time::timeout(
             Duration::from_nanos(scope.max_age_ns),
-            Box::pin(preview_working_day(scope, owner, batch, risk)),
+            Box::pin(price_working_day(scope, owner, batch, risk, admitted)),
         )
         .await
         .context("working DAY preview timed out")?;

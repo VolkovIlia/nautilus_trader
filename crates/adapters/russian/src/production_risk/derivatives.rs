@@ -28,6 +28,7 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct ProductionDerivativeRisk {
     pub profile: ProductionCashRisk,
+    #[serde(serialize_with = "crate::history_recovery::serialize_sorted_map")]
     pub max_short_units: HashMap<InstrumentId, i64>,
     pub max_batch_debit_rub_nanos: i128,
     pub min_free_rub_nanos: i128,
@@ -590,7 +591,27 @@ pub(crate) struct DerivativeAdmission {
     reduction: Option<Box<ReductionQuote>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reopening: Option<Box<ContractReopening>>,
+    // The first admission pins the full group before any broker mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) day_group: Option<Box<DayGroup>>,
     funding: DerivativeFunding,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DayGroup {
+    pub(crate) risk: ProductionDerivativeRisk,
+    pub(crate) max_orders: u32,
+}
+
+impl DayGroup {
+    pub(crate) fn check_limit(limit: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (2..=crate::automatic_recovery::MAX_PENDING_ORDERS).contains(&(limit as usize)),
+            "invalid DAY purchase count"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -700,6 +721,7 @@ impl DerivativeAdmission {
             risk,
             reduction: None,
             reopening: None,
+            day_group: None,
             funding,
         };
         admission.verify(order, replacement)?;
@@ -1184,6 +1206,16 @@ impl DerivativeAdmission {
         order: &PreparedOrder,
         replacement: Option<(UUID4, &PreparedOrder)>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.day_group.is_none()
+                || (replacement.is_none()
+                    && self.reopening.is_none()
+                    && self.reduction.is_none()
+                    && order.direct_submission().is_some()
+                    && order.side() == OrderSide::Buy
+                    && order.instruction() == OrderInstruction::LimitDay),
+            "invalid DAY group authority"
+        );
         let risk = &self.risk;
         let profile = &risk.profile;
         let id = order.instrument();

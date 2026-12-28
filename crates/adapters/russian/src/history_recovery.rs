@@ -375,7 +375,7 @@ pub struct ReconciledSpotHistory {
     pub transfers: Option<Vec<CashTransferPosting>>,
 }
 
-fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::Serializer>(
+pub(crate) fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::Serializer>(
     map: &HashMap<K, V>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {

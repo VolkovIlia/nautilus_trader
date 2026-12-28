@@ -1034,7 +1034,9 @@ impl ClassExecutionClient {
                         .derivative_cancel_profile
                         .as_ref()
                         .is_some_and(|profile| profile.strategy_id == cmd.strategy_id)
-                    && self.scope.instrument() == cmd.instrument_id
+                    && (self.scope.instrument() == cmd.instrument_id
+                        || self.derivative_mode == DerivativeMode::Day
+                            && self.local_contracts.active())
                     && matches!(mode, DerivativeMode::Day | DerivativeMode::Ioc),
                 "expected one production contract order"
             );
@@ -1049,11 +1051,15 @@ impl ClassExecutionClient {
             } else {
                 if self.local_contracts.active() {
                     let owner = self.owner()?.try_lock()?;
-                    anyhow::ensure!(
-                        owner.allows_contract_reopening(),
-                        "contract entry limit reached"
-                    );
-                    owner.journal().check_flat_contract_preview(cmd)?;
+                    if owner.allows_day_addition() {
+                        owner.journal().working_day_preview(cmd)?;
+                    } else {
+                        anyhow::ensure!(
+                            owner.allows_contract_reopening(),
+                            "contract entry limit reached"
+                        );
+                        owner.journal().check_flat_contract_preview(cmd)?;
+                    }
                 }
                 check_waiting(&cache, self.id, cmd)?;
                 crate::provider::DerivativeBatch::purchase(cmd, self.scope.instruments())?;
@@ -1557,7 +1563,7 @@ impl Batch {
                 !self.list
                     && release_id.is_none()
                     && entry.is_none()
-                    && snapshot.peers.is_empty()
+                    && (snapshot.peers.is_empty() || owner.allows_day_addition())
                     && owner.account_id()? == self.account
                     && cmd.ts_init == self.command_at,
                 "unexpected contract order scope"
@@ -1593,6 +1599,19 @@ impl Batch {
             let (order, evidence) = pricing.priced.context("contract order unavailable")?;
             snapshot.verify(&pricing.cut)?;
             verify_other_inventory(&self.scope, &pricing.cut, &snapshot.other)?;
+
+            if owner.allows_day_addition() {
+                verify_class_peers(
+                    owner.journal(),
+                    cmd.trader_id,
+                    &order,
+                    &snapshot.peers,
+                    &[],
+                    (&pricing.cut.orders, &pricing.cut.facts),
+                    snapshot.units,
+                    Some(&self.scope),
+                )?;
+            }
             let slot = owner
                 .reserve_dispatch(
                     &order,

@@ -277,6 +277,33 @@ impl SubmissionRisk<'static> {
         priced.admission.bind_reopening(prior, history)
     }
 
+    pub(crate) fn working_purchase(
+        order: &PreparedOrder,
+        quote: &crate::provider::DerivativeOrderPreview,
+        admission: DerivativeAdmission,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            quote.exchange_limit_orders
+                && quote.observed_at <= order.prepared_at()
+                && order.instruction() == crate::orders::OrderInstruction::LimitDay
+                && order.instrument() == quote.instrument_id
+                && order.lots() == quote.lots
+                && order.side() == OrderSide::Buy
+                && order.reduction.is_none()
+                && order
+                    .direct_submission()
+                    .is_some_and(|event| event.account_id == quote.account_id
+                        && event.causation_id.is_some()),
+            "expected verified working DAY purchase"
+        );
+        admission.verify(order, None)?;
+        Ok(Self::PricedContract(Box::new(PricedContract {
+            order: order.clone(),
+            admission,
+            quote_at: quote.observed_at,
+        })))
+    }
+
     pub(crate) fn opening_purchase(
         profile: &crate::production_risk::ProductionDerivativeRisk,
         opening: &crate::history_recovery::ReconciledSpotHistory,
@@ -3262,6 +3289,16 @@ impl SandboxOrderClient {
         })
     }
 
+    pub(crate) fn allows_day_addition(&self) -> bool {
+        self.environment() == Environment::Production
+            && self.derivative_mode == crate::execution_client::DerivativeMode::Day
+            && self.journal.day_group().is_some_and(|group| {
+                group.max_orders == self.contract_entry_limit
+                    && self.derivative_risk.as_ref() == Some(&group.risk)
+                    && self.journal.purchase_count() < group.max_orders as usize
+            })
+    }
+
     pub(crate) fn allows_contract_reopening(&self) -> bool {
         self.contract_reductions
             && self.contract_entry_limit > 1
@@ -3295,7 +3332,12 @@ impl SandboxOrderClient {
                 && self.require_exchange_session
                 && self.class_terms.is_some()
                 && self.risk.is_none()
-                && self.journal.production_instrument() == Some(order.instrument())
+                && (self.journal.production_instrument() == Some(order.instrument())
+                    || self.allows_day_addition()
+                        && self
+                            .journal
+                            .production_scope()
+                            .contains(&order.instrument()))
                 && match order.side() {
                     OrderSide::Sell =>
                         self.contract_reductions
@@ -3306,6 +3348,9 @@ impl SandboxOrderClient {
                         order.reduction.is_none()
                             && if self.journal.requests().is_empty() {
                                 self.contract_cancellation.is_none()
+                                    && priced.admission.reopening().is_none()
+                            } else if self.allows_day_addition() {
+                                self.contract_cancellation.is_some()
                                     && priced.admission.reopening().is_none()
                             } else {
                                 self.allows_contract_reopening()
@@ -3318,7 +3363,17 @@ impl SandboxOrderClient {
             .derivative_risk
             .as_ref()
             .context(AdmissionDenied::Risk)?;
-        priced.recheck(profile, order, at, max_age_ns)
+        let mut proof = priced.recheck(profile, order, at, max_age_ns)?;
+        if self.derivative_mode == DerivativeMode::Day
+            && self.contract_entry_limit > 1
+            && self.journal.requests().is_empty()
+        {
+            proof.day_group = Some(Box::new(crate::production_risk::DayGroup {
+                risk: profile.clone(),
+                max_orders: self.contract_entry_limit,
+            }));
+        }
+        Ok(proof)
     }
 
     // The callback may dispatch a native Submitted event only after durable
@@ -4093,6 +4148,29 @@ impl SandboxOrderClient {
             observations.push(self.recover(*last).await?);
         }
         Ok(observations)
+    }
+
+    pub(crate) fn enable_day_group(
+        &mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+        trader: TraderId,
+        scope: &crate::class_recovery::ClassScope,
+        max_orders: u32,
+    ) -> anyhow::Result<()> {
+        crate::production_risk::DayGroup::check_limit(max_orders)?;
+        let book = Arc::clone(&scope.book);
+        if self.journal.requests().is_empty() {
+            self.enable_contract_purchase(risk, book)?;
+        } else {
+            self.journal.verify_day_group(trader, &risk, max_orders)?;
+            self.enable_contract_cancellation(risk.clone(), Arc::clone(&book), scope.max_age_ns)?;
+            self.derivative_risk = Some(risk);
+            self.require_exchange_session = true;
+            self.class_terms = Some(book);
+        }
+        self.derivative_mode = crate::execution_client::DerivativeMode::Day;
+        self.contract_entry_limit = max_orders;
+        Ok(())
     }
 
     pub(crate) fn enable_contract_long_only(

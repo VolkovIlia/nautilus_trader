@@ -664,8 +664,9 @@ impl ClassExecutionClient {
 
     fn submission_disabled(&self) -> bool {
         if self.observes_production_derivative() {
-            return self.derivative_mode != DerivativeMode::DayAndIoc
-                || self.local_contracts.active() && !self.contract_reductions;
+            return self.derivative_mode != DerivativeMode::Day
+                && (self.derivative_mode != DerivativeMode::DayAndIoc
+                    || self.local_contracts.active() && !self.contract_reductions);
         }
         self.derivative_recovery
             || self.scope.multiple_contracts()
@@ -4159,7 +4160,23 @@ fn verify_class_peers(
         let request = journal
             .request_for_client(id)
             .context("class peer not retained")?;
-        journal.verify_class_peer(request)?;
+
+        if journal.is_production_contract(request) {
+            anyhow::ensure!(
+                journal.day_group().is_some()
+                    && peer.status() == OrderStatus::Accepted
+                    && peer.filled_qty().is_zero()
+                    && peer.trader_id() == trader
+                    && !peer.has_pending_cancel_command()
+                    && queued.is_empty()
+                    && facts.is_empty()
+                    && delivery_scope.is_some_and(ClassScope::is_derivative),
+                "expected stable production DAY peer"
+            );
+            journal.verify_working_limits(&[request])?;
+        } else {
+            journal.verify_class_peer(request)?;
+        }
         let report = reports
             .iter()
             .find(|row| row.order_status.is_open() && row.client_order_id == Some(id))
@@ -4168,7 +4185,10 @@ fn verify_class_peers(
             .order(request)
             .context("missing working class peer")?;
 
-        if let Some(scope) = delivery_scope.filter(|scope| scope.multiple_contracts()) {
+        if let Some(scope) = delivery_scope.filter(|scope| {
+            scope.is_derivative()
+                && (scope.multiple_contracts() || journal.is_production_contract(request))
+        }) {
             anyhow::ensure!(
                 prior.matches_listing(scope.listing(prior.instrument())?)
                     && prior.side() == OrderSide::Buy
@@ -9493,11 +9513,32 @@ pub(crate) mod tests {
                 .collect(),
         };
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let group = journal.day_group().map(|policy| {
+            let changed = config
+                .clone()
+                .with_derivative_day_orders(policy.risk.clone(), policy.max_orders + 1)
+                .unwrap();
+            assert!(
+                TBankProductionExecutionFactory
+                    .create(
+                        trader,
+                        "TBANK",
+                        changed.as_ref(),
+                        CacheView::new(cache.clone()),
+                        clock.clone(),
+                    )
+                    .is_err()
+            );
+            config
+                .clone()
+                .with_derivative_day_orders(policy.risk.clone(), policy.max_orders)
+                .unwrap()
+        });
         let adapter = TBankProductionExecutionFactory
             .create(
                 trader,
                 "TBANK",
-                &config,
+                group.as_deref().unwrap_or(&config),
                 CacheView::new(cache.clone()),
                 clock.clone(),
             )
@@ -9560,6 +9601,60 @@ pub(crate) mod tests {
                     cache.order(&row.client_order_id.unwrap()).unwrap().status(),
                     row.order_status
                 );
+            }
+
+            if journal.day_group().is_some()
+                && cut
+                    .orders
+                    .iter()
+                    .all(|row| row.order_status == OrderStatus::Accepted)
+            {
+                let item = &scope.verified;
+                let at = item.observed_at;
+                let next = PreparedOrder::prepare(
+                    journal.account(),
+                    UUID4::new(),
+                    ClientOrderId::from("NEXT-DAY"),
+                    item,
+                    scope.book.resolve(instrument, at, at).unwrap(),
+                    OrderSide::Buy,
+                    OrderInstruction::LimitDay,
+                    Decimal::from(item.manifest.mapping.lot_size),
+                    Some(Decimal::new(125, 2)),
+                    at,
+                    scope.max_age_ns,
+                )
+                .unwrap();
+                let mut peers: Vec<_> = cut
+                    .orders
+                    .iter()
+                    .map(|row| {
+                        cache
+                            .try_order_owned(&row.client_order_id.unwrap())
+                            .unwrap()
+                    })
+                    .collect();
+                peers.reverse();
+                let verify = |peers: &[OrderAny], reports: &[OrderStatusReport]| {
+                    verify_class_peers(
+                        journal,
+                        trader,
+                        &next,
+                        peers,
+                        &[],
+                        (reports, &cut.facts),
+                        Decimal::ZERO,
+                        Some(scope),
+                    )
+                };
+                verify(&peers, &cut.orders).unwrap();
+                assert!(verify(&peers[1..], &cut.orders).is_err());
+                let mut changed = cut.orders.clone();
+                changed[0].venue_order_id = VenueOrderId::from("wrong");
+                assert!(verify(&peers, &changed).is_err());
+                let mut duplicate = peers.clone();
+                duplicate[0] = duplicate[1].clone();
+                assert!(verify(&duplicate, &cut.orders).is_err());
             }
 
             if cut.orders.len() == 1 && report.order_status.is_open() {
