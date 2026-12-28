@@ -37,6 +37,7 @@ pub(crate) struct TradeReference {
     leg_ticks: HashMap<InstrumentId, Price>,
     start: UnixNanos,
     end: UnixNanos,
+    max_age: DurationNanos,
     last: Option<UnixNanos>,
     pending: Option<(UnixNanos, UnixNanos, Price)>,
 }
@@ -47,6 +48,7 @@ impl TradeReference {
         series: OptionSeriesId,
         legs: impl Iterator<Item = InstrumentId>,
         sources: &HashMap<InstrumentId, (InstrumentId, u64)>,
+        max_age: DurationNanos,
     ) -> anyhow::Result<Option<Self>> {
         let legs: Vec<_> = legs.collect();
         let Some(&(instrument_id, _)) = legs.iter().find_map(|id| sources.get(id)) else {
@@ -90,6 +92,7 @@ impl TradeReference {
             leg_ticks,
             start,
             end,
+            max_age,
             last: None,
             pending: None,
         }))
@@ -146,9 +149,7 @@ impl TradeReference {
     }
 
     fn fresh(&self, event: UnixNanos, now: UnixNanos) -> bool {
-        event <= now
-            && now < self.end
-            && now.saturating_duration_since(event) <= DurationNanos::from_secs(30)
+        event <= now && now < self.end && now.saturating_duration_since(event) <= self.max_age
     }
 
     pub(super) fn ready(&self, now: UnixNanos) -> bool {
@@ -172,6 +173,7 @@ mod tests {
             leg_ticks: HashMap::from([(id, Price::from("0.05"))]),
             start: 10.into(),
             end: 60_000_000_000_u64.into(),
+            max_age: DurationNanos::from_secs(30),
             last: None,
             pending: None,
         };
@@ -240,6 +242,7 @@ mod tests {
             leg_ticks: HashMap::new(),
             start: 1.into(),
             end: 100_000_000_000_u64.into(),
+            max_age: DurationNanos::from_secs(30),
             last: Some(1.into()),
             pending: None,
         };
@@ -277,6 +280,7 @@ mod tests {
             leg_ticks: HashMap::new(),
             start: 10.into(),
             end: 60_000_000_000_u64.into(),
+            max_age: DurationNanos::from_secs(30),
             last: None,
             pending: None,
         };

@@ -10,11 +10,6 @@ use nautilus_model::{
 use super::*;
 use crate::{market::MarketLastPrice, provider::DerivativeTradingWindow};
 
-pub(super) fn age_limit_ns(limit: Option<NonZeroU64>) -> u64 {
-    const MAX_AGE_NS: u64 = 30_000_000_000;
-    limit.map_or(MAX_AGE_NS, |age| age.get().min(MAX_AGE_NS))
-}
-
 struct ChainReference {
     mapping: MarketMapping,
     tick: Price,
@@ -106,7 +101,7 @@ impl ChainReference {
     fn valid_until(&self, event: UnixNanos, limit: Option<NonZeroU64>) -> UnixNanos {
         let cutoff = self.window.last_trade.min(self.window.expiry);
         event
-            .saturating_add(DurationNanos::new(age_limit_ns(limit)))
+            .saturating_add(nautilus_common::greeks::option_chain_max_age(limit))
             .min(cutoff.saturating_sub(DurationNanos::new(1)))
     }
 

@@ -173,6 +173,7 @@ impl From<LiveDataEngineConfig> for DataEngineConfig {
             external_clients: config.external_clients,
             option_chain_trade_sources: HashMap::new(),
             option_chain_trade_interval_ms: None,
+            option_chain_max_age_ns: None,
             debug: config.debug,
         }
     }

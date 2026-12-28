@@ -1186,6 +1186,7 @@ class GreeksCalculator:
             model.InstrumentId, tuple[model.InstrumentId, int]
         ]
         | None = None,
+        option_chain_max_age_ns: int | None = None,
     ) -> GreeksCalculator: ...
     def instrument_greeks(
         self,

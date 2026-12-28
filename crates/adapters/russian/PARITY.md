@@ -237,11 +237,13 @@ its underlying ID and exclusive last trading time in UNIX nanoseconds.
 
 ```python
 sources = provider.option_chain_trade_sources(option_ids)
+max_age_ns = 8_000_000_000
 
 engine_config = BacktestEngineConfig(
     data_engine=DataEngineConfig(
         option_chain_trade_sources=sources,
         option_chain_trade_interval_ms=15_000,
+        option_chain_max_age_ns=max_age_ns,
     ),
 )
 ```
@@ -254,6 +256,14 @@ Set `option_chain_trade_interval_ms` to a positive interval to sample the latest
 received trade on the virtual clock, starting one interval after the first trade.
 The example uses the online client's 15-second cadence. In Rust the optional
 interval takes a `NonZeroU32`. The snapshot interval remains independent.
+
+To reproduce a stricter live age limit, pass the same positive nanosecond
+value to `TBankDataClientConfig.max_book_age_ns` in live mode and
+`DataEngineConfig.option_chain_max_age_ns` for mapped replay. Both apply
+the smaller of the configured age and 30 seconds to the trade and each
+option quote. Age starts at exchange event time. The limit is inclusive.
+A sampling interval longer than the limit can leave gaps between samples.
+Rust uses `NonZeroU64` for the optional limit.
 
 The selected reference must satisfy the exchange tick grid, the intersection
 of contract windows and a 30-second age limit. A pending observation cannot
@@ -278,7 +288,12 @@ to underlying trades as well as option quotes in live mode. A reference poll
 for selecting strikes does not populate the trade cache.
 
 ```python
-calculator = GreeksCalculator(self.cache, self.clock, option_chain_trade_sources=sources)
+calculator = GreeksCalculator(
+    self.cache,
+    self.clock,
+    option_chain_trade_sources=sources,
+    option_chain_max_age_ns=max_age_ns,
+)
 greeks = calculator.instrument_greeks(
     option_id,
     flat_interest_rate=interest_rate,
@@ -287,6 +302,7 @@ greeks = calculator.instrument_greeks(
 ```
 
 Rust callers use `GreeksCalculator::from_actor(self).with_option_chain_trade_sources(sources)`.
+Apply the same limit with `.with_option_chain_max_age_ns(limit)`.
 For mapped contracts the calculator uses the latest underlying trade and the
 option midpoint. Both events must be within 30 seconds of valuation, received
 by that time and inside the joint trading window. Prices must respect both

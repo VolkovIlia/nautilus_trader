@@ -15,7 +15,7 @@
 
 //! Greeks calculator for options and futures.
 
-use std::{cell::RefCell, collections::HashMap, fmt::Debug, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, fmt::Debug, num::NonZeroU64, rc::Rc};
 
 use ahash::AHashMap;
 use anyhow::Context;
@@ -48,6 +48,14 @@ use crate::{
     msgbus,
     msgbus::TypedHandler,
 };
+
+/// Maximum age of both the option quote and underlying trade for mapped chains.
+/// A client or replay can tighten the 30-second ceiling.
+#[must_use]
+pub fn option_chain_max_age(limit: Option<NonZeroU64>) -> DurationNanos {
+    let ceiling = DurationNanos::from_secs(30);
+    limit.map_or(ceiling, |age| DurationNanos::new(age.get()).min(ceiling))
+}
 
 /// Checks a caller-selected underlying against a listed option's pricing units.
 ///
@@ -376,6 +384,7 @@ pub struct GreeksCalculator {
     clock: Rc<RefCell<dyn Clock>>,
     cached_futures_spreads: RefCell<AHashMap<InstrumentId, FuturesSpreadPrice>>,
     option_chain_trade_sources: HashMap<InstrumentId, (InstrumentId, u64)>,
+    option_chain_max_age: DurationNanos,
     cross_venue_underlyings: RefCell<AHashMap<Ustr, InstrumentId>>,
 }
 
@@ -387,6 +396,7 @@ impl GreeksCalculator {
             clock,
             cached_futures_spreads: RefCell::new(AHashMap::new()),
             option_chain_trade_sources: HashMap::new(),
+            option_chain_max_age: option_chain_max_age(None),
             cross_venue_underlyings: RefCell::new(AHashMap::new()),
         }
     }
@@ -402,6 +412,13 @@ impl GreeksCalculator {
         sources: HashMap<InstrumentId, (InstrumentId, u64)>,
     ) -> Self {
         self.option_chain_trade_sources = sources;
+        self
+    }
+
+    /// Tightens the freshness requirement for mapped legs and their underlying trades.
+    #[must_use]
+    pub fn with_option_chain_max_age_ns(mut self, limit: NonZeroU64) -> Self {
+        self.option_chain_max_age = option_chain_max_age(Some(limit));
         self
     }
 
@@ -626,7 +643,7 @@ impl GreeksCalculator {
             start <= event
                 && event <= init
                 && init <= now
-                && now.saturating_duration_since(event) <= DurationNanos::from_secs(30)
+                && now.saturating_duration_since(event) <= self.option_chain_max_age
         };
         let trade = cache.trade(&source).context("missing underlying trade")?;
         anyhow::ensure!(
@@ -3256,6 +3273,48 @@ mod tests {
                         .contains("invalid or stale underlying trade")
                 );
             }
+        }
+    }
+
+    #[rstest]
+    #[case::at_limit(8_000_000_000, 8_000_000_000, 8_000_000_000, None)]
+    #[case::stale_trade(8_000_000_000, 8_000_000_000, 8_000_000_001, Some("underlying trade"))]
+    #[case::stale_quote(8_000_000_000, 8_000_000_001, 0, Some("option quote"))]
+    #[case::ceiling(60_000_000_000, 30_000_000_001, 0, Some("option quote"))]
+    fn test_bound_option_age_limit_applies_to_both_inputs(
+        #[case] limit: u64,
+        #[case] quote_age: u64,
+        #[case] trade_age: u64,
+        #[case] error: Option<&str>,
+    ) {
+        let (initial, id, quoted) = option_calculator();
+        let now = quoted + DurationNanos::new(quote_age);
+        let source = InstrumentId::from("AAPL.OPRA");
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(now);
+        let until = (now + DurationNanos::from_secs(60)).as_u64();
+        let calculator = GreeksCalculator::new(initial.cache, clock)
+            .with_option_chain_trade_sources(HashMap::from([(id, (source, until))]))
+            .with_option_chain_max_age_ns(NonZeroU64::new(limit).unwrap());
+        let trade = TradeTick::new(
+            source,
+            Price::from("150.00"),
+            Quantity::from(1),
+            AggressorSide::Buy,
+            TradeId::new("SOURCE-AGE"),
+            now - DurationNanos::new(trade_age),
+            now,
+        );
+        calculator.cache.borrow_mut().add_trade(trade).unwrap();
+        let result = InstrumentGreeksParams::builder()
+            .instrument_id(id)
+            .build()
+            .calculate(&calculator);
+
+        if let Some(reason) = error {
+            assert!(result.unwrap_err().to_string().contains(reason));
+        } else {
+            assert_eq!(result.unwrap().underlying_price, 150.0);
         }
     }
 

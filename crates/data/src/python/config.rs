@@ -15,7 +15,11 @@
 
 //! Python bindings for data engine configuration.
 
-use std::{collections::HashMap, num::NonZeroU32, time::Duration};
+use std::{
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 use nautilus_core::{datetime::get_timezone, python::to_pyvalue_err};
 use nautilus_model::{
@@ -73,6 +77,7 @@ impl DataEngineConfig {
         time_bars_time_zone = None,
         option_chain_trade_sources = None,
         option_chain_trade_interval_ms = None,
+        option_chain_max_age_ns = None,
     ))]
     fn py_new(
         time_bars_build_with_no_updates: Option<bool>,
@@ -91,6 +96,7 @@ impl DataEngineConfig {
         time_bars_time_zone: Option<String>,
         option_chain_trade_sources: Option<HashMap<InstrumentId, (InstrumentId, u64)>>,
         option_chain_trade_interval_ms: Option<u32>,
+        option_chain_max_age_ns: Option<u64>,
     ) -> PyResult<Self> {
         if let Some(name) = &time_bars_time_zone {
             get_timezone(name).map_err(to_pyvalue_err)?;
@@ -101,6 +107,12 @@ impl DataEngineConfig {
                 NonZeroU32::new(ms).ok_or_else(|| {
                     to_pyvalue_err("option_chain_trade_interval_ms must be positive")
                 })
+            })
+            .transpose()?;
+        let option_chain_max_age_ns = option_chain_max_age_ns
+            .map(|ns| {
+                NonZeroU64::new(ns)
+                    .ok_or_else(|| to_pyvalue_err("option_chain_max_age_ns must be positive"))
             })
             .transpose()?;
         let time_bars_interval_type = match time_bars_interval_type {
@@ -128,6 +140,7 @@ impl DataEngineConfig {
             .maybe_external_clients(external_clients)
             .maybe_option_chain_trade_sources(option_chain_trade_sources)
             .maybe_option_chain_trade_interval_ms(option_chain_trade_interval_ms)
+            .maybe_option_chain_max_age_ns(option_chain_max_age_ns)
             .maybe_debug(debug)
             .build())
     }
@@ -219,6 +232,13 @@ impl DataEngineConfig {
     #[pyo3(name = "option_chain_trade_interval_ms")]
     fn py_option_chain_trade_interval_ms(&self) -> Option<u32> {
         self.option_chain_trade_interval_ms.map(NonZeroU32::get)
+    }
+
+    /// Configured age limit in nanoseconds for mapped replay quotes and trades.
+    #[getter]
+    #[pyo3(name = "option_chain_max_age_ns")]
+    fn py_option_chain_max_age_ns(&self) -> Option<u64> {
+        self.option_chain_max_age_ns.map(NonZeroU64::get)
     }
 
     #[getter]

@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroU64};
 
 use nautilus_core::{UnixNanos, python::to_pyvalue_err};
 use nautilus_model::{
@@ -44,19 +44,26 @@ pub struct PyGreeksCalculator(GreeksCalculator);
 #[pymethods]
 impl PyGreeksCalculator {
     /// Optional leg-to-listing bindings use the same format as `DataEngineConfig`.
-    /// Bound legs require a fresh quote and trade within 30 seconds of valuation.
+    /// Bound legs require a quote and trade within 30 seconds of valuation.
+    /// Set `option_chain_max_age_ns` to apply a stricter positive age limit to both.
     #[new]
-    #[pyo3(signature = (cache, clock, *, option_chain_trade_sources=None))]
+    #[pyo3(signature = (cache, clock, *, option_chain_trade_sources=None, option_chain_max_age_ns=None))]
     #[expect(clippy::needless_pass_by_value)]
     fn py_new(
         cache: PyCache,
         clock: PyClock,
         option_chain_trade_sources: Option<HashMap<InstrumentId, (InstrumentId, u64)>>,
-    ) -> Self {
-        Self(
-            GreeksCalculator::new(cache.cache_rc(), clock.clock_rc())
-                .with_option_chain_trade_sources(option_chain_trade_sources.unwrap_or_default()),
-        )
+        option_chain_max_age_ns: Option<u64>,
+    ) -> PyResult<Self> {
+        let mut calculator = GreeksCalculator::new(cache.cache_rc(), clock.clock_rc())
+            .with_option_chain_trade_sources(option_chain_trade_sources.unwrap_or_default());
+
+        if let Some(ns) = option_chain_max_age_ns {
+            let limit = NonZeroU64::new(ns)
+                .ok_or_else(|| to_pyvalue_err("option_chain_max_age_ns must be positive"))?;
+            calculator = calculator.with_option_chain_max_age_ns(limit);
+        }
+        Ok(Self(calculator))
     }
 
     #[expect(clippy::too_many_arguments, clippy::needless_pass_by_value)]

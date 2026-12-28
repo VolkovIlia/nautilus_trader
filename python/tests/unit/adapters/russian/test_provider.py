@@ -5346,7 +5346,10 @@ def _assert_timed_option_changes(
 
 
 @pytest.mark.parametrize("interval", [None, 1000])
-@pytest.mark.parametrize("mode", ["match", "outside", "missing_rate", "missing_source", "adjusted"])
+@pytest.mark.parametrize(
+    "mode",
+    ["match", "outside", "missing_rate", "missing_source", "adjusted", "at_limit", "past_limit"],
+)
 def test_option_chain_local_delta(mode: str, interval: int | None) -> None:
     """
     Compare per-unit chain sensitivities with the native calculator during replay.
@@ -5371,9 +5374,14 @@ def test_option_chain_local_delta(mode: str, interval: int | None) -> None:
     )
     sources = provider.option_chain_trade_sources([leg.id])
 
+    limit = {"at_limit": 4_000_000_000, "past_limit": 3_999_999_999}.get(mode)
+
     config = DataEngineConfig(
+        option_chain_max_age_ns=limit,
         option_chain_trade_sources={} if mode == "missing_source" else sources,
     )
+
+    assert config.option_chain_max_age_ns == limit
 
     series = OptionSeriesId("MOEX", "SBER", "RUB", leg.expiration_ns)
     seen: list[int] = []
@@ -5411,6 +5419,7 @@ def test_option_chain_local_delta(mode: str, interval: int | None) -> None:
                 self.cache,
                 self.clock,
                 option_chain_trade_sources=sources,
+                option_chain_max_age_ns=limit,
             )
 
             expected = calculator.instrument_greeks(
@@ -5422,6 +5431,16 @@ def test_option_chain_local_delta(mode: str, interval: int | None) -> None:
             assert greeks.delta == pytest.approx(expected.delta)
             assert greeks.gamma == pytest.approx(expected.gamma)
             assert greeks.mark_iv == pytest.approx(expected.vol)
+
+            if limit is not None:
+                age = chain.ts_init - second
+                with pytest.raises(ValueError, match="invalid or stale underlying trade"):
+                    GreeksCalculator(
+                        self.cache,
+                        self.clock,
+                        option_chain_trade_sources=sources,
+                        option_chain_max_age_ns=age - 1,
+                    ).instrument_greeks(leg.id, use_cached_greeks=True)
             seen.append(chain.ts_init)
 
     second = 1_000_000_000
@@ -5462,8 +5481,22 @@ def test_option_chain_local_delta(mode: str, interval: int | None) -> None:
     finally:
         engine.dispose()
 
+    if limit is not None:
+        assert seen
+        assert all(t - second <= limit for t in seen)
+        assert (5 * second in seen) == (mode == "at_limit")
+        return
+
     assert bool(seen) == (mode == "match")
     assert all(2 * second <= t <= 31 * second for t in seen)
+
+
+def test_option_chain_replay_rejects_zero_age() -> None:
+    """
+    Require a positive replay freshness limit.
+    """
+    with pytest.raises(ValueError, match="option_chain_max_age_ns must be positive"):
+        DataEngineConfig(option_chain_max_age_ns=0)
 
 
 def test_option_chain_trade_replay_rejects_zero_sampling_interval() -> None:

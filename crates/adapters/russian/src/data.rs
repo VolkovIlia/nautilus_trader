@@ -833,9 +833,9 @@ impl DataClient for RussianHistoryDataClient {
         let Provider::TBank(client) = &self.provider else {
             return None;
         };
-        Some(DurationNanos::new(option_chain::age_limit_ns(
+        Some(nautilus_common::greeks::option_chain_max_age(
             client.max_book_age_ns,
-        )))
+        ))
     }
 
     fn requires_option_chain_reference_deadline(&self) -> bool {

@@ -13,7 +13,11 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::HashMap, num::NonZeroU32, time::Duration};
+use std::{
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 use nautilus_model::{
     enums::{BarAggregation, BarIntervalType},
@@ -85,6 +89,9 @@ pub struct DataEngineConfig {
     /// Optional sampling interval for mapped option chain trades, in milliseconds.
     /// The first eligible trade seeds ATM immediately. By default every trade updates ATM.
     pub option_chain_trade_interval_ms: Option<NonZeroU32>,
+    /// Optional tighter age limit in nanoseconds for mapped option quotes and
+    /// underlying trades in replay. The maximum remains 30 seconds.
+    pub option_chain_max_age_ns: Option<NonZeroU64>,
     /// If debug mode is active (will provide extra debug logging).
     #[builder(default)]
     pub debug: bool,

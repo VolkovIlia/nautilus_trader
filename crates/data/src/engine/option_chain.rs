@@ -447,6 +447,7 @@ impl DataEngine {
                 series_id,
                 instruments.into_keys(),
                 &self.config.option_chain_trade_sources,
+                nautilus_common::greeks::option_chain_max_age(self.config.option_chain_max_age_ns),
             );
 
             match reference {
