@@ -58,12 +58,31 @@ use crate::{
 #[derive(Debug, Default)]
 pub(crate) struct QuoteLimits {
     pub max_age: Option<DurationNanos>,
+    last_seen: HashMap<InstrumentId, (UnixNanos, UnixNanos)>,
     pub windows: HashMap<InstrumentId, (Range<UnixNanos>, Price)>,
 }
 
 impl QuoteLimits {
     fn enabled(&self) -> bool {
         self.max_age.is_some() || !self.windows.is_empty()
+    }
+
+    // Keep ordering evidence even after a bad price invalidates the buffered quote.
+    fn record_time(&mut self, quote: &QuoteTick, now: UnixNanos) -> bool {
+        if quote.ts_event > quote.ts_init
+            || quote.ts_init > now
+            || self
+                .last_seen
+                .get(&quote.instrument_id)
+                .is_some_and(|&(event, received)| {
+                    quote.ts_event < event || quote.ts_init < received
+                })
+        {
+            return false;
+        }
+        self.last_seen
+            .insert(quote.instrument_id, (quote.ts_event, quote.ts_init));
+        true
     }
 
     fn accepts(&self, quote: &QuoteTick, now: UnixNanos) -> bool {
@@ -602,6 +621,8 @@ impl OptionChainManager {
             return self.aggregator.is_catalog_empty();
         }
 
+        self.quote_limits.last_seen.remove(instrument_id);
+
         if was_active {
             // Unregister msgbus handlers for this instrument
             if let Some(qh) = self.quote_handlers.first() {
@@ -643,6 +664,15 @@ impl OptionChainManager {
     /// This handles both option instrument quotes (aggregator) and ATM source quotes
     /// (the aggregator's ATM tracker handles filtering internally).
     pub fn handle_quote(&mut self, quote: &QuoteTick) {
+        if (!self.quote_limits.windows.is_empty() || self.trade_reference.is_some())
+            && (!self.aggregator.active_ids().contains(&quote.instrument_id)
+                || !self
+                    .quote_limits
+                    .record_time(quote, self.clock.borrow().timestamp_ns()))
+        {
+            return;
+        }
+
         if self.aggregator.is_expired(quote.ts_event) {
             log::warn!(
                 "Dropping quote for {}, series {} expired",
@@ -1173,6 +1203,79 @@ mod tests {
             ..Default::default()
         };
         manager.handle_greeks(&greeks);
+    }
+
+    #[rstest]
+    fn windowed_chain_rejects_late_quotes_and_future_expiry() {
+        let (mut manager, queue) = make_option_chain_manager();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow().set_time(100.into());
+        manager.clock = clock;
+        bootstrap_via_greeks(&mut manager);
+        queue.borrow_mut().clear();
+        let id = InstrumentId::from("BTC-20240101-50000-C.DERIBIT");
+        let strike = Price::from("50000");
+        manager
+            .quote_limits
+            .windows
+            .insert(id, (1.into()..101.into(), Price::from("0.05")));
+        let quote = QuoteTick::new(
+            id,
+            Price::from("1.00"),
+            Price::from("1.05"),
+            Quantity::from(1),
+            Quantity::from(1),
+            50.into(),
+            60.into(),
+        );
+        let last = |manager: &OptionChainManager| {
+            manager
+                .aggregator
+                .build_snapshot(100.into(), false)
+                .calls
+                .get(&strike)
+                .map(|leg| leg.quote)
+        };
+        manager.handle_quote(&quote);
+        assert_eq!(last(&manager), Some(quote));
+
+        for (event, received) in [(49, 61), (51, 59), (80, 79), (90, 101)] {
+            manager.handle_quote(&QuoteTick {
+                ts_event: event.into(),
+                ts_init: received.into(),
+                bid_price: Price::from("1.03"),
+                ..quote
+            });
+            assert_eq!(last(&manager), Some(quote));
+        }
+        let expiry = make_series_id().expiration_ns;
+        manager.handle_quote(&QuoteTick {
+            ts_event: expiry,
+            ts_init: expiry,
+            ..quote
+        });
+        assert!(queue.borrow().is_empty());
+
+        let bad = QuoteTick {
+            bid_price: Price::from("1.03"),
+            ts_event: 70.into(),
+            ts_init: 75.into(),
+            ..quote
+        };
+        manager.handle_quote(&bad);
+        assert!(last(&manager).is_none());
+        manager.handle_quote(&QuoteTick {
+            ts_init: 80.into(),
+            ..quote
+        });
+        assert!(last(&manager).is_none());
+        let corrected = QuoteTick {
+            ts_event: 70.into(),
+            ts_init: 81.into(),
+            ..quote
+        };
+        manager.handle_quote(&corrected);
+        assert_eq!(last(&manager), Some(corrected));
     }
 
     #[rstest]

@@ -329,6 +329,12 @@ old at publication. Both sides need positive size and positive prices on
 the contract's tick grid, with the ask at or above the bid. An invalid update
 removes that leg from the buffer until a valid quote arrives. Other eligible
 legs remain visible. A new underlying trade cannot refresh an old premium.
+For windowed and trade-referenced chains, each leg tracks the latest
+exchange and receipt times separately. An update that moves either time
+backward is ignored, even after an invalid price cleared the leg. A price
+correction with the same exchange time and a later receipt remains eligible.
+An impossible clock order or a future receipt cannot expire a subscription.
+A sampled underlying trade must have been received by the valuation time.
 Sampling reproduces the cadence, with differences possible due to network
 latency, missing trades and the time of the initial observation. These settings
 do not alter archived contracts or enable live polling.

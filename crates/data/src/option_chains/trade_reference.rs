@@ -38,7 +38,7 @@ pub(crate) struct TradeReference {
     start: UnixNanos,
     end: UnixNanos,
     max_age: DurationNanos,
-    last: Option<UnixNanos>,
+    last: Option<(UnixNanos, UnixNanos)>,
     pending: Option<(UnixNanos, UnixNanos, Price)>,
 }
 
@@ -121,7 +121,9 @@ impl TradeReference {
             || trade.ts_event < self.start
             || trade.ts_event > trade.ts_init
             || trade.ts_init > now
-            || self.last.is_some_and(|last| trade.ts_event < last)
+            || self
+                .last
+                .is_some_and(|(event, received)| trade.ts_event < event || trade.ts_init < received)
             || self.pending.is_some_and(|(event, received, _)| {
                 trade.ts_event < event || trade.ts_init < received
             })
@@ -144,7 +146,7 @@ impl TradeReference {
             return None;
         }
         self.pending = None;
-        self.last = Some(event);
+        self.last = Some((event, received));
         Some(price)
     }
 
@@ -153,7 +155,8 @@ impl TradeReference {
     }
 
     pub(super) fn ready(&self, now: UnixNanos) -> bool {
-        self.last.is_some_and(|event| self.fresh(event, now))
+        self.last
+            .is_some_and(|(event, received)| received <= now && self.fresh(event, now))
     }
 }
 
@@ -234,6 +237,50 @@ mod tests {
     }
 
     #[rstest]
+    fn selected_trade_requires_receipt_and_does_not_regress_after_sampling() {
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let mut source = TradeReference {
+            instrument_id: id,
+            tick: Price::from("0.01"),
+            leg_ticks: HashMap::new(),
+            start: 1.into(),
+            end: 100.into(),
+            max_age: DurationNanos::from_secs(30),
+            last: None,
+            pending: None,
+        };
+        let trade = TradeTick::new(
+            id,
+            Price::from("270.00"),
+            Quantity::from(10),
+            AggressorSide::Buy,
+            TradeId::new("one"),
+            10.into(),
+            20.into(),
+        );
+        assert!(source.observe(&trade, 20.into()));
+        assert!(!source.ready(19.into()));
+        assert!(source.ready(20.into()));
+        assert!(!source.record(
+            &TradeTick {
+                ts_event: 12.into(),
+                ts_init: 18.into(),
+                ..trade
+            },
+            21.into()
+        ));
+        assert!(source.sample(21.into()).is_none());
+        assert!(source.observe(
+            &TradeTick {
+                ts_event: 15.into(),
+                ts_init: 22.into(),
+                ..trade
+            },
+            22.into()
+        ));
+    }
+
+    #[rstest]
     fn pending_trade_cannot_extend_the_last_sample_or_be_used_before_receipt() {
         let id = InstrumentId::from("SBER-TQBR.MOEX");
         let mut source = TradeReference {
@@ -243,7 +290,7 @@ mod tests {
             start: 1.into(),
             end: 100_000_000_000_u64.into(),
             max_age: DurationNanos::from_secs(30),
-            last: Some(1.into()),
+            last: Some((1.into(), 1.into())),
             pending: None,
         };
         let trade = TradeTick::new(
