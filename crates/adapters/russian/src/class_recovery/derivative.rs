@@ -1333,6 +1333,85 @@ impl ClassScope {
         Ok(cut)
     }
 
+    // A stopped-node preview must leave the journal untouched. Require
+    // unfilled purchases on both sides of the collateral observation.
+    pub(crate) async fn working_day_snapshot(
+        &self,
+        client: &TBankClient,
+        owner: &SandboxOrderClient,
+        requests: &[UUID4],
+    ) -> anyhow::Result<ClassCut> {
+        let start = clock();
+        let journal = owner.journal();
+        let opening = journal
+            .rest_spot_baseline()
+            .context("missing contract opening")?;
+        let active =
+            crate::reconciliation::active_derivative_orders(client, journal, &self.book).await?;
+        anyhow::ensure!(active.len() == requests.len(), "incomplete DAY inventory");
+        owner.verify_no_stops().await?;
+        let mut reserve = PurchaseReserve::default();
+        let mut margins = HashMap::new();
+        let mut prior = None;
+
+        for &id in requests {
+            let order = journal.order(id).context("missing working DAY order")?;
+            let saved = journal.latest(id).context("missing working DAY outcome")?;
+            let (raw, observed) = owner.read_contract_state(id).await?;
+            let current = BrokerOrderObservation::decode_unfilled_contract(order, &raw, observed)?;
+            anyhow::ensure!(
+                current.status == BrokerOrderStatus::New
+                    && same_working_order(saved, &current)
+                    && observed >= saved.observed_at
+                    && !journal.has_cancel_intent(id),
+                "DAY purchase changed before repricing"
+            );
+            let item = self.listing(order.instrument())?;
+            let at = clock();
+            item.require_derivative_window(at)?;
+            let terms = self.book.resolve(order.instrument(), at, at)?;
+            anyhow::ensure!(
+                order.matches_listing(item) && order.terms_id() == terms.id,
+                "working DAY listing changed"
+            );
+            let (amount, fee) =
+                Self::purchase_cost(client, order, order.lots(), item, terms, &mut margins).await?;
+            let before = reserve.total;
+            reserve.add(id.as_str(), item.manifest.family, amount, fee)?;
+            journal.verify_contract_charge(
+                id,
+                prior,
+                reserve.total - before,
+                crate::execution::money_nanos(fee)?,
+            )?;
+            prior = Some(id);
+        }
+        verify_contract_group(journal, requests, &active, &reserve)?;
+        let scope = self.contract_history(journal.account(), opening.opened_at)?;
+        let (history, _, _) = client
+            .read_contract_orders(&scope, self.max_pages, None, Some(&HashSet::new()))
+            .await?;
+        journal.verify_spot_income(&history)?;
+        anyhow::ensure!(
+            !opening.verify_observer_refresh(&history)? && history.positions.is_empty(),
+            "working DAY ledger changed"
+        );
+        let (mut cut, update) = self
+            .production_derivative_cut(client, journal.account(), Some(&history), Some(&reserve))
+            .await?;
+        anyhow::ensure!(update.is_none(), "cash changed with working DAY purchases");
+        let confirmed =
+            crate::reconciliation::active_derivative_orders(client, journal, &self.book).await?;
+        owner.verify_no_stops().await?;
+        verify_contract_group(journal, requests, &confirmed, &reserve)?;
+        journal.verify_private_recovery_inventory()?;
+        cut.bind_contract_reports(journal, owner.account_id()?, requests, &reserve)?;
+        cut.started_at = start;
+        cut.at = clock();
+        cut.require_fresh(cut.at, self.max_age_ns)?;
+        Ok(cut)
+    }
+
     async fn working_contract_cut(
         &self,
         client: &TBankClient,

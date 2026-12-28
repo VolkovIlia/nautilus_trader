@@ -5832,6 +5832,18 @@ impl OrderJournal {
             return admission.verify_production_opening(order, opening, None, multiplier);
         }
 
+        self.verify_day_purchase(order, admission, multiplier)
+    }
+
+    fn verify_day_purchase(
+        &self,
+        order: &PreparedOrder,
+        admission: &DerivativeAdmission,
+        multiplier: Option<rust_decimal::Decimal>,
+    ) -> anyhow::Result<()> {
+        let opening = self
+            .rest_spot_baseline()
+            .context("missing working DAY opening")?;
         // A NEW observation can outlive a cancel intent or a private
         // execution. Neither is authority for another purchase.
         let requests = self.ordered_contracts()?;
@@ -5914,6 +5926,108 @@ impl OrderJournal {
 
     // A standalone preview may price a fresh opening only after the journal
     // and the subsequent broker cut both confirm a flat account.
+    pub(crate) fn verify_day_preview(
+        &self,
+        order: &PreparedOrder,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        funding: crate::production_risk::DerivativeFunding,
+        end: UnixNanos,
+        multiplier: Option<rust_decimal::Decimal>,
+    ) -> anyhow::Result<()> {
+        let proof = DerivativeAdmission::new(risk, order, funding, end)?;
+        self.verify_derivative_exposure(None, order, &self.pending(), &proof)?;
+        self.verify_day_purchase(order, &proof, multiplier)
+    }
+
+    pub(crate) fn price_working_day(
+        &self,
+        requests: &[UUID4],
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        quote: &crate::provider::DerivativeOrderPreview,
+        balance: AccountBalance,
+    ) -> anyhow::Result<crate::production_risk::DerivativeFunding> {
+        self.verify_day_wallet(requests, balance)?;
+        self.verify_working_limits(requests)?;
+        let mut prior = None;
+        let mut units = 0_i64;
+
+        for id in requests {
+            let entry = &self.entries[id];
+            let proof = entry
+                .admission
+                .as_deref()
+                .context("missing working DAY admission")?;
+            proof.verify_profile(&entry.order, risk)?;
+            if entry.order.instrument() == quote.instrument_id {
+                units = units
+                    .checked_add(entry.order.native_units(entry.order.lots())?)
+                    .context("working DAY lots overflow")?;
+            }
+            prior = Some(proof);
+        }
+        anyhow::ensure!(
+            quote.position_units == units
+                && quote.account_id
+                    == crate::tbank::Environment::Production.account_id(self.account())?,
+            "working DAY position or account changed"
+        );
+        prior
+            .context("missing working DAY predecessor")?
+            .extend_day_reserve(risk, quote, balance)
+    }
+
+    pub(crate) fn working_day_preview(
+        &self,
+        cmd: &SubmitOrder,
+    ) -> anyhow::Result<(Vec<UUID4>, HashMap<InstrumentId, i64>)> {
+        self.check_preview_identity(cmd, None)?;
+        anyhow::ensure!(
+            self.production_scope().contains(&cmd.instrument_id)
+                && self.contract_queue_resolved(false)?
+                && cmd.order_init.order_side == OrderSide::Buy
+                && cmd.ts_init >= cmd.order_init.ts_init
+                && cmd.ts_init >= cmd.order_init.ts_event
+                && PreparedOrder::check_command(
+                    cmd,
+                    cmd.instrument_id,
+                    crate::class_recovery::clock()
+                )? == OrderInstruction::LimitDay,
+            "expected one standalone DAY purchase in the production scope"
+        );
+        let requests = self.ordered_contracts()?;
+        self.verify_working_limits(&requests)?;
+        let mut working = HashMap::new();
+        let at = cmd.order_init.ts_init.min(cmd.order_init.ts_event);
+
+        for id in &requests {
+            let entry = &self.entries[id];
+            let order = &entry.order;
+            let event = order
+                .direct_submission()
+                .context("missing working DAY submission")?;
+            let saved = entry
+                .latest
+                .as_ref()
+                .context("missing working DAY observation")?;
+            anyhow::ensure!(
+                event.trader_id == cmd.trader_id
+                    && event.strategy_id == cmd.strategy_id
+                    && order.side() == OrderSide::Buy
+                    && saved.observed_at <= at
+                    && entry
+                        .admission
+                        .as_deref()
+                        .is_some_and(|proof| proof.reopening().is_none()),
+                "expected unchanged unfilled DAY purchases for the same owner"
+            );
+            let units = working.entry(order.instrument()).or_insert(0_i64);
+            *units = units
+                .checked_add(order.native_units(order.lots())?)
+                .context("working DAY quantity overflow")?;
+        }
+        Ok((requests, working))
+    }
+
     pub(crate) fn check_flat_contract_preview(&self, cmd: &SubmitOrder) -> anyhow::Result<()> {
         self.check_preview_identity(cmd, None)?;
         anyhow::ensure!(
@@ -8697,9 +8811,6 @@ mod tests {
                 PreparedOrder::from_command("account", &cmd, item, terms, now, 100).unwrap();
             let _ = order.initial_submission_event(&cmd, account, None, now);
             cache.add_order(native, None, Some(client), false).unwrap();
-            journal
-                .retain_admission(&cache, client, &cmd, item)
-                .unwrap();
             let n = i64::try_from(index + 1).unwrap();
             priced.push(order.clone());
             quotes.push(DerivativeOrderPreview {
@@ -8768,6 +8879,88 @@ mod tests {
                 assert_eq!(reserve.fees_nanos, i128::from(count) * 10_000_000);
             }
             let funding = calculate(&quotes).unwrap();
+            if index > 0 {
+                let saved = std::fs::read(&path).unwrap();
+                let (requests, units) = journal.working_day_preview(&cmd).unwrap();
+                let quote = &quotes[index];
+                assert_eq!(
+                    units.get(&order.instrument()).copied().unwrap_or_default(),
+                    quote.position_units
+                );
+                let locked = 2501 * (n - 1);
+                let wallet =
+                    AccountBalance::new_checked(rub(10_000), rub(locked), rub(10_000 - locked))
+                        .unwrap();
+                let price = |quote: &DerivativeOrderPreview| {
+                    journal.price_working_day(&requests, &risk, quote, wallet)
+                };
+                let current = price(quote).unwrap();
+                assert_eq!(current.debit, funding.debit);
+                assert_eq!(current.remaining, funding.remaining);
+                assert_eq!(current.projected, funding.projected);
+                assert_eq!(current.fees_nanos, funding.fees_nanos);
+                journal
+                    .verify_day_preview(
+                        &order,
+                        &risk,
+                        current,
+                        now,
+                        item.manifest.expected_underlying_units,
+                    )
+                    .unwrap();
+                let mut changed = *quote;
+                changed.remaining_cash = rub(10_001 - 2501 * n);
+                assert!(price(&changed).is_err());
+                let mut changed = *quote;
+                changed.position_units += 1;
+                assert!(price(&changed).is_err());
+                let mut changed = *quote;
+                changed.commission = changed.required_cash;
+                assert!(price(&changed).is_err());
+                if order.family() == Some(InstrumentFamily::Option) {
+                    let mut changed = *quote;
+                    changed.commission = rub(2);
+                    let inconsistent = price(&changed).unwrap();
+                    assert!(
+                        journal
+                            .verify_day_preview(
+                                &order,
+                                &risk,
+                                inconsistent,
+                                now,
+                                item.manifest.expected_underlying_units
+                            )
+                            .is_err()
+                    );
+                }
+
+                if index == 2 {
+                    let mut changed = *quote;
+                    changed.required_cash = rub(2502);
+                    changed.remaining_cash = rub(2496);
+                    assert!(price(&changed).is_err());
+                }
+                let mut changed = risk.clone();
+                changed.max_batch_debit_rub_nanos += 1;
+                assert!(
+                    journal
+                        .price_working_day(&requests, &changed, quote, wallet)
+                        .is_err()
+                );
+                let mut changed = cmd.clone();
+                changed.order_init.time_in_force = TimeInForce::Ioc;
+                assert!(journal.working_day_preview(&changed).is_err());
+                let mut changed = cmd.clone();
+                changed.trader_id = TraderId::from("OTHER-001");
+                changed.order_init.trader_id = changed.trader_id;
+                assert!(journal.working_day_preview(&changed).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), saved);
+            }
+            journal
+                .retain_admission(&cache, client, &cmd, item)
+                .unwrap();
+            assert!(journal.working_day_preview(&cmd).is_err());
+
             assert_eq!(funding.held, 0);
             assert_eq!(funding.projected, if index == 2 { 20 } else { 10 });
             assert_eq!(funding.debit, Decimal::new(2501 * n, 2));

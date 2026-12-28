@@ -181,6 +181,56 @@ impl PreviewPlan {
             .map(|(&id, row)| (id, row.held, row.projected))
     }
 
+    // Existing DAY orders already consume broker capacity. Price just
+    // the additional lots, carrying local exposure separately from fills.
+    pub(crate) async fn working_purchase(
+        &mut self,
+        client: &TBankClient,
+        batch: &DerivativeBatch<'_>,
+        item: &VerifiedInstrument,
+        book: &TermsBook,
+        (account, age): (&str, u64),
+        (prior, free): (i64, Money),
+    ) -> anyhow::Result<DerivativeOrderPreview> {
+        let [request] = batch.requests.as_ref() else {
+            anyhow::bail!("expected one additional DAY purchase");
+        };
+        let id = request.instrument_id;
+        let at = get_atomic_clock_realtime().get_time_ns();
+        item.require_derivative_window(at)?;
+        item.require_order_side(OrderSide::Buy)?;
+        let terms = book.resolve(id, at, at)?;
+        let order = batch.prepare(0, account, item, terms, 0, (at, age))?;
+        let units = item.manifest.derivative_request_units(request)?;
+        let max_lots = priced_capacity(client, &order, terms).await?;
+        self.project(request, 0, units, max_lots)?;
+        let (required_cash, commission) = client.derivative_cost(item, terms, &order, true).await?;
+        let status = client.trading_status(&item.manifest.mapping).await?;
+        anyhow::ensure!(
+            order.side() == OrderSide::Buy
+                && batch.instruction() == OrderInstruction::LimitDay
+                && status.instrument == id
+                && status.observed_at >= at,
+            "invalid additional DAY purchase or trading status"
+        );
+        Ok(DerivativeOrderPreview {
+            account_id: client.scoped_account(account)?,
+            instrument_id: id,
+            side: order.side(),
+            lots: order.lots(),
+            max_lots,
+            position_units: prior,
+            projected_units: prior
+                .checked_add(units)
+                .context("working DAY exposure overflow")?,
+            required_cash,
+            commission,
+            remaining_cash: debit(free, required_cash)?,
+            exchange_limit_orders: status.require_exchange_order(batch.instruction()).is_ok(),
+            observed_at: status.observed_at,
+        })
+    }
+
     // The operation history can take longer to read than the original
     // quotes. Rebuild every limit with the refreshed contract and the
     // actual holding, never the projected result of a previous leg.

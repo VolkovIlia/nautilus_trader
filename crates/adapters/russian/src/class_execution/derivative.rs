@@ -1815,6 +1815,129 @@ pub(super) struct ContractPricing {
     pub(super) cut: ClassCut,
 }
 
+// A stopped-node preview can inspect active purchases. It must not
+// recover, admit or dispatch anything through the journal writer.
+async fn preview_working_day(
+    scope: &mut ClassScope,
+    owner: &SandboxOrderClient,
+    batch: &DerivativeBatch<'_>,
+    risk: &crate::production_risk::ProductionDerivativeRisk,
+) -> anyhow::Result<ContractPricing> {
+    let cmd = batch
+        .standalone_command()
+        .context("expected one additional DAY purchase")?;
+    let journal = owner.journal();
+    let (requests, mut units) = journal.working_day_preview(cmd)?;
+    let history = journal
+        .rest_spot_baseline()
+        .context("missing working DAY opening")?;
+    let (client, _) = owner.private_transport();
+    let first = client.account_access(journal.account()).await?;
+    anyhow::ensure!(
+        first.full_access && first.opened_at == Some(history.opened_at),
+        "working DAY account changed"
+    );
+    scope.refresh_listings(&client).await?;
+    let before = scope
+        .working_day_snapshot(&client, owner, &requests)
+        .await?;
+    let [balance] = before.balances.as_slice() else {
+        anyhow::bail!("missing working DAY wallet");
+    };
+    let id = cmd.instrument_id;
+    let mut plan = batch.plan(|id| Ok(&scope.listing(id)?.manifest))?;
+    let mut quote = plan
+        .working_purchase(
+            &client,
+            batch,
+            scope.listing(id)?,
+            &scope.book,
+            (journal.account(), scope.max_age_ns),
+            (units.get(&id).copied().unwrap_or_default(), balance.free),
+        )
+        .await?;
+    scope.refresh_listings(&client).await?;
+    plan.verify_mappings(|id| Ok(&scope.listing(id)?.manifest.mapping))?;
+    let orders = plan
+        .confirm_prices(
+            &client,
+            batch,
+            scope.instruments(),
+            &scope.book,
+            std::slice::from_mut(&mut quote),
+            (journal.account(), scope.max_age_ns),
+        )
+        .await?;
+    let cut = scope
+        .working_day_snapshot(&client, owner, &requests)
+        .await?;
+    let statuses = plan
+        .confirm_statuses(&client, scope.instruments(), &scope.book, cut.at)
+        .await?;
+    let access = client.account_access(journal.account()).await?;
+    let end = clock();
+    first
+        .window
+        .validate(end, scope.max_age_ns, scope.max_age_ns)?;
+    before.require_fresh(end, scope.max_age_ns)?;
+    cut.require_fresh(end, scope.max_age_ns)?;
+    anyhow::ensure!(
+        first.window.received_at <= before.started_at
+            && before.at <= quote.observed_at
+            && quote.observed_at <= cut.started_at
+            && before.balances == cut.balances,
+        "working DAY wallet or chronology changed"
+    );
+    scope.confirm_preview(
+        &mut quote,
+        batch.instruction(),
+        statuses.get(&id).context("missing DAY status")?,
+        &access,
+        history.opened_at,
+        crate::accounts::ObservationWindow {
+            started_at: cut.started_at,
+            received_at: end,
+        },
+    )?;
+    let left = before
+        .production_inventory
+        .as_deref()
+        .context("missing initial DAY inventory")?;
+    let right = cut
+        .production_inventory
+        .as_deref()
+        .context("missing final DAY inventory")?;
+    left.verify_convergence(right, end, scope.max_age_ns, scope.max_age_ns)?;
+    let funding = journal.price_working_day(&requests, risk, &quote, *balance)?;
+    units.insert(id, quote.projected_units);
+    let equity = risk.check_portfolio(
+        scope.instruments(),
+        &[left, right],
+        units.into_iter().map(|(id, projected)| (id, 0, projected)),
+        history.transfers.as_deref(),
+        funding.fees_nanos,
+        end,
+    )?;
+    anyhow::ensure!(
+        funding.adjusted_equity_nanos == equity,
+        "working DAY equity changed"
+    );
+    let mut order = orders.into_iter().next().context("missing DAY order")?;
+    order.initial_submission_event(cmd, quote.account_id, None, end);
+    journal.verify_day_preview(
+        &order,
+        risk,
+        funding,
+        end,
+        scope.listing(id)?.manifest.expected_underlying_units,
+    )?;
+    Ok(ContractPricing {
+        previews: vec![quote],
+        priced: None,
+        cut,
+    })
+}
+
 pub(super) async fn price_contracts(
     scope: &mut ClassScope,
     owner: &SandboxOrderClient,
@@ -1844,6 +1967,18 @@ pub(super) async fn price_contracts(
     };
 
     let journal = owner.journal();
+
+    if admitted.is_none()
+        && batch.instruction() == OrderInstruction::LimitDay
+        && !journal.pending().is_empty()
+    {
+        return tokio::time::timeout(
+            Duration::from_nanos(scope.max_age_ns),
+            Box::pin(preview_working_day(scope, owner, batch, risk)),
+        )
+        .await
+        .context("working DAY preview timed out")?;
+    }
     let settled = if journal.requests().is_empty() {
         if let Some(client) = admitted {
             check_receipt(scope, client)?;
@@ -2442,6 +2577,9 @@ impl TBankProductionExecutionConfig {
     }
 
     /// Check independent DAY limits or one native DAY purchase list against the opening and profile.
+    /// With working unfilled DAY purchases, pass one further purchase by the same owner.
+    /// Its starting units include pending purchases of that contract. Free cash already
+    /// excludes all existing reservations.
     /// Requires a stopped node. No order is sent and no capital is reserved.
     ///
     /// # Errors

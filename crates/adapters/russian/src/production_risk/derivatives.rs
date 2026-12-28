@@ -1074,6 +1074,55 @@ impl DerivativeAdmission {
         Ok(())
     }
 
+    pub(crate) fn extend_day_reserve(
+        &self,
+        risk: &ProductionDerivativeRisk,
+        quote: &DerivativeOrderPreview,
+        balance: AccountBalance,
+    ) -> anyhow::Result<DerivativeFunding> {
+        self.verify_day_wallet(balance, Decimal::ZERO)?;
+        let fees_nanos = self
+            .funding
+            .fees_nanos
+            .checked_add(risk.check_batch(std::slice::from_ref(quote))?)
+            .context("working DAY fees overflow")?;
+        let charge = quote.required_cash.as_decimal();
+        let debit = self
+            .funding
+            .debit
+            .checked_add(charge)
+            .context("working DAY debit overflow")?;
+        let remaining = balance
+            .free
+            .as_decimal()
+            .checked_sub(charge)
+            .context("working DAY cash overflow")?;
+        anyhow::ensure!(
+            self.instruction == OrderInstruction::LimitDay
+                && self.reopening.is_none()
+                && self.reduction.is_none()
+                && quote.side == OrderSide::Buy
+                && quote.position_units >= 0
+                && quote.projected_units > quote.position_units
+                && quote.required_cash.currency == Currency::RUB()
+                && quote.commission.currency == Currency::RUB()
+                && quote.remaining_cash.currency == Currency::RUB()
+                && charge > quote.commission.as_decimal()
+                && remaining == quote.remaining_cash.as_decimal()
+                && debit <= Decimal::try_from_i128_with_scale(risk.max_batch_debit_rub_nanos, 9)?,
+            "working DAY quote exceeds the remaining budget"
+        );
+        Ok(DerivativeFunding {
+            held: 0,
+            projected: quote.projected_units,
+            debit,
+            queue_debit: Decimal::ZERO,
+            remaining,
+            adjusted_equity_nanos: self.funding.adjusted_equity_nanos,
+            fees_nanos,
+        })
+    }
+
     pub(crate) fn day_reserve(&self, previous: Option<&Self>) -> anyhow::Result<Decimal> {
         anyhow::ensure!(
             self.instruction == OrderInstruction::LimitDay

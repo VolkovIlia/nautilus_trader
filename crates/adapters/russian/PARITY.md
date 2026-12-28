@@ -6740,6 +6740,18 @@ Rust accepts a slice of `OrderInitialized` events on
 also takes a reference to `ProductionDerivativeRisk`. Both require one
 trader and strategy and reject duplicate identities and unsupported instructions.
 
+When all local orders are unfilled DAY purchases on a flat production
+account, pass one further DAY purchase to `preview_derivative_day`.
+The original trader, strategy, risk limits and journal scope must match.
+The preview checks broker orders, collateral and cash before and after
+pricing. Pending cancellations, partial fills and changing charges block
+this estimate. A repeated contract starts at the quantity already on
+order. Other contracts share the cash budget only. The returned
+`required_cash` covers the new order including commission, and
+`remaining_cash` deducts that charge from funds still free at the broker.
+The estimate leaves the journal unchanged. It does not enable concurrent
+production submissions.
+
 For a reduce-only IOC estimate, pass the same limit initialization event
 with `reduce_only=True` to `preview_derivative_ioc`. Both execution configs
 check the signed broker holding before requesting a price. A sale can
