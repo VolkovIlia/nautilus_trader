@@ -3084,6 +3084,31 @@ not open the journal or contact the broker. The running node still
 checks remaining entries, current instrument terms, held and projected
 positions, open orders, funding, session and risk before dispatch.
 
+### Inspect sandbox futures and option routes
+
+The sandbox configuration exposes the same Python methods. In Rust, use
+`TBankSandboxOrderConfig::derivative_order_routes()` and
+`TBankSandboxOrderConfig::check_derivative_order(&init, position_id)`.
+Both inspect standalone limit orders and local conditional orders that
+release limits under an explicit derivative profile. Each
+`SandboxDerivativeOrderRoute` identifies the side, time in force,
+`reduce_only`, target and emulator requirement. Read `max_short_units`
+separately from the long position limit. Sandbox has no production
+anchor or shared production entry count.
+
+An explicit entry target requires a flat contract. Omit it for an
+increase. A reduce-only IOC always requires the exact netting target.
+A positive short limit on a future adds direct IOC short entries and
+targeted IOC covers. DAY routes cover purchases. Triggered entries use
+a local buy without a target. Protective orders require a position.
+
+A multi-contract profile needs an explicit DAY, IOC or combined mode.
+Recovery, cancellation-only and unprofiled configurations return no
+profiled routes. This table excludes lists and unprofiled execution.
+As in production, the check validates the configured day and order
+without accessing the journal or broker. Current terms, inventory,
+market permissions and account limits still apply at execution.
+
 ### One contract strategy across environments
 
 [ContractWindow](../../../examples/live/russian/contract_window.py) runs on

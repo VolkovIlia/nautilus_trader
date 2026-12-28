@@ -22,6 +22,8 @@ import json
 import runpy
 import struct
 import sys
+import time
+from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC
@@ -11834,6 +11836,76 @@ def test_sandbox_exchange_session_is_opt_in(tmp_path: Path) -> None:
     ).require_exchange_session
 
 
+def _check_sandbox_derivative_routes(
+    config: TBankSandboxExecutionClientConfig,
+    limits: dict[str, Any],
+    ids: dict[str, str],
+    path: Path,
+    native_limit: Callable[..., OrderInitialized],
+) -> None:
+    guarded = config.with_derivative_risk(json.dumps(limits))
+    trading = guarded.with_derivative_ioc()
+    day = guarded.with_derivative_day()
+    combined = guarded.with_derivative_day_and_ioc()
+    cancellation = guarded.with_derivative_cancellation()
+    strategy = StrategyId("TEST-001")
+
+    for inactive in (config, guarded, cancellation):
+        assert json.loads(inactive.derivative_order_routes_json()) == []
+
+    purchases = json.loads(day.derivative_order_routes_json())
+    immediate = json.loads(trading.derivative_order_routes_json())
+    routes = json.loads(combined.derivative_order_routes_json())
+    assert len(purchases) == 6
+    assert len(immediate) == 14
+    assert len(routes) == 20
+    assert all(row in routes for row in purchases + immediate)
+    for row in routes:
+        assert row["account_id"] == str(combined.account_id)
+        assert row["strategy_id"] == "TEST-001"
+        assert row["max_short_units"] == int(row["instrument_id"] == ids["future"])
+        assert row["day_start_secs"] == 75600
+        assert row["max_order_units"] == 1
+        assert row["max_position_units"] == 2
+
+    target = netting_position_id(InstrumentId.from_str(ids["future"]), strategy)
+    opening = native_limit("future", "short", side=OrderSide.SELL)
+    with pytest.raises(ValueError, match="missing sandbox derivative profile"):
+        config.check_derivative_order(opening)
+
+    for inactive in (guarded, cancellation, day):
+        with pytest.raises(ValueError, match="outside configured sandbox"):
+            inactive.check_derivative_order(opening)
+    with pytest.raises(ValueError, match="outside configured sandbox"):
+        trading.check_derivative_order(native_limit("option", "short", side=OrderSide.SELL))
+    with pytest.raises(ValueError, match="outside configured sandbox"):
+        trading.check_derivative_order(native_limit("future", "close", reduce_only=True))
+    with pytest.raises(ValueError, match="outside authorized Moscow day"):
+        trading.check_derivative_order(native_limit("future", "close", reduce_only=True), target)
+    with pytest.raises(ValueError, match="outside authorized Moscow day"):
+        combined.check_derivative_order(opening, target)
+    assert not path.exists()
+
+    now = time.time_ns()
+    seconds = now // 1_000_000_000
+    current = json.loads(json.dumps(limits))
+    current["profile"]["day_start_secs"] = seconds - (seconds + 10_800) % 86_400
+    policy = config.with_derivative_risk(json.dumps(current)).with_derivative_day_and_ioc()
+    active = json.loads(policy.derivative_order_routes_json())
+    short = native_limit("future", "short", side=OrderSide.SELL, ts_init=now)
+    cover_order = native_limit("future", "cover", reduce_only=True, ts_init=now)
+    for event, position in [(short, None), (short, target), (cover_order, target)]:
+        row = json.loads(policy.check_derivative_order(event, position))
+        assert row in active
+        assert row["reduce_only"] == event.reduce_only
+        assert row["position_id"] == (str(position) if position else None)
+    with pytest.raises(ValueError, match="exceeds profile"):
+        policy.check_derivative_order(
+            native_limit("future", "oversize", quantity="2", side=OrderSide.SELL, ts_init=now),
+        )
+    assert not path.exists()
+
+
 @pytest.mark.parametrize("first", ["future", "option"])
 @pytest.mark.asyncio
 async def test_sandbox_derivative_portfolio_preserves_contract_scope(
@@ -11991,6 +12063,7 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
     for selected in (day, trading, cancellation):
         with pytest.raises(ValueError, match="no other mode"):
             selected.with_derivative_day_and_ioc()
+
     assert trading.require_exchange_session
     assert guarded.max_short_lots is None
     with pytest.raises(ValueError, match="position limits"):
@@ -12032,6 +12105,7 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         side: OrderSide = OrderSide.BUY,
         list_id: OrderListId | None = None,
         reduce_only: bool = False,
+        ts_init: int = 1,
     ) -> OrderInitialized:
         return LimitOrder(
             trader_id=TraderId("TESTER-042"),
@@ -12047,8 +12121,10 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
             quote_quantity=False,
             order_list_id=list_id,
             init_id=UUID4(),
-            ts_init=1,
+            ts_init=ts_init,
         ).init_event
+
+    _check_sandbox_derivative_routes(config, limits, ids, path, native_limit)
 
     future = native_limit("future", "future-buy")
     option = native_limit("option", "option-buy")
@@ -12253,6 +12329,10 @@ async def test_sandbox_derivative_profile_is_bound_to_the_factory(
             TBankSandboxExecutionClientConfig(*args, max_short_lots=1).with_derivative_risk(encoded)
 
     bound = config.with_derivative_risk(encoded)
+    assert json.loads(retained.derivative_order_routes_json()) == []
+    routes = json.loads(bound.derivative_order_routes_json())
+    assert len(routes) == (12 if family == "future" else 8)
+    assert all(row["instrument_id"] == instrument for row in routes)
     with pytest.raises(ValueError, match="multiple contracts"):
         bound.with_derivative_ioc()
     with pytest.raises(ValueError, match="multiple contracts"):

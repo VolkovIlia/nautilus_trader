@@ -5460,21 +5460,26 @@ impl TBankSandboxExecutionClientConfig {
         }
     }
 
+    fn profiled_derivative_policy(&self) -> PyResult<Option<TBankSandboxOrderConfig>> {
+        let Some(risk) = self.derivative_risk.clone() else {
+            return Ok(None);
+        };
+        let config = self
+            .settlement_config()
+            .with_derivative_risk(risk)
+            .map_err(to_pyvalue_err)?;
+        sandbox_derivative_policy(self.derivative_mode, config).map(Some)
+    }
+
     fn preview_native_derivatives<'py>(
         &self,
         instruction: crate::orders::OrderInstruction,
         py: Python<'py>,
         orders: Vec<OrderInitialized>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let risk = self
-            .derivative_risk
-            .clone()
-            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
         let config = self
-            .settlement_config()
-            .with_derivative_risk(risk)
-            .map_err(to_pyvalue_err)?;
-        let config = sandbox_derivative_policy(self.derivative_mode, config)?;
+            .profiled_derivative_policy()?
+            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let previews = config
                 .preview_native_derivatives(instruction, &orders)
@@ -5518,32 +5523,43 @@ impl TBankSandboxExecutionClientConfig {
 
     /// Return configured limits for direct IOC entry and reduction, or None without both routes.
     fn long_ioc_limits_json(&self, instrument_id: InstrumentId) -> PyResult<Option<String>> {
-        let Some(risk) = self.derivative_risk.clone() else {
-            return Ok(None);
-        };
-        let config = self
-            .settlement_config()
-            .with_derivative_risk(risk)
-            .map_err(to_pyvalue_err)?;
-        sandbox_derivative_policy(self.derivative_mode, config)?
-            .long_ioc_limits(instrument_id)
+        self.profiled_derivative_policy()?
+            .and_then(|policy| policy.long_ioc_limits(instrument_id))
             .map(|limits| serde_json::to_string(&limits).map_err(to_pyvalue_err))
             .transpose()
     }
 
     /// Return configured limits for grouped DAY entry and IOC reduction, or None without both routes.
     fn long_day_limits_json(&self, instrument_id: InstrumentId) -> PyResult<Option<String>> {
-        let Some(risk) = self.derivative_risk.clone() else {
-            return Ok(None);
-        };
-        let config = self
-            .settlement_config()
-            .with_derivative_risk(risk)
-            .map_err(to_pyvalue_err)?;
-        sandbox_derivative_policy(self.derivative_mode, config)?
-            .long_day_limits(instrument_id)
+        self.profiled_derivative_policy()?
+            .and_then(|policy| policy.long_day_limits(instrument_id))
             .map(|limits| serde_json::to_string(&limits).map_err(to_pyvalue_err))
             .transpose()
+    }
+
+    /// Return standalone profiled sandbox routes as JSON, without broker or journal access.
+    fn derivative_order_routes_json(&self) -> PyResult<String> {
+        let Some(policy) = self.profiled_derivative_policy()? else {
+            return Ok("[]".to_string());
+        };
+        let routes = policy.derivative_order_routes().map_err(to_pyvalue_err)?;
+        serde_json::to_string(&routes).map_err(to_pyvalue_err)
+    }
+
+    /// Check a native sandbox initialization and target without reserving or sending an order.
+    #[pyo3(signature = (order, position_id=None))]
+    fn check_derivative_order(
+        &self,
+        order: &Bound<'_, OrderInitialized>,
+        position_id: Option<PositionId>,
+    ) -> PyResult<String> {
+        let policy = self
+            .profiled_derivative_policy()?
+            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
+        let route = policy
+            .check_derivative_order(&*order.try_borrow()?, position_id)
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&route).map_err(to_pyvalue_err)
     }
 
     /// Enable standalone IOC limits for a profiled multi-contract sandbox account.

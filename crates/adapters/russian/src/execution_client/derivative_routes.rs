@@ -1,4 +1,4 @@
-//! Static strategy routing for production futures and options.
+//! Static strategy routing for sandbox and production futures and options.
 
 use nautilus_model::{
     enums::{OrderType, TimeInForce},
@@ -33,6 +33,27 @@ pub struct DerivativeOrderRoute {
     /// A target is mandatory for a reduce-only sale and forbidden for a purchase.
     pub position_id: Option<PositionId>,
     /// Requires a local conditional order, a running node and its trigger feed.
+    pub order_emulator: bool,
+}
+
+/// A standalone sandbox route under an explicit derivative profile.
+/// An opening with an explicit target requires a flat contract. Reductions
+/// always name the owned netting position. Short limits are in native units.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SandboxDerivativeOrderRoute {
+    pub account_id: AccountId,
+    pub strategy_id: StrategyId,
+    pub day_start_secs: u64,
+    pub instrument_id: InstrumentId,
+    pub side: OrderSide,
+    pub time_in_force: TimeInForce,
+    pub funding: OrderFunding,
+    pub lot_size: u32,
+    pub max_order_units: i64,
+    pub max_position_units: i64,
+    pub max_short_units: i64,
+    pub reduce_only: bool,
+    pub position_id: Option<PositionId>,
     pub order_emulator: bool,
 }
 
@@ -115,6 +136,116 @@ impl ContractPolicy {
 }
 
 impl TBankSandboxOrderConfig {
+    /// List standalone profiled limits and local triggers independently of broker state.
+    /// Recovery, cancellation-only and unprofiled configurations have no profiled routes.
+    ///
+    /// # Errors
+    /// Returns an error if the configured account or contract inventory is inconsistent.
+    pub fn derivative_order_routes(&self) -> anyhow::Result<Vec<SandboxDerivativeOrderRoute>> {
+        let Some(risk) = &self.derivative_risk else {
+            return Ok(Vec::new());
+        };
+        let config = &self.base.reconciliation;
+        let mode = match self.derivative_mode {
+            DerivativeMode::Standard if config.instruments.len() == 1 => DerivativeMode::DayAndIoc,
+            DerivativeMode::Standard | DerivativeMode::CancelOnly => return Ok(Vec::new()),
+            other => other,
+        };
+        let profile = &risk.profile;
+        let account_id = Environment::Sandbox.account_id(&config.broker_account)?;
+        let mut routes = Vec::new();
+
+        for item in &config.instruments {
+            let instrument_id = item.manifest.mapping.instrument;
+            let Some(limits) = profile.limits.get(&instrument_id) else {
+                continue;
+            };
+            let funding = item.manifest.family.derivative_funding()?;
+            let max_short_units = risk
+                .max_short_units
+                .get(&instrument_id)
+                .copied()
+                .unwrap_or_default();
+            let target =
+                nautilus_common::cache::netting_position_id(instrument_id, profile.strategy_id);
+            let mut add = |side, time_in_force, reduce_only, position_id, order_emulator| {
+                routes.push(SandboxDerivativeOrderRoute {
+                    account_id,
+                    strategy_id: profile.strategy_id,
+                    day_start_secs: profile.day_start_secs,
+                    instrument_id,
+                    side,
+                    time_in_force,
+                    funding,
+                    lot_size: item.manifest.mapping.lot_size,
+                    max_order_units: limits.max_order_units,
+                    max_position_units: limits.max_position_units,
+                    max_short_units,
+                    reduce_only,
+                    position_id,
+                    order_emulator,
+                });
+            };
+
+            for tif in [TimeInForce::Day, TimeInForce::Ioc] {
+                if (tif == TimeInForce::Day && !mode.allows_day())
+                    || (tif == TimeInForce::Ioc && mode == DerivativeMode::Day)
+                {
+                    continue;
+                }
+
+                for position in [None, Some(target)] {
+                    add(OrderSide::Buy, tif, false, position, false);
+                    if tif == TimeInForce::Ioc && max_short_units > 0 {
+                        add(OrderSide::Sell, tif, false, position, false);
+                    }
+                }
+                add(OrderSide::Buy, tif, false, None, true);
+
+                if tif == TimeInForce::Ioc {
+                    for local in [false, true] {
+                        add(OrderSide::Sell, tif, true, Some(target), local);
+                        if max_short_units > 0 {
+                            add(OrderSide::Buy, tif, true, Some(target), local);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(routes)
+    }
+
+    /// Check a standalone initialization against the configured sandbox profile.
+    /// This does not read the journal, check holdings or authorize dispatch.
+    ///
+    /// # Errors
+    /// Returns an error if the event or target does not fit the sandbox policy.
+    pub fn check_derivative_order(
+        &self,
+        init: &OrderInitialized,
+        position_id: Option<PositionId>,
+    ) -> anyhow::Result<SandboxDerivativeOrderRoute> {
+        let risk = self
+            .derivative_risk
+            .as_ref()
+            .context("missing sandbox derivative profile")?;
+        let route = self
+            .derivative_order_routes()?
+            .into_iter()
+            .find(|row| {
+                row.strategy_id == init.strategy_id
+                    && row.instrument_id == init.instrument_id
+                    && row.side == init.order_side
+                    && row.time_in_force == init.time_in_force
+                    && row.order_emulator == init.emulation_trigger.is_some()
+                    && row.position_id == position_id
+                    && row.reduce_only == init.reduce_only
+            })
+            .context("order outside configured sandbox derivative routes")?;
+        check_contract_order(&self.base.reconciliation, risk, init)?;
+        Ok(route)
+    }
+
     /// Return limits for a DAY group purchase followed by a direct IOC reduction.
     #[must_use]
     pub fn long_day_limits(&self, instrument_id: InstrumentId) -> Option<LongDayLimits> {
@@ -271,57 +402,67 @@ impl ContractPolicy {
                     && init.reduce_only == position_id.is_some()
             })
             .context("order outside configured production derivative routes")?;
-        let now = get_atomic_clock_realtime().get_time_ns();
-        risk.profile.check_day(now)?;
-        risk.profile.check_day(init.ts_init)?;
-        risk.profile.check_day(init.ts_event)?;
-        anyhow::ensure!(
-            init.ts_init <= now && init.ts_event <= now && init.order_list_id.is_none(),
-            "expected a standalone contract order without future timestamps"
-        );
-        let quantity = init.quantity.as_decimal();
-        anyhow::ensure!(
-            quantity > Decimal::ZERO
-                && quantity.checked_rem(Decimal::from(route.lot_size)) == Some(Decimal::ZERO),
-            "expected whole contract lots"
-        );
-        let units = i64::try_from(quantity)?;
-        // A sale requires at least this many units in the settled long position.
-        risk.check_position(route.instrument_id, units.unsigned_abs(), units)?;
-
-        let item = config
-            .reconciliation
-            .instruments
-            .iter()
-            .find(|item| item.manifest.mapping.instrument == route.instrument_id)
-            .context("missing contract inventory")?;
-        OrderAny::try_from(init.clone())?;
-
-        item.check_contract_prices(init)?;
-
-        if route.order_emulator {
-            anyhow::ensure!(
-                crate::class_execution::contract_trigger_instruction(
-                    init,
-                    DerivativeMode::DayAndIoc
-                ) && init.quantity.precision <= item.manifest.mapping.size_precision,
-                "invalid local contract trigger"
-            );
-        } else {
-            let instruction =
-                crate::orders::OrderInstruction::from_native(init.order_type, init.time_in_force)?;
-            anyhow::ensure!(
-                init.order_type == OrderType::Limit,
-                "expected contract limit"
-            );
-            DerivativeBatch::native_limits(
-                instruction,
-                std::slice::from_ref(init),
-                &config.reconciliation.instruments,
-            )?;
-        }
+        check_contract_order(&config.reconciliation, risk, init)?;
         Ok(route)
     }
+}
+
+fn check_contract_order(
+    config: &TBankReconciliationConfig,
+    risk: &ProductionDerivativeRisk,
+    init: &OrderInitialized,
+) -> anyhow::Result<()> {
+    let now = get_atomic_clock_realtime().get_time_ns();
+    risk.profile.check_day(now)?;
+    risk.profile.check_day(init.ts_init)?;
+    risk.profile.check_day(init.ts_event)?;
+    anyhow::ensure!(
+        init.ts_init <= now && init.ts_event <= now && init.order_list_id.is_none(),
+        "expected a standalone contract order without future timestamps"
+    );
+    let item = config
+        .instruments
+        .iter()
+        .find(|item| item.manifest.mapping.instrument == init.instrument_id)
+        .context("missing contract inventory")?;
+    let quantity = init.quantity.as_decimal();
+    anyhow::ensure!(
+        quantity > Decimal::ZERO
+            && quantity.checked_rem(Decimal::from(item.manifest.mapping.lot_size))
+                == Some(Decimal::ZERO),
+        "expected whole contract lots"
+    );
+    let units = i64::try_from(quantity)?;
+    // A reduction needs a holding of at least the requested size in
+    // the opposite direction. Admission checks the actual holding.
+    let short = (init.order_side == OrderSide::Sell) != init.reduce_only;
+    let required = if short { -units } else { units };
+    risk.check_position(init.instrument_id, units.unsigned_abs(), required)?;
+
+    OrderAny::try_from(init.clone())?;
+
+    item.check_contract_prices(init)?;
+
+    if init.emulation_trigger.is_some() {
+        anyhow::ensure!(
+            crate::class_execution::contract_trigger_instruction(init, DerivativeMode::DayAndIoc)
+                && init.quantity.precision <= item.manifest.mapping.size_precision,
+            "invalid local contract trigger"
+        );
+    } else {
+        let instruction =
+            crate::orders::OrderInstruction::from_native(init.order_type, init.time_in_force)?;
+        anyhow::ensure!(
+            init.order_type == OrderType::Limit,
+            "expected contract limit"
+        );
+        DerivativeBatch::native_limits(
+            instruction,
+            std::slice::from_ref(init),
+            &config.instruments,
+        )?;
+    }
+    Ok(())
 }
 
 impl TBankProductionExecutionFactory {
@@ -397,6 +538,153 @@ mod tests {
 
     use super::*;
     use crate::{execution::tests::purchase_opening, production_risk::tests::setup};
+
+    #[rstest::rstest]
+    fn sandbox_derivative_routes_match_native_orders(
+        #[values(true, false)] future: bool,
+        #[values(true, false)] single: bool,
+        #[values(true, false)] short_enabled: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.jsonl");
+        let (mut item, dated) = crate::orders::tests::fixture();
+        let id = dated.instrument;
+        item.manifest.family = if future {
+            InstrumentFamily::Future
+        } else {
+            InstrumentFamily::Option
+        };
+        let mut instruments = vec![item.clone()];
+        let mut terms = vec![dated.clone()];
+
+        if !single {
+            let other = InstrumentId::from("SECOND.MOEX");
+            item.manifest.mapping.instrument = other;
+            item.manifest.mapping.uid = "second".into();
+            item.manifest.position_uid = "second-position".into();
+            item.terms_id = "second-terms".into();
+            let mut peer = dated;
+            peer.instrument = other;
+            peer.id = item.terms_id.clone();
+            instruments.push(item);
+            terms.push(peer);
+        }
+        let (mut profile, _, _) = setup();
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let seconds = at.as_u64() / 1_000_000_000;
+        profile.day_start_secs = seconds - (seconds + 10_800) % 86_400;
+        let strategy = profile.strategy_id;
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: profile.broker_account.clone(),
+                token: "fixture".into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments,
+            },
+            terms,
+            max_age_ns: 30_000_000_000,
+        };
+        let risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: if future && short_enabled {
+                HashMap::from([(id, 10)])
+            } else {
+                HashMap::new()
+            },
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 0,
+        };
+        let policy = config.with_derivative_risk(risk).unwrap();
+        let policy = if single {
+            policy
+        } else {
+            assert!(policy.derivative_order_routes().unwrap().is_empty());
+            policy.with_derivative_day_and_ioc().unwrap()
+        };
+        let routes = policy.derivative_order_routes().unwrap();
+        assert_eq!(routes.len(), if future && short_enabled { 12 } else { 8 });
+        let target = nautilus_common::cache::netting_position_id(id, strategy);
+        let mut matched = 0;
+
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            for tif in [TimeInForce::Day, TimeInForce::Ioc] {
+                for local in [false, true] {
+                    for closing in [false, true] {
+                        let kind = if local {
+                            OrderType::StopLimit
+                        } else {
+                            OrderType::Limit
+                        };
+                        let mut builder = OrderTestBuilder::new(kind);
+                        builder
+                            .instrument_id(id)
+                            .strategy_id(strategy)
+                            .side(side)
+                            .reduce_only(closing)
+                            .quantity(Quantity::from(10))
+                            .price(Price::from("1.25"))
+                            .time_in_force(tif)
+                            .ts_init(at);
+
+                        if local {
+                            builder
+                                .trigger_price(Price::from("1.25"))
+                                .emulation_trigger(TriggerType::BidAsk);
+                        }
+                        let order = builder.build();
+                        let init = order.init_event();
+
+                        for position in [None, Some(target)] {
+                            let expected = match (side, closing) {
+                                (OrderSide::Buy, false) => !local || position.is_none(),
+                                (OrderSide::Sell, false) => {
+                                    future && short_enabled && !local && tif == TimeInForce::Ioc
+                                }
+                                (OrderSide::Buy, true) => {
+                                    future
+                                        && short_enabled
+                                        && position.is_some()
+                                        && tif == TimeInForce::Ioc
+                                }
+                                (OrderSide::Sell, true) => {
+                                    position.is_some() && tif == TimeInForce::Ioc
+                                }
+                            };
+                            let result = policy.check_derivative_order(init, position);
+                            assert_eq!(
+                                result.is_ok(),
+                                expected,
+                                "{side:?} {tif:?} {closing} {local} {position:?}: {result:?}"
+                            );
+
+                            if let Ok(row) = result {
+                                matched += 1;
+                                assert!(routes.contains(&row));
+                                assert_eq!(row.position_id, position);
+                                assert_eq!(row.reduce_only, closing);
+                                let mut changed = init.clone();
+                                changed.quantity = Quantity::from(20);
+                                let short = (side == OrderSide::Sell) != closing;
+                                assert_eq!(
+                                    policy.check_derivative_order(&changed, position).is_ok(),
+                                    !short
+                                );
+                                changed.quantity = Quantity::from(11);
+                                assert!(policy.check_derivative_order(&changed, position).is_err());
+                                changed.quantity = Quantity::from(10);
+                                changed.price = Some(Price::from("1.251"));
+                                assert!(policy.check_derivative_order(&changed, position).is_err());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(matched, routes.len());
+        assert!(!path.exists());
+    }
 
     #[rstest::rstest]
     fn production_derivative_routes_match_native_orders(
