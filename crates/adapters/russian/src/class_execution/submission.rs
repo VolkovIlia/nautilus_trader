@@ -804,6 +804,74 @@ pub(crate) fn contract_trigger_instruction(
         && !original.quote_quantity
 }
 
+// Include only the purchases proved by both the journal and the native
+// account. A fresh broker cut is still required during submission.
+fn check_working_day_addition(
+    cache: &Cache,
+    owner: &SandboxOrderClient,
+    client: ClientId,
+    account: AccountId,
+    contracts: &[VerifiedInstrument],
+    cmd: &SubmitOrder,
+) -> anyhow::Result<()> {
+    let journal = owner.journal();
+    let (requests, units) = journal.working_day_preview(cmd)?;
+    anyhow::ensure!(
+        !requests.is_empty()
+            && requests.len() == cache.orders_open_count(None, None, None, Some(&account), None)
+            && !cache.has_orders_inflight(None, None, None, Some(&account), None)
+            && cache
+                .positions_open(None, None, None, Some(&account), None)
+                .is_empty(),
+        "working DAY inventory differs from journal"
+    );
+    let balances = cache
+        .account(&account)
+        .context("missing DAY account")?
+        .balances();
+    anyhow::ensure!(balances.len() == 1, "expected one DAY wallet");
+    let balance = balances
+        .get(&Currency::RUB())
+        .context("missing DAY RUB balance")?;
+    journal.verify_day_wallet(&requests, *balance)?;
+
+    for request in requests {
+        let intent = journal.order(request).context("missing DAY purchase")?;
+        let state = journal.latest(request).context("missing DAY acceptance")?;
+        let id = intent.client_order_id();
+        let peer = cache.try_order_owned(&id)?;
+        let report = reports::order_report(account, intent, state)?;
+        let submitted = intent
+            .retained_event(&peer)?
+            .context("missing DAY submission")?;
+        // Recovery can clamp a broker timestamp to the submitted event.
+        let accepted = report.ts_accepted;
+        anyhow::ensure!(
+            contracts.iter().any(|item| intent.matches_listing(item))
+                && cache.client_id(&id) == Some(&client)
+                && cache.venue_order_id(&id) == Some(&report.venue_order_id)
+                && cache.client_order_id(&report.venue_order_id) == Some(&id)
+                && peer
+                    .ts_accepted()
+                    .is_some_and(|at| at == accepted || at == accepted.max(submitted.ts_event))
+                && !peer.has_pending_cancel_command()
+                && crate::recovery::verify_active_fact_prefix(&peer, cmd.trader_id, &report, &[])?,
+            "working DAY purchase differs from native acceptance"
+        );
+    }
+    let quantity = cmd.order_init.quantity.as_decimal();
+    anyhow::ensure!(quantity.is_integer(), "fractional DAY order");
+    let working = units.get(&cmd.instrument_id).copied().unwrap_or_default();
+    let projected = working
+        .checked_add(i64::try_from(quantity)?)
+        .context("working DAY position overflow")?;
+    owner
+        .derivative_risk
+        .as_ref()
+        .context("missing DAY profile")?
+        .check_position(cmd.instrument_id, u64::try_from(quantity)?, projected)
+}
+
 // An initialized strategy order has no cache route yet. Resolve the
 // prospective netting target without installing an order or a receipt.
 pub(super) fn check_direct_contract(
@@ -831,6 +899,7 @@ pub(super) fn check_direct_contract(
     let id = init.instrument_id;
     let target = nautilus_common::cache::netting_position_id(id, init.strategy_id);
     let mode = owner.derivative_mode;
+    let addition = !closing && owner.allows_day_addition();
     anyhow::ensure!(
         !owner.contract_triggers.requires(init.order_side)
             && init.ts_init <= now
@@ -841,7 +910,9 @@ pub(super) fn check_direct_contract(
                 || mode == DerivativeMode::DayAndIoc
                 || mode == DerivativeMode::Day && init.time_in_force == TimeInForce::Day
                 || mode == DerivativeMode::Ioc && init.time_in_force == TimeInForce::Ioc)
-            && journal.pending().is_empty()
+            && (addition
+                || journal.pending().is_empty()
+                    && !cache.has_orders_open(None, None, None, Some(&account), None))
             && journal.contract_queue_resolved(false)?,
         "direct contract route unavailable"
     );
@@ -855,7 +926,10 @@ pub(super) fn check_direct_contract(
         cache
             .orders_for_position(&target)
             .iter()
-            .all(|peer| peer.is_closed()),
+            .all(|peer| peer.is_closed()
+                || addition
+                    && peer.account_id() == Some(account)
+                    && journal.request_for_client(peer.client_order_id()).is_some()),
         "unresolved derivative position order"
     );
     let positions = cache.positions_open(None, Some(&id), None, Some(&account), None);
@@ -891,12 +965,16 @@ pub(super) fn check_direct_contract(
     } else if production {
         anyhow::ensure!(
             init.order_side == OrderSide::Buy
-                && journal.production_instrument() == Some(id)
+                && (addition || journal.production_instrument() == Some(id))
                 && cache
                     .positions_open(None, None, None, Some(&account), None)
                     .is_empty(),
             "expected flat contract opening"
         );
+
+        if addition {
+            return check_working_day_addition(cache, owner, client, account, contracts, cmd);
+        }
 
         if !journal.requests().is_empty() {
             anyhow::ensure!(owner.allows_contract_reopening(), "entry limit reached");
@@ -1257,7 +1335,14 @@ impl ClassExecutionClient {
                 if self.local_contracts.active() {
                     let owner = self.owner()?.try_lock()?;
                     if owner.allows_day_addition() {
-                        owner.journal().working_day_preview(cmd)?;
+                        check_working_day_addition(
+                            &cache,
+                            &owner,
+                            self.id,
+                            self.account,
+                            self.scope.instruments(),
+                            cmd,
+                        )?;
                     } else {
                         anyhow::ensure!(
                             owner.allows_contract_reopening(),

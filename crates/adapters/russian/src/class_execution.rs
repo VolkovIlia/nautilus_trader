@@ -2777,6 +2777,7 @@ impl ExecutionClient for ClassExecutionClient {
                     .is_some_and(|gate| gate.state() == ClassAdmission::Ready)
                 || cache.account(&account).is_none()
                 || cache.has_orders_open(None, None, None, Some(&account), None)
+                    && !(production && direct && !closing && mode == DerivativeMode::Day)
                 || cache.has_orders_inflight(None, None, None, Some(&account), None)
             {
                 return false;
@@ -9369,6 +9370,120 @@ pub(crate) mod tests {
             .ts_init(2.into())
             .build()
             .unwrap()
+    }
+
+    pub(crate) fn check_working_day_readiness(
+        owner: &SandboxOrderClient,
+        scope: &ClassScope,
+        original: &Cache,
+        cmd: &SubmitOrder,
+        balance: AccountBalance,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::Quantity,
+        };
+
+        let client = cmd.client_id.unwrap();
+        let account = owner.account_id().unwrap();
+        let journal = owner.journal();
+        let candidate = original.try_order_owned(&cmd.client_order_id).unwrap();
+        let check = |cache: &Cache, order: &OrderAny| {
+            submission::check_direct_contract(
+                cache,
+                order,
+                owner,
+                client,
+                account,
+                scope.instruments(),
+                cmd.ts_init,
+            )
+        };
+        let build = |change: &str| {
+            let mut cache = Cache::default();
+            let wallet = if change == "balance" {
+                AccountBalance::new(balance.total, Money::zero(Currency::RUB()), balance.total)
+            } else {
+                balance
+            };
+            let state = AccountState::new(
+                account,
+                AccountType::Margin,
+                vec![wallet],
+                vec![],
+                true,
+                UUID4::new(),
+                cmd.ts_init,
+                cmd.ts_init,
+                Some(Currency::RUB()),
+            );
+            cache.add_account(AccountAny::from(state)).unwrap();
+            cache.add_client_account(client, account);
+            cache.set_strategy_oms_type(cmd.strategy_id, OmsType::Netting);
+
+            for request in journal.production_contract_requests().unwrap() {
+                let prior = journal.order(request).unwrap();
+                let id = prior.client_order_id();
+                let observation = journal.latest(request).unwrap();
+                let mut peer = original.try_order_owned(&id).unwrap();
+                let mut submitted = prior.direct_submission().unwrap();
+                if change == "submission" {
+                    submitted.event_id = UUID4::new();
+                }
+                peer.apply(OrderEventAny::Submitted(submitted)).unwrap();
+                let venue = if change == "alias" {
+                    VenueOrderId::from(format!("foreign-{id}").as_str())
+                } else {
+                    VenueOrderId::from(observation.venue_order_id.as_str())
+                };
+                let OrderEventAny::Accepted(mut accepted) =
+                    TestOrderEventStubs::accepted(&peer, account, venue)
+                else {
+                    unreachable!();
+                };
+                accepted.ts_event = observation.order_date.unwrap();
+                accepted.ts_init = observation.observed_at;
+                if change == "time" {
+                    accepted.ts_event = cmd.ts_init;
+                }
+                peer.apply(OrderEventAny::Accepted(accepted)).unwrap();
+                if change == "cancel" {
+                    crate::command_outcomes::tests::cancellation(&mut peer);
+                }
+                let route = if change == "route" {
+                    ClientId::from("OTHER")
+                } else {
+                    client
+                };
+                cache.add_order(peer, None, Some(route), false).unwrap();
+                assert_eq!(cache.venue_order_id(&id), Some(&venue));
+            }
+            cache
+        };
+        let cache = build("valid");
+        check(&cache, &candidate).unwrap();
+        assert!(!cache.order_exists(&cmd.client_order_id));
+        assert!(check(&Cache::default(), &candidate).is_err());
+        for case in ["submission", "balance", "route", "time", "cancel", "alias"] {
+            assert!(check(&build(case), &candidate).is_err(), "{case}");
+        }
+
+        // A twenty-unit purchase fits alone but exceeds the limit alongside
+        // an earlier ten-unit purchase of the same contract.
+        let full = OrderTestBuilder::new(OrderType::Limit)
+            .client_order_id(ClientOrderId::from("FULL-LIMIT"))
+            .instrument_id(cmd.instrument_id)
+            .side(OrderSide::Buy)
+            .time_in_force(TimeInForce::Day)
+            .quantity(Quantity::from(20))
+            .price(cmd.order_init.price.unwrap())
+            .ts_init(cmd.ts_init)
+            .build();
+        let same =
+            cache.orders_open_count(None, Some(&cmd.instrument_id), None, Some(&account), None);
+        let result = check(&cache, &full);
+        assert_eq!(result.is_ok(), same == 0, "{result:?}");
     }
 
     pub(crate) fn check_production_cancel_targets(

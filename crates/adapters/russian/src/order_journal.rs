@@ -9524,6 +9524,20 @@ mod tests {
                     .unwrap();
                 assert_eq!(owner.allows_day_addition(), index > 0);
                 assert!(!owner.allows_contract_reopening());
+
+                if index > 0 {
+                    let locked = 2501 * (n - 1);
+                    let balance =
+                        AccountBalance::new_checked(rub(10_000), rub(locked), rub(10_000 - locked))
+                            .unwrap();
+                    crate::class_execution::tests::check_working_day_readiness(
+                        &owner,
+                        &configured,
+                        &cache,
+                        &cmd,
+                        balance,
+                    );
+                }
                 let selected = configured.select(cmd.instrument_id).unwrap();
                 assert_eq!(
                     selected.instruments()[0].manifest.mapping.instrument,

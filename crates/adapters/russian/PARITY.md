@@ -3153,9 +3153,14 @@ Before submitting a new direct limit, the strategy uses
 the client checks the idle command lane, session window, journal and
 netting inventory. A production sale also requires agreement between
 the settled journal quantity and the native position. Pass the actual
-netting target when submitting a sale. This readiness check is for
-standalone orders on a quiet account. It cannot reserve the lane or
-predict admission of additions to a working DAY group.
+netting target when submitting a sale. For an additional standalone
+purchase under `with_derivative_day_orders`, readiness checks each
+native acceptance against the retained submission, account, client,
+venue ID and time. The RUB balance and locked amount must match the
+journal. Working quantities count toward the position limit on their
+own contract. A pending cancellation or fill stops further purchases.
+The same checks run before submission. Readiness does not reserve the
+lane or replace the broker checks for current collateral and fees.
 
 ## Managed L2 books
 
