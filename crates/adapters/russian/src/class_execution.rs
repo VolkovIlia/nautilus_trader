@@ -2627,7 +2627,11 @@ impl ExecutionClient for ClassExecutionClient {
         // A release requires exclusive admission. Check before the emulator
         // consumes the trigger. Submission still reserves the lane and checks
         // a fresh broker cut independently.
-        let contracts = Arc::clone(&self.scope.listings);
+        let contracts = if self.scope.is_derivative() && !self.scope.multiple_contracts() {
+            Arc::from(self.scope.instruments())
+        } else {
+            Arc::clone(&self.scope.listings)
+        };
         let client = self.id;
         let multiple = self.scope.multiple_contracts();
         let mode = self.derivative_mode;
@@ -2717,14 +2721,21 @@ impl ExecutionClient for ClassExecutionClient {
             };
             let journal = owner.journal();
 
-            if multiple
-                && !owner.derivative_risk.as_ref().is_some_and(|risk| {
-                    risk.validate(journal.account(), order.strategy_id(), &contracts, now)
-                        .is_ok()
-                        && submission::check_trigger_limits(cache, order, risk).is_ok()
-                })
-            {
-                return false;
+            if derivative.is_some() {
+                if let Some(risk) = &owner.derivative_risk {
+                    if risk
+                        .validate(journal.account(), order.strategy_id(), &contracts, now)
+                        .is_err()
+                        || submission::check_trigger_limits(
+                            cache, order, risk, client, account, &contracts,
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
+                } else if multiple {
+                    return false;
+                }
             }
 
             if journal.require_consistent_executions().is_err()

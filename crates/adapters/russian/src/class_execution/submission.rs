@@ -791,45 +791,72 @@ pub(super) fn standalone_contract_trigger(
         && !original.quote_quantity
 }
 
-// A partial cover may leave a short position. Check the residual against
-// the current profile before consuming the trigger, even if the original
-// order was valid when the strategy created it.
+// A trigger must stay local when the native position has already used
+// the strategy's capacity. Broker funding is checked again on dispatch.
 pub(super) fn check_trigger_limits(
     cache: &Cache,
     order: &OrderAny,
     risk: &crate::production_risk::ProductionDerivativeRisk,
+    client: ClientId,
+    account: AccountId,
+    contracts: &[crate::provider::VerifiedInstrument],
 ) -> anyhow::Result<()> {
+    let instrument = order.instrument_id();
+    let lot = contracts
+        .iter()
+        .find(|item| item.manifest.mapping.instrument == instrument)
+        .context("missing trigger contract")?
+        .manifest
+        .mapping
+        .lot_size;
     let quantity = order.quantity().as_decimal();
     anyhow::ensure!(quantity.is_integer(), "fractional contract trigger");
-    let projected = if order.is_reduce_only() {
+    let units = u64::try_from(quantity)?;
+    anyhow::ensure!(
+        lot > 0 && units.is_multiple_of(u64::from(lot)),
+        "contract trigger requires whole lots"
+    );
+    let positions = cache.positions_open(None, Some(&instrument), None, Some(&account), None);
+    let held = match positions.as_slice() {
+        [] => Decimal::ZERO,
+        [position] => {
+            verify_derivative_inventory(
+                cache,
+                client,
+                &positions,
+                order.trader_id(),
+                instrument,
+                order.strategy_id(),
+                order.client_order_id(),
+            )?;
+            position.signed_qty
+        }
+        _ => anyhow::bail!("ambiguous derivative trigger inventory"),
+    };
+    let delta = if order.is_buy() { quantity } else { -quantity };
+    if order.is_reduce_only() {
         let target = cache
             .position_id(&order.client_order_id())
             .context("missing trigger target")?;
-        let position = cache.position(target).context("missing trigger position")?;
-        let remaining = position
-            .quantity
-            .as_decimal()
-            .checked_sub(quantity)
-            .context("invalid protective order quantity")?;
         anyhow::ensure!(
-            remaining >= Decimal::ZERO && remaining.is_integer(),
-            "invalid contract remainder"
+            positions
+                .first()
+                .is_some_and(|position| position.id == *target
+                    && position.is_opposite_side(order.order_side()))
+                && held.abs() >= quantity,
+            "invalid protective order quantity"
         );
-
-        if order.is_buy() {
-            -remaining
-        } else {
-            remaining
-        }
-    } else {
-        // Purchase funding and the full inventory are rechecked on dispatch.
-        Decimal::ZERO
-    };
-    risk.check_position(
-        order.instrument_id(),
-        u64::try_from(quantity)?,
-        i64::try_from(projected)?,
-    )
+    }
+    let projected = held
+        .checked_add(delta)
+        .context("contract trigger position overflow")?;
+    anyhow::ensure!(projected.is_integer(), "fractional contract remainder");
+    let projected = i64::try_from(projected)?;
+    anyhow::ensure!(
+        projected.unsigned_abs().is_multiple_of(u64::from(lot)),
+        "contract remainder requires whole lots"
+    );
+    risk.check_position(instrument, units, projected)
 }
 
 // Check the original stop before consuming the trigger. In particular a
@@ -4737,6 +4764,124 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn trigger_units_include_existing_position_and_verified_lots(
+        #[values(false, true)] option: bool,
+        #[values(false, true)] single: bool,
+    ) {
+        use nautilus_model::enums::TriggerType;
+
+        let (_dir, first, cache, _, mut config) =
+            fixture(false, OrderSide::Buy, Money::from("5000 RUB"));
+        let client = first.id;
+        let account = first.account;
+        drop(first);
+        let id = if option {
+            add_option_contract(&mut config)
+        } else {
+            config.terms[0].instrument
+        };
+
+        if !option && !single {
+            add_option_contract(&mut config);
+        }
+
+        if single {
+            config.terms.retain(|row| row.instrument == id);
+            config
+                .reconciliation
+                .instruments
+                .retain(|row| row.manifest.mapping.instrument == id);
+        }
+        let item = config
+            .reconciliation
+            .instruments
+            .iter_mut()
+            .find(|row| row.manifest.mapping.instrument == id)
+            .unwrap();
+        let now = clock();
+        item.observed_at = now;
+        item.manifest.mapping.lot_size = 2;
+        config
+            .terms
+            .iter_mut()
+            .find(|row| row.instrument == id)
+            .unwrap()
+            .money
+            .lot_size = Decimal::from(2);
+        item.source = serde_json::json!({"instrument":{
+            "firstTradeDate":"1970-01-01T00:00:00Z",
+            "lastTradeDate":"2098-01-01T00:00:00Z",
+            "expirationDate":"2099-01-01T00:00:00Z",
+        }});
+        let instrument = if option {
+            InstrumentAny::OptionContract(crate::class_execution::tests::replay_option(id))
+        } else {
+            InstrumentAny::FuturesContract(crate::class_execution::tests::replay_future(id))
+        };
+        ioc_position(
+            &mut cache.borrow_mut(),
+            &instrument,
+            client,
+            account,
+            OrderSide::Sell,
+        );
+        let stop = |units: u64| {
+            OrderTestBuilder::new(OrderType::StopLimit)
+                .instrument_id(id)
+                .side(OrderSide::Buy)
+                .time_in_force(TimeInForce::Day)
+                .client_order_id(ClientOrderId::from("ADD"))
+                .trigger_price(Price::from("100.00"))
+                .price(Price::from("100.25"))
+                .emulation_trigger(TriggerType::BidAsk)
+                .quantity(Quantity::from(units))
+                .build()
+        };
+        let order = stop(18);
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client), false)
+            .unwrap();
+        let (mut profile, _, _) = crate::production_risk::tests::setup();
+        profile.strategy_id = order.strategy_id();
+        let seconds = now.as_u64() / 1_000_000_000;
+        profile.day_start_secs = seconds - (seconds + 10_800) % 86_400;
+        let limit = profile.limits.values().next().unwrap().clone();
+        profile.limits = HashMap::from([(id, limit)]);
+        let risk = crate::production_risk::ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 0,
+        };
+        let mode = if single {
+            DerivativeMode::Standard
+        } else {
+            DerivativeMode::Day
+        };
+        let adapter = ClassExecutionClient::new(
+            client,
+            order.trader_id(),
+            CacheView::new(cache.clone()),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap()
+        .with_order_policy(None, Some(risk), mode, true, None)
+        .unwrap();
+        assert!(
+            adapter
+                .admission
+                .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+        );
+        let check = adapter.order_release_check().unwrap();
+        let cache = cache.borrow();
+        assert!(check(&cache, &order));
+        assert!(!check(&cache, &stop(20)));
+        assert!(!check(&cache, &stop(1)));
+    }
+
+    #[rstest::rstest]
     #[case(DerivativeMode::Ioc, TimeInForce::Ioc)]
     #[case(DerivativeMode::DayAndIoc, TimeInForce::Ioc)]
     #[case(DerivativeMode::Day, TimeInForce::Day)]
@@ -4970,6 +5115,22 @@ mod tests {
         owner.try_lock().unwrap().derivative_risk = Some(foreign);
         emulator.on_quote_tick(tick);
         assert!(execution.get_messages().is_empty());
+        // A valid order size can exceed the remaining position capacity.
+        // Keep the original stop live until a later quote can release it.
+        let mut constrained = policy.clone();
+        constrained
+            .profile
+            .limits
+            .get_mut(&id)
+            .unwrap()
+            .max_position_units = 1;
+        owner.try_lock().unwrap().derivative_risk = Some(constrained);
+        emulator.on_quote_tick(tick);
+        assert!(execution.get_messages().is_empty());
+        assert_eq!(
+            cache.borrow().order(&cmd.client_order_id).unwrap().status(),
+            OrderStatus::Emulated
+        );
         owner.try_lock().unwrap().derivative_risk = Some(policy.clone());
         emulator.on_quote_tick(tick);
         emulator.on_quote_tick(tick);
