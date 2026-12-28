@@ -683,10 +683,19 @@ The other accepted catalog methods are `Etfs`, `Currencies`, `Bonds`,
 `Futures`, `Options`, `StructuredNotes`, `Dfas` and `Indicatives`. Rust
 `TBankClient::moex_catalog` takes an `InstrumentKind` and returns the
 optional native ID paired with the original `CatalogIdentity`.
-For futures and options, an empty broker response to the full catalog
-request raises an error even on HTTP 200. Keep the last snapshot for
-historical use and retry discovery before trading. A nonempty response
-alone cannot establish that the broker returned every listing.
+Shares, bonds, funds, currencies (including metals), futures and options
+require at least one MOEX row even when the broker returns HTTP 200.
+Structured notes, digital assets and indicatives may have no MOEX rows.
+
+For subsequent reads use `await client.moex_catalog("Shares", previous=rows)`
+or Rust `client.refresh_moex_catalog(InstrumentKind::Shares, &rows).await`.
+Pass the rows from the same broker method and environment. The check applies
+to all nine methods. Each prior UID must retain its native ID, FIGI, ticker
+and board, including inactive listings and boardless indicatives. New rows
+are welcome and results follow current broker order. A broker delisting
+requires an explicit review before replacing the baseline. An empty baseline
+checks only the new response. Neither read can identify listings missing
+from both responses or validate their economics.
 
 For a current derivatives provider use
 `await client.moex_active_derivatives("Futures")` or

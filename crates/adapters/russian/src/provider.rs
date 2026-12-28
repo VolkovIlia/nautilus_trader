@@ -795,6 +795,24 @@ impl TBankClient {
         moex_identities(kind, rows)
     }
 
+    /// Discover MOEX identities in broker order and require every supplied
+    /// identity from a prior full catalog to remain present and unchanged.
+    /// Include inactive listings. Review delistings before replacing the baseline.
+    ///
+    /// # Errors
+    /// Returns an error if the baseline is inconsistent, discovery fails or
+    /// a prior identity disappears or changes.
+    pub async fn refresh_moex_catalog(
+        &self,
+        kind: InstrumentKind,
+        previous: &[(Option<InstrumentId>, CatalogIdentity)],
+    ) -> anyhow::Result<Vec<(Option<InstrumentId>, CatalogIdentity)>> {
+        let baseline = catalog_baseline(kind, previous)?;
+        let current = self.moex_catalog(kind).await?;
+        check_catalog_coverage(baseline, &current)?;
+        Ok(current)
+    }
+
     /// Build a provider of API-enabled MOEX futures or options within their
     /// trading lifetime. This does not establish session or account permissions.
     ///
@@ -1018,17 +1036,75 @@ fn active_derivatives(
     Ok(listings)
 }
 
+fn catalog_native_id(
+    kind: InstrumentKind,
+    identity: &CatalogIdentity,
+) -> anyhow::Result<Option<InstrumentId>> {
+    let id = if matches!(kind, InstrumentKind::Indicatives) && identity.class_code.is_empty() {
+        segment(&identity.uid)?;
+        anyhow::ensure!(
+            !identity.ticker.trim().is_empty(),
+            "missing indicative ticker"
+        );
+        None
+    } else {
+        Some(identity.instrument_id()?)
+    };
+
+    if let Some(figi) = &identity.figi {
+        segment(figi)?;
+    }
+    Ok(id)
+}
+
+fn catalog_baseline(
+    kind: InstrumentKind,
+    previous: &[(Option<InstrumentId>, CatalogIdentity)],
+) -> anyhow::Result<HashMap<&str, &CatalogIdentity>> {
+    let mut baseline = HashMap::new();
+    let mut native = HashSet::new();
+
+    for (id, identity) in previous {
+        anyhow::ensure!(
+            identity.venue() == "MOEX" && catalog_native_id(kind, identity)? == *id,
+            "inconsistent prior MOEX identity"
+        );
+        anyhow::ensure!(
+            id.is_none_or(|id| native.insert(id))
+                && baseline.insert(identity.uid.as_str(), identity).is_none(),
+            "duplicate prior MOEX identity"
+        );
+    }
+    Ok(baseline)
+}
+
+fn check_catalog_coverage(
+    mut baseline: HashMap<&str, &CatalogIdentity>,
+    current: &[(Option<InstrumentId>, CatalogIdentity)],
+) -> anyhow::Result<()> {
+    for (_, identity) in current {
+        if let Some(prior) = baseline.remove(identity.uid.as_str()) {
+            anyhow::ensure!(
+                prior.ticker == identity.ticker
+                    && prior.class_code == identity.class_code
+                    && prior.figi == identity.figi,
+                "changed MOEX identity for UID {}",
+                identity.uid
+            );
+        }
+    }
+    anyhow::ensure!(
+        baseline.is_empty(),
+        "missing {} prior MOEX identities",
+        baseline.len()
+    );
+    Ok(())
+}
+
 fn moex_identities(
     kind: InstrumentKind,
     rows: &[Value],
 ) -> anyhow::Result<Vec<(Option<InstrumentId>, CatalogIdentity)>> {
-    // During a reference refresh the broker can return HTTP 200 with
-    // zero rows even for the full catalog, which includes expired contracts.
-    anyhow::ensure!(
-        !rows.is_empty() || !matches!(kind, InstrumentKind::Futures | InstrumentKind::Options),
-        "empty T-Bank {} catalog",
-        kind.method()
-    );
     let mut identities = Vec::new();
     let mut ids = HashSet::new();
     let mut uids = HashSet::new();
@@ -1040,25 +1116,26 @@ fn moex_identities(
         if identity.venue() != "MOEX" {
             continue;
         }
-        let id = if matches!(kind, InstrumentKind::Indicatives) && identity.class_code.is_empty() {
-            segment(&identity.uid)?;
-            anyhow::ensure!(
-                !identity.ticker.trim().is_empty(),
-                "missing indicative ticker"
-            );
-            None
-        } else {
-            let id = identity.instrument_id()?;
-            anyhow::ensure!(ids.insert(id), "board-qualified instrument ID collision");
-            Some(id)
-        };
         identity.figi = identity.figi.filter(|s| !s.is_empty());
-
-        if let Some(figi) = &identity.figi {
-            segment(figi)?;
-        }
+        let id = catalog_native_id(kind, &identity)?;
+        anyhow::ensure!(
+            id.is_none_or(|id| ids.insert(id)),
+            "board-qualified instrument ID collision"
+        );
         identities.push((id, identity));
     }
+    // HTTP 200 can contain no listings during a broker reference refresh.
+    anyhow::ensure!(
+        !identities.is_empty()
+            || matches!(
+                kind,
+                InstrumentKind::StructuredNotes
+                    | InstrumentKind::Dfas
+                    | InstrumentKind::Indicatives
+            ),
+        "empty T-Bank {} catalog",
+        kind.method()
+    );
     Ok(identities)
 }
 
@@ -3396,6 +3473,55 @@ pub(crate) mod tests {
             moex_identities(InstrumentKind::Indicatives, &[])
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentKind::Shares)]
+    #[case(InstrumentKind::Bonds)]
+    #[case(InstrumentKind::Currencies)]
+    #[case(InstrumentKind::Etfs)]
+    #[case(InstrumentKind::Options)]
+    #[case(InstrumentKind::Futures)]
+    fn catalog_refresh_rejects_empty_moex_coverage(#[case] kind: InstrumentKind) {
+        let mut foreign = listing();
+        foreign["realExchange"] = json!("REAL_EXCHANGE_RTS");
+        assert!(moex_identities(kind, &[]).is_err());
+        assert!(moex_identities(kind, &[foreign]).is_err());
+    }
+
+    #[rstest::rstest]
+    fn catalog_refresh_requires_every_uid_even_with_more_rows() {
+        let kind = InstrumentKind::Indicatives;
+        let boardless = json!({"uid":"index","ticker":"TRTI","exchange":"MOEX"});
+        let mut extra = boardless.clone();
+        extra["uid"] = json!("other");
+        extra["ticker"] = json!("OTHER");
+        let previous = moex_identities(kind, &[listing(), boardless.clone()]).unwrap();
+        let baseline = catalog_baseline(kind, &previous).unwrap();
+        let mut inactive = listing();
+        inactive["apiTradeAvailableFlag"] = json!(false);
+        let fresh = moex_identities(kind, &[extra.clone(), boardless, inactive]).unwrap();
+        check_catalog_coverage(baseline.clone(), &fresh).unwrap();
+        let mut changed = extra.clone();
+        changed["uid"] = json!("third");
+        let missing = moex_identities(kind, &[listing(), extra, changed]).unwrap();
+        assert!(check_catalog_coverage(baseline, &missing).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("figi", "other")]
+    #[case("ticker", "OTHER")]
+    #[case("classCode", "OTHER")]
+    #[case("uid", "other")]
+    fn catalog_refresh_rejects_reassigned_identities(#[case] key: &str, #[case] replacement: &str) {
+        let kind = InstrumentKind::Shares;
+        let previous = moex_identities(kind, &[listing()]).unwrap();
+        let mut changed = listing();
+        changed[key] = json!(replacement);
+        let fresh = moex_identities(kind, &[changed]).unwrap();
+        assert!(
+            check_catalog_coverage(catalog_baseline(kind, &previous).unwrap(), &fresh).is_err()
         );
     }
 

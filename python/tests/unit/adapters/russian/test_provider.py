@@ -6684,6 +6684,25 @@ async def test_refresh_active_derivatives_checks_catalog_before_io() -> None:
         await history.refresh_active_derivatives(futures)
 
 
+@pytest.mark.asyncio
+async def test_moex_catalog_checks_previous_identities_before_io() -> None:
+    """
+    Reject malformed or duplicate prior rows before contacting the broker.
+    """
+    history = TBankHistoryClient("sandbox", "test-token")
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    row = (instrument, "uid", None, "SBER", "TQBR")
+    with pytest.raises(RuntimeError, match="duplicate prior MOEX identity"):
+        await history.moex_catalog("Shares", previous=[row, row])
+
+    with pytest.raises(RuntimeError, match="inconsistent prior MOEX identity"):
+        await history.moex_catalog("Shares", previous=[(instrument, "uid", None, "SBER", "TQTF")])
+
+    index = (None, "index", None, "TRTI", "")
+    with pytest.raises(RuntimeError, match="duplicate prior MOEX identity"):
+        await history.moex_catalog("Indicatives", previous=[index, index])
+
+
 def test_catalog_rejects_non_catalog_method_before_io() -> None:
     """
     Limit discovery to the broker catalog endpoints.

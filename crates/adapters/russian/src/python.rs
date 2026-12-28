@@ -42,7 +42,7 @@ use crate::{
     BarMapping,
     broker_report::{BrokerReportCoverage, BrokerReportPeriod, BrokerReportTask},
     calendar::{CoverageReport, HistoricalCalendar, TradingSession},
-    catalog::dfa::DfaListing,
+    catalog::{CatalogIdentity, dfa::DfaListing},
     data::{
         CalendarPolicy, HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig,
         MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
@@ -1471,12 +1471,40 @@ impl PyTBankHistoryClient {
     /// List native ID, UID, optional FIGI, ticker and board by broker catalog method.
     /// Indicatives without a board have None for the native ID.
     /// Inactive rows are included. Discovery grants no trading authority.
+    /// Pass previous rows from the same method to require unchanged coverage.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[tuple[nautilus_trader.model.InstrumentId | None, str, str | None, str, str]]]", imports = ("typing","nautilus_trader.model")))]
-    fn moex_catalog<'py>(&self, py: Python<'py>, method: &str) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (method, *, previous=None))]
+    fn moex_catalog<'py>(
+        &self,
+        py: Python<'py>,
+        method: &str,
+        #[gen_stub(override_type(type_repr = "typing.Sequence[tuple[nautilus_trader.model.InstrumentId | None, str, str | None, str, str]] | None", imports = ("typing","nautilus_trader.model")))]
+        previous: Option<Vec<PyCatalogRow>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let kind = parse_catalog_method(method)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let entries = client.moex_catalog(kind).await.map_err(to_pyruntime_err)?;
+            let previous = previous
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, uid, figi, ticker, class_code)| {
+                    (
+                        id,
+                        CatalogIdentity {
+                            uid,
+                            figi,
+                            ticker,
+                            class_code,
+                            real_exchange: Some("REAL_EXCHANGE_MOEX".into()),
+                            exchange: None,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let entries = client
+                .refresh_moex_catalog(kind, &previous)
+                .await
+                .map_err(to_pyruntime_err)?;
             Ok(entries
                 .into_iter()
                 .map(|(id, row)| (id, row.uid, row.figi, row.ticker, row.class_code))
@@ -2899,6 +2927,7 @@ static TBANK_CLIENT_ID: std::sync::LazyLock<ClientId> =
     std::sync::LazyLock::new(|| ClientId::from(TBANK));
 static TBANK_VENUE: std::sync::LazyLock<Venue> = std::sync::LazyLock::new(|| Venue::from("MOEX"));
 
+type PyCatalogRow = (Option<InstrumentId>, String, Option<String>, String, String);
 type PyCatalogSelection = (Py<PyTBankInstrumentProvider>, Option<Vec<InstrumentId>>);
 
 /// Load a configured set of MOEX instruments using published terms and broker UIDs.
