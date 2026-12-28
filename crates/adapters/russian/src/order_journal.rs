@@ -6369,7 +6369,46 @@ impl OrderJournal {
                 )? == OrderInstruction::LimitDay,
             "expected one standalone DAY purchase in the production scope"
         );
-        let requests = self.ordered_contracts()?;
+        self.working_day_inventory(cmd, self.ordered_contracts()?)
+    }
+
+    pub(crate) fn sandbox_day_preview(
+        &self,
+        cmd: &SubmitOrder,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<(Vec<UUID4>, HashMap<InstrumentId, i64>)> {
+        self.check_preview_identity(cmd, None)?;
+        let requests = self.pending();
+        anyhow::ensure!(
+            self.production_instrument.is_none()
+                && self.contract_queue_resolved(false)?
+                && !self.has_pending_list_members()?
+                && cmd.order_init.order_side == OrderSide::Buy
+                && PreparedOrder::check_command(
+                    cmd,
+                    cmd.instrument_id,
+                    crate::class_recovery::clock()
+                )? == OrderInstruction::LimitDay,
+            "expected one sandbox DAY purchase"
+        );
+
+        for &id in &requests {
+            self.verify_class_peer(id)?;
+            let entry = &self.entries[&id];
+            entry
+                .admission
+                .as_deref()
+                .context("missing sandbox DAY admission")?
+                .verify_profile(&entry.order, risk)?;
+        }
+        self.working_day_inventory(cmd, requests)
+    }
+
+    fn working_day_inventory(
+        &self,
+        cmd: &SubmitOrder,
+        requests: Vec<UUID4>,
+    ) -> anyhow::Result<(Vec<UUID4>, HashMap<InstrumentId, i64>)> {
         self.verify_working_limits(&requests)?;
         let mut working = HashMap::new();
         let at = cmd.order_init.ts_init.min(cmd.order_init.ts_event);

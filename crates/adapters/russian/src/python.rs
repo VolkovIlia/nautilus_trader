@@ -5531,6 +5531,21 @@ impl TBankSandboxExecutionClientConfig {
             .transpose()
     }
 
+    /// Return configured limits for grouped DAY entry and IOC reduction, or None without both routes.
+    fn long_day_limits_json(&self, instrument_id: InstrumentId) -> PyResult<Option<String>> {
+        let Some(risk) = self.derivative_risk.clone() else {
+            return Ok(None);
+        };
+        let config = self
+            .settlement_config()
+            .with_derivative_risk(risk)
+            .map_err(to_pyvalue_err)?;
+        sandbox_derivative_policy(self.derivative_mode, config)?
+            .long_day_limits(instrument_id)
+            .map(|limits| serde_json::to_string(&limits).map_err(to_pyvalue_err))
+            .transpose()
+    }
+
     /// Enable standalone IOC limits for a profiled multi-contract sandbox account.
     fn with_derivative_ioc(&self) -> PyResult<Self> {
         if self.max_list_age_ns.is_some()
@@ -6835,6 +6850,18 @@ impl PyTBankProductionExecutionClientConfig {
         };
         policy
             .long_ioc_limits(&self.execution, risk, instrument_id)
+            .map_err(to_pyvalue_err)?
+            .map(|limits| serde_json::to_string(&limits).map_err(to_pyvalue_err))
+            .transpose()
+    }
+
+    /// Return configured limits for grouped DAY entry and IOC reduction, or None without both routes.
+    fn long_day_limits_json(&self, instrument_id: InstrumentId) -> PyResult<Option<String>> {
+        let Some((policy, risk)) = &self.contract_policy else {
+            return Ok(None);
+        };
+        policy
+            .long_day_limits(&self.execution, risk, instrument_id)
             .map_err(to_pyvalue_err)?
             .map(|limits| serde_json::to_string(&limits).map_err(to_pyvalue_err))
             .transpose()

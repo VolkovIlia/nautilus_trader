@@ -3856,6 +3856,86 @@ mod tests {
                     VenueOrderId::from(venue.as_str()),
                 ))
                 .unwrap();
+
+            if orders.is_empty() {
+                let copy = dir.path().join("day-preview.jsonl");
+                std::fs::copy(&path, &copy).unwrap();
+                let mut owner =
+                    SandboxOrderClient::reopen(&copy, "account", "fixture".into(), 1).unwrap();
+                owner.derivative_mode = DerivativeMode::DayAndIoc;
+                owner.derivative_risk = Some(risk.clone());
+                let client = ClientId::from("TBANK");
+                let cache_for = |route| {
+                    let mut cache = Cache::default();
+                    let balance = AccountBalance::new(
+                        Money::from("100 RUB"),
+                        Money::from("25 RUB"),
+                        Money::from("75 RUB"),
+                    );
+                    cache
+                        .add_account(AccountAny::from(AccountState::new(
+                            account,
+                            AccountType::Margin,
+                            vec![balance],
+                            vec![],
+                            true,
+                            UUID4::new(),
+                            at,
+                            at,
+                            Some(Currency::RUB()),
+                        )))
+                        .unwrap();
+                    cache.add_client_account(client, account);
+                    cache.set_strategy_oms_type(cmd.strategy_id, OmsType::Netting);
+                    let mut peer = OrderAny::try_from(native.init_event().clone()).unwrap();
+                    peer.apply(OrderEventAny::Submitted(event)).unwrap();
+                    let OrderEventAny::Accepted(mut accepted) = TestOrderEventStubs::accepted(
+                        &peer,
+                        account,
+                        VenueOrderId::from(venue.as_str()),
+                    ) else {
+                        unreachable!()
+                    };
+                    accepted.ts_event = at;
+                    accepted.ts_init = at;
+                    peer.apply(OrderEventAny::Accepted(accepted)).unwrap();
+                    cache.add_order(peer, None, Some(route), false).unwrap();
+                    cache
+                };
+                let check = |cache: &Cache, id, tif| {
+                    let next = OrderTestBuilder::new(OrderType::Limit)
+                        .instrument_id(id)
+                        .client_order_id(ClientOrderId::from("DAY-NEXT"))
+                        .side(OrderSide::Buy)
+                        .time_in_force(tif)
+                        .quantity(Quantity::from(10))
+                        .price(Price::from("100.00"))
+                        .ts_init(at)
+                        .build();
+                    submission::check_direct_contract(
+                        cache,
+                        &next,
+                        &owner,
+                        client,
+                        account,
+                        scope.instruments(),
+                        at,
+                    )
+                };
+                let cache = cache_for(client);
+                check(&cache, premium.instrument, TimeInForce::Day).unwrap();
+                assert!(check(&cache, points.instrument, TimeInForce::Day).is_err());
+                assert!(check(&cache, premium.instrument, TimeInForce::Ioc).is_err());
+                assert!(
+                    check(
+                        &cache_for(ClientId::from("OTHER")),
+                        premium.instrument,
+                        TimeInForce::Day
+                    )
+                    .is_err()
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(&copy).unwrap());
+            }
             orders.push((order, native, item, terms));
         }
         let index = usize::from(target_family == InstrumentFamily::Option);

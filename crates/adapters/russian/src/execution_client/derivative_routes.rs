@@ -47,7 +47,45 @@ pub struct LongIocLimits {
     pub max_position_units: i64,
 }
 
+/// Direct DAY purchase and targeted IOC reduction limits for one contract.
+/// Production binds the first instrument and a journal-wide purchase count.
+/// Sandbox profiles have no such group restrictions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct LongDayLimits {
+    pub strategy_id: StrategyId,
+    pub day_start_secs: u64,
+    pub lot_size: u32,
+    pub max_order_units: i64,
+    pub max_position_units: i64,
+    pub anchor: Option<InstrumentId>,
+    pub max_entries: Option<u32>,
+}
+
 impl ContractPolicy {
+    pub(crate) fn long_day_limits(
+        self,
+        config: &TBankProductionExecutionConfig,
+        risk: &ProductionDerivativeRisk,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<LongDayLimits>> {
+        if !matches!(self, Self::DayGroupLongOnly(_)) {
+            return Ok(None);
+        }
+        Ok(self
+            .routes(config, risk)?
+            .into_iter()
+            .find(|row| row.instrument_id == instrument_id && row.side == OrderSide::Buy)
+            .map(|row| LongDayLimits {
+                strategy_id: row.strategy_id,
+                day_start_secs: row.day_start_secs,
+                lot_size: row.lot_size,
+                max_order_units: row.max_order_units,
+                max_position_units: row.max_position_units,
+                anchor: Some(row.anchor),
+                max_entries: Some(row.max_entries),
+            }))
+    }
+
     pub(crate) fn long_ioc_limits(
         self,
         config: &TBankProductionExecutionConfig,
@@ -77,6 +115,24 @@ impl ContractPolicy {
 }
 
 impl TBankSandboxOrderConfig {
+    /// Return limits for a DAY group purchase followed by a direct IOC reduction.
+    #[must_use]
+    pub fn long_day_limits(&self, instrument_id: InstrumentId) -> Option<LongDayLimits> {
+        if self.derivative_mode != DerivativeMode::DayAndIoc {
+            return None;
+        }
+        let limits = self.long_ioc_limits(instrument_id)?;
+        Some(LongDayLimits {
+            strategy_id: limits.strategy_id,
+            day_start_secs: limits.day_start_secs,
+            lot_size: limits.lot_size,
+            max_order_units: limits.max_order_units,
+            max_position_units: limits.max_position_units,
+            anchor: None,
+            max_entries: None,
+        })
+    }
+
     /// Return the profiled limits for a direct IOC long round trip, if configured.
     #[must_use]
     pub fn long_ioc_limits(&self, instrument_id: InstrumentId) -> Option<LongIocLimits> {
@@ -269,6 +325,22 @@ impl ContractPolicy {
 }
 
 impl TBankProductionExecutionFactory {
+    /// Return limits for a DAY group purchase followed by a direct IOC reduction.
+    ///
+    /// # Errors
+    /// Returns an error if the configured contract inventory is inconsistent.
+    pub fn long_day_limits(
+        config: &dyn ClientConfig,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<LongDayLimits>> {
+        let Some(config) = config.as_any().downcast_ref::<ContractOrderConfig>() else {
+            return Ok(None);
+        };
+        config
+            .policy
+            .long_day_limits(&config.execution, &config.risk, instrument_id)
+    }
+
     /// Return the profiled limits for a direct IOC long round trip, if configured.
     ///
     /// # Errors
@@ -377,6 +449,19 @@ mod tests {
         assert!(routes(&config).unwrap().is_empty());
         let configured = config.with_contract_policy(policy, risk).unwrap();
         let rows = routes(configured.as_ref()).unwrap();
+        let day =
+            TBankProductionExecutionFactory::long_day_limits(configured.as_ref(), id).unwrap();
+        assert_eq!(
+            day.is_some(),
+            matches!(policy, ContractPolicy::DayGroupLongOnly(_))
+        );
+
+        if let Some(day) = day {
+            assert_eq!(day.anchor, Some(id));
+            assert_eq!(day.max_entries, Some(4));
+            assert_eq!(day.strategy_id, strategy);
+            assert_eq!(day.lot_size, 10);
+        }
         let limits =
             TBankProductionExecutionFactory::long_ioc_limits(configured.as_ref(), id).unwrap();
         assert_eq!(

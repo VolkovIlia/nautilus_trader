@@ -2352,6 +2352,156 @@ def test_contract_window_native_round_trip(
         node.dispose()
 
 
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("option_first", [False, True])
+@pytest.mark.parametrize(("cancel_second", "early"), [(False, False), (True, False), (False, True)])
+def test_contract_window_group_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chunk_size: int | None,
+    option_first: bool,
+    cancel_second: bool,
+    early: bool,
+) -> None:
+    """
+    Run grouped DAY entries and targeted IOC sales on a mixed native portfolio.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from contract_window import ContractGroupWindow
+    from contract_window import ContractGroupWindowConfig
+    from contract_window import DayContract
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    legs = []
+    data = []
+
+    def quote(key: InstrumentId, ts: int, bid: str, ask: str, size: int = 2) -> QuoteTick:
+        return QuoteTick(
+            key,
+            Price.from_str(bid),
+            Price.from_str(ask),
+            Quantity.from_int(size),
+            Quantity.from_int(1 if early else 2),
+            ts,
+            ts,
+        )
+
+    for index, option in enumerate([option_first, not option_first]):
+        listing = _premium_option_listing() if option else _future_listing("TYPE_SECURITY", "SBER")
+        family = "option" if option else "future"
+        listing["uid"] = f"{family}-uid"
+        listing["positionUid"] = f"{family}-pos"
+        provider = TBankInstrumentProvider.from_listings(json.dumps([[family, listing]]), 100)
+        key = provider.mappings[0][0]
+        source = json.dumps({"instrument": listing})
+        native = (
+            provider.load_reference(key, source, 101)
+            if option
+            else provider.load_futures_reference(source, 101, quote(key, 101, "1.00", "1.01"))
+        )
+        catalog.write_instruments([native])
+        catalog.write_quotes(
+            [
+                quote(key, 200 + index, "1.04", "1.05"),
+                quote(key, 300 + index * 10, "1.00", "1.05"),
+                quote(key, 305 + index * 10, "1.00", "1.01" if early else "1.05"),
+                quote(
+                    key,
+                    400 + index * 10,
+                    "1.00",
+                    "1.05" if early or (cancel_second and index) else "1.01",
+                ),
+                quote(key, 500 + index * 10, "1.01", "1.06"),
+                quote(key, 600 + index * 10, "1.03", "1.06", 1),
+                quote(key, 700 + index * 10, "1.04", "1.06"),
+                quote(key, 800 + index * 10, "1.04", "1.06"),
+            ],
+        )
+        legs.append(DayContract(key, 2, Price.from_str("1.01"), Price.from_str("1.02")))
+        data.extend(
+            BacktestDataConfig(
+                data_type=kind,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=key,
+            )
+            for kind in (NautilusDataType.Instrument, NautilusDataType.QuoteTick)
+        )
+
+    run = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.MARGIN,
+                book_type=BookType.L1_MBP,
+                liquidity_consumption=True,
+                base_currency=Currency.from_str("RUB"),
+                starting_balances=["10000 RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=data,
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        start=150,
+        end=900,
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    config = ContractGroupWindowConfig(
+        contracts=tuple(legs),
+        strategy_id=StrategyId("DayGroup-001"),
+        oms_type=OmsType.NETTING,
+        first_trade=250,
+        exit_from=500,
+        max_quote_age_ns=10,
+        retry_interval_ns=50,
+        max_exits=2,
+    )
+
+    strategy = ContractGroupWindow(config)
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, strategy)
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(run.id)
+        orders = sorted(cache.orders(), key=lambda o: o.ts_init)
+        assert [o.ts_init for o in orders if o.is_buy] == ([300] if early else [300, 310])
+        assert [o.ts_init for o in orders if o.is_sell] == (
+            [600] if early else [600, 700] if cancel_second else [600, 610, 700, 710]
+        )
+        assert all(o.is_closed for o in orders)
+        assert orders[0].filled_qty == Quantity.from_int(1 if early else 2)
+        if not early:
+            assert orders[1].filled_qty == Quantity.from_int(0 if cancel_second else 2)
+
+        for o in (order for order in orders if order.is_sell):
+            assert o.is_reduce_only
+            assert o.time_in_force == TimeInForce.IOC
+            assert o.position_id == netting_position_id(o.instrument_id, strategy.strategy_id)
+            assert o.filled_qty == Quantity.from_int(1)
+        assert not cache.positions_open()
+        saved = strategy.save()
+    finally:
+        node.dispose()
+
+    restored = ContractGroupWindow(config)
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, restored)
+        with pytest.raises(RuntimeError, match="invalid DAY group"):
+            restored.load(saved | {"cancels": b'{"foreign":600}'})
+        restored.load(saved)
+        assert restored.save() == saved
+        assert len(node.run()) == 1
+        assert not node.get_engine_cache(run.id).orders()
+    finally:
+        node.dispose()
+
+
 def test_contract_window_rejects_mismatched_and_invalid_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -11481,7 +11631,41 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         config.with_derivative_day()
     with pytest.raises(ValueError, match="derivative profile"):
         config.with_derivative_day_and_ioc()
+    from contract_window import ContractGroupWindow
+    from contract_window import ContractGroupWindowConfig
+    from contract_window import DayContract
+
     combined = guarded.with_derivative_day_and_ioc()
+
+    parameters = {
+        "contracts": tuple(
+            DayContract(
+                InstrumentId.from_str(value),
+                1,
+                Price.from_str("1.00"),
+                Price.from_str("1.01"),
+            )
+            for value in ids.values()
+        ),
+        "strategy_id": StrategyId("TEST-001"),
+        "oms_type": OmsType.NETTING,
+        "first_trade": 75600_000_000_000,
+        "exit_from": 75601_000_000_000,
+        "max_quote_age_ns": 10,
+        "retry_interval_ns": 50,
+        "max_exits": 2,
+    }
+
+    bound = ContractGroupWindowConfig.for_broker(combined, **parameters)
+    assert bound.account_id == combined.account_id
+    assert ContractGroupWindow(bound).strategy_id == bound.strategy_id
+    with pytest.raises(ValueError, match="grouped DAY entry"):
+        ContractGroupWindowConfig.for_broker(guarded, **parameters)
+    with pytest.raises(ValueError, match="configured profile"):
+        ContractGroupWindowConfig.for_broker(
+            combined,
+            **(parameters | {"strategy_id": StrategyId("OTHER-001")}),
+        )
     assert combined.require_exchange_session
     with pytest.raises(ValueError, match="no other mode"):
         combined.with_derivative_day()
@@ -11504,8 +11688,13 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
 
     for contract in ids.values():
         key = InstrumentId.from_str(contract)
+        assert trading.long_day_limits_json(key) is None
         for inactive in (config, guarded, cancellation, day):
+            assert inactive.long_day_limits_json(key) is None
             assert inactive.long_ioc_limits_json(key) is None
+        assert json.loads(combined.long_day_limits_json(key)) == json.loads(
+            combined.long_ioc_limits_json(key),
+        ) | {"anchor": None, "max_entries": None}
 
         for enabled in (combined, trading):
             assert json.loads(enabled.long_ioc_limits_json(key)) == {

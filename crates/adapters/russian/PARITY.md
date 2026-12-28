@@ -3162,6 +3162,58 @@ own contract. A pending cancellation or fill stops further purchases.
 The same checks run before submission. Readiness does not reserve the
 lane or replace the broker checks for current collateral and fees.
 
+### A DAY group with targeted IOC sales
+
+The same module provides `ContractGroupWindow`. Configure two to 128
+distinct contracts in submission order, starting with the production
+anchor. Use a dedicated strategy ID and account. The strategy posts one
+DAY buy per contract at its configured limit. Each subsequent entry
+requires every prior purchase to be accepted and unfilled. A partial
+fill stops new purchases. The orders are independent and can fill in
+any order. The group has no atomic execution guarantee.
+
+```python
+from contract_window import ContractGroupWindow, ContractGroupWindowConfig, DayContract
+
+parameters = dict(
+    contracts=(
+        DayContract(future_id, future_lots, future_cap, future_floor),
+        DayContract(option_id, option_lots, option_cap, option_floor),
+    ),
+    strategy_id=strategy_id,
+    oms_type=OmsType.NETTING,
+    first_trade=start_ns,
+    exit_from=exit_ns,
+    max_quote_age_ns=1_000_000_000,
+    retry_interval_ns=5_000_000_000,
+    max_exits=3,
+)
+replay = ContractGroupWindow(ContractGroupWindowConfig(**parameters))
+live = ContractGroupWindow(ContractGroupWindowConfig.for_broker(execution, **parameters))
+```
+
+Supply native `Price` values and register one instance with the node.
+For sandbox use a profiled `with_derivative_day_and_ioc()` configuration.
+Production requires `with_derivative_day_long_only` and can send real
+orders. Use `long_day_limits_json(instrument_id)` on either Python
+configuration or `long_day_limits` on the Rust sandbox order config
+or production factory. The production anchor and purchase count are
+absent in sandbox. A missing route returns `None`. Sandbox readiness
+accepts another direct DAY buy only after matching the pending orders
+to independent unfilled acceptances with the same owner and profile.
+It checks free RUB and projected units. Dispatch reprices working
+orders against the broker wallet. IOC and local triggers still require
+an idle account.
+
+After the cutoff, each fresh quote can cancel one outstanding purchase.
+Once all orders are terminal the strategy sells the verified remainder
+of the quoted contract at the bid, subject to its floor and per-contract
+attempt limit. Persist the strategy state and native cache as above.
+The strategy needs quotes to cancel and exit. A feed outage, low bid
+or exhausted retries can leave working orders or open positions.
+Stopping the strategy unsubscribes from quotes and leaves orders intact.
+Monitor the account independently.
+
 ## Managed L2 books
 
 Use the standard strategy subscription to receive complete exchange books

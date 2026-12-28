@@ -2700,6 +2700,7 @@ impl ExecutionClient for ClassExecutionClient {
             .map(|account| account.cloned())
     }
     fn order_release_check(&self) -> Option<OrderReleaseCheck> {
+        use nautilus_model::enums::TimeInForce;
         // A release requires exclusive admission. Check before the emulator
         // consumes the trigger. Submission still reserves the lane and checks
         // a fresh broker cut independently.
@@ -2812,7 +2813,11 @@ impl ExecutionClient for ClassExecutionClient {
                     .is_some_and(|gate| gate.state() == ClassAdmission::Ready)
                 || cache.account(&account).is_none()
                 || cache.has_orders_open(None, None, None, Some(&account), None)
-                    && !(production && direct && !closing && mode == DerivativeMode::Day)
+                    && !(direct
+                        && !closing
+                        && mode.allows_day()
+                        && order.time_in_force() == TimeInForce::Day
+                        && (production || multiple))
                 || cache.has_orders_inflight(None, None, None, Some(&account), None)
             {
                 return false;

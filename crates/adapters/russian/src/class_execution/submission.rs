@@ -815,7 +815,14 @@ fn check_working_day_addition(
     cmd: &SubmitOrder,
 ) -> anyhow::Result<()> {
     let journal = owner.journal();
-    let (requests, units) = journal.working_day_preview(cmd)?;
+    let risk = owner
+        .derivative_risk
+        .as_ref()
+        .context("missing DAY profile")?;
+    let (requests, units) = match owner.environment() {
+        Environment::Sandbox => journal.sandbox_day_preview(cmd, risk)?,
+        Environment::Production => journal.working_day_preview(cmd)?,
+    };
     anyhow::ensure!(
         !requests.is_empty()
             && requests.len() == cache.orders_open_count(None, None, None, Some(&account), None)
@@ -833,7 +840,17 @@ fn check_working_day_addition(
     let balance = balances
         .get(&Currency::RUB())
         .context("missing DAY RUB balance")?;
-    journal.verify_day_wallet(&requests, *balance)?;
+
+    if owner.environment() == Environment::Production {
+        journal.verify_day_wallet(&requests, *balance)?;
+    } else {
+        // Sandbox collateral can differ from the original quote. Dispatch
+        // reprices all working orders against the latest broker wallet.
+        anyhow::ensure!(
+            crate::execution::money_nanos(balance.free)? > risk.min_free_rub_nanos,
+            "no free sandbox DAY budget"
+        );
+    }
 
     for request in requests {
         let intent = journal.order(request).context("missing DAY purchase")?;
@@ -865,11 +882,7 @@ fn check_working_day_addition(
     let projected = working
         .checked_add(i64::try_from(quantity)?)
         .context("working DAY position overflow")?;
-    owner
-        .derivative_risk
-        .as_ref()
-        .context("missing DAY profile")?
-        .check_position(cmd.instrument_id, u64::try_from(quantity)?, projected)
+    risk.check_position(cmd.instrument_id, u64::try_from(quantity)?, projected)
 }
 
 // An initialized strategy order has no cache route yet. Resolve the
@@ -899,7 +912,14 @@ pub(super) fn check_direct_contract(
     let id = init.instrument_id;
     let target = nautilus_common::cache::netting_position_id(id, init.strategy_id);
     let mode = owner.derivative_mode;
-    let addition = !closing && owner.allows_day_addition();
+    let addition = !closing
+        && init.time_in_force == TimeInForce::Day
+        && init.order_side == OrderSide::Buy
+        && (owner.allows_day_addition()
+            || !production
+                && mode.allows_day()
+                && contracts.len() > 1
+                && !journal.pending().is_empty());
     anyhow::ensure!(
         !owner.contract_triggers.requires(init.order_side)
             && init.ts_init <= now
@@ -967,19 +987,17 @@ pub(super) fn check_direct_contract(
                 "contract position differs from journal"
             );
         }
+    } else if addition {
+        return check_working_day_addition(cache, owner, client, account, contracts, cmd);
     } else if production {
         anyhow::ensure!(
             init.order_side == OrderSide::Buy
-                && (addition || journal.production_instrument() == Some(id))
+                && journal.production_instrument() == Some(id)
                 && cache
                     .positions_open(None, None, None, Some(&account), None)
                     .is_empty(),
             "expected flat contract opening"
         );
-
-        if addition {
-            return check_working_day_addition(cache, owner, client, account, contracts, cmd);
-        }
 
         if !journal.requests().is_empty() {
             anyhow::ensure!(owner.allows_contract_reopening(), "entry limit reached");
