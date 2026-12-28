@@ -5194,12 +5194,15 @@ impl Portfolio {
         };
 
         // A price at or below zero is valid where the instrument allows it
-        let allows_non_positive = || {
-            cache
-                .instrument(instrument_id)
-                .is_some_and(Instrument::allows_negative_price)
+        let instrument = cache.instrument(instrument_id);
+        let on_grid = |price: Price| {
+            instrument.is_none_or(|item| item.matches_required_price_increment(price))
         };
-        let is_valid = |price: &Price| price.as_decimal() > Decimal::ZERO || allows_non_positive();
+        let is_valid = |price: &Price| {
+            price.as_decimal() > Decimal::ZERO
+                || instrument.is_some_and(Instrument::allows_negative_price)
+        };
+        let valid_observation = |price: &Price| on_grid(*price) && is_valid(price);
         let mark_price = if self.config.use_mark_prices {
             cache.mark_price(instrument_id).map(|mark| mark.value)
         } else {
@@ -5209,6 +5212,9 @@ impl Portfolio {
         // zero counts only with size behind it
         let quote_price = || {
             cache.quote(instrument_id).and_then(|quote| {
+                if !on_grid(quote.bid_price) || !on_grid(quote.ask_price) {
+                    return None;
+                }
                 let (price, size) = match price_type {
                     PriceType::Bid => (quote.bid_price, quote.bid_size),
                     _ => (quote.ask_price, quote.ask_size),
@@ -5220,13 +5226,17 @@ impl Portfolio {
         let current = mark_price
             .filter(is_valid)
             .or_else(quote_price)
-            .or_else(|| cache.price(instrument_id, PriceType::Last).filter(is_valid))
+            .or_else(|| {
+                cache
+                    .price(instrument_id, PriceType::Last)
+                    .filter(valid_observation)
+            })
             .or_else(|| {
                 self.inner
                     .borrow()
                     .bar_close_prices
                     .get(instrument_id)
-                    .filter(|price| is_valid(price))
+                    .filter(|price| valid_observation(price))
                     .copied()
             });
         drop(cache);

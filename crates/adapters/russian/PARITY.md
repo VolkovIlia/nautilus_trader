@@ -4328,6 +4328,12 @@ valid bid and ask bars for a bar-based rate. The raw market data remain
 available for diagnostics. These checks do not round prices or replace the
 age limits below.
 
+For automatic position valuation, Portfolio skips a quote if either side is
+off-grid. It also checks the last trade and bar close before using them as
+fallbacks. If no eligible observation remains, the existing stale-price rules
+apply until a valid price arrives. Explicit scenario prices and independently
+calculated mark prices can fall between ticks and keep their original meaning.
+
 ## Market price age in RiskEngine
 
 Use the same age limit in live and backtest risk configurations to bound

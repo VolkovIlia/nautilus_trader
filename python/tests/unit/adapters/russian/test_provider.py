@@ -3936,6 +3936,53 @@ def test_native_moex_price_grid_local_trigger(cached: bool, trade: bool, cross: 
         engine.dispose()
 
 
+@pytest.mark.parametrize(("bid", "ask"), [("9.99", "10.10"), ("10.05", "10.09")])
+def test_native_moex_price_grid_portfolio(bid: str, ask: str) -> None:
+    """
+    Carry the previous valuation when either side is invalid, then recover.
+    """
+    row = SHARE | {"minPriceIncrement": {"nano": 50_000_000}}
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([row]), 100)
+    size = Quantity.from_int(20)
+    pnls = []
+
+    class ValuationProbe(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(equity.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_event == 101:
+                self.submit_order(
+                    self.order_factory.limit(equity.id, OrderSide.BUY, size, quote.ask_price),
+                )
+            else:
+                pnls.append(self.portfolio.unrealized_pnl(equity.id))
+
+    engine = BacktestEngine(BacktestEngineConfig(run_analysis=False, bypass_logging=True))
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(ValuationProbe(StrategyConfig()))
+        prices = [("9.95", "10.00"), ("9.95", "10.00"), (bid, ask), ("10.05", "10.10")]
+        engine.add_data(
+            [
+                QuoteTick(equity.id, Price.from_str(b), Price.from_str(a), size, size, at, at)
+                for at, (b, a) in enumerate(prices, 101)
+            ],
+        )
+        engine.run(start=100, end=110)
+        assert pnls == [Money.from_str(value) for value in ("-1 RUB", "-1 RUB", "1 RUB")]
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("bar", [False, True])
 def test_native_moex_price_grid_matching(bar: bool) -> None:
     """
