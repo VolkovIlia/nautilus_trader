@@ -3841,6 +3841,16 @@ error text, including context wrapped around a typed issue. A closing
 price can supply market data but cannot replace an executable bid for
 margin valuation.
 
+Each market data stream checks heartbeat time independently of trade,
+candle, book, index and status timestamps. A heartbeat must match the
+acknowledged stream. Timestamps must be positive, no later than receipt
+and strictly increasing within that connection. A new connection starts
+a new heartbeat sequence. Trade streams reject heartbeats older than
+150 seconds. Status and index streams reject heartbeats older than their
+35-second idle timeout. A legacy status or index heartbeat with only a
+stream ID cannot renew that timeout. Heartbeats never advance the candle
+recovery cursor or consume a trade sequence number.
+
 Keep the host clock synchronized and monitor its offset independently
 of market data latency. A lagging host can exhaust the subscription
 reconnect budget even when the network is healthy. If logs report

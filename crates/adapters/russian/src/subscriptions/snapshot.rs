@@ -13,7 +13,7 @@ use prost::Message;
 use tonic::Streaming;
 
 use crate::{
-    grpc::{Quotation, decimal, open_stream, stream_init_time, timestamp},
+    grpc::{Ping, Quotation, decimal, open_stream, stream_init_time, timestamp},
     market::{MarketLastPrice, MarketMapping},
     tbank::{Environment, TBankClient},
 };
@@ -119,10 +119,14 @@ struct Status {
     uid: String,
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct Ping {
-    #[prost(string, tag = "2")]
-    stream_id: String,
+impl Response {
+    fn event_time(&self) -> Option<prost_types::Timestamp> {
+        self.status
+            .as_ref()
+            .and_then(|status| status.time)
+            .or_else(|| self.index.as_ref().and_then(|index| index.time))
+            .or_else(|| self.ping.as_ref().and_then(|ping| ping.time))
+    }
 }
 
 fn source(code: i32) -> anyhow::Result<&'static str> {
@@ -210,6 +214,7 @@ fn decode(
     mapping: &MarketMapping,
     stream_id: &str,
     now: UnixNanos,
+    last_ping: &mut Option<UnixNanos>,
 ) -> anyhow::Result<Option<Observation>> {
     anyhow::ensure!(
         response.ack.is_none() && response.index_ack.is_none(),
@@ -245,7 +250,17 @@ fn decode(
                 now,
             )))
         }
-        (_, None, None, Some(ping)) if ping.stream_id == stream_id => Ok(None),
+        (_, None, None, Some(ping)) if ping.stream_id == stream_id => {
+            if ping.time.is_some() {
+                let at = ping.checked_at(Some(stream_id), now, *last_ping)?;
+                anyhow::ensure!(
+                    Duration::from_nanos(now.as_u64() - at.as_u64()) <= SnapshotStream::IDLE,
+                    "stale snapshot heartbeat"
+                );
+                *last_ping = Some(at);
+            }
+            Ok(None)
+        }
         _ => anyhow::bail!("unexpected snapshot frame"),
     }
 }
@@ -255,6 +270,7 @@ pub(crate) struct SnapshotStream {
     stream: Streaming<Response>,
     id: String,
     deadline: tokio::time::Instant,
+    last_ping: Option<UnixNanos>,
 }
 
 impl SnapshotStream {
@@ -306,6 +322,7 @@ impl SnapshotStream {
             stream,
             id,
             deadline: tokio::time::Instant::now() + Self::IDLE,
+            last_ping: None,
         })
     }
 
@@ -320,19 +337,23 @@ impl SnapshotStream {
                     anyhow::anyhow!("T-Bank snapshot stream failure: {:?}", status.code())
                 })?
                 .context("snapshot stream closed")?;
-            self.deadline = tokio::time::Instant::now() + Self::IDLE;
-
-            let init = stream_init_time(
-                frame
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.time)
-                    .or_else(|| frame.index.as_ref().and_then(|index| index.time)),
-            )
-            .await?;
-
+            let init = stream_init_time(frame.event_time()).await?;
             let index = route(&frame, mappings)?;
-            if let Some(update) = decode(self.kind, frame, &mappings[index], &self.id, init)? {
+            let previous = self.last_ping;
+            let update = decode(
+                self.kind,
+                frame,
+                &mappings[index],
+                &self.id,
+                init,
+                &mut self.last_ping,
+            )?;
+            // Legacy ID-only pings cannot establish that the stream is current.
+            if update.is_some() || previous != self.last_ping {
+                self.deadline = tokio::time::Instant::now() + Self::IDLE;
+            }
+
+            if let Some(update) = update {
                 return Ok((index, update));
             }
         }
@@ -611,11 +632,52 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn snapshot_heartbeat_has_one_clock_per_session(
+        #[values(Kind::Status, Kind::Index)] kind: Kind,
+    ) {
+        let map = mapping();
+        let now = UnixNanos::from(50_000_000_000_u64);
+        let mut last = None;
+        let ping = |seconds| Response {
+            ping: Some(Ping {
+                time: Some(prost_types::Timestamp { seconds, nanos: 0 }),
+                stream_id: "s".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(ping(49).event_time().unwrap().seconds, 49);
+        assert!(decode(kind, ping(14), &map, "s", now, &mut last).is_err());
+        assert!(last.is_none());
+        assert!(
+            decode(kind, ping(49), &map, "s", now, &mut last)
+                .unwrap()
+                .is_none()
+        );
+
+        for bad in [48, 49, 51] {
+            assert!(decode(kind, ping(bad), &map, "s", now, &mut last).is_err());
+        }
+        let legacy = Response::decode(&b"\x4a\x03\x12\x01s"[..]).unwrap();
+        assert!(
+            decode(kind, legacy, &map, "s", now, &mut last)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(last, Some(UnixNanos::from(49_000_000_000_u64)));
+        assert!(
+            decode(kind, ping(50), &map, "s", now, &mut last)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(last, Some(now));
+    }
+
+    #[rstest::rstest]
     fn stream_checks_identity_time_and_session_after_acknowledgement() {
         let map = mapping();
         let now = UnixNanos::from(1_000_000_020_u64);
         let Observation::Status(source, at, received) =
-            decode(Kind::Status, update(), &map, "s", now)
+            decode(Kind::Status, update(), &map, "s", now, &mut None)
                 .unwrap()
                 .unwrap()
         else {
@@ -624,15 +686,25 @@ mod tests {
         assert_eq!(source, "SECURITY_TRADING_STATUS_NORMAL_TRADING");
         assert_eq!(at.as_u64(), 1_000_000_000);
         assert_eq!(received, now);
-        assert!(decode(Kind::Status, ack(), &map, "s", now).is_err());
-        assert!(decode(Kind::Status, update(), &map, "s", UnixNanos::default()).is_err());
+        assert!(decode(Kind::Status, ack(), &map, "s", now, &mut None).is_err());
+        assert!(
+            decode(
+                Kind::Status,
+                update(),
+                &map,
+                "s",
+                UnixNanos::default(),
+                &mut None
+            )
+            .is_err()
+        );
         let ping = Response::decode(&b"\x4a\x03\x12\x01s"[..]).unwrap();
         assert!(
-            decode(Kind::Status, ping.clone(), &map, "s", now)
+            decode(Kind::Status, ping.clone(), &map, "s", now, &mut None)
                 .unwrap()
                 .is_none()
         );
-        assert!(decode(Kind::Status, ping.clone(), &map, "other", now).is_err());
+        assert!(decode(Kind::Status, ping.clone(), &map, "other", now, &mut None).is_err());
 
         for field in 0..4 {
             let mut frame = update();
@@ -643,7 +715,7 @@ mod tests {
                 2 => status.time = None,
                 _ => frame.ping = ping.ping.clone(),
             }
-            assert!(decode(Kind::Status, frame, &map, "s", now).is_err());
+            assert!(decode(Kind::Status, frame, &map, "s", now, &mut None).is_err());
         }
     }
 
@@ -712,14 +784,14 @@ mod tests {
         );
         assert!(acknowledge(frame, std::slice::from_ref(&map), Kind::Status).is_err());
         assert!(acknowledge(ack(), std::slice::from_ref(&map), Kind::Index).is_err());
-        assert!(decode(Kind::Index, update(), &map, "s", now).is_err());
+        assert!(decode(Kind::Index, update(), &map, "s", now, &mut None).is_err());
 
         let valid =
             Response::decode(&b"\x5a\x0d\x12\x02\x08\x7b\x1a\x02\x08\x01\x5a\x01u\x60\x01"[..])
                 .unwrap();
-        assert!(decode(Kind::Status, valid.clone(), &map, "s", now).is_err());
+        assert!(decode(Kind::Status, valid.clone(), &map, "s", now, &mut None).is_err());
         let Some(Observation::Index(price)) =
-            decode(Kind::Index, valid.clone(), &map, "s", now).unwrap()
+            decode(Kind::Index, valid.clone(), &map, "s", now, &mut None).unwrap()
         else {
             panic!("expected index");
         };
@@ -738,7 +810,7 @@ mod tests {
                 4 => index.price = Some(Quotation::default()),
                 _ => frame.status = update().status,
             }
-            assert!(decode(Kind::Index, frame, &map, "s", now).is_err());
+            assert!(decode(Kind::Index, frame, &map, "s", now, &mut None).is_err());
         }
     }
 

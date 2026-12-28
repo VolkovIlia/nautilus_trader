@@ -33,6 +33,8 @@ use crate::{
 
 mod wire {
     use prost::Message;
+
+    pub(super) use crate::grpc::Ping;
     #[derive(Clone, PartialEq, Message)]
     pub(super) struct Request {
         #[prost(message, optional, tag = "1")]
@@ -86,11 +88,6 @@ mod wire {
         pub(super) trade: Option<Trade>,
         #[prost(message, optional, tag = "9")]
         pub(super) ping: Option<Ping>,
-    }
-    #[derive(Clone, PartialEq, Message)]
-    pub(super) struct Ping {
-        #[prost(string, tag = "2")]
-        pub(super) stream_id: String,
     }
     #[derive(Clone, PartialEq, Message)]
     pub(super) struct CandleAck {
@@ -184,7 +181,31 @@ mod wire {
         pub(super) source: i32,
     }
 }
+impl wire::Response {
+    fn event_time(&self) -> Option<prost_types::Timestamp> {
+        self.trade
+            .as_ref()
+            .and_then(|trade| trade.time)
+            .or_else(|| self.ping.as_ref().and_then(|ping| ping.time))
+    }
+}
+
 const EXCHANGE: i32 = 1;
+const TRADE_IDLE: Duration = Duration::from_secs(150);
+
+fn trade_heartbeat(
+    ping: &wire::Ping,
+    stream: Option<&str>,
+    received: UnixNanos,
+    previous: Option<UnixNanos>,
+) -> anyhow::Result<UnixNanos> {
+    let at = ping.checked_at(stream, received, previous)?;
+    anyhow::ensure!(
+        Duration::from_nanos(received.as_u64() - at.as_u64()) <= TRADE_IDLE,
+        "stale trade heartbeat"
+    );
+    Ok(at)
+}
 pub(crate) fn interval(minutes: usize) -> anyhow::Result<i32> {
     Ok(crate::tbank::candle_intervals(minutes)?.1)
 }
@@ -279,6 +300,7 @@ struct Gate {
     selection: Selection,
     identity: Option<SubscriptionIdentity>,
     last: Option<UnixNanos>,
+    last_ping: Option<UnixNanos>,
     failed: bool,
 }
 fn ensure_single_payload(r: &wire::Response) -> anyhow::Result<()> {
@@ -299,6 +321,7 @@ impl Gate {
             terms: None,
             identity: None,
             last: None,
+            last_ping: None,
             failed: false,
         }
     }
@@ -334,12 +357,11 @@ impl Gate {
         ensure_single_payload(&r)?;
 
         if let Some(ping) = r.ping {
-            if let Some(identity) = &self.identity {
-                anyhow::ensure!(
-                    ping.stream_id == identity.stream_id,
-                    "market stream heartbeat mismatch"
-                );
-            }
+            let stream = self.identity.as_ref().map(|id| id.stream_id.as_str());
+            self.last_ping = Some(match self.selection {
+                Selection::Trades(_) => trade_heartbeat(&ping, stream, received, self.last_ping)?,
+                Selection::Candles(..) => ping.checked_at(stream, received, self.last_ping)?,
+            });
             return Ok(None);
         }
 
@@ -489,6 +511,7 @@ impl Gate {
 struct TradeRoutes {
     gates: HashMap<String, Gate>,
     stream_id: Option<String>,
+    last_ping: Option<UnixNanos>,
     sequence: u64,
 }
 
@@ -529,6 +552,7 @@ impl TradeRoutes {
             Self {
                 gates,
                 stream_id: None,
+                last_ping: None,
                 sequence: 0,
             },
             request,
@@ -578,12 +602,12 @@ impl TradeRoutes {
         }
 
         if let Some(ping) = response.ping {
-            anyhow::ensure!(
-                self.stream_id
-                    .as_ref()
-                    .is_none_or(|id| id == &ping.stream_id),
-                "market stream heartbeat mismatch"
-            );
+            self.last_ping = Some(trade_heartbeat(
+                &ping,
+                self.stream_id.as_deref(),
+                received,
+                self.last_ping,
+            )?);
             return Ok(None);
         }
         anyhow::ensure!(
@@ -652,13 +676,13 @@ impl BatchTradeStream {
             .await
             .map_err(|status| stream_error(&status))?
             .context(Interrupted)?;
-        let init = stream_init_time(response.trade.as_ref().and_then(|trade| trade.time)).await?;
+        let init = stream_init_time(response.event_time()).await?;
         self.routes.accept(response, init)
     }
 
     pub(crate) async fn next(&mut self) -> anyhow::Result<TradeTick> {
         loop {
-            if let Some(tick) = tokio::time::timeout(Duration::from_secs(150), self.receive())
+            if let Some(tick) = tokio::time::timeout(TRADE_IDLE, self.receive())
                 .await
                 .context(Interrupted)??
             {
@@ -858,7 +882,7 @@ impl MarketStream {
         self.wait_for_ack().await?;
 
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(150), self.receive())
+            let frame = tokio::time::timeout(TRADE_IDLE, self.receive())
                 .await
                 .context(Interrupted)??;
 
@@ -904,7 +928,7 @@ impl MarketStream {
                     .context("candle end overflow")?;
                 Some(end)
             }
-            _ => response.trade.as_ref().and_then(|trade| trade.time),
+            _ => response.event_time(),
         };
         let init = stream_init_time(time).await?;
         self.gate.accept(response, init)
@@ -1026,6 +1050,63 @@ mod tests {
         other.uid = "second".into();
         subs.insert(0, other);
         (routes, ack)
+    }
+
+    #[rstest::rstest]
+    fn market_heartbeat_checks_time_without_advancing_exchange_events(
+        #[values(false, true)] candles: bool,
+    ) {
+        let (selection, ack) = if candles {
+            (
+                Selection::Candles(bar_mapping(), "uid".into()),
+                candle_ack(),
+            )
+        } else {
+            (Selection::Trades(mapping()), trade_ack())
+        };
+        let received = UnixNanos::from(121_000_000_000_u64);
+        let frame = wire::Response::decode(&b"\x4a\x07\x0a\x02\x08\x79\x12\x01s"[..]).unwrap();
+        assert_eq!(frame.event_time().unwrap().seconds, 121);
+        let mut early = Gate::new(selection.clone());
+        assert!(early.accept(frame.clone(), received).is_err());
+
+        for seconds in [None, Some(0), Some(120), Some(121), Some(122)] {
+            let mut gate = Gate::new(selection.clone());
+            gate.accept(ack.clone(), received).unwrap();
+            assert!(gate.accept(frame.clone(), received).unwrap().is_none());
+            assert_eq!(gate.last_ping, Some(received));
+            assert!(gate.last.is_none());
+            let data = if candles { candle() } else { trade() };
+            assert!(gate.accept(data, received).unwrap().is_some());
+            let mut bad = frame.clone();
+            bad.ping.as_mut().unwrap().time =
+                seconds.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 });
+            assert!(gate.accept(bad, received).is_err());
+            assert!(gate.identity.is_none());
+        }
+    }
+
+    #[rstest::rstest]
+    fn trade_batch_heartbeat_is_bound_to_physical_stream() {
+        let received = UnixNanos::from(200_000_000_000_u64);
+        let ping = |seconds, id: &str| wire::Response {
+            ping: Some(wire::Ping {
+                time: Some(prost_types::Timestamp { seconds, nanos: 0 }),
+                stream_id: id.into(),
+            }),
+            ..Default::default()
+        };
+        let (mut routes, ack) = batch_routes();
+        assert!(routes.accept(ping(200, "s"), received).is_err());
+        routes.accept(ack, received).unwrap();
+        assert!(routes.accept(ping(49, "s"), received).is_err());
+        assert!(routes.accept(ping(199, "s"), received).unwrap().is_none());
+        assert!(routes.accept(ping(200, "other"), received).is_err());
+        assert!(routes.accept(ping(199, "s"), received).is_err());
+        assert!(routes.accept(ping(200, "s"), received).unwrap().is_none());
+        assert_eq!(routes.sequence, 0);
+        assert!(routes.accept(trade(), received).unwrap().is_some());
+        assert_eq!(routes.sequence, 1);
     }
 
     #[rstest::rstest]
@@ -1281,6 +1362,10 @@ mod tests {
         );
         let wrong_ping = wire::Response {
             ping: Some(wire::Ping {
+                time: Some(prost_types::Timestamp {
+                    seconds: 10,
+                    nanos: 0,
+                }),
                 stream_id: "other".into(),
             }),
             ..Default::default()

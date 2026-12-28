@@ -25,7 +25,7 @@ use tonic::{
     metadata::MetadataValue,
     transport::{Channel, ClientTlsConfig, Endpoint},
 };
-pub(crate) use wire::Quotation;
+pub(crate) use wire::{Ping, Quotation};
 
 use crate::{
     market::{MarketMapping, MarketSnapshot, native_snapshot},
@@ -135,11 +135,33 @@ mod wire {
         pub(super) nano: i32,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub(super) struct Ping {
+    pub(crate) struct Ping {
         #[prost(message, optional, tag = "1")]
-        pub(super) time: Option<prost_types::Timestamp>,
+        pub(crate) time: Option<prost_types::Timestamp>,
         #[prost(string, tag = "2")]
-        pub(super) stream_id: String,
+        pub(crate) stream_id: String,
+    }
+}
+
+impl Ping {
+    // A heartbeat belongs to a physical RPC, not to an instrument. It must
+    // advance independently of exchange observations on that stream.
+    pub(crate) fn checked_at(
+        &self,
+        stream: Option<&str>,
+        received: UnixNanos,
+        previous: Option<UnixNanos>,
+    ) -> anyhow::Result<UnixNanos> {
+        let at = timestamp(self.time.context("missing market heartbeat time")?)?;
+        anyhow::ensure!(
+            stream == Some(self.stream_id.as_str())
+                && !self.stream_id.is_empty()
+                && !at.is_zero()
+                && at <= received
+                && previous.is_none_or(|last| at > last),
+            "invalid market heartbeat"
+        );
+        Ok(at)
     }
 }
 
@@ -313,17 +335,8 @@ impl Gate {
         }
 
         if let Some(ping) = response.ping {
-            let at = timestamp(ping.time.context("missing book heartbeat time")?)?;
-            anyhow::ensure!(
-                self.identity
-                    .as_ref()
-                    .is_some_and(|id| id.stream_id == ping.stream_id)
-                    && at.as_u64() > 0
-                    && at <= received
-                    && self.last_ping.is_none_or(|last| at > last),
-                "invalid book heartbeat"
-            );
-            self.last_ping = Some(at);
+            let stream = self.identity.as_ref().map(|id| id.stream_id.as_str());
+            self.last_ping = Some(ping.checked_at(stream, received, self.last_ping)?);
             return Ok(None);
         }
 
