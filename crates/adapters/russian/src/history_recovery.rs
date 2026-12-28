@@ -2695,6 +2695,44 @@ pub(crate) mod tests {
                     .insert(execution.operation_id.clone(), broker);
             }
             active.reverse();
+            let branch = path.with_file_name("racing-cancels.jsonl");
+            if !terminal {
+                std::fs::copy(path, &branch).unwrap();
+
+                for index in 0..2 {
+                    let (id, raw, _) = &wires[&format!("venue-{index}")];
+                    crate::execution::tests::check_racing_contract_cancel(
+                        &branch,
+                        class,
+                        risk,
+                        *id,
+                        raw.clone(),
+                        (at + 70 + index).into(),
+                    );
+                }
+            }
+
+            let reopen = || {
+                OrderJournal::reopen_scoped(&branch, "account", Some(class.instrument())).unwrap()
+            };
+            let mut racing = reopen();
+            let confirmed = racing
+                .contract_group_progress(&history, &active, HashMap::new())
+                .unwrap();
+            racing
+                .retain_contract_group(history.clone(), active.clone(), confirmed)
+                .unwrap();
+            drop(racing);
+            let restored_group = reopen();
+            for (index, (id, _)) in rows[..2].iter().enumerate() {
+                assert!(restored_group.has_cancel_intent(*id));
+                let count = if terminal && index == 1 { 2 } else { 1 };
+                assert_eq!(
+                    restored_group.contract_group_facts(*id).unwrap().len(),
+                    count
+                );
+            }
+            drop(restored_group);
             let before = std::fs::read(path).unwrap();
             let progress = journal
                 .contract_group_progress(&history, &active, HashMap::new())

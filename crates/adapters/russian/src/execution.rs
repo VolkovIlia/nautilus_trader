@@ -4354,8 +4354,8 @@ impl SandboxOrderClient {
             .verify_contract_cancellation(target, &policy.risk, at)
     }
 
-    // A status probe can confirm a matching working remainder but cannot
-    // settle new executions. Only full reconciliation advances these trades.
+    // Preserve trades that arrived between the last account cut and dispatch.
+    // Only full reconciliation can publish them or settle the remaining lots.
     fn verify_contract_cancel_state(
         &self,
         target: UUID4,
@@ -4363,7 +4363,7 @@ impl SandboxOrderClient {
         received: UnixNanos,
         access: &crate::accounts::AccountAccess,
         at: UnixNanos,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<Box<BrokerOrderObservation>>> {
         self.verify_cancel_authority(target, at)?;
         let policy = self
             .contract_cancellation
@@ -4405,6 +4405,17 @@ impl SandboxOrderClient {
         let mut current =
             BrokerOrderObservation::decode_listed_derivative(order, raw, terms, received)?;
 
+        if current.lots_executed > prior.lots_executed {
+            // The journal validates the complete prefix before appending
+            // the intent and on every replay of that same record.
+            anyhow::ensure!(
+                current.status == crate::orders::BrokerOrderStatus::Partial,
+                "contract no longer has a working remainder"
+            );
+            return Ok(Some(Box::new(current)));
+        }
+
+        crate::order_journal::align_cancel_probe(&mut current, prior);
         if current.actual_commission.is_none()
             && current.status == crate::orders::BrokerOrderStatus::Partial
         {
@@ -4416,7 +4427,7 @@ impl SandboxOrderClient {
             &current == prior && current.order_date.is_some(),
             "working contract changed before cancellation"
         );
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) async fn active_for_cancel(&mut self, request_id: UUID4) -> anyhow::Result<bool> {
@@ -4895,9 +4906,12 @@ impl SandboxOrderClient {
         let slot = self.client.reserve_order().await;
         let at = now();
         if let Some((raw, received, access)) = confirmation {
-            self.verify_contract_cancel_state(target, raw, received, &access, at)?;
+            let progress = self.verify_contract_cancel_state(target, raw, received, &access, at)?;
+            self.journal
+                .admit_cancel_with_progress(request_id, target, at, progress)?;
+        } else {
+            self.journal.admit_cancel(request_id, target, at)?;
         }
-        self.journal.admit_cancel(request_id, target, at)?;
         let raw = slot
             .apply(&self.client, OrderRequest::Cancel, order.cancel_body())
             .await
@@ -4921,6 +4935,117 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::orders::OrderInstruction;
+
+    pub(crate) fn check_racing_contract_cancel(
+        path: &Path,
+        scope: &crate::class_recovery::ClassScope,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        target: UUID4,
+        raw: serde_json::Value,
+        at: UnixNanos,
+    ) {
+        let open = || {
+            SandboxOrderClient::reopen_production(
+                path,
+                "account",
+                "fixture".into(),
+                1,
+                scope.instrument(),
+                None,
+            )
+            .unwrap()
+        };
+        let mut owner = open();
+        owner
+            .enable_contract_cancellation(risk.clone(), scope.book.clone(), scope.max_age_ns)
+            .unwrap();
+        let access = crate::accounts::AccountAccess {
+            account: "account".into(),
+            full_access: true,
+            opened_at: Some(owner.journal.rest_spot_baseline().unwrap().opened_at),
+            window: crate::accounts::ObservationWindow {
+                started_at: (at.as_u64() - 3).into(),
+                received_at: (at.as_u64() - 2).into(),
+            },
+        };
+        let prior = owner.journal.latest(target).unwrap().clone();
+        assert_eq!(prior.lots_executed, 0);
+        let probe = owner
+            .verify_contract_cancel_state(target, raw, (at.as_u64() - 1).into(), &access, at)
+            .unwrap()
+            .unwrap();
+        let command = UUID4::new();
+        let before = std::fs::read(path).unwrap();
+
+        for case in ["missing", "venue", "terminal", "future", "limit", "date"] {
+            let mut changed = probe.clone();
+            match case {
+                "missing" => changed.stages.clear(),
+                "venue" => changed.venue_order_id = "foreign".into(),
+                "terminal" => changed.status = crate::orders::BrokerOrderStatus::Cancelled,
+                "future" => changed.observed_at = (at.as_u64() + 1).into(),
+                "limit" => changed.stages[0].price.amount_nanos *= 2,
+                "date" => changed.order_date = None,
+                _ => unreachable!(),
+            }
+            assert!(
+                owner
+                    .journal
+                    .admit_cancel_with_progress(command, target, at, Some(changed))
+                    .is_err(),
+                "{case}"
+            );
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        owner
+            .journal
+            .admit_cancel_with_progress(command, target, at, Some(probe.clone()))
+            .unwrap();
+        drop(owner);
+        let mut owner = open();
+        assert_eq!(owner.journal.cancel_intent_at(target), Some(at));
+        assert_eq!(owner.journal.latest(target), Some(&prior));
+        assert!(
+            owner
+                .journal
+                .contract_group_facts(target)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            owner
+                .journal
+                .admit_cancel(UUID4::new(), target, at)
+                .is_err()
+        );
+        let mut missing = prior;
+        missing.observed_at = at;
+        assert!(owner.journal.validate_listed_order(&missing).is_err());
+
+        for case in ["id", "price", "lots", "fee", "time"] {
+            let mut changed = probe.clone();
+            changed.observed_at = at;
+            match case {
+                "id" => changed.stages[0].trade_id = "unrelated".into(),
+                "price" => changed.stages[0].price.amount_nanos -= 1,
+                "lots" => changed.stages[0].lots += 1,
+                "fee" => changed.actual_commission.as_mut().unwrap().amount_nanos += 1,
+                "time" => changed.stages[0].execution_at = at,
+                _ => unreachable!(),
+            }
+            assert!(
+                owner.journal.validate_listed_order(&changed).is_err(),
+                "{case}"
+            );
+        }
+
+        let mut ledger = probe.clone();
+        ledger.stages[0].execution_at = 1_000_000.into();
+        let mut precise = probe;
+        precise.stages[0].execution_at = 1_999_999.into();
+        crate::order_journal::align_cancel_probe(&mut precise, &ledger);
+        assert_eq!(precise.stages, ledger.stages);
+    }
 
     pub(crate) fn check_contract_cancellation(
         path: &Path,

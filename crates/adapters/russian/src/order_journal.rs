@@ -268,6 +268,8 @@ enum Record {
         request_id: UUID4,
         target: UUID4,
         at: UnixNanos,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<Box<BrokerOrderObservation>>,
     },
     CancelAck {
         request_id: UUID4,
@@ -422,9 +424,37 @@ impl RetainedTrade {
     }
 }
 
+// Operation timestamps may be truncated to milliseconds. Align only a
+// comparison copy of the broker probe, never the evidence written to disk.
+pub(crate) fn align_cancel_probe(
+    probe: &mut BrokerOrderObservation,
+    ledger: &BrokerOrderObservation,
+) {
+    let trades: HashMap<_, _> = ledger
+        .stages
+        .iter()
+        .enumerate()
+        .map(|(index, stage)| (stage.trade_id.as_str(), (index, stage.execution_at)))
+        .collect();
+
+    for stage in &mut probe.stages {
+        if let Some(&(_, at)) = trades.get(stage.trade_id.as_str())
+            && crate::orders::operation_trade_time_matches(at, stage.execution_at, true)
+        {
+            stage.execution_at = at;
+        }
+    }
+    probe
+        .stages
+        .sort_by_key(|s| trades.get(s.trade_id.as_str()).map(|&(index, _)| index));
+}
+
 #[derive(Debug)]
 struct CancelEntry {
     target: UUID4,
+    // A dispatch probe constrains subsequent reconciliation. It cannot
+    // publish a fill or release collateral without the operation ledger.
+    progress: Option<Box<BrokerOrderObservation>>,
     at: UnixNanos,
     acknowledged_at: Option<UnixNanos>,
 }
@@ -1636,7 +1666,7 @@ pub struct OrderJournal {
     opening_venues: HashMap<String, InstrumentId>,
     aliases: HashMap<String, UUID4>,
     cancellations: HashMap<UUID4, CancelEntry>,
-    cancelled_targets: HashMap<UUID4, UnixNanos>,
+    cancelled_targets: HashMap<UUID4, UUID4>,
     private_sessions: HashMap<UUID4, (String, u64, UnixNanos)>,
     private_trades: HashMap<(String, String), RetainedTrade>,
     private_order_trades: HashMap<String, PrivateOrderTrades>,
@@ -4637,7 +4667,9 @@ impl OrderJournal {
     }
 
     pub(crate) fn cancel_intent_at(&self, target: UUID4) -> Option<UnixNanos> {
-        self.cancelled_targets.get(&target).copied()
+        self.cancelled_targets
+            .get(&target)
+            .map(|id| self.cancellations[id].at)
     }
 
     // Cancel-all can generate a per-order UUID different from the native
@@ -6938,6 +6970,22 @@ impl OrderJournal {
             "abandoned replace appeared at broker"
         );
         obs.validate_retained(&entry.order)?;
+
+        if let Some(cancel) = self.cancelled_targets.get(&obs.request_id)
+            && let Some(progress) = &self.cancellations[cancel].progress
+        {
+            let mut probe = progress.clone();
+            align_cancel_probe(&mut probe, obs);
+            obs.follows(&probe)?;
+            crate::reports::verify_execution_prefix_extension(&probe.stages, &obs.stages)?;
+            anyhow::ensure!(
+                obs.order_date == probe.order_date
+                    && (obs.lots_executed > probe.lots_executed
+                        || probe.actual_commission.is_none()
+                        || obs.actual_commission == probe.actual_commission),
+                "contract placement or commission differs from cancellation evidence"
+            );
+        }
         anyhow::ensure!(
             !self.opening_venues.contains_key(&obs.venue_order_id),
             "venue order already belongs to opening history"
@@ -8018,6 +8066,7 @@ impl OrderJournal {
                 request_id,
                 target,
                 at,
+                progress,
             } => {
                 anyhow::ensure!(
                     self.unconfirmed_replacement.is_none(),
@@ -8031,6 +8080,31 @@ impl OrderJournal {
                     *at >= entry.order.prepared_at(),
                     "cancel predates submission"
                 );
+
+                if let Some(current) = progress {
+                    let prior = entry.latest.as_ref().context("missing working contract")?;
+                    anyhow::ensure!(
+                        self.is_production_contract(*target)
+                            && current.request_id == *target
+                            && current.observed_at <= *at
+                            && current.order_date.is_some()
+                            && current.order_date == prior.order_date
+                            && current.lots_executed > prior.lots_executed,
+                        "invalid contract execution at cancellation"
+                    );
+                    let mut probe = current.clone();
+                    align_cancel_probe(&mut probe, prior);
+                    self.validate_cancel_observation(&probe)?;
+                    crate::reports::verify_execution_prefix_extension(
+                        &prior.stages,
+                        &probe.stages,
+                    )?;
+                    crate::reports::partial_contract_facts(
+                        self.report_account()?,
+                        &entry.order,
+                        current,
+                    )?;
+                }
                 anyhow::ensure!(
                     entry
                         .latest
@@ -8467,12 +8541,14 @@ impl OrderJournal {
                 request_id,
                 target,
                 at,
+                progress,
             } => {
-                self.cancelled_targets.insert(target, at);
+                self.cancelled_targets.insert(target, request_id);
                 self.cancellations.insert(
                     request_id,
                     CancelEntry {
                         target,
+                        progress,
                         at,
                         acknowledged_at: None,
                     },
@@ -8941,10 +9017,21 @@ impl OrderJournal {
         target: UUID4,
         at: UnixNanos,
     ) -> anyhow::Result<()> {
+        self.admit_cancel_with_progress(request_id, target, at, None)
+    }
+
+    pub(crate) fn admit_cancel_with_progress(
+        &mut self,
+        request_id: UUID4,
+        target: UUID4,
+        at: UnixNanos,
+        progress: Option<Box<BrokerOrderObservation>>,
+    ) -> anyhow::Result<()> {
         self.commit(Record::Cancel {
             request_id,
             target,
             at,
+            progress,
         })
     }
 

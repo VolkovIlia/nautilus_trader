@@ -6256,7 +6256,16 @@ order observed in account history cannot supply that authority.
 At dispatch the adapter checks the trading day, strategy, cache ownership,
 account access and a fresh broker response against the retained order,
 limit, remaining quantity and executions. It records the cancellation
-intent before sending it. A missing reply does not authorize another send.
+intent before sending it. If the probe shows additional partial fills,
+the adapter can still cancel the working remainder. It requires a complete
+set of trades including the previously confirmed executions and records
+the new evidence with the cancellation intent. A terminal response,
+missing stage or changed trade prevents dispatch. Restart preserves the
+evidence without applying trades or releasing collateral. The next
+account reconciliation must confirm those trades and any reported
+commission for the same executed quantity. Only the documented production
+timestamp truncation is allowed when comparing a trade with its operation.
+A missing reply does not authorize another send.
 Full reconciliation determines the outcome and accounts for any fills
 that raced the cancellation. Grouped contract cancellations use one
 account reconciliation after dispatch. The client matches each selected
