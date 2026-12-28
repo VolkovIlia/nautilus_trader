@@ -16,6 +16,7 @@
 //! Data client trait definition.
 
 use async_trait::async_trait;
+use nautilus_core::DurationNanos;
 use nautilus_model::{
     data::BarType,
     identifiers::{ClientId, InstrumentId, Venue},
@@ -76,6 +77,12 @@ pub trait DataClient {
     /// opt out when they supply a separate initial reference price.
     fn option_chain_subscribes_greeks(&self) -> bool {
         true
+    }
+
+    /// Maximum age of an option quote when a chain slice is published.
+    /// By default, buffered quotes remain available until replaced.
+    fn option_chain_quote_max_age(&self) -> Option<DurationNanos> {
+        None
     }
 
     /// Starts the data client.

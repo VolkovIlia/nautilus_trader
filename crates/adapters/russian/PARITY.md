@@ -217,6 +217,12 @@ interval takes a `NonZeroU32`. The snapshot interval remains independent.
 The selected reference must satisfy the exchange tick grid, the intersection
 of contract windows and a 30-second age limit. A pending observation cannot
 extend the lifetime of the selected reference. Slices pause if it expires.
+T-Bank checks the age of each buffered option quote at publication, including
+timer snapshots and updates triggered by a different leg. The limit is 30
+seconds or a shorter configured `max_book_age_ns`. A fresh reference price
+does not extend the lifetime of an option quote. Other data clients retain
+their existing behavior unless they opt into a limit.
+
 For mapped series each option quote must also be no more than 30 seconds
 old at publication. Both sides need positive size and positive prices on
 the contract's tick grid, with the ask at or above the bid. An invalid update

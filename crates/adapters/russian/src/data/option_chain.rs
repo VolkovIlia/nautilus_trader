@@ -10,6 +10,11 @@ use nautilus_model::{
 use super::*;
 use crate::{market::MarketLastPrice, provider::DerivativeTradingWindow};
 
+pub(super) fn age_limit_ns(limit: Option<NonZeroU64>) -> u64 {
+    const MAX_AGE_NS: u64 = 30_000_000_000;
+    limit.map_or(MAX_AGE_NS, |age| age.get().min(MAX_AGE_NS))
+}
+
 struct ChainReference {
     mapping: MarketMapping,
     tick: Price,
@@ -104,8 +109,7 @@ impl ChainReference {
         now: UnixNanos,
         limit: Option<NonZeroU64>,
     ) -> anyhow::Result<Price> {
-        const MAX_AGE_NS: u64 = 30_000_000_000;
-        let age_limit = limit.map_or(MAX_AGE_NS, |age| age.get().min(MAX_AGE_NS));
+        let age_limit = age_limit_ns(limit);
         anyhow::ensure!(
             last.instrument == self.mapping.instrument
                 && last.ts_event <= last.ts_init

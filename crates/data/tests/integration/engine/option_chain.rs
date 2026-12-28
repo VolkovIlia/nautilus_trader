@@ -4344,6 +4344,70 @@ fn test_quote_only_option_chain_refreshes_without_option_ticks(
 }
 
 #[rstest]
+#[case::unlimited(None)]
+#[case::limited(Some(DurationNanos::from_secs(2)))]
+fn test_option_chain_quote_age_at_publication(
+    #[case] limit: Option<DurationNanos>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let series = make_series_id();
+    let client_id = ClientId::from("QUOTES");
+    let mut client = MockDataClient::new_with_recorder(
+        Rc::clone(&fixture.clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        client_id,
+        Some(series.venue),
+        None,
+    );
+    client.option_chain_greeks = false;
+    client.option_quote_age = limit;
+    let adapter =
+        DataClientAdapter::new(client_id, Some(series.venue), true, true, Box::new(client));
+    fixture.engine.borrow_mut().register_client(adapter, None);
+    let actor_id = fixture.actors[0];
+    get_actor_unchecked::<OptionChainActor>(&actor_id)
+        .subscribe_option_chain(
+            series,
+            StrikeRange::Fixed(vec![Price::from("50000.000")]),
+            Some(1_000),
+            Some(client_id),
+            None,
+        )
+        .unwrap();
+    let id = make_btc_option("50000.000", OptionKind::Call).id();
+    let send = |ts| {
+        fixture
+            .engine
+            .borrow_mut()
+            .process_data(Data::Quote(make_quote(id, "101", "103", ts)));
+    };
+    let start = fixture.clock.borrow().timestamp_ns().as_u64();
+    send(start);
+    // The timer starts at the next full second and fires one interval later.
+    advance_clock_and_dispatch(&fixture.clock, 2_000_000_000);
+    advance_clock_and_dispatch(&fixture.clock, 1_000_000_000);
+    send(start + 3_000_000_000);
+    advance_clock_and_dispatch(&fixture.clock, 1_000_000_000);
+    let observations: Vec<_> = get_actor_unchecked::<OptionChainActor>(&actor_id)
+        .slices
+        .iter()
+        .map(|s| (s.ts_event.as_u64() - start, s.ts_init.as_u64() - start))
+        .collect();
+    let mut expected = vec![(0, 2_000_000_000)];
+
+    if limit.is_none() {
+        expected.push((0, 3_000_000_000));
+    }
+    expected.push((3_000_000_000, 4_000_000_000));
+    assert_eq!(observations, expected);
+    get_actor_unchecked::<OptionChainActor>(&actor_id)
+        .unsubscribe_option_chain(series, Some(client_id));
+    fixture.dispose();
+}
+
+#[rstest]
 fn test_option_chain_timer_slice_timestamps(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,

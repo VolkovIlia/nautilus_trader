@@ -80,6 +80,7 @@ pub struct OptionChainManager {
     clock: Rc<RefCell<dyn Clock>>,
     client_id: Option<ClientId>,
     subscribe_greeks: bool,
+    quote_max_age: Option<DurationNanos>,
     params: Option<Params>,
     greeks_feed_params: Option<Params>,
     greeks_convention: GreeksConvention,
@@ -149,6 +150,9 @@ impl OptionChainManager {
             deferred_cmd_queue,
             clock: Rc::clone(clock),
             client_id,
+            quote_max_age: client
+                .as_ref()
+                .and_then(|c| c.get_client().option_chain_quote_max_age()),
             subscribe_greeks: client
                 .as_ref()
                 .is_none_or(|c| c.get_client().option_chain_subscribes_greeks()),
@@ -580,6 +584,17 @@ impl OptionChainManager {
         self.aggregator.is_catalog_empty()
     }
 
+    fn accepts_quote(&self, quote: &QuoteTick, now: UnixNanos) -> bool {
+        self.quote_max_age.is_none_or(|limit| {
+            quote.ts_event <= quote.ts_init
+                && quote.ts_init <= now
+                && now.saturating_duration_since(quote.ts_event) <= limit
+        }) && self
+            .trade_reference
+            .as_ref()
+            .is_none_or(|(source, _)| source.accepts_quote(quote, now))
+    }
+
     /// Routes an incoming quote tick to the aggregator, then bootstraps if ready.
     ///
     /// This handles both option instrument quotes (aggregator) and ATM source quotes
@@ -595,8 +610,8 @@ impl OptionChainManager {
             return;
         }
 
-        if let Some((source, _)) = &self.trade_reference
-            && !source.accepts_quote(quote, self.clock.borrow().timestamp_ns())
+        if (self.quote_max_age.is_some() || self.trade_reference.is_some())
+            && !self.accepts_quote(quote, self.clock.borrow().timestamp_ns())
         {
             self.aggregator.invalidate_quote(quote.instrument_id);
             return;
@@ -871,10 +886,10 @@ impl OptionChainManager {
         let series_id = self.aggregator.series_id();
         let mut slice = self.aggregator.snapshot(ts_init);
 
-        if let Some((source, _)) = &self.trade_reference {
+        if self.quote_max_age.is_some() || self.trade_reference.is_some() {
             // A timer or a different leg can publish after a buffered quote ages out.
             for legs in [&mut slice.calls, &mut slice.puts] {
-                legs.retain(|_, data| source.accepts_quote(&data.quote, ts_init));
+                legs.retain(|_, data| self.accepts_quote(&data.quote, ts_init));
             }
         }
 
@@ -986,6 +1001,7 @@ mod tests {
             clock,
             client_id: Some(ClientId::from("DERIBIT")),
             subscribe_greeks: true,
+            quote_max_age: None,
             params: None,
             greeks_feed_params: None,
             greeks_convention: GreeksConvention::BlackScholes,
@@ -1070,6 +1086,7 @@ mod tests {
             clock,
             client_id: Some(ClientId::from("DERIBIT")),
             subscribe_greeks: true,
+            quote_max_age: None,
             params: None,
             greeks_feed_params: None,
             greeks_convention: GreeksConvention::BlackScholes,
@@ -1386,6 +1403,7 @@ mod tests {
             clock,
             client_id: Some(ClientId::from("DERIBIT")),
             subscribe_greeks: true,
+            quote_max_age: None,
             params: None,
             greeks_feed_params: None,
             greeks_convention: GreeksConvention::BlackScholes,

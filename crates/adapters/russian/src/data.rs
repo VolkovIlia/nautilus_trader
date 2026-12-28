@@ -29,7 +29,9 @@ use nautilus_common::{
     messages::{DataEvent, DataResponse, data::*},
     providers::{InstrumentProvider, InstrumentStore},
 };
-use nautilus_core::{Params, string::secret::SecretString, time::get_atomic_clock_realtime};
+use nautilus_core::{
+    DurationNanos, Params, string::secret::SecretString, time::get_atomic_clock_realtime,
+};
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     data::{Bar, BarType, Data, TradeTick},
@@ -825,6 +827,15 @@ impl DataClient for RussianHistoryDataClient {
 
     fn option_chain_subscribes_greeks(&self) -> bool {
         false
+    }
+
+    fn option_chain_quote_max_age(&self) -> Option<DurationNanos> {
+        let Provider::TBank(client) = &self.provider else {
+            return None;
+        };
+        Some(DurationNanos::new(option_chain::age_limit_ns(
+            client.max_book_age_ns,
+        )))
     }
 
     fn start(&mut self) -> anyhow::Result<()> {

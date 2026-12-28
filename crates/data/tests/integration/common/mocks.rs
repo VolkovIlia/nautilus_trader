@@ -61,6 +61,7 @@ pub(crate) struct MockDataClient {
     pub recorder: Option<Rc<RefCell<Vec<DataCommand>>>>,
     pub allow_implicit_default_routing: bool,
     pub option_chain_greeks: bool,
+    pub option_quote_age: Option<nautilus_core::DurationNanos>,
     fail_next_custom_subscribe: bool,
     fail_next_custom_unsubscribe: bool,
     fail_next_quotes_unsubscribe: bool,
@@ -105,6 +106,7 @@ impl MockDataClient {
             recorder: None,
             allow_implicit_default_routing: true,
             option_chain_greeks: true,
+            option_quote_age: None,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
             fail_next_quotes_unsubscribe: false,
@@ -134,6 +136,7 @@ impl MockDataClient {
             recorder,
             allow_implicit_default_routing: true,
             option_chain_greeks: true,
+            option_quote_age: None,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
             fail_next_quotes_unsubscribe: false,
@@ -208,6 +211,10 @@ impl MockDataClient {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for MockDataClient {
+    fn option_chain_quote_max_age(&self) -> Option<nautilus_core::DurationNanos> {
+        self.option_quote_age
+    }
+
     fn option_chain_subscribes_greeks(&self) -> bool {
         self.option_chain_greeks
     }
