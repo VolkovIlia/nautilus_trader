@@ -6806,6 +6806,14 @@ across contracts and applies the underlying multiplier to option premiums.
 The final debit and remaining cash must reconcile with the refreshed free
 balance. The preview does not record an admission or send an order.
 
+When all exchange limits are available on a flat production account,
+the adapter also checks each independent DAY purchase against the
+preceding reserve in submission order. It verifies the native request,
+the incremental debit and fee, and the total working quantity for that
+contract. A discrepancy on any leg rejects the entire preview, even if
+the final total matches. This check grants no permission to submit
+concurrent production orders.
+
 For each repeated purchase, `position_units` is the preceding projection
 for that contract and `projected_units` includes the new purchase.
 The cumulative lots must fit the lowest quoted capacity for that contract.

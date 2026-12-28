@@ -677,6 +677,14 @@ impl<'a> DerivativeBatch<'a> {
         Ok(&self.commands)
     }
 
+    pub(crate) fn independent_day_commands(&self) -> Option<&[SubmitOrder]> {
+        (self.instruction == OrderInstruction::LimitDay
+            && self.list_id.is_none()
+            && self.commands.len() > 1
+            && self.commands.len() == self.requests.len())
+        .then_some(&self.commands)
+    }
+
     pub(crate) fn standalone_command(&self) -> Option<&SubmitOrder> {
         match self.commands.as_slice() {
             [command] if self.list_id.is_none() => Some(command),

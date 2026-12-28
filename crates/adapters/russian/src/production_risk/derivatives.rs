@@ -217,6 +217,22 @@ impl ProductionDerivativeRisk {
         equity: i128,
         free: Money,
     ) -> anyhow::Result<DerivativeFunding> {
+        self.opening_reserves(opening, listings, orders, quotes, equity, free)?
+            .pop()
+            .context("missing priced contract")
+    }
+
+    // Keep every prefix decision. A working DAY purchase can be admitted
+    // only against the reserve already verified for its predecessors.
+    pub(crate) fn opening_reserves(
+        &self,
+        opening: &ReconciledSpotHistory,
+        listings: &[VerifiedInstrument],
+        orders: &[PreparedOrder],
+        quotes: &[DerivativeOrderPreview],
+        equity: i128,
+        free: Money,
+    ) -> anyhow::Result<Vec<DerivativeFunding>> {
         anyhow::ensure!(
             orders.len() == quotes.len()
                 && self.profile.broker_account == opening.account
@@ -228,6 +244,8 @@ impl ProductionDerivativeRisk {
         );
         let fees_nanos = self.check_batch(quotes)?;
         let account = Environment::Production.account_id(&opening.account)?;
+        let mut decisions = Vec::with_capacity(orders.len());
+        let mut accrued = 0_i128;
         let mut positions = HashMap::new();
         let mut debit = Decimal::ZERO;
         let cash = free.as_decimal();
@@ -292,17 +310,106 @@ impl ProductionDerivativeRisk {
                 _ => anyhow::bail!("expected a futures or option purchase"),
             }
             *prior = projected;
+            accrued = accrued
+                .checked_add(money_nanos(quote.commission)?)
+                .context("contract fees overflow")?;
+            decisions.push(DerivativeFunding {
+                held: *original,
+                projected,
+                debit,
+                queue_debit: Decimal::ZERO,
+                remaining: quote.remaining_cash.as_decimal(),
+                adjusted_equity_nanos: equity,
+                fees_nanos: accrued,
+            });
         }
-        let last = quotes.last().context("missing priced contract")?;
-        Ok(DerivativeFunding {
-            held: positions[&last.instrument_id].2,
-            projected: last.projected_units,
-            debit,
-            queue_debit: Decimal::ZERO,
-            remaining: last.remaining_cash.as_decimal(),
-            adjusted_equity_nanos: equity,
-            fees_nanos,
-        })
+        anyhow::ensure!(accrued == fees_nanos, "inconsistent contract fees");
+        Ok(decisions)
+    }
+
+    // Verify the exact incremental cost of each independent DAY order.
+    // Quantities accumulate by instrument, but all orders share one wallet.
+    pub(crate) fn verify_day_reserves(
+        &self,
+        opening: &ReconciledSpotHistory,
+        listings: &[VerifiedInstrument],
+        orders: &[PreparedOrder],
+        quotes: &[DerivativeOrderPreview],
+        reserves: &[DerivativeFunding],
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let equity = self.opening_equity(opening)?;
+        let account = Environment::Production.account_id(&opening.account)?;
+        let first = orders
+            .first()
+            .and_then(PreparedOrder::direct_submission)
+            .context("missing initial DAY submission")?;
+        anyhow::ensure!(
+            orders.len() == quotes.len() && orders.len() == reserves.len(),
+            "incomplete DAY funding sequence"
+        );
+        let mut previous = None;
+        let mut units = HashMap::new();
+        let mut requests = std::collections::HashSet::new();
+        let mut clients = std::collections::HashSet::new();
+        let mut initializations = std::collections::HashSet::new();
+
+        for ((order, quote), reserve) in orders.iter().zip(quotes).zip(reserves) {
+            let id = order.instrument();
+            let item = listings
+                .iter()
+                .find(|row| row.manifest.mapping.instrument == id)
+                .context("missing DAY contract")?;
+            let event = order
+                .direct_submission()
+                .context("missing DAY submission")?;
+            let held = units.entry(id).or_insert(0_i64);
+            let projected = held
+                .checked_add(order.native_units(order.lots())?)
+                .context("working DAY quantity overflow")?;
+            anyhow::ensure!(
+                requests.insert(order.request_id())
+                    && clients.insert(order.client_order_id())
+                    && event
+                        .causation_id
+                        .is_some_and(|init| initializations.insert(init))
+                    && order.matches_listing(item)
+                    && order.instruction() == OrderInstruction::LimitDay
+                    && order.side() == OrderSide::Buy
+                    && order.reduction.is_none()
+                    && event.trader_id == first.trader_id
+                    && event.account_id == account
+                    && quote.account_id == account
+                    && quote.instrument_id == id
+                    && quote.side == order.side()
+                    && quote.lots == order.lots()
+                    && quote.observed_at <= order.prepared_at()
+                    && quote.position_units == *held
+                    && quote.projected_units == projected
+                    && quote.remaining_cash.as_decimal() == reserve.remaining,
+                "DAY reserve differs from the native order or quote"
+            );
+            *held = projected;
+            let proof = DerivativeAdmission::new(self, order, reserve.clone(), at)?;
+            if let Some(peer) = &previous {
+                proof.verify_day_peer(peer, id)?;
+            }
+            proof.verify_working_exposure(order, projected, order.prepared_at(), None)?;
+            proof.verify_opening_funds(
+                order,
+                opening,
+                equity,
+                previous.as_ref(),
+                item.manifest.expected_underlying_units,
+            )?;
+            proof.verify_working_charge(
+                money_nanos(quote.required_cash)?,
+                money_nanos(quote.commission)?,
+                previous.as_ref(),
+            )?;
+            previous = Some(proof);
+        }
+        Ok(())
     }
 
     // Orders in a batch can execute independently. Never use a planned
@@ -927,6 +1034,18 @@ impl DerivativeAdmission {
         previous: Option<&Self>,
         option_multiplier: Option<Decimal>,
     ) -> anyhow::Result<()> {
+        let equity = self.risk.opening_equity(opening)?;
+        self.verify_opening_funds(order, opening, equity, previous, option_multiplier)
+    }
+
+    fn verify_opening_funds(
+        &self,
+        order: &PreparedOrder,
+        opening: &ReconciledSpotHistory,
+        equity: i128,
+        previous: Option<&Self>,
+        option_multiplier: Option<Decimal>,
+    ) -> anyhow::Result<()> {
         let funding = &self.funding;
         self.incremental_charge(previous)?;
 
@@ -936,7 +1055,6 @@ impl DerivativeAdmission {
                 previous,
             )?;
         }
-        let equity = self.risk.opening_equity(opening)?;
         order.dispatch_time_left(self.checked_at, 120_000_000_000, None)?;
         anyhow::ensure!(
             self.reduction.is_none()

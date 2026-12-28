@@ -2094,7 +2094,7 @@ pub(super) async fn price_contracts(
                         cut,
                     });
                 }
-                let funding = risk.opening_funding(
+                let reserves = risk.opening_reserves(
                     &history,
                     scope.instruments(),
                     &orders,
@@ -2102,6 +2102,28 @@ pub(super) async fn price_contracts(
                     equity,
                     balance.free,
                 )?;
+
+                if history.positions.is_empty()
+                    && let Some(commands) = batch.independent_day_commands()
+                    && previews.iter().all(|quote| quote.exchange_limit_orders)
+                {
+                    // These events stay on the preview copies. No receipt is
+                    // written and no order is submitted by the price request.
+                    let mut priced = orders;
+                    anyhow::ensure!(priced.len() == commands.len(), "incomplete DAY commands");
+                    for (order, command) in priced.iter_mut().zip(commands) {
+                        order.initial_submission_event(command, owner.account_id()?, None, end);
+                    }
+                    risk.verify_day_reserves(
+                        &history,
+                        scope.instruments(),
+                        &priced,
+                        &previews,
+                        &reserves,
+                        end,
+                    )?;
+                }
+                let funding = reserves.last().context("missing contract reserve")?;
                 anyhow::ensure!(
                     funding.fees_nanos == fees
                         && funding.debit.checked_add(funding.remaining)

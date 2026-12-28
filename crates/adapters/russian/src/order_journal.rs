@@ -8646,6 +8646,47 @@ mod tests {
                     rub(10_000),
                 )
             };
+            let reserves = risk
+                .opening_reserves(
+                    &history,
+                    &listings,
+                    &priced,
+                    &quotes,
+                    history.cash_nanos,
+                    rub(10_000),
+                )
+                .unwrap();
+            let verify =
+                |orders: &[PreparedOrder], quotes: &[DerivativeOrderPreview], reserves: &[_]| {
+                    risk.verify_day_reserves(&history, &listings, orders, quotes, reserves, now)
+                };
+            verify(&priced, &quotes, &reserves).unwrap();
+
+            if index == 2 {
+                let mut changed = reserves.clone();
+                changed[0].fees_nanos += 1;
+                assert!(verify(&priced, &quotes, &changed).is_err());
+                let mut changed = reserves.clone();
+                changed[2].projected = 10;
+                assert!(verify(&priced, &quotes, &changed).is_err());
+                let mut shifted = quotes.clone();
+                shifted[0].commission = rub(2);
+                shifted[1].commission = rub(0);
+                assert!(verify(&priced, &shifted, &reserves).is_err());
+                let mut duplicate = priced.clone();
+                duplicate[2] = duplicate[0].clone();
+                assert!(verify(&duplicate, &quotes, &reserves).is_err());
+                assert!(verify(&priced, &quotes, &reserves[..2]).is_err());
+            }
+            assert_eq!(reserves.len(), index + 1);
+            for (offset, reserve) in reserves.iter().enumerate() {
+                let count = i64::try_from(offset + 1).unwrap();
+                assert_eq!(reserve.held, 0);
+                assert_eq!(reserve.projected, if offset == 2 { 20 } else { 10 });
+                assert_eq!(reserve.debit, Decimal::new(2501 * count, 2));
+                assert_eq!(reserve.remaining, Decimal::new(10_000 - 2501 * count, 2));
+                assert_eq!(reserve.fees_nanos, i128::from(count) * 10_000_000);
+            }
             let funding = calculate(&quotes).unwrap();
             assert_eq!(funding.held, 0);
             assert_eq!(funding.projected, if index == 2 { 20 } else { 10 });
