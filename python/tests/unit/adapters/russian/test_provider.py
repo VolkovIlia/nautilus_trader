@@ -7149,6 +7149,33 @@ def test_session_closes_require_distinct_mapped_instruments_before_network_acces
         client.session_closes(provider, [instrument, InstrumentId.from_str("OTHER.MOEX")])
 
 
+@pytest.mark.parametrize(
+    "method",
+    ["batched_last_price_snapshot", "batched_session_close_snapshot", "batched_trading_statuses"],
+)
+def test_batched_snapshots_validate_entire_selection_before_io(method: str) -> None:
+    """
+    Reject late selection errors before sending the first group of 16.
+    """
+    shares = [
+        SHARE | {"ticker": f"TEST{i}", "uid": f"uid-{i}", "positionUid": f"position-{i}"}
+        for i in range(17)
+    ]
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["share", row] for row in shares]),
+        100,
+    )
+    ids = [provider.id_by_uid(row["uid"]) for row in shares]
+    read = getattr(TBankHistoryClient("sandbox", "test-token"), method)
+
+    with pytest.raises(ValueError, match="empty snapshot selection"):
+        read(provider, [])
+    with pytest.raises(ValueError, match="duplicate snapshot"):
+        read(provider, [*ids, ids[0]])
+    with pytest.raises(ValueError, match="unmapped"):
+        read(provider, [*ids, InstrumentId.from_str("OTHER.MOEX")])
+
+
 def test_last_price_snapshot_requires_verified_instruments_before_io() -> None:
     """
     Reject ambiguous exchange price requests before contacting the broker.

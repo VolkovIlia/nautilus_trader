@@ -674,6 +674,9 @@ class TBankHistoryClient:
     def session_close_snapshot(
         self, provider: TBankInstrumentProvider, instrument_ids: typing.Sequence[model.InstrumentId]
     ) -> typing.Awaitable[list[model.InstrumentClose | None]]: ...
+    def batched_session_close_snapshot(
+        self, provider: TBankInstrumentProvider, instrument_ids: typing.Sequence[model.InstrumentId]
+    ) -> typing.Awaitable[list[model.InstrumentClose | None]]: ...
     def order_book_depth(
         self,
         provider: TBankInstrumentProvider,
@@ -774,6 +777,9 @@ class TBankHistoryClient:
     def trading_statuses(
         self, instruments: typing.Sequence[tuple[RussianBarMapping, str]]
     ) -> typing.Awaitable[list[TBankTradingStatus]]: ...
+    def batched_trading_statuses(
+        self, provider: TBankInstrumentProvider, instrument_ids: typing.Sequence[model.InstrumentId]
+    ) -> typing.Awaitable[list[TBankTradingStatus]]: ...
     def last_price(
         self, uid: str, mapping: RussianBarMapping
     ) -> typing.Awaitable[tuple[model.Price, int, int]]: ...
@@ -781,6 +787,9 @@ class TBankHistoryClient:
         self, instruments: typing.Sequence[tuple[RussianBarMapping, str]]
     ) -> typing.Awaitable[list[tuple[model.Price, int, int]]]: ...
     def last_price_snapshot(
+        self, provider: TBankInstrumentProvider, instrument_ids: typing.Sequence[model.InstrumentId]
+    ) -> typing.Awaitable[list[tuple[model.Price, int, int] | None]]: ...
+    def batched_last_price_snapshot(
         self, provider: TBankInstrumentProvider, instrument_ids: typing.Sequence[model.InstrumentId]
     ) -> typing.Awaitable[list[tuple[model.Price, int, int] | None]]: ...
     def trading_schedule(

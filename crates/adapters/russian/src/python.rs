@@ -1499,6 +1499,7 @@ impl PyTBankTradingStatus {
 fn provider_snapshot_mappings(
     provider: &PyTBankInstrumentProvider,
     instrument_ids: Vec<InstrumentId>,
+    validate: fn(&[MarketMapping]) -> anyhow::Result<()>,
 ) -> PyResult<Vec<MarketMapping>> {
     let mappings = instrument_ids
         .into_iter()
@@ -1510,7 +1511,7 @@ fn provider_snapshot_mappings(
                 .ok_or_else(|| to_pyvalue_err("unmapped T-Bank instrument"))
         })
         .collect::<PyResult<Vec<_>>>()?;
-    crate::market::validate_snapshot_batch(&mappings).map_err(to_pyvalue_err)?;
+    validate(&mappings).map_err(to_pyvalue_err)?;
     Ok(mappings)
 }
 
@@ -2526,7 +2527,11 @@ impl PyTBankHistoryClient {
         provider: &PyTBankInstrumentProvider,
         instrument_ids: Vec<InstrumentId>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mappings = provider_snapshot_mappings(provider, instrument_ids)?;
+        let mappings = provider_snapshot_mappings(
+            provider,
+            instrument_ids,
+            crate::market::validate_snapshot_batch,
+        )?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
@@ -2545,11 +2550,38 @@ impl PyTBankHistoryClient {
         provider: &PyTBankInstrumentProvider,
         instrument_ids: Vec<InstrumentId>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mappings = provider_snapshot_mappings(provider, instrument_ids)?;
+        let mappings = provider_snapshot_mappings(
+            provider,
+            instrument_ids,
+            crate::market::validate_snapshot_batch,
+        )?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .session_close_snapshot(&mappings)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Read session closes for distinct provider IDs in request order.
+    /// Groups of up to 16 retain separate receipt times. Any group error fails the read.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.InstrumentClose | None]]", imports = ("typing", "nautilus_trader.model")))]
+    fn batched_session_close_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_ids: Vec<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = provider_snapshot_mappings(
+            provider,
+            instrument_ids,
+            crate::market::validate_snapshot_selection,
+        )?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .batched_session_close_snapshot(&mappings)
                 .await
                 .map_err(to_pyruntime_err)
         })
@@ -2956,6 +2988,33 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Read trading statuses for distinct provider IDs in request order.
+    /// Groups of up to 16 retain separate receipt times. Any group error fails the read.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankTradingStatus]]", imports = ("typing",)))]
+    fn batched_trading_statuses<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_ids: Vec<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = provider_snapshot_mappings(
+            provider,
+            instrument_ids,
+            crate::market::validate_snapshot_selection,
+        )?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let statuses = client
+                .batched_trading_statuses(&mappings)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(statuses
+                .into_iter()
+                .map(|inner| PyTBankTradingStatus { inner })
+                .collect::<Vec<_>>())
+        })
+    }
+
     /// Return the exchange price, event and receipt UTC nanoseconds for one broker UID.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.Price, int, int]]", imports = ("typing", "nautilus_trader.model")))]
     fn last_price<'py>(
@@ -3006,11 +3065,44 @@ impl PyTBankHistoryClient {
         provider: &PyTBankInstrumentProvider,
         instrument_ids: Vec<InstrumentId>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mappings = provider_snapshot_mappings(provider, instrument_ids)?;
+        let mappings = provider_snapshot_mappings(
+            provider,
+            instrument_ids,
+            crate::market::validate_snapshot_batch,
+        )?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let quotes = client
                 .last_price_snapshot(&mappings)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(quotes
+                .into_iter()
+                .map(|row| {
+                    row.map(|quote| (quote.price, quote.ts_event.as_u64(), quote.ts_init.as_u64()))
+                })
+                .collect::<Vec<_>>())
+        })
+    }
+
+    /// Read exchange last prices for distinct provider IDs in request order.
+    /// Groups of up to 16 retain separate receipt times. Any group error fails the read.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[tuple[nautilus_trader.model.Price, int, int] | None]]", imports = ("typing", "nautilus_trader.model")))]
+    fn batched_last_price_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_ids: Vec<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = provider_snapshot_mappings(
+            provider,
+            instrument_ids,
+            crate::market::validate_snapshot_selection,
+        )?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let quotes = client
+                .batched_last_price_snapshot(&mappings)
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(quotes

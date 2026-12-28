@@ -9,6 +9,7 @@ mod trades;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
+    future::Future,
     num::NonZeroU64,
 };
 
@@ -34,6 +35,7 @@ use crate::{
     common::{ReplayAvailability, segment},
     data::HistoricalCachePolicy,
     orders::OrderInstruction,
+    subscriptions::snapshot::MAX_SNAPSHOT_BATCH,
     tbank::{Quotation, TBankClient, integer},
 };
 
@@ -394,9 +396,14 @@ impl WireStatus {
 
 pub(crate) fn validate_snapshot_batch(mappings: &[MarketMapping]) -> anyhow::Result<()> {
     anyhow::ensure!(
-        (1..=crate::subscriptions::snapshot::MAX_SNAPSHOT_BATCH).contains(&mappings.len()),
+        (1..=MAX_SNAPSHOT_BATCH).contains(&mappings.len()),
         "expected 1 to 16 snapshot instruments"
     );
+    validate_snapshot_selection(mappings)
+}
+
+pub(crate) fn validate_snapshot_selection(mappings: &[MarketMapping]) -> anyhow::Result<()> {
+    anyhow::ensure!(!mappings.is_empty(), "empty snapshot selection");
     let mut instruments = HashSet::new();
     let mut uids = HashSet::new();
 
@@ -408,6 +415,24 @@ pub(crate) fn validate_snapshot_batch(mappings: &[MarketMapping]) -> anyhow::Res
         );
     }
     Ok(())
+}
+
+async fn collect_snapshot_batches<'a, T, F>(
+    mappings: &'a [MarketMapping],
+    mut read: impl FnMut(&'a [MarketMapping]) -> F,
+) -> anyhow::Result<Vec<T>>
+where
+    F: Future<Output = anyhow::Result<Vec<T>>>,
+{
+    validate_snapshot_selection(mappings)?;
+    let mut rows = Vec::with_capacity(mappings.len());
+
+    for batch in mappings.chunks(MAX_SNAPSHOT_BATCH) {
+        let group = read(batch).await?;
+        anyhow::ensure!(group.len() == batch.len(), "incomplete snapshot batch");
+        rows.extend(group);
+    }
+    Ok(rows)
 }
 
 fn decode_statuses(
@@ -964,6 +989,20 @@ impl TBankClient {
         decode_closes(self.close_response(mappings).await?, mappings).await
     }
 
+    /// Reads session closes in request order across sequential groups of up to 16.
+    /// Each group keeps its own receipt time. Check freshness after the entire read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selection is empty, invalid or ambiguous, or any
+    /// group fails. No partial result is returned.
+    pub async fn batched_session_close_snapshot(
+        &self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<Vec<Option<InstrumentClose>>> {
+        collect_snapshot_batches(mappings, |batch| self.session_close_snapshot(batch)).await
+    }
+
     /// Return one slot per requested UID in order, with a shared receipt time.
     /// A matched row lacking both price and time yields `None`. No trade or
     /// evening price is substituted.
@@ -1090,6 +1129,20 @@ impl TBankClient {
         mappings: &[MarketMapping],
     ) -> anyhow::Result<Vec<MarketLastPrice>> {
         decode_last_prices(self.last_price_response(mappings).await?, mappings).await
+    }
+
+    /// Reads exchange last prices in request order across sequential groups of up to 16.
+    /// Each group keeps its own receipt time. Check freshness after the entire read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selection is empty, invalid or ambiguous, or any
+    /// group fails. No partial result is returned.
+    pub async fn batched_last_price_snapshot(
+        &self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<Vec<Option<MarketLastPrice>>> {
+        collect_snapshot_batches(mappings, |batch| self.last_price_snapshot(batch)).await
     }
 
     /// Return exchange observations in request order with one receipt time.
@@ -1237,6 +1290,20 @@ impl TBankClient {
         wire.decode(mapping, get_atomic_clock_realtime().get_time_ns())
     }
 
+    /// Reads trading statuses in request order across sequential groups of up to 16.
+    /// Each group keeps its own receipt time. Check freshness after the entire read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selection is empty, invalid or ambiguous, or any
+    /// group fails. No partial result is returned.
+    pub async fn batched_trading_statuses(
+        &self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<Vec<TradingStatus>> {
+        collect_snapshot_batches(mappings, |batch| self.trading_statuses(batch)).await
+    }
+
     /// Read current permissions for one group of up to 16 instruments in request order.
     /// The receipt timestamp is shared, but the exchange states need not be simultaneous.
     ///
@@ -1348,6 +1415,87 @@ pub(crate) mod tests {
         ] {
             assert_eq!(status.require_exchange_order(instruction).is_ok(), !only);
         }
+    }
+
+    fn snapshot_selection() -> Vec<MarketMapping> {
+        (0..35)
+            .map(|id| MarketMapping {
+                instrument: format!("S{id}.MOEX").parse().unwrap(),
+                uid: format!("uid-{id}"),
+                ..mapping()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn snapshot_batches_preserve_order_and_unavailable_slots() {
+        let mappings = snapshot_selection();
+        let mut sizes = Vec::new();
+        let result = collect_snapshot_batches(&mappings, |batch| {
+            sizes.push(batch.len());
+            async move {
+                let rows = batch.iter().rev().map(|m| {
+                    if m.uid == "uid-16" {
+                        json!({"instrumentUid":m.uid,"lastPriceType":"LAST_PRICE_UNSPECIFIED"})
+                    } else {
+                        json!({"instrumentUid":m.uid,"lastPriceType":"LAST_PRICE_EXCHANGE","price":{"units":"100"},"time":"2025-02-03T07:00:00Z"})
+                    }
+                }).collect::<Vec<_>>();
+                decode_last_snapshot(json!({"lastPrices":rows}), batch, true).await
+            }
+        }).await.unwrap();
+        assert_eq!(sizes, [16, 16, 3]);
+        assert_eq!(result.len(), mappings.len());
+
+        for (index, row) in result.iter().enumerate() {
+            assert_eq!(
+                row.as_ref().map(|r| r.instrument),
+                (index != 16).then_some(mappings[index].instrument)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_batches_reject_invalid_selection_before_any_read() {
+        let mappings = snapshot_selection();
+        let mut duplicate_uid = mappings.clone();
+        duplicate_uid[34].uid.clone_from(&mappings[0].uid);
+        let mut duplicate_id = mappings.clone();
+        duplicate_id[34].instrument = mappings[0].instrument;
+        let mut invalid = mappings;
+        invalid[34].lot_size = 0;
+
+        for selection in [Vec::new(), duplicate_uid, duplicate_id, invalid] {
+            let result = collect_snapshot_batches::<(), _>(&selection, |_| async {
+                panic!("unexpected broker request")
+            })
+            .await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_batches_stop_at_first_invalid_response() {
+        let mappings = snapshot_selection();
+        let mut calls = 0;
+        let result = collect_snapshot_batches(&mappings, |batch| {
+            calls += 1;
+            let number = calls;
+            async move {
+                let rows = batch
+                    .iter()
+                    .map(|m| json!({"instrumentUid":m.uid}))
+                    .collect::<Vec<_>>();
+                let mut reply = json!({"closePrices":rows});
+                if number == 2 {
+                    reply["closePrices"][0]["instrumentUid"] = json!("uid-0");
+                }
+                decode_close_snapshot(reply, batch).await
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
     }
 
     #[rstest::rstest]

@@ -1045,6 +1045,26 @@ absent qualifies for `None`. Explicit nulls, zero prices, missing rows,
 unverified sources and incomplete observations invalidate the group.
 Check event age before valuation. This read does not create trades.
 
+For a larger selection, the following methods accept provider IDs directly.
+
+```python
+statuses = await client.batched_trading_statuses(provider, instrument_ids)
+prices = await client.batched_last_price_snapshot(provider, instrument_ids)
+closes = await client.batched_session_close_snapshot(provider, instrument_ids)
+```
+
+The same methods on Rust `TBankClient` take a slice of `MarketMapping`.
+Each validates the entire selection before sending any request, including
+duplicate IDs or UIDs across groups. Groups of at most 16 are read sequentially.
+The result preserves selection order and any unavailable price slots. An
+invalid response or transport error fails the read without returning a prefix.
+Each group retains its receipt time. Check event and receipt ages after the
+last group arrives, especially when using the results for risk decisions.
+Last prices retain their original exchange values. An older observation may
+fit the configured decimal precision while falling outside the current tick
+grid. Verify both age and tick alignment before using it as a reference.
+The single-group methods retain their size limit and shared receipt time.
+
 Index subscriptions use the same rule for initial and periodic reconciliation.
 A valid row without a price leaves the previous observation unchanged.
 The subscription retries individual UIDs when the response is invalid.
