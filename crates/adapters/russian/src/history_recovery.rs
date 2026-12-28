@@ -2888,7 +2888,7 @@ pub(crate) mod tests {
         use nautilus_common::{cache::netting_position_id, messages::execution::SubmitOrder};
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
-            identifiers::{ClientId, ClientOrderId},
+            identifiers::{ClientId, ClientOrderId, StrategyId, TraderId},
             orders::{Order, OrderTestBuilder},
             types::{AccountBalance, Money, Price, Quantity},
         };
@@ -3254,6 +3254,116 @@ pub(crate) mod tests {
                 class.instruments(),
             )
             .unwrap();
+            let mut fresh = batch.standalone_command().unwrap().order_init.clone();
+            fresh.client_order_id = ClientOrderId::from("REOPEN");
+            fresh.event_id = UUID4::new();
+            fresh.order_side = OrderSide::Buy;
+            fresh.reduce_only = false;
+            for tif in [TimeInForce::Day, TimeInForce::Ioc] {
+                fresh.time_in_force = tif;
+                let instruction = if tif == TimeInForce::Day {
+                    crate::orders::OrderInstruction::LimitDay
+                } else {
+                    crate::orders::OrderInstruction::LimitIoc
+                };
+                let (_, plan) = DerivativeBatch::native_limits(
+                    instruction,
+                    std::slice::from_ref(&fresh),
+                    class.instruments(),
+                )
+                .unwrap();
+                let candidate = plan.standalone_command().unwrap();
+                let check = |command: &SubmitOrder| restored.check_flat_contract_preview(command);
+                if filled == 1 {
+                    assert!(check(candidate).is_err());
+                } else {
+                    check(candidate).unwrap();
+                    restored
+                        .verify_settled_contracts(&history, &HashMap::new())
+                        .unwrap();
+                    let now = history.as_of;
+                    // Native previews allocate a command at wall-clock time. Price the
+                    // same initialization on the historical broker clock.
+                    let mut historical = candidate.clone();
+                    historical.ts_init = now;
+                    let plan = DerivativeBatch::purchase(&historical, class.instruments()).unwrap();
+                    let candidate = plan.standalone_command().unwrap();
+                    check(candidate).unwrap();
+                    let terms = class.book.resolve(instrument, now, now).unwrap();
+                    let mut order = plan
+                        .prepare(0, "account", item, terms, 0, (now, 1_000))
+                        .unwrap();
+                    order.initial_submission_event(candidate, account, None, now);
+                    let debit = if future {
+                        10_010_000_000
+                    } else {
+                        12_510_000_000
+                    };
+                    let cash = history.cash_nanos;
+                    let estimate = DerivativeOrderPreview {
+                        account_id: account,
+                        instrument_id: instrument,
+                        side: OrderSide::Buy,
+                        lots: 1,
+                        max_lots: 1,
+                        position_units: 0,
+                        projected_units: 5,
+                        required_cash: rub(debit),
+                        commission: rub(10_000_000),
+                        remaining_cash: rub(cash - debit),
+                        exchange_limit_orders: true,
+                        observed_at: now,
+                    };
+
+                    if tif == TimeInForce::Ioc {
+                        plan.verify_ioc_wallet(
+                            "account",
+                            &history.positions,
+                            class.instruments(),
+                            std::slice::from_ref(&order),
+                            std::slice::from_ref(&estimate),
+                            rub(cash),
+                        )
+                        .unwrap();
+                    }
+                    let price = |quote, equity, free| {
+                        SubmissionRisk::opening_purchase(
+                            risk,
+                            &history,
+                            item,
+                            &order,
+                            quote,
+                            equity,
+                            rub(free),
+                        )
+                    };
+                    price(&estimate, cash, cash).unwrap();
+                    assert!(price(&estimate, cash, opening.cash_nanos).is_err());
+                    assert!(price(&estimate, cash + 1, cash).is_err());
+                    let mut stale = estimate;
+                    stale.remaining_cash = rub(opening.cash_nanos - debit);
+                    assert!(price(&stale, cash, cash).is_err());
+
+                    for case in 0..5 {
+                        let mut wrong = candidate.clone();
+                        match case {
+                            0 => wrong.order_init.ts_event = 1.into(),
+                            1 => wrong.order_init.event_id = cmd.order_init.event_id,
+                            2 => wrong.position_id = Some(target),
+                            3 => {
+                                wrong.trader_id = TraderId::from("OTHER-001");
+                                wrong.order_init.trader_id = wrong.trader_id;
+                            }
+                            _ => {
+                                wrong.strategy_id = StrategyId::from("OTHER-001");
+                                wrong.order_init.strategy_id = wrong.strategy_id;
+                            }
+                        }
+                        assert!(check(&wrong).is_err(), "accepted invalid reopening {case}");
+                    }
+                }
+            }
+
             let held = restored.settled_contract_units(&batch, None);
             if filled == 1 {
                 let held = held.unwrap();

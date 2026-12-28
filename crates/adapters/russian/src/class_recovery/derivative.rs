@@ -2135,7 +2135,7 @@ pub(super) mod tests {
             cut.bind_local_contract(journal, account, fills).unwrap();
         }
 
-        if !working && !history.positions.is_empty() {
+        if !working {
             let held = history
                 .positions
                 .iter()

@@ -1822,15 +1822,23 @@ pub(super) async fn price_contracts(
     };
 
     let journal = owner.journal();
-    if admitted.is_none() {
-        batch.check_journal(journal)?;
-    }
     let settled = if journal.requests().is_empty() {
         if let Some(client) = admitted {
             check_receipt(scope, client)?;
+        } else {
+            batch.check_journal(journal)?;
         }
         None
+    } else if admitted.is_none()
+        && let Some(cmd) = batch.standalone_command()
+        && cmd.order_init.order_side == OrderSide::Buy
+    {
+        journal.check_flat_contract_preview(cmd)?;
+        Some(HashMap::new())
     } else {
+        if admitted.is_none() {
+            batch.check_journal(journal)?;
+        }
         Some(journal.settled_contract_units(batch, admitted.map(|id| (id, &scope.verified)))?)
     };
     let prior = owner
@@ -1861,6 +1869,13 @@ pub(super) async fn price_contracts(
             if let Some(held) = &settled {
                 cut.bind_settled_contracts(journal, owner.account_id()?, &history, held)?;
                 for id in journal.requests() {
+                    if journal
+                        .latest(id)
+                        .is_some_and(|state| state.lots_executed == 0)
+                    {
+                        let (raw, at) = owner.read_contract_state(id).await?;
+                        journal.verify_unfilled_contract(id, raw, at)?;
+                    }
                     let order = journal.order(id).context("missing local order")?;
                     anyhow::ensure!(
                         order.matches_listing(scope.listing(order.instrument())?),
@@ -1869,8 +1884,14 @@ pub(super) async fn price_contracts(
                 }
                 anyhow::ensure!(
                     previews.iter().all(|row| {
-                        held.get(&row.instrument_id) == Some(&row.position_units)
-                            && (0..row.position_units).contains(&row.projected_units)
+                        if held.is_empty() {
+                            row.side == OrderSide::Buy
+                                && row.position_units == 0
+                                && row.projected_units > 0
+                        } else {
+                            held.get(&row.instrument_id) == Some(&row.position_units)
+                                && (0..row.position_units).contains(&row.projected_units)
+                        }
                     }),
                     "preview differs from settled contract holding"
                 );
@@ -1976,7 +1997,7 @@ pub(super) async fn price_contracts(
                 )?;
             }
 
-            if settled.is_some()
+            if settled.as_ref().is_some_and(|held| !held.is_empty())
                 && let ([order], [quote], Some(command)) = (
                     orders.as_slice(),
                     previews.as_slice(),

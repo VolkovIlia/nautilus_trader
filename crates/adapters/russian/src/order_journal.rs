@@ -5752,6 +5752,37 @@ impl OrderJournal {
         Ok((obs, matched))
     }
 
+    // A standalone preview may price a fresh opening only after the journal
+    // and the subsequent broker cut both confirm a flat account.
+    pub(crate) fn check_flat_contract_preview(&self, cmd: &SubmitOrder) -> anyhow::Result<()> {
+        self.check_preview_identity(cmd, None)?;
+        anyhow::ensure!(
+            self.production_instrument == Some(cmd.instrument_id)
+                && self.contract_queue_resolved(false)?
+                && cmd.order_init.order_side == OrderSide::Buy
+                && cmd.ts_init >= cmd.order_init.ts_init
+                && cmd.ts_init >= cmd.order_init.ts_event
+                && matches!(
+                    PreparedOrder::check_command(
+                        cmd,
+                        cmd.instrument_id,
+                        crate::class_recovery::clock()
+                    )?,
+                    OrderInstruction::LimitIoc | OrderInstruction::LimitDay
+                ),
+            "expected one standalone contract opening preview"
+        );
+        let at = cmd.order_init.ts_init.min(cmd.order_init.ts_event);
+        let held = self.purchase_holdings(
+            &self.production_contract_requests()?,
+            cmd.trader_id,
+            cmd.strategy_id,
+            at,
+        )?;
+        anyhow::ensure!(held.is_empty(), "local contracts have not closed");
+        Ok(())
+    }
+
     // A canceled remainder never contributes to the quantity available to sell.
     // Reject the whole batch before pricing if any purchase is still unsettled.
     pub(crate) fn settled_contract_units(
@@ -6198,6 +6229,30 @@ impl OrderJournal {
             history: Box::new(history),
         })?;
         Ok(fills)
+    }
+
+    // An order without trades is absent from the operations ledger. A
+    // fresh price requires separate confirmation of its terminal outcome.
+    pub(crate) fn verify_unfilled_contract(
+        &self,
+        id: UUID4,
+        mut evidence: serde_json::Value,
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let prior = self.latest(id).context("missing contract outcome")?;
+        anyhow::ensure!(
+            self.is_production_contract(id)
+                && prior.status.is_terminal()
+                && prior.lots_executed == 0
+                && prior.observed_at <= at,
+            "expected a terminal unfilled contract and fresh evidence"
+        );
+        Self::retain_contract_fields(&mut evidence)?;
+        let order = self.order(id).context("missing contract request")?;
+        let mut current = BrokerOrderObservation::decode_unfilled_contract(order, &evidence, at)?;
+        current.observed_at = prior.observed_at;
+        anyhow::ensure!(&current == prior, "unfilled contract outcome changed");
+        Ok(())
     }
 
     pub(crate) fn observe_unfilled_contract(
@@ -9354,6 +9409,12 @@ mod tests {
                 .unwrap();
             assert_eq!(reports[0].order_status, OrderStatus::Accepted);
             assert_eq!(owner.journal().pending(), vec![id]);
+            assert!(
+                owner
+                    .journal()
+                    .verify_unfilled_contract(id, row.clone(), at)
+                    .is_err()
+            );
             replay(owner.journal());
         } else {
             assert!(owner.record_order_state(id, new, at).is_err());
@@ -9364,6 +9425,30 @@ mod tests {
         let before = std::fs::read(path).unwrap();
         let mut owner = reopen();
         let later = UnixNanos::from(at.as_u64() + 1);
+        let confirm = |evidence, time| owner.journal().verify_unfilled_contract(id, evidence, time);
+        confirm(row.clone(), later).unwrap();
+        assert!(confirm(row.clone(), UnixNanos::from(at.as_u64() - 1)).is_err());
+        for (key, value) in [
+            ("orderId", json!("other")),
+            ("lotsExecuted", json!("1")),
+            (
+                "executedCommission",
+                json!({"units":"0","nano":1,"currency":"rub"}),
+            ),
+            (
+                "executionReportStatus",
+                if tif == TimeInForce::Day {
+                    json!("EXECUTION_REPORT_STATUS_REJECTED")
+                } else {
+                    json!("EXECUTION_REPORT_STATUS_CANCELLED")
+                },
+            ),
+        ] {
+            let mut changed = row.clone();
+            changed[key] = value;
+            assert!(confirm(changed, later).is_err(), "{key}");
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before);
         assert_eq!(
             owner.record_order_state(id, row.clone(), later).unwrap(),
             terminal

@@ -6730,6 +6730,19 @@ fees against broker history and the current position in every contract.
 A working remainder, an unrelated execution or a discrepancy in any leg
 blocks the whole estimate. The purchase policy still cannot send sales.
 
+After all local contracts have closed, pass a fresh standalone limit buy
+for the journal anchor to `preview_derivative_day` or
+`preview_derivative_ioc`. Use the original trader and strategy. The
+preview requires terminal orders with final costs and zero remaining
+units in both the journal and the broker inventory. It checks earlier
+unfilled cancellations or rejections with the broker separately, since
+they have no trade in the operations ledger. The calculation uses current
+free RUB and transfer-adjusted equity after settlement. An earlier
+wallet balance cannot fund the next purchase.
+
+This preview writes no new intent. The purchase and long-only policies
+still authorize at most one opening purchase per journal.
+
 For a native DAY purchase list, pass all members' `init_event` values
 in list order to the same `preview_derivative_day` method. Keep the original
 `order_list_id` on each event. The adapter checks for one list ID, one
