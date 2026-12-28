@@ -2691,9 +2691,9 @@ impl PreparedOrder {
         Ok(price.amount_nanos)
     }
 
-    // GetOrders may express a bond limit in points or clean RUB per security.
+    // A working bond limit can be in points or clean RUB per security.
     // Bind either representation to the nominal retained at submission.
-    pub(crate) fn verify_active_bond_limit(&self, raw: &Value) -> anyhow::Result<()> {
+    fn verify_active_bond_limit(&self, raw: &Value) -> anyhow::Result<()> {
         let price: WireMoney = serde_json::from_value(raw["initialSecurityPrice"].clone())?;
         let (unit, expected) = if price.currency.eq_ignore_ascii_case("pt.") {
             (PriceUnit::Points, self.price_nanos)
@@ -2707,14 +2707,9 @@ impl PreparedOrder {
         anyhow::ensure!(
             self.production_bond_nominal.is_some()
                 && self.instruction == OrderInstruction::LimitDay
-                && raw.get("accountId").is_none_or(|id| id == self.account())
-                && raw.get("positionUid").is_none_or(|uid| self
-                    .listing
-                    .as_ref()
-                    .is_some_and(|listing| uid == listing.position_uid()))
                 && raw.get("priceType").is_none_or(|kind| kind == unit.wire())
                 && Some(price.value.decimal()?.mantissa()) == expected,
-            "active bond listing or limit differs from durable intent"
+            "active bond limit differs from durable intent"
         );
         Ok(())
     }
@@ -2911,6 +2906,29 @@ impl BrokerOrderObservation {
         // After execution the sandbox may report an improved fill price.
         if order.is_new_cash_day_limit(&value) {
             order.verify_cash_limit_price(&value)?;
+        }
+
+        if order.production_bond_nominal.is_some() {
+            anyhow::ensure!(
+                value
+                    .get("accountId")
+                    .is_none_or(|id| id == order.account())
+                    && value.get("positionUid").is_none_or(|uid| order
+                        .listing
+                        .as_ref()
+                        .is_some_and(|listing| uid == listing.position_uid())),
+                "bond observation differs from retained account or position"
+            );
+            // Sparse individual states may omit the price. Never ignore a
+            // contradictory quote, even before the next active inventory.
+            if value.get("initialSecurityPrice").is_some()
+                && matches!(
+                    value["executionReportStatus"].as_str(),
+                    Some("EXECUTION_REPORT_STATUS_NEW" | "EXECUTION_REPORT_STATUS_PARTIALLYFILL")
+                )
+            {
+                order.verify_active_bond_limit(&value)?;
+            }
         }
         Self::decode_fields(order, value, observed_at)
     }

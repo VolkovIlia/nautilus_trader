@@ -5025,6 +5025,20 @@ impl SandboxOrderClient {
         self.active_spot_facts(request_id, verified, 10).await
     }
 
+    fn uses_private_terminal_recovery(&self, id: UUID4) -> anyhow::Result<bool> {
+        use crate::{orders::OrderInstruction, provider::InstrumentFamily};
+
+        let order = self.journal.order(id).context("unknown spot request")?;
+        Ok(order.production_bond_nominal().is_some()
+            || (self.environment() == Environment::Production
+                && order.instruction() == OrderInstruction::LimitDay
+                && matches!(
+                    order.family(),
+                    Some(InstrumentFamily::Share | InstrumentFamily::Fund)
+                )
+                && !self.journal.private_trades_for(id)?.is_empty()))
+    }
+
     pub(crate) async fn active_spot_facts(
         &mut self,
         id: UUID4,
@@ -5033,8 +5047,10 @@ impl SandboxOrderClient {
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
         if self.class_terms.is_none()
             && let Some(obs) = self.journal.latest(id)
-            && obs.status == crate::orders::BrokerOrderStatus::Partial
+            && obs.lots_executed > 0
             && !self.journal.has_complete_execution_prefix(id)?
+            && (obs.status == crate::orders::BrokerOrderStatus::Partial
+                || (obs.status.is_terminal() && self.uses_private_terminal_recovery(id)?))
         {
             if self.environment() == Environment::Production {
                 self.journal
@@ -5109,14 +5125,14 @@ impl SandboxOrderClient {
         if observation.status.is_terminal()
             && !self.journal.has_complete_execution_prefix(request_id)?
         {
-            if order.production_bond_nominal().is_some() {
+            if self.uses_private_terminal_recovery(request_id)? {
                 self.journal
                     .recover_production_spot_stages(&self.client, request_id, verified, max_pages)
                     .await?;
                 observation = self
                     .journal
                     .latest(request_id)
-                    .context("missing production bond observation")?
+                    .context("missing production spot observation")?
                     .clone();
             } else {
                 let retained = self
@@ -8742,6 +8758,128 @@ pub(crate) mod tests {
         let expired = owner.check_dispatch_day(end.into()).unwrap_err();
         assert!(!expired.is::<AdmissionDenied>());
         assert!(owner.journal().requests().is_empty());
+    }
+
+    #[rstest::rstest]
+    fn production_bond_state_checks_identity_and_working_limit_before_journaling(
+        #[values(false, true)] partial: bool,
+        #[values(false, true)] points: bool,
+    ) {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bond.journal");
+        let (verified, terms) = crate::orders::tests::bond_fixture();
+        let request = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("BOND"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            2.into(),
+            Some(99.into()),
+            11.into(),
+            5,
+        )
+        .unwrap()
+        .with_production_bond_nominal(verified.production_bond_nominal().unwrap())
+        .unwrap();
+        crate::recovery::tests::working_journal(&path, true)
+            .admit_submit(order)
+            .unwrap();
+        let reopen = || {
+            SandboxOrderClient::reopen_production(
+                &path,
+                "account",
+                "fixture".into(),
+                1,
+                terms.instrument,
+                None,
+            )
+            .unwrap()
+        };
+        let mut owner = reopen();
+        let mut raw = json!({
+            "orderId":"venue","orderRequestId":request.to_string(),"accountId":"account",
+            "instrumentUid":"uid","positionUid":"pos","direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT","executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+            "orderDate":"1970-01-01T00:00:00.000000012Z",
+            "lotsRequested":"2","lotsExecuted":"0","priceType":"PRICE_TYPE_CURRENCY",
+            "initialSecurityPrice":{"currency":"rub","units":"990"}
+        });
+
+        if points {
+            raw["initialSecurityPrice"] = json!({"currency":"pt.","units":"99"});
+            raw["priceType"] = json!("PRICE_TYPE_POINT");
+        }
+
+        if partial {
+            raw["lotsExecuted"] = json!("1");
+            raw["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+            raw["stages"] = json!([{"tradeId":"one","executionTime":"1970-01-01T00:00:00.000000013Z",
+                "quantity":"1","price":{"currency":"rub","units":"980"}}]);
+        }
+        let before = std::fs::read(&path).unwrap();
+
+        for (field, value) in [
+            ("accountId", json!("foreign")),
+            ("positionUid", json!("other")),
+            (
+                "priceType",
+                json!(if points {
+                    "PRICE_TYPE_CURRENCY"
+                } else {
+                    "PRICE_TYPE_POINT"
+                }),
+            ),
+            ("initialSecurityPrice", json!(null)),
+        ] {
+            let mut changed = raw.clone();
+            changed[field] = value;
+            assert!(
+                owner
+                    .record_order_state(request, changed, 14.into())
+                    .is_err()
+            );
+        }
+        let mut changed = raw.clone();
+        changed["initialSecurityPrice"]["nano"] = json!(1);
+        assert!(
+            owner
+                .record_order_state(request, changed, 14.into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        owner
+            .record_order_state(request, raw.clone(), 15.into())
+            .unwrap();
+        drop(owner);
+
+        let mut owner = reopen();
+        let before = std::fs::read(&path).unwrap();
+        raw["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        raw["accountId"] = json!("foreign");
+        assert!(
+            owner
+                .check_cancel_state(request, raw.clone(), 16.into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        raw["accountId"] = json!("account");
+        raw.as_object_mut().unwrap().remove("initialSecurityPrice");
+        assert!(!owner.check_cancel_state(request, raw, 17.into()).unwrap());
+        drop(owner);
+        assert!(
+            reopen()
+                .journal
+                .latest(request)
+                .unwrap()
+                .status
+                .is_terminal()
+        );
     }
 
     #[tokio::test]

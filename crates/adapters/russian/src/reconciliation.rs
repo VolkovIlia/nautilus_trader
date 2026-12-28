@@ -759,7 +759,10 @@ fn decode_active_requests(
                 .context("unconfirmed active cash order")?;
 
             if order.production_bond_nominal().is_some() {
-                order.verify_active_bond_limit(row)?;
+                anyhow::ensure!(
+                    row.get("initialSecurityPrice").is_some(),
+                    "active bond listing lacks a limit"
+                );
             }
             let listed = BrokerOrderObservation::decode(order, row.clone(), at)?;
             anyhow::ensure!(
@@ -785,14 +788,19 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
-    #[case("EXECUTION_REPORT_STATUS_PARTIALLYFILL", false, false)]
-    #[case("EXECUTION_REPORT_STATUS_PARTIALLYFILL", true, false)]
-    #[case("EXECUTION_REPORT_STATUS_CANCELLED", true, true)]
-    #[case("EXECUTION_REPORT_STATUS_FILL", true, false)]
+    #[case("EXECUTION_REPORT_STATUS_PARTIALLYFILL", false, false, false)]
+    #[case("EXECUTION_REPORT_STATUS_PARTIALLYFILL", true, false, false)]
+    #[case("EXECUTION_REPORT_STATUS_CANCELLED", true, true, false)]
+    #[case("EXECUTION_REPORT_STATUS_FILL", true, false, false)]
+    #[case("EXECUTION_REPORT_STATUS_FILL", false, false, false)]
+    #[case("EXECUTION_REPORT_STATUS_CANCELLED", false, true, false)]
+    #[case("EXECUTION_REPORT_STATUS_FILL", false, true, true)]
+    #[case("EXECUTION_REPORT_STATUS_CANCELLED", false, false, true)]
     fn sparse_production_spot_requires_complete_private_and_operation_evidence_across_restart(
         #[case] status: &str,
         #[case] bond: bool,
         #[case] sell: bool,
+        #[case] fund: bool,
     ) {
         use nautilus_model::{enums::OrderSide, reports::FillCommission};
 
@@ -807,7 +815,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("production.journal");
-        let (verified, terms) = if bond { bond_fixture() } else { fixture() };
+        let (mut verified, terms) = if bond { bond_fixture() } else { fixture() };
+
+        if fund {
+            verified.manifest.family = crate::provider::InstrumentFamily::Fund;
+        }
         let side = if sell {
             OrderSide::Sell
         } else {
@@ -844,6 +856,7 @@ mod tests {
         journal.admit_submit(order.clone()).unwrap();
         let money = |units: i64| json!({"currency":"rub","units":units.to_string()});
         let price = if bond { 1000 } else { 100 };
+        let dirty = if bond { 2004 } else { 2000 };
         let date = "1970-01-01T00:00:00.001Z";
         let state = json!({
             "orderId":"venue","orderRequestId":id.to_string(),"instrumentUid":"uid",
@@ -861,7 +874,7 @@ mod tests {
             "state":"OPERATION_STATE_EXECUTED","date":date,
             "type":if sell {"OPERATION_TYPE_SELL"} else {"OPERATION_TYPE_BUY"},
             "quantity":requested * lot,"quantityDone":2 * lot,"quantityRest":(requested - 2) * lot,
-            "commission":money(-1),"payment":money(if sell {2004} else if bond {-2004} else {-2000}),
+            "commission":money(-1),"payment":money(if sell {dirty} else {-dirty}),
             "tradesInfo":{"trades":[
                 {"num":"two","date":date,"quantity":lot,"price":money(price)},
                 {"num":"one","date":date,"quantity":lot,"price":money(price)}
@@ -984,7 +997,11 @@ mod tests {
                 false,
             )
             .unwrap();
-            assert_eq!(costs.bond_cash.unwrap().dirty().unwrap(), 2_004_000_000_000);
+            if bond {
+                assert_eq!(costs.bond_cash.unwrap().dirty().unwrap(), 2_004_000_000_000);
+            } else {
+                assert!(costs.bond_cash.is_none());
+            }
             journal.retain_costs(id, costs).unwrap();
             drop(journal);
             let restored =
@@ -1286,6 +1303,13 @@ mod tests {
         row["initialSecurityPrice"] = json!({"currency":"pt.","units":"99"});
         row["priceType"] = json!("PRICE_TYPE_POINT");
         assert_eq!(check(&row).unwrap().len(), 1);
+
+        let mut unpriced = row.clone();
+        unpriced
+            .as_object_mut()
+            .unwrap()
+            .remove("initialSecurityPrice");
+        assert!(check(&unpriced).is_err());
 
         for (field, value) in [
             ("orderId", json!("different")),

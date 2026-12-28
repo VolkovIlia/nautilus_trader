@@ -7330,7 +7330,11 @@ Rust `SandboxOrderClient::recover_execution_facts` uses ten pages.
 For a partially filled production DAY order on a share, fund or bond,
 the client can recover omitted stages using the complete retained
 private trade stream and an independently matched executed operation.
-This also covers a filled or partially executed and canceled bond order.
+This also covers filled and partially executed then canceled DAY orders.
+For terminal shares and funds with retained private trades, both the
+execution facts query and fill dispatch require this cross-check before
+recording missing trades. Without private trades, the previous terminal
+operation checks for shares and funds still apply.
 The client requires the original order date and listing terms, checks
 every trade against the limit, verifies payment and matches the aggregate
 commission to the fee debit. For bonds it checks the retained nominal
@@ -7344,6 +7348,9 @@ The active cash order list also checks production bonds against their
 individual order states and retained executions. The initial limit must
 match the submitted clean percentage in points or its exact clean RUB
 value per security. An explicit price type must agree with the unit.
+Individual working order responses undergo the same check when a limit
+is supplied. A sparse response may omit it. Any reported account or
+position UID must match the retained bond even on cancellation.
 These recovery paths have local restart coverage. Live incomplete
 production reports still require broker confirmation.
 

@@ -1130,8 +1130,7 @@ pub(crate) fn production_spot_stages(
                 InstrumentFamily::Bond =>
                     order.production_bond_nominal()
                         == Some(verified.production_bond_history_nominal()?),
-                InstrumentFamily::Share | InstrumentFamily::Fund =>
-                    observation.status == BrokerOrderStatus::Partial,
+                InstrumentFamily::Share | InstrumentFamily::Fund => true,
                 _ => false,
             },
         "missing production spot order or trade authority"
