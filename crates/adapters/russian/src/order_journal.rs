@@ -462,6 +462,18 @@ pub(crate) struct QueueReceipt {
     listing: Option<Box<AdmissionListing>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     option_multiplier: Option<rust_decimal::Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reduction: Option<Box<ContractReduction>>,
+}
+
+// A netting identifier can refer to a later position after a full close.
+// Retain the ordered request IDs of the purchases that actually filled.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContractReduction {
+    purchases: Vec<UUID4>,
+    ts_init: UnixNanos,
+    ts_event: UnixNanos,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -521,6 +533,7 @@ impl QueueReceipt {
             lot_size: None,
             listing: None,
             option_multiplier: None,
+            reduction: None,
         }
     }
 
@@ -536,7 +549,7 @@ impl QueueReceipt {
         Ok(())
     }
 
-    fn check_contract_purchase(&self) -> anyhow::Result<()> {
+    fn check_contract_receipt(&self) -> anyhow::Result<()> {
         self.check_direct()?;
         let direct = self.direct.context("missing contract receipt")?;
         anyhow::ensure!(
@@ -544,13 +557,25 @@ impl QueueReceipt {
                 && self.lot_size.is_none()
                 && self.listing.is_some()
                 && !self.strategy.is_external()
-                && !direct.reduce_only
-                && direct.position.is_none()
-                && direct.side == OrderSide::Buy
-                && matches!(
-                    direct.instruction,
-                    OrderInstruction::LimitDay | OrderInstruction::LimitIoc
-                )
+                && if let Some(origin) = &self.reduction {
+                    direct.reduce_only
+                        && direct.instruction == OrderInstruction::LimitIoc
+                        && direct.side == OrderSide::Sell
+                        && direct.position
+                            == Some(nautilus_common::cache::netting_position_id(
+                                self.instrument,
+                                self.strategy,
+                            ))
+                        && !origin.purchases.is_empty()
+                } else {
+                    !direct.reduce_only
+                        && direct.position.is_none()
+                        && direct.side == OrderSide::Buy
+                        && matches!(
+                            direct.instruction,
+                            OrderInstruction::LimitDay | OrderInstruction::LimitIoc
+                        )
+                }
                 && match direct.family {
                     InstrumentFamily::Future => self.option_multiplier.is_none(),
                     InstrumentFamily::Option => self
@@ -558,7 +583,7 @@ impl QueueReceipt {
                         .is_some_and(|size| size.is_sign_positive() && !size.is_zero()),
                     _ => false,
                 },
-            "expected standalone contract purchase receipt"
+            "invalid standalone contract receipt"
         );
         Ok(())
     }
@@ -652,6 +677,10 @@ impl QueueReceipt {
                 && self.trader == trader
                 && cache.client_id(&self.id) == Some(&client)
                 && order.init_id() == self.init
+                && self.reduction.as_ref().is_none_or(|origin| {
+                    order.init_event().ts_init == origin.ts_init
+                        && order.init_event().ts_event == origin.ts_event
+                })
                 && order.order_list_id() == self.list
                 && (self.lot_size.is_none() || !order.is_post_only() && !order.is_quote_quantity())
                 && order.trader_id() == self.trader
@@ -809,6 +838,26 @@ impl JournalWriter {
     }
 
     fn check_receipt(&self, row: &QueueReceipt) -> anyhow::Result<()> {
+        let closing = self.production
+            && row.direct.is_some_and(|terms| {
+                terms.reduce_only
+                    && matches!(
+                        terms.family,
+                        InstrumentFamily::Future | InstrumentFamily::Option
+                    )
+            });
+        anyhow::ensure!(
+            closing == row.reduction.is_some(),
+            "contract reduction evidence differs from receipt"
+        );
+        anyhow::ensure!(
+            !self.production
+                || self.queued.values().all(|other| {
+                    other.reduction.is_none() || self.interrupted.contains(&other.command)
+                }),
+            "outstanding contract reduction requires reconciliation"
+        );
+
         if let Some(listing) = &row.listing {
             listing.mapping.validate()?;
             listing.details.validate()?;
@@ -913,6 +962,16 @@ impl JournalWriter {
                     row.list.is_none() && row.lot_size.is_none(),
                     "unexpected standalone receipt metadata"
                 );
+
+                if row.reduction.is_some() {
+                    anyhow::ensure!(
+                        matches!(record, Record::DirectAdmission(_))
+                            && self.queued.len() == self.interrupted.len()
+                            && self.recovering_contract.is_none(),
+                        "invalid or overlapping production reduction"
+                    );
+                    row.check_contract_receipt()?;
+                }
                 self.check_receipt(row)?;
             }
             Record::InterruptedContract { id, command, init } => {
@@ -920,7 +979,7 @@ impl JournalWriter {
                     .queued
                     .get(id)
                     .context("missing interrupted contract receipt")?;
-                row.check_contract_purchase()?;
+                row.check_contract_receipt()?;
                 anyhow::ensure!(
                     self.production
                         && row.command == *command
@@ -1194,6 +1253,16 @@ impl AdmissionWriter {
         cmd: &SubmitOrder,
         item: &VerifiedInstrument,
     ) -> anyhow::Result<()> {
+        let receipt = Self::direct_receipt(cache, client, cmd, item)?;
+        self.append(&Record::DirectAdmission(receipt))
+    }
+
+    fn direct_receipt(
+        cache: &Cache,
+        client: ClientId,
+        cmd: &SubmitOrder,
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<QueueReceipt> {
         let mut receipt = QueueReceipt::new(client, cmd);
         let order = cache.try_order_owned(&receipt.id)?;
         anyhow::ensure!(
@@ -1219,9 +1288,7 @@ impl AdmissionWriter {
             reduce_only: order.is_reduce_only(),
         });
         receipt.check_direct()?;
-        let record = Record::DirectAdmission(receipt);
-        self.append(&record)?;
-        Ok(())
+        Ok(receipt)
     }
 }
 
@@ -1884,10 +1951,11 @@ impl OrderJournal {
             .queued
             .get(&cmd.client_order_id)
             .context("missing native purchase receipt")?;
-        row.check_contract_purchase()?;
+        row.check_contract_receipt()?;
         let terms = row.direct.context("missing purchase terms")?;
         anyhow::ensure!(
-            writer.recovering_contract.is_none()
+            row.reduction.is_none()
+                && writer.recovering_contract.is_none()
                 && !writer.interrupted.contains(&cmd.command_id)
                 && writer.queued.len() == writer.interrupted.len() + 1
                 && row.command == cmd.command_id
@@ -5328,7 +5396,7 @@ impl OrderJournal {
         let mut pending = None;
 
         for row in receipts {
-            row.check_contract_purchase()?;
+            row.check_contract_receipt()?;
             let item = instruments
                 .iter()
                 .find(|item| item.manifest.mapping.instrument == row.instrument)
@@ -5569,6 +5637,39 @@ impl OrderJournal {
         batch: &crate::provider::DerivativeBatch<'_>,
     ) -> anyhow::Result<HashMap<InstrumentId, i64>> {
         let commands = batch.reduction_commands()?;
+        let first = &commands[0].order_init;
+        let at = commands
+            .iter()
+            .map(|cmd| cmd.order_init.ts_init.min(cmd.order_init.ts_event))
+            .min()
+            .context("missing reduction time")?;
+        let held = self.purchase_holdings(
+            &self.production_contract_requests()?,
+            first.trader_id,
+            first.strategy_id,
+            at,
+        )?;
+
+        for cmd in commands {
+            let init = &cmd.order_init;
+            let units = held
+                .get(&init.instrument_id)
+                .context("no local contract holding")?;
+            anyhow::ensure!(
+                init.quantity.as_decimal() <= (*units).into(),
+                "sale exceeds settled contract holding"
+            );
+        }
+        Ok(held)
+    }
+
+    fn purchase_holdings(
+        &self,
+        requests: &[UUID4],
+        trader: TraderId,
+        strategy: StrategyId,
+        at: UnixNanos,
+    ) -> anyhow::Result<HashMap<InstrumentId, i64>> {
         self.verify_private_recovery_inventory()?;
         anyhow::ensure!(
             self.contract_queue_resolved(false)? && self.pending().is_empty(),
@@ -5576,7 +5677,7 @@ impl OrderJournal {
         );
         let mut held = HashMap::new();
 
-        for id in self.production_contract_requests()? {
+        for &id in requests {
             let entry = &self.entries[&id];
             let source = entry
                 .order
@@ -5586,13 +5687,9 @@ impl OrderJournal {
             anyhow::ensure!(
                 entry.order.side() == OrderSide::Buy
                     && state.status.is_terminal()
-                    && commands.iter().all(|cmd| {
-                        let init = &cmd.order_init;
-                        init.trader_id == source.trader_id
-                            && init.strategy_id == source.strategy_id
-                            && init.ts_init >= state.observed_at
-                            && init.ts_event >= state.observed_at
-                    }),
+                    && trader == source.trader_id
+                    && strategy == source.strategy_id
+                    && at >= state.observed_at,
                 "unsettled, foreign or later contract purchase"
             );
 
@@ -5608,17 +5705,40 @@ impl OrderJournal {
             }
         }
 
-        for cmd in commands {
-            let init = &cmd.order_init;
-            let units = held
-                .get(&init.instrument_id)
-                .context("no local contract holding")?;
-            anyhow::ensure!(
-                init.quantity.as_decimal() <= (*units).into(),
-                "sale exceeds settled contract holding"
-            );
-        }
         Ok(held)
+    }
+
+    fn reduction_sources(&self, row: &QueueReceipt, at: UnixNanos) -> anyhow::Result<Vec<UUID4>> {
+        let requests = self.production_contract_requests()?;
+        let held = self.purchase_holdings(&requests, row.trader, row.strategy, at)?;
+        let units = held
+            .get(&row.instrument)
+            .context("no settled contract to reduce")?;
+        let listing = row
+            .listing
+            .as_deref()
+            .context("missing reduction listing")?;
+        let direct = row.direct.context("missing reduction terms")?;
+        let lot = rust_decimal::Decimal::from(listing.mapping.lot_size);
+        anyhow::ensure!(
+            lot > rust_decimal::Decimal::ZERO
+                && direct.quantity.as_decimal() % lot == rust_decimal::Decimal::ZERO
+                && direct.quantity.as_decimal() <= (*units).into(),
+            "invalid reduction lot or quantity"
+        );
+        let mut sources = Vec::new();
+
+        for id in requests {
+            let entry = &self.entries[&id];
+            if entry.order.instrument() == row.instrument && entry.costs.is_some() {
+                anyhow::ensure!(
+                    listing.matches(&entry.order) && entry.order.family() == Some(direct.family),
+                    "reduction contract differs from settled purchase"
+                );
+                sources.push(id);
+            }
+        }
+        Ok(sources)
     }
 
     pub(crate) fn verify_settled_contracts(
@@ -6158,6 +6278,15 @@ impl OrderJournal {
             Record::DirectAdmission(receipt) => {
                 self.require_consistent_executions()?;
                 receipt.check_direct()?;
+                if let Some(origin) = &receipt.reduction {
+                    receipt.check_contract_receipt()?;
+                    anyhow::ensure!(
+                        origin.purchases
+                            == self
+                                .reduction_sources(receipt, origin.ts_init.min(origin.ts_event))?,
+                        "reduction purchase identities changed"
+                    );
+                }
             }
             Record::QueuedDelivery(receipt) => {
                 self.require_consistent_executions()?;
@@ -7557,8 +7686,39 @@ impl OrderJournal {
         item: &VerifiedInstrument,
     ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
+        let mut receipt = AdmissionWriter::direct_receipt(cache, client, cmd, item)?;
+        if self.production_instrument.is_some()
+            && cmd.order_init.reduce_only
+            && matches!(
+                item.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )
+        {
+            crate::order_list::check_unsubmitted(cache, client, cmd)?;
+            anyhow::ensure!(
+                cmd.client_id.is_none_or(|id| id == client)
+                    && cmd.params.is_none()
+                    && cmd.exec_algorithm_id.is_none()
+                    && cmd.ts_init >= cmd.order_init.ts_init
+                    && cmd.ts_init >= cmd.order_init.ts_event,
+                "invalid contract reduction command"
+            );
+            let init = &cmd.order_init;
+            let (_, batch) = crate::provider::DerivativeBatch::native_limits(
+                OrderInstruction::LimitIoc,
+                std::slice::from_ref(init),
+                std::slice::from_ref(item),
+            )?;
+            batch.reduction_commands()?;
+            let purchases = self.reduction_sources(&receipt, init.ts_init.min(init.ts_event))?;
+            receipt.reduction = Some(Box::new(ContractReduction {
+                purchases,
+                ts_init: init.ts_init,
+                ts_event: init.ts_event,
+            }));
+        }
         self.admission_writer()
-            .retain_admission(cache, client, cmd, item)
+            .append(&Record::DirectAdmission(receipt))
     }
 
     pub(crate) fn queue_writer(

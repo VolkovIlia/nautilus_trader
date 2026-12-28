@@ -5782,6 +5782,14 @@ restart between the journal write and the cache update repeats recovery
 without duplicating the denial. A missing or conflicting order blocks
 recovery. Offline previews cannot resolve an interrupted admission.
 
+Recovery also recognizes a local reduce-only IOC sale receipt after
+the purchases have settled. It checks the original netting target, the
+initialization timestamps and the ordered purchase request IDs for
+the contract. Only filled lots with final costs count toward the sale.
+An unresolved receipt blocks further admissions. Recovery denies the
+interrupted command without sending it. The production purchase policy
+does not authorize submitting sales.
+
 A standalone native DAY or IOC purchase preview on a flat production
 account uses the dispatch funding checks when the exchange accepts limit
 orders. The preview creates an in-memory submission event for validation.
@@ -5827,17 +5835,18 @@ that raced the cancellation. Tests use model histories for working and
 partially filled orders. Real contract cancellation remains unverified.
 
 The production-node test `production_derivative_group_postgres_restart`
-runs four fresh LiveNode instances against the same isolated PostgreSQL
+runs six fresh LiveNode instances against the same isolated PostgreSQL
 database. It supplies model broker responses to startup reconciliation
 and delegates order identity and fee capabilities to the T-Bank adapter.
 It checks the restored cache before reconciliation, then verifies order
 links, position quantities, trade identities, fees and the RUB wallet.
-The first two runs have four trades and two pending fees. The last two
+The first two runs have four trades and two pending fees. The next four
 have five trades with final fees. Alongside the three dispatched orders,
-a fourth order has only an admission receipt. Each restart checks that
-the cache contains exactly one denial linked to its initialization.
-Broker transport and real dispatch
-remain outside this test.
+a fourth purchase has only an admission receipt. Each restart checks for
+one denial linked to its initialization. The final two runs also restore
+an interrupted reduce-only IOC sale, verify the original netting target
+and check that the sale has exactly one denial and no executions.
+Broker transport and real dispatch remain outside this test.
 
 Run this opt-in test with the project schema in a fresh disposable
 `nautilus_moex_test` database on `127.0.0.1`. Set `POSTGRES_HOST`,

@@ -27,6 +27,8 @@ enum Prior {
     Initialized,
     Partial,
     Settled,
+    ExitInitialized,
+    ExitDenied,
 }
 
 impl ExecutionClientFactory for ReplayFactory {
@@ -107,7 +109,7 @@ impl ExecutionClient for ReplayClient {
         let (count, pending) = match self.prior {
             Prior::Initialized => (0, 0),
             Prior::Partial => (4, 2),
-            Prior::Settled => (5, 0),
+            Prior::Settled | Prior::ExitInitialized | Prior::ExitDenied => (5, 0),
         };
         assert_eq!(facts.len(), count);
         assert_eq!(
@@ -127,6 +129,26 @@ impl ExecutionClient for ReplayClient {
                 OrderStatus::Denied
             }
         );
+
+        if matches!(self.prior, Prior::ExitInitialized | Prior::ExitDenied) {
+            let id = ClientOrderId::from("INTERRUPTED-EXIT");
+            let exit = cache.try_order_owned(&id)?;
+            let target = nautilus_common::cache::netting_position_id(
+                exit.instrument_id(),
+                exit.strategy_id(),
+            );
+            assert_eq!(cache.position_id(&id), Some(&target));
+            assert_eq!(
+                exit.status(),
+                if self.prior == Prior::ExitInitialized {
+                    OrderStatus::Initialized
+                } else {
+                    OrderStatus::Denied
+                }
+            );
+            assert!(exit.is_reduce_only());
+            assert!(cache.position(&target).unwrap().is_open());
+        }
 
         for report in self.status.order_reports().values() {
             let id = report.client_order_id.unwrap();
@@ -329,7 +351,8 @@ pub(crate) fn restart(
         .any(|row| row.commission == FillCommission::Unknown);
 
     // A new owner thread also gives each node a fresh message bus and clock.
-    for attempt in 0..2 {
+    let attempts = if initial { 2 } else { 4 };
+    for attempt in 0..attempts {
         let config = config.clone();
         let state = state.clone();
         let status = status.clone();
@@ -338,6 +361,8 @@ pub(crate) fn restart(
         let prior = match (initial, attempt) {
             (true, 0) => Prior::Initialized,
             (false, 1) => Prior::Settled,
+            (false, 2) => Prior::ExitInitialized,
+            (false, 3) => Prior::ExitDenied,
             _ => Prior::Partial,
         };
 
@@ -365,6 +390,8 @@ async fn run_node(
 
     if prior == Prior::Initialized {
         seed_cache(&db, &config, &orders, &state, status.client_id).await;
+    } else if prior == Prior::ExitInitialized {
+        seed_exit(&db, &config, &orders[0], status.client_id).await;
     }
 
     let mut node = LiveNode::builder(trader, NodeEnvironment::Live)
@@ -390,7 +417,93 @@ async fn run_node(
         .unwrap();
     node.start().await.unwrap();
     check_recovery(&node.kernel().cache().borrow(), &state, &status);
+    if matches!(prior, Prior::ExitInitialized | Prior::ExitDenied) {
+        let shared = node.kernel().cache();
+        let cache = shared.borrow();
+        let exit = cache
+            .try_order_owned(&ClientOrderId::from("INTERRUPTED-EXIT"))
+            .unwrap();
+        let [
+            OrderEventAny::Initialized(init),
+            OrderEventAny::Denied(denied),
+        ] = exit.events_ref()
+        else {
+            panic!("expected exactly one interrupted sale denial");
+        };
+        assert_eq!(denied.causation_id, Some(init.event_id));
+        assert!(exit.venue_order_id().is_none());
+        assert!(exit.filled_qty().is_zero());
+    }
     node.stop().await.unwrap();
+}
+
+// Crash after writing the native receipt, before a broker intent exists.
+// The position index must survive even though there is no fill for this exit.
+async fn seed_exit(
+    db: &PostgresCacheConfig,
+    config: &TBankProductionExecutionConfig,
+    first: &OrderAny,
+    client: ClientId,
+) {
+    use nautilus_model::{
+        enums::{OrderType, TimeInForce},
+        orders::OrderTestBuilder,
+        types::{Price, Quantity},
+    };
+
+    use crate::order_journal::OrderJournal;
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(first.trader_id())
+        .strategy_id(first.strategy_id())
+        .client_order_id(ClientOrderId::from("INTERRUPTED-EXIT"))
+        .instrument_id(config.instrument)
+        .side(OrderSide::Sell)
+        .time_in_force(TimeInForce::Ioc)
+        .quantity(Quantity::from(5))
+        .price(Price::from("1.25"))
+        .reduce_only(true)
+        .ts_init(clock())
+        .build();
+    let target =
+        nautilus_common::cache::netting_position_id(config.instrument, order.strategy_id());
+    let command = SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        Some(client),
+        Some(target),
+        UUID4::new(),
+        order.ts_last(),
+    );
+    let mut cache = Cache::default();
+    cache
+        .add_order(order.clone(), Some(target), Some(client), false)
+        .unwrap();
+    let mut writer = db
+        .create(first.trader_id(), UUID4::new(), CacheConfig::default())
+        .await
+        .unwrap();
+    writer.add_order(&order, Some(client)).unwrap();
+    writer
+        .index_order_position(order.client_order_id(), target)
+        .unwrap();
+    let loaded = writer.load_full_recovery().await.unwrap();
+    assert_eq!(loaded.cache.orders.len(), 5);
+    writer.close().unwrap();
+    let journal = OrderJournal::reopen_scoped(
+        &config.reconciliation.journal_path,
+        "account",
+        Some(config.instrument),
+    )
+    .unwrap();
+    journal
+        .retain_admission(
+            &cache,
+            client,
+            &command,
+            &config.reconciliation.instruments[0],
+        )
+        .unwrap();
 }
 
 async fn seed_cache(

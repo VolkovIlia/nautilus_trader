@@ -2345,7 +2345,7 @@ pub(crate) mod tests {
         messages::execution::{GenerateOrderStatusReport, GenerateOrderStatusReports},
     };
     use nautilus_model::{
-        financial::ExactMoney, identifiers::Symbol, instruments::Equity,
+        financial::ExactMoney, identifiers::Symbol, instruments::Equity, orders::OrderAny,
         reports::ExecutionMassStatus, types::Currency,
     };
     use serde_json::json;
@@ -2360,7 +2360,123 @@ pub(crate) mod tests {
         ExecutionMassStatus,
     );
 
+    fn check_interrupted_reduction(
+        path: &std::path::Path,
+        class: &crate::class_recovery::ClassScope,
+        order: &OrderAny,
+        terminal: bool,
+    ) {
+        use nautilus_common::{cache::netting_position_id, messages::execution::SubmitOrder};
+        use nautilus_model::{
+            identifiers::{ClientId, PositionId},
+            orders::Order,
+        };
+
+        use crate::order_journal::OrderJournal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("exit.jsonl");
+        std::fs::copy(path, &copy).unwrap();
+        let open =
+            || OrderJournal::reopen_scoped(&copy, "account", Some(class.instrument())).unwrap();
+        let journal = open();
+        let original = std::fs::read(&copy).unwrap();
+        let client = ClientId::from("TBANK");
+        let target = netting_position_id(order.instrument_id(), order.strategy_id());
+        let item = class.listing(order.instrument_id()).unwrap();
+        let prepare = |target| {
+            let cmd = SubmitOrder::from_order(
+                order,
+                order.trader_id(),
+                Some(client),
+                Some(target),
+                UUID4::new(),
+                order.ts_last(),
+            );
+            let mut cache = Cache::default();
+            cache
+                .add_order(order.clone(), Some(target), Some(client), false)
+                .unwrap();
+            (cache, cmd)
+        };
+        let (other, wrong) = prepare(PositionId::from("FOREIGN"));
+        assert!(
+            journal
+                .retain_admission(&other, client, &wrong, item)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), original);
+        let (cache, cmd) = prepare(target);
+        let attempt = journal.retain_admission(&cache, client, &cmd, item);
+        if !terminal {
+            assert!(attempt.is_err());
+            assert_eq!(std::fs::read(&copy).unwrap(), original);
+            return;
+        }
+        attempt.unwrap();
+        drop(journal);
+        let pending = std::fs::read(&copy).unwrap();
+        let journal = open();
+        assert!(journal.production_contract_requests().is_err());
+        assert!(
+            journal
+                .prepare_contract_recovery(
+                    ClientId::from("OTHER"),
+                    order.trader_id(),
+                    class.instruments()
+                )
+                .is_err()
+        );
+        journal
+            .prepare_contract_recovery(client, order.trader_id(), class.instruments())
+            .unwrap();
+        let requests = journal.production_contract_requests().unwrap();
+        assert!(!requests.contains(&cmd.command_id));
+        let receipts = journal.undispatched_queue().unwrap();
+        assert_eq!(receipts.len(), 1);
+        receipts[0]
+            .verify_native(&cache, client, order.trader_id(), class.instruments())
+            .unwrap();
+        assert!(
+            receipts[0]
+                .verify_native(&other, client, order.trader_id(), class.instruments())
+                .is_err()
+        );
+        assert!(
+            journal
+                .retain_admission(&cache, client, &cmd, item)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), pending);
+        journal.fence_interrupted_contract().unwrap();
+        drop(journal);
+        let denied = std::fs::read(&copy).unwrap();
+        assert!(denied.len() > pending.len());
+        let journal = open();
+        journal
+            .prepare_contract_recovery(client, order.trader_id(), class.instruments())
+            .unwrap();
+        journal.fence_interrupted_contract().unwrap();
+        assert!(journal.contract_queue_resolved(false).unwrap());
+        assert!(
+            journal
+                .retain_admission(&cache, client, &cmd, item)
+                .is_err()
+        );
+        assert_eq!(journal.production_contract_requests().unwrap(), requests);
+        assert_eq!(std::fs::read(&copy).unwrap(), denied);
+        drop(journal);
+
+        // A syntactically valid reference to a different purchase must fail replay.
+        let mut changed = String::from_utf8(pending).unwrap();
+        let offset = changed.rfind("\"purchases\":[\"").unwrap() + "\"purchases\":[\"".len();
+        changed.replace_range(offset..offset + 36, UUID4::new().as_str());
+        std::fs::write(&copy, changed).unwrap();
+        assert!(OrderJournal::reopen_scoped(&copy, "account", Some(class.instrument())).is_err());
+    }
+
     fn check_contract_reductions(
+        path: &std::path::Path,
         journal: &crate::order_journal::OrderJournal,
         class: &crate::class_recovery::ClassScope,
         history: &ReconciledSpotHistory,
@@ -2391,6 +2507,7 @@ pub(crate) mod tests {
                 .ts_init(history.as_of)
                 .build();
             exits.push(order.init_event().clone());
+            check_interrupted_reduction(path, class, &order, terminal);
         }
         let check = |orders: &[_]| -> anyhow::Result<_> {
             let (_, batch) = DerivativeBatch::native_limits(
@@ -2697,7 +2814,7 @@ pub(crate) mod tests {
                 if terminal { 0 } else { 2 }
             );
             let mut journal = open();
-            check_contract_reductions(&journal, class, &history, terminal);
+            check_contract_reductions(path, &journal, class, &history, terminal);
             let mut later = history.clone();
             later.as_of = (history.as_of.as_u64() + 1).into();
             let repeat = journal
@@ -3047,7 +3164,7 @@ pub(crate) mod tests {
             let data = std::fs::read(path).unwrap();
             let mut journal = open();
             assert!(journal.pending().is_empty());
-            check_contract_reductions(&journal, &class, &history, true);
+            check_contract_reductions(path, &journal, &class, &history, true);
             let latest = journal.latest(id).unwrap();
             assert_eq!(latest.lots_executed, filled);
             assert_eq!(
