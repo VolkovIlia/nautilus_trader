@@ -2976,6 +2976,75 @@ pub(crate) mod tests {
         }
     }
 
+    // A reconnect can expose only the last execution of a multi-trade
+    // order. Require the complete broker ledger to account for both fills.
+    fn check_late_contract_stream(
+        pending: &[u8],
+        anchor: InstrumentId,
+        expected: &crate::orders::BrokerOrderObservation,
+        settle: impl Fn(&mut crate::order_journal::OrderJournal) -> anyhow::Result<()>,
+    ) {
+        use crate::{
+            order_journal::OrderJournal,
+            private_stream::{PrivateTrade, PrivateTradeBatch},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late-stream.jsonl");
+        let open = || OrderJournal::reopen_scoped(&path, "account", Some(anchor)).unwrap();
+        let id = expected.request_id;
+        assert_eq!(expected.stages.len(), 2);
+        let stage = &expected.stages[1];
+
+        for scenario in ["foreign", "price", "second"] {
+            std::fs::write(&path, pending).unwrap();
+            let mut journal = open();
+            let order = journal.order(id).unwrap();
+            let batch = PrivateTradeBatch {
+                session: UUID4::new(),
+                ordinal: 1,
+                stream_id: "trades".into(),
+                account: order.account().into(),
+                venue_order_id: expected.venue_order_id.clone(),
+                instrument_uid: order.uid().into(),
+                side: order.side(),
+                created_at: stage.execution_at,
+                received_at: expected.observed_at,
+                trades: vec![PrivateTrade {
+                    trade_id: if scenario == "foreign" {
+                        "foreign".into()
+                    } else {
+                        stage.trade_id.clone()
+                    },
+                    quantity: order.native_units(stage.lots).unwrap(),
+                    quote_nanos: stage.price.amount_nanos + i128::from(scenario == "price"),
+                    execution_at: stage.execution_at,
+                }],
+            };
+            journal.observe_private(batch).unwrap();
+            drop(journal);
+
+            let mut journal = open();
+            let prior = std::fs::read(&path).unwrap();
+
+            if scenario != "second" {
+                assert!(settle(&mut journal).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), prior);
+                continue;
+            }
+            settle(&mut journal).unwrap();
+            drop(journal);
+
+            let journal = open();
+            journal.verify_private_recovery_inventory().unwrap();
+            assert_eq!(journal.private_trades_for(id).unwrap().len(), 1);
+            let facts = journal.contract_group_facts(id).unwrap();
+            assert_eq!(facts.len(), 2);
+            assert_eq!(facts[0].trade_id.as_str(), expected.stages[0].trade_id);
+            assert_eq!(facts[1].trade_id.as_str(), stage.trade_id);
+        }
+    }
+
     pub(crate) fn verify_group_execution(
         path: &std::path::Path,
         class: &crate::class_recovery::ClassScope,
@@ -3155,6 +3224,20 @@ pub(crate) mod tests {
             let progress = journal
                 .contract_group_progress(&history, &active, HashMap::new())
                 .unwrap();
+
+            let complete = progress
+                .iter()
+                .find(|row| row.observation.stages.len() == 2)
+                .unwrap();
+            check_late_contract_stream(
+                &before,
+                class.instrument(),
+                &complete.observation,
+                |branch| {
+                    let rows = branch.contract_group_progress(&history, &active, HashMap::new())?;
+                    branch.retain_contract_group(history.clone(), active.clone(), rows)
+                },
+            );
 
             if let Some(ref mut mixed) = mixed {
                 for execution in &mut mixed.executions {
@@ -4408,6 +4491,19 @@ pub(crate) mod tests {
             }
             assert_eq!(std::fs::read(path).unwrap(), pending);
             let fills = journal.retain_contract_execution(history.clone()).unwrap();
+
+            if filled == 2 {
+                check_late_contract_stream(
+                    &pending,
+                    order.instrument(),
+                    journal.latest(id).unwrap(),
+                    |branch| {
+                        branch
+                            .retain_contract_execution(history.clone())
+                            .map(|_| ())
+                    },
+                );
+            }
             assert_eq!(fills.len(), usize::try_from(filled).unwrap());
             assert!(
                 fills

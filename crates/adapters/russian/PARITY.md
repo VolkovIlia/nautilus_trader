@@ -6822,6 +6822,15 @@ Use retained execution facts to inspect those trades. Final fill reports
 require settlement. Recovery checks the earlier trades before applying any
 additional executions or final fees.
 
+A production futures or options stream may start after the first trade.
+For single orders and groups, recovery requires the full trade history
+from verified broker operations and individual order states. Every
+previously retained execution must still be present. Each private trade
+must match its venue order, instrument, side, trade ID, units, price and
+time. An unrelated trade or a changed execution blocks the journal update.
+Restart uses this same evidence without creating missing stream events or
+charging a second commission.
+
 For concurrent local DAY purchases, the production factory and
 `refresh_derivative_state()` reconcile orders and trades in a journal whose
 scope covers the contracts. Each new purchase requires an acknowledged

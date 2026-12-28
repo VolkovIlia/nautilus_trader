@@ -5344,34 +5344,57 @@ impl OrderJournal {
                 "invalid recovered derivative acknowledgement"
             );
             self.validate_listed_order(obs)?;
-            crate::reports::verify_execution_prefix(order, obs, &obs.stages)?;
-            crate::reports::verify_execution_prefix_extension(
-                &self
-                    .stages(*id)
-                    .context("missing retained derivative stages")?,
-                &obs.stages,
-            )?;
+            self.verify_contract_stream(order, obs)?;
+        }
+        self.verify_private_inventory_inner(true, Some(recovered))
+    }
 
-            if let Some(state) = self.private_state(&obs.venue_order_id) {
-                anyhow::ensure!(
-                    state.executed <= obs.lots_executed
-                        && state.created_at.is_none_or(|at| Some(at) == obs.order_date),
-                    "private derivative state differs from broker recovery"
-                );
-            }
+    // Only the independently repeated active snapshot and the verified
+    // production contract ledger supply a complete execution history.
+    // A stream beginning mid-order may cover a subset of that history.
+    fn verify_contract_stream(
+        &self,
+        order: &PreparedOrder,
+        obs: &BrokerOrderObservation,
+    ) -> anyhow::Result<()> {
+        crate::reports::verify_execution_prefix(order, obs, &obs.stages)?;
+        crate::reports::verify_execution_prefix_extension(
+            &self
+                .stages(obs.request_id)
+                .context("missing retained derivative stages")?,
+            &obs.stages,
+        )?;
 
-            // The stream may have started mid-order. The repeated broker
-            // reads must cover every private trade, including its identity.
-            // validate_listed_order already checked price, units and time.
-            if let Some(trades) = self.private_order_trades.get(&obs.venue_order_id) {
-                let ids: HashSet<_> = obs.stages.iter().map(|stage| &stage.trade_id).collect();
+        if let Some(state) = self.private_state(&obs.venue_order_id) {
+            state.matches_order(order)?;
+            anyhow::ensure!(
+                state.executed <= obs.lots_executed
+                    && state.created_at.is_none_or(|at| Some(at) == obs.order_date)
+                    && (!state.status.is_terminal()
+                        || (state.status == obs.status && state.executed == obs.lots_executed)),
+                "private derivative state differs from broker recovery"
+            );
+        }
+
+        if self.private_order_trades.contains_key(&obs.venue_order_id) {
+            let stages: HashMap<_, _> = obs
+                .stages
+                .iter()
+                .map(|stage| (&stage.trade_id, stage))
+                .collect();
+
+            for (uid, trade) in self.private_trades_at(&obs.venue_order_id) {
+                trade.check_order(uid, order)?;
+                let stage = stages
+                    .get(&trade.fact.trade_id)
+                    .context("recovered derivative omits a private execution")?;
                 anyhow::ensure!(
-                    trades.keys.iter().all(|(_, trade)| ids.contains(trade)),
-                    "recovered derivative omits a private execution"
+                    trade.fact.matches_stage(order, stage)?,
+                    "private derivative trade differs from broker recovery"
                 );
             }
         }
-        self.verify_private_inventory_inner(true, Some(recovered))
+        Ok(())
     }
 
     fn verify_private_inventory_inner(
@@ -5414,6 +5437,17 @@ impl OrderJournal {
                 .as_ref()
                 .context("unknown retained order outcome")?;
 
+            if entry.contract_execution.is_some() && (allow_partial || obs.status.is_terminal()) {
+                anyhow::ensure!(
+                    self.is_production_contract(*id)
+                        && obs.lots_executed > 0
+                        && obs.status.is_terminal() == entry.costs.is_some(),
+                    "invalid retained contract ledger"
+                );
+                self.verify_contract_stream(&entry.order, obs)?;
+                continue;
+            }
+
             if let Some(state) = self.private_states.get(&obs.venue_order_id) {
                 state.matches_order(&entry.order)?;
                 anyhow::ensure!(
@@ -5427,28 +5461,7 @@ impl OrderJournal {
                 let stages = self.complete_execution_prefix(*id)?;
 
                 if !trades.is_empty() {
-                    anyhow::ensure!(
-                        trades.len() == stages.len(),
-                        "incomplete private partial execution coverage"
-                    );
-                    let mut by_id: HashMap<_, _> = stages
-                        .iter()
-                        .map(|stage| (&stage.trade_id, stage))
-                        .collect();
-
-                    for trade in &trades {
-                        let stage = by_id
-                            .remove(&trade.trade_id)
-                            .context("unmatched private partial trade")?;
-                        anyhow::ensure!(
-                            trade.matches_stage(&entry.order, stage)?,
-                            "private partial trade differs from retained execution stage"
-                        );
-                    }
-                    anyhow::ensure!(
-                        by_id.is_empty(),
-                        "unary partial trade missing from private inventory"
-                    );
+                    crate::reports::verify_private_stage_coverage(&entry.order, &stages, &trades)?;
                 }
                 continue;
             }
@@ -6402,7 +6415,6 @@ impl OrderJournal {
         let later = self.contract_extension(history)?;
         anyhow::ensure!(later.len() == 1, "expected one local contract execution");
         let (obs, matched) = self.contract_trade(history, &later, id, None, working)?;
-        let entry = &self.entries[&id];
         anyhow::ensure!(
             self.private_states
                 .keys()
@@ -6410,17 +6422,8 @@ impl OrderJournal {
                 && self
                     .private_trades
                     .values()
-                    .all(|trade| trade.venue_order_id == obs.venue_order_id)
-                && (self.private_trades.is_empty()
-                    || self.private_trades.len() == obs.stages.len()
-                        && obs
-                            .stages
-                            .iter()
-                            .all(|stage| self.private_trades.contains_key(&(
-                                entry.order.uid().to_owned(),
-                                stage.trade_id.clone()
-                            )))),
-            "incomplete or foreign private contract executions"
+                    .all(|trade| trade.venue_order_id == obs.venue_order_id),
+            "foreign private contract executions"
         );
         Ok((obs, matched))
     }
@@ -6841,7 +6844,6 @@ impl OrderJournal {
         }
 
         if let Some(prior) = &entry.latest {
-            crate::reports::verify_execution_prefix_extension(&prior.stages, &obs.stages)?;
             // With unchanged volume the broker can cancel the remainder,
             // but cannot replace the posted premium or fee operation.
             if prior.status == crate::orders::BrokerOrderStatus::Partial
@@ -6861,6 +6863,7 @@ impl OrderJournal {
             }
         }
         self.validate_observation(&obs, None)?;
+        self.verify_contract_stream(&entry.order, &obs)?;
 
         if entry.costs.is_some() {
             anyhow::ensure!(
@@ -6907,6 +6910,7 @@ impl OrderJournal {
                 let state =
                     BrokerOrderObservation::decode_unfilled_contract(&entry.order, &raw, at)?;
                 self.validate_observation(&state, None)?;
+                self.verify_contract_stream(&entry.order, &state)?;
                 anyhow::ensure!(
                     if state.status.is_terminal() {
                         working.is_none()
@@ -6932,15 +6936,6 @@ impl OrderJournal {
             anyhow::ensure!(
                 venues.insert(obs.venue_order_id.clone()),
                 "duplicate contract venue"
-            );
-            let private = self.private_trades_at(&obs.venue_order_id).count();
-            anyhow::ensure!(
-                private == 0
-                    || private == obs.stages.len()
-                        && obs.stages.iter().all(|stage| self
-                            .private_trades
-                            .contains_key(&(entry.order.uid().to_owned(), stage.trade_id.clone()))),
-                "incomplete private group trades"
             );
 
             if let Some(prior) = &entry.latest {
