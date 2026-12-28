@@ -342,6 +342,21 @@ pub enum OrderInstruction {
 }
 
 impl OrderInstruction {
+    pub(crate) fn check_family(self, family: InstrumentFamily) -> anyhow::Result<()> {
+        match self {
+            Self::Market => anyhow::ensure!(
+                matches!(family, InstrumentFamily::Share | InstrumentFamily::Fund),
+                "market order family not admitted"
+            ),
+            Self::LimitFok => anyhow::ensure!(
+                !matches!(family, InstrumentFamily::Future | InstrumentFamily::Option),
+                "FOK not admitted for derivatives"
+            ),
+            Self::LimitDay | Self::LimitIoc => {}
+        }
+        Ok(())
+    }
+
     pub(crate) const fn is_immediate_limit(self) -> bool {
         matches!(self, Self::LimitIoc | Self::LimitFok)
     }
@@ -888,21 +903,14 @@ impl PreparedOrder {
         };
         let nanos = match (instruction, price) {
             (OrderInstruction::Market, None) => {
-                anyhow::ensure!(
-                    matches!(family, InstrumentFamily::Share | InstrumentFamily::Fund),
-                    "market order family not admitted"
-                );
+                instruction.check_family(family)?;
                 None
             }
             (OrderInstruction::Market, Some(_)) | (_, None) => {
                 anyhow::bail!("order price/instruction mismatch")
             }
             (kind, Some(price)) => {
-                anyhow::ensure!(
-                    kind != OrderInstruction::LimitFok
-                        || !matches!(family, InstrumentFamily::Future | InstrumentFamily::Option),
-                    "FOK not admitted for derivatives"
-                );
+                kind.check_family(family)?;
                 kind.check_submission_day(at)?;
                 anyhow::ensure!(
                     price > Decimal::ZERO || family == InstrumentFamily::Future,

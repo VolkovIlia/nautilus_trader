@@ -35,6 +35,33 @@ pub enum ReadVerification {
     ProductionVerified,
 }
 
+/// One failed prerequisite for preparing an order from an account observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderConstraint {
+    AccountAccess,
+    InstrumentApi,
+    Direction,
+    ContractLifetime,
+    OrderFamily,
+    SubmissionDay,
+    ExchangePermission,
+    MissingLotLimit,
+    ZeroLotLimit,
+}
+
+/// Snapshot of the checks that can be performed without a price, strategy or position.
+/// An empty constraint list grants no execution authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct OrderCapability {
+    pub instruction: OrderInstruction,
+    pub side: OrderSide,
+    pub funding: OrderFunding,
+    /// Unadjusted broker capacity, even if another prerequisite failed.
+    pub reported_lots: Option<i64>,
+    pub constraints: Vec<OrderConstraint>,
+}
+
 /// Independent broker reads within a bounded interval. These observations
 /// neither reserve funds nor grant order admission to a strategy.
 #[derive(Clone, Debug, Serialize)]
@@ -65,6 +92,8 @@ pub struct InstrumentCapabilities {
     pub exchange_market_orders: bool,
     pub own_funds: LotLimits,
     pub margin: LotLimits,
+    /// Independent of policy, reservations, price, holdings and strategy risk limits.
+    pub order_checks: Vec<OrderCapability>,
     /// Successful API reads only. An order operation never inherits these statuses.
     pub reads: BTreeMap<&'static str, ReadVerification>,
 }
@@ -76,6 +105,86 @@ struct Observation {
     limits_at: UnixNanos,
     status: TradingStatus,
     last: AccountAccess,
+}
+
+fn order_checks(
+    item: &VerifiedInstrument,
+    status: &TradingStatus,
+    full_access: bool,
+    within_lifetime: Option<bool>,
+    received_at: UnixNanos,
+    own_funds: LotLimits,
+    margin: LotLimits,
+) -> Vec<OrderCapability> {
+    let mut checks = Vec::with_capacity(16);
+
+    for instruction in [
+        OrderInstruction::Market,
+        OrderInstruction::LimitDay,
+        OrderInstruction::LimitIoc,
+        OrderInstruction::LimitFok,
+    ] {
+        let mut common = Vec::new();
+
+        if !full_access {
+            common.push(OrderConstraint::AccountAccess);
+        }
+
+        if !item.api_trade_available {
+            common.push(OrderConstraint::InstrumentApi);
+        }
+
+        if within_lifetime == Some(false) {
+            common.push(OrderConstraint::ContractLifetime);
+        }
+
+        if instruction.check_family(item.manifest.family).is_err() {
+            common.push(OrderConstraint::OrderFamily);
+        }
+
+        if instruction.check_submission_day(received_at).is_err() {
+            common.push(OrderConstraint::SubmissionDay);
+        }
+
+        if status.require_exchange_order(instruction).is_err() {
+            common.push(OrderConstraint::ExchangePermission);
+        }
+
+        for (side, available) in [
+            (OrderSide::Buy, item.buy_available),
+            (OrderSide::Sell, item.sell_available),
+        ] {
+            for (funding, limits) in [
+                (OrderFunding::OwnFunds, own_funds),
+                (OrderFunding::Margin, margin),
+            ] {
+                let mut constraints = common.clone();
+
+                if !available {
+                    constraints.push(OrderConstraint::Direction);
+                }
+                let reported_lots = match side {
+                    OrderSide::Buy if instruction == OrderInstruction::Market => limits.market_buy,
+                    OrderSide::Buy => limits.buy,
+                    OrderSide::Sell => limits.sell,
+                };
+
+                match reported_lots {
+                    None => constraints.push(OrderConstraint::MissingLotLimit),
+                    Some(0) => constraints.push(OrderConstraint::ZeroLotLimit),
+                    Some(_) => {}
+                }
+                checks.push(OrderCapability {
+                    instruction,
+                    side,
+                    funding,
+                    reported_lots,
+                    constraints,
+                });
+            }
+        }
+    }
+    checks
 }
 
 impl Observation {
@@ -164,6 +273,21 @@ impl Observation {
             .map(|method| (method, verification))
             .into();
         let account_id = environment.account_id(&self.first.account)?;
+        let within_derivative_lifetime = match manifest.family {
+            InstrumentFamily::Future | InstrumentFamily::Option => Some(
+                super::in_derivative_window(&item.source["instrument"], received_at)?,
+            ),
+            _ => None,
+        };
+        let order_checks = order_checks(
+            &item,
+            &self.status,
+            self.first.full_access,
+            within_derivative_lifetime,
+            received_at,
+            own_funds,
+            margin,
+        );
         Ok((
             InstrumentCapabilities {
                 account_id,
@@ -181,12 +305,8 @@ impl Observation {
                 received_at,
                 full_access: self.first.full_access,
                 api_trade_available: item.api_trade_available,
-                within_derivative_lifetime: match manifest.family {
-                    InstrumentFamily::Future | InstrumentFamily::Option => Some(
-                        super::in_derivative_window(&item.source["instrument"], received_at)?,
-                    ),
-                    _ => None,
-                },
+                within_derivative_lifetime,
+                order_checks,
                 buy_available: item.buy_available,
                 sell_available: item.sell_available,
                 exchange_limit_orders: self
@@ -644,6 +764,129 @@ mod tests {
                 .unwrap();
             assert!(report.api_trade_available && report.exchange_limit_orders);
             assert_eq!(report.within_derivative_lifetime, Some(active));
+
+            for check in report.order_checks {
+                assert_eq!(
+                    check
+                        .constraints
+                        .contains(&OrderConstraint::ContractLifetime),
+                    !active
+                );
+                assert_eq!(
+                    check.constraints.contains(&OrderConstraint::OrderFamily),
+                    matches!(
+                        check.instruction,
+                        OrderInstruction::Market | OrderInstruction::LimitFok
+                    )
+                );
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(Environment::Production, true)]
+    #[case(Environment::Sandbox, false)]
+    fn order_checks_keep_permissions_and_capacity_independent(
+        #[case] environment: Environment,
+        #[case] full_access: bool,
+    ) {
+        let (universe, mut observation) = observed(InstrumentFamily::Share, &listing());
+        observation.first.full_access = full_access;
+        observation.last.full_access = full_access;
+        observation.reference.buy_available = true;
+        observation.reference.sell_available = false;
+        let report = observation.report(&universe, environment, 6).unwrap();
+        assert_eq!(report.order_checks.len(), 16);
+
+        for instruction in [
+            OrderInstruction::Market,
+            OrderInstruction::LimitDay,
+            OrderInstruction::LimitIoc,
+            OrderInstruction::LimitFok,
+        ] {
+            let market = instruction == OrderInstruction::Market;
+
+            for (side, funding, lots) in [
+                (OrderSide::Buy, OrderFunding::OwnFunds, Some(0)),
+                (
+                    OrderSide::Buy,
+                    OrderFunding::Margin,
+                    Some(if market { 5 } else { 7 }),
+                ),
+                (OrderSide::Sell, OrderFunding::OwnFunds, None),
+                (OrderSide::Sell, OrderFunding::Margin, Some(3)),
+            ] {
+                let check = report
+                    .order_checks
+                    .iter()
+                    .find(|row| {
+                        row.side == side && row.funding == funding && row.instruction == instruction
+                    })
+                    .unwrap();
+                assert_eq!(check.reported_lots, lots);
+                let mut expected = Vec::new();
+
+                if !full_access {
+                    expected.push(OrderConstraint::AccountAccess);
+                }
+
+                if market {
+                    expected.push(OrderConstraint::ExchangePermission);
+                }
+
+                if side == OrderSide::Sell {
+                    expected.push(OrderConstraint::Direction);
+                }
+
+                if funding == OrderFunding::OwnFunds {
+                    expected.push(if side == OrderSide::Buy {
+                        OrderConstraint::ZeroLotLimit
+                    } else {
+                        OrderConstraint::MissingLotLimit
+                    });
+                }
+                assert_eq!(check.constraints, expected);
+            }
+        }
+        let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["order_checks"].as_array().unwrap().len(), 16);
+        assert_eq!(value["order_checks"][0]["instruction"], "Market");
+        assert_eq!(value["order_checks"][0]["funding"], "own_funds");
+    }
+
+    #[rstest::rstest]
+    fn order_checks_include_instrument_and_session_restrictions() {
+        let (_, mut observation) = observed(InstrumentFamily::Share, &listing());
+        observation.reference.api_trade_available = false;
+        observation.status.source_status =
+            "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING".into();
+        let limits = LotLimits {
+            buy: Some(1),
+            market_buy: Some(1),
+            sell: Some(1),
+        };
+        let saturday = UnixNanos::from(2 * 86_400_000_000_000_u64);
+        let checks = order_checks(
+            &observation.reference,
+            &observation.status,
+            true,
+            None,
+            saturday,
+            limits,
+            limits,
+        );
+
+        for check in checks {
+            assert!(check.constraints.contains(&OrderConstraint::InstrumentApi));
+            assert!(
+                check
+                    .constraints
+                    .contains(&OrderConstraint::ExchangePermission)
+            );
+            assert_eq!(
+                check.constraints.contains(&OrderConstraint::SubmissionDay),
+                check.instruction == OrderInstruction::LimitFok
+            );
         }
     }
 

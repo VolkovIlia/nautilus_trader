@@ -3016,6 +3016,30 @@ The delivery instrument class follows the native currency pair or metal
 definition. Exchange flags combine the session phase and current API
 order flags. Check account access and instrument direction flags separately.
 
+Use `order_checks` to inspect the prerequisites for each combination of
+`Market`, `LimitDay`, `LimitIoc` or `LimitFok`, buy or sell, and `own_funds`
+or `margin`. Each row retains the original `reported_lots` even when
+another check fails. For example, a positive market buy limit can coexist
+with a closed session or an unsupported order family.
+
+```python
+for check in report["order_checks"]:
+    if check["instruction"] == "LimitIoc" and check["funding"] == "own_funds":
+        print(check["side"], check["reported_lots"], check["constraints"])
+```
+
+The `constraints` array lists all failed checks at receipt. Account and
+listing checks use `account_access`, `instrument_api`, `direction` and
+`contract_lifetime`. The adapter checks `order_family` and `submission_day`
+using the same rules as order preparation. The trading phase and API
+order flags determine `exchange_permission`. A `missing_lot_limit` means
+the broker omitted the side. A `zero_lot_limit` means no lots were
+available in that bucket.
+
+An empty array does not authorize submission. Check the execution policy,
+strategy risk, current holdings, price and funding at dispatch. In
+particular, reported margin capacity cannot authorize a short sale.
+
 The `reads` map records `sandbox_verified` or `production_verified` only
 for broker methods that completed during this request. A successful read
 can report zero capacity or a closed session. No order has been tested by
