@@ -4261,6 +4261,10 @@ all active subscriptions. The client also retries the full group every
 30 seconds while an active subscription is excluded. It continues reading
 the smaller stream during the replacement handshake. A successful stream
 subscription does not require the REST status to recover first.
+During a successful handover, connected members keep their socket state
+and shared reconnect control. Only returning members announce a connection.
+A release or explicit reconnect invalidates a pending replacement.
+
 Each instrument has its own clock and change detection. Unsubscribing one
 member fences its callbacks immediately. Reconnecting any remaining member
 reopens the group and excludes released instruments. Live frames continue
@@ -4270,6 +4274,10 @@ The client retries failed stream subscriptions after 30 seconds. A gap can
 hide intermediate transitions. Snapshots carry local observation time.
 Stream changes carry broker event time and local initialization time. Unchanged
 observations advance the watermark without repeating the callback.
+If the stream advances while a REST status read is pending, the client
+discards that instrument's ambiguous response. For a group read it retries
+the affected UID individually. A concurrent update during the single read
+leaves the stream status in effect until the next observation.
 The reason carries the source enum or `STATUS_UNAVAILABLE` after a failed
 read. Unknown states leave `is_trading` unset. Order permissions require
 separate broker checks.

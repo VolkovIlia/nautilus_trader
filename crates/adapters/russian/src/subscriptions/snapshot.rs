@@ -365,6 +365,7 @@ pub(super) struct Observer {
     last_index: Option<IndexPriceUpdate>,
     last_close: Option<InstrumentClose>,
     previous: Option<String>,
+    status_revision: u64,
     last_event: Option<UnixNanos>,
 }
 
@@ -421,6 +422,10 @@ impl Observation {
 }
 
 impl Observer {
+    pub(super) fn status_revision(&self) -> u64 {
+        self.status_revision
+    }
+
     pub(super) fn status_unavailable(&self) -> bool {
         self.previous.as_deref() == Some("STATUS_UNAVAILABLE")
     }
@@ -493,6 +498,7 @@ impl Observer {
         }
         // Unchanged snapshots also fence older buffered stream events.
         self.last_event = Some(at);
+        self.status_revision = self.status_revision.wrapping_add(1);
 
         if self.previous.as_deref() == Some(source) {
             return None;
@@ -592,6 +598,112 @@ mod tests {
             acknowledge(frame, &mappings, Kind::Status).is_ok(),
             fault == "ok"
         );
+    }
+
+    #[rstest::rstest]
+    fn status_handover_keeps_healthy_sockets_until_an_actual_disconnect() {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        use nautilus_network::{SocketState, SocketStateSink};
+
+        use super::super::{Publication, SnapshotMember, SnapshotSessions, status_retry_routes};
+
+        let mappings = [
+            MarketMapping {
+                uid: "v".into(),
+                instrument: InstrumentId::from("GLDRUB_TOM-CETS.MOEX"),
+                ..mapping()
+            },
+            mapping(),
+        ];
+        let (tx, rx) = mpsc::channel();
+        let members = mappings
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let tx = tx.clone();
+                let sink = SocketStateSink::new(move |state| {
+                    tx.send((index, state)).unwrap();
+                });
+                SnapshotMember {
+                    publication: Arc::new(Mutex::new(Publication::new(sink))),
+                    observer: Mutex::default(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut full = ack();
+        let subscriptions = &mut full.ack.as_mut().unwrap().subscriptions;
+        subscriptions.push(Subscription {
+            uid: "v".into(),
+            subscription_id: "j".into(),
+            ..subscriptions[0].clone()
+        });
+        let mut refused = full.clone();
+        refused.ack.as_mut().unwrap().subscriptions[1].status = 2;
+        let mut sessions = SnapshotSessions::default();
+        assert!(acknowledge(refused.clone(), &mappings, Kind::Status).is_err());
+        members[0]
+            .observer
+            .lock()
+            .unwrap()
+            .update(
+                mappings[0].instrument,
+                "STATUS_UNAVAILABLE",
+                1.into(),
+                1.into(),
+            )
+            .unwrap();
+        let reduced = status_retry_routes(&members, Kind::Status).unwrap();
+        assert_eq!(reduced, [1]);
+        let selected = [mappings[reduced[0]].clone()];
+        acknowledge(ack(), &selected, Kind::Status).unwrap();
+        assert!(sessions.attach(&members, &reduced));
+        assert_eq!(rx.try_recv().unwrap(), (1, SocketState::Connected));
+
+        // A failed full retry leaves the original socket and its routing intact.
+        assert!(acknowledge(refused, &mappings, Kind::Status).is_err());
+        assert_eq!(reduced[route(&update(), &selected).unwrap()], 1);
+        assert!(rx.try_recv().is_err());
+        acknowledge(full, &mappings, Kind::Status).unwrap();
+        assert!(sessions.attach(&members, &[0, 1]));
+        assert_eq!(route(&update(), &mappings).unwrap(), 1);
+        assert_eq!(rx.try_recv().unwrap(), (0, SocketState::Connected));
+        assert!(rx.try_recv().is_err());
+
+        // The returning member must control the same transport as the survivor.
+        members[0].publication.lock().unwrap().request_reconnect();
+        assert!(members[1].publication.lock().unwrap().reconnect_requested());
+        drop(sessions);
+        let mut closed = rx.try_iter().collect::<Vec<_>>();
+        closed.sort_by_key(|(index, _)| *index);
+        assert_eq!(
+            closed,
+            [
+                (0, SocketState::Disconnected),
+                (1, SocketState::Disconnected)
+            ]
+        );
+    }
+
+    #[rstest::rstest]
+    fn status_handover_does_not_resurrect_a_cancelled_session() {
+        use std::sync::{Arc, Mutex};
+
+        use nautilus_network::SocketStateSink;
+
+        use super::super::{Publication, SnapshotMember, SnapshotSessions};
+
+        let members = [0, 1].map(|_| SnapshotMember {
+            publication: Arc::new(Mutex::new(Publication::new(SocketStateSink::new(|_| {})))),
+            observer: Mutex::default(),
+        });
+        let mut sessions = SnapshotSessions::default();
+        assert!(sessions.attach(&members, &[1]));
+        members[1].publication.lock().unwrap().request_reconnect();
+        assert!(!sessions.attach(&members, &[0, 1]));
+        assert!(members[0].publication.lock().unwrap().transport.is_none());
+        drop(sessions);
+        assert!(members[1].publication.lock().unwrap().transport.is_none());
     }
 
     #[rstest::rstest]

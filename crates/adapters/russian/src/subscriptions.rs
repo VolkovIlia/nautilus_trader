@@ -1127,6 +1127,19 @@ impl SnapshotMember {
             .status_unavailable()
     }
 
+    fn status_revision(&self) -> u64 {
+        self.observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status_revision()
+    }
+
+    // REST has no exchange timestamp. A frame accepted while the request
+    // was pending makes the ordering ambiguous, even for an unchanged phase.
+    fn current_status(&self, revision: u64, event: Option<Observation>) -> Option<Observation> {
+        event.filter(|_| self.status_revision() == revision)
+    }
+
     async fn refresh(
         &self,
         client: &TBankClient,
@@ -1138,7 +1151,12 @@ impl SnapshotMember {
         if !self.active() {
             return true;
         }
+        let revision = (kind == Kind::Status).then(|| self.status_revision());
         let event = Observation::snapshot(client, mapping, kind).await;
+        let event = match revision {
+            Some(version) => self.current_status(version, event),
+            None => event,
+        };
         self.publish(mapping.instrument, event, cancel, sender)
     }
 
@@ -1204,20 +1222,29 @@ async fn refresh_snapshots(
 
         if active.len() > 1 {
             let batch = match kind {
-                Kind::Status => client
-                    .trading_status_snapshot(&active)
-                    .await
-                    .map(|statuses| {
-                        statuses
-                            .into_iter()
-                            .map(|row| {
-                                row.map(|status| {
-                                    let at = status.observed_at;
-                                    Observation::Status(status.source_status, at, at)
+                Kind::Status => {
+                    let revisions: Vec<_> = routes
+                        .iter()
+                        .map(|member| member.status_revision())
+                        .collect();
+                    client
+                        .trading_status_snapshot(&active)
+                        .await
+                        .map(|statuses| {
+                            statuses
+                                .into_iter()
+                                .zip(&routes)
+                                .zip(revisions)
+                                .map(|((row, member), revision)| {
+                                    let event = row.map(|status| {
+                                        let at = status.observed_at;
+                                        Observation::Status(status.source_status, at, at)
+                                    });
+                                    member.current_status(revision, event)
                                 })
-                            })
-                            .collect::<Vec<_>>()
-                    }),
+                                .collect::<Vec<_>>()
+                        })
+                }
                 Kind::Index => client.last_price_snapshot(&active).await.map(|prices| {
                     prices
                         .into_iter()
@@ -1294,6 +1321,32 @@ fn rejoin_status_group(members: &[SnapshotMember], routes: &[usize], periodic: b
         })
 }
 
+// A replacement stream is fully acknowledged while the previous stream
+// is still alive. Keep the existing transport guards and reconnect token
+// until there is an actual gap or a change to the requested membership.
+#[derive(Default)]
+struct SnapshotSessions {
+    reconnect: CancellationToken,
+    joined: Vec<Session>,
+}
+
+impl SnapshotSessions {
+    fn attach(&mut self, members: &[SnapshotMember], routes: &[usize]) -> bool {
+        for &index in routes {
+            if self.reconnect.is_cancelled() {
+                return false;
+            }
+            // Session::join skips already connected and released members.
+            if let Some(session) =
+                Session::join(&members[index].publication, self.reconnect.clone())
+            {
+                self.joined.push(session);
+            }
+        }
+        !self.joined.is_empty()
+    }
+}
+
 async fn run_snapshot(
     client: TBankClient,
     mut mappings: Vec<MarketMapping>,
@@ -1328,8 +1381,8 @@ async fn run_snapshot(
             if members.is_empty() {
                 return;
             }
-            let connected = if let Some(stream) = replacement.take() {
-                Ok(stream)
+            let (connected, mut sessions) = if let Some((stream, sessions)) = replacement.take() {
+                (Ok(stream), sessions)
             } else {
                 if !refresh_snapshots(&client, &mappings, &members, kind, &cancel, &sender).await {
                     return;
@@ -1339,7 +1392,10 @@ async fn run_snapshot(
                     tokio::time::sleep(retry).await;
                     continue;
                 }
-                client.snapshot_stream(&mappings, kind).await
+                (
+                    client.snapshot_stream(&mappings, kind).await,
+                    SnapshotSessions::default(),
+                )
             };
             let (mut stream, routes, selected) = match connected {
                 Ok(stream) => (
@@ -1367,15 +1423,11 @@ async fn run_snapshot(
                     }
                 }
             };
-            let reconnect = CancellationToken::new();
-            let sessions: Vec<_> = routes
-                .iter()
-                .filter_map(|&i| Session::join(&members[i].publication, reconnect.clone()))
-                .collect();
 
-            if sessions.is_empty() {
+            if !sessions.attach(&members, &routes) {
                 continue;
             }
+            let reconnect = sessions.reconnect.clone();
             // Keep reading the acknowledged stream during REST reconciliation.
             // Neither a slow member nor a refresh tick may drop a pending frame.
             let interrupted = {
@@ -1438,7 +1490,7 @@ async fn run_snapshot(
                         if next.is_none() && !reconnect.is_cancelled() {
                             return;
                         }
-                        replacement = next;
+                        replacement = next.map(|stream| (stream, sessions));
                         continue;
                     },
                     result = receive => result,
@@ -1912,6 +1964,81 @@ mod tests {
         streams.unsubscribe_snapshot(mappings[1].instrument, Kind::Close);
         assert!(cancel.is_cancelled());
         assert!(streams.snapshots.is_empty());
+    }
+
+    #[rstest::rstest]
+    fn in_flight_status_reads_cannot_reopen_a_paused_instrument() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let cancel = CancellationToken::new();
+        let member = SnapshotMember {
+            publication: Arc::new(Mutex::new(Publication::new(SocketStateSink::new(|_| {})))),
+            observer: Mutex::default(),
+        };
+        let mapping = MarketMapping {
+            instrument: InstrumentId::from("SBER-TQBR.MOEX"),
+            uid: "uid".into(),
+            lot_size: 10,
+            price_precision: 2,
+            size_precision: 0,
+        };
+        let pause = |at: u64| {
+            Some(Observation::Status(
+                "SECURITY_TRADING_STATUS_BREAK_IN_TRADING".into(),
+                at.into(),
+                15.into(),
+            ))
+        };
+        let open = || {
+            Some(Observation::Status(
+                "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
+                20.into(),
+                20.into(),
+            ))
+        };
+        let group = member.status_revision();
+        assert!(member.publish(mapping.instrument, pause(10), &cancel, &sender));
+        let DataEvent::Data(Data::InstrumentStatus(status)) =
+            rx.try_recv().unwrap().dispatch(std::convert::identity)
+        else {
+            panic!("expected instrument status");
+        };
+        assert_eq!(status.is_trading, Some(false));
+        let retry = publish_snapshot_group(
+            std::iter::once((&member, &mapping)),
+            vec![member.current_status(group, open())],
+            Kind::Status,
+            &cancel,
+            &sender,
+        )
+        .unwrap();
+        assert_eq!(retry.len(), 1);
+        let single = member.status_revision();
+        assert!(member.publish(mapping.instrument, pause(12), &cancel, &sender));
+        assert!(member.publish(
+            mapping.instrument,
+            member.current_status(single, open()),
+            &cancel,
+            &sender
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // A regressing frame cannot invalidate a later uncontested refresh.
+        let fresh = member.status_revision();
+        assert!(member.publish(mapping.instrument, pause(11), &cancel, &sender));
+        assert!(member.publish(
+            mapping.instrument,
+            member.current_status(fresh, open()),
+            &cancel,
+            &sender
+        ));
+        let DataEvent::Data(Data::InstrumentStatus(status)) =
+            rx.try_recv().unwrap().dispatch(std::convert::identity)
+        else {
+            panic!("expected instrument status");
+        };
+        assert_eq!(status.is_trading, Some(true));
+        assert!(rx.try_recv().is_err());
     }
 
     #[rstest::rstest]
