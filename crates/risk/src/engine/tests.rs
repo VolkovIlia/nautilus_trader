@@ -37,6 +37,102 @@ fn engine() -> RiskEngine {
 }
 
 #[rstest]
+#[case::odd_leaves("MOEX", 10, None, true, false)]
+#[case::odd_leaves_resize("MOEX", 10, Some(60), true, false)]
+#[case::valid_leaves("MOEX", 20, Some(60), true, true)]
+#[case::other_venue("NASDAQ", 10, Some(60), true, true)]
+#[case::stale_price("MOEX", 20, Some(60), false, false)]
+#[case::other_venue_retained("NASDAQ", 20, Some(60), false, true)]
+fn moex_lot_change_rechecks_amendment(
+    engine: RiskEngine,
+    #[case] venue: &str,
+    #[case] filled: u64,
+    #[case] quantity: Option<u64>,
+    #[case] amend_price: bool,
+    #[case] allowed: bool,
+) {
+    use nautilus_model::{
+        identifiers::VenueOrderId, instruments::stubs::equity_aapl,
+        orders::stubs::TestOrderEventStubs,
+    };
+
+    let (handler, saved) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
+    msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
+    let mut equity = equity_aapl();
+    equity.id = InstrumentId::from(format!("TEST.{venue}").as_str());
+    equity.lot_size = Some(Quantity::from(10));
+    let account = AccountId::from("SIM-001");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(equity.id)
+        .side(OrderSide::Buy)
+        .price(Price::from("100.01"))
+        .quantity(Quantity::from(40))
+        .build();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, account))
+        .unwrap();
+    order
+        .apply(TestOrderEventStubs::accepted(
+            &order,
+            account,
+            VenueOrderId::from("V1"),
+        ))
+        .unwrap();
+    order
+        .apply(TestOrderEventStubs::filled(
+            &order,
+            &InstrumentAny::Equity(equity.clone()),
+            None,
+            None,
+            Some(Price::from("100.01")),
+            Some(Quantity::from(filled)),
+            None,
+            None,
+            None,
+            Some(account),
+        ))
+        .unwrap();
+    equity.lot_size = Some(Quantity::from(20));
+    equity.price_increment = Price::from("0.05");
+    engine
+        .cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(equity))
+        .unwrap();
+    engine
+        .cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    let command = ModifyOrder::new(
+        order.trader_id(),
+        None,
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        order.venue_order_id(),
+        quantity.map(Quantity::from),
+        amend_price.then(|| Price::from("99.00")),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    assert_eq!(engine.validate_modify_order(&command), allowed);
+    assert_eq!(saved.get_messages().is_empty(), allowed);
+    assert_eq!(
+        engine
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .leaves_qty(),
+        Quantity::from(40 - filled)
+    );
+}
+
+#[rstest]
 #[case::moex("MOEX", "81.9050")]
 #[case::other_venue("SIM", "81.9040")]
 fn test_market_order_skips_off_grid_quote_and_trade(

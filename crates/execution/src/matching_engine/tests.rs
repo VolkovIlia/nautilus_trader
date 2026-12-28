@@ -3331,6 +3331,63 @@ fn assert_l3_queue_synced(engine: &OrderMatchingEngine) {
 }
 
 #[rstest]
+#[case::odd_remainder("MOEX", 10, true)]
+#[case::whole_remainder("MOEX", 20, false)]
+#[case::other_venue("NASDAQ", 10, false)]
+fn moex_lot_change_rechecks_partial_fill(
+    #[case] venue: &str,
+    #[case] filled: u64,
+    #[case] canceled: bool,
+) {
+    let mut equity = equity_aapl();
+    equity.id = InstrumentId::from(format!("TEST.{venue}").as_str());
+    equity.lot_size = Some(Quantity::from(10));
+    let (mut engine, cache) =
+        get_queue_engine(InstrumentAny::Equity(equity.clone()), BookType::L2_MBP);
+    let price = Price::from("100.00");
+    let ask = OrderBookDelta::new(
+        equity.id,
+        BookAction::Add,
+        BookOrder::new(OrderSide::Sell, price, Quantity::from(filled), 1),
+        0,
+        1,
+        1.into(),
+        1.into(),
+    );
+    engine.process_order_book_delta(&ask).unwrap();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(equity.id)
+        .side(OrderSide::Buy)
+        .price(price)
+        .quantity(Quantity::from(40))
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().leaves_qty(),
+        Quantity::from(40 - filled)
+    );
+    assert!(engine.order_exists(id));
+
+    equity.lot_size = Some(Quantity::from(20));
+    engine
+        .update_instrument(InstrumentAny::Equity(equity))
+        .unwrap();
+    assert_eq!(engine.order_exists(id), !canceled);
+    let snapshot = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(snapshot.filled_qty(), Quantity::from(filled));
+    assert_eq!(
+        snapshot.status(),
+        if canceled {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::PartiallyFilled
+        }
+    );
+}
+
+#[rstest]
 fn test_reset_clears_queue_positions() {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
     let (mut engine, _cache) = get_l3_queue_engine(instrument);

@@ -2813,32 +2813,40 @@ impl RiskEngine {
             return false;
         };
 
-        // Check Price
-        let mut reason = Self::check_price(&instrument, command.price, OrderPriceField::Price);
-        if let Some(reason) = reason {
-            self.deny_modify_order(Some(&order), command, &reason.to_string());
-            return false;
+        // Recheck retained fields against the current listing when a venue
+        // enforces a price grid, even for quantity-only amendments.
+        let recheck = instrument.id().venue.as_str() == "MOEX";
+        let price = command.price.or_else(|| order.price().filter(|_| recheck));
+        let trigger = command
+            .trigger_price
+            .or_else(|| order.trigger_price().filter(|_| recheck));
+
+        for (value, field) in [
+            (price, OrderPriceField::Price),
+            (trigger, OrderPriceField::TriggerPrice),
+        ] {
+            if let Some(reason) = Self::check_price(&instrument, value, field) {
+                self.deny_modify_order(Some(&order), command, &reason.to_string());
+                return false;
+            }
         }
 
-        // Check Trigger
-        reason = Self::check_price(
-            &instrument,
-            command.trigger_price,
-            OrderPriceField::TriggerPrice,
-        );
-
-        if let Some(reason) = reason {
-            self.deny_modify_order(Some(&order), command, &reason.to_string());
-            return false;
-        }
-
-        // Check Quantity
-        reason = Self::check_quantity(
+        let reason = Self::check_quantity(
             &instrument,
             command.quantity,
             order.is_quote_quantity(),
             false,
-        );
+        )
+        .or_else(|| {
+            instrument.required_order_lot()?;
+            let quantity = command.quantity.unwrap_or(order.quantity());
+            let remaining = quantity
+                .saturating_sub(order.filled_qty())
+                .saturating_sub(order.non_reopened_voided_qty());
+            instrument
+                .order_lot_rejection(quantity, order.is_quote_quantity())
+                .or_else(|| instrument.order_lot_rejection(remaining, false))
+        });
 
         if let Some(reason) = reason {
             self.deny_modify_order(Some(&order), command, &reason.to_string());

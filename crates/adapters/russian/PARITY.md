@@ -2249,10 +2249,13 @@ so leave the ordinary venue list empty.
 
 For ordinary MOEX venues, RiskEngine and the simulated exchange enforce
 the listing lot when present. Submit quantities in base units. Quote
-amounts cannot guarantee whole lots and are denied. A replacement must
-also be a whole number of lots. On a lot change the matching engine
-cancels incompatible resting orders. Other venues retain their existing
-odd-lot behavior.
+amounts cannot guarantee whole lots and are denied. For amendments,
+both the requested total and the remaining quantity must be whole lots.
+On a lot change the matching engine cancels incompatible resting orders
+and preserves prior fills. For example, if 10 of 40 units have traded
+and the lot increases from 10 to 20, the remaining 30 units cannot trade
+as whole lots. Other venues retain their existing odd-lot behavior.
+
 The simulated exchange checks quote, trade, depth and bar quantities
 against that lot before using them for execution. Trade bars and paired
 bid and ask bars distribute their volume in whole lots. A change to the
@@ -4553,7 +4556,11 @@ example, `81.9040` is not a multiple of `0.0025`. RiskEngine rejects such
 limit and trigger prices with `PRICE_NOT_MULTIPLE_OF_TICK`, including on
 amendment. A locally held order uses the trigger instrument's grid for its
 stop and the traded instrument's grid for its limit. Invalid modifications
-leave the previously held order unchanged.
+leave the previously held order unchanged. A quantity-only amendment
+also rechecks the retained prices. Before releasing a local stop, the
+emulator checks the current lot and both applicable price increments.
+If the order fails these checks, the emulator cancels it locally before
+converting it to a market or limit order.
 
 The simulator checks executable quote, trade, bar and book prices before
 using them. The emulator checks both cached and incoming trigger observations.

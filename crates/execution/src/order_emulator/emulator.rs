@@ -888,9 +888,10 @@ impl OrderEmulator {
             .trigger_instrument_id()
             .unwrap_or_else(|| order.instrument_id());
 
-        let rejection = emulated_price_rejection(
+        let rejection = emulated_order_rejection(
             &self.cache.borrow(),
             &order,
+            order.quantity(),
             order.price(),
             order.trigger_price(),
         );
@@ -1182,25 +1183,13 @@ impl OrderEmulator {
 
         // A held order is updated locally before release reaches RiskEngine.
         // Validate against the traded instrument, which can differ from the trigger.
-        let rejection = self
-            .cache
-            .borrow()
-            .instrument(&order.instrument_id())
-            .and_then(|instrument| {
-                instrument.order_lot_rejection(
-                    command.quantity.unwrap_or(order.quantity()),
-                    order.is_quote_quantity(),
-                )
-            });
-
-        let rejection = rejection.or_else(|| {
-            emulated_price_rejection(
-                &self.cache.borrow(),
-                &order,
-                command.price,
-                command.trigger_price,
-            )
-        });
+        let rejection = emulated_order_rejection(
+            &self.cache.borrow(),
+            &order,
+            command.quantity.unwrap_or(order.quantity()),
+            command.price.or_else(|| order.price()),
+            command.trigger_price.or_else(|| order.trigger_price()),
+        );
 
         if let Some(reason) = rejection {
             self.deny_modify_command(command, &reason.to_string());
@@ -1832,6 +1821,22 @@ impl OrderEmulator {
         }
 
         if self.config.require_closed_oto_parent && !self.oto_parent_ready(&order) {
+            return;
+        }
+
+        // A listing may have changed while the order was held. Recheck
+        // before transforming a stop, which would discard its trigger price.
+        let rejection = emulated_order_rejection(
+            &self.cache.borrow(),
+            &order,
+            order.quantity(),
+            order.price(),
+            order.trigger_price(),
+        );
+
+        if let Some(reason) = rejection {
+            log::warn!("Canceling local order {client_order_id} before release: {reason}");
+            self.cancel_order(&order);
             return;
         }
 
@@ -2496,12 +2501,19 @@ fn publish_order_event(event: &OrderEventAny) {
 }
 
 // A local trigger can observe a different listing from the submitted limit.
-fn emulated_price_rejection(
+fn emulated_order_rejection(
     cache: &Cache,
     order: &OrderAny,
+    quantity: Quantity,
     price: Option<Price>,
     trigger: Option<Price>,
 ) -> Option<OrderDeniedReason> {
+    if let Some(reason) = cache
+        .instrument(&order.instrument_id())
+        .and_then(|item| item.order_lot_rejection(quantity, order.is_quote_quantity()))
+    {
+        return Some(reason);
+    }
     let source = order
         .trigger_instrument_id()
         .unwrap_or(order.instrument_id());
@@ -7486,6 +7498,64 @@ mod tests {
             .downcast_mut::<VirtualClock>()
             .unwrap()
             .advance_time(UnixNanos::from(at), true);
+    }
+
+    #[rstest]
+    #[case::lot("MOEX", true, false)]
+    #[case::trigger_tick("MOEX", false, false)]
+    #[case::other_market("SIM", true, true)]
+    fn moex_lot_change_rechecks_local_stop(
+        mut instrument: CryptoPerpetual,
+        #[case] venue: &str,
+        #[case] change_lot: bool,
+        #[case] release: bool,
+    ) {
+        let (_, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.grid");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.grid");
+        instrument.id = InstrumentId::from(format!("TEST.{venue}").as_str());
+        instrument.lot_size = Quantity::from(1);
+        instrument.price_increment = Price::from("0.01");
+        add_instrument_to_cache(&cache, &instrument);
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id)
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("5100.01"))
+            .quantity(Quantity::from(1))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let id = order.client_order_id();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        assert!(
+            emulator
+                .borrow()
+                .get_submit_order_commands()
+                .contains_key(&id)
+        );
+
+        if change_lot {
+            instrument.lot_size = Quantity::from(2);
+        } else {
+            instrument.price_increment = Price::from("0.05");
+        }
+        add_instrument_to_cache(&cache, &instrument);
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "5100.00", "5101.00"));
+        assert_eq!(risk.get_messages().len(), usize::from(release));
+        assert!(
+            !emulator
+                .borrow()
+                .get_submit_order_commands()
+                .contains_key(&id)
+        );
+
+        if !release {
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().status(),
+                OrderStatus::Canceled
+            );
+        }
     }
 
     #[rstest]

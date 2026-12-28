@@ -1728,6 +1728,10 @@ impl OrderMatchingEngine {
                         .instrument
                         .order_lot_rejection(order.quantity(), order.is_quote_quantity())
                         .is_none()
+                    && self
+                        .instrument
+                        .order_lot_rejection(order.leaves_qty(), false)
+                        .is_none()
             })
     }
 
@@ -8123,9 +8127,17 @@ impl OrderMatchingEngine {
             return false;
         }
 
+        // Resting orders can predate a lot change. Use the engine's fill
+        // count because the passive order in the core may still be unfilled.
+        let filled_qty = self.engine_filled_qty(order);
+
         if let Some(reason) = self
             .instrument
             .order_lot_rejection(quantity, order.is_quote_quantity())
+            .or_else(|| {
+                self.instrument
+                    .order_lot_rejection(quantity.saturating_sub(filled_qty), false)
+            })
         {
             self.generate_order_modify_rejected(
                 order.trader_id(),
@@ -8164,9 +8176,6 @@ impl OrderMatchingEngine {
             );
             return false;
         }
-
-        // Use cached_filled_qty since PassiveOrderAny in core is not updated with fills
-        let filled_qty = self.engine_filled_qty(order);
 
         if quantity < filled_qty {
             self.generate_order_modify_rejected(
