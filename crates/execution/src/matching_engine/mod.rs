@@ -39,7 +39,7 @@ use std::{
 use indexmap::{IndexMap, IndexSet};
 use jiff::SignedDuration;
 use nautilus_common::{
-    cache::{Cache, netting_position_id},
+    cache::{Cache, TradingStatusGap, netting_position_id},
     clock::Clock,
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ModifyOrder,
@@ -163,6 +163,7 @@ pub struct OrderMatchingEngine {
     tob_initialized: bool,
     last_quote_bid: Option<Price>,
     last_quote_ask: Option<Price>,
+    trading_status_gap: TradingStatusGap,
     book_reopen: Option<(UnixNanos, UnixNanos)>,
     pending_l2_snapshot: Option<Box<OrderBook>>,
     trailing_reopen_prices: ReopenPrices,
@@ -281,6 +282,7 @@ impl OrderMatchingEngine {
             tob_initialized: false,
             last_quote_bid: None,
             last_quote_ask: None,
+            trading_status_gap: TradingStatusGap::default(),
             book_reopen: None,
             pending_l2_snapshot: None,
             trailing_reopen_prices: ReopenPrices::default(),
@@ -394,6 +396,7 @@ impl OrderMatchingEngine {
         self.tob_initialized = false;
         self.last_quote_bid = None;
         self.last_quote_ask = None;
+        self.trading_status_gap = TradingStatusGap::default();
         self.book_reopen = None;
         self.pending_l2_snapshot = None;
         self.trailing_reopen_prices = ReopenPrices::default();
@@ -2993,6 +2996,7 @@ impl OrderMatchingEngine {
             );
             return;
         }
+        self.trading_status_gap.observe(status);
         let action = continuous_action(status);
         let was_open = self.market_status == MarketStatus::Open;
         self.process_status(action);
@@ -3045,6 +3049,15 @@ impl OrderMatchingEngine {
 
     /// Processes a market status action to update the market state.
     pub fn process_status(&mut self, action: MarketStatusAction) {
+        let action = if self.trading_status_gap.is_pending()
+            && !matches!(
+                action,
+                MarketStatusAction::Halt | MarketStatusAction::Close | MarketStatusAction::Suspend
+            ) {
+            MarketStatusAction::Pause
+        } else {
+            action
+        };
         log::debug!("Processing {action}");
         let was_open = self.market_status == MarketStatus::Open;
         let market_status = self

@@ -94,8 +94,8 @@ use nautilus_model::{
         option_chain::OptionGreeks,
     },
     enums::{
-        AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType, OmsType,
-        OrderSide, OrderStatus, PositionSide, PriceType,
+        AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType,
+        MarketStatusAction, OmsType, OrderSide, OrderStatus, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, OrderFilled, PositionAdjusted},
     financial::TermsBook,
@@ -202,6 +202,55 @@ pub type ExecutionStreamCheck = Box<dyn Fn() -> bool>;
 /// Checks must use local state only and must not mutate the cache.
 pub type OrderReleaseCheck = Box<dyn Fn(&Cache, &OrderAny) -> bool>;
 
+/// Tracks a loss of trading permission independently of bounded status history.
+/// The exchange simulator receives each observation before the shared cache.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TradingStatusGap {
+    recovery: Option<(UnixNanos, UnixNanos)>,
+    since: Option<(UnixNanos, UnixNanos)>,
+}
+
+impl TradingStatusGap {
+    /// Observes one instrument's status without changing the published exchange action.
+    pub fn observe(&mut self, status: &InstrumentStatus) {
+        // Only explicit T-Bank loss of status starts a gap. Ordinary neutral
+        // observations, including those from action-only feeds, remain neutral.
+        if self.since.is_none()
+            && !(status.action == MarketStatusAction::None
+                && status.is_trading.is_none()
+                && matches!(status.instrument_id.venue.as_str(), "MOEX" | "TBANK_DFA")
+                && status.reason.is_some_and(|reason| {
+                    reason.as_str() == "STATUS_UNAVAILABLE"
+                        || reason.starts_with("SECURITY_TRADING_STATUS_")
+                }))
+        {
+            return;
+        }
+        let (event, received) = (status.ts_event, status.ts_init);
+        if let Some((last_event, last_received)) = self.since {
+            if status.action == MarketStatusAction::Trading
+                && status.is_trading == Some(true)
+                && event >= last_event
+                && received >= last_received
+            {
+                self.recovery = Some((event, received));
+                self.since = None;
+                return;
+            }
+            self.since = Some((event.max(last_event), received.max(last_received)));
+        } else {
+            self.recovery = None;
+            self.since = Some((event, received));
+        }
+    }
+
+    /// Returns whether confirmed exchange trading is still required.
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        self.since.is_some()
+    }
+}
+
 /// A common in-memory `Cache` for market and execution related data.
 #[cfg_attr(
     feature = "python",
@@ -225,6 +274,7 @@ pub struct Cache {
     index_prices: AHashMap<InstrumentId, BoundedVecDeque<IndexPriceUpdate>>,
     funding_rates: AHashMap<InstrumentId, BoundedVecDeque<FundingRateUpdate>>,
     instrument_statuses: AHashMap<InstrumentId, BoundedVecDeque<InstrumentStatus>>,
+    trading_status_gaps: AHashMap<InstrumentId, TradingStatusGap>,
     bars: AHashMap<BarType, BoundedVecDeque<Bar>>,
     custom_data: AHashMap<DataType, BoundedVecDeque<CustomData>>,
     greeks: AHashMap<InstrumentId, GreeksData>,
@@ -349,6 +399,7 @@ impl Cache {
             index_prices: AHashMap::new(),
             funding_rates: AHashMap::new(),
             instrument_statuses: AHashMap::new(),
+            trading_status_gaps: AHashMap::new(),
             bars: AHashMap::new(),
             custom_data: AHashMap::new(),
             greeks: AHashMap::new(),
@@ -2895,6 +2946,7 @@ impl Cache {
         self.index_prices.remove(&instrument_id);
         self.funding_rates.remove(&instrument_id);
         self.instrument_statuses.remove(&instrument_id);
+        self.trading_status_gaps.remove(&instrument_id);
         self.instrument_closes.remove(&instrument_id);
         self.greeks.remove(&instrument_id);
         self.option_greeks.remove(&instrument_id);
@@ -3047,6 +3099,7 @@ impl Cache {
         self.index_prices.clear();
         self.funding_rates.clear();
         self.instrument_statuses.clear();
+        self.trading_status_gaps.clear();
         self.instrument_closes.clear();
         self.bars.clear();
         self.accounts.clear();
@@ -3431,12 +3484,40 @@ impl Cache {
             // TODO: Placeholder and return Result for consistency
         }
 
+        let id = status.instrument_id;
+        let mut gap = self
+            .trading_status_gaps
+            .get(&id)
+            .copied()
+            .unwrap_or_default();
+        gap.observe(&status);
+        if gap.is_pending() || gap.recovery.is_some() {
+            self.trading_status_gaps.insert(id, gap);
+        }
+
         let statuses_deque = self
             .instrument_statuses
             .entry(status.instrument_id)
             .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
         statuses_deque.push_front(status);
         Ok(())
+    }
+
+    /// Returns whether the instrument lost its trading status and awaits confirmation.
+    #[must_use]
+    pub fn has_trading_status_gap(&self, instrument_id: &InstrumentId) -> bool {
+        self.trading_status_gaps
+            .get(instrument_id)
+            .is_some_and(TradingStatusGap::is_pending)
+    }
+
+    /// Returns the event and receipt times of the last confirmed recovery.
+    #[must_use]
+    pub fn trading_status_recovery(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Option<(UnixNanos, UnixNanos)> {
+        self.trading_status_gaps.get(instrument_id)?.recovery
     }
 
     /// Adds an instrument close to the cache.

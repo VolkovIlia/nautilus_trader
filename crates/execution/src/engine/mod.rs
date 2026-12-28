@@ -5406,6 +5406,13 @@ impl ExecutionEngine {
             }
         }
 
+        // Status may have changed while the command waited in a queue.
+        let unavailable = Self::unavailable_trading_status(&self.cache.borrow(), &command);
+        if let Some(id) = unavailable {
+            self.deny_routed_command(command, &format!("Trading status unavailable for {id}"));
+            return;
+        }
+
         let retained = Self::retained_client_for_command(&self.cache.borrow(), &command);
         let retained_client_id = match retained {
             Ok(client_id) => client_id,
@@ -5478,6 +5485,10 @@ impl ExecutionEngine {
         }
         .to_string();
 
+        self.deny_routed_command(command, &reason);
+    }
+
+    fn deny_routed_command(&self, command: TradingCommand, reason: &str) {
         match command {
             TradingCommand::SubmitOrder(cmd) => {
                 let order = self
@@ -5487,7 +5498,7 @@ impl ExecutionEngine {
                     .map(|o| o.clone());
 
                 if let Some(order) = order {
-                    self.deny_order(&order, &reason);
+                    self.deny_order(&order, reason);
                 }
             }
             TradingCommand::SubmitOrderList(cmd) => {
@@ -5497,19 +5508,19 @@ impl ExecutionEngine {
                     .orders_for_ids(&cmd.order_list.client_order_ids, &cmd);
 
                 for order in &orders {
-                    self.deny_order(order, &reason);
+                    self.deny_order(order, reason);
                 }
             }
-            TradingCommand::ModifyOrder(cmd) => self.deny_modify_command(&cmd, &reason),
+            TradingCommand::ModifyOrder(cmd) => self.deny_modify_command(&cmd, reason),
             TradingCommand::ModifyOrders(cmd) => {
                 for modify in &cmd.modifies {
-                    self.deny_modify_command(modify, &reason);
+                    self.deny_modify_command(modify, reason);
                 }
             }
-            TradingCommand::CancelOrder(cmd) => self.deny_cancel_command(&cmd, &reason),
+            TradingCommand::CancelOrder(cmd) => self.deny_cancel_command(&cmd, reason),
             TradingCommand::CancelOrders(cmd) => {
                 for cancel in &cmd.cancels {
-                    self.deny_cancel_command(cancel, &reason);
+                    self.deny_cancel_command(cancel, reason);
                 }
             }
             _ => {}
@@ -5732,6 +5743,31 @@ impl ExecutionEngine {
             )
         })?;
         self.clients.get(&id)
+    }
+
+    /// Returns the first instrument awaiting trading confirmation for a submit or amendment.
+    #[must_use]
+    pub fn unavailable_trading_status(
+        cache: &Cache,
+        command: &TradingCommand,
+    ) -> Option<InstrumentId> {
+        let missing = |id: &InstrumentId| cache.has_trading_status_gap(id);
+
+        match command {
+            TradingCommand::SubmitOrder(cmd) => {
+                missing(&cmd.instrument_id).then_some(cmd.instrument_id)
+            }
+            TradingCommand::ModifyOrder(cmd) => {
+                missing(&cmd.instrument_id).then_some(cmd.instrument_id)
+            }
+            TradingCommand::SubmitOrderList(cmd) => std::iter::once(cmd.instrument_id)
+                .chain(cmd.order_inits.iter().map(|init| init.instrument_id))
+                .find(missing),
+            TradingCommand::ModifyOrders(cmd) => std::iter::once(cmd.instrument_id)
+                .chain(cmd.modifies.iter().map(|child| child.instrument_id))
+                .find(missing),
+            _ => None,
+        }
     }
 
     /// Returns the execution client whose private streams currently block

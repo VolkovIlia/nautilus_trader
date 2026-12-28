@@ -653,6 +653,13 @@ impl RiskEngine {
             return;
         }
 
+        let unavailable =
+            ExecutionEngine::unavailable_trading_status(&self.cache.borrow(), &command);
+        if let Some(id) = unavailable {
+            self.deny_command(command, &format!("Trading status unavailable for {id}"));
+            return;
+        }
+
         // A verified exit can tolerate an unavailable writer, but it still
         // needs current broker streams. Check before bypass and reservations.
         let unavailable =

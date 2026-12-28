@@ -62,11 +62,11 @@ use nautilus_execution::{
 };
 use nautilus_model::{
     accounts::{AccountAny, CashAccount},
-    data::{InstrumentClose, QuoteTick},
+    data::{InstrumentClose, InstrumentStatus, QuoteTick},
     enums::{
-        AccountType, AssetClass, ContingencyType, InstrumentCloseType, LiquiditySide, OmsType,
-        OptionPremiumStyle, OrderSide, OrderStatus, OrderType, PositionSide, SettlementType,
-        TimeInForce, TriggerType,
+        AccountType, AssetClass, ContingencyType, InstrumentCloseType, LiquiditySide,
+        MarketStatusAction, OmsType, OptionPremiumStyle, OrderSide, OrderStatus, OrderType,
+        PositionSide, SettlementType, TimeInForce, TriggerType,
     },
     events::{
         AccountState, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled,
@@ -28094,4 +28094,61 @@ fn test_execution_command_logging(
 
     assert_eq!(take_reconciliation_logs(), expected);
     assert_eq!(*calls.borrow(), vec![(client_id, operation)]);
+}
+
+#[rstest]
+fn test_trading_status_gap_before_dispatch(mut execution_engine: ExecutionEngine) {
+    let mut instrument = audusd_sim();
+    instrument.id = InstrumentId::from("CNYRUB_TOM-CETS.MOEX");
+    let client = StubExecutionClient::new(
+        ClientId::from("TBANK"),
+        AccountId::from("TBANK-001"),
+        instrument.id.venue,
+        OmsType::Netting,
+        None,
+    );
+    let submitted = client.submitted_order_ids();
+    execution_engine.register_default_client(Box::new(client));
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(10))
+        .build();
+    let command = TradingCommand::SubmitOrder(SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(10),
+    ));
+    {
+        let mut cache = execution_engine.cache().borrow_mut();
+        cache.add_instrument(instrument.clone().into()).unwrap();
+        cache.add_order(order.clone(), None, None, true).unwrap();
+        cache
+            .add_instrument_status(InstrumentStatus::new(
+                instrument.id,
+                MarketStatusAction::None,
+                UnixNanos::from(20),
+                UnixNanos::from(20),
+                Some("STATUS_UNAVAILABLE".into()),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+    }
+    execution_engine.execute(command);
+    assert!(submitted.borrow().is_empty());
+    let cache = execution_engine.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    let OrderEventAny::Denied(denied) = cached.last_event() else {
+        panic!("Expected OrderDenied event");
+    };
+    assert_eq!(
+        denied.reason,
+        "Trading status unavailable for CNYRUB_TOM-CETS.MOEX"
+    );
 }

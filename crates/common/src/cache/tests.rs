@@ -21104,3 +21104,43 @@ fn mixed_order_observation_batch_validates_all_instruments_before_mutation(
             .is_err()
     );
 }
+
+#[rstest]
+#[case("SBER-TQBR.MOEX", "STATUS_UNAVAILABLE", true)]
+#[case("SBER-TQBR.MOEX", "SECURITY_TRADING_STATUS_UNSPECIFIED", true)]
+#[case("SBER-TQBR.MOEX", "SECURITY_TRADING_STATUS_FUTURE_VALUE", true)]
+#[case("TEST-DFA.TBANK_DFA", "STATUS_UNAVAILABLE", true)]
+#[case("SBER-TQBR.MOEX", "NO_CHANGE", false)]
+#[case("AUDUSD.SIM", "STATUS_UNAVAILABLE", false)]
+fn test_instrument_status_gap_survives_history_eviction(
+    #[case] symbol: &str,
+    #[case] reason: &str,
+    #[case] blocked: bool,
+) {
+    let mut cache = cache_with_data_capacity(1, 10);
+    let id = InstrumentId::from(symbol);
+    let mut unavailable = instrument_status_with_ts(id, 20);
+    unavailable.action = MarketStatusAction::None;
+    unavailable.is_trading = None;
+    unavailable.reason = Some(reason.into());
+    cache.add_instrument_status(unavailable).unwrap();
+    assert_eq!(cache.instrument_status(&id), Some(&unavailable));
+
+    let mut neutral = unavailable;
+    neutral.reason = None;
+    let mut late = instrument_status_with_ts(id, 19);
+    late.ts_init = UnixNanos::from(21_u64);
+    let mut earlier_receipt = instrument_status_with_ts(id, 22);
+    earlier_receipt.ts_init = UnixNanos::from(19_u64);
+    for status in [neutral, late, earlier_receipt] {
+        cache.add_instrument_status(status).unwrap();
+        assert_eq!(cache.has_trading_status_gap(&id), blocked);
+    }
+    cache
+        .add_instrument_status(instrument_status_with_ts(id, 23))
+        .unwrap();
+    assert!(!cache.has_trading_status_gap(&id));
+    cache.add_instrument_status(unavailable).unwrap();
+    cache.reset();
+    assert!(!cache.has_trading_status_gap(&id));
+}

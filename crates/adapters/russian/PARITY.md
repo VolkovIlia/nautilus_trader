@@ -4282,6 +4282,19 @@ The reason carries the source enum or `STATUS_UNAVAILABLE` after a failed
 read. Unknown states leave `is_trading` unset. Order permissions require
 separate broker checks.
 
+For MOEX and TBANK_DFA, an explicit `STATUS_UNAVAILABLE` or unrecognized
+`SECURITY_TRADING_STATUS_*` with no action or permission opens a status gap.
+Rust and Python strategies can inspect `cache.has_trading_status_gap(instrument_id)`.
+After recovery, `cache.trading_status_recovery(instrument_id)` returns both
+timestamps in nanoseconds. Evicting status observations from the cache does
+not erase the gap or recovery time. The risk and execution
+engines deny submissions and amendments, including batches, while cancellation
+remains available. Local stops wait if either the trigger instrument or the
+target has a gap. A confirmed trading event must be current on both event
+and receipt clocks. Emulated orders and L1/L2 replay require fresh market
+data after recovery. Existing live orders remain at the broker and can fill.
+Absence of a status subscription alone does not open a gap.
+
 Dealer liquidity does not count as exchange trading. After an acknowledged
 exchange book times out, a confirmed break, closure or dealer session pauses
 retries until the status changes. Resumption requires a fresh acknowledgement

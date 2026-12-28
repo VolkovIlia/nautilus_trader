@@ -1005,6 +1005,15 @@ impl OrderEmulator {
 
     fn trigger_session(&self, id: InstrumentId) -> TriggerSession {
         let cache = self.cache.borrow();
+        if cache.has_trading_status_gap(&id) {
+            return TriggerSession::Closed;
+        }
+        // A later action-only observation cannot make pre-recovery prices fresh.
+        let recovery = cache
+            .trading_status_recovery(&id)
+            .map_or(TriggerSession::Unrestricted, |(event, received)| {
+                TriggerSession::Open(TriggerTime { event, received })
+            });
         // Neutral observations do not revoke a preceding halt.
         for index in 0.. {
             let Some(status) = cache.instrument_status_at_index(&id, index) else {
@@ -1017,16 +1026,16 @@ impl OrderEmulator {
                 | MarketStatusAction::Close
                 | MarketStatusAction::Halt => return TriggerSession::Closed,
                 MarketStatusAction::Trading if status.is_trading == Some(true) => {
-                    return TriggerSession::Open(TriggerTime {
+                    return recovery.intersect(TriggerSession::Open(TriggerTime {
                         event: status.ts_event,
                         received: status.ts_init,
-                    });
+                    }));
                 }
                 MarketStatusAction::Trading | MarketStatusAction::PreOpen => break,
                 _ => {}
             }
         }
-        TriggerSession::Unrestricted
+        recovery
     }
 
     fn trigger_window(&self, instrument_id: InstrumentId) -> Option<TriggerWindow> {

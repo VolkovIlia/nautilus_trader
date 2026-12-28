@@ -113,7 +113,9 @@ from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderBookDeltas
 from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import OrderCancelDenied
+from nautilus_trader.model import OrderCanceled
 from nautilus_trader.model import OrderCancelRejected
+from nautilus_trader.model import OrderDenied
 from nautilus_trader.model import OrderEmulated
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderInitialized
@@ -9278,10 +9280,12 @@ def test_cash_equity_status_requires_fresh_quote_after_reopen(
 
 @pytest.mark.parametrize("chunk_size", [None, 1])
 @pytest.mark.parametrize("submit_at", [None, 150, 400])
+@pytest.mark.parametrize("status_gap", [False, True])
 def test_cash_equity_status_l2_catalog_after_reopen(
     tmp_path: Path,
     chunk_size: int | None,
     submit_at: int | None,
+    status_gap: bool,
 ) -> None:
     """
     Exclude old L2 offers and late replacements when the trading session reopens.
@@ -9290,12 +9294,14 @@ def test_cash_equity_status_l2_catalog_after_reopen(
     size = Quantity.from_int(10)
     ask = Price.from_str("100.00")
     filled = []
+    observations = []
 
     class StatusBuyer(Strategy):
         def on_start(self) -> None:
             self.subscribe_instrument_status(equity.id)
 
         def on_instrument_status(self, event: InstrumentStatus) -> None:
+            observations.append((event.ts_init, self.cache.has_trading_status_gap(equity.id)))
             if event.ts_init == submit_at:
                 self.submit_order(
                     self.order_factory.limit(
@@ -9316,7 +9322,15 @@ def test_cash_equity_status_l2_catalog_after_reopen(
     catalog.write_instrument_statuses(
         [
             InstrumentStatus(equity.id, MarketStatusAction.TRADING, 150, 150, is_trading=True),
-            InstrumentStatus(equity.id, MarketStatusAction.PAUSE, 200, 200, is_trading=False),
+            InstrumentStatus(
+                equity.id,
+                MarketStatusAction.NONE,
+                200,
+                200,
+                reason="STATUS_UNAVAILABLE",
+            )
+            if status_gap
+            else InstrumentStatus(equity.id, MarketStatusAction.PAUSE, 200, 200, is_trading=False),
             InstrumentStatus(equity.id, MarketStatusAction.TRADING, 400, 400, is_trading=True),
         ],
     )
@@ -9380,6 +9394,7 @@ def test_cash_equity_status_l2_catalog_after_reopen(
 
         assert len(node.run()) == 1
         assert filled == [(500, size, ask)]
+        assert observations == [(150, False), (200, status_gap), (400, False)]
     finally:
         node.dispose()
 
@@ -11121,6 +11136,116 @@ def test_provider_equity_emulated_stop_respects_session(
         engine.run()
         expected = [] if at_start else [("held", 1000)]
         assert strategy.lifecycle == [*expected, ("released", 4000), ("filled", 4000)]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["direct", "resting", "emulated", "cancel"])
+def test_equity_status_unavailable_until_confirmed_trading(mode: str) -> None:
+    """
+    Reject new exposure and retain pending orders through a broker status gap.
+    """
+    equity = _cash_equity("share")
+    size = Quantity.from_int(100)
+    bid = Price.from_str("99.90")
+    ask = Price.from_str("100.00")
+    gaps = []
+    canceled = []
+    denied = []
+    filled = []
+
+    class StatusProbe(Strategy):
+        first: ClientOrderId
+
+        def on_start(self) -> None:
+            self.subscribe_quotes(equity.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            gaps.append((quote.ts_init, self.cache.has_trading_status_gap(equity.id)))
+            if mode == "cancel" and quote.ts_init == 2000:
+                self.cancel_order(self.first)
+                return
+
+            if (mode in ("resting", "cancel") and quote.ts_init == 1000) or (
+                mode == "direct" and quote.ts_init in (2000, 4000)
+            ):
+                order = self.order_factory.limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10),
+                    ask,
+                    time_in_force=TimeInForce.DAY,
+                    post_only=False,
+                )
+                self.first = order.client_order_id
+                self.submit_order(order)
+
+        def on_order_canceled(self, event: OrderCanceled) -> None:
+            canceled.append(event.ts_event)
+
+        def on_order_denied(self, event: OrderDenied) -> None:
+            denied.append((event.ts_event, event.reason))
+
+        def on_order_filled(self, event: OrderFilled) -> None:
+            filled.append(event.ts_event)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("5000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+
+        if mode == "emulated":
+            strategy = _ConditionalEntry(StrategyConfig())
+            strategy.configure(equity, False)
+            engine.add_strategy(strategy)
+        else:
+            engine.add_strategy(StatusProbe(StrategyConfig()))
+        trading = MarketStatusAction.TRADING
+        engine.add_data(
+            [
+                InstrumentStatus(equity.id, trading, 500, 500, is_trading=True),
+                InstrumentStatus(
+                    equity.id,
+                    MarketStatusAction.NONE,
+                    1500,
+                    1500,
+                    reason="STATUS_UNAVAILABLE",
+                ),
+                InstrumentStatus(equity.id, trading, 1400, 1600, is_trading=True),
+                InstrumentStatus(equity.id, trading, 1700, 1700),
+                InstrumentStatus(equity.id, trading, 3000, 3000, is_trading=True),
+                InstrumentStatus(equity.id, trading, 3200, 3200),
+            ],
+        )
+        initial = Price.from_str("99.99" if mode == "emulated" else "101.00")
+        engine.add_data(
+            [
+                QuoteTick(equity.id, bid, initial, size, size, 1000, 1000),
+                QuoteTick(equity.id, bid, ask, size, size, 2000, 2000),
+                QuoteTick(equity.id, bid, ask, size, size, 2500, 3500),
+                QuoteTick(equity.id, bid, ask, size, size, 4000, 4000),
+            ],
+        )
+        engine.run()
+
+        if mode == "emulated":
+            assert strategy.lifecycle == [("held", 1000), ("released", 4000), ("filled", 4000)]
+        else:
+            expected = (
+                [(2000, f"Trading status unavailable for {equity.id}")] if mode == "direct" else []
+            )
+            assert denied == expected
+            assert engine.cache.trading_status_recovery(equity.id) == (3000, 3000)
+            assert gaps == [(1000, False), (2000, True), (3500, False), (4000, False)]
+            assert canceled == ([2000] if mode == "cancel" else [])
+            assert filled == ([] if mode == "cancel" else [4000])
     finally:
         engine.dispose()
 

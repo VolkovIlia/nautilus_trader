@@ -59,13 +59,14 @@ use nautilus_model::{
         stubs::cash_account,
     },
     data::{
-        Bar, BarSpecification, BarType, QuoteTick, TradeTick,
+        Bar, BarSpecification, BarType, InstrumentStatus, QuoteTick, TradeTick,
         stubs::{quote_audusd, quote_ethusdt_binance},
     },
     enums::{
         AccountType, AggregationSource, AggressorSide, BarAggregation, ContingencyType,
-        CurrencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
-        PriceType, TimeInForce, TradingState, TrailingOffsetType, TriggerType,
+        CurrencyType, LiquiditySide, MarketStatusAction, OmsType, OrderSide, OrderStatus,
+        OrderType, PositionSide, PriceType, TimeInForce, TradingState, TrailingOffsetType,
+        TriggerType,
     },
     events::{
         AccountState, OrderAccepted, OrderDeniedReason, OrderEventAny, OrderEventType, OrderFilled,
@@ -19753,4 +19754,68 @@ fn assert_submit_denied(event: &OrderEventAny, order: &OrderAny, reason: &str) {
     assert_eq!(event.reason, Ustr::from(reason));
     assert_eq!(event.ts_event, UnixNanos::default());
     assert_eq!(event.ts_init, UnixNanos::default());
+}
+
+#[rstest]
+fn test_trading_status_gap_blocks_list_and_modifications_before_bypass(
+    mut instrument_audusd: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let InstrumentAny::CurrencyPair(pair) = &mut instrument_audusd else {
+        unreachable!()
+    };
+    let id = InstrumentId::from("CNYRUB_TOM-CETS.MOEX");
+    pair.id = id;
+    let (registered, orders, list) = submit_order_list_for_accounts(&instrument_audusd, None, None);
+    let mut risk = get_risk_engine(Some(Rc::clone(registered.cache())), None, None, true);
+    risk.cache()
+        .borrow_mut()
+        .add_instrument_status(InstrumentStatus::new(
+            id,
+            MarketStatusAction::None,
+            UnixNanos::from(20),
+            UnixNanos::from(20),
+            Some("STATUS_UNAVAILABLE".into()),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+
+    let changes: Vec<_> = orders
+        .iter()
+        .map(|order| modify_command(order, Some(Quantity::from(200)), None, None))
+        .collect();
+    risk.execute(TradingCommand::ModifyOrder(changes[0].clone()));
+    risk.execute(TradingCommand::ModifyOrders(BatchModifyOrders::new(
+        orders[0].trader_id(),
+        None,
+        orders[0].strategy_id(),
+        id,
+        changes,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )));
+    risk.execute(TradingCommand::SubmitOrderList(list));
+    assert!(get_execute_order_event_handler_messages(&execute_order_event_handler).is_empty());
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    assert_eq!(events.len(), 5);
+    assert!(
+        events[..3]
+            .iter()
+            .all(|e| matches!(e, OrderEventAny::ModifyDenied(_)))
+    );
+    assert_eq!(order_list_denials(&events[3..]).len(), 2);
+    for event in events {
+        assert_eq!(
+            event.message(),
+            Some(Ustr::from(
+                "Trading status unavailable for CNYRUB_TOM-CETS.MOEX"
+            ))
+        );
+    }
 }

@@ -604,6 +604,21 @@ impl PyCache {
         self.0.borrow().has_instrument_statuses(&instrument_id)
     }
 
+    /// Returns whether the instrument lost its trading status and awaits confirmation.
+    #[pyo3(name = "has_trading_status_gap")]
+    fn py_has_trading_status_gap(&self, instrument_id: InstrumentId) -> bool {
+        self.0.borrow().has_trading_status_gap(&instrument_id)
+    }
+
+    /// Returns the event and receipt times of the last confirmed recovery in nanoseconds.
+    #[pyo3(name = "trading_status_recovery")]
+    fn py_trading_status_recovery(&self, instrument_id: InstrumentId) -> Option<(u64, u64)> {
+        self.0
+            .borrow()
+            .trading_status_recovery(&instrument_id)
+            .map(|(event, received)| (event.as_u64(), received.as_u64()))
+    }
+
     #[pyo3(name = "has_instrument_close")]
     fn py_has_instrument_close(&self, instrument_id: InstrumentId) -> bool {
         self.0.borrow().has_instrument_close(&instrument_id)
@@ -2685,6 +2700,19 @@ impl Cache {
     #[pyo3(name = "has_instrument_statuses")]
     fn py_has_instrument_statuses(&self, instrument_id: InstrumentId) -> bool {
         self.has_instrument_statuses(&instrument_id)
+    }
+
+    /// Returns whether the instrument lost its trading status and awaits confirmation.
+    #[pyo3(name = "has_trading_status_gap")]
+    fn py_has_trading_status_gap(&self, instrument_id: InstrumentId) -> bool {
+        self.has_trading_status_gap(&instrument_id)
+    }
+
+    /// Returns the event and receipt times of the last confirmed recovery in nanoseconds.
+    #[pyo3(name = "trading_status_recovery")]
+    fn py_trading_status_recovery(&self, instrument_id: InstrumentId) -> Option<(u64, u64)> {
+        self.trading_status_recovery(&instrument_id)
+            .map(|(event, received)| (event.as_u64(), received.as_u64()))
     }
 
     /// Returns whether the cache contains a close for the `instrument_id`.
