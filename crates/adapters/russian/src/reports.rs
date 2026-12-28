@@ -1113,6 +1113,7 @@ pub(crate) fn production_spot_stages(
     retained: &[BrokerFillStage],
     private: &[crate::private_stream::PrivateTrade],
     operation: &Value,
+    dated: Option<&Value>,
 ) -> anyhow::Result<Vec<BrokerFillStage>> {
     observation.validate_retained(order)?;
     let placed_at = observation
@@ -1160,7 +1161,20 @@ pub(crate) fn production_spot_stages(
         .sort_unstable_by(|a, b| (a.execution_at, &a.trade_id).cmp(&(b.execution_at, &b.trade_id)));
     verify_execution_prefix_extension(retained, &stages)?;
     verify_private_spot(order, &stages, private, verified)?;
-    verify_spot_operation(order, observation, &stages, verified, op, true, false)?;
+
+    if let Some(raw) = dated {
+        let confirmed = confirmed_fund_stages(order, observation, verified, raw)?;
+        verify_execution_prefix_extension(&stages, &confirmed)?;
+    }
+    verify_spot_operation(
+        order,
+        observation,
+        &stages,
+        verified,
+        op,
+        true,
+        dated.is_some(),
+    )?;
     Ok(stages)
 }
 
@@ -1251,6 +1265,42 @@ pub fn match_terminal_costs(
     operation: Value,
 ) -> anyhow::Result<MatchedCosts> {
     match_terminal_costs_at_precision(order, obs, stages, verified, operation, false, false)
+}
+
+pub(crate) fn confirmed_fund_stages(
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    verified: &VerifiedInstrument,
+    raw: &Value,
+) -> anyhow::Result<Vec<BrokerFillStage>> {
+    anyhow::ensure!(
+        verified.manifest.family == InstrumentFamily::Fund
+            && order.matches_listing(verified)
+            && observation.status.is_terminal()
+            && observation.lots_executed > 0
+            && observation.order_date.is_some()
+            && raw.get("accountId").is_none_or(|id| id == order.account()),
+        "invalid dated fund order scope"
+    );
+    crate::accounts::ListingEvidence::deserialize(raw)?.check(verified)?;
+    verify_production_fund_commission_waiver(raw)?;
+
+    if order.is_cash_immediate_limit() {
+        order.verify_immediate_limit(raw, crate::tbank::Environment::Production)?;
+    }
+    let confirmed = BrokerOrderObservation::decode(
+        order,
+        raw.clone(),
+        nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+    )?;
+    confirmed.follows(observation)?;
+    anyhow::ensure!(
+        confirmed.order_date == observation.order_date
+            && confirmed.actual_commission == observation.actual_commission,
+        "fund execution changed during commission verification"
+    );
+    verify_execution_prefix(order, observation, &confirmed.stages)?;
+    Ok(confirmed.stages)
 }
 
 pub(crate) fn verify_production_fund_commission_waiver(order_state: &Value) -> anyhow::Result<()> {

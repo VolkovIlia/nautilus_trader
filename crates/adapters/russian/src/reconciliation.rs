@@ -256,6 +256,62 @@ impl crate::execution_client::TBankSandboxExecutionConfig {
     }
 }
 
+// A zero reported on the order does not explain an absent Operations
+// commission. A dated order read must confirm every fee and trade.
+fn fund_waiver_query(
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    verified: &VerifiedInstrument,
+    operation: &Value,
+    debit: Option<&Value>,
+) -> anyhow::Result<Option<Value>> {
+    if verified.manifest.family != crate::provider::InstrumentFamily::Fund
+        || !observation.status.is_terminal()
+        || !observation
+            .actual_commission
+            .is_some_and(|fee| fee.amount_nanos == 0)
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        operation["id"] == observation.venue_order_id,
+        "fund operation identity mismatch"
+    );
+    anyhow::ensure!(
+        debit.is_none(),
+        "zero fund commission conflicts with an executed debit"
+    );
+
+    if operation
+        .get("commission")
+        .is_some_and(|fee| !fee.is_null())
+    {
+        return Ok(None);
+    }
+    let date = observation
+        .order_date
+        .context("missing broker date for fund fee verification")?;
+    let mut query = order.query_body();
+    query["orderDate"] = json!(date.to_datetime_utc().to_string());
+    Ok(Some(query))
+}
+
+async fn dated_fund_state(
+    client: &TBankClient,
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    verified: &VerifiedInstrument,
+    operation: &Value,
+    debit: Option<&Value>,
+) -> anyhow::Result<Option<Value>> {
+    if client.environment() == crate::tbank::Environment::Production
+        && let Some(query) = fund_waiver_query(order, observation, verified, operation, debit)?
+    {
+        return Ok(Some(client.order_state(query).await?));
+    }
+    Ok(None)
+}
+
 impl OrderJournal {
     pub(crate) async fn recover_production_spot_stages(
         &mut self,
@@ -282,7 +338,16 @@ impl OrderJournal {
             max_pages,
         )
         .await?;
-        self.retain_production_spot_stages(id, verified, rows)
+        let operation = rows
+            .iter()
+            .find(|row| row["id"] == obs.venue_order_id)
+            .context("missing production spot operation")?;
+        let debit = rows.iter().find(|row| {
+            row["parentOperationId"] == operation["id"]
+                && row["type"] == "OPERATION_TYPE_BROKER_FEE"
+        });
+        let dated = dated_fund_state(client, order, obs, verified, operation, debit).await?;
+        self.retain_production_spot_stages(id, verified, rows, dated.as_ref())
     }
 
     fn retain_production_spot_stages(
@@ -290,6 +355,7 @@ impl OrderJournal {
         id: UUID4,
         verified: &VerifiedInstrument,
         rows: Vec<Value>,
+        dated: Option<&Value>,
     ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
         anyhow::ensure!(
@@ -312,8 +378,14 @@ impl OrderJournal {
             &self.stages(id).context("missing retained stages")?,
             &self.private_trades_for(id)?,
             operation,
+            dated,
         )?;
         let (operation, debit) = verified_spot_operation(order, &obs, &stages, rows)?;
+        anyhow::ensure!(
+            fund_waiver_query(order, &obs, verified, &operation, debit.as_ref())?.is_some()
+                == dated.is_some(),
+            "fund waiver evidence differs from operation"
+        );
         crate::reports::check_listing_and_debit(verified, &operation, debit.as_ref())?;
         obs.stages = stages;
         crate::reports::execution_fill_facts(
@@ -352,6 +424,29 @@ pub(crate) async fn terminal_operation_stages(
         expected_fee,
         fee_debit.as_ref(),
     )?;
+
+    if let Some(raw) = dated_fund_state(
+        client,
+        order,
+        observation,
+        verified,
+        &operation,
+        fee_debit.as_ref(),
+    )
+    .await?
+    {
+        let stages = crate::reports::confirmed_fund_stages(order, observation, verified, &raw)?;
+        crate::reports::match_terminal_costs_at_precision(
+            order,
+            observation,
+            &stages,
+            verified,
+            operation,
+            true,
+            true,
+        )?;
+        return Ok(stages);
+    }
     crate::reports::sandbox_operation_stages(order, observation, verified, operation)
 }
 
@@ -510,56 +605,19 @@ pub(crate) async fn terminal_costs(
         crate::accounts::ListingEvidence::deserialize(row)?.check(verified)?;
     }
 
-    if production
-        && verified.manifest.family == crate::provider::InstrumentFamily::Fund
-        && observation
-            .actual_commission
-            .is_some_and(|fee| fee.amount_nanos == 0)
-    {
-        anyhow::ensure!(
-            operation["id"] == observation.venue_order_id,
-            "fund operation identity mismatch"
-        );
-        anyhow::ensure!(
-            debit.is_none(),
-            "zero fund commission conflicts with an executed debit"
-        );
-        let missing = operation.get("commission").is_none_or(Value::is_null);
-        if missing {
-            let date = observation
-                .order_date
-                .context("missing broker date for fund fee verification")?;
-            let mut query = order.query_body();
-            query["orderDate"] = json!(date.to_datetime_utc().to_string());
-            let raw = client.order_state(query).await?;
-            crate::accounts::ListingEvidence::deserialize(&raw)?.check(verified)?;
-            if order.is_cash_immediate_limit() {
-                order.verify_immediate_limit(&raw, client.environment())?;
-            }
-            let confirmed = BrokerOrderObservation::decode(
-                order,
-                raw.clone(),
-                nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
-            )?;
-            confirmed.follows(observation)?;
-            anyhow::ensure!(
-                confirmed.order_date == observation.order_date
-                    && confirmed.actual_commission == observation.actual_commission
-                    && confirmed.stages.len() == stages.len()
-                    && confirmed.stages.iter().all(|stage| stages.contains(stage)),
-                "fund execution changed during commission verification"
-            );
-            crate::reports::verify_production_fund_commission_waiver(&raw)?;
-        }
-        return crate::reports::match_terminal_costs_at_precision(
-            order,
-            observation,
-            stages,
-            verified,
-            operation,
-            production,
-            missing,
-        );
+    let dated = dated_fund_state(
+        client,
+        order,
+        observation,
+        verified,
+        &operation,
+        debit.as_ref(),
+    )
+    .await?;
+
+    if let Some(raw) = &dated {
+        let confirmed = crate::reports::confirmed_fund_stages(order, observation, verified, raw)?;
+        crate::reports::verify_execution_prefix_extension(stages, &confirmed)?;
     }
     crate::reports::match_terminal_costs_at_precision(
         order,
@@ -568,7 +626,7 @@ pub(crate) async fn terminal_costs(
         verified,
         operation,
         production,
-        false,
+        dated.is_some(),
     )
 }
 
@@ -890,7 +948,7 @@ mod tests {
         let rows = vec![debit, operation];
         assert!(
             journal
-                .retain_production_spot_stages(id, &verified, rows.clone())
+                .retain_production_spot_stages(id, &verified, rows.clone(), None)
                 .is_err()
         );
         let session = UUID4::new();
@@ -919,7 +977,7 @@ mod tests {
             if ordinal == 1 {
                 assert!(
                     journal
-                        .retain_production_spot_stages(id, &verified, rows.clone())
+                        .retain_production_spot_stages(id, &verified, rows.clone(), None)
                         .is_err()
                 );
             }
@@ -944,7 +1002,8 @@ mod tests {
                     .retain_production_spot_stages(
                         id,
                         &verified,
-                        changed.as_array().unwrap().clone()
+                        changed.as_array().unwrap().clone(),
+                        None
                     )
                     .is_err(),
                 "{pointer}"
@@ -956,13 +1015,13 @@ mod tests {
             changed[1]["accruedInt"] = money(2);
             assert!(
                 journal
-                    .retain_production_spot_stages(id, &verified, changed)
+                    .retain_production_spot_stages(id, &verified, changed, None)
                     .is_err()
             );
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
         journal
-            .retain_production_spot_stages(id, &verified, rows.clone())
+            .retain_production_spot_stages(id, &verified, rows.clone(), None)
             .unwrap();
         drop(journal);
         let mut journal =
@@ -981,7 +1040,7 @@ mod tests {
         );
         assert!(
             journal
-                .retain_production_spot_stages(id, &verified, rows.clone())
+                .retain_production_spot_stages(id, &verified, rows.clone(), None)
                 .is_err()
         );
         let observation = journal.latest(id).unwrap();
@@ -1016,6 +1075,159 @@ mod tests {
                         == FillCommission::Final("0.50 RUB".parse().unwrap()))
             );
         }
+    }
+
+    #[rstest::rstest]
+    fn sparse_fund_waiver_requires_dated_complete_order_before_restart(
+        #[values(false, true)] cancelled: bool,
+    ) {
+        use nautilus_model::{enums::OrderSide, reports::FillCommission};
+
+        use crate::{
+            orders::tests::{fixture, prepared_for},
+            private_stream::{PrivateTrade, PrivateTradeBatch},
+            provider::InstrumentFamily,
+            recovery::tests::{working_account, working_journal},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fund.journal");
+        let (mut verified, _) = fixture();
+        verified.manifest.family = InstrumentFamily::Fund;
+        let order = prepared_for(InstrumentFamily::Fund);
+        let id = order.request_id();
+        let lots = if cancelled { 1 } else { 2 };
+        let money = |units: i64| json!({"currency":"rub","units":units.to_string()});
+        let dated = json!({
+            "orderId":"venue","orderRequestId":id.to_string(),"accountId":"account",
+            "instrumentUid":"uid","positionUid":"pos","orderDate":"1970-01-01T00:00:00.000000011Z",
+            "direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
+            "executionReportStatus":if cancelled {"EXECUTION_REPORT_STATUS_CANCELLED"} else {"EXECUTION_REPORT_STATUS_FILL"},
+            "lotsRequested":"2","lotsExecuted":lots,"initialCommission":money(0),
+            "executedCommission":money(0),"serviceCommission":money(0),
+            "stages":[{"tradeId":"one","executionTime":"1970-01-01T00:00:00.001000001Z",
+                "quantity":lots,"price":money(100)}]
+        });
+        let mut sparse = dated.clone();
+        sparse.as_object_mut().unwrap().remove("stages");
+        let obs = BrokerOrderObservation::decode(&order, sparse, 2_000_000.into()).unwrap();
+        let operation = json!({
+            "id":"venue","brokerAccountId":"account","instrumentUid":"uid","positionUid":"pos",
+            "state":"OPERATION_STATE_EXECUTED","date":"1970-01-01T00:00:00.001Z",
+            "type":"OPERATION_TYPE_BUY","quantity":20,"quantityDone":lots * 10,
+            "quantityRest":20 - lots * 10,"payment":money(-1000 * lots),
+            "tradesInfo":{"trades":[{"num":"one","date":"1970-01-01T00:00:00.001Z",
+                "quantity":lots * 10,"price":money(100)}]}
+        });
+        let query = fund_waiver_query(&order, &obs, &verified, &operation, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(query["orderDate"], dated["orderDate"]);
+        assert_eq!(query["orderId"], id.to_string());
+        let mut journal = working_journal(&path, true);
+        journal.admit_submit(order.clone()).unwrap();
+        journal.observe(obs).unwrap();
+        journal
+            .observe_private(PrivateTradeBatch {
+                session: UUID4::new(),
+                ordinal: 1,
+                stream_id: "stream".into(),
+                account: "account".into(),
+                venue_order_id: "venue".into(),
+                instrument_uid: "uid".into(),
+                side: OrderSide::Buy,
+                created_at: 1_500_000.into(),
+                received_at: 1_600_000.into(),
+                trades: vec![PrivateTrade {
+                    trade_id: "one".into(),
+                    quantity: lots * 10,
+                    quote_nanos: 100_000_000_000,
+                    execution_at: 1_000_001.into(),
+                }],
+            })
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let rows = vec![operation.clone()];
+        assert!(
+            journal
+                .retain_production_spot_stages(id, &verified, rows.clone(), None)
+                .is_err()
+        );
+
+        for (field, value) in [
+            ("accountId", json!("foreign")),
+            ("positionUid", json!("foreign")),
+            ("orderId", json!("another")),
+            ("orderDate", json!("1970-01-01T00:00:00.000000012Z")),
+            ("stages", json!([])),
+            (
+                "initialCommission",
+                json!({"currency":"rub","units":"0","nano":1}),
+            ),
+            ("serviceCommission", json!({"currency":"usd","units":"0"})),
+            ("executedCommission", Value::Null),
+        ] {
+            let mut changed = dated.clone();
+            changed[field] = value;
+            assert!(
+                journal
+                    .retain_production_spot_stages(id, &verified, rows.clone(), Some(&changed))
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut changed = dated.clone();
+        changed["stages"][0]["executionTime"] = json!("1970-01-01T00:00:00.001000002Z");
+        assert!(
+            journal
+                .retain_production_spot_stages(id, &verified, rows.clone(), Some(&changed))
+                .is_err()
+        );
+        let debit = json!({"id":"fee","brokerAccountId":"account","parentOperationId":"venue",
+            "type":"OPERATION_TYPE_BROKER_FEE","state":"OPERATION_STATE_EXECUTED","payment":money(0)});
+        assert!(
+            journal
+                .retain_production_spot_stages(
+                    id,
+                    &verified,
+                    vec![debit, operation.clone()],
+                    Some(&dated)
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        journal
+            .retain_production_spot_stages(id, &verified, rows, Some(&dated))
+            .unwrap();
+        drop(journal);
+        let reopen =
+            || OrderJournal::reopen_scoped(&path, "account", Some(order.instrument())).unwrap();
+        let mut journal = reopen();
+        let account = working_account(true);
+        let facts = journal
+            .spot_execution_facts(account, id, &verified)
+            .unwrap();
+        assert_eq!(facts[0].commission, FillCommission::Unknown);
+        let costs = crate::reports::match_terminal_costs_at_precision(
+            &order,
+            journal.latest(id).unwrap(),
+            &journal.complete_execution_prefix(id).unwrap(),
+            &verified,
+            operation,
+            true,
+            true,
+        )
+        .unwrap();
+        journal.retain_costs(id, costs).unwrap();
+        drop(journal);
+        let facts = reopen()
+            .spot_execution_facts(account, id, &verified)
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(
+            facts[0].commission,
+            FillCommission::Final("0.00 RUB".parse().unwrap())
+        );
     }
 
     #[rstest::rstest]

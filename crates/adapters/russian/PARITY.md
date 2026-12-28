@@ -7344,6 +7344,15 @@ order stages and uses private trade timestamps for missing stages.
 Incomplete or contradictory evidence stops recovery. Per-trade fees
 remain unknown until terminal cost reconciliation.
 
+For a terminal production fund order, an absent operation commission
+does not establish a waiver. If the order reports zero and no separate
+fee debit exists, the client queries the original request with its broker
+order date. The response must confirm zero initial, executed and service
+commissions in RUB and the complete set of trades. The trades must agree
+with the executed operation and any retained stages or private trades.
+Recovery keeps per-trade fees unknown until terminal reconciliation
+repeats the check. A missing field or conflicting trade stops recovery.
+
 The active cash order list also checks production bonds against their
 individual order states and retained executions. The initial limit must
 match the submitted clean percentage in points or its exact clean RUB
