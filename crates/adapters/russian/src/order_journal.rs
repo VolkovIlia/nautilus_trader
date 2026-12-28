@@ -1848,6 +1848,71 @@ impl OrderJournal {
         self.commit(Record::VerifiedFeeCorrection(Box::new(evidence)))
     }
 
+    // A live reprice must own the single outstanding admission. A new
+    // observer preview must instead pass check_preview_identity.
+    pub(crate) fn check_contract_command(
+        &self,
+        client: ClientId,
+        cmd: &SubmitOrder,
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        self.verify_private_recovery_inventory()?;
+        let instruction = PreparedOrder::check_command(
+            cmd,
+            item.manifest.mapping.instrument,
+            crate::class_recovery::clock(),
+        )?;
+        let opening = self
+            .rest_spot_baseline()
+            .context("missing contract opening")?;
+        anyhow::ensure!(
+            self.production_instrument == Some(cmd.instrument_id)
+                && self.production_scope.len() == 1
+                && self.entries.is_empty()
+                && opening.positions.is_empty()
+                && opening.contract_postings.is_some()
+                && opening.transfers.is_some()
+                && !self.has_pending_list_members()?,
+            "expected flat production contract opening"
+        );
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        let row = writer
+            .queued
+            .get(&cmd.client_order_id)
+            .context("missing native purchase receipt")?;
+        row.check_contract_purchase()?;
+        let terms = row.direct.context("missing purchase terms")?;
+        anyhow::ensure!(
+            writer.recovering_contract.is_none()
+                && !writer.interrupted.contains(&cmd.command_id)
+                && writer.queued.len() == writer.interrupted.len() + 1
+                && row.command == cmd.command_id
+                && row.init == cmd.order_init.event_id
+                && row.client == client
+                && cmd.client_id.is_none_or(|id| id == client)
+                && row.trader == cmd.trader_id
+                && row.strategy == cmd.strategy_id
+                && row.instrument == cmd.instrument_id
+                && row.listing.as_deref() == Some(&AdmissionListing::capture(item))
+                && row.option_multiplier
+                    == item
+                        .manifest
+                        .expected_underlying_units
+                        .filter(|_| item.manifest.family == InstrumentFamily::Option)
+                && terms.family == item.manifest.family
+                && terms.instruction == instruction
+                && terms.side == cmd.order_init.order_side
+                && terms.quantity == cmd.order_init.quantity
+                && terms.price == cmd.order_init.price,
+            "contract command differs from pending native admission"
+        );
+        Ok(())
+    }
+
     pub(crate) fn check_preview_identity(
         &self,
         cmd: &SubmitOrder,
@@ -8305,6 +8370,7 @@ mod tests {
             .retain_admission(&cache, client, &cmd, &item)
             .unwrap();
         drop(journal);
+        verify_pending_purchase(&path, &cmd, &item, client);
         verify_interrupted_contract(
             &path,
             &item,
@@ -8469,6 +8535,66 @@ mod tests {
         assert!(OrderJournal::reopen_scoped(&path, "account", anchor).is_err());
     }
 
+    fn verify_pending_purchase(
+        path: &Path,
+        original: &SubmitOrder,
+        item: &VerifiedInstrument,
+        client: ClientId,
+    ) {
+        let before = std::fs::read(path).unwrap();
+        let journal =
+            OrderJournal::reopen_scoped(path, "account", Some(original.instrument_id)).unwrap();
+        journal
+            .check_contract_command(client, original, item)
+            .unwrap();
+        let other = ClientId::from("OTHER");
+        assert!(
+            journal
+                .check_contract_command(other, original, item)
+                .is_err()
+        );
+        let mut changed = item.clone();
+        changed.terms_id.push_str("-changed");
+        assert!(
+            journal
+                .check_contract_command(client, original, &changed)
+                .is_err()
+        );
+
+        for case in [
+            "id", "init", "route", "side", "price", "quantity", "tif", "strategy", "reduce",
+        ] {
+            let mut cmd = original.clone();
+            match case {
+                "id" => cmd.command_id = UUID4::new(),
+                "init" => cmd.order_init.event_id = UUID4::new(),
+                "route" => cmd.client_id = Some(other),
+                "side" => cmd.order_init.order_side = OrderSide::Sell,
+                "price" => cmd.order_init.price = Some(Price::from("1.26")),
+                "quantity" => cmd.order_init.quantity = Quantity::from(20),
+                "tif" => {
+                    cmd.order_init.time_in_force =
+                        if cmd.order_init.time_in_force == TimeInForce::Day {
+                            TimeInForce::Ioc
+                        } else {
+                            TimeInForce::Day
+                        }
+                }
+                "strategy" => {
+                    cmd.strategy_id = StrategyId::from("OTHER-001");
+                    cmd.order_init.strategy_id = cmd.strategy_id;
+                }
+                "reduce" => cmd.order_init.reduce_only = true,
+                _ => unreachable!(),
+            }
+            assert!(
+                journal.check_contract_command(client, &cmd, item).is_err(),
+                "{case}"
+            );
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
     fn verify_interrupted_contract(
         source: &Path,
         item: &VerifiedInstrument,
@@ -8565,6 +8691,19 @@ mod tests {
         assert!(journal.requests().is_empty());
         assert!(!journal.local_contracts().active());
         assert!(journal.contract_queue_resolved(false).unwrap());
+        let command = SubmitOrder::from_order(
+            native,
+            native.trader_id(),
+            Some(client),
+            None,
+            order.request_id(),
+            native.ts_last(),
+        );
+        assert!(
+            journal
+                .check_contract_command(client, &command, item)
+                .is_err()
+        );
         assert!(journal.admit_derivative(order.clone(), proof).is_err());
         drop(journal);
         assert_eq!(std::fs::read(&path).unwrap(), fenced);

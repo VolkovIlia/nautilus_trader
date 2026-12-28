@@ -5762,6 +5762,20 @@ orders. The preview creates an in-memory submission event for validation.
 It neither publishes the event nor writes an order intent. Lists and
 multi-order estimates cannot authorize a standalone purchase.
 
+The class worker prices an admitted purchase with the original
+`SubmitOrder` and broker request ID. It checks the pending receipt before
+broker reads, after refreshing the instrument and after dispatch pacing.
+An observer preview still rejects a reused identity. Repricing compares
+the broker inventory, history and balances with the retained opening and
+the native account. Only the time remaining on the original command is
+available for these checks.
+
+After a durable intent, the node lifecycle reconciles the order against
+the full account even if the submission reply is missing. The worker
+cannot retry the command or issue a second submission event. Model tests
+cover command identity and interrupted publication. End-to-end broker
+transport for this path remains unverified.
+
 The internal dispatch path binds the priced order and its event to the
 original risk decision. After rate limiting it checks the command clock,
 quote age, current terms, execution mode and applicable risk limits before

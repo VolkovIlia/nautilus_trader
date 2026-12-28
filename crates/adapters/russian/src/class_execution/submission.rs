@@ -964,6 +964,18 @@ impl ClassExecutionClient {
         self.interrupted_releases
             .try_borrow()?
             .require_clear(&cache, self.account)?;
+        let production_purchase = self.observes_production_derivative();
+        if production_purchase {
+            anyhow::ensure!(
+                !list
+                    && self.scope.instrument() == cmd.instrument_id
+                    && cmd.order_init.order_side == OrderSide::Buy
+                    && matches!(mode, DerivativeMode::Day | DerivativeMode::Ioc),
+                "expected one production contract purchase"
+            );
+            check_waiting(&cache, self.id, cmd)?;
+            PreparedOrder::check_command(cmd, cmd.instrument_id, clock())?;
+        }
         let selected = self.scope.select(cmd.instrument_id)?;
         // Released exits retain their original trigger history and require
         // exclusive admission. They must never enter the independent queue.
@@ -980,8 +992,11 @@ impl ClassExecutionClient {
         } else {
             None
         };
+        // A production purchase needs its own DirectAdmission before repricing.
+        // Queued sandbox receipts cannot authorize this request.
         let independent = derivative_target.is_some()
-            || !list
+            || !production_purchase
+                && !list
                 && !self.scope.listings.is_empty()
                 && cmd.position_id.is_none()
                 && cmd.order_init.order_list_id.is_none()
@@ -1029,8 +1044,8 @@ impl ClassExecutionClient {
 
         if mode == DerivativeMode::Day {
             anyhow::ensure!(
-                independent || list || release_id.is_some(),
-                "sandbox DAY requires an independent unlinked purchase"
+                production_purchase || independent || list || release_id.is_some(),
+                "DAY requires an independent unlinked purchase"
             );
         }
 
@@ -1285,7 +1300,11 @@ impl Batch {
 
             let active = self.active.clone();
             let prepared = prepare_within_budget(
-                (self.list || self.scope.multiple_contracts()).then_some(self.command_at),
+                (self.list
+                    || self.scope.multiple_contracts()
+                    || owner.environment() == Environment::Production
+                        && self.scope.is_derivative())
+                .then_some(self.command_at),
                 clock(),
                 self.command_age,
                 Box::pin(self.prepare_leg(
@@ -1309,13 +1328,16 @@ impl Batch {
                 }
             };
             let request = order.request_id();
-            let submitted = order.initial_submission_event(cmd, self.account, release_id, clock());
+            let submitted = match order.direct_submission() {
+                Some(event) => event,
+                None => order.initial_submission_event(cmd, self.account, release_id, clock()),
+            };
 
             if index == 0 {
                 crate::order_list::retain_tail(&mut order, &commands[1..]);
             }
 
-            let evidence = funding.map(SubmissionRisk::Derivative).or_else(|| {
+            let evidence = funding.or_else(|| {
                 inventory.as_deref().map(|snapshot| {
                     SubmissionRisk::Cash(crate::execution::CashSubmissionRisk {
                         strategy: cmd.strategy_id,
@@ -1343,6 +1365,15 @@ impl Batch {
                     return false;
                 }
                 log::warn!("T-Bank class submission needs recovery: {e:#}");
+            }
+
+            if owner.journal().is_production_contract(request) {
+                // Both a reply and an ambiguous send need the full broker cut.
+                // Only the node lifecycle can compare that cut with the cache
+                // and publish a reservation, partial execution or settlement.
+                self.admission
+                    .transition(ClassAdmission::Ready, ClassAdmission::Recovering(request));
+                return false;
             }
 
             if let Err(e) = publish_order(
@@ -1383,7 +1414,7 @@ impl Batch {
         PreparedOrder,
         Option<Box<crate::accounts::AccountObservation>>,
         Option<crate::production_risk::PurchaseBudget>,
-        Option<DerivativeFunding>,
+        Option<SubmissionRisk<'static>>,
         crate::execution::DispatchSlot,
     )> {
         anyhow::ensure!(
@@ -1391,6 +1422,58 @@ impl Batch {
             "class command lane closed"
         );
         command_time_left(self.command_at, clock(), self.command_age)?;
+
+        if owner.environment() == Environment::Production && self.scope.is_derivative() {
+            let [cmd] = remaining else {
+                anyhow::bail!("production contracts require one standalone purchase");
+            };
+            anyhow::ensure!(
+                !self.list
+                    && release_id.is_none()
+                    && entry.is_none()
+                    && snapshot.peers.is_empty()
+                    && snapshot.units.is_zero()
+                    && owner.account_id()? == self.account
+                    && cmd.ts_init == self.command_at,
+                "unexpected contract purchase scope"
+            );
+            let risk = owner
+                .derivative_risk
+                .as_ref()
+                .context("missing production contract profile")?;
+            let batch = crate::provider::DerivativeBatch::purchase(cmd, self.scope.instruments())?;
+            let pricing = derivative::price_contracts(
+                &mut self.scope,
+                owner,
+                cmd.strategy_id,
+                &batch,
+                risk,
+                Some(self.id),
+            )
+            .await?;
+            let (order, evidence) = pricing.purchase.context("contract purchase unavailable")?;
+            snapshot.verify(&pricing.cut)?;
+            verify_other_inventory(&self.scope, &pricing.cut, &snapshot.other)?;
+            let slot = owner
+                .reserve_dispatch(
+                    &order,
+                    self.scope.max_age_ns,
+                    Some(&self.scope.book),
+                    Some((self.command_at, self.command_age)),
+                )
+                .await?;
+            let now = clock();
+            pricing.cut.require_fresh(now, self.scope.max_age_ns)?;
+            self.scope.verified.require_derivative_window(now)?;
+            owner
+                .journal()
+                .check_contract_command(self.id, cmd, &self.scope.verified)?;
+            anyhow::ensure!(
+                self.admission.state() == ClassAdmission::Ready,
+                "contract command lane closed"
+            );
+            return Ok((order, None, None, Some(evidence), slot));
+        }
         let cut = self
             .scope
             .reconcile(&self.client, owner, self.account, ClassRefresh::Current)
@@ -1477,7 +1560,7 @@ impl Batch {
             order,
             cut.production_inventory,
             purchase,
-            funding.map(|(_, proof)| proof),
+            funding.map(|(_, proof)| SubmissionRisk::Derivative(proof)),
             slot,
         ))
     }

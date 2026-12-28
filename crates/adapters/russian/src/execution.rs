@@ -7559,8 +7559,24 @@ pub(crate) mod tests {
         )
         .unwrap();
         owner.class_terms = Some(Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()));
-        let mut order =
-            PreparedOrder::from_command("account", &cmd, &item, &terms, at, age).unwrap();
+        let batch =
+            crate::provider::DerivativeBatch::purchase(&cmd, std::slice::from_ref(&item)).unwrap();
+        let original = batch.standalone_command().unwrap();
+        assert_eq!(original.command_id, cmd.command_id);
+        assert_eq!(original.ts_init, cmd.ts_init);
+        assert_eq!(original.client_id, cmd.client_id);
+        assert!(batch.check_journal(owner.journal()).is_err());
+        owner
+            .journal()
+            .check_contract_command(client, original, &item)
+            .unwrap();
+        let mut order = batch
+            .prepare(0, "account", &item, &terms, 0, (at, age))
+            .unwrap();
+        assert_eq!(
+            order,
+            PreparedOrder::from_command("account", &cmd, &item, &terms, at, age).unwrap()
+        );
         let event = order.initial_submission_event(&cmd, account, None, at);
         let (mut profile, _, _) = setup();
         profile.strategy_id = cmd.strategy_id;
@@ -7694,6 +7710,7 @@ pub(crate) mod tests {
         assert_eq!(error.to_string(), "publication interrupted");
         drop(owner);
         let journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        assert!(journal.check_contract_command(client, &cmd, &item).is_err());
         assert_eq!(journal.pending(), vec![cmd.command_id]);
         assert_eq!(
             journal.order(cmd.command_id).unwrap().direct_submission(),

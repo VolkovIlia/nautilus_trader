@@ -1730,6 +1730,219 @@ impl ClassExecutionClient {
     }
 }
 
+pub(super) struct ContractPricing {
+    previews: Vec<crate::provider::DerivativeOrderPreview>,
+    pub(super) purchase: Option<(PreparedOrder, crate::execution::SubmissionRisk<'static>)>,
+    pub(super) cut: ClassCut,
+}
+
+pub(super) async fn price_contracts(
+    scope: &mut ClassScope,
+    owner: &SandboxOrderClient,
+    strategy: StrategyId,
+    batch: &DerivativeBatch<'_>,
+    risk: &crate::production_risk::ProductionDerivativeRisk,
+    admitted: Option<ClientId>,
+) -> anyhow::Result<ContractPricing> {
+    let requests = batch.requests.as_ref();
+    let account = owner.journal().account();
+    let started = clock();
+    risk.validate(account, strategy, scope.instruments(), started)?;
+    anyhow::ensure!(
+        requests
+            .iter()
+            .all(|request| risk.profile.limits.contains_key(&request.instrument_id)),
+        "contract outside derivative profile"
+    );
+    let provider = scope.derivative_provider()?;
+    let check_receipt = |scope: &ClassScope, client: ClientId| {
+        let cmd = batch
+            .standalone_command()
+            .context("expected one contract command")?;
+        owner
+            .journal()
+            .check_contract_command(client, cmd, &scope.verified)
+    };
+
+    if let Some(client) = admitted {
+        check_receipt(scope, client)?;
+    } else {
+        batch.check_journal(owner.journal())?;
+    }
+    let prior = owner
+        .journal()
+        .rest_spot_baseline()
+        .context("verified derivative opening required")?;
+    let (client, _) = owner.private_transport();
+    tokio::time::timeout(
+        Duration::from_nanos(scope.max_age_ns),
+        Box::pin(async {
+            let (mut previews, before, after, plan) = client
+                .derivative_preview_cut(account, &provider, batch, scope.max_age_ns)
+                .await?;
+            let fees = risk.check_batch(&previews)?;
+            scope.refresh_listings(&client).await?;
+            let (history, cut, _) = if let Some(id) = admitted {
+                check_receipt(scope, id)?;
+                prior.opening_execution_facts(owner.account_id()?, scope.instruments())?;
+                scope
+                    .verified_contract_history(&client, owner, &HashSet::new())
+                    .await?
+            } else {
+                scope
+                    .verified_observer_opening(&client, owner, &HashSet::new())
+                    .await?
+            };
+            prior.verify_replay(&history)?;
+            anyhow::ensure!(
+                prior.orders == history.orders,
+                "derivative opening order identities changed"
+            );
+            let current = cut
+                .production_inventory
+                .as_deref()
+                .context("missing production derivative inventory")?;
+            after.verify_convergence(current, clock(), scope.max_age_ns, scope.max_age_ns)?;
+            plan.verify_mappings(|id| Ok(&scope.listing(id)?.manifest.mapping))?;
+            let orders = plan
+                .confirm_prices(
+                    &client,
+                    batch,
+                    scope.instruments(),
+                    &scope.book,
+                    &mut previews,
+                    (account, scope.max_age_ns),
+                )
+                .await?;
+            let priced_at = clock();
+            let final_inventory = client
+                .account_observation(account, scope.instruments())
+                .await?;
+            let withdrawal = client.account_withdrawal(account).await?;
+            client.require_quiet_derivative_account(account).await?;
+            let statuses = plan
+                .confirm_statuses(
+                    &client,
+                    scope.instruments(),
+                    &scope.book,
+                    withdrawal.window.received_at,
+                )
+                .await?;
+            let access = client.account_access(account).await?;
+            let end = clock();
+            anyhow::ensure!(
+                started <= before.positions_window.started_at
+                    && end
+                        .as_u64()
+                        .checked_sub(started.as_u64())
+                        .is_some_and(|age| age <= scope.max_age_ns),
+                "stale derivative profile preview"
+            );
+            current.verify_convergence(
+                &final_inventory,
+                end,
+                scope.max_age_ns,
+                scope.max_age_ns,
+            )?;
+            let balance = final_inventory.derivative_balance(
+                scope.instruments(),
+                &withdrawal,
+                end,
+                scope.max_age_ns,
+            )?;
+            anyhow::ensure!(
+                cut.at <= priced_at
+                    && priced_at <= final_inventory.positions_window.started_at
+                    && cut.balances.as_slice() == [balance],
+                "derivative wallet or chronology changed after repricing"
+            );
+
+            for preview in &mut previews {
+                let status = statuses
+                    .get(&preview.instrument_id)
+                    .context("missing derivative status")?;
+                scope.confirm_preview(
+                    preview,
+                    batch.instruction(),
+                    status,
+                    &access,
+                    history.opened_at,
+                    crate::accounts::ObservationWindow {
+                        started_at: cut.at,
+                        received_at: end,
+                    },
+                )?;
+            }
+            let equity = risk.check_portfolio(
+                scope.instruments(),
+                &[&before, &after, current, &final_inventory],
+                plan.projections(),
+                history.transfers.as_deref(),
+                fees,
+                end,
+            )?;
+            // Use free cash even when other assets contribute to equity.
+            // A short cover has different collateral rules from a purchase.
+            if orders.iter().all(|order| {
+                order.side() == OrderSide::Buy
+                    && history
+                        .positions
+                        .get(&order.instrument())
+                        .is_none_or(|held| *held >= Decimal::ZERO)
+            }) {
+                // For a standalone native purchase on a flat account, exercise
+                // the same admission as dispatch. Never publish or persist
+                // the preview event. Closed sessions still allow pricing.
+                if let ([order], [quote], Some(command)) = (
+                    orders.as_slice(),
+                    previews.as_slice(),
+                    batch.standalone_command(),
+                ) && history.positions.is_empty()
+                    && quote.exchange_limit_orders
+                {
+                    let mut priced = order.clone();
+                    priced.initial_submission_event(command, quote.account_id, None, end);
+                    let evidence = crate::execution::SubmissionRisk::opening_purchase(
+                        risk,
+                        &history,
+                        scope.listing(order.instrument())?,
+                        &priced,
+                        quote,
+                        equity,
+                        balance.free,
+                    )?;
+                    return Ok(ContractPricing {
+                        previews,
+                        purchase: Some((priced, evidence)),
+                        cut,
+                    });
+                }
+                let funding = risk.opening_funding(
+                    &history,
+                    scope.instruments(),
+                    &orders,
+                    &previews,
+                    equity,
+                    balance.free,
+                )?;
+                anyhow::ensure!(
+                    funding.fees_nanos == fees
+                        && funding.debit.checked_add(funding.remaining)
+                            == Some(balance.free.as_decimal()),
+                    "opening purchase quotes differ from final wallet or fees"
+                );
+            }
+            Ok(ContractPricing {
+                previews,
+                purchase: None,
+                cut,
+            })
+        }),
+    )
+    .await
+    .context("production derivative profile preview timed out")?
+}
+
 impl TBankProductionExecutionConfig {
     pub(crate) fn derivative_scope(&self) -> anyhow::Result<ClassScope> {
         let config = &self.reconciliation;
@@ -2058,176 +2271,10 @@ impl TBankProductionExecutionConfig {
         batch: &DerivativeBatch<'_>,
         risk: &crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
-        let requests = batch.requests.as_ref();
         let mut scope = self.derivative_scope()?;
-        let account = &self.reconciliation.broker_account;
-        let started = clock();
-        risk.validate(account, strategy, scope.instruments(), started)?;
-        anyhow::ensure!(
-            requests
-                .iter()
-                .all(|request| risk.profile.limits.contains_key(&request.instrument_id)),
-            "contract outside derivative profile"
-        );
-        let provider = scope.derivative_provider()?;
         let owner = self.derivative_observer()?;
-        batch.check_journal(owner.journal())?;
-        let prior = owner
-            .journal()
-            .rest_spot_baseline()
-            .context("verified derivative opening required")?;
-        let (client, _) = owner.private_transport();
-        tokio::time::timeout(
-            Duration::from_nanos(self.max_age_ns),
-            Box::pin(async {
-                let (mut previews, before, after, plan) = client
-                    .derivative_preview_cut(account, &provider, batch, self.max_age_ns)
-                    .await?;
-                let fees = risk.check_batch(&previews)?;
-                scope.refresh_listings(&client).await?;
-                let (history, cut, _) = scope
-                    .verified_observer_opening(&client, &owner, &HashSet::new())
-                    .await?;
-                prior.verify_replay(&history)?;
-                anyhow::ensure!(
-                    prior.orders == history.orders,
-                    "derivative opening order identities changed"
-                );
-                let current = cut
-                    .production_inventory
-                    .as_deref()
-                    .context("missing production derivative inventory")?;
-                after.verify_convergence(current, clock(), self.max_age_ns, self.max_age_ns)?;
-                plan.verify_mappings(|id| Ok(&scope.listing(id)?.manifest.mapping))?;
-                let orders = plan
-                    .confirm_prices(
-                        &client,
-                        batch,
-                        scope.instruments(),
-                        &scope.book,
-                        &mut previews,
-                        (account, self.max_age_ns),
-                    )
-                    .await?;
-                let priced_at = clock();
-                let final_inventory = client
-                    .account_observation(account, scope.instruments())
-                    .await?;
-                let withdrawal = client.account_withdrawal(account).await?;
-                client.require_quiet_derivative_account(account).await?;
-                let statuses = plan
-                    .confirm_statuses(
-                        &client,
-                        scope.instruments(),
-                        &scope.book,
-                        withdrawal.window.received_at,
-                    )
-                    .await?;
-                let access = client.account_access(account).await?;
-                let end = clock();
-                anyhow::ensure!(
-                    started <= before.positions_window.started_at
-                        && end
-                            .as_u64()
-                            .checked_sub(started.as_u64())
-                            .is_some_and(|age| age <= self.max_age_ns),
-                    "stale derivative profile preview"
-                );
-                current.verify_convergence(
-                    &final_inventory,
-                    end,
-                    self.max_age_ns,
-                    self.max_age_ns,
-                )?;
-                let balance = final_inventory.derivative_balance(
-                    scope.instruments(),
-                    &withdrawal,
-                    end,
-                    self.max_age_ns,
-                )?;
-                anyhow::ensure!(
-                    cut.at <= priced_at
-                        && priced_at <= final_inventory.positions_window.started_at
-                        && cut.balances.as_slice() == [balance],
-                    "derivative wallet or chronology changed after repricing"
-                );
-
-                for preview in &mut previews {
-                    let status = statuses
-                        .get(&preview.instrument_id)
-                        .context("missing derivative status")?;
-                    scope.confirm_preview(
-                        preview,
-                        batch.instruction(),
-                        status,
-                        &access,
-                        history.opened_at,
-                        crate::accounts::ObservationWindow {
-                            started_at: cut.at,
-                            received_at: end,
-                        },
-                    )?;
-                }
-                let equity = risk.check_portfolio(
-                    scope.instruments(),
-                    &[&before, &after, current, &final_inventory],
-                    plan.projections(),
-                    history.transfers.as_deref(),
-                    fees,
-                    end,
-                )?;
-                // Use free cash even when other assets contribute to equity.
-                // A short cover has different collateral rules from a purchase.
-                if orders.iter().all(|order| {
-                    order.side() == OrderSide::Buy
-                        && history
-                            .positions
-                            .get(&order.instrument())
-                            .is_none_or(|held| *held >= Decimal::ZERO)
-                }) {
-                    // For a standalone native purchase on a flat account, exercise
-                    // the same admission as dispatch. Never publish or persist
-                    // the preview event. Closed sessions still allow pricing.
-                    if let ([order], [quote], Some(command)) = (
-                        orders.as_slice(),
-                        previews.as_slice(),
-                        batch.standalone_command(),
-                    ) && history.positions.is_empty()
-                        && quote.exchange_limit_orders
-                    {
-                        let mut priced = order.clone();
-                        priced.initial_submission_event(command, quote.account_id, None, end);
-                        crate::execution::SubmissionRisk::opening_purchase(
-                            risk,
-                            &history,
-                            scope.listing(order.instrument())?,
-                            &priced,
-                            quote,
-                            equity,
-                            balance.free,
-                        )?;
-                        return Ok(previews);
-                    }
-                    let funding = risk.opening_funding(
-                        &history,
-                        scope.instruments(),
-                        &orders,
-                        &previews,
-                        equity,
-                        balance.free,
-                    )?;
-                    anyhow::ensure!(
-                        funding.fees_nanos == fees
-                            && funding.debit.checked_add(funding.remaining)
-                                == Some(balance.free.as_decimal()),
-                        "opening purchase quotes differ from final wallet or fees"
-                    );
-                }
-                Ok(previews)
-            }),
-        )
-        .await
-        .context("production derivative profile preview timed out")?
+        let pricing = price_contracts(&mut scope, &owner, strategy, batch, risk, None).await?;
+        Ok(pricing.previews)
     }
 
     pub(crate) async fn reconcile_contract_opening(&self) -> anyhow::Result<Vec<FillReport>> {

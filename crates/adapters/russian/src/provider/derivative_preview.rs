@@ -358,6 +358,15 @@ impl<'a> DerivativeBatch<'a> {
         orders: &[OrderInitialized],
         listings: &[VerifiedInstrument],
     ) -> anyhow::Result<(StrategyId, Self)> {
+        Self::from_native(instruction, orders, listings, None)
+    }
+
+    fn from_native(
+        instruction: OrderInstruction,
+        orders: &[OrderInitialized],
+        listings: &[VerifiedInstrument],
+        original: Option<&SubmitOrder>,
+    ) -> anyhow::Result<(StrategyId, Self)> {
         let tif = match instruction {
             OrderInstruction::LimitDay => "DAY",
             OrderInstruction::LimitIoc => "IOC",
@@ -406,20 +415,22 @@ impl<'a> DerivativeBatch<'a> {
             );
             // The broker receives each member separately, just as in the
             // class client. Retain the list identity for journal checks.
-            let mut command = SubmitOrder::new(
-                init.trader_id,
-                None,
-                init.strategy_id,
-                id,
-                init.client_order_id,
-                init.clone(),
-                None,
-                None,
-                None,
-                UUID4::new(),
-                now,
-                None,
-            );
+            let mut command = original.cloned().unwrap_or_else(|| {
+                SubmitOrder::new(
+                    init.trader_id,
+                    None,
+                    init.strategy_id,
+                    id,
+                    init.client_order_id,
+                    init.clone(),
+                    None,
+                    None,
+                    None,
+                    UUID4::new(),
+                    now,
+                    None,
+                )
+            });
             command.order_init.order_list_id = None;
 
             if init.reduce_only {
@@ -469,6 +480,28 @@ impl<'a> DerivativeBatch<'a> {
                 instruction,
             },
         ))
+    }
+
+    pub(crate) fn purchase(
+        cmd: &SubmitOrder,
+        listings: &[VerifiedInstrument],
+    ) -> anyhow::Result<Self> {
+        let instruction = PreparedOrder::check_command(
+            cmd,
+            cmd.instrument_id,
+            get_atomic_clock_realtime().get_time_ns(),
+        )?;
+        anyhow::ensure!(
+            cmd.order_init.order_side == OrderSide::Buy,
+            "expected contract purchase"
+        );
+        let (_, batch) = Self::from_native(
+            instruction,
+            std::slice::from_ref(&cmd.order_init),
+            listings,
+            Some(cmd),
+        )?;
+        Ok(batch)
     }
 
     pub(crate) fn check_journal(
