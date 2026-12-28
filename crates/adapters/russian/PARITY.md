@@ -7404,6 +7404,13 @@ In both environments, a request-key lookup must return the same
 including when the client checks a superseded order after replacement.
 Any supplied account ID must agree with the requested account.
 
+For account-scoped calls the same check covers acknowledgements,
+estimates, active orders and stops, positions, balances, operations and
+their reported trades. A conflicting row invalidates the response before
+reconciliation. Broker report pages use the account retained with the
+task ID. Account discovery can still return multiple accounts. Transfer
+destinations do not identify the account being reconciled.
+
 The REST execution client rejects repeated JSON fields within an object
 before interpreting order acknowledgements, individual states, account
 inventories or operations. This includes nested amounts and trade rows.

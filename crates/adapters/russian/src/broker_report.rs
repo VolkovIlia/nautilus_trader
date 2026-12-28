@@ -234,6 +234,19 @@ impl ReportTrade {
     }
 }
 
+// A page request carries only the task ID. Check any account evidence
+// against the retained descriptor before deserialization discards it.
+fn decode_report_response(account: &str, raw: Value) -> anyhow::Result<ReportResponse> {
+    crate::tbank::verify_response_account(account, &raw)?;
+
+    for field in ["generateBrokerReportResponse", "getBrokerReportResponse"] {
+        if let Some(payload) = raw.get(field) {
+            crate::tbank::verify_response_account(account, payload)?;
+        }
+    }
+    Ok(serde_json::from_value(raw)?)
+}
+
 impl TBankClient {
     /// Requests an asynchronous production broker report for an account.
     ///
@@ -254,7 +267,7 @@ impl TBankClient {
             "OperationsService", "GetBrokerReport",
             json!({"generateBrokerReportRequest": {"accountId": account, "from": period.from, "to": period.to}}),
         ).await?;
-        let task_id = match serde_json::from_value(response)? {
+        let task_id = match decode_report_response(account, response)? {
             ReportResponse::GenerateBrokerReportResponse(task) => task.task_id,
             ReportResponse::GetBrokerReportResponse(page) => {
                 anyhow::ensure!(
@@ -298,7 +311,7 @@ impl TBankClient {
             response => response?,
         };
         let ReportResponse::GetBrokerReportResponse(page_response) =
-            serde_json::from_value(response)?
+            decode_report_response(&task.account, response)?
         else {
             anyhow::bail!("broker returned a report task instead of a report page");
         };
@@ -554,11 +567,20 @@ fn add_page(
     rows: &mut ReportRows,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        page.task_id == task.task_id
-            && page.pages_count == pages
-            && page.items_count == page.broker_report.len()
-            && (pages == 0) == page.broker_report.is_empty(),
-        "broker report task or page contents mismatch"
+        page.task_id == task.task_id,
+        "broker report task identity changed"
+    );
+    anyhow::ensure!(
+        page.pages_count == pages && page.items_count == page.broker_report.len(),
+        "broker report page or row count mismatch"
+    );
+    anyhow::ensure!(
+        pages == 0 || !page.broker_report.is_empty(),
+        "broker report advertised pages but returned an empty page"
+    );
+    anyhow::ensure!(
+        pages != 0 || page.broker_report.is_empty(),
+        "broker report rows without a page"
     );
     anyhow::ensure!(
         task_trades.len() + page.items_count <= MAX_ROWS,
@@ -740,6 +762,49 @@ mod tests {
             "itemsCount": rows.len(), "brokerReport": rows,
         }))
         .unwrap()
+    }
+
+    #[rstest::rstest]
+    fn report_task_and_page_require_consistent_account_evidence() {
+        let task = task();
+        let generated =
+            json!({"generateBrokerReportResponse":{"taskId":"task-1","accountId":"foreign"}});
+        assert!(decode_report_response(&task.account, generated).is_err());
+        let mut response = json!({"getBrokerReportResponse":{
+            "taskId":"task-1","pagesCount":1,"page":0,"itemsCount":2,
+            "accountId":task.account,"brokerReport":[report_trade(),report_trade()]
+        }});
+        response["getBrokerReportResponse"]["brokerReport"][1]["tradeId"] = json!("trade-2");
+        assert!(decode_report_response(&task.account, response.clone()).is_ok());
+
+        let mut changed = response.clone();
+        changed["getBrokerReportResponse"]["accountId"] = json!("foreign");
+        assert!(decode_report_response(&task.account, changed).is_err());
+        response["getBrokerReportResponse"]["brokerReport"][1]["brokerAccountId"] =
+            json!("foreign");
+        assert!(decode_report_response(&task.account, response).is_err());
+    }
+
+    #[rstest::rstest]
+    fn report_rejects_empty_advertised_pages_without_accepting_partial_coverage(
+        #[values(0, 1)] index: usize,
+    ) {
+        let task = task();
+        let mut rows = ReportRows::new();
+        let mut seen = HashSet::new();
+
+        if index == 1 {
+            let mut first = report_page(&[report_trade()]);
+            first.pages_count = 2;
+            add_page(&task, 2, first, &mut seen, &mut rows).unwrap();
+        }
+        let mut empty = report_page(&[]);
+        empty.page = index;
+        empty.pages_count = 2;
+        let error = add_page(&task, 2, empty, &mut seen, &mut rows).unwrap_err();
+        assert!(error.to_string().contains("empty page"));
+        assert_eq!(rows.len(), index);
+        assert_eq!(seen.len(), index);
     }
 
     #[rstest::rstest]

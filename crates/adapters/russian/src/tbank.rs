@@ -1328,9 +1328,9 @@ impl OrderSlot {
         // awaiting the broker response or recovering an ambiguous send.
         self.permit.start();
         let response = client
-            .post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES, true)
+            .post_bytes_with_limit(service, method, &body, MAX_RESPONSE_BYTES, true)
             .await?;
-        decode_response(method, &response)
+        decode_execution_response(method, &body, &response)
     }
 }
 
@@ -1477,6 +1477,70 @@ fn retry_read_transport(
         )
 }
 
+// Check only account-bearing records. A counterparty or transfer destination
+// nested inside an operation does not identify the account being reconciled.
+pub(crate) fn verify_response_account(account: &str, response: &Value) -> anyhow::Result<()> {
+    let agrees = |row: &Value| {
+        ["accountId", "brokerAccountId"]
+            .iter()
+            .all(|field| row.get(*field).is_none_or(|value| value == account))
+    };
+    anyhow::ensure!(
+        !account.trim().is_empty() && agrees(response),
+        "broker response differs from requested account"
+    );
+
+    for name in [
+        "orders",
+        "stopOrders",
+        "items",
+        "positions",
+        "virtualPositions",
+        "securities",
+        "futures",
+        "options",
+        "money",
+        "blocked",
+        "blockedGuarantee",
+        "brokerReport",
+        "stages",
+        "trades",
+    ] {
+        if let Some(rows) = response.get(name).and_then(Value::as_array) {
+            for row in rows {
+                anyhow::ensure!(agrees(row), "broker inventory contains another account");
+
+                for trades in [row.get("stages"), row.pointer("/tradesInfo/trades")]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(trades) = trades.as_array() {
+                        anyhow::ensure!(
+                            trades.iter().all(agrees),
+                            "trade belongs to another account"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_execution_response(method: &str, body: &Value, bytes: &[u8]) -> anyhow::Result<Value> {
+    let response = decode_response(method, bytes)?;
+
+    if matches!(method, "GetOrderState" | "GetSandboxOrderState") {
+        verify_order_read(body, &response)?;
+    } else if let Some(account) = body.get("accountId") {
+        verify_response_account(
+            account.as_str().context("missing broker account")?,
+            &response,
+        )?;
+    }
+    Ok(response)
+}
+
 // The same account may be accessed by several clients. Bind a successful
 // read to the exact key sent, including exchange-key lookups after replacement.
 fn verify_order_read(query: &Value, response: &Value) -> anyhow::Result<()> {
@@ -1489,17 +1553,10 @@ fn verify_order_read(query: &Value, response: &Value) -> anyhow::Result<()> {
         Some("ORDER_ID_TYPE_EXCHANGE") => "orderId",
         _ => anyhow::bail!("unknown order lookup type"),
     };
+    verify_response_account(account, response)?;
     anyhow::ensure!(
-        !account.trim().is_empty()
-            && !key.trim().is_empty()
-            && response[field] == key
-            && response
-                .get("accountId")
-                .is_none_or(|value| value == account)
-            && response
-                .get("brokerAccountId")
-                .is_none_or(|value| value == account),
-        "T-Bank order response differs from requested account or key"
+        !key.trim().is_empty() && response[field] == key,
+        "T-Bank order response differs from requested key"
     );
     Ok(())
 }
@@ -1700,9 +1757,7 @@ impl TBankClient {
             Environment::Sandbox => ("SandboxService", "GetSandboxOrderState"),
             Environment::Production => ("OrdersService", "GetOrderState"),
         };
-        let response = self.post(service, method, body.clone()).await?;
-        verify_order_read(&body, &response)?;
-        Ok(response)
+        self.post(service, method, body).await
     }
 
     /// Creates a direct client. Token is never part of the URL or Debug output.
@@ -1938,7 +1993,7 @@ impl TBankClient {
             .post_bytes_with_limit(
                 "InstrumentsService",
                 kind.method(),
-                kind.request(true),
+                &kind.request(true),
                 MAX_CATALOG_RESPONSE_BYTES,
                 false,
             )
@@ -2389,10 +2444,12 @@ impl TBankClient {
         method: &str,
         body: Value,
     ) -> anyhow::Result<Value> {
-        let response = self.post_bytes(service, method, body).await?;
+        let response = self
+            .post_bytes_with_limit(service, method, &body, MAX_RESPONSE_BYTES, false)
+            .await?;
 
         if request_policy(service, method).0 == RequestClass::Execution {
-            return decode_response(method, &response);
+            return decode_execution_response(method, &body, &response);
         }
         serde_json::from_slice(&response)
             .map_err(|_| anyhow::anyhow!("invalid T-Bank response JSON"))
@@ -2404,7 +2461,7 @@ impl TBankClient {
         method: &str,
         body: Value,
     ) -> anyhow::Result<Vec<u8>> {
-        self.post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES, false)
+        self.post_bytes_with_limit(service, method, &body, MAX_RESPONSE_BYTES, false)
             .await
     }
 
@@ -2412,7 +2469,7 @@ impl TBankClient {
         &self,
         service: &str,
         method: &str,
-        body: Value,
+        body: &Value,
         max_response_bytes: usize,
         order_intent: bool,
     ) -> anyhow::Result<Vec<u8>> {
@@ -2428,9 +2485,9 @@ impl TBankClient {
             ("content-type".to_owned(), "application/json".to_owned()),
         ]);
         // Do not propagate provider bodies or potentially sensitive transport errors.
-        let encoded = serde_json::to_vec(&body)?;
+        let encoded = serde_json::to_vec(body)?;
         let response = self
-            .send_with_retry(service, method, &body, order_intent, || {
+            .send_with_retry(service, method, body, order_intent, || {
                 self.http.post(
                     url.clone(),
                     None,
@@ -2619,6 +2676,88 @@ mod tests {
     use nautilus_network::http::HttpStatus;
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case("GetOrders", "orders", json!({"orders":[]}))]
+    #[case("GetStopOrders", "stopOrders", json!({"stopOrders":[]}))]
+    #[case("GetPortfolio", "positions", json!({"accountId":"A","positions":[],"virtualPositions":[]}))]
+    #[case("GetPositions", "securities", json!({"accountId":"A","limitsLoadingInProgress":false,"money":[],"blocked":[],"securities":[],"futures":[],"options":[]}))]
+    #[case("GetWithdrawLimits", "blockedGuarantee", json!({"money":[],"blocked":[],"blockedGuarantee":[]}))]
+    #[case("GetOperationsByCursor", "items", json!({"items":[],"hasNext":false,"nextCursor":""}))]
+    fn execution_inventory_checks_every_account_before_use(
+        #[case] method: &str,
+        #[case] name: &str,
+        #[case] mut response: Value,
+    ) {
+        let request = json!({"accountId":"A"});
+
+        for method in [method.to_string(), method.replacen("Get", "GetSandbox", 1)] {
+            let decode = |row: &Value| {
+                decode_execution_response(&method, &request, &serde_json::to_vec(row).unwrap())
+            };
+            response[name] = json!([{},{"accountId":"A","brokerAccountId":"A"}]);
+            assert_eq!(decode(&response).unwrap(), response);
+
+            for field in ["accountId", "brokerAccountId"] {
+                for bad in [Value::Null, json!(""), json!(1), json!("foreign")] {
+                    let mut changed = response.clone();
+                    changed[name][1][field] = bad;
+                    let error = decode(&changed).unwrap_err();
+                    assert!(!error.to_string().contains("foreign"));
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case("PostOrder")]
+    #[case("PostSandboxOrder")]
+    #[case("CancelOrder")]
+    #[case("ReplaceSandboxOrder")]
+    #[case("GetOrderPrice")]
+    #[case("GetSandboxMaxLots")]
+    fn execution_response_checks_account_on_acknowledgements_and_estimates(#[case] method: &str) {
+        let request = json!({"accountId":"A"});
+        assert!(decode_execution_response(method, &request, b"{}").is_ok());
+        assert!(
+            decode_execution_response(
+                method,
+                &request,
+                br#"{"accountId":"A","brokerAccountId":"B"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    fn execution_account_checks_nested_trades_without_rebinding_transfers() {
+        let row = json!({"items":[{"brokerAccountId":"A","destination":{"accountId":"B"},
+            "tradesInfo":{"trades":[{},{"accountId":"A"}]}}]});
+        verify_response_account("A", &row).unwrap();
+        assert!(verify_response_account("B", &row).is_err());
+        let mut changed = row;
+        changed["items"][0]["tradesInfo"]["trades"][1]["accountId"] = json!("B");
+        assert!(verify_response_account("A", &changed).is_err());
+        assert!(
+            verify_response_account(
+                "A",
+                &json!({"orders":[{"stages":[{"brokerAccountId":"B"}]}]})
+            )
+            .is_err()
+        );
+        let request =
+            json!({"accountId":"A","orderId":"venue","orderIdType":"ORDER_ID_TYPE_EXCHANGE"});
+        assert!(
+            decode_execution_response(
+                "GetOrderState",
+                &request,
+                br#"{"orderId":"venue","stages":[{"accountId":"B"}]}"#
+            )
+            .is_err()
+        );
+        let discovery = br#"{"accounts":[{"id":"A"},{"id":"B"}]}"#;
+        assert!(decode_execution_response("GetAccounts", &json!({}), discovery).is_ok());
+    }
 
     #[rstest::rstest]
     #[case("ORDER_ID_TYPE_REQUEST", "orderRequestId", "request")]

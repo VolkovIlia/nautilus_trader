@@ -530,6 +530,10 @@ total payment. A complete order must also exhaust the operation's clean
 and accrued amounts separately.
 Coverage measures the supplied reports against the full cash history.
 Missing trades can require additional reporting periods.
+If the broker advertises pages and returns an empty page, the audit fails.
+Keep the original descriptors and evidence. Request a new report covering
+the affected period and verify all pages before relying on its coverage.
+A missing page cannot confirm an absence of trades.
 
 Before the first local submission, a production execution configuration
 can reconcile the opening inventory without starting a node. Use the same
