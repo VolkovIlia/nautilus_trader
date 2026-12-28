@@ -522,6 +522,26 @@ pub struct OptionChainReferencePriceResponse {
 }
 
 impl OptionChainReferencePriceResponse {
+    const VALID_UNTIL: &str = "option_chain_reference_valid_until_ns";
+
+    /// Sets the inclusive exchange reference deadline, replacing any request value.
+    #[must_use]
+    pub fn with_valid_until(mut self, deadline: UnixNanos) -> Self {
+        let mut params = self.params.unwrap_or_default().to_shared_map();
+        params.insert(Self::VALID_UNTIL.into(), Arc::new(deadline.as_u64().into()));
+        self.params = Some(Params::from_shared(params));
+        self
+    }
+
+    /// Returns the last instant when the adapter permits use of this reference.
+    #[must_use]
+    pub fn valid_until(&self) -> Option<UnixNanos> {
+        self.params
+            .as_ref()?
+            .get_u64(Self::VALID_UNTIL)
+            .map(UnixNanos::from)
+    }
+
     /// Creates a new [`OptionChainReferencePriceResponse`] instance.
     pub fn new(
         correlation_id: UUID4,

@@ -176,12 +176,21 @@ every 15 seconds, including when option quotes are quiet. It pauses slice
 publication while awaiting a refresh and resumes after a valid response.
 A failed refresh retains the subscriptions and retries on a later timer tick.
 Only one reference request per owner and series can be outstanding.
-The interval controls polling, not the age of individual option quotes.
+The adapter computes the reference deadline from the exchange event time
+and the earliest trading cutoff across all selected legs. The engine
+checks it on receipt and before publishing each raw or timed slice.
+The age limit is inclusive and the trading cutoff is exclusive. A fresh
+option quote cannot extend an expired underlying reference. A missing,
+expired or future-dated refresh keeps publication paused until a valid
+response arrives. The polling interval does not change either age limit.
 Fixed strike subscriptions do not poll. The adapter does not publish Greeks.
 The manager subscribes to quotes and trading status for selected strikes.
-For the optional local delta model see below. If a valid
-reference cannot be obtained, unsubscribe the series before retrying or
-switching to fixed strikes. Select one listing per underlying position,
+For the optional local delta model see below. When the initial T-Bank
+request times out or returns no usable price, the owner keeps polling
+without subscribing to strikes. The first valid price activates the chain.
+Unsubscribing cancels polling even before that first price. A synchronous
+request rejection still requires correcting the configuration or admission
+failure and resubscribing. Select one listing per underlying position,
 for example SBER on TQBR or CNYRUB_TOM on CETS. A slice requires a
 two-sided quote from the feed. Currency and metal references require a
 price per single deliverable unit. The option contract size and spot lot

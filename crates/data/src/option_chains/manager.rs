@@ -74,6 +74,7 @@ pub struct OptionChainManager {
     timer_name: Option<Ustr>,
     reference_timer: Option<Ustr>,
     awaiting_reference: bool,
+    reference_valid_until: Option<UnixNanos>,
     trade_reference: Option<(TradeReference, TypedHandler<TradeTick>)>,
     msgbus_priority: u32,
     bootstrapped: bool,
@@ -104,7 +105,7 @@ impl OptionChainManager {
         clock: &Rc<RefCell<dyn Clock>>,
         msgbus_priority: u32,
         client: Option<&mut DataClientAdapter>,
-        initial_atm_price: Option<Price>,
+        initial_reference: Option<(Price, Option<UnixNanos>)>,
         greeks_convention: GreeksConvention,
         deferred_cmd_queue: DeferredCommandQueue,
         slot: usize,
@@ -120,7 +121,7 @@ impl OptionChainManager {
             tracker.set_forward_precision(strike.precision);
         }
 
-        if let Some(price) = initial_atm_price {
+        if let Some((price, _)) = initial_reference {
             tracker.set_initial_price(price);
             log::info!("Pre-populated ATM with reference price: {price}");
         }
@@ -147,6 +148,7 @@ impl OptionChainManager {
             timer_name: None,
             reference_timer: None,
             awaiting_reference: false,
+            reference_valid_until: initial_reference.and_then(|(_, until)| until),
             trade_reference: None,
             msgbus_priority,
             bootstrapped,
@@ -389,7 +391,7 @@ impl OptionChainManager {
         if let Some((source, _)) = &mut self.trade_reference
             && let Some(price) = source.sample(at)
         {
-            self.refresh_reference(price, at);
+            self.refresh_reference(price, at, None);
         }
     }
 
@@ -417,9 +419,16 @@ impl OptionChainManager {
         self.awaiting_reference = true;
     }
 
-    pub(crate) fn refresh_reference(&mut self, price: Price, now: UnixNanos) {
+    pub(crate) fn refresh_reference(
+        &mut self,
+        price: Price,
+        now: UnixNanos,
+        until: Option<UnixNanos>,
+    ) {
+        self.reference_valid_until = until;
         self.aggregator.atm_tracker_mut().set_initial_price(price);
         self.awaiting_reference = false;
+        self.maybe_bootstrap();
         self.maybe_rebalance(now);
     }
 
@@ -868,11 +877,15 @@ impl OptionChainManager {
             return;
         }
 
-        if self.awaiting_reference {
+        let ts_init = self.clock.borrow().timestamp_ns();
+
+        if self.awaiting_reference
+            || self
+                .reference_valid_until
+                .is_some_and(|until| ts_init > until)
+        {
             return;
         }
-
-        let ts_init = self.clock.borrow().timestamp_ns();
 
         if self
             .trade_reference
@@ -1010,6 +1023,7 @@ mod tests {
             timer_name: None,
             reference_timer: None,
             awaiting_reference: false,
+            reference_valid_until: None,
             trade_reference: None,
             msgbus_priority: 0,
             bootstrapped: true,
@@ -1096,6 +1110,7 @@ mod tests {
             timer_name: None,
             reference_timer: None,
             awaiting_reference: false,
+            reference_valid_until: None,
             trade_reference: None,
             msgbus_priority: 0,
             bootstrapped: false,
@@ -1414,6 +1429,7 @@ mod tests {
             timer_name: None,
             reference_timer: None,
             awaiting_reference: false,
+            reference_valid_until: None,
             trade_reference: None,
             msgbus_priority: 0,
             bootstrapped: true,

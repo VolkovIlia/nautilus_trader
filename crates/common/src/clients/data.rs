@@ -85,6 +85,11 @@ pub trait DataClient {
         None
     }
 
+    /// Whether dynamic option chains require an adapter-supplied reference deadline.
+    fn requires_option_chain_reference_deadline(&self) -> bool {
+        false
+    }
+
     /// Starts the data client.
     ///
     /// # Errors

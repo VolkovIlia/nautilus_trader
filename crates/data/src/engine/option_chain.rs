@@ -733,7 +733,7 @@ impl DataEngine {
             self.inflight_requests.remove(&request_id);
             let series_id = pending.command.series_id;
             log::warn!("Option-chain reference price request timed out for {series_id}");
-            self.create_option_chain_manager_with_greeks_bootstrap(pending);
+            self.bootstrap_without_reference(pending);
         }
 
         self.maintain_option_chain_reference_price_timeout();
@@ -743,7 +743,7 @@ impl DataEngine {
     fn create_option_chain_manager(
         &mut self,
         cmd: &SubscribeOptionChain,
-        initial_atm_price: Option<Price>,
+        initial_reference: Option<(Price, Option<UnixNanos>)>,
         greeks_convention: GreeksConvention,
     ) -> Option<Rc<RefCell<OptionChainManager>>> {
         let series_id = cmd.series_id;
@@ -797,7 +797,7 @@ impl DataEngine {
                 &clock,
                 priority,
                 client,
-                initial_atm_price,
+                initial_reference,
                 greeks_convention,
                 deferred_cmd_queue,
                 slot,
@@ -1180,73 +1180,108 @@ impl DataEngine {
         self.maintain_option_chain_reference_price_timeout();
         let series_id = pending.command.series_id;
 
+        let now = self.clock.borrow().timestamp_ns();
+        let bounded = self.requires_reference_deadline(&pending.command);
+        let until = if bounded { resp.valid_until() } else { None };
+        let price = resp
+            .price
+            .filter(|_| !bounded || (resp.ts_init <= now && until.is_some_and(|end| now <= end)));
+
         if pending.refresh {
             if self.option_chain_expired(series_id) {
                 self.expire_series(series_id);
-            } else if let Some(price) = resp.price
+            } else if let Some(price) = price
                 && let Some(manager) = self
                     .option_chain_managers
                     .get(&series_id)
                     .and_then(|owners| owners.get(&pending.command.owner_id()))
             {
-                let now = self.clock.borrow().timestamp_ns();
-                manager.borrow_mut().refresh_reference(price, now);
+                manager.borrow_mut().refresh_reference(price, now, until);
             }
             self.drain_deferred_commands();
             return;
         }
 
-        if let Some(price) = resp.price {
+        if let Some(price) = price {
             log::info!("Reference price for {series_id}: {price} (instant bootstrap)");
+            self.start_chain_with_reference(pending, Some((price, until)));
         } else {
-            log::info!("No reference price available for {series_id}");
+            log::info!("No valid reference price available for {series_id}");
+            self.bootstrap_without_reference(pending);
+        }
+    }
+
+    fn requires_reference_deadline(&mut self, cmd: &SubscribeOptionChain) -> bool {
+        self.get_client(cmd.client_id.as_ref(), Some(&cmd.series_id.venue))
+            .is_some_and(|client| {
+                client
+                    .get_client()
+                    .requires_option_chain_reference_deadline()
+            })
+    }
+
+    fn bootstrap_without_reference(&mut self, pending: PendingOptionChainRequest) {
+        if pending.refresh {
+            return;
         }
 
-        if resp.price.is_some() {
-            let cmd = pending.command;
-            let convention = pending.greeks_convention;
-            let Some(manager) = self.create_option_chain_manager(&cmd, resp.price, convention)
-            else {
-                return;
-            };
-
-            if self
-                .get_client(cmd.client_id.as_ref(), Some(&series_id.venue))
-                .is_some_and(|client| !client.get_client().option_chain_subscribes_greeks())
-                && let Some(bootstrapper) = self.option_chain_bootstrapper.clone()
-            {
-                let owner = cmd.owner_id();
-                let client_id = cmd.client_id;
-                let weak = Rc::downgrade(&manager);
-                let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
-                    if weak.upgrade().is_some()
-                        && let Some(engine) = bootstrapper.engine.upgrade()
-                    {
-                        engine.borrow_mut().refresh_chain_price(&cmd, convention);
-                    }
-                });
-                let result = manager.borrow_mut().start_reference_timer(
-                    DurationNanos::from_secs(15),
-                    TimeEventCallback::from(callback),
-                );
-
-                if let Err(e) = result {
-                    let mut unsubscribe = UnsubscribeOptionChain::new(
-                        series_id,
-                        UUID4::new(),
-                        self.clock.borrow().timestamp_ns(),
-                        client_id,
-                        Some(series_id.venue),
-                    );
-                    unsubscribe.correlation_id = Some(owner);
-                    self.unsubscribe_option_chain(&unsubscribe);
-                    log::error!(
-                        "Cannot schedule option chain reference refresh for {series_id}: {e}"
-                    );
-                }
-            }
+        if self.requires_reference_deadline(&pending.command) {
+            // Keep the owner and polling timer, but no active strikes until the first price.
+            self.start_chain_with_reference(pending, None);
         } else {
             self.create_option_chain_manager_with_greeks_bootstrap(pending);
+        }
+    }
+
+    fn start_chain_with_reference(
+        &mut self,
+        pending: PendingOptionChainRequest,
+        initial_reference: Option<(Price, Option<UnixNanos>)>,
+    ) {
+        let series_id = pending.command.series_id;
+        let cmd = pending.command;
+        let convention = pending.greeks_convention;
+        let Some(manager) = self.create_option_chain_manager(&cmd, initial_reference, convention)
+        else {
+            return;
+        };
+
+        if initial_reference.is_none() {
+            manager.borrow_mut().await_reference();
+        }
+
+        if self
+            .get_client(cmd.client_id.as_ref(), Some(&series_id.venue))
+            .is_some_and(|client| !client.get_client().option_chain_subscribes_greeks())
+            && let Some(bootstrapper) = self.option_chain_bootstrapper.clone()
+        {
+            let owner = cmd.owner_id();
+            let client_id = cmd.client_id;
+            let weak = Rc::downgrade(&manager);
+            let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                if weak.upgrade().is_some()
+                    && let Some(engine) = bootstrapper.engine.upgrade()
+                {
+                    engine.borrow_mut().refresh_chain_price(&cmd, convention);
+                }
+            });
+            let result = manager.borrow_mut().start_reference_timer(
+                DurationNanos::from_secs(15),
+                TimeEventCallback::from(callback),
+            );
+
+            if let Err(e) = result {
+                let mut unsubscribe = UnsubscribeOptionChain::new(
+                    series_id,
+                    UUID4::new(),
+                    self.clock.borrow().timestamp_ns(),
+                    client_id,
+                    Some(series_id.venue),
+                );
+                unsubscribe.correlation_id = Some(owner);
+                self.unsubscribe_option_chain(&unsubscribe);
+                log::error!("Cannot schedule option chain reference refresh for {series_id}: {e}");
+            }
         }
     }
 }

@@ -4343,6 +4343,184 @@ fn test_quote_only_option_chain_refreshes_without_option_ticks(
     fixture.dispose();
 }
 
+#[derive(Clone, Copy, Debug)]
+enum InitialReference {
+    Available,
+    Missing,
+    Timeout,
+    Cancel,
+}
+
+#[rstest]
+#[case::raw(None)]
+#[case::timed(Some(1_000))]
+fn test_option_chain_reference_deadline_at_publication_and_recovery(
+    #[case] interval: Option<u64>,
+    #[values(
+        InitialReference::Available,
+        InitialReference::Missing,
+        InitialReference::Timeout,
+        InitialReference::Cancel
+    )]
+    initial: InitialReference,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let series = make_series_id();
+    let client_id = ClientId::from("BOUNDED");
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    let mut client = MockDataClient::new_with_recorder(
+        Rc::clone(&fixture.clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        client_id,
+        Some(series.venue),
+        Some(Rc::clone(&recorder)),
+    );
+    client.option_chain_greeks = false;
+    client.require_reference_deadline = true;
+    let adapter =
+        DataClientAdapter::new(client_id, Some(series.venue), true, true, Box::new(client));
+    fixture.engine.borrow_mut().register_client(adapter, None);
+    let actor_id = fixture.actors[0];
+    get_actor_unchecked::<OptionChainActor>(&actor_id)
+        .subscribe_option_chain(
+            series,
+            StrikeRange::AtmRelative {
+                strikes_above: 0,
+                strikes_below: 0,
+            },
+            interval,
+            Some(client_id),
+            None,
+        )
+        .unwrap();
+
+    let now = || fixture.clock.borrow().timestamp_ns();
+    let respond = |timestamp, until: Option<UnixNanos>| {
+        let request_id = option_chain_reference_price_request_id(&recorder);
+        recorder.borrow_mut().clear();
+        let mut response = OptionChainReferencePriceResponse::new(
+            request_id,
+            client_id,
+            series,
+            Some(Price::from("50000.000")),
+            timestamp,
+            None,
+        );
+
+        if let Some(deadline) = until {
+            response = response.with_valid_until(deadline);
+        }
+        fixture
+            .engine
+            .borrow_mut()
+            .response(DataResponse::OptionChainReferencePrice(response));
+    };
+    let id = make_btc_option("50000.000", OptionKind::Call).id();
+    let quote = || {
+        fixture
+            .engine
+            .borrow_mut()
+            .process_data(Data::Quote(make_quote(id, "101", "103", now().as_u64())));
+    };
+    let count = || {
+        get_actor_unchecked::<OptionChainActor>(&actor_id)
+            .slices
+            .len()
+    };
+    let advance =
+        |seconds: u64| advance_clock_and_dispatch(&fixture.clock, seconds * 1_000_000_000);
+
+    if !matches!(initial, InitialReference::Available) {
+        let first = option_chain_reference_price_request_id(&recorder);
+        recorder.borrow_mut().clear();
+
+        if matches!(initial, InitialReference::Timeout) {
+            advance(30);
+        } else {
+            fixture
+                .engine
+                .borrow_mut()
+                .response(DataResponse::OptionChainReferencePrice(
+                    OptionChainReferencePriceResponse::new(
+                        first,
+                        client_id,
+                        series,
+                        None,
+                        now(),
+                        None,
+                    ),
+                ));
+        }
+        assert!(fixture.engine.borrow().has_option_chain_manager(&series));
+        assert!(recorder.borrow().is_empty());
+        assert_eq!(count(), 0);
+
+        if matches!(initial, InitialReference::Cancel) {
+            get_actor_unchecked::<OptionChainActor>(&actor_id)
+                .unsubscribe_option_chain(series, Some(client_id));
+            advance(30);
+            assert!(recorder.borrow().is_empty());
+            assert_eq!(fixture.clock.borrow().timer_count(), 0);
+            fixture.dispose();
+            return;
+        }
+        advance(15);
+        assert_ne!(option_chain_reference_price_request_id(&recorder), first);
+        assert_eq!(count(), 0);
+    }
+    let deadline = now().saturating_add(DurationNanos::from_secs(2));
+    respond(now(), Some(deadline));
+    quote();
+    advance(2);
+    quote();
+    let published = count();
+    assert!(published > 0);
+    assert_eq!(
+        get_actor_unchecked::<OptionChainActor>(&actor_id)
+            .slices
+            .last()
+            .unwrap()
+            .ts_init,
+        deadline
+    );
+    advance_clock_and_dispatch(&fixture.clock, 1);
+    quote();
+    advance_clock_and_dispatch(&fixture.clock, 999_999_999);
+    advance(1);
+    assert_eq!(count(), published);
+
+    // Reject a queued response expiring in transit, a missing deadline and a future timestamp.
+    advance(11);
+    let sent = now();
+    advance(1);
+    respond(sent, Some(sent));
+    quote();
+    advance(14);
+    respond(now(), None);
+    quote();
+    advance(15);
+    let future = now().saturating_add(DurationNanos::from_secs(1));
+    respond(future, Some(future));
+    quote();
+    advance(15);
+    assert_eq!(count(), published);
+    respond(
+        now(),
+        Some(now().saturating_add(DurationNanos::from_secs(1))),
+    );
+    quote();
+    advance(1);
+    let recovered = count();
+    assert!(recovered > published);
+    advance(1);
+    quote();
+    advance(1);
+    assert_eq!(count(), recovered);
+    fixture.dispose();
+}
+
 #[rstest]
 #[case::unlimited(None)]
 #[case::limited(Some(DurationNanos::from_secs(2)))]

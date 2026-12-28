@@ -103,19 +103,24 @@ impl ChainReference {
         })
     }
 
+    fn valid_until(&self, event: UnixNanos, limit: Option<NonZeroU64>) -> UnixNanos {
+        let cutoff = self.window.last_trade.min(self.window.expiry);
+        event
+            .saturating_add(DurationNanos::new(age_limit_ns(limit)))
+            .min(cutoff.saturating_sub(DurationNanos::new(1)))
+    }
+
     fn price(
         &self,
         last: MarketLastPrice,
         now: UnixNanos,
         limit: Option<NonZeroU64>,
     ) -> anyhow::Result<Price> {
-        let age_limit = age_limit_ns(limit);
         anyhow::ensure!(
             last.instrument == self.mapping.instrument
                 && last.ts_event <= last.ts_init
                 && last.ts_init <= now
-                && now.as_u64() - last.ts_event.as_u64() <= age_limit
-                && self.window.contains(now)
+                && now <= self.valid_until(last.ts_event, limit)
                 && self.window.contains(last.ts_event),
             "stale or unrelated option chain reference"
         );
@@ -162,10 +167,13 @@ impl RussianHistoryDataClient {
                     return;
                 }
                 let now = get_atomic_clock_realtime().get_time_ns();
-                let price = match result
-                    .and_then(|last| reference.price(last, now, client.max_book_age_ns))
-                {
-                    Ok(price) => Some(price),
+                let verified = match result.and_then(|last| {
+                    let until = reference.valid_until(last.ts_event, client.max_book_age_ns);
+                    reference
+                        .price(last, now, client.max_book_age_ns)
+                        .map(|price| (price, until))
+                }) {
+                    Ok(pair) => Some(pair),
                     Err(e) => {
                         log::warn!(
                             "T-Bank reference unavailable for {}: {e}",
@@ -178,10 +186,15 @@ impl RussianHistoryDataClient {
                     request.request_id,
                     client_id,
                     request.series_id,
-                    price,
+                    verified.map(|(price, _)| price),
                     now,
                     request.params,
                 );
+
+                let response = match verified {
+                    Some((_, until)) => response.with_valid_until(until),
+                    None => response,
+                };
 
                 if sender
                     .send(DataEvent::Response(
@@ -334,6 +347,10 @@ mod tests {
             ts_event: 120.into(),
             ts_init: 125.into(),
         };
+        assert_eq!(
+            reference.valid_until(last.ts_event, None),
+            UnixNanos::from(799)
+        );
         assert_eq!(reference.price(last, 799.into(), None).unwrap(), last.price);
         assert!(reference.price(last, 800.into(), None).is_err());
         let other = universe.id_by_uid("call").unwrap();
@@ -383,6 +400,14 @@ mod tests {
             reference
                 .price(last, 21.into(), NonZeroU64::new(10))
                 .is_err()
+        );
+        assert_eq!(
+            reference.valid_until(last.ts_event, NonZeroU64::new(10)),
+            UnixNanos::from(20)
+        );
+        assert_eq!(
+            reference.valid_until(last.ts_event, None),
+            UnixNanos::from(30_000_000_010_u64)
         );
         assert!(reference.price(last, 30_000_000_011.into(), None).is_err());
         assert!(reference.price(last, 19.into(), None).is_err());

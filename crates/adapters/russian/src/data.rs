@@ -838,6 +838,10 @@ impl DataClient for RussianHistoryDataClient {
         )))
     }
 
+    fn requires_option_chain_reference_deadline(&self) -> bool {
+        matches!(&self.provider, Provider::TBank(_))
+    }
+
     fn start(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
