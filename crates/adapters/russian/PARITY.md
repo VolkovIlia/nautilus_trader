@@ -5802,6 +5802,14 @@ to replace it as unfilled. This check also applies after restart. Refresh
 the broker status and reconcile the executions before retrying. An
 instrument filter can still select an unaffected listing.
 
+The journal counts each trade ID once across private updates and all
+retained REST stages for the order. The combined quantity must fit the
+broker's executed lots, even after cancellation or a sparse response.
+Equal prices and timestamps alone cannot merge different trade IDs.
+A single sandbox execution may use the order ID in Operations when its
+matched costs and execution details establish the alias. This exception
+does not apply to production.
+
 The execution client also checks live order status responses against
 private progress before publishing them. This applies to individual
 requests and paired sandbox reads. A cancellation probe can still check

@@ -15225,6 +15225,108 @@ def _partial_execution_records(path: Path, market: bool) -> tuple[str, Equity, d
     return saved, equity, order, observation
 
 
+def _private_trade_batch(order: dict, venue: str, trade_id: str) -> dict:
+    return {
+        "session": str(UUID4()),
+        "ordinal": 1,
+        "stream_id": "trades",
+        "account": "demo",
+        "venue_order_id": venue,
+        "instrument_uid": order["uid"],
+        "side": order["side"],
+        "created_at": 103,
+        "received_at": 104,
+        "trades": [
+            {
+                "trade_id": trade_id,
+                "quantity": 10,
+                "quote_nanos": order["price_nanos"],
+                "execution_at": 102,
+            },
+        ],
+    }
+
+
+@pytest.mark.parametrize("private_first", [False, True])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_offline_journal_distinguishes_partial_trade_ids(
+    tmp_path: Path,
+    private_first: bool,
+    sparse: bool,
+) -> None:
+    """
+    Distinct fills require separate lots even when prices and timestamps agree.
+    """
+    path = tmp_path / "distinct.jsonl"
+    _, _, order, partial = _partial_execution_records(path, market=False)
+    order["lots"] = 3
+    partial["lots_requested"] = 3
+    batch = _private_trade_batch(order, partial["venue_order_id"], "two")
+    facts = [{"Observe": partial}, {"PrivateTrades": batch}]
+    if private_first:
+        facts.reverse()
+
+    if sparse:
+        facts.append({"Observe": partial | {"stages": [], "observed_at": 105}})
+
+    with path.open("ab") as stream:
+        for record in [{"Submit": order}, *facts]:
+            stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+
+    before = path.read_bytes()
+    journal = TBankOrderJournal(path, "demo")
+    with pytest.raises(RuntimeError, match="distinct trades exceed observed execution"):
+        journal.read_order_status_reports(open_only=True)
+    assert path.read_bytes() == before
+
+    second = partial["stages"][0] | {"trade_id": "two"}
+    confirmed = partial | {"lots_executed": 2, "stages": [second], "observed_at": 106}
+    with path.open("ab") as stream:
+        stream.write(json.dumps({"Observe": confirmed}, separators=(",", ":")).encode() + b"\n")
+
+    (report,) = journal.read_order_status_reports(open_only=True)
+    assert report.filled_qty == Quantity.from_int(20)
+
+
+@pytest.mark.parametrize("filled", [False, True])
+@pytest.mark.parametrize("same_id", [False, True])
+def test_offline_journal_terminal_trade_identity(
+    tmp_path: Path,
+    filled: bool,
+    same_id: bool,
+) -> None:
+    """
+    Reject unrelated private executions even after the order leaves the book.
+    """
+    path = tmp_path / "terminal.jsonl"
+    _, _, order, partial = _partial_execution_records(path, market=False)
+    batch = _private_trade_batch(order, partial["venue_order_id"], "one" if same_id else "other")
+    terminal = partial | {"status": "EXECUTION_REPORT_STATUS_CANCELLED", "observed_at": 105}
+    if filled:
+        terminal["status"] = "EXECUTION_REPORT_STATUS_FILL"
+        terminal["lots_executed"] = 2
+        terminal["stages"] = [partial["stages"][0] | {"trade_id": "two"}]
+    else:
+        terminal["stages"] = []
+
+    with path.open("ab") as stream:
+        for record in [
+            {"Submit": order},
+            {"Observe": partial},
+            {"PrivateTrades": batch},
+            {"Observe": terminal},
+        ]:
+            stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+
+    journal = TBankOrderJournal(path, "demo")
+    if same_id:
+        (report,) = journal.read_order_status_reports()
+        assert report.filled_qty == Quantity.from_int(20 if filled else 10)
+    else:
+        with pytest.raises(RuntimeError, match="distinct trades exceed observed execution"):
+            journal.read_order_status_reports()
+
+
 def test_offline_journal_waits_for_status_after_private_trade(tmp_path: Path) -> None:
     """
     Refuse stale open reports until the broker confirms the privately observed fill.
@@ -15237,26 +15339,7 @@ def test_offline_journal_waits_for_status_after_private_trade(tmp_path: Path) ->
         "stages": [],
     }
 
-    batch = {
-        "session": str(UUID4()),
-        "ordinal": 1,
-        "stream_id": "trades",
-        "account": "demo",
-        "venue_order_id": partial["venue_order_id"],
-        "instrument_uid": order["uid"],
-        "side": order["side"],
-        "created_at": 103,
-        "received_at": 104,
-        "trades": [
-            {
-                "trade_id": "one",
-                "quantity": 10,
-                "quote_nanos": order["price_nanos"],
-                "execution_at": 102,
-            },
-        ],
-    }
-
+    batch = _private_trade_batch(order, partial["venue_order_id"], "one")
     with path.open("ab") as stream:
         for record in [{"Submit": order}, {"Observe": initial}, {"PrivateTrades": batch}]:
             stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")

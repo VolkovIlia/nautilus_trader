@@ -3588,22 +3588,60 @@ impl OrderJournal {
         order: &PreparedOrder,
         obs: &BrokerOrderObservation,
     ) -> anyhow::Result<()> {
-        if obs.status.is_terminal() {
-            return Ok(());
-        }
         let venue = &obs.venue_order_id;
 
-        if let Some(trades) = self.private_order_trades.get(venue) {
-            anyhow::ensure!(
-                trades.units <= order.native_units(obs.lots_executed)?,
-                "order observation lags private trades"
-            );
-        }
-
-        if let Some(state) = self.private_state(venue) {
+        if !obs.status.is_terminal()
+            && let Some(state) = self.private_state(venue)
+        {
             anyhow::ensure!(
                 !state.status.is_terminal() && state.executed <= obs.lots_executed,
                 "order observation lags private order state"
+            );
+        }
+
+        if let Some(trades) = self.private_order_trades.get(venue) {
+            let executed = order.native_units(obs.lots_executed)?;
+            anyhow::ensure!(
+                trades.units <= executed,
+                "order observation lags private trades"
+            );
+
+            // Sparse responses may omit earlier stages. Count the union of
+            // retained trade IDs, including private fills ahead of REST.
+            let entry = self
+                .entries
+                .get(&obs.request_id)
+                .context("missing working order")?;
+
+            // Only a verified sandbox allocation can bind different IDs.
+            if self.production_instrument.is_none()
+                && entry.stages.len() == 1
+                && let [key] = trades.keys.as_slice()
+                && let Some(costs) = &entry.costs
+                && self.matches_operation_trade_alias(
+                    entry,
+                    obs,
+                    costs,
+                    &self.private_trades[key].fact,
+                )
+            {
+                return Ok(());
+            }
+            let mut units = trades.units;
+
+            for stage in entry.stages.values() {
+                if self
+                    .check_order_trade(order, &stage.trade_id, venue)?
+                    .is_none()
+                {
+                    units = units
+                        .checked_add(order.native_units(stage.lots)?)
+                        .context("combined execution quantity overflow")?;
+                }
+            }
+            anyhow::ensure!(
+                units <= executed,
+                "distinct trades exceed observed execution"
             );
         }
         Ok(())
@@ -12569,6 +12607,106 @@ mod tests {
                 review.retained_private_trades.len(),
                 if trades_first { 2 } else { 1 }
             );
+        }
+    }
+
+    #[rstest::rstest]
+    fn private_trade_alias_requires_verified_sandbox_allocation(
+        #[values(false, true)] production: bool,
+    ) {
+        use nautilus_model::financial::ExactMoney;
+
+        use crate::{orders::BrokerOrderStatus, reports::AllocatedTradeCost};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alias.jsonl");
+        let order = prepared();
+        let id = order.request_id();
+        let mut journal = crate::recovery::tests::working_journal(&path, production);
+        journal.admit_submit(order.clone()).unwrap();
+        let cash = |amount_nanos| ExactMoney {
+            currency: "RUB".parse().unwrap(),
+            amount_nanos,
+        };
+        let stage = BrokerFillStage {
+            trade_id: "venue".into(),
+            lots: 2,
+            price: cash(100_250_000_000),
+            execution_at: 13.into(),
+        };
+        let commission = cash(10_000_000);
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: id,
+                venue_order_id: "venue".into(),
+                status: BrokerOrderStatus::Filled,
+                lots_requested: 2,
+                lots_executed: 2,
+                actual_commission: Some(commission),
+                stages: vec![stage.clone()],
+                observed_at: 14.into(),
+                order_date: Some(stage.execution_at),
+            })
+            .unwrap();
+        journal
+            .observe_private(PrivateTradeBatch {
+                session: UUID4::new(),
+                ordinal: 1,
+                stream_id: "trades".into(),
+                account: order.account().into(),
+                venue_order_id: "venue".into(),
+                instrument_uid: order.uid().into(),
+                side: order.side(),
+                created_at: 15.into(),
+                received_at: 16.into(),
+                trades: vec![PrivateTrade {
+                    trade_id: "private".into(),
+                    quantity: 20,
+                    quote_nanos: stage.price.amount_nanos,
+                    execution_at: stage.execution_at,
+                }],
+            })
+            .unwrap();
+        let query = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            30.into(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(journal.retained_order_status_reports(&query).is_err());
+        assert!(journal.complete_execution_prefix(id).is_err());
+        journal
+            .retain_costs(
+                id,
+                MatchedCosts {
+                    bond_cash: None,
+                    operation_id: "venue".into(),
+                    costs: vec![AllocatedTradeCost { stage, commission }],
+                },
+            )
+            .unwrap();
+        drop(journal);
+
+        let journal = OrderJournal::reopen_scoped(
+            &path,
+            order.account(),
+            production.then_some(order.instrument()),
+        )
+        .unwrap();
+
+        if production {
+            assert!(journal.retained_order_status_reports(&query).is_err());
+            assert!(journal.complete_execution_prefix(id).is_err());
+        } else {
+            assert_eq!(
+                journal.retained_order_status_reports(&query).unwrap().len(),
+                1
+            );
+            assert_eq!(journal.complete_execution_prefix(id).unwrap().len(), 1);
         }
     }
 
