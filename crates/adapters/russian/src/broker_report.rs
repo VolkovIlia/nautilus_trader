@@ -15,7 +15,10 @@
 
 //! Independent spot execution evidence from T-Bank production broker reports.
 
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    fmt::Debug,
+};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -24,7 +27,7 @@ use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::OrderSide,
     financial::TermsBook,
-    identifiers::{TradeId, VenueOrderId},
+    identifiers::{InstrumentId, TradeId, VenueOrderId},
     reports::FillReport,
     types::Currency,
 };
@@ -83,7 +86,7 @@ pub struct BrokerReportTask {
 }
 
 /// Coverage of the independently reconciled production cash history.
-#[derive(Debug, Default, Serialize)]
+#[derive(Default, Serialize)]
 pub struct BrokerReportCoverage {
     pub ready_reports: usize,
     pub pending_reports: usize,
@@ -91,6 +94,23 @@ pub struct BrokerReportCoverage {
     pub missing_trades: usize,
     pub matched_orders: usize,
     pub matched_evidence_sha256: String,
+    /// Exact broker commissions for matched trades. An absent key is unverified.
+    /// Excluded from summary serialization and logs to keep trade IDs private.
+    #[serde(skip)]
+    pub trade_commissions_rub_nanos: HashMap<(InstrumentId, TradeId), i128>,
+}
+
+impl Debug for BrokerReportCoverage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(BrokerReportCoverage))
+            .field("ready_reports", &self.ready_reports)
+            .field("pending_reports", &self.pending_reports)
+            .field("matched_trades", &self.matched_trades)
+            .field("missing_trades", &self.missing_trades)
+            .field("matched_orders", &self.matched_orders)
+            .field("matched_evidence_sha256", &self.matched_evidence_sha256)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BrokerReportCoverage {
@@ -652,6 +672,7 @@ fn verify_coverage(
         .iter()
         .map(|instrument| (instrument.manifest.mapping.instrument, instrument))
         .collect();
+    let mut commissions = HashMap::with_capacity(rows.len());
     let mut matched_orders = HashSet::new();
     let mut order_scopes = HashMap::new();
 
@@ -686,8 +707,12 @@ fn verify_coverage(
                 "broker report trade details disagree with operation"
             );
             anyhow::ensure!(
-                *order.get_or_insert(row.order_id) == row.order_id,
-                "broker report has multiple orders for an operation"
+                *order.get_or_insert(row.order_id) == row.order_id
+                    && history
+                        .orders
+                        .get(&execution.operation_id)
+                        .is_none_or(|placed| placed.venue_order_id == row.order_id),
+                "broker report order differs from reconciled order"
             );
             reconcile_bond_trade(instrument, &row, &mut remaining)?;
             let scope = (execution.instrument_id, execution.side);
@@ -698,6 +723,12 @@ fn verify_coverage(
             fee_nanos = fee_nanos
                 .checked_add(row.commission_nanos)
                 .context("broker report fee overflow")?;
+            anyhow::ensure!(
+                commissions
+                    .insert((execution.instrument_id, trade.id), row.commission_nanos)
+                    .is_none(),
+                "duplicate commission for instrument and trade"
+            );
             matched += 1;
         }
         let missing = execution.trades.len() - matched;
@@ -721,6 +752,7 @@ fn verify_coverage(
         rows.is_empty(),
         "broker report contains trades absent from the reconciled history"
     );
+    coverage.trade_commissions_rub_nanos = commissions;
     coverage.matched_orders = matched_orders.len();
     Ok(())
 }
@@ -728,6 +760,7 @@ fn verify_coverage(
 #[cfg(test)]
 mod tests {
     use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
+    use nautilus_model::enums::OrderType;
 
     use super::*;
     use crate::{
@@ -1160,7 +1193,91 @@ mod tests {
             assert!(coverage.is_complete());
             assert_eq!(coverage.matched_trades, 2);
             assert_eq!(coverage.matched_orders, 2);
+            assert_eq!(coverage.trade_commissions_rub_nanos.len(), 2);
+
+            for execution in history.executions {
+                assert_eq!(
+                    coverage.trade_commissions_rub_nanos
+                        [&(execution.instrument_id, TradeId::new("trade-1"))],
+                    execution.commission_nanos
+                );
+            }
         }
+    }
+
+    #[rstest::rstest]
+    fn report_commissions_preserve_zero_and_unequal_fees_without_guessing_missing_trades(
+        #[values(false, true)] partial: bool,
+    ) {
+        let (mut history, instrument) = report_history();
+        let execution = &mut history.executions[0];
+        let id = execution.instrument_id;
+        let mut second = execution.trades[0].clone();
+        second.id = TradeId::new("trade-2");
+        execution.trades.push(second);
+        let mut first = report_trade();
+        first["brokerCommission"] = json!({"currency":"rub","units":"0"});
+        let mut data = vec![first];
+
+        if !partial {
+            let mut last = report_trade();
+            last["tradeId"] = json!("trade-2");
+            data.insert(0, last);
+        }
+        let mut rows = ReportRows::new();
+        add_page(
+            &task(),
+            1,
+            report_page(&data),
+            &mut HashSet::new(),
+            &mut rows,
+        )
+        .unwrap();
+        let mut coverage = BrokerReportCoverage {
+            ready_reports: 1,
+            ..Default::default()
+        };
+        verify_coverage(&history, &[instrument], &mut rows, &mut coverage).unwrap();
+        let fees = &coverage.trade_commissions_rub_nanos;
+        assert_eq!(fees.len(), coverage.matched_trades);
+        assert_eq!(fees[&(id, TradeId::new("trade-1"))], 0);
+        assert_eq!(
+            fees.get(&(id, TradeId::new("trade-2"))).copied(),
+            (!partial).then_some(2_500_000_000)
+        );
+        assert_eq!(coverage.is_complete(), !partial);
+        assert!(!format!("{coverage:?}").contains("trade-1"));
+        assert!(
+            !serde_json::to_string(&coverage)
+                .unwrap()
+                .contains("trade-1")
+        );
+    }
+
+    #[rstest::rstest]
+    fn report_commissions_require_the_independently_confirmed_order() {
+        let (mut history, instrument) = report_history();
+        history.orders.insert(
+            "operation-1".into(),
+            crate::history_recovery::HistoricalSpotOrder {
+                venue_order_id: VenueOrderId::new("another"),
+                request_id: "request".into(),
+                order_type: OrderType::Limit,
+                placed_at: history.opened_at,
+            },
+        );
+        let mut rows = ReportRows::new();
+        add_page(
+            &task(),
+            1,
+            report_page(&[report_trade()]),
+            &mut HashSet::new(),
+            &mut rows,
+        )
+        .unwrap();
+        let mut coverage = BrokerReportCoverage::default();
+        assert!(verify_coverage(&history, &[instrument], &mut rows, &mut coverage).is_err());
+        assert!(coverage.trade_commissions_rub_nanos.is_empty());
     }
 
     #[rstest::rstest]

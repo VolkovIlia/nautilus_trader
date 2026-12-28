@@ -516,6 +516,24 @@ if not coverage.is_complete:
     print(coverage.pending_reports, coverage.missing_trades)
 ```
 
+Both Rust and Python expose `coverage.trade_commissions_rub_nanos`.
+The key is a pair of native `InstrumentId` and `TradeId` values because
+two instruments can share a trade number. Each amount comes from a matched
+broker report row, in billionths of a ruble. A missing key means the report
+has not verified that trade. A zero value confirms a zero commission.
+
+```python
+fees = coverage.trade_commissions_rub_nanos
+fee_nanos = fees.get((fill.instrument_id, fill.trade_id))
+if fee_nanos is None:
+    raise ValueError("Missing broker report commission for this fill")
+```
+
+The Python property returns a copy. Summary JSON and debug output exclude
+these trade identifiers. The audit never rewrites retained fill fees.
+Use `audit_retained_broker_reports` to check the journal against individual
+commissions even when their sum agrees with the operation.
+
 In Rust use `TBankInstrumentUniverse::audit_production_broker_reports` with
 the same client and saved `BrokerReportTask` values. Both APIs check all
 task scopes before loading the account. A completed report must agree with

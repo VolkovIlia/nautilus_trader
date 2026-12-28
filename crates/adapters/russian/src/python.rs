@@ -26,7 +26,7 @@ use nautilus_model::{
     financial::{DatedTerms, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
-        TraderId, Venue, VenueOrderId,
+        TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
@@ -5076,6 +5076,13 @@ impl PyTBankBrokerReportCoverage {
     #[getter]
     fn matched_orders(&self) -> usize {
         self.inner.matched_orders
+    }
+
+    /// Exact commissions for matched trades keyed by instrument and trade ID.
+    /// Missing keys have no verified report amount. Zero is an explicit amount.
+    #[getter]
+    fn trade_commissions_rub_nanos(&self) -> HashMap<(InstrumentId, TradeId), i128> {
+        self.inner.trade_commissions_rub_nanos.clone()
     }
 
     #[getter]

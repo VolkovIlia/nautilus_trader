@@ -316,6 +316,10 @@ class TBankBrokerReportCoverage:
     @property
     def matched_orders(self) -> int: ...
     @property
+    def trade_commissions_rub_nanos(
+        self,
+    ) -> dict[tuple[model.InstrumentId, model.TradeId], int]: ...
+    @property
     def matched_evidence_sha256(self) -> str: ...
 
 @typing.final
