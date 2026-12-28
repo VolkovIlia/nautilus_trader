@@ -762,8 +762,29 @@ async fn decode_last_prices(
     value: Value,
     mappings: &[MarketMapping],
 ) -> anyhow::Result<Vec<MarketLastPrice>> {
+    decode_last_snapshot(value, mappings, false)
+        .await?
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .context("last price unavailable")
+}
+
+async fn decode_last_snapshot(
+    value: Value,
+    mappings: &[MarketMapping],
+    allow_unpriced: bool,
+) -> anyhow::Result<Vec<Option<MarketLastPrice>>> {
     let wire: LastPrices = serde_json::from_value(value)?;
     let prices = decode_snapshot_rows(mappings, wire.last_prices, |mapping, row| {
+        // A missing exchange observation has its own broker source tag.
+        // Never reinterpret a dealer price or a malformed exchange row as absent.
+        if allow_unpriced
+            && row["lastPriceType"] == "LAST_PRICE_UNSPECIFIED"
+            && row.get("price").is_none()
+            && row.get("time").is_none()
+        {
+            return Ok(None);
+        }
         anyhow::ensure!(!row["price"].is_null(), "missing exchange price");
         let row: WireLastPrice = serde_json::from_value(row).context("invalid last price")?;
         anyhow::ensure!(
@@ -771,23 +792,24 @@ async fn decode_last_prices(
             "last price source is not exchange"
         );
         let price = mapping.price(&row.price)?;
+        anyhow::ensure!(!price.is_zero(), "zero exchange last price");
         let ts_event = try_datetime_to_unix_nanos(row.time)?;
         anyhow::ensure!(ts_event.as_u64() > 0, "invalid exchange timestamp");
-        Ok((mapping.instrument, price, ts_event))
+        Ok(Some((mapping.instrument, price, ts_event)))
     })?;
-    let latest = prices
-        .iter()
-        .map(|(_, _, at)| *at)
-        .max()
-        .context("last price unavailable")?;
+    let Some(latest) = prices.iter().flatten().map(|(_, _, at)| *at).max() else {
+        return Ok(vec![None; mappings.len()]);
+    };
     let ts_init = crate::common::receipt_time(latest).await?;
     Ok(prices
         .into_iter()
-        .map(|(instrument, price, ts_event)| MarketLastPrice {
-            instrument,
-            price,
-            ts_event,
-            ts_init,
+        .map(|row| {
+            row.map(|(instrument, price, ts_event)| MarketLastPrice {
+                instrument,
+                price,
+                ts_event,
+                ts_init,
+            })
         })
         .collect())
 }
@@ -1067,16 +1089,32 @@ impl TBankClient {
         &self,
         mappings: &[MarketMapping],
     ) -> anyhow::Result<Vec<MarketLastPrice>> {
+        decode_last_prices(self.last_price_response(mappings).await?, mappings).await
+    }
+
+    /// Return exchange observations in request order with one receipt time.
+    /// A matched UID with unspecified source and neither price nor time yields
+    /// `None`. This read does not infer a trade or determine freshness.
+    ///
+    /// # Errors
+    /// Returns an error if membership is ambiguous, a price lacks a confirmed
+    /// exchange source, or a reported time or price is invalid.
+    pub async fn last_price_snapshot(
+        &self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<Vec<Option<MarketLastPrice>>> {
+        decode_last_snapshot(self.last_price_response(mappings).await?, mappings, true).await
+    }
+
+    async fn last_price_response(&self, mappings: &[MarketMapping]) -> anyhow::Result<Value> {
         validate_snapshot_batch(mappings)?;
         let ids: Vec<_> = mappings.iter().map(|m| m.uid.as_str()).collect();
-        let value = self
-            .post(
-                "MarketDataService",
-                "GetLastPrices",
-                json!({"instrumentId": ids, "lastPriceType":"LAST_PRICE_EXCHANGE"}),
-            )
-            .await?;
-        decode_last_prices(value, mappings).await
+        self.post(
+            "MarketDataService",
+            "GetLastPrices",
+            json!({"instrumentId": ids, "lastPriceType":"LAST_PRICE_EXCHANGE"}),
+        )
+        .await
     }
 
     /// Read anonymous exchange trades in a bounded recent interval.
@@ -1490,6 +1528,82 @@ pub(crate) mod tests {
             let mut bad = raw.clone();
             *bad.pointer_mut(path).unwrap() = value;
             assert!(decode_last_prices(bad, &mappings).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn last_price_snapshot_distinguishes_unavailable_from_unverified() {
+        let mappings = [
+            mapping(),
+            MarketMapping {
+                instrument: "SR220CM7-SPBOPT.MOEX".parse().unwrap(),
+                uid: "option".into(),
+                ..mapping()
+            },
+            MarketMapping {
+                instrument: "SRH7-SPBFUT.MOEX".parse().unwrap(),
+                uid: "future".into(),
+                ..mapping()
+            },
+        ];
+        let missing = json!({"instrumentUid":"option","lastPriceType":"LAST_PRICE_UNSPECIFIED"});
+        let first = json!({"instrumentUid":"verified-uid","price":{"units":"100","nano":250_000_000},"time":"2025-02-03T07:00:00Z","lastPriceType":"LAST_PRICE_EXCHANGE"});
+        let last = json!({"instrumentUid":"future","price":{"units":"200"},"time":"2025-02-03T07:00:01Z","lastPriceType":"LAST_PRICE_EXCHANGE"});
+        let raw = json!({"lastPrices":[last,first,missing]});
+        let rows = decode_last_snapshot(raw.clone(), &mappings, true)
+            .await
+            .unwrap();
+        let [Some(a), None, Some(b)] = rows.as_slice() else {
+            panic!("expected an unpriced option in request order");
+        };
+        assert_eq!(a.instrument, mappings[0].instrument);
+        assert_eq!(a.price, Price::from("100.25"));
+        assert_eq!(b.instrument, mappings[2].instrument);
+        assert_eq!(b.price, Price::from("200.00"));
+        assert!(a.ts_event < b.ts_event && b.ts_event <= b.ts_init);
+        assert_eq!(a.ts_init, b.ts_init);
+        let error = decode_last_prices(raw, &mappings).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid snapshot for SR220CM7-SPBOPT.MOEX: missing exchange price"
+        );
+        let empty = json!({"lastPrices":[missing]});
+        assert_eq!(
+            decode_last_snapshot(empty.clone(), &mappings[1..2], true)
+                .await
+                .unwrap(),
+            vec![None]
+        );
+        assert!(decode_last(empty, &mappings[1]).await.is_err());
+
+        for bad in [
+            json!({"instrumentUid":"option"}),
+            json!({"instrumentUid":"option","lastPriceType":"LAST_PRICE_EXCHANGE"}),
+            json!({"instrumentUid":"option","lastPriceType":"LAST_PRICE_DEALER"}),
+            json!({"instrumentUid":"option","lastPriceType":"LAST_PRICE_UNSPECIFIED","price":null}),
+            json!({"instrumentUid":"option","lastPriceType":"LAST_PRICE_UNSPECIFIED","time":null}),
+            json!({"instrumentUid":"option","lastPriceType":"LAST_PRICE_UNSPECIFIED","price":{"units":"1"},"time":"2025-02-03T07:00:00Z"}),
+            json!({"instrumentUid":"option","lastPriceType":"LAST_PRICE_EXCHANGE","price":{"units":"0"},"time":"2025-02-03T07:00:00Z"}),
+            json!({"instrumentUid":"option","lastPriceType":"LAST_PRICE_DEALER","price":{"units":"1"},"time":"2025-02-03T07:00:00Z"}),
+        ] {
+            let raw = json!({"lastPrices":[first,bad,last]});
+            assert!(
+                decode_last_snapshot(raw, &mappings, true).await.is_err(),
+                "{bad}"
+            );
+        }
+
+        for rows in [
+            json!([first, last]),
+            json!([first, missing, last, missing]),
+            json!([first,missing,last,{"instrumentUid":"unknown"}]),
+        ] {
+            assert!(
+                decode_last_snapshot(json!({"lastPrices":rows}), &mappings, true)
+                    .await
+                    .is_err(),
+                "{rows}"
+            );
         }
     }
 

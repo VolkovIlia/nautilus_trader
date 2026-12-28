@@ -5919,6 +5919,24 @@ def test_session_closes_require_distinct_mapped_instruments_before_network_acces
         client.session_closes(provider, [instrument, InstrumentId.from_str("OTHER.MOEX")])
 
 
+def test_last_price_snapshot_requires_verified_instruments_before_io() -> None:
+    """
+    Reject ambiguous exchange price requests before contacting the broker.
+    """
+    provider = _dated_share_provider(1_800_000_000_000_000_000)
+    client = TBankHistoryClient("sandbox", "test-token")
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+
+    with pytest.raises(ValueError, match="1 to 16"):
+        client.last_price_snapshot(provider, [])
+    with pytest.raises(ValueError, match="1 to 16"):
+        client.last_price_snapshot(provider, [instrument] * 17)
+    with pytest.raises(ValueError, match="duplicate"):
+        client.last_price_snapshot(provider, [instrument, instrument])
+    with pytest.raises(ValueError, match="unmapped"):
+        client.last_price_snapshot(provider, [instrument, InstrumentId.from_str("OTHER.MOEX")])
+
+
 def test_session_close_snapshot_requires_distinct_verified_ids_before_io() -> None:
     """
     Reject ambiguous selections even when a close can be unavailable.

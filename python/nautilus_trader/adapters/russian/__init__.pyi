@@ -777,6 +777,9 @@ class TBankHistoryClient:
     def last_prices(
         self, instruments: typing.Sequence[tuple[RussianBarMapping, str]]
     ) -> typing.Awaitable[list[tuple[model.Price, int, int]]]: ...
+    def last_price_snapshot(
+        self, provider: TBankInstrumentProvider, instrument_ids: typing.Sequence[model.InstrumentId]
+    ) -> typing.Awaitable[list[tuple[model.Price, int, int] | None]]: ...
     def trading_schedule(
         self, exchange: str, start: datetime.datetime, end: datetime.datetime
     ) -> typing.Awaitable[tuple[str, int, list[tuple[str, bool, list[tuple[str, str, str]]]]]]: ...

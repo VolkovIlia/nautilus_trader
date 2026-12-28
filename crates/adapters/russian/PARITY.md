@@ -944,9 +944,20 @@ Use `TBankClient::last_prices(&mappings).await?` or
 `await client.last_prices([(mapping, uid), (other_mapping, other_uid)])`
 for exchange prices with the same selection and ordering rules. Each
 Python result contains the price, event time and receipt time in UTC
-nanoseconds. Grouped index subscriptions also use this operation for
-initial and periodic reconciliation. A missing or non-exchange price
-invalidates the batch and the subscription retries each UID separately.
+nanoseconds. This method requires an exchange observation for every UID.
+
+For a selection from the native instrument provider, use
+`await client.last_price_snapshot(provider, instrument_ids)` in Python or
+`TBankClient::last_price_snapshot(&mappings).await?` in Rust. Each result
+is a price with its two timestamps or `None` in the requested position.
+Only a matching UID with `LAST_PRICE_UNSPECIFIED` and both price and time
+absent qualifies for `None`. Explicit nulls, zero prices, missing rows,
+unverified sources and incomplete observations invalidate the group.
+Check event age before valuation. This read does not create trades.
+
+Index subscriptions use the same rule for initial and periodic reconciliation.
+A valid row without a price leaves the previous observation unchanged.
+The subscription retries individual UIDs when the response is invalid.
 For both statuses and prices, missing rows and invalid payloads identify
 the affected instruments in request order. An unknown or duplicate UID
 invalidates the response before any payload is used.

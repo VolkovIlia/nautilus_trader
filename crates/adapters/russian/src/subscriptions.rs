@@ -1168,10 +1168,10 @@ async fn refresh_snapshots(
                         })
                         .collect::<Vec<_>>()
                 }),
-                Kind::Index => client.last_prices(&active).await.map(|prices| {
+                Kind::Index => client.last_price_snapshot(&active).await.map(|prices| {
                     prices
                         .into_iter()
-                        .map(|price| Some(Observation::Index(price)))
+                        .map(|price| price.map(Observation::Index))
                         .collect()
                 }),
                 Kind::Close => client.session_close_snapshot(&active).await.map(|closes| {

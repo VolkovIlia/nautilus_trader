@@ -370,8 +370,11 @@ impl Observation {
         }
 
         if kind == Kind::Index {
-            return match client.last_price(mapping).await {
-                Ok(value) => Some(Self::Index(value)),
+            return match client
+                .last_price_snapshot(std::slice::from_ref(mapping))
+                .await
+            {
+                Ok(mut rows) => rows.pop().flatten().map(Self::Index),
                 Err(e) => {
                     log::warn!("T-Bank index unavailable for {}: {e:#}", mapping.instrument);
                     None

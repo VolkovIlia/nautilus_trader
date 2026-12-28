@@ -1496,7 +1496,7 @@ impl PyTBankTradingStatus {
     }
 }
 
-fn close_mappings(
+fn provider_snapshot_mappings(
     provider: &PyTBankInstrumentProvider,
     instrument_ids: Vec<InstrumentId>,
 ) -> PyResult<Vec<MarketMapping>> {
@@ -2526,7 +2526,7 @@ impl PyTBankHistoryClient {
         provider: &PyTBankInstrumentProvider,
         instrument_ids: Vec<InstrumentId>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mappings = close_mappings(provider, instrument_ids)?;
+        let mappings = provider_snapshot_mappings(provider, instrument_ids)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
@@ -2545,7 +2545,7 @@ impl PyTBankHistoryClient {
         provider: &PyTBankInstrumentProvider,
         instrument_ids: Vec<InstrumentId>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mappings = close_mappings(provider, instrument_ids)?;
+        let mappings = provider_snapshot_mappings(provider, instrument_ids)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
@@ -2992,6 +2992,32 @@ impl PyTBankHistoryClient {
             Ok(quotes
                 .into_iter()
                 .map(|quote| (quote.price, quote.ts_event.as_u64(), quote.ts_init.as_u64()))
+                .collect::<Vec<_>>())
+        })
+    }
+
+    /// Return exchange prices and UTC event and receipt nanoseconds in request order.
+    /// A verified UID without a published price or time and with unspecified source
+    /// yields None. No price from another source is substituted.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[tuple[nautilus_trader.model.Price, int, int] | None]]", imports = ("typing", "nautilus_trader.model")))]
+    fn last_price_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_ids: Vec<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = provider_snapshot_mappings(provider, instrument_ids)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let quotes = client
+                .last_price_snapshot(&mappings)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(quotes
+                .into_iter()
+                .map(|row| {
+                    row.map(|quote| (quote.price, quote.ts_event.as_u64(), quote.ts_init.as_u64()))
+                })
                 .collect::<Vec<_>>())
         })
     }
