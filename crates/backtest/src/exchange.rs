@@ -726,11 +726,18 @@ impl SimulatedExchange {
                     .all(|module| module.mixed_order_instruments().is_none()),
             "dedicated financial replay requires fixed native instrument definitions"
         );
-        anyhow::ensure!(
-            instrument.instrument_class() != InstrumentClass::Bond,
-            "bond instrument update requires dated settlement integration"
-        );
         let instrument_id = instrument.id();
+        if instrument.instrument_class() == InstrumentClass::Bond
+            || self.is_observation_bond(&instrument_id)
+        {
+            // A catalog can replay the definition already loaded at startup.
+            // Only an identical observation is safe without settlement handling.
+            anyhow::ensure!(
+                self.is_instrument_registered(instrument)?,
+                "bond instrument update requires dated settlement integration"
+            );
+            return Ok(());
+        }
         self.validate_option_variation_instrument(instrument)?;
 
         if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
@@ -4279,6 +4286,43 @@ mod tests {
             exchange.cache.borrow().order(&ids[0]).unwrap().quantity(),
             Quantity::from("3")
         );
+    }
+
+    #[rstest]
+    fn test_replay_bond_requires_exact_registered_definition() {
+        let mut exchange = setup_exchange(Dispatch::Queued);
+        let definition = |tick: &str, available: u64| {
+            InstrumentAny::Bond(
+                serde_json::from_value(serde_json::json!({
+                    "id":"TEST.SIM","raw_symbol":"TEST","currency":"USD",
+                    "lot_size":"1","price_increment":tick,"activation_at":1,
+                    "maturity_at":100,"effective_at":2,"available_at":available
+                }))
+                .unwrap(),
+            )
+        };
+        let original = definition("0.01", 3);
+        let id = original.id();
+        assert!(exchange.update_instrument(&original).is_err());
+        exchange.add_instrument(original.clone()).unwrap();
+        exchange.update_instrument(&definition("0.01", 3)).unwrap();
+        for changed in [
+            definition("0.02", 3),
+            definition("0.010", 3),
+            definition("0.01", 4),
+        ] {
+            assert!(exchange.update_instrument(&changed).is_err());
+        }
+
+        let mut option = option_contract_appl();
+        option.id = id;
+        assert!(
+            exchange
+                .update_instrument(&InstrumentAny::OptionContract(option))
+                .is_err()
+        );
+        assert!(exchange.is_instrument_registered(&original).unwrap());
+        assert!(exchange.get_matching_engine(&id).is_none());
     }
 
     #[rstest]

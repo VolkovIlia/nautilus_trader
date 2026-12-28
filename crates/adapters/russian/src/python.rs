@@ -31,7 +31,7 @@ use nautilus_model::{
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
-    types::{AccountBalance, Money, Price},
+    types::{AccountBalance, Currency, Money, Price},
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*, types::PyBytes};
@@ -1314,6 +1314,38 @@ impl PyTBankStructuredNotePrice {
     #[getter]
     fn received_at_ns(&self) -> u64 {
         self.inner.received_at().as_u64()
+    }
+
+    /// Return the currency and exact value in nanounits for signed individual notes.
+    /// Prices require independent dated quotation terms. Accrued interest is excluded.
+    fn valuation_nanos(
+        &self,
+        terms_json: &str,
+        quantity: Decimal,
+        at_ns: u64,
+        max_age_ns: u64,
+    ) -> PyResult<(Currency, i128)> {
+        let book = TermsBook::new(parse_terms(terms_json)?).map_err(to_pyvalue_err)?;
+        let value = self
+            .inner
+            .valuation(&book, quantity, at_ns.into(), max_age_ns)
+            .map_err(to_pyvalue_err)?;
+        Ok((value.currency, value.amount_nanos))
+    }
+
+    /// Verify a separately published clean-percent debt quote and return a native bond.
+    fn bond_mark(
+        &self,
+        terms_json: &str,
+        quote_json: &str,
+        at_ns: u64,
+        max_age_ns: u64,
+    ) -> PyResult<Bond> {
+        let book = TermsBook::new(parse_terms(terms_json)?).map_err(to_pyvalue_err)?;
+        let quote = serde_json::from_str(quote_json).map_err(to_pyvalue_err)?;
+        self.inner
+            .bond_mark(&book, &quote, at_ns.into(), max_age_ns)
+            .map_err(to_pyvalue_err)
     }
 
     /// Return the verified exchange price, event time and receipt time.

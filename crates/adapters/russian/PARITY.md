@@ -756,6 +756,24 @@ maturity. Age runs from the original event. The local identifier
 `<uid>.TBANK_NOTE` keeps these data separate from MOEX. No quotation is
 automatically posted to the portfolio or converted to a cash valuation.
 
+Use `row.valuation_nanos(terms_json, quantity, at_ns, max_age_ns)` or Rust
+`StructuredNotePrice::valuation` for the currency and exact value of a signed
+number of individual notes. Supply independently authenticated dated terms
+for the UID-based instrument. A currency-per-unit quotation values each note
+directly. A clean percentage requires the same positive nominal and currency
+as the listing. The version visible at the price event must still cover every
+instant through the decision, including any intervening revisions known then.
+The valuation excludes accrued interest, conditional income, fees and FX.
+
+Only for a confirmed clean-percent debt issue, use
+`row.bond_mark(terms_json, quote_json, at_ns, max_age_ns)` or Rust
+`StructuredNotePrice::bond_mark` with an independently authenticated
+`PublishedBondQuote` for the decision time. Its clean price must equal the
+observed price, with matching terms through settlement. The resulting native
+`Bond` supports standard observation and exact consideration with the supplied
+accrual. This does not infer a redemption amount, model contingent cash flows
+or authorize trading. Do not select a quotation basis from the price level.
+
 For full broker reference data use Rust `TBankClient::instrument_catalog` or
 Python `json.loads(await client.instrument_catalog_json("StructuredNotes"))`.
 These return the broker response including rows outside MOEX. The same

@@ -5681,9 +5681,11 @@ def test_bond_observation_rejects_non_session_and_future_closes(
 
 
 @pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("replay_definition", [False, True])
 def test_bond_observation_node_keeps_status_close_and_denies_routeless_order(
     tmp_path: Path,
     chunk_size: int | None,
+    replay_definition: bool,
 ) -> None:
     """
     Observe a bond through the native cache without enabling generic execution.
@@ -5731,6 +5733,10 @@ def test_bond_observation_node_keeps_status_close_and_denies_routeless_order(
                 (self.cache.instrument_close(event.instrument_id), self.clock.timestamp_ns()),
             )
 
+    streams = [NautilusDataType.InstrumentStatus, NautilusDataType.InstrumentClose]
+    if replay_definition:
+        streams.insert(0, NautilusDataType.Instrument)
+
     config = BacktestRunConfig(
         venues=[
             BacktestVenueConfig(
@@ -5747,7 +5753,7 @@ def test_bond_observation_node_keeps_status_close_and_denies_routeless_order(
                 catalog=DataCatalogConfig(path=str(tmp_path)),
                 instrument_id=item.id,
             )
-            for kind in (NautilusDataType.InstrumentStatus, NautilusDataType.InstrumentClose)
+            for kind in streams
         ],
         engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
         chunk_size=chunk_size,
@@ -12849,6 +12855,104 @@ async def test_structured_note_prices_reject_bad_selections_before_io() -> None:
         await history.structured_note_prices([], "close")
     with pytest.raises(RuntimeError, match="duplicate structured note"):
         await history.structured_note_prices([note, note], "last")
+
+
+def test_structured_note_valuation_reaches_native_bond_and_portfolio() -> None:
+    """
+    Verify debt terms and accrual before creating a native bond.
+    """
+    issue = _structured_note_issue() | {
+        "isin": "XS1234567890",
+        "nominal": {"currency": "rub", "units": "1000"},
+        "minPriceIncrement": {"nano": 10_000_000},
+    }
+    (note,) = TBankStructuredNote.from_catalog_json(json.dumps({"instruments": [issue]}))
+    event = note.placement_ns
+    assert event is not None
+    at = event + 5
+
+    row = {
+        "instrumentUid": note.uid,
+        "ticker": note.ticker,
+        "classCode": note.class_code,
+        "figi": note.figi,
+        "price": {"units": "95", "nano": 10_000_000},
+        "time": issue["placementDate"],
+    }
+
+    (snapshot,) = TBankStructuredNotePrice.from_response_json(
+        [note],
+        "close",
+        json.dumps({"closePrices": [row]}),
+        at,
+    )
+
+    terms = {
+        "id": "debt",
+        "instrument": str(note.instrument_id),
+        "effective_from": event,
+        "effective_to": note.maturity_ns,
+        "available_at": event,
+        "source_sha256": "a" * 64,
+        "money": {
+            "currency": "RUB",
+            "lot_size": "1",
+            "quantity_increment": "1",
+            "price_increment": "0.01",
+            "margin": {},
+            "quotation": {"CleanPercent": {"nominal": "1000", "nominal_currency": "RUB"}},
+        },
+    }
+
+    quote = {
+        "instrument": str(note.instrument_id),
+        "terms_id": "debt",
+        "trade_at": at,
+        "settlement_at": at + 1,
+        "available_at": at,
+        "accrual_source_sha256": "b" * 64,
+        "clean_percent": "95.01",
+        "accrued_per_bond": "0.25",
+    }
+
+    book = json.dumps([terms])
+    currency, clean = snapshot.valuation_nanos(book, Decimal(2), at, 5)
+    assert str(currency) == "RUB"
+    assert clean == 1_900_200_000_000
+    item = snapshot.bond_mark(book, json.dumps(quote), at, 5)
+    assert item.id == note.instrument_id
+    assert item.consideration_nanos(book, json.dumps(quote), Decimal(2)) == (
+        clean,
+        500_000_000,
+        1_900_700_000_000,
+    )
+    with pytest.raises(ValueError, match="settlement quote mismatch"):
+        snapshot.bond_mark(book, json.dumps(quote | {"clean_percent": "98"}), at, 5)
+    with pytest.raises(ValueError, match="nominal mismatch"):
+        snapshot.valuation_nanos(book.replace('"1000"', '"999"'), Decimal(2), at, 5)
+    with pytest.raises(ValueError, match="missing published terms"):
+        snapshot.valuation_nanos("[]", Decimal(2), at, 5)
+
+    seen = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(item.id)
+
+        def on_quote(self, _event: QuoteTick) -> None:
+            seen.append(self.portfolio.bond_clean_price(item.id, PriceType.BID, 5))
+
+    bid = Price.from_str("95.01")
+    size = Quantity.from_int(1)
+    tick = QuoteTick(item.id, bid, Price.from_str("95.02"), size, size, at + 1, at + 2)
+    engine = _bond_observation_engine(item)
+    try:
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data([tick])
+        engine.run()
+        assert seen == [bid]
+    finally:
+        engine.dispose()
 
 
 def test_dfa_catalog_replay_and_data_config() -> None:

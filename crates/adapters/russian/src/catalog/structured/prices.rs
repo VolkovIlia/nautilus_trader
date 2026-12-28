@@ -7,7 +7,14 @@ use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    data::InstrumentClose, enums::InstrumentCloseType, identifiers::InstrumentId, types::Price,
+    data::InstrumentClose,
+    enums::InstrumentCloseType,
+    financial::{
+        DatedTerms, ExactMoney, PublishedBondQuote, QuantityUnit, QuoteConvention, TermsBook,
+    },
+    identifiers::{InstrumentId, Symbol},
+    instruments::Bond,
+    types::Price,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -237,6 +244,122 @@ impl StructuredNotePrice {
         let price = Price::from_decimal_dp(value, u8::try_from(tick.normalize().scale())?)?;
         anyhow::ensure!(price.as_decimal() == value, "inexact structured note price");
         Ok((price, event))
+    }
+
+    fn valuation_terms<'a>(
+        &self,
+        book: &'a TermsBook,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(Decimal, UnixNanos, &'a DatedTerms)> {
+        let (price, event) = self.checked(at, max_age_ns)?;
+        let terms = book.resolve(self.instrument_id, event, event)?;
+        let end = at
+            .as_u64()
+            .checked_add(1)
+            .context("invalid note valuation time")?;
+        let visible = book.require_coverage(self.instrument_id, event, end.into(), at)?;
+        anyhow::ensure!(
+            visible.len() == 1 && visible[0].id == terms.id,
+            "structured note terms changed after observation"
+        );
+        let money = terms.money;
+        anyhow::ensure!(
+            money.currency.code.as_str() == self.note.currency
+                && money.lot_size == Decimal::from(self.note.lot_size)
+                && money.quantity_increment == Decimal::ONE
+                && Some(money.price_increment) == self.note.price_increment,
+            "structured note terms disagree with listing"
+        );
+
+        match money.quotation {
+            QuoteConvention::CurrencyPerUnit => {}
+            QuoteConvention::CleanPercent {
+                nominal,
+                nominal_currency,
+                nominal_fx,
+            } => {
+                anyhow::ensure!(
+                    Some(nominal) == self.note.nominal
+                        && nominal > Decimal::ZERO
+                        && nominal_currency == money.currency
+                        && nominal_fx.is_none(),
+                    "structured note nominal mismatch"
+                );
+            }
+            _ => anyhow::bail!("unsupported structured note quotation"),
+        }
+        Ok((price.as_decimal(), event, terms))
+    }
+
+    /// Value a signed number of individual notes using independently published
+    /// quotation terms. Excludes accrual, conditional payouts, fees and FX.
+    ///
+    /// # Errors
+    /// Returns an error if price or terms are unavailable, inconsistent, stale
+    /// or cannot be converted to exact currency nanounits.
+    pub fn valuation(
+        &self,
+        book: &TermsBook,
+        quantity: Decimal,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<ExactMoney> {
+        let (price, _, terms) = self.valuation_terms(book, at, max_age_ns)?;
+        terms
+            .money
+            .consideration(price, quantity, QuantityUnit::Native)
+    }
+
+    /// Bind a clean-percent debt issue to a native bond and a separately
+    /// authenticated accrual quote for the same valuation time. This does
+    /// not model conditional payments or confer execution permission.
+    ///
+    /// # Errors
+    /// Returns an error if the quote conflicts with the observed price, terms
+    /// change before settlement or the native bond rejects the evidence.
+    pub fn bond_mark(
+        &self,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Bond> {
+        let (price, event, terms) = self.valuation_terms(book, at, max_age_ns)?;
+        anyhow::ensure!(
+            quote.instrument == self.instrument_id
+                && quote.trade_at == at
+                && quote.clean_percent == price
+                && quote.terms_id == terms.id
+                && quote.settlement_at >= at
+                && quote.settlement_at < self.note.maturity_ns,
+            "structured note settlement quote mismatch"
+        );
+
+        if quote.settlement_at > at {
+            let end = UnixNanos::from(quote.settlement_at.as_u64() + 1);
+            anyhow::ensure!(
+                book.require_coverage(self.instrument_id, at, end, at)?
+                    .len()
+                    == 1,
+                "structured note terms changed before settlement"
+            );
+        }
+        let bond = Bond::new(
+            self.instrument_id,
+            Symbol::new_checked(&self.note.ticker)?,
+            self.note
+                .placement_ns
+                .context("unknown structured note placement")?,
+            self.note.maturity_ns,
+            event,
+            at,
+            u8::try_from(terms.money.price_increment.normalize().scale())?,
+            book,
+        )?
+        .with_isin(&self.note.isin)?;
+        bond.consideration(book, quote, bond.lot_size(), QuantityUnit::Native)?;
+        Ok(bond)
     }
 
     /// Convert a fresh exchange observation to a native last price.

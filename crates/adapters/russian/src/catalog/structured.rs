@@ -276,6 +276,14 @@ impl TBankClient {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::{
+        financial::{
+            DatedTerms, MarginRates, MoneyTerms, PublishedBondQuote, QuantityUnit, QuoteConvention,
+            TermsBook,
+        },
+        types::Currency,
+    };
+
     use super::*;
 
     fn note() -> Value {
@@ -451,5 +459,151 @@ mod tests {
         .unwrap();
         assert_eq!(rows[0].reported_price(), Some(Decimal::new(101_005, 3)));
         assert!(rows[0].last_price(20.into(), 10).is_err());
+    }
+    fn valuation_case() -> (StructuredNotePrice, DatedTerms, PublishedBondQuote) {
+        let mut note = price_note();
+        note.nominal = Some(Decimal::from(1000));
+        note.isin = "XS1234567890".into();
+        let id = note.instrument_id().unwrap();
+        let row = StructuredNotePrice::from_response(
+            &[note],
+            NotePriceSource::Last,
+            json!({"lastPrices":[price_row()]}),
+            15.into(),
+        )
+        .unwrap()
+        .remove(0);
+        let terms = DatedTerms {
+            id: "basis".into(),
+            instrument: id,
+            effective_from: 10.into(),
+            effective_to: Some(30.into()),
+            available_at: 9.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency: Currency::USD(),
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(5, 3),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(1000),
+                    nominal_currency: Currency::USD(),
+                    nominal_fx: None,
+                },
+                margin: MarginRates::default(),
+            },
+        };
+        let quote = PublishedBondQuote {
+            instrument: id,
+            terms_id: terms.id.clone(),
+            trade_at: 20.into(),
+            settlement_at: 22.into(),
+            available_at: 19.into(),
+            accrual_source_sha256: "b".repeat(64),
+            clean_percent: Decimal::new(101_005, 3),
+            accrued_per_bond: Decimal::new(25, 2),
+        };
+        (row, terms, quote)
+    }
+
+    #[rstest::rstest]
+    fn note_valuation_distinguishes_unit_and_percent_terms() {
+        let (row, mut terms, quote) = valuation_case();
+        let book = TermsBook::new(vec![terms.clone()]).unwrap();
+        let value = row
+            .valuation(&book, Decimal::from(-2), 20.into(), 10)
+            .unwrap();
+        assert_eq!(value.currency, Currency::USD());
+        assert_eq!(value.amount_nanos, -2_020_100_000_000);
+        let bond = row.bond_mark(&book, &quote, 20.into(), 10).unwrap();
+        assert_eq!(bond.id(), row.instrument_id());
+        let mark = bond
+            .consideration(&book, &quote, Decimal::from(2), QuantityUnit::Native)
+            .unwrap();
+        assert_eq!(mark.clean.amount_nanos, -value.amount_nanos);
+        assert_eq!(mark.dirty().unwrap().amount_nanos, 2_020_600_000_000);
+        terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+        let unit = TermsBook::new(vec![terms]).unwrap();
+        assert_eq!(
+            row.valuation(&unit, Decimal::from(2), 20.into(), 10)
+                .unwrap()
+                .amount_nanos,
+            202_010_000_000
+        );
+        assert!(
+            row.valuation(&unit, Decimal::new(1, 1), 20.into(), 10)
+                .is_err()
+        );
+        assert!(row.bond_mark(&unit, &quote, 20.into(), 10).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(10, 11)]
+    #[case(15, 18)]
+    #[case(20, 21)]
+    #[case(21, 22)]
+    fn note_valuation_rejects_revisions_between_event_and_settlement(
+        #[case] start: u64,
+        #[case] end: u64,
+    ) {
+        let (row, terms, quote) = valuation_case();
+        let revision = DatedTerms {
+            id: "changed".into(),
+            effective_from: start.into(),
+            effective_to: Some(end.into()),
+            available_at: 14.into(),
+            supersedes: Some(terms.id.clone()),
+            ..terms.clone()
+        };
+        let book = TermsBook::new(vec![terms, revision]).unwrap();
+        assert_eq!(
+            row.valuation(&book, Decimal::ONE, 20.into(), 10).is_ok(),
+            start > 20
+        );
+        assert!(row.bond_mark(&book, &quote, 20.into(), 10).is_err());
+    }
+
+    #[rstest::rstest]
+    fn note_valuation_rejects_mismatched_listing_and_invisible_publications() {
+        let (row, terms, mut quote) = valuation_case();
+        let check = |t| {
+            let book = TermsBook::new(vec![t]).unwrap();
+            assert!(row.valuation(&book, Decimal::ONE, 20.into(), 10).is_err());
+        };
+        check(DatedTerms {
+            available_at: 11.into(),
+            ..terms.clone()
+        });
+        check(DatedTerms {
+            effective_to: Some(20.into()),
+            ..terms.clone()
+        });
+        check(DatedTerms {
+            money: MoneyTerms {
+                lot_size: Decimal::from(10),
+                ..terms.money
+            },
+            ..terms.clone()
+        });
+        check(DatedTerms {
+            money: MoneyTerms {
+                price_increment: Decimal::new(1, 3),
+                ..terms.money
+            },
+            ..terms.clone()
+        });
+        check(DatedTerms {
+            money: MoneyTerms {
+                quotation: QuoteConvention::Points {
+                    tick_value: Decimal::ONE,
+                },
+                ..terms.money
+            },
+            ..terms.clone()
+        });
+        let book = TermsBook::new(vec![terms]).unwrap();
+        quote.clean_percent = Decimal::ONE;
+        assert!(row.bond_mark(&book, &quote, 20.into(), 10).is_err());
     }
 }
