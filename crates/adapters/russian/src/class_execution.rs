@@ -1392,6 +1392,78 @@ fn verify_contract_order(
     Ok((complete && settled.get()).then_some(order))
 }
 
+// A netting ID survives a reopen. Check each group of orders up to flat
+// against its own native cycle before considering the next purchase.
+struct ContractCycles {
+    closed: std::collections::VecDeque<Position>,
+    units: Decimal,
+    trades: usize,
+}
+
+impl ContractCycles {
+    fn new(position: &Position) -> anyhow::Result<Self> {
+        Ok(Self {
+            closed: position.replay_closed_cycles()?.into(),
+            units: Decimal::ZERO,
+            trades: 0,
+        })
+    }
+
+    fn record(
+        &mut self,
+        cache: &Cache,
+        position: &Position,
+        order: &OrderAny,
+    ) -> anyhow::Result<submission::DerivativeOpening> {
+        let cycle = self.closed.front().unwrap_or(position);
+        anyhow::ensure!(
+            cycle.id == position.id
+                && cycle.account_id == position.account_id
+                && cycle.instrument_id == position.instrument_id
+                && cycle.strategy_id == position.strategy_id
+                && cycle.trader_id == position.trader_id
+                && cycle.events.first().is_some_and(|fill| {
+                    fill.client_order_id == cycle.opening_order_id
+                        && fill.order_side == OrderSide::Buy
+                }),
+            "invalid contract position cycle"
+        );
+        let opening = submission::DerivativeOpening::recovered_contract(cache, order, cycle)?;
+        let filled = order.filled_qty().as_decimal();
+        self.units = match order.order_side() {
+            OrderSide::Buy => self.units.checked_add(filled),
+            OrderSide::Sell => self.units.checked_sub(filled),
+        }
+        .filter(|remaining| *remaining >= Decimal::ZERO)
+        .context("invalid netting position quantity")?;
+        self.trades = self
+            .trades
+            .checked_add(order.trade_ids().len())
+            .context("contract trade count overflow")?;
+
+        if self.units.is_zero() && !self.closed.is_empty() {
+            anyhow::ensure!(
+                cycle.is_closed() && cycle.events.len() == self.trades,
+                "incomplete closed contract cycle"
+            );
+            self.closed.pop_front();
+            self.trades = 0;
+        }
+        Ok(opening)
+    }
+
+    fn verify_current(&self, position: &Position) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.closed.is_empty()
+                && self.trades > 0
+                && position.signed_qty == self.units
+                && position.events.len() == self.trades,
+            "contract netting position differs from recovered purchases"
+        );
+        Ok(())
+    }
+}
+
 // A compatible prefix permits replay, but only a complete order and its
 // original netting position permit publication of the broker wallet.
 fn verify_contract_applied(
@@ -1458,35 +1530,23 @@ fn verify_contract_applied(
                     && position.trader_id == trader,
                 "recovered contract position differs from local purchase"
             );
-            submission::DerivativeOpening::recovered_contract(cache, &order)?
+            let cycles = match positions.entry(target) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ContractCycles::new(&position)?)
+                }
+            };
+            cycles
+                .record(cache, &position, &order)?
                 .verify(&cut.orders, &cut.facts)?;
-            let (units, count) = positions.entry(target).or_insert((Decimal::ZERO, 0_usize));
-            let filled = order.filled_qty().as_decimal();
-            *units = match order.order_side() {
-                OrderSide::Buy => units.checked_add(filled),
-                OrderSide::Sell => units.checked_sub(filled),
-            }
-            .filter(|remaining| *remaining >= Decimal::ZERO)
-            .context("invalid netting position quantity")?;
-            *count = count
-                .checked_add(order.trade_ids().len())
-                .context("contract trade count overflow")?;
         }
     }
 
-    for (target, (units, count)) in positions {
+    for (target, cycles) in positions {
         let position = cache
             .position(&target)
             .context("missing contract group position")?;
-        anyhow::ensure!(
-            position.signed_qty == units
-                && position.events.len() == count
-                && position
-                    .events
-                    .first()
-                    .is_some_and(|fill| fill.client_order_id == position.opening_order_id),
-            "contract netting position differs from recovered purchases"
-        );
+        cycles.verify_current(&position)?;
     }
     Ok(())
 }

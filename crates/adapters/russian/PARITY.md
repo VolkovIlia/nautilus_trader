@@ -6740,6 +6740,12 @@ they have no trade in the operations ledger. The calculation uses current
 free RUB and transfer-adjusted equity after settlement. An earlier
 wallet balance cannot fund the next purchase.
 
+When checking applied executions, the adapter replays the closed cycles
+retained by the native netting position. Each cycle must match its own
+orders, fill identities, quantities and commissions before the adapter
+can publish the broker balance. A reduction can reference only the
+current cycle, even when a prior cycle has the same position ID.
+
 This preview writes no new intent. The purchase and long-only policies
 still authorize at most one opening purchase per journal.
 

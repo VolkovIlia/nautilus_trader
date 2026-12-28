@@ -84,15 +84,29 @@ impl DerivativeOpening {
         Ok(Some(opening))
     }
 
-    pub(super) fn recovered_contract(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
-        Self::capture_position(cache, entry, entry.status() == OrderStatus::PartiallyFilled)
+    pub(super) fn recovered_contract(
+        cache: &Cache,
+        entry: &OrderAny,
+        cycle: &Position,
+    ) -> anyhow::Result<Self> {
+        Self::capture_position(
+            cache,
+            entry,
+            Some(cycle),
+            entry.status() == OrderStatus::PartiallyFilled,
+        )
     }
 
     fn capture(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
-        Self::capture_position(cache, entry, false)
+        Self::capture_position(cache, entry, None, false)
     }
 
-    fn capture_position(cache: &Cache, entry: &OrderAny, partial: bool) -> anyhow::Result<Self> {
+    fn capture_position(
+        cache: &Cache,
+        entry: &OrderAny,
+        cycle: Option<&Position>,
+        partial: bool,
+    ) -> anyhow::Result<Self> {
         let target = entry.position_id().context("missing derivative position")?;
         let position = cache
             .position(&target)
@@ -134,7 +148,8 @@ impl DerivativeOpening {
         }
         anyhow::ensure!(!fills.is_empty(), "missing derivative opening fills");
         anyhow::ensure!(
-            position
+            cycle
+                .unwrap_or(&position)
                 .events
                 .iter()
                 .filter(|fill| fill.client_order_id == entry.client_order_id())
@@ -2434,6 +2449,94 @@ mod tests {
             .unwrap();
         let queued = DerivativeTarget::resolve(&cache, adapter.id, adapter.account, &cmd).unwrap();
         assert_eq!(Some(opening), queued.opening);
+    }
+
+    #[rstest::rstest]
+    fn derivative_opening_replays_only_in_its_original_cycle(#[values(false, true)] option: bool) {
+        use nautilus_model::identifiers::TradeId;
+
+        use crate::class_execution::tests::{replay_future, replay_option};
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let id = config.terms[0].instrument;
+        let instrument = if option {
+            InstrumentAny::OptionContract(replay_option(id))
+        } else {
+            InstrumentAny::FuturesContract(replay_future(id))
+        };
+        let mut cache = cache.borrow_mut();
+        let cmd = ioc_exit(
+            &mut cache,
+            &instrument,
+            adapter.id,
+            adapter.account,
+            OrderSide::Sell,
+            2,
+        );
+        let target = cmd.position_id.unwrap();
+        let mut position = cache.position(&target).unwrap().clone();
+        let entry = cache.try_order_owned(&position.opening_order_id).unwrap();
+        let original = DerivativeOpening::capture(&cache, &entry).unwrap();
+        let mut fill_order = |mut order: OrderAny, trade: &str, time: u64| {
+            order
+                .apply(TestOrderEventStubs::submitted(&order, adapter.account))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    adapter.account,
+                    VenueOrderId::from(trade),
+                ))
+                .unwrap();
+            let fill = TestOrderEventStubs::filled(
+                &order,
+                &instrument,
+                Some(TradeId::from(trade)),
+                Some(target),
+                order.price(),
+                Some(order.quantity()),
+                None,
+                Some(Money::from("0.01 RUB")),
+                Some(time.into()),
+                Some(adapter.account),
+            );
+            order.apply(fill.clone()).unwrap();
+            position.apply(&fill.into());
+            order
+        };
+        let close = fill_order(
+            cache.try_order_owned(&cmd.client_order_id).unwrap(),
+            "CLOSE",
+            24,
+        );
+        let next = fill_order(
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(id)
+                .client_order_id(ClientOrderId::from("REOPEN"))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(1))
+                .price(Price::from("100.00"))
+                .build(),
+            "NEXT",
+            34,
+        );
+        cache
+            .replace_position(&position, OmsType::Netting, false, false)
+            .unwrap();
+        assert!(DerivativeOpening::for_reduction(&cache, &entry, 35.into()).is_err());
+        let mut cycles = ContractCycles::new(&position).unwrap();
+        assert!(cycles.record(&cache, &position, &next).is_err());
+        assert_eq!(cycles.record(&cache, &position, &entry).unwrap(), original);
+        assert!(cycles.verify_current(&position).is_err());
+        cycles.record(&cache, &position, &close).unwrap();
+        assert!(cycles.verify_current(&position).is_err());
+        assert!(cycles.record(&cache, &position, &entry).is_err());
+        cycles.record(&cache, &position, &next).unwrap();
+        cycles.verify_current(&position).unwrap();
+        let mut corrupted = ContractCycles::new(&position).unwrap();
+        corrupted.closed[0].events[0].commission = None;
+        assert!(corrupted.record(&cache, &position, &entry).is_err());
     }
 
     #[rstest::rstest]
