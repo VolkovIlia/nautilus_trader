@@ -33,6 +33,8 @@ enum Prior {
     Settled,
     ExitInitialized,
     ExitDenied,
+    GroupSaleInitialized,
+    GroupSaleSettled,
     TriggerReleased,
     TriggerSettled,
     EntryInitialized,
@@ -123,7 +125,11 @@ impl ExecutionClient for ReplayClient {
         let (count, pending) = match self.prior {
             Prior::Initialized => (0, 0),
             Prior::Partial => (4, 2),
-            Prior::Settled | Prior::ExitInitialized | Prior::ExitDenied => (5, 0),
+            Prior::Settled
+            | Prior::ExitInitialized
+            | Prior::ExitDenied
+            | Prior::GroupSaleInitialized => (5, 0),
+            Prior::GroupSaleSettled => (7, 0),
             Prior::ReentryInitialized => {
                 assert!(self.adapter.requires_netting_reduction_target());
                 assert_eq!(facts.len(), 4);
@@ -284,7 +290,15 @@ impl ExecutionClient for ReplayClient {
             let order = cache.order(&id).unwrap();
             assert_eq!(cache.client_id(&id), Some(&self.client_id()));
 
-            if self.prior == Prior::Initialized {
+            if self.prior == Prior::GroupSaleInitialized && order.is_reduce_only() {
+                let target = nautilus_common::cache::netting_position_id(
+                    order.instrument_id(),
+                    order.strategy_id(),
+                );
+                assert_eq!(order.status(), OrderStatus::Initialized);
+                assert_eq!(cache.position_id(&id), Some(&target));
+                assert!(cache.position(&target).unwrap().is_open());
+            } else if self.prior == Prior::Initialized {
                 assert_eq!(order.status(), OrderStatus::Initialized);
                 assert!(cache.position_id(&id).is_none());
             } else {
@@ -557,6 +571,14 @@ fn restart_cuts(
             }
             _ => panic!("expected a purchase and an optional targeted sale"),
         }
+    } else if orders.iter().any(|order| order.is_reduce_only()) {
+        assert!(day_group.as_ref().unwrap().reductions);
+        assert_eq!(orders.len(), 4);
+        assert_eq!(
+            orders.iter().filter(|order| order.is_reduce_only()).count(),
+            1
+        );
+        &[Prior::GroupSaleInitialized, Prior::GroupSaleSettled]
     } else {
         orders.sort_by_key(|order| order.client_order_id());
         orders.push(interrupted_purchase(&config, status.client_id, &orders[0]));
@@ -665,8 +687,11 @@ async fn run_node(
         let loaded = writer.load_full_recovery().await.unwrap();
         assert_eq!(loaded.cache.orders.len(), 3);
         writer.close().unwrap();
-    } else if matches!(prior, Prior::SaleInitialized | Prior::SaleReleased) {
-        let exit = &orders[1];
+    } else if matches!(
+        prior,
+        Prior::SaleInitialized | Prior::SaleReleased | Prior::GroupSaleInitialized
+    ) {
+        let exit = orders.iter().find(|order| order.is_reduce_only()).unwrap();
         assert!(exit.is_reduce_only());
         let target =
             nautilus_common::cache::netting_position_id(exit.instrument_id(), exit.strategy_id());
@@ -679,7 +704,14 @@ async fn run_node(
             .index_order_position(exit.client_order_id(), target)
             .unwrap();
         let loaded = writer.load_full_recovery().await.unwrap();
-        assert_eq!(loaded.cache.orders.len(), 2);
+        assert_eq!(
+            loaded.cache.orders.len(),
+            if prior == Prior::GroupSaleInitialized {
+                6
+            } else {
+                2
+            }
+        );
         writer.close().unwrap();
     } else if prior == Prior::ExitInitialized {
         seed_exit(&db, &config, &orders[0], status.client_id).await;

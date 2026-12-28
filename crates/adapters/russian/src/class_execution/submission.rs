@@ -955,6 +955,10 @@ pub(super) fn check_direct_contract(
 
         if production {
             anyhow::ensure!(owner.contract_reductions, "contract sales disabled");
+
+            if journal.day_group().is_some() {
+                verify_settled_group_cache(cache, journal, order.trader_id(), client, account)?;
+            }
             let settled = journal.settled_contract_units(&batch, None)?;
             anyhow::ensure!(
                 settled
@@ -1469,7 +1473,12 @@ impl ClassExecutionClient {
                 snapshot.opening.is_some() && snapshot.units > Decimal::ZERO,
                 "expected a local long position"
             );
-            self.owner()?.try_lock()?.journal().retain_admission(
+            let owner = self.owner()?.try_lock()?;
+            let journal = owner.journal();
+            if journal.day_group().is_some() {
+                verify_settled_group_cache(&cache, journal, cmd.trader_id, self.id, self.account)?;
+            }
+            journal.retain_admission(
                 &cache,
                 self.id,
                 original.as_deref().unwrap_or(cmd),

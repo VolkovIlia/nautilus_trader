@@ -2475,12 +2475,85 @@ pub(crate) mod tests {
         assert!(OrderJournal::reopen_scoped(&copy, "account", Some(class.instrument())).is_err());
     }
 
+    struct GroupLedger<'a> {
+        snapshot: Option<GroupSnapshot>,
+        cache: &'a Cache,
+        operations: &'a [Value],
+        wires: &'a HashMap<String, (UUID4, Value, Value)>,
+    }
+
+    fn sale_evidence(
+        sale: &crate::orders::PreparedOrder,
+        filled: i64,
+        purchase: &Value,
+        charge: &Value,
+        buy: &Value,
+    ) -> (Value, Value, Value, i128, i128) {
+        let at = sale.prepared_at();
+        let money = |n: i128| json!({"currency":"rub","units":(n/1_000_000_000).to_string(),"nano":n%1_000_000_000});
+        let stamp = |n| {
+            UnixNanos::from(at.as_u64() + n)
+                .to_datetime_utc()
+                .to_string()
+        };
+        let future = sale.has_futures_tick();
+
+        let mut execution = purchase.clone();
+        let mut commission = charge.clone();
+        let mut state = buy.clone();
+        let gross = 1_260_000_000_i128 * i128::from(filled) * 5 * if future { 100 } else { 2 };
+        let fee = i128::from(filled) * 10_000_000;
+        let requested = sale.native_units(sale.lots()).unwrap();
+        execution["quantity"] = json!(requested.to_string());
+        state["lotsRequested"] = json!(sale.lots().to_string());
+        execution["id"] = json!("sale");
+        execution["date"] = json!(stamp(4));
+        execution["type"] = json!("OPERATION_TYPE_SELL");
+        execution["quantityDone"] = json!((filled * 5).to_string());
+        execution["quantityRest"] = json!((requested - filled * 5).to_string());
+        execution["payment"] = money(gross);
+        execution["commission"] = money(-fee);
+        commission["id"] = json!("sale-fee");
+        commission["parentOperationId"] = json!("sale");
+        commission["payment"] = money(-fee);
+        commission["date"] = json!(stamp(5));
+        let mut stages = Vec::new();
+        let mut trades = Vec::new();
+
+        for n in 1..=filled {
+            let trade = format!("sale-{n}");
+            let time = stamp(u64::try_from(n).unwrap());
+            let price =
+                json!({"units":"1","nano":260_000_000,"currency":if future {"pt."} else {"rub"}});
+            trades.push(json!({"num":trade,"date":time,"quantity":"5","price":price}));
+            stages.push(json!({"tradeId":trade,"executionTime":time,"quantity":"1","price":price}));
+        }
+        execution["tradesInfo"]["trades"] = json!(trades);
+
+        state["orderId"] = json!("sale");
+        state["orderRequestId"] = json!(sale.request_id().to_string());
+        state["orderDate"] = json!(stamp(0));
+        state["direction"] = json!("ORDER_DIRECTION_SELL");
+        state["stages"] = json!(stages);
+        state["timeInForce"] = sale.request_body().unwrap()["timeInForce"].clone();
+        state["lotsExecuted"] = json!(filled.to_string());
+        state["executedOrderPrice"] = money(gross);
+        state["executedCommission"] = money(fee);
+        state["executionReportStatus"] = json!(if filled == sale.lots() {
+            "EXECUTION_REPORT_STATUS_FILL"
+        } else {
+            "EXECUTION_REPORT_STATUS_CANCELLED"
+        });
+        (execution, commission, state, gross, fee)
+    }
+
     fn check_group_sale(
         source: &std::path::Path,
         class: &crate::class_recovery::ClassScope,
         history: &ReconciledSpotHistory,
         group: &crate::production_risk::DayGroup,
         order: &OrderAny,
+        ledger: &GroupLedger<'_>,
     ) {
         use nautilus_common::{cache::netting_position_id, messages::execution::SubmitOrder};
         use nautilus_model::{
@@ -2614,7 +2687,7 @@ pub(crate) mod tests {
         drop(owner);
         let mut journal =
             OrderJournal::reopen_scoped(&path, "account", Some(class.instrument())).unwrap();
-        journal.admit_derivative(sale, proof).unwrap();
+        journal.admit_derivative(sale.clone(), proof).unwrap();
         drop(journal);
         let resumed = resume();
         assert!(!resumed.allows_day_reduction());
@@ -2627,6 +2700,104 @@ pub(crate) mod tests {
                 .last(),
             Some(&cmd.command_id)
         );
+        let prior = resumed.journal().production_contract_requests().unwrap();
+        for request in &prior[..3] {
+            let buy = resumed.journal().order(*request).unwrap().client_order_id();
+            cache
+                .add_order(
+                    ledger.cache.try_order_owned(&buy).unwrap(),
+                    None,
+                    Some(client),
+                    false,
+                )
+                .unwrap();
+        }
+        drop(resumed);
+        let scope = ContractHistory {
+            environment: Environment::Production,
+            account,
+            opened: 1.into(),
+            instruments: class.instruments(),
+            book: &class.book,
+        };
+        let (_, buy, op) = ledger
+            .wires
+            .values()
+            .find(|(_, _, op)| op["instrumentUid"] == sale.uid())
+            .unwrap();
+        let pending = std::fs::read(&path).unwrap();
+        for filled in [1, sale.lots()] {
+            std::fs::write(&path, &pending).unwrap();
+            let (execution, charge, state, gross, fee) =
+                sale_evidence(&sale, filled, op, &ledger.operations[2], buy);
+            let mut operations = ledger.operations.to_vec();
+            operations.extend([execution.clone(), charge]);
+            let mut after = scope.replay((at.as_u64() + 10).into(), operations).unwrap();
+            for row in &mut after.executions {
+                let (op, wire) = if row.operation_id == "sale" {
+                    (&execution, &state)
+                } else {
+                    let (_, wire, op) = &ledger.wires[&row.operation_id];
+                    (op, wire)
+                };
+                let broker = scope.verify(row, op, wire.clone()).unwrap();
+                row.confirm_opening(&broker, scope.listing(row).unwrap(), wire)
+                    .unwrap();
+                after.orders.insert(row.operation_id.clone(), broker);
+            }
+            assert_eq!(
+                after.cash_nanos,
+                history.cash_nanos - fee + if sale.has_futures_tick() { 0 } else { gross }
+            );
+            let mut expected = held.clone();
+            let remaining = held[&id] - sale.native_units(filled).unwrap();
+            if remaining == 0 {
+                expected.remove(&id);
+            } else {
+                expected.insert(id, remaining);
+            }
+            let mut journal =
+                OrderJournal::reopen_scoped(&path, "account", Some(class.instrument())).unwrap();
+            let progress = journal
+                .contract_group_progress(&after, &[], HashMap::new())
+                .unwrap();
+            journal
+                .retain_contract_group(after.clone(), vec![], progress)
+                .unwrap();
+            drop(journal);
+            let restored = resume();
+            assert!(restored.allows_day_reduction());
+            let journal = restored.journal();
+            assert_eq!(
+                journal.verify_settled_contracts(&after, &expected).unwrap(),
+                prior
+            );
+            assert!(journal.verify_settled_contracts(&after, &held).is_err());
+            let durable = std::fs::read(&path).unwrap();
+            let (_, state, status) = crate::class_recovery::contract_replay_snapshot(
+                &path,
+                class,
+                journal,
+                &after,
+                &[],
+                &cache,
+            );
+
+            for instrument in held.keys() {
+                assert_eq!(
+                    status.position_reports()[instrument][0].signed_decimal_qty,
+                    Decimal::from(expected.get(instrument).copied().unwrap_or_default())
+                );
+            }
+
+            if filled == sale.lots()
+                && id != class.instrument()
+                && let Some(record) = ledger.snapshot
+            {
+                record(&path, class, &cache, state, status);
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), durable);
+        }
     }
 
     fn check_contract_reductions(
@@ -2635,6 +2806,7 @@ pub(crate) mod tests {
         class: &crate::class_recovery::ClassScope,
         history: &ReconciledSpotHistory,
         terminal: bool,
+        ledger: Option<&GroupLedger<'_>>,
     ) {
         use nautilus_model::{
             enums::{OrderSide, OrderType, TimeInForce},
@@ -2662,7 +2834,7 @@ pub(crate) mod tests {
                 .build();
 
             if terminal && let Some(group) = journal.day_group() {
-                check_group_sale(path, class, history, group, &order);
+                check_group_sale(path, class, history, group, &order, ledger.unwrap());
             }
             exits.push(order.init_event().clone());
             check_interrupted_reduction(path, class, &order, terminal);
@@ -2818,7 +2990,10 @@ pub(crate) mod tests {
                 )
             };
             let mut history = scope
-                .replay((at + if terminal { 200 } else { 100 }).into(), operations)
+                .replay(
+                    (at + if terminal { 200 } else { 100 }).into(),
+                    operations.clone(),
+                )
                 .unwrap();
             let mut active = Vec::new();
 
@@ -3010,7 +3185,6 @@ pub(crate) mod tests {
                 if terminal { 0 } else { 2 }
             );
             let mut journal = open();
-            check_contract_reductions(path, &journal, class, &history, terminal);
             let mut later = history.clone();
             later.as_of = (history.as_of.as_u64() + 1).into();
             let repeat = journal
@@ -3052,6 +3226,20 @@ pub(crate) mod tests {
             if let Some(record) = snapshot {
                 record(path, class, cache, state, status);
             }
+
+            check_contract_reductions(
+                path,
+                &journal,
+                class,
+                &history,
+                terminal,
+                Some(&GroupLedger {
+                    snapshot,
+                    cache,
+                    operations: &operations,
+                    wires: &wires,
+                }),
+            );
 
             if let Some(prior) = &restored {
                 replay(prior);
@@ -3392,50 +3580,9 @@ pub(crate) mod tests {
                     .is_err()
             );
             let mut operations = rows.to_vec();
-            let mut execution = rows[1].clone();
-            let mut commission = rows[2].clone();
-            let mut state = buy.clone();
-            let gross = 1_260_000_000_i128 * i128::from(filled) * 5 * if future { 100 } else { 2 };
-            let fee = i128::from(filled) * 10_000_000;
-            execution["id"] = json!("sale");
-            execution["date"] = json!(stamp(4));
-            execution["type"] = json!("OPERATION_TYPE_SELL");
-            execution["quantityDone"] = json!((filled * 5).to_string());
-            execution["quantityRest"] = json!((10 - filled * 5).to_string());
-            execution["payment"] = money(gross);
-            execution["commission"] = money(-fee);
-            commission["id"] = json!("sale-fee");
-            commission["parentOperationId"] = json!("sale");
-            commission["payment"] = money(-fee);
-            commission["date"] = json!(stamp(5));
-            let mut stages = Vec::new();
-            let mut trades = Vec::new();
-
-            for n in 1..=filled {
-                let trade = format!("sale-{n}");
-                let time = stamp(u64::try_from(n).unwrap());
-                let price = json!({"units":"1","nano":260_000_000,"currency":if future {"pt."} else {"rub"}});
-                trades.push(json!({"num":trade,"date":time,"quantity":"5","price":price}));
-                stages.push(
-                    json!({"tradeId":trade,"executionTime":time,"quantity":"1","price":price}),
-                );
-            }
-            execution["tradesInfo"]["trades"] = json!(trades);
+            let (execution, commission, state, gross, fee) =
+                sale_evidence(&sale, filled, &rows[1], &rows[2], buy);
             operations.extend([execution.clone(), commission]);
-            state["orderId"] = json!("sale");
-            state["orderRequestId"] = json!(cmd.command_id.to_string());
-            state["orderDate"] = json!(stamp(0));
-            state["direction"] = json!("ORDER_DIRECTION_SELL");
-            state["stages"] = json!(stages);
-            state["timeInForce"] = sale.request_body().unwrap()["timeInForce"].clone();
-            state["lotsExecuted"] = json!(filled.to_string());
-            state["executedOrderPrice"] = money(gross);
-            state["executedCommission"] = money(fee);
-            state["executionReportStatus"] = json!(if filled == 2 {
-                "EXECUTION_REPORT_STATUS_FILL"
-            } else {
-                "EXECUTION_REPORT_STATUS_CANCELLED"
-            });
             let mut history = scope
                 .replay((at.as_u64() + 10).into(), operations.clone())
                 .unwrap();
@@ -4210,7 +4357,7 @@ pub(crate) mod tests {
                         .is_err()
                 );
             } else {
-                check_contract_reductions(path, &journal, &class, &history, true);
+                check_contract_reductions(path, &journal, &class, &history, true, None);
             }
             let latest = journal.latest(id).unwrap();
             assert_eq!(latest.lots_executed, filled);

@@ -2130,7 +2130,9 @@ pub(super) mod tests {
         if group && !history.positions.is_empty() {
             for item in &scope.instruments()[1..] {
                 let m = &item.manifest;
-                let units = history.positions[&m.mapping.instrument];
+                let Some(&units) = history.positions.get(&m.mapping.instrument) else {
+                    continue;
+                };
                 let (key, kind) = if m.family == InstrumentFamily::Future {
                     ("futures", "futures")
                 } else {
@@ -2424,7 +2426,13 @@ pub(super) mod tests {
         assert!(cut.bind_local_contract(journal, account, fills).is_err());
         let verify = |route| {
             crate::class_execution::verify_contract_replay(
-                cache, journal, trader, route, account, &cut,
+                cache,
+                journal,
+                trader,
+                route,
+                account,
+                &cut.orders,
+                &cut.facts,
             )
         };
         let projected = verify(client).unwrap();

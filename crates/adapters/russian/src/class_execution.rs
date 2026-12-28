@@ -1379,25 +1379,26 @@ pub(crate) fn verify_contract_replay(
     trader: TraderId,
     client: ClientId,
     account: AccountId,
-    cut: &ClassCut,
+    orders: &[OrderStatusReport],
+    facts: &[ExecutionFillFact],
 ) -> anyhow::Result<Vec<Option<OrderAny>>> {
     verify_class_reductions(cache, journal, trader, client, account)?;
     let requests = journal.production_contract_requests()?;
     anyhow::ensure!(
-        requests.len() == cut.orders.len(),
+        requests.len() == orders.len(),
         "incomplete contract inventory or unsettled group trades"
     );
     let mut seen = HashSet::new();
     let mut result = Vec::with_capacity(requests.len());
     let mut by_venue = HashMap::new();
-    for fact in &cut.facts {
+    for fact in facts {
         by_venue
             .entry(fact.venue_order_id)
             .or_insert_with(Vec::new)
             .push(fact.clone());
     }
 
-    for report in &cut.orders {
+    for report in orders {
         anyhow::ensure!(
             seen.insert(report.client_order_id) && report.account_id == account,
             "duplicate contract or foreign account"
@@ -1529,6 +1530,40 @@ impl ContractCycles {
     }
 }
 
+// A matching net quantity alone cannot establish that the node applied
+// earlier reductions, final commissions and the other contracts in a group.
+// Reuse the recovery checks before retaining a new production exit.
+fn verify_settled_group_cache(
+    cache: &Cache,
+    journal: &crate::order_journal::OrderJournal,
+    trader: TraderId,
+    client: ClientId,
+    account: AccountId,
+) -> anyhow::Result<()> {
+    let requests = journal.production_contract_requests()?;
+    let mut orders = Vec::with_capacity(requests.len());
+    let mut facts = Vec::new();
+
+    for request in requests {
+        let intent = journal.order(request).context("missing group submission")?;
+        let state = journal
+            .latest(request)
+            .context("missing group observation")?;
+        anyhow::ensure!(state.status.is_terminal(), "unsettled group order");
+        orders.push(reports::order_report(account, intent, state)?);
+        facts.extend(journal.contract_group_facts(request)?);
+    }
+    verify_contract_applied(
+        cache,
+        journal,
+        trader,
+        client,
+        account,
+        (&orders, &facts),
+        false,
+    )
+}
+
 // A compatible prefix permits replay, but only a complete order and its
 // original netting position permit publication of the broker wallet.
 fn verify_contract_applied(
@@ -1537,13 +1572,13 @@ fn verify_contract_applied(
     trader: TraderId,
     client: ClientId,
     account: AccountId,
-    cut: &ClassCut,
+    (orders, facts): (&[OrderStatusReport], &[ExecutionFillFact]),
     reserving: bool,
 ) -> anyhow::Result<()> {
     let mut positions = HashMap::new();
 
-    let replay = verify_contract_replay(cache, journal, trader, client, account, cut)?;
-    for (order, report) in replay.into_iter().zip(&cut.orders) {
+    let replay = verify_contract_replay(cache, journal, trader, client, account, orders, facts)?;
+    for (order, report) in replay.into_iter().zip(orders) {
         if reserving && order.is_none() && report.order_status == OrderStatus::Accepted {
             let id = report
                 .client_order_id
@@ -1603,7 +1638,7 @@ fn verify_contract_applied(
             };
             cycles
                 .record(cache, &position, &order)?
-                .verify(&cut.orders, &cut.facts)?;
+                .verify(orders, facts)?;
         }
     }
 
@@ -1950,7 +1985,7 @@ fn native_inventory(
                 trader,
                 client,
                 account,
-                cut,
+                (&cut.orders, &cut.facts),
                 matches!(check, InventoryCheck::ContractReservation(_)),
             )?;
         } else if scope.is_derivative()
@@ -3679,7 +3714,8 @@ impl ExecutionClient for ClassExecutionClient {
                 self.trader,
                 self.id,
                 self.account,
-                &cut,
+                &cut.orders,
+                &cut.facts,
             )?;
         }
 
@@ -5845,7 +5881,15 @@ fn publish_contract_replay(
     sender: &EventSender<ExecutionEvent>,
 ) -> anyhow::Result<ContractReplay> {
     let cache = view.try_borrow()?;
-    let replay = verify_contract_replay(&cache, journal, trader, client, account, cut)?;
+    let replay = verify_contract_replay(
+        &cache,
+        journal,
+        trader,
+        client,
+        account,
+        &cut.orders,
+        &cut.facts,
+    )?;
     let mut resting = None;
     let mut waiting = false;
 
@@ -10262,11 +10306,17 @@ pub(crate) mod tests {
                 trader,
                 client,
                 account,
-                cut,
+                (&cut.orders, &cut.facts),
                 false,
             )
         };
         assert!(applied().is_err());
+        if journal.day_group().is_some() && journal.pending().is_empty() && !cut.facts.is_empty() {
+            assert!(
+                verify_settled_group_cache(&cache.borrow(), journal, trader, client, account)
+                    .is_err()
+            );
+        }
 
         let copy = path.with_file_name("engine.jsonl");
         std::fs::copy(path, &copy).unwrap();
@@ -10363,6 +10413,11 @@ pub(crate) mod tests {
             );
             assert!(rx.try_recv().is_err());
             applied().unwrap();
+
+            if journal.day_group().is_some() && journal.pending().is_empty() {
+                verify_settled_group_cache(&cache.borrow(), journal, trader, client, account)
+                    .unwrap();
+            }
             let native_account = native_inventory(
                 &CacheView::new(cache.clone()),
                 scope,
@@ -10507,13 +10562,20 @@ pub(crate) mod tests {
                 check_day_cancels(&adapter, cut, last);
             }
 
-            let cache = cache.borrow();
-            for position in cache.positions_open(None, None, None, Some(&account), None) {
+            let mut cache = cache.borrow_mut();
+            let positions: Vec<_> = cache
+                .positions_open(None, None, None, Some(&account), None)
+                .iter()
+                .map(|position| position.id)
+                .collect();
+
+            for target in positions {
                 use nautilus_model::{
                     enums::{OrderType, TimeInForce},
                     orders::OrderTestBuilder,
                     types::{Price, Quantity},
                 };
+                let position = cache.position(&target).unwrap().clone();
                 let exit = OrderTestBuilder::new(OrderType::Limit)
                     .instrument_id(position.instrument_id)
                     .strategy_id(position.strategy_id)
@@ -10527,20 +10589,50 @@ pub(crate) mod tests {
                     .ts_init(cut.at)
                     .build();
                 let owner = adapter.owner().unwrap().try_lock().unwrap();
-                let ready = submission::check_direct_contract(
-                    &cache,
-                    &exit,
-                    &owner,
-                    client,
-                    account,
-                    scope.instruments(),
-                    cut.at,
-                );
+                let check = |cache: &Cache| {
+                    submission::check_direct_contract(
+                        cache,
+                        &exit,
+                        &owner,
+                        client,
+                        account,
+                        scope.instruments(),
+                        cut.at,
+                    )
+                };
+                let ready = check(&cache);
                 assert_eq!(
                     ready.is_ok(),
                     policy.reductions && journal.pending().is_empty(),
                     "{ready:?}"
                 );
+
+                // The selected position and its quantity are unchanged.
+                // A missing final fee on a different contract must still stop the exit,
+                // including when that other position is already closed.
+                if ready.is_ok() {
+                    let other = cut
+                        .orders
+                        .iter()
+                        .find(|row| row.instrument_id != position.instrument_id)
+                        .unwrap();
+                    let peer_id = cache.position_id(&other.client_order_id.unwrap()).unwrap();
+                    let peer = cache.position(peer_id).unwrap().clone();
+                    let mut changed = peer.clone();
+                    assert!(
+                        changed
+                            .events
+                            .last_mut()
+                            .unwrap()
+                            .commission
+                            .take()
+                            .is_some()
+                    );
+                    cache.update_position(&changed).unwrap();
+                    assert!(check(&cache).is_err());
+                    cache.update_position(&peer).unwrap();
+                    check(&cache).unwrap();
+                }
             }
             assert_eq!(std::fs::read(path).unwrap(), std::fs::read(copy).unwrap());
         }

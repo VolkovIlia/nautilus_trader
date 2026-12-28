@@ -6010,7 +6010,10 @@ apply. Once every order has reached a terminal state and all execution
 costs have been reconciled, submit one reduce-only IOC limit sale at a
 time. Use the strategy's netting position ID for the selected contract.
 The sale cannot exceed the remaining settled units of that contract.
-Wait for reconciliation before the next sale. Sales never allow reentry.
+Both strategy readiness and submission compare all group orders, fills,
+netting positions and final commissions in the native cache with the
+journal. A missing fee on a closed sibling position blocks further exits
+until reconciliation. Wait for reconciliation before the next sale. Sales never allow reentry.
 The original journal binds the exit permission. Older groups retain
 purchase-only authority. Live group exits remain unverified.
 
