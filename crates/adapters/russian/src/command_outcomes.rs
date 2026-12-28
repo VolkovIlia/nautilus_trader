@@ -222,11 +222,11 @@ impl Dispatch {
             }
         };
         let journal = owner.journal();
-        // A retry only needs a status read. Do not make recovery depend on
-        // permission to send another cancellation.
+        // A retry or a contract already settled by the owner only needs
+        // reconciliation. Neither requires permission to cancel again.
         if plan
             .iter()
-            .all(|(_, target)| journal.has_cancel_intent(*target))
+            .all(|(_, target)| journal.cancel_reconciliation_only(*target))
         {
             return Ok(plan);
         }
@@ -250,8 +250,12 @@ impl Dispatch {
     ) -> anyhow::Result<Vec<(UUID4, UUID4)>> {
         // Deny only commands proven undispatched. Keep the original order
         // of previously sent targets for the caller's reconciliation pass.
-        self.deny(journal, None, sender)?;
-        plan.retain(|(_, target)| journal.has_cancel_intent(*target));
+        for &(command, target) in &plan {
+            if !journal.cancel_reconciliation_only(target) {
+                self.deny(journal, Some(command), sender)?;
+            }
+        }
+        plan.retain(|(_, target)| journal.cancel_reconciliation_only(*target));
         if plan.is_empty() {
             return Err(access_error);
         }
@@ -269,7 +273,8 @@ impl Dispatch {
         let result = async {
             // The caller reconciles every target after dispatch. A retained
             // cancellation may still be in flight, even under a different UUID.
-            if !owner.journal().has_cancel_intent(target) && owner.active_for_cancel(target).await?
+            if !owner.journal().cancel_reconciliation_only(target)
+                && owner.active_for_cancel(target).await?
             {
                 owner.cancel(command, target).await?;
             }
@@ -389,7 +394,7 @@ impl CommandScope<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use nautilus_common::{
@@ -474,7 +479,59 @@ mod tests {
         cmd
     }
 
-    fn cancellation(order: &mut OrderAny) -> CancelOrder {
+    pub(crate) fn check_completed_contract(
+        owner: &mut SandboxOrderClient,
+        mut completed: OrderAny,
+        mut working: OrderAny,
+    ) {
+        use std::task::{Context, Poll, Waker};
+
+        use crate::execution_client::TBankReconciliationClient;
+
+        let done = cancellation(&mut completed);
+        let fresh = cancellation(&mut working);
+        let dispatch = Dispatch {
+            _lease: Arc::new(()),
+            account: completed.account_id().unwrap(),
+            pending: vec![Request::from(&fresh), Request::from(&done)],
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        let plan = TBankReconciliationClient::cancel_plan(owner, vec![fresh.clone(), done.clone()])
+            .unwrap();
+        let terminal = plan[1];
+        assert!(!owner.journal().cancel_reconciliation_only(plan[0].1));
+        assert!(owner.journal().cancel_reconciliation_only(terminal.1));
+
+        // A terminal target must not even wait for a new access check.
+        let result = std::pin::pin!(dispatch.cancel_orders(owner, vec![done], &sender))
+            .poll(&mut Context::from_waker(Waker::noop()));
+        let Poll::Ready(Ok(targets)) = result else {
+            panic!("expected immediate read-only recovery");
+        };
+        assert_eq!(targets, vec![terminal.1]);
+        assert!(rx.try_recv().is_err());
+        assert!(!owner.journal().has_cancel_intent(terminal.1));
+
+        let retained = dispatch
+            .recover_retained_cancels(
+                owner.journal(),
+                plan,
+                &sender,
+                anyhow::anyhow!("access unavailable"),
+            )
+            .unwrap();
+        assert_eq!(retained, vec![terminal]);
+        let ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected a denial only for the working sibling");
+        };
+        assert_eq!(event.causation_id, Some(fresh.command_id));
+        assert_eq!(event.client_order_id, fresh.client_order_id);
+        assert!(rx.try_recv().is_err());
+    }
+
+    pub(crate) fn cancellation(order: &mut OrderAny) -> CancelOrder {
         let cmd = CancelOrder::new(
             order.trader_id(),
             Some(ClientId::from("TBANK")),

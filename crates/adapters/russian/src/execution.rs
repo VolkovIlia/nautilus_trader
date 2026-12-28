@@ -5148,7 +5148,7 @@ pub(crate) mod tests {
 
         if let Some(cache) = cache {
             crate::class_execution::tests::check_production_cancel_targets(
-                &owner, scope, cache, at,
+                &mut owner, scope, cache, at,
             );
         }
 
@@ -5208,7 +5208,7 @@ pub(crate) mod tests {
             let tomorrow = (at.as_u64() + 86_400_000_000_000).into();
             assert!(owner.verify_cancel_authority(target, tomorrow).is_err());
             crate::class_execution::tests::check_production_cancel_targets(
-                &owner, scope, cache, tomorrow,
+                &mut owner, scope, cache, tomorrow,
             );
         }
         assert!(owner.journal.has_cancel_intent(target));

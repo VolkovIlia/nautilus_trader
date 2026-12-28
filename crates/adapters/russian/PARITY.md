@@ -6279,6 +6279,15 @@ Every working remainder still receives an individual collateral and fee
 estimate. The full observation window must be fresh before journal update
 and again before the client returns the result.
 
+When the journal has advanced ahead of the cache, cancellation checks
+each locally applied trade against the broker history. A matching prefix
+can omit later trades or their unsettled fees. An already terminal
+contract is reconciled without a cancellation RPC, including on a later
+day. A working sibling still requires current authority and a fresh
+broker check. If cancellation access fails, the client retains terminal
+and previously dispatched targets for reconciliation and denies only
+the new requests it could not send.
+
 A repeated request for a journaled cancellation can trigger read-only
 recovery on a later day under the original policy. The client checks
 the recorded intent time and never resends it. A new cancellation still

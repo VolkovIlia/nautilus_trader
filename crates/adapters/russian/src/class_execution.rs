@@ -5478,6 +5478,40 @@ fn local_contract_report(
     Ok(report.clone())
 }
 
+// A broker cut can precede delivery to the native cache. Accept missing
+// suffixes only after matching every execution already applied by the engine.
+fn verify_contract_query_prefix(
+    cached: &OrderAny,
+    report: &OrderStatusReport,
+    facts: &[ExecutionFillFact],
+) -> anyhow::Result<()> {
+    if report.order_status.is_open() {
+        crate::recovery::verify_active_fact_prefix(cached, cached.trader_id(), report, facts)?;
+    } else {
+        let fills = facts
+            .iter()
+            .cloned()
+            .map(ExecutionFillFact::into_final_report)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        crate::recovery::verify_report_prefix_with(
+            cached,
+            cached.trader_id(),
+            report,
+            &fills,
+            |actual, expected| {
+                // The original order event can precede fee settlement.
+                // Only the engine can apply the final fee to the position.
+                if actual.commission.is_none() {
+                    crate::recovery::match_fill_identity(actual, expected)
+                } else {
+                    crate::recovery::match_fill(actual, expected)
+                }
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn publish_contract_queries(
     journal: &crate::order_journal::OrderJournal,
     id: ClientId,
@@ -5516,35 +5550,7 @@ fn publish_contract_queries(
         }
         let facts = batch.facts;
 
-        if report.order_status.is_open() {
-            crate::recovery::verify_active_fact_prefix(
-                &cached,
-                cached.trader_id(),
-                &report,
-                &facts,
-            )?;
-        } else {
-            let fills = facts
-                .iter()
-                .cloned()
-                .map(ExecutionFillFact::into_final_report)
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            crate::recovery::verify_report_prefix_with(
-                &cached,
-                cached.trader_id(),
-                &report,
-                &fills,
-                |actual, expected| {
-                    // The original order event can precede fee settlement.
-                    // Only the engine can apply the final fee to the position.
-                    if actual.commission.is_none() {
-                        crate::recovery::match_fill_identity(actual, expected)
-                    } else {
-                        crate::recovery::match_fill(actual, expected)
-                    }
-                },
-            )?;
-        }
+        verify_contract_query_prefix(&cached, &report, &facts)?;
         ready.push((cached, report, facts));
     }
 
@@ -9366,11 +9372,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn check_production_cancel_targets(
-        owner: &SandboxOrderClient,
+        owner: &mut SandboxOrderClient,
         scope: &ClassScope,
         cache: &Cache,
         at: UnixNanos,
     ) {
+        use nautilus_model::identifiers::TradeId;
+
         let journal = owner.journal();
         let mut snapshots = HashMap::new();
 
@@ -9415,6 +9423,69 @@ pub(crate) mod tests {
                 .validate_derivative_cancels(owner, &snapshots, at)
                 .is_err()
         );
+
+        let mut stale = HashMap::new();
+
+        for order in snapshots.values() {
+            let events = order
+                .events_ref()
+                .iter()
+                .take_while(|event| !matches!(event, OrderEventAny::Filled(_)))
+                .cloned()
+                .collect();
+            let accepted = OrderAny::from_events(events).unwrap();
+            assert_eq!(accepted.status(), OrderStatus::Accepted);
+            stale.insert(order.client_order_id(), accepted);
+        }
+        scope
+            .validate_derivative_cancels(owner, &stale, at)
+            .unwrap();
+        let tomorrow = (at.as_u64() + 86_400_000_000_000).into();
+        assert!(
+            scope
+                .validate_derivative_cancels(owner, &stale, tomorrow)
+                .is_err()
+        );
+        let completed = stale.remove(&client).unwrap();
+        let terminal = HashMap::from([(client, completed.clone())]);
+        scope
+            .validate_derivative_cancels(owner, &terminal, tomorrow)
+            .unwrap();
+        let before = journal.latest(closed).unwrap().observed_at.as_u64() - 1;
+        assert!(
+            scope
+                .validate_derivative_cancels(owner, &terminal, before.into())
+                .is_err()
+        );
+
+        // Preserve the first genuine fill, even if its final fee has not
+        // reached the order yet. A conflicting trade invalidates the batch.
+        let mut partial = snapshots[&client].events_ref().to_vec();
+        assert!(matches!(partial.pop(), Some(OrderEventAny::Filled(_))));
+        let Some(OrderEventAny::Filled(fill)) = partial.last_mut() else {
+            panic!("expected two actual trades on the completed contract");
+        };
+        fill.commission = None;
+        stale.insert(client, OrderAny::from_events(partial.clone()).unwrap());
+        scope
+            .validate_derivative_cancels(owner, &stale, at)
+            .unwrap();
+        let Some(OrderEventAny::Filled(fill)) = partial.last_mut() else {
+            unreachable!();
+        };
+        fill.trade_id = TradeId::from("foreign");
+        stale.insert(client, OrderAny::from_events(partial).unwrap());
+        assert!(
+            scope
+                .validate_derivative_cancels(owner, &stale, at)
+                .is_err()
+        );
+        stale.remove(&client);
+        let working = stale
+            .into_values()
+            .find(|row| row.instrument_id() == completed.instrument_id())
+            .unwrap();
+        crate::command_outcomes::tests::check_completed_contract(owner, completed, working);
     }
 
     fn check_contract_publication(
@@ -9798,6 +9869,50 @@ pub(crate) mod tests {
         );
         assert!(publish(vec![query(first), wrong]).is_err());
         assert!(rx.try_recv().is_err());
+
+        if let Some(done) = cut
+            .orders
+            .iter()
+            .find(|row| row.order_status == OrderStatus::Filled)
+            && let Some(partial) = cut.orders.iter().find(|row| {
+                row.instrument_id == done.instrument_id
+                    && row.order_status == OrderStatus::PartiallyFilled
+            })
+        {
+            let pending = |row: &OrderStatusReport| {
+                let id = row.client_order_id.unwrap();
+                let native = cache.try_order_owned(&id).unwrap();
+                let events = native
+                    .events_ref()
+                    .iter()
+                    .take_while(|event| !matches!(event, OrderEventAny::Filled(_)))
+                    .cloned()
+                    .collect();
+                let mut stale = OrderAny::from_events(events).unwrap();
+                crate::command_outcomes::tests::cancellation(&mut stale);
+                assert!(stale.is_pending_cancel());
+                ClassPublication::Query(journal.request_for_client(id).unwrap(), Box::new(stale))
+            };
+            publish(vec![pending(done), pending(partial)]).unwrap();
+            let ExecutionEvent::Report(ExecutionReport::Facts(completed)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected settled executions before terminal report");
+            };
+            crate::recovery::broker_fact_prefix(done, &completed.facts).unwrap();
+            let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+                rx.try_recv().unwrap()
+            else {
+                panic!("expected terminal order with actual fills");
+            };
+            assert_eq!(*report, *done);
+            assert_eq!(fills.len(), completed.facts.len());
+            let ExecutionEvent::Report(ExecutionReport::Facts(working)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected partial executions without a terminal order");
+            };
+            crate::recovery::broker_fact_prefix(partial, &working.facts).unwrap();
+            assert!(rx.try_recv().is_err());
+        }
 
         publish(cut.orders.iter().rev().map(query).collect()).unwrap();
         for report in cut.orders.iter().rev() {

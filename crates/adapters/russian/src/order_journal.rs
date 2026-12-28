@@ -4666,6 +4666,16 @@ impl OrderJournal {
         self.cancel_intent_at(target).is_some()
     }
 
+    // The owner's journal can advance while a command waits for the lock.
+    // A confirmed terminal contract only needs publication to the native cache.
+    pub(crate) fn cancel_reconciliation_only(&self, target: UUID4) -> bool {
+        self.has_cancel_intent(target)
+            || (self.is_production_contract(target)
+                && self
+                    .latest(target)
+                    .is_some_and(|obs| obs.status.is_terminal()))
+    }
+
     pub(crate) fn cancel_intent_at(&self, target: UUID4) -> Option<UnixNanos> {
         self.cancelled_targets
             .get(&target)

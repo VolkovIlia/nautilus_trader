@@ -739,13 +739,17 @@ impl ClassScope {
                 .context("missing retained derivative order")?;
             let journal = owner.journal();
             if owner.environment() == Environment::Production {
-                // A retained cancellation is read-only, even across a day
-                // boundary. Verify its original authority, never renew it.
+                // Read-only recovery verifies the original authority without
+                // renewing it. Only a working remainder needs today's grant.
                 let retained = journal.cancel_intent_at(request);
-                owner.verify_cancel_authority(request, retained.unwrap_or(at))?;
-                let state = journal
-                    .latest(request)
-                    .context("missing working contract")?;
+                let state = journal.latest(request).context("missing contract state")?;
+                let authority = if state.status.is_terminal() {
+                    anyhow::ensure!(state.observed_at <= at, "contract outcome is in the future");
+                    order.prepared_at()
+                } else {
+                    at
+                };
+                owner.verify_cancel_authority(request, retained.unwrap_or(authority))?;
                 let report = reports::order_report(owner.account_id()?, order, state)?;
 
                 if let Some(sent_at) = retained {
@@ -756,17 +760,15 @@ impl ClassScope {
                         &report,
                     )?;
                 } else {
-                    let facts = journal.contract_group_facts(request)?;
+                    // A fill can reach the journal before the cache thread.
+                    // Settled targets remain read-only in the dispatch plan.
                     anyhow::ensure!(
-                        report.order_status.is_open()
-                            && crate::recovery::verify_unsettled_fact_prefix(
-                                cached,
-                                cached.trader_id(),
-                                &report,
-                                &facts
-                            )?,
-                        "production cancellation requires the confirmed working remainder"
+                        !cached.is_closed()
+                            && cached.venue_order_id() == Some(report.venue_order_id),
+                        "production cancellation requires a matching open native order"
                     );
+                    let facts = journal.contract_group_facts(request)?;
+                    verify_contract_query_prefix(cached, &report, &facts)?;
                 }
             }
             let intent = journal.submission_intent(request)?;
