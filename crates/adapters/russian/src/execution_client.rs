@@ -3848,6 +3848,24 @@ pub fn with_order_list_age(
 /// # Errors
 /// Returns an error if list permission is missing or fewer than two equities have limits.
 pub fn with_mixed_cash_lists(config: &dyn ClientConfig) -> anyhow::Result<Box<dyn ClientConfig>> {
+    configure_mixed_cash_lists(config, false)
+}
+
+/// Enable mixed cash lists and cap all working orders at one per instrument.
+/// The returned configuration preserves the account limit and list deadline.
+///
+/// # Errors
+/// Returns an error if list permission is missing or fewer than two equities have limits.
+pub fn with_distinct_cash_lists(
+    config: &dyn ClientConfig,
+) -> anyhow::Result<Box<dyn ClientConfig>> {
+    configure_mixed_cash_lists(config, true)
+}
+
+fn configure_mixed_cash_lists(
+    config: &dyn ClientConfig,
+    distinct_only: bool,
+) -> anyhow::Result<Box<dyn ClientConfig>> {
     let (base, age) = list_age_config(config);
     let mut policy = base
         .as_any()
@@ -3875,6 +3893,10 @@ pub fn with_mixed_cash_lists(config: &dyn ClientConfig) -> anyhow::Result<Box<dy
         "mixed lists require two profiled shares or funds"
     );
     policy.risk.allow_mixed_cash_lists = true;
+    if distinct_only {
+        policy.risk.max_working_orders_per_instrument = 1;
+    }
+    policy.risk.validate_list_policy()?;
     match age {
         Some(ns) => with_order_list_age(Box::new(policy), ns),
         None => Ok(Box::new(policy)),
@@ -4984,10 +5006,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                 risk.max_working_orders_per_instrument,
                 risk.exposure,
             )?;
-            crate::production_risk::ProductionAdmissionRisk::validate_lists(
-                risk.allow_order_lists,
-                risk.max_working_orders_per_instrument,
-            )?;
+            risk.validate_list_policy()?;
         }
         let scope = scope.into_iter().collect::<HashSet<_>>();
 

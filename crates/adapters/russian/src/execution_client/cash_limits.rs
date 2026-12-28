@@ -57,10 +57,7 @@ impl TBankProductionExecutionFactory {
             risk.max_working_orders_per_instrument,
             risk.exposure,
         )?;
-        ProductionAdmissionRisk::validate_lists(
-            risk.allow_order_lists,
-            risk.max_working_orders_per_instrument,
-        )?;
+        risk.validate_list_policy()?;
         let delivery = policy.delivery;
 
         if delivery.ioc || delivery.fok {
@@ -185,19 +182,35 @@ mod tests {
                 .clone()
                 .with_instrument_order_limits(profile.clone(), Some(exposure), 3, 2);
         assert!(with_mixed_cash_lists(no_lists.as_ref()).is_err());
+        assert!(with_distinct_cash_lists(no_lists.as_ref()).is_err());
+        assert!(with_distinct_cash_lists(one.as_ref()).is_err());
         let policy = config
             .with_equity_order_policy(profile, exposure, 3, 2, true, Some(5), true)
             .unwrap();
         let base = with_order_list_age(policy, 20).unwrap();
         let enabled = with_mixed_cash_lists(base.as_ref()).unwrap();
         assert_eq!(list_age_config(enabled.as_ref()).1, Some(20));
+        let distinct = with_distinct_cash_lists(base.as_ref()).unwrap();
+        let repeated = with_mixed_cash_lists(distinct.as_ref()).unwrap();
+        assert_eq!(list_age_config(distinct.as_ref()).1, Some(20));
 
         for key in [id, other] {
             let limits = TBankProductionExecutionFactory::cash_order_limits;
             let mut original = limits(base.as_ref(), key).unwrap().unwrap();
             assert!(!original.allow_mixed_cash_lists);
             original.allow_mixed_cash_lists = true;
-            assert_eq!(limits(enabled.as_ref(), key).unwrap(), Some(original));
+            assert_eq!(
+                limits(enabled.as_ref(), key).unwrap(),
+                Some(original.clone())
+            );
+            original.max_working_orders_per_instrument = 1;
+
+            for policy in [&distinct, &repeated] {
+                assert_eq!(
+                    limits(policy.as_ref(), key).unwrap(),
+                    Some(original.clone())
+                );
+            }
         }
     }
 

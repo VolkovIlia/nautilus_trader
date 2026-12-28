@@ -6786,6 +6786,13 @@ impl PyTBankSandboxExecutionClientFactory {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum MixedCashLists {
+    Disabled,
+    Enabled,
+    DistinctOnly,
+}
+
 /// Production execution configuration verified against the production reference service.
 /// Without a profile the Rust factory only admits recovery and scoped cancellations.
 #[derive(Clone, Debug)]
@@ -6809,7 +6816,7 @@ struct PyTBankProductionExecutionClientConfig {
     max_working_orders: usize,
     max_working_orders_per_instrument: usize,
     allow_order_lists: bool,
-    allow_mixed_cash_lists: bool,
+    mixed_cash_lists: MixedCashLists,
     allow_immediate_limits: bool,
     allow_delivery_fok: bool,
     allow_delivery_ioc: bool,
@@ -6830,7 +6837,7 @@ pub(crate) fn check_cancellation_policy(
         max_working_orders: 1,
         max_working_orders_per_instrument: 1,
         allow_order_lists: false,
-        allow_mixed_cash_lists: false,
+        mixed_cash_lists: MixedCashLists::Disabled,
         allow_immediate_limits: false,
         allow_delivery_fok: false,
         allow_delivery_ioc: false,
@@ -6998,11 +7005,16 @@ impl PyTBankProductionExecutionClientConfig {
                 return Err(to_pyvalue_err("missing production cash profile"));
             }
         };
-        let execution = if self.allow_mixed_cash_lists {
-            crate::execution_client::with_mixed_cash_lists(execution.as_ref())
-                .map_err(to_pyvalue_err)?
-        } else {
-            execution
+        let execution = match self.mixed_cash_lists {
+            MixedCashLists::Disabled => execution,
+            MixedCashLists::Enabled => {
+                crate::execution_client::with_mixed_cash_lists(execution.as_ref())
+                    .map_err(to_pyvalue_err)?
+            }
+            MixedCashLists::DistinctOnly => {
+                crate::execution_client::with_distinct_cash_lists(execution.as_ref())
+                    .map_err(to_pyvalue_err)?
+            }
         };
         with_list_age(execution, self.max_list_age_ns)
     }
@@ -7165,7 +7177,7 @@ impl PyTBankProductionExecutionClientConfig {
                 max_working_orders,
                 max_working_orders_per_instrument,
                 allow_order_lists,
-                allow_mixed_cash_lists: false,
+                mixed_cash_lists: MixedCashLists::Disabled,
                 allow_immediate_limits,
                 allow_delivery_fok,
                 allow_delivery_ioc,
@@ -7296,8 +7308,17 @@ impl PyTBankProductionExecutionClientConfig {
             ));
         }
         let mut config = self.clone();
-        config.allow_mixed_cash_lists = true;
+        if matches!(config.mixed_cash_lists, MixedCashLists::Disabled) {
+            config.mixed_cash_lists = MixedCashLists::Enabled;
+        }
         config.clone().into_native()?;
+        Ok(config)
+    }
+
+    /// Enable mixed lists and cap all working orders at one per instrument.
+    fn with_distinct_cash_lists(&self) -> PyResult<Self> {
+        let mut config = self.with_mixed_cash_lists()?;
+        config.mixed_cash_lists = MixedCashLists::DistinctOnly;
         Ok(config)
     }
 

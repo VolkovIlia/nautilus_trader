@@ -4821,6 +4821,14 @@ be in both the order scope and the risk profile. Check
 `allow_mixed_cash_lists` in the instrument's `cash_order_limits` result
 or Python's `cash_order_limits_json`.
 
+To limit working orders to one per instrument across standalone orders
+and lists, use `execution_client::with_distinct_cash_lists(config.as_ref())?`
+in Rust or `config = config.with_distinct_cash_lists()` in Python.
+Apply it to a cash list configuration before registering the client.
+The copy keeps the account limit and deadline. Check that
+`max_working_orders_per_instrument` is 1 in the returned policy.
+An existing working order occupies its instrument's slot.
+
 Each distinct instrument consumes one slot in its own limit and one in the
 account limit. A sale in the first position still requires all later buys
 to fit within the gross exposure limit. Neither the proceeds nor a projected

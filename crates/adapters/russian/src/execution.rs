@@ -2815,7 +2815,7 @@ impl SandboxOrderClient {
         anyhow::ensure!(
             risk.allow_order_lists
                 && risk.exposure.is_some()
-                && risk.max_working_orders_per_instrument >= 2
+                && risk.validate_list_policy().is_ok()
                 && risk.profile.strategy_id == strategy
                 && risk.profile.limits.contains_key(&instrument)
                 && self.journal.production_scope().contains(&instrument),
@@ -6780,6 +6780,7 @@ pub(crate) mod tests {
 
     #[rstest::rstest]
     fn production_mixed_cash_list_checks_every_remaining_leg(
+        #[values(1, 2)] per_instrument: usize,
         #[values(OrderSide::Buy, OrderSide::Sell)] first_side: OrderSide,
         #[values(OrderSide::Buy, OrderSide::Sell)] second_side: OrderSide,
     ) {
@@ -6819,13 +6820,19 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cash.jsonl");
         drop(working_journal(&path, true));
-        let mut owner = reopen_with_limits(&path, true, strategy, 2, 2, 20);
+        let mut owner = reopen_with_limits(&path, true, strategy, 2, per_instrument, 20);
         let commands = |owner: &SandboxOrderClient| {
             order_list::cash_commands(&cache, owner, client, cmd.trader_id, &cmd)
         };
         owner.risk.as_mut().unwrap().allow_order_lists = true;
         assert!(commands(&owner).is_err());
         owner.risk.as_mut().unwrap().allow_mixed_cash_lists = true;
+        assert_eq!(
+            owner
+                .verify_cash_list_scope(terms.instrument, strategy, 2)
+                .is_ok(),
+            per_instrument == 2
+        );
         let limit = owner
             .risk
             .as_mut()

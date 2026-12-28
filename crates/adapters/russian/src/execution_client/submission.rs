@@ -1092,7 +1092,7 @@ mod tests {
 
     #[rstest::rstest]
     fn mixed_cash_list_recovers_each_leg_after_restart(
-        #[values(false, true)] live: bool,
+        #[values(None, Some(1), Some(2))] production_cap: Option<usize>,
         #[values(0, 1, 2)] dispatched: usize,
         #[values(false, true)] events_only: bool,
         #[values(OrderSide::Buy, OrderSide::Sell)] second_side: OrderSide,
@@ -1112,6 +1112,7 @@ mod tests {
         second.manifest.ticker = "SECOND".into();
         second.manifest.family = InstrumentFamily::Fund;
         let client = ClientId::from("TBANK");
+        let live = production_cap.is_some();
         let account = recovery::tests::working_account(live);
         let (mut cache, cmd) = crate::order_list::tests::cash_members(
             client,
@@ -1140,7 +1141,7 @@ mod tests {
         }
         drop(journal);
         let anchor = live.then_some(first_terms.instrument);
-        let owner = if live {
+        let owner = if let Some(cap) = production_cap {
             use crate::production_risk::{CashExposureLimits, ProductionAdmissionRisk};
             let (mut profile, _, _) = crate::production_risk::tests::setup();
             profile.strategy_id = cmd.strategy_id;
@@ -1158,7 +1159,7 @@ mod tests {
                     max_gross_exposure_rub_nanos: 4_010_000_000_000,
                 }),
                 max_working_orders: 2,
-                max_working_orders_per_instrument: 2,
+                max_working_orders_per_instrument: cap,
             };
             crate::execution::SandboxOrderClient::reopen_production(
                 &path,
@@ -1266,7 +1267,14 @@ mod tests {
             terms,
             max_age_ns: 100,
         };
-        let owner = recovery::tests::reopen_with_limits(&path, live, cmd.strategy_id, 3, 3, 60);
+        let owner = recovery::tests::reopen_with_limits(
+            &path,
+            live,
+            cmd.strategy_id,
+            3,
+            production_cap.unwrap_or(3),
+            60,
+        );
         assert!(owner.mixed_cash_policy().is_none());
         let adapter = TBankReconciliationClient::from_owner(client, &config.reconciliation, owner)
             .unwrap()

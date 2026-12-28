@@ -233,6 +233,20 @@ impl ProductionAdmissionRisk {
             .validate()
     }
 
+    pub(crate) fn validate_list_policy(&self) -> anyhow::Result<()> {
+        if self.allow_mixed_cash_lists {
+            anyhow::ensure!(
+                self.allow_order_lists && self.exposure.is_some() && self.max_working_orders >= 2,
+                "mixed lists require exposure limits and at least two account slots"
+            );
+            return Ok(());
+        }
+        Self::validate_lists(
+            self.allow_order_lists,
+            self.max_working_orders_per_instrument,
+        )
+    }
+
     pub(crate) fn validate_lists(enabled: bool, per_instrument: usize) -> anyhow::Result<()> {
         anyhow::ensure!(
             !enabled || per_instrument >= 2,

@@ -887,6 +887,15 @@ To submit a list of distinct shares and funds, also opt in with
 `config = config.with_mixed_cash_lists()` in Python. Both return a new
 configuration. At least two shares or funds must have explicit limits in
 the order scope. Multi-order amendments still require one instrument.
+
+To limit working orders to one per instrument across standalone orders
+and lists, use `execution_client::with_distinct_cash_lists(config.as_ref())?`
+in Rust or `config = config.with_distinct_cash_lists()` in Python.
+Apply it to a cash list configuration before registering the client.
+The copy keeps the account limit and deadline. Check that
+`max_working_orders_per_instrument` is 1 in the returned policy.
+An existing working order occupies its instrument's slot.
+
 Each submission requires fresh capacity for all remaining orders and the
 broker's estimate of their fees. A later refusal can leave earlier limits
 working. See [order list recovery](PARITY.md#direct-order-lists-at-t-bank)
