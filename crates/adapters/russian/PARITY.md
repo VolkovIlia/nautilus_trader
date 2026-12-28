@@ -5909,14 +5909,21 @@ cargo test -p nautilus-russian --features production-node --lib production_deriv
 ```
 
 The four cases of `production_derivative_sale_postgres_restart` use the
-long-only production factory with model broker responses. Each case runs
+production factory with model broker responses. Each case starts with
 six LiveNode instances against its own isolated database. The node recovers
 a two-fill purchase and reloads it twice. The next node restores an
 initialized IOC sale with its original netting target before applying any
 sale fills. Two more restarts verify the execution identities, final fees,
 RUB balance and open position index before and after reconciliation.
 Partial exits leave five native units. Complete exits leave no open position.
-These tests do not send broker orders.
+
+After a complete exit, three more LiveNode instances use the same database
+with the two-entry policy. The first loads the closed position and a new
+initialized purchase before receiving the fifth execution. The other two
+check the restored position both before and after broker reconciliation.
+The original four fills belong to the closed cycle. The current position
+contains only the new five-unit fill. The futures case uses a DAY purchase
+and the option case uses IOC. These tests do not send broker orders.
 
 Use the same database setup as above with a **fresh database for each
 case**. For example, run the following for the partial futures exit.

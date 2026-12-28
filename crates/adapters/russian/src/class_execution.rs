@@ -9200,6 +9200,7 @@ pub(crate) mod tests {
         risk: &crate::production_risk::ProductionDerivativeRisk,
         mut cache: Cache,
         at: UnixNanos,
+        reentry: Option<UUID4>,
     ) {
         use nautilus_common::{cache::netting_position_id, clock::VirtualClock};
         use nautilus_model::{
@@ -9249,23 +9250,26 @@ pub(crate) mod tests {
         };
         let cache = CacheView::new(Rc::new(RefCell::new(cache)));
         let create = || {
-            ClassExecutionClient::new(
+            let client = ClassExecutionClient::new(
                 client,
                 trader,
                 cache.clone(),
                 Rc::new(RefCell::new(VirtualClock::new())),
                 ClassMode::ProductionDerivative(&config),
             )
-            .unwrap()
-            .with_contract_long_only(risk.clone())
-            .unwrap()
+            .unwrap();
+            if reentry.is_some() {
+                client.with_contract_cycles(risk.clone(), 2).unwrap()
+            } else {
+                client.with_contract_long_only(risk.clone()).unwrap()
+            }
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let adapter = create();
+            let mut adapter = create();
             assert!(
                 adapter
                     .admission
@@ -9297,6 +9301,21 @@ pub(crate) mod tests {
             assert_eq!(denied.client_order_id, cmd.client_order_id);
             let fenced = std::fs::read(&path).unwrap();
             assert!(fenced.starts_with(&before) && fenced.len() > before.len());
+
+            if let Some(request) = reentry {
+                let receipts: Vec<_> =
+                    serde_json::Deserializer::from_slice(&fenced[before.len()..])
+                        .into_iter::<serde_json::Value>()
+                        .collect::<Result<_, _>>()
+                        .unwrap();
+                assert_eq!(
+                    receipts[0]["DirectAdmission"]["reduction"]["purchases"],
+                    serde_json::json!([request])
+                );
+            }
+            // Receiving the denial does not mean the submitting worker
+            // has released its journal owner. Drain it before restart.
+            adapter.disconnect().await.unwrap();
             drop(adapter);
             let resumed = create();
             assert!(
@@ -9318,7 +9337,7 @@ pub(crate) mod tests {
         cut: &ClassCut,
     ) -> Cache {
         use nautilus_common::{clock::VirtualClock, factories::ExecutionClientFactory};
-        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_execution::engine::{ExecutionEngine, config::ExecutionEngineConfig};
 
         use crate::execution_client::{
             TBankProductionExecutionConfig, TBankProductionExecutionFactory,
@@ -9483,7 +9502,16 @@ pub(crate) mod tests {
                 clock.clone(),
             )
             .unwrap();
-        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        // Preserve the live node's replay log when a later purchase
+        // reuses the same netting position ID.
+        let config = (journal.purchase_count() > 1 && cut.orders.iter().any(|row| row.reduce_only))
+            .then(|| {
+                ExecutionEngineConfig::builder()
+                    .carry_replay_events_on_reopen(true)
+                    .build()
+                    .unwrap()
+            });
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), config);
         engine.register_client(adapter).unwrap();
 
         for _ in 0..2 {
@@ -9556,7 +9584,13 @@ pub(crate) mod tests {
             } else {
                 let position = cache.position(cache.position_id(&id).unwrap()).unwrap();
                 assert_eq!(
-                    position.events.len(),
+                    position.events.len()
+                        + position
+                            .replay_closed_cycles()
+                            .unwrap()
+                            .iter()
+                            .map(|prior| prior.events.len())
+                            .sum::<usize>(),
                     cut.facts
                         .iter()
                         .filter(|fact| fact.instrument_id == instrument)

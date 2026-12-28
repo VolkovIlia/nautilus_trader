@@ -31,6 +31,7 @@ enum Prior {
     ExitDenied,
     EntryInitialized,
     SaleInitialized,
+    ReentryInitialized,
     LongSettled,
 }
 
@@ -114,6 +115,34 @@ impl ExecutionClient for ReplayClient {
             Prior::Initialized => (0, 0),
             Prior::Partial => (4, 2),
             Prior::Settled | Prior::ExitInitialized | Prior::ExitDenied => (5, 0),
+            Prior::ReentryInitialized => {
+                assert!(self.adapter.requires_netting_reduction_target());
+                assert_eq!(facts.len(), 4);
+
+                for report in self.status.order_reports().values() {
+                    let id = report.client_order_id.unwrap();
+                    let order = cache.try_order_owned(&id)?;
+                    assert_eq!(cache.client_id(&id), Some(&self.client_id()));
+                    if id == ClientOrderId::from("REOPEN") {
+                        assert_eq!(order.status(), OrderStatus::Initialized);
+                        assert!(cache.position_id(&id).is_none());
+                        assert!(order.trade_ids().is_empty());
+                    } else {
+                        let target = nautilus_common::cache::netting_position_id(
+                            order.instrument_id(),
+                            order.strategy_id(),
+                        );
+                        assert_eq!(cache.position_id(&id), Some(&target));
+                        let position = cache.position(&target).unwrap();
+                        assert!(position.is_closed());
+                        assert_eq!(position.events.len(), 4);
+                        assert_eq!(order.status(), OrderStatus::Filled);
+                        assert_eq!(order.trade_ids().len(), 2);
+                    }
+                }
+                self.connected = true;
+                return Ok(());
+            }
             Prior::EntryInitialized | Prior::SaleInitialized | Prior::LongSettled => {
                 assert!(self.adapter.requires_netting_reduction_target());
 
@@ -413,7 +442,13 @@ fn restart_cuts(
         .collect();
     let attempts: &[Prior] = if risk.is_some() {
         assert_eq!(scope.instruments().len(), 1);
-        orders.sort_by_key(|order| order.is_reduce_only());
+        orders.sort_by_key(|order| {
+            (
+                order.client_order_id() == ClientOrderId::from("REOPEN"),
+                order.is_reduce_only(),
+            )
+        });
+
         match orders.as_slice() {
             [entry] if !entry.is_reduce_only() => &[
                 Prior::EntryInitialized,
@@ -425,6 +460,15 @@ fn restart_cuts(
                 Prior::LongSettled,
                 Prior::LongSettled,
             ],
+            [entry, exit, next]
+                if !entry.is_reduce_only() && exit.is_reduce_only() && !next.is_reduce_only() =>
+            {
+                &[
+                    Prior::ReentryInitialized,
+                    Prior::LongSettled,
+                    Prior::LongSettled,
+                ]
+            }
             _ => panic!("expected a purchase and an optional targeted sale"),
         }
     } else {
@@ -457,7 +501,13 @@ fn restart_cuts(
         let orders = orders.clone();
         let risk = risk.cloned();
         std::thread::spawn(move || {
-            let policy = risk.map(|risk| config.clone().with_derivative_long_only(risk).unwrap());
+            let policy = risk.map(|risk| {
+                if orders.len() == 3 {
+                    config.clone().with_derivative_cycles(risk, 2).unwrap()
+                } else {
+                    config.clone().with_derivative_long_only(risk).unwrap()
+                }
+            });
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -482,6 +532,17 @@ async fn run_node(
 
     if matches!(prior, Prior::Initialized | Prior::EntryInitialized) {
         seed_cache(&db, &config, &orders, &state, status.client_id).await;
+    } else if prior == Prior::ReentryInitialized {
+        let next = &orders[2];
+        assert_eq!(next.client_order_id(), ClientOrderId::from("REOPEN"));
+        let mut writer = db
+            .create(trader, UUID4::new(), CacheConfig::default())
+            .await
+            .unwrap();
+        writer.add_order(next, Some(status.client_id)).unwrap();
+        let loaded = writer.load_full_recovery().await.unwrap();
+        assert_eq!(loaded.cache.orders.len(), 3);
+        writer.close().unwrap();
     } else if prior == Prior::SaleInitialized {
         let exit = &orders[1];
         assert!(exit.is_reduce_only());
@@ -526,7 +587,10 @@ async fn run_node(
     node.start().await.unwrap();
     if !matches!(
         prior,
-        Prior::EntryInitialized | Prior::SaleInitialized | Prior::LongSettled
+        Prior::EntryInitialized
+            | Prior::SaleInitialized
+            | Prior::ReentryInitialized
+            | Prior::LongSettled
     ) {
         check_interrupted(&node.kernel().cache().borrow());
     }
@@ -716,7 +780,26 @@ fn check_recovery(cache: &Cache, state: &AccountState, status: &ExecutionMassSta
             .iter()
             .filter(|fact| fact.instrument_id == report.instrument_id)
             .collect();
-        assert_eq!(position.events.len(), facts.len());
+        let closed = position.replay_closed_cycles().unwrap();
+        if status
+            .order_reports()
+            .values()
+            .any(|row| row.client_order_id == Some(ClientOrderId::from("REOPEN")))
+        {
+            assert_eq!(closed.len(), 1);
+            assert_eq!(closed[0].events.len(), 4);
+            assert!(closed[0].is_closed());
+            assert_eq!(position.opening_order_id, ClientOrderId::from("REOPEN"));
+            assert_eq!(position.events.len(), 1);
+        } else {
+            assert!(closed.is_empty());
+        }
+        let fills: Vec<_> = closed
+            .iter()
+            .flat_map(|cycle| &cycle.events)
+            .chain(&position.events)
+            .collect();
+        assert_eq!(fills.len(), facts.len());
         assert_eq!(
             position.signed_qty,
             status.position_reports()[&report.instrument_id][0].signed_decimal_qty
@@ -734,11 +817,7 @@ fn check_recovery(cache: &Cache, state: &AccountState, status: &ExecutionMassSta
         assert_eq!(open.len(), usize::from(!flat));
 
         for fact in facts {
-            let fill = position
-                .events
-                .iter()
-                .find(|f| f.trade_id == fact.trade_id)
-                .unwrap();
+            let fill = fills.iter().find(|f| f.trade_id == fact.trade_id).unwrap();
             assert_eq!(Some(fill.client_order_id), fact.client_order_id);
             assert_eq!(fill.last_qty, fact.last_qty);
             assert_eq!(fill.last_px, fact.last_px);

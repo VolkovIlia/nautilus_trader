@@ -2916,7 +2916,8 @@ pub(crate) mod tests {
         .unwrap();
         let purchase = owner.journal().production_contract_request().unwrap();
         let entry = owner.journal().order(purchase).unwrap();
-        let native = original.try_order_owned(&entry.client_order_id()).unwrap();
+        let entry_id = entry.client_order_id();
+        let native = original.try_order_owned(&entry_id).unwrap();
         owner
             .enable_contract_long_only(risk.clone(), native.trader_id(), class)
             .unwrap();
@@ -3192,7 +3193,10 @@ pub(crate) mod tests {
             } else {
                 "EXECUTION_REPORT_STATUS_CANCELLED"
             });
-            let mut history = scope.replay((at.as_u64() + 10).into(), operations).unwrap();
+            let mut history = scope
+                .replay((at.as_u64() + 10).into(), operations.clone())
+                .unwrap();
+
             for row in &mut history.executions {
                 let (op, wire) = if row.operation_id == "sale" {
                     (&execution, &state)
@@ -3254,6 +3258,7 @@ pub(crate) mod tests {
                 class.instruments(),
             )
             .unwrap();
+            let mut reentry = None;
             let mut fresh = batch.standalone_command().unwrap().order_init.clone();
             fresh.client_order_id = ClientOrderId::from("REOPEN");
             fresh.event_id = UUID4::new();
@@ -3479,6 +3484,105 @@ pub(crate) mod tests {
                                 .is_err()
                         );
                     }
+                    drop(replay);
+                    let mut replay = reopen();
+                    let mut ledger = operations.clone();
+                    let mut op = rows[1].clone();
+                    let mut fee_op = rows[2].clone();
+                    let mut confirmed = buy.clone();
+                    let price_value = json!({"units":"1","nano":200_000_000,"currency":if future {"pt."} else {"rub"}});
+                    let payment = 6_000_000_000_i128 * if future { 100 } else { 2 };
+                    op["id"] = json!("next");
+                    op["quantity"] = json!("5");
+                    op["date"] = json!(stamp(12));
+                    op["quantityDone"] = json!("5");
+                    op["quantityRest"] = json!("0");
+                    op["payment"] = money(-payment);
+                    op["commission"] = money(-10_000_000);
+                    op["tradesInfo"]["trades"] = json!([{"num":"reentry","date":stamp(11),"quantity":"5","price":price_value}]);
+                    fee_op["id"] = json!("next-fee");
+                    fee_op["parentOperationId"] = json!("next");
+                    fee_op["payment"] = money(-10_000_000);
+                    fee_op["date"] = json!(stamp(13));
+                    ledger.extend([op.clone(), fee_op]);
+                    confirmed["orderId"] = json!("next");
+                    confirmed["orderRequestId"] = json!(candidate.command_id.to_string());
+                    confirmed["orderDate"] = json!(stamp(10));
+                    confirmed["timeInForce"] = order.request_body().unwrap()["timeInForce"].clone();
+                    confirmed["lotsRequested"] = json!("1");
+                    confirmed["lotsExecuted"] = json!("1");
+                    confirmed["executedOrderPrice"] = money(payment);
+                    confirmed["executedCommission"] = money(10_000_000);
+                    confirmed["stages"] = json!([{"tradeId":"reentry","executionTime":stamp(11),"quantity":"1","price":price_value}]);
+                    let mut next = scope.replay((at.as_u64() + 20).into(), ledger).unwrap();
+                    for row in &mut next.executions {
+                        let (op, wire) = match row.operation_id.as_str() {
+                            "next" => (&op, &confirmed),
+                            "sale" => (&execution, &state),
+                            _ => (&rows[1], buy),
+                        };
+                        let broker = scope.verify(row, op, wire.clone()).unwrap();
+                        row.confirm_opening(&broker, item, wire).unwrap();
+                        next.orders.insert(row.operation_id.clone(), broker);
+                    }
+                    assert_eq!(
+                        next.cash_nanos,
+                        cash - 10_000_000 - if future { 0 } else { payment }
+                    );
+                    assert_eq!(next.positions[&instrument], Decimal::from(5));
+                    let progress = replay
+                        .contract_group_progress(&next, &[], HashMap::new())
+                        .unwrap();
+                    replay
+                        .retain_contract_group(next.clone(), vec![], progress)
+                        .unwrap();
+                    drop(replay);
+                    let replay = reopen();
+
+                    for original in [entry_id, cmd.client_order_id] {
+                        fresh_cache
+                            .add_order(
+                                cache.try_order_owned(&original).unwrap(),
+                                cache.position_id(&original).copied(),
+                                Some(client),
+                                false,
+                            )
+                            .unwrap();
+                    }
+                    let (retained, next_state, next_status) =
+                        crate::class_recovery::contract_replay_snapshot(
+                            &branch,
+                            class,
+                            &replay,
+                            &next,
+                            &[],
+                            &fresh_cache,
+                        );
+                    let reopened = retained.position(&target).unwrap();
+                    assert_eq!(reopened.opening_order_id, candidate.client_order_id);
+                    assert_eq!(reopened.events.len(), 1);
+                    assert_eq!(reopened.signed_qty, Decimal::from(5));
+                    let cycles = reopened.replay_closed_cycles().unwrap();
+                    assert_eq!(cycles.len(), 1);
+                    assert_eq!(cycles[0].events.len(), 4);
+                    assert_eq!(cycles[0].opening_order_id, entry_id);
+
+                    drop(reopened);
+                    crate::class_execution::tests::check_long_only_exit(
+                        &branch,
+                        class,
+                        risk,
+                        retained,
+                        next.as_of,
+                        Some(candidate.command_id),
+                    );
+
+                    if snapshot.is_some() && (tif == TimeInForce::Day) == future {
+                        let copy = dir.path().join("settled-reentry.jsonl");
+                        std::fs::copy(&branch, &copy).unwrap();
+                        reentry = Some((copy, fresh_cache, next_state, next_status));
+                    }
+
                     assert!(price(&estimate, cash, opening.cash_nanos).is_err());
                     assert!(price(&estimate, cash + 1, cash).is_err());
                     let mut stale = estimate;
@@ -3526,6 +3630,10 @@ pub(crate) mod tests {
                 && selected == filled
             {
                 restart(&path, class, &cache, state, status, risk);
+                if filled == 2 {
+                    let (path, orders, state, status) = reentry.unwrap();
+                    restart(&path, class, &orders, state, status, risk);
+                }
             }
 
             if filled == 1 {
@@ -3535,6 +3643,7 @@ pub(crate) mod tests {
                     risk,
                     retained,
                     history.as_of,
+                    None,
                 );
             }
         }
@@ -3878,6 +3987,7 @@ pub(crate) mod tests {
                 risk,
                 retained,
                 history.as_of,
+                None,
             );
 
             if let Some(prior) = &partial_cache {
