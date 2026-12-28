@@ -5975,6 +5975,35 @@ async def test_account_discovery_checks_bond_fx_and_history_before_io() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["sandbox", "production"])
+async def test_spot_account_state_rejects_invalid_scope_before_io(environment: str) -> None:
+    """
+    Reject unrelated wallets and ambiguous custody before reading a broker account.
+    """
+    client = TBankHistoryClient(environment, "test-token")
+    shares, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+
+    for age in (0, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="spot observation budget"):
+            await client.spot_account_state("account", shares, max_age_ns=age)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.spot_account_state("../other", shares)
+
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    ambiguous, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
+    with pytest.raises(RuntimeError, match="ambiguous position UID"):
+        await client.spot_account_state("account", ambiguous)
+
+    for listing in [
+        ["future", _future_listing("TYPE_SECURITY", "SBER")],
+        ["currency", currency_listing("cny", 1)],
+    ]:
+        mixed = TBankInstrumentProvider.from_listings(json.dumps([listing]), 100)
+        with pytest.raises(RuntimeError, match="expected shares, funds or bonds"):
+            await client.spot_account_state("account", mixed)
+
+
+@pytest.mark.asyncio
 async def test_derivative_snapshot_rejects_incomplete_scope_before_io() -> None:
     """
     Reject incompatible account inventories before requesting broker data.

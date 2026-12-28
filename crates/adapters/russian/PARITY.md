@@ -5298,6 +5298,29 @@ Other contracts may share the account. The result contains fills only.
 Use account reconciliation separately to verify balances and positions.
 A securities transfer cannot establish option expiration.
 
+For shares, funds and bonds settling in RUB, use
+`TBankClient::spot_account_state` in Rust or the matching Python method
+in either environment. Supply a provider covering the entire account.
+
+```python
+state, reports = await client.spot_account_state(account, provider, max_age_ns=30_000_000_000)
+wallet = state.balances[0]
+custody = state.info["tbank.spot.v1"]["positions"]
+```
+
+The account event and reports use the same second portfolio receipt time.
+Two reads of positions, portfolio and withdrawal limits must agree on
+the wallet, reservations and inventory. Reports follow provider order and
+include flat listings. The custody map uses native instrument IDs and
+records `free_units` and `blocked_units` for reported holdings. For bonds,
+`dirty_rub_nanos` and `accrued_rub_nanos` are decimal strings for the
+entire holding when broker totals reconcile. A missing mark is null.
+The cash balance excludes security values and accrued interest.
+
+This observation does not identify which orders own a block, restore
+historical cost or authorize submission. Sandbox execution still requires
+separate scopes for equities and bonds.
+
 Use `TBankClient::derivative_account_state` or the corresponding Python
 method when you need the native account event alongside the positions.
 

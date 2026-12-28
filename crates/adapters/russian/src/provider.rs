@@ -1890,6 +1890,28 @@ impl TBankInstrumentUniverse {
         Ok((item, TermsBook::new(terms)?))
     }
 
+    pub(crate) fn check_spot_inventory(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.manifests.is_empty()
+                && self.manifests.iter().all(|m| matches!(
+                    m.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+                )),
+            "expected shares, funds or bonds for a spot account"
+        );
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let book = self.current_book();
+
+        for manifest in &self.manifests {
+            let terms = book.resolve(manifest.mapping.instrument, at, at)?;
+            anyhow::ensure!(
+                terms.money.currency == Currency::RUB(),
+                "spot snapshot requires RUB settlement"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_derivative_inventory(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.manifests.iter().any(|m| matches!(
