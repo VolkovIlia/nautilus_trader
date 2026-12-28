@@ -8,6 +8,7 @@ mod active_orders;
 mod bond_fx;
 mod capabilities;
 mod cash_price;
+mod cash_rollover;
 mod derivative_preview;
 mod derivative_price;
 mod execution;

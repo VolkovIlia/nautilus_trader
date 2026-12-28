@@ -2225,6 +2225,42 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Await two production cash audits around the next Moscow midnight.
+    /// Return the prior audit, current audit, opening inventory and equity in RUB nanounits.
+    #[pyo3(signature = (provider, account, day_start_secs, *, max_span_ns=120_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankCashHistoryAudit, TBankCashHistoryAudit, TBankCashOpening, int]]", imports = ("typing",)))]
+    fn audit_production_cash_rollover<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        day_start_secs: u64,
+        max_span_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (previous, current, inner, value) = provider
+                .get()
+                .universe
+                .audit_production_cash_rollover(
+                    &client,
+                    &account,
+                    day_start_secs,
+                    max_span_ns,
+                    max_pages,
+                )
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok((
+                PyTBankCashHistoryAudit::from(previous),
+                PyTBankCashHistoryAudit::from(current),
+                PyTBankCashOpening { inner },
+                value,
+            ))
+        })
+    }
+
     /// Estimate opening margin for a futures limit in exchange points and whole lots.
     /// Does not check wallet coverage, reserve funds or grant permission to trade.
     #[pyo3(signature = (provider, account, instrument_id, side, lots, price, *, max_age_ns=30_000_000_000))]

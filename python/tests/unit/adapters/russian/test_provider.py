@@ -6923,6 +6923,46 @@ async def test_broker_report_tasks_require_valid_production_scope_before_io() ->
 
 
 @pytest.mark.asyncio
+async def test_production_cash_rollover_validates_scope_and_deadline_before_waiting() -> None:
+    """
+    Reject unrelated accounts and dates before waiting or contacting the broker.
+    """
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+    client = TBankHistoryClient("production", "test-token")
+    midnight = 21 * 3600
+    with pytest.raises(RuntimeError, match="production endpoint required"):
+        await sandbox.audit_production_cash_rollover(provider, "account", midnight)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.audit_production_cash_rollover(provider, "", midnight)
+    with pytest.raises(RuntimeError, match="requires the next Moscow midnight"):
+        await client.audit_production_cash_rollover(provider, "account", midnight)
+    with pytest.raises(RuntimeError, match="timestamp overflow"):
+        await client.audit_production_cash_rollover(provider, "account", 86_400 * 10**9 + midnight)
+
+    for span in (0, 1, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="invalid Moscow midnight or cash rollover span"):
+            await client.audit_production_cash_rollover(
+                provider,
+                "account",
+                midnight,
+                max_span_ns=span,
+            )
+
+    for pages in (0, 101):
+        with pytest.raises(RuntimeError, match="invalid cash audit limits"):
+            await client.audit_production_cash_rollover(
+                provider,
+                "account",
+                midnight,
+                max_pages=pages,
+            )
+
+    with pytest.raises(RuntimeError, match="invalid Moscow midnight or cash rollover span"):
+        await client.audit_production_cash_rollover(provider, "account", midnight + 1)
+
+
+@pytest.mark.asyncio
 async def test_production_cash_day_rejects_invalid_scope_before_io() -> None:
     """
     Reject invalid scope before reading broker operations.

@@ -629,6 +629,17 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[tuple[TBankCashHistoryAudit, TBankCashOpening]]: ...
+    def audit_production_cash_rollover(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        day_start_secs: int,
+        *,
+        max_span_ns: int = ...,
+        max_pages: int = 10,
+    ) -> typing.Awaitable[
+        tuple[TBankCashHistoryAudit, TBankCashHistoryAudit, TBankCashOpening, int]
+    ]: ...
     def futures_order_margin(
         self,
         provider: TBankInstrumentProvider,

@@ -8607,7 +8607,30 @@ For carried securities it returns `None`. Obtain an independent valuation
 for that boundary before setting the risk profile. The report never
 authorizes trading or changes an existing profile.
 
-For carried holdings, retain a reconciled audit immediately before
+For a quiet RUB portfolio of shares, funds and bonds, a single call can
+collect the two observations. Pass the next Moscow midnight in UTC Unix
+seconds. Keep the task running until the second read finishes.
+
+```python
+previous, audit, opening, observed_equity = await history_client.audit_production_cash_rollover(
+    provider,
+    broker_account,
+    day_start_secs,
+    max_span_ns=120_000_000_000,
+    max_pages=10,
+)
+```
+
+Rust exposes `TBankInstrumentUniverse::audit_production_cash_rollover`.
+By default the first audit starts 60 seconds before midnight, or immediately
+if called later. It must finish before midnight. The second audit starts
+at midnight and must finish within the next 60 seconds. Each half includes
+instrument verification. Clock changes, a slow connection, incomplete
+history or a valuation change can prevent confirmation. A failed call
+does not roll forward to the following day. No journal or risk limits
+are created or modified.
+
+To manage the two reads separately, retain a reconciled audit immediately before
 Moscow midnight. After midnight, request the day audit with the same
 account and instrument universe. Both reads require a quiet account.
 
