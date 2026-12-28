@@ -855,14 +855,14 @@ impl TBankClient {
                 "active order state changed"
             );
 
-            let mut lost_ack = false;
+            let mut verify_progress = false;
 
             if let Some(journal) = journal {
                 let request = journal
                     .request_for_client(listed.request)
                     .context("missing active request")?;
 
-                if journal.latest(request).is_none() {
+                if journal.latest(request).is_none() || !listed.filled.is_zero() {
                     let order = journal
                         .order(request)
                         .context("missing derivative intent")?;
@@ -876,20 +876,20 @@ impl TBankClient {
                         recovered.insert(request, observation).is_none(),
                         "duplicate recovered request"
                     );
-                    lost_ack = true;
+                    verify_progress = true;
                 }
             }
 
             // Even a status-only read must confirm every trade before it
-            // can reconstruct an acknowledgement missing from the journal.
-            if with_trades || lost_ack {
+            // can replace missing or incomplete local evidence for this read.
+            if with_trades || verify_progress {
                 let trades = ActiveTrades::read(&listed, account_id, &state, terms, false, now())?;
                 trades.verify(&ActiveTrades::read(
                     &listed, account_id, row, terms, true, first_at,
                 )?)?;
                 executions.insert(listed.venue, trades);
             }
-            confirmed.push((listed, lost_ack));
+            confirmed.push((listed, verify_progress));
         }
 
         // The live engine follows an open-only omission with a targeted
@@ -913,8 +913,8 @@ impl TBankClient {
         }
         // Re-read after the first pass across the whole account. Equal lot
         // totals alone cannot rule out a changed trade ID or execution price.
-        for (order, lost_ack) in &confirmed {
-            if !*lost_ack && (!with_trades || order.filled.is_zero()) {
+        for (order, verify_progress) in &confirmed {
+            if !*verify_progress && (!with_trades || order.filled.is_zero()) {
                 continue;
             }
             let item = &verified[&order.instrument];
@@ -943,7 +943,7 @@ impl TBankClient {
         let mut facts = Vec::new();
         let mut seen = HashSet::new();
 
-        for (order, lost_ack) in &confirmed {
+        for (order, verify_progress) in &confirmed {
             let item = &verified[&order.instrument];
             let terms = book.resolve(order.instrument, end, end)?;
             anyhow::ensure!(
@@ -960,7 +960,7 @@ impl TBankClient {
                 "active order list changed"
             );
 
-            if with_trades || *lost_ack {
+            if with_trades || *verify_progress {
                 let trades = executions
                     .remove(&order.venue)
                     .context("missing active trade evidence")?;
@@ -2016,6 +2016,165 @@ mod tests {
         assert!(decode(&row).is_err());
         drop(retained);
         assert_eq!(std::fs::read(&path).unwrap(), prior);
+    }
+
+    #[rstest::rstest]
+    fn active_derivative_private_recovery_is_read_only(
+        #[values(true, false)] future: bool,
+        #[values(true, false)] lost_ack: bool,
+        #[values(true, false)] order_stream: bool,
+    ) {
+        use nautilus_core::UUID4;
+
+        use crate::{
+            orders::{BrokerOrderStatus, PreparedOrder},
+            private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch},
+        };
+
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        let mut row = state();
+        let currency = if future {
+            item.manifest.family = InstrumentFamily::Future;
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+            row["initialSecurityPrice"]["currency"] = json!("pt.");
+            "pt."
+        } else {
+            item.manifest.family = InstrumentFamily::Option;
+            "rub"
+        };
+        let request = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("native"),
+            &item,
+            &terms,
+            OrderSide::Sell,
+            OrderInstruction::LimitDay,
+            Decimal::from(30),
+            Some(Decimal::new(125, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        row["orderRequestId"] = json!(request.to_string());
+        row["lotsRequested"] = json!("3");
+        row["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+        row["lotsExecuted"] = json!("2");
+        row["stages"] = json!([
+            {"tradeId":"one","quantity":"1","executionTime":"1970-01-01T00:00:00.000000013Z",
+                "price":{"currency":currency,"units":"1","nano":260_000_000}},
+            {"tradeId":"two","quantity":"1","executionTime":"1970-01-01T00:00:00.000000014Z",
+                "price":{"currency":currency,"units":"1","nano":270_000_000}},
+        ]);
+        let obs = BrokerOrderObservation::decode_listed_derivative(
+            &order,
+            row.clone(),
+            &terms,
+            18.into(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late-stream");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+
+        if !lost_ack {
+            let mut first = obs.clone();
+            first.lots_executed = 1;
+            first.stages.truncate(1);
+            first.observed_at = 14.into();
+            journal.observe(first).unwrap();
+        }
+        let trade = PrivateTrade {
+            trade_id: "two".into(),
+            quantity: 10,
+            quote_nanos: obs.stages[1].price.amount_nanos,
+            execution_at: 14.into(),
+        };
+
+        if order_stream {
+            journal
+                .observe_private_state(PrivateOrderState {
+                    session: UUID4::new(),
+                    ordinal: 1,
+                    stream_id: "orders".into(),
+                    account: order.account().into(),
+                    venue_order_id: obs.venue_order_id.clone(),
+                    request_id: Some(request.to_string()),
+                    instrument_uid: order.uid().into(),
+                    side: order.side(),
+                    status: BrokerOrderStatus::Partial,
+                    order_type: 1,
+                    time_in_force: 1,
+                    lot_size: 10,
+                    requested: 3,
+                    executed: 2,
+                    left: 1,
+                    cancelled: 0,
+                    created_at: obs.order_date,
+                    completion_at: None,
+                    received_at: 16.into(),
+                    trades: vec![trade],
+                    provisional: false,
+                })
+                .unwrap();
+        } else {
+            journal
+                .observe_private(PrivateTradeBatch {
+                    session: UUID4::new(),
+                    ordinal: 1,
+                    stream_id: "trades".into(),
+                    account: order.account().into(),
+                    venue_order_id: obs.venue_order_id.clone(),
+                    instrument_uid: order.uid().into(),
+                    side: order.side(),
+                    created_at: 15.into(),
+                    received_at: 16.into(),
+                    trades: vec![trade],
+                })
+                .unwrap();
+        }
+        drop(journal);
+
+        let prior = std::fs::read(&path).unwrap();
+        let journal = OrderJournal::read_scoped(&path, "account", None).unwrap();
+        let verify =
+            |state| journal.verify_active_derivative_inventory(&HashMap::from([(request, state)]));
+        assert!(journal.verify_private_recovery_inventory().is_err());
+        let listed =
+            ActiveLimit::decode(&row, &item, &terms, false, 18.into(), Some(&journal), None)
+                .unwrap();
+        assert_eq!(listed.request, order.client_order_id());
+        verify(obs.clone()).unwrap();
+
+        for field in ["venue", "trade", "price", "missing", "date"] {
+            let mut wrong = obs.clone();
+
+            match field {
+                "venue" => wrong.venue_order_id = "other".into(),
+                "trade" => wrong.stages[1].trade_id = "other".into(),
+                "price" => wrong.stages[1].price = wrong.stages[0].price,
+                "missing" => wrong.stages.clear(),
+                "date" if !lost_ack || order_stream => wrong.order_date = Some(11.into()),
+                "date" => wrong.order_date = None,
+                _ => unreachable!(),
+            }
+            assert!(verify(wrong).is_err(), "{field}");
+        }
+
+        if !lost_ack {
+            let mut wrong = obs;
+            wrong.stages[0].trade_id = "changed".into();
+            assert!(verify(wrong).is_err());
+        }
+        assert_eq!(journal.latest(request).is_none(), lost_ack);
+        assert!(journal.verify_private_recovery_inventory().is_err());
+        assert_eq!(journal.pending(), vec![request]);
+        drop(journal);
+        assert_eq!(std::fs::read(path).unwrap(), prior);
     }
 
     #[rstest::rstest]

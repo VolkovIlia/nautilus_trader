@@ -5318,7 +5318,7 @@ impl OrderJournal {
     }
 
     // Only the active DAY reader may supply broker evidence for a lost
-    // acknowledgement. Never make these observations durable or admissible.
+    // acknowledgement or an active partial fill. This evidence is read-only.
     pub(crate) fn verify_active_derivative_inventory(
         &self,
         recovered: &HashMap<UUID4, BrokerOrderObservation>,
@@ -5332,7 +5332,8 @@ impl OrderJournal {
             let order = self.order(*id).context("unknown active request")?;
             anyhow::ensure!(
                 obs.request_id == *id
-                    && self.latest(*id).is_none()
+                    && (self.latest(*id).is_none() || obs.lots_executed > 0)
+                    && obs.order_date.is_some()
                     && !obs.status.is_terminal()
                     && order.listing.is_some()
                     && order.instruction() == OrderInstruction::LimitDay
@@ -5344,6 +5345,31 @@ impl OrderJournal {
             );
             self.validate_listed_order(obs)?;
             crate::reports::verify_execution_prefix(order, obs, &obs.stages)?;
+            crate::reports::verify_execution_prefix_extension(
+                &self
+                    .stages(*id)
+                    .context("missing retained derivative stages")?,
+                &obs.stages,
+            )?;
+
+            if let Some(state) = self.private_state(&obs.venue_order_id) {
+                anyhow::ensure!(
+                    state.executed <= obs.lots_executed
+                        && state.created_at.is_none_or(|at| Some(at) == obs.order_date),
+                    "private derivative state differs from broker recovery"
+                );
+            }
+
+            // The stream may have started mid-order. The repeated broker
+            // reads must cover every private trade, including its identity.
+            // validate_listed_order already checked price, units and time.
+            if let Some(trades) = self.private_order_trades.get(&obs.venue_order_id) {
+                let ids: HashSet<_> = obs.stages.iter().map(|stage| &stage.trade_id).collect();
+                anyhow::ensure!(
+                    trades.keys.iter().all(|(_, trade)| ids.contains(trade)),
+                    "recovered derivative omits a private execution"
+                );
+            }
         }
         self.verify_private_inventory_inner(true, Some(recovered))
     }
@@ -5354,16 +5380,23 @@ impl OrderJournal {
         recovered: Option<&HashMap<UUID4, BrokerOrderObservation>>,
     ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
+        let mut temporary = HashSet::new();
+
+        for obs in recovered.into_iter().flat_map(|orders| orders.values()) {
+            anyhow::ensure!(
+                temporary.insert(obs.venue_order_id.as_str()),
+                "duplicate recovered venue order"
+            );
+        }
+        let bound = |venue: &str| self.aliases.contains_key(venue) || temporary.contains(venue);
         anyhow::ensure!(
-            self.private_states
-                .keys()
-                .all(|venue| self.aliases.contains_key(venue)),
+            self.private_states.keys().all(|venue| bound(venue)),
             "unresolved private order inventory"
         );
         anyhow::ensure!(
             self.private_trades
                 .values()
-                .all(|trade| self.aliases.contains_key(&trade.venue_order_id)),
+                .all(|trade| bound(&trade.venue_order_id)),
             "unresolved private trade inventory"
         );
 
@@ -5371,8 +5404,8 @@ impl OrderJournal {
             if self.abandoned_replacements.contains(id) {
                 continue;
             }
-            // Unbound private state and trades were rejected above. The
-            // complete independent broker state was validated by the reader.
+            // The active reader verified these orders against a complete,
+            // independently repeated broker snapshot and private evidence.
             if recovered.is_some_and(|orders| orders.contains_key(id)) {
                 continue;
             }

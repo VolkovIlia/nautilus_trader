@@ -585,13 +585,18 @@ the entire active inventory. A broker instruction that contradicts the
 journal still fails. The sandbox omitted time in force on both REST reads
 for two simultaneous futures purchases.
 
-If a DAY submission was recorded but its first acknowledgement was lost,
-the active reader requires both lists and two matching individual states
-for that request. A partial execution then requires complete trade evidence
-even for a status query. Recovery requires the retained listing and rejects
-unresolved replacements and unbound private events. The observation leaves
-the submission pending in the journal. Only execution client reconciliation
-can advance the durable order state.
+If a DAY submission lost its first acknowledgement or a journaled order
+has a partial fill, both order lists and two individual states must agree.
+Even a status query requires a complete execution history from the individual
+states. Each trade reported by either list, the journal or a private stream
+must match that history. A private stream can start after the first trade.
+
+The reader can associate a private event with a missing acknowledgement
+for the duration of this query. It checks the original request, venue
+order, listing, side, quantities, trade identities, prices and times.
+Unrelated private events and unresolved replacements block the snapshot.
+The journal remains unchanged. Only execution client reconciliation can
+advance the durable order state.
 
 ```python
 journal = TBankOrderJournal(journal_path, account)
