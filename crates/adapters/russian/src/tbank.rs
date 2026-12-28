@@ -1291,13 +1291,13 @@ pub(crate) enum OrderRequest {
 /// Reserve before claiming a command so rate-limit waits stay cancellable.
 #[derive(Debug)]
 pub(crate) struct OrderSlot {
-    pacer: crate::common::RequestPacer,
+    permit: crate::common::RequestPermit,
 }
 
 impl OrderSlot {
     pub(crate) fn verify(&self, client: &TBankClient) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.pacer.shares_clock(&client.execution_pacer),
+            self.permit.belongs_to(&client.execution_pacer),
             "foreign order pacing slot"
         );
         Ok(())
@@ -1323,6 +1323,9 @@ impl OrderSlot {
             (Environment::Production, OrderRequest::Cancel) => ("OrdersService", "CancelOrder"),
             (Environment::Production, OrderRequest::Replace) => ("OrdersService", "ReplaceOrder"),
         };
+        // Start the interval after journaling. Never hold the gate while
+        // awaiting the broker response or recovering an ambiguous send.
+        self.permit.start();
         let response = client
             .post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES, true)
             .await?;
@@ -1591,9 +1594,8 @@ impl TBankClient {
     }
 
     pub(crate) async fn reserve_order(&self) -> OrderSlot {
-        self.execution_pacer.wait().await;
         OrderSlot {
-            pacer: self.execution_pacer.clone(),
+            permit: self.execution_pacer.reserve().await,
         }
     }
 
@@ -3488,6 +3490,55 @@ mod tests {
             .is_err()
         );
         assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn order_slot_excludes_cloned_reads_until_dispatch_or_abandonment() {
+        let mut client = TBankClient::new(Environment::Production, "fixture".into(), 1).unwrap();
+        client.execution_pacer = crate::common::RequestPacer::new(Duration::ZERO);
+        let peer = client.clone();
+        let slot = client.reserve_order().await;
+        slot.verify(&peer).unwrap();
+        assert!(!peer.execution_pacer.try_acquire());
+        assert!(peer.market_pacer.try_acquire());
+        assert!(peer.reference_pacer.try_acquire());
+        let body = json!({});
+        let read = peer.send_with_retry("OrdersService", "GetOrderState", &body, false, || {
+            ready(Ok(response(200)))
+        });
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("read overtook the final admission"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(slot);
+        assert!(read.await.unwrap().status.is_success());
+        let slot = client.reserve_order().await;
+        slot.permit.start();
+        assert!(peer.execution_pacer.try_acquire());
+    }
+
+    #[tokio::test]
+    async fn order_slot_charges_only_the_final_send_after_account_checks() {
+        let mut client = TBankClient::new(Environment::Production, "fixture".into(), 1).unwrap();
+        client.execution_pacer = crate::common::RequestPacer::new(Duration::from_secs(60));
+        let peer = client.clone();
+        // A preliminary wait precedes DAY inventory checks on the same lane.
+        drop(client.reserve_order().await);
+        assert!(peer.execution_pacer.try_acquire());
+        let wait = client.reserve_order();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("final send skipped the account read interval"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        let fresh = TBankClient::new(Environment::Sandbox, "fixture".into(), 1).unwrap();
+        let slot = fresh.reserve_order().await;
+        slot.permit.start();
+        assert!(!fresh.execution_pacer.try_acquire());
     }
 
     #[tokio::test]

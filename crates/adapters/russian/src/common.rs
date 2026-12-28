@@ -132,6 +132,24 @@ pub(crate) struct RequestPacer {
     spacing: std::time::Duration,
 }
 
+/// Exclusive access between the final admission checks and the send.
+/// Dropping an unused permit releases the lane without charging a request.
+#[derive(Debug)]
+pub(crate) struct RequestPermit {
+    pacer: RequestPacer,
+    next: tokio::sync::OwnedMutexGuard<tokio::time::Instant>,
+}
+
+impl RequestPermit {
+    pub(crate) fn belongs_to(&self, pacer: &RequestPacer) -> bool {
+        self.pacer.shares_clock(pacer)
+    }
+
+    pub(crate) fn start(mut self) {
+        *self.next = tokio::time::Instant::now() + self.pacer.spacing;
+    }
+}
+
 impl RequestPacer {
     pub(crate) fn new(spacing: std::time::Duration) -> Self {
         Self {
@@ -155,6 +173,15 @@ impl RequestPacer {
         }
         *next = now + self.spacing;
         true
+    }
+
+    pub(crate) async fn reserve(&self) -> RequestPermit {
+        let next = self.next.clone().lock_owned().await;
+        tokio::time::sleep_until(*next).await;
+        RequestPermit {
+            pacer: self.clone(),
+            next,
+        }
     }
 
     pub(crate) async fn wait(&self) {

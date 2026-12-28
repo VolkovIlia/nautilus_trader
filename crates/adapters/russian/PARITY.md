@@ -7238,7 +7238,13 @@ interrupt a pending submission. After the wait the client checks the
 original metadata age, the effective interval and the current publication
 in the configured terms book. Command and account freshness checks include
 the wait. A timeout before admission creates no broker submission intent.
-An admitted mutation consumes one interval and is never retried automatically.
+The final permit excludes other execution requests through journal admission.
+Its interval begins at dispatch and the client releases the permit before
+waiting for the response. A DAY group releases its preliminary permit for
+the final account checks, then waits for a new one within the original
+command deadline. An interrupted wait leaves no cancellation intent.
+A recorded cancellation requires reconciliation, even if the response
+never arrives. The client never retries a mutation automatically.
 
 The journal retains the metadata observation time, its original maximum
 age and the exclusive end of the effective interval. Expiration does not

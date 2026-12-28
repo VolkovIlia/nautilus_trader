@@ -1612,17 +1612,20 @@ impl Batch {
                     Some(&self.scope),
                 )?;
             }
-            let slot = owner
-                .reserve_dispatch(
+            let reserve = || {
+                owner.reserve_dispatch(
                     &order,
                     self.scope.max_age_ns,
                     Some(&self.scope.book),
                     Some((self.command_at, self.command_age)),
                 )
-                .await?;
-            // Execution pacing can outlast an earlier acceptance. Reconcile
-            // all reservations again before allowing another DAY purchase.
+            };
+
             if owner.allows_day_addition() {
+                // A pacing wait can outlast an earlier acceptance. Release
+                // the lane for the fresh account reads, then acquire a new
+                // permit before checking the final command and quote ages.
+                drop(reserve().await?);
                 let (requests, _) = owner.journal().working_day_orders(cmd)?;
                 let current = self
                     .scope
@@ -1634,6 +1637,7 @@ impl Batch {
                 snapshot.verify(&current)?;
                 verify_other_inventory(&self.scope, &current, &snapshot.other)?;
             }
+            let slot = reserve().await?;
             let now = clock();
             pricing.cut.require_fresh(now, self.scope.max_age_ns)?;
             self.scope.verified.require_derivative_window(now)?;

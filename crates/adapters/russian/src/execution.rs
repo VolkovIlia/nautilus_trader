@@ -4833,20 +4833,26 @@ impl SandboxOrderClient {
             .order(target)
             .context("unknown cancel target")?
             .clone();
-        let (slot, at) = if self.journal.is_production_contract(target) {
+        anyhow::ensure!(
+            !self.journal.has_cancel_intent(target),
+            "cancel already retained; reconcile instead of retrying"
+        );
+        let confirmation = if self.journal.is_production_contract(target) {
             self.verify_cancel_authority(target, now())?;
             let access = self.account_access().await?;
             let (raw, received) = self.read_contract_state(target).await?;
-            let slot = self.client.reserve_order().await;
-            let at = now();
-            self.verify_contract_cancel_state(target, raw, received, &access, at)?;
-            self.journal.admit_cancel(request_id, target, at)?;
-            (slot, at)
+            Some((raw, received, access))
         } else {
-            let at = now();
-            self.journal.admit_cancel(request_id, target, at)?;
-            (self.client.reserve_order().await, at)
+            None
         };
+        // Shutdown while queued must not leave an unsent cancellation
+        // indistinguishable from a lost broker acknowledgement.
+        let slot = self.client.reserve_order().await;
+        let at = now();
+        if let Some((raw, received, access)) = confirmation {
+            self.verify_contract_cancel_state(target, raw, received, &access, at)?;
+        }
+        self.journal.admit_cancel(request_id, target, at)?;
         let raw = slot
             .apply(&self.client, OrderRequest::Cancel, order.cancel_body())
             .await
@@ -8874,6 +8880,51 @@ pub(crate) mod tests {
         assert!(error.is::<crate::orders::CommandTimeError>());
         assert!(error.is::<crate::production_risk::AdmissionDenied>());
         assert!(owner.journal().requests().is_empty());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn interrupted_cancel_pacing_leaves_no_intent_after_restart(
+        #[values(false, true)] production: bool,
+    ) {
+        use nautilus_model::orders::Order;
+
+        use crate::recovery::tests::{reopen_working, working_journal, working_pair};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("orders.journal");
+        let mut journal = working_journal(&path, production);
+        let pair = working_pair(&mut journal, true);
+        let (target, order) = &pair.snapshots[0];
+        let command = UUID4::new();
+        drop(journal);
+        let before = std::fs::read(&path).unwrap();
+        let open = || reopen_working(&path, production, order.strategy_id(), 2);
+        let mut owner = open();
+        let gate = owner.client.reserve_order().await;
+        tokio::select! {
+            biased;
+            _ = owner.cancel(command, *target) => panic!("cancel bypassed pacing"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(gate);
+        drop(owner);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut owner = open();
+        assert!(owner.journal.cancel_undispatched(
+            order.client_order_id(),
+            order.venue_order_id().unwrap(),
+            command
+        ));
+        owner.journal.admit_cancel(command, *target, now()).unwrap();
+        let retained = std::fs::read(&path).unwrap();
+        let _gate = owner.client.reserve_order().await;
+        tokio::select! {
+            biased;
+            result = owner.cancel(UUID4::new(), *target) => assert!(result.is_err()),
+            () = tokio::task::yield_now() => panic!("retained cancel waited for another send")
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), retained);
     }
 
     #[tokio::test]
