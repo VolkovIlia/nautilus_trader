@@ -10,7 +10,7 @@ use crate::{
     order_list::{
         ActiveList, ListAdmission, ListStop, check_waiting, prepare_within_budget, until_cancel,
     },
-    orders::{command_time_left, submission_time},
+    orders::{DerivativeRelease, command_time_left, submission_time},
 };
 
 // Netting reuses the position ID after a close. Bind a waiting exit to
@@ -248,6 +248,7 @@ impl DerivativeTarget {
 }
 
 struct Snapshot {
+    trigger: Option<Box<DerivativeRelease>>,
     opening: Option<DerivativeOpening>,
     derivative_target: Option<DerivativeTarget>,
     other: HashMap<InstrumentId, Decimal>,
@@ -322,6 +323,7 @@ impl Snapshot {
         Ok(Self {
             opening: None,
             derivative_target: None,
+            trigger: None,
             other,
             delivery_entry,
             peers,
@@ -964,6 +966,10 @@ impl ClassExecutionClient {
             "expected a standalone derivative IOC exit or IOC or DAY purchase release"
         );
 
+        if release.is_some() && self.scope.is_derivative() {
+            snapshot.trigger = Some(DerivativeRelease::capture(&order)?);
+        }
+
         if let Some(entry) = &entry {
             snapshot.opening = if release.is_some() && self.scope.is_derivative() {
                 Some(protective_opening(cache, &order, self.id, self.account)?)
@@ -1485,6 +1491,7 @@ impl Batch {
                     return false;
                 }
             };
+            order.derivative_release = snapshot.trigger.take();
             let request = order.request_id();
             let submitted = match order.direct_submission() {
                 Some(event) => event,
@@ -5389,6 +5396,8 @@ mod tests {
         let short = side == OrderSide::Buy;
         prepared.short_strategy = short.then_some(cmd.strategy_id);
         prepared.reduction = Some((cmd.strategy_id, target));
+        prepared.derivative_release = snapshot.trigger.take();
+        assert!(prepared.derivative_release.is_some());
         let event = prepared.initial_submission_event(&wire, account, cause, at);
         assert!(cause.is_some() && event.causation_id == cause);
         let funding = DerivativeFunding {
@@ -5612,6 +5621,22 @@ mod tests {
             config.max_age_ns,
         )
         .unwrap();
+        let mut snapshot =
+            Snapshot::capture(&cache.borrow(), adapter.id, adapter.account, released).unwrap();
+        let mut command = released.clone();
+        let (actual, entry, sent) = adapter
+            .resolve_standalone(
+                &cache.borrow(),
+                &mut command,
+                adapter.derivative_mode,
+                &mut snapshot,
+            )
+            .unwrap();
+        assert_eq!(actual, Some(cause));
+        assert!(entry.is_none());
+        assert_eq!(sent, UnixNanos::from(12));
+        prepared.derivative_release = snapshot.trigger.take();
+        assert!(prepared.derivative_release.is_some());
         let event = prepared.initial_submission_event(&wire, adapter.account, Some(cause), at);
         let funding = DerivativeFunding {
             held: 0,
@@ -5622,6 +5647,27 @@ mod tests {
             adjusted_equity_nanos: 902,
             fees_nanos: 1,
         };
+        // Earlier journal records retained only the submission causation ID.
+        let mut legacy = prepared.clone();
+        legacy.derivative_release = None;
+        let old =
+            crate::production_risk::DerivativeAdmission::new(policy, &legacy, funding.clone(), at)
+                .unwrap();
+        let path = dir.join("legacy.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal
+            .admit_derivative(legacy.clone(), old.clone())
+            .unwrap();
+        drop(journal);
+        let reopened = OrderJournal::reopen(&path, "account").unwrap();
+        verify_class_reductions(
+            &cache.borrow(),
+            &reopened,
+            adapter.trader,
+            adapter.id,
+            adapter.account,
+        )
+        .unwrap();
         let proof =
             crate::production_risk::DerivativeAdmission::new(policy, &prepared, funding, at)
                 .unwrap();
@@ -5631,6 +5677,25 @@ mod tests {
         assert!(adapter.scope.check_contract_pending(&journal).is_err());
         let path = dir.join("profiled.jsonl");
         let mut journal = OrderJournal::create(&path, "account").unwrap();
+        assert!(journal.admit_derivative(legacy, proof.clone()).is_err());
+        assert!(journal.admit_derivative(prepared.clone(), old).is_err());
+        let mut changed = prepared.clone();
+        changed
+            .derivative_release
+            .as_mut()
+            .unwrap()
+            .release
+            .released_price = Price::from("99.50");
+        assert!(journal.admit_derivative(changed, proof.clone()).is_err());
+        let mut changed = prepared.clone();
+        changed
+            .derivative_release
+            .as_mut()
+            .unwrap()
+            .limit
+            .instrument_id = InstrumentId::from("OTHER.MOEX");
+        assert!(journal.admit_derivative(changed, proof.clone()).is_err());
+        assert!(journal.requests().is_empty());
         journal.admit_derivative(prepared, proof).unwrap();
         drop(journal);
         let submissions = OrderJournal::read_order_submissions(&path, "account", None).unwrap();
@@ -5649,6 +5714,17 @@ mod tests {
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0]["source"], "order_emulator");
         assert_eq!(decisions[0]["release_id"], cause.to_string());
+        let trigger = &decisions[0]["admission"]["trigger"];
+        assert_eq!(trigger["release_id"], cause.to_string());
+        let OrderEventAny::Initialized(first) = &cached.events_ref()[0] else {
+            panic!("missing stop");
+        };
+        assert_eq!(trigger["original_id"], first.event_id.to_string());
+        assert_eq!(
+            trigger["limit_id"],
+            released.order_init.event_id.to_string()
+        );
+        assert_eq!(trigger["released_at"], 12);
         assert_eq!(
             decisions[0]["initial_request_id"],
             wire.command_id.to_string()
@@ -5663,6 +5739,29 @@ mod tests {
             adapter.account,
         )
         .unwrap();
+        let retained = reopened.order(wire.command_id).unwrap();
+
+        for change in ["trigger", "stop_price", "limit", "release"] {
+            let mut events = cached.events_ref().to_vec();
+            let [
+                OrderEventAny::Initialized(original),
+                ..,
+                OrderEventAny::Initialized(limit),
+                OrderEventAny::Released(release),
+            ] = events.as_mut_slice()
+            else {
+                panic!("expected emulated limit");
+            };
+
+            match change {
+                "trigger" => original.event_id = UUID4::new(),
+                "stop_price" => original.trigger_price = Some(Price::from("99.50")),
+                "limit" => limit.event_id = UUID4::new(),
+                _ => release.released_price = Price::from("99.50"),
+            }
+            let altered = OrderAny::from_events(events).unwrap();
+            assert!(crate::recovery::verify_retained_release(retained, &altered, event).is_err());
+        }
         let mut wrong = event;
         wrong.causation_id = Some(UUID4::new());
         assert!(

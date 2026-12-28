@@ -6145,7 +6145,19 @@ With the node stopped, call `TBankOrderJournal.read_derivative_admissions_json()
 in Python or `OrderJournal::read_derivative_admissions_json` in Rust. Each row
 contains the client order ID, instrument ID, side and admission.
 The fields `initial_request_id`, `source` and `release_id` refer to the
-original submission across all revisions. The funding
+original submission across all revisions. New profiled derivative releases
+include `admission.trigger`. Its `original_id`, `original_type` and
+`original_trigger_price` describe the initial order. A trailing stop can
+move before release. The transformed order has its own `limit_id`.
+The native `release_id`, `released_price` and `released_at` (Unix nanoseconds)
+describe the emulator event. Only broker executions establish fill prices.
+
+Recovery compares both initialization events and the release with the
+native cache, including after a partial fill. Older journals without
+trigger details retain the original checks on submission identity and
+limit terms. Use the same or a newer reader for newly written journals.
+
+The funding
 fields `held` and `projected` are signed native units. The decimal strings
 `debit`, `queue_debit` and `remaining` are RUB. Working orders can overlap
 the current queue, so the two debits are checked separately. Equity is the

@@ -2,9 +2,9 @@
 
 use nautilus_core::UUID4;
 use nautilus_model::{
-    enums::OrderSide,
+    enums::{OrderSide, OrderType},
     events::OrderSubmitted,
-    types::{AccountBalance, Currency, Money, Quantity},
+    types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -575,11 +575,40 @@ pub(crate) struct DerivativeFunding {
     pub fees_nanos: i128,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TriggerDecision {
+    original_id: UUID4,
+    original_type: OrderType,
+    original_trigger_price: Option<Price>,
+    limit_id: UUID4,
+    release_id: UUID4,
+    released_price: Price,
+    released_at: UnixNanos,
+}
+
+impl TriggerDecision {
+    fn capture(order: &PreparedOrder) -> Option<Self> {
+        let trigger = order.derivative_release.as_deref()?;
+        Some(Self {
+            original_id: trigger.original.event_id,
+            original_type: trigger.original.order_type,
+            original_trigger_price: trigger.original.trigger_price,
+            limit_id: trigger.limit.event_id,
+            release_id: trigger.release.event_id,
+            released_price: trigger.release.released_price,
+            released_at: trigger.release.ts_event,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DerivativeAdmission {
     pub(crate) request: UUID4,
     submission: UUID4,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<Box<TriggerDecision>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement_target: Option<UUID4>,
     instruction: OrderInstruction,
@@ -713,6 +742,7 @@ impl DerivativeAdmission {
         let admission = Self {
             request: order.request_id(),
             submission: Self::event(replacement.map_or(order, |(_, initial)| initial))?.event_id,
+            trigger: TriggerDecision::capture(order).map(Box::new),
             replacement_target: replacement.map(|(target, _)| target),
             instruction: order.instruction(),
             units: order.native_units(order.lots())?,
@@ -1257,6 +1287,7 @@ impl DerivativeAdmission {
                 && order.prepared_at() <= self.checked_at
                 && event.ts_event <= self.checked_at
                 && self.request == order.request_id()
+                && self.trigger.as_deref() == TriggerDecision::capture(order).as_ref()
                 && self.submission == event.event_id
                 && self.instruction == order.instruction()
                 && self.price == order.native_price()

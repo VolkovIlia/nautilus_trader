@@ -10,7 +10,10 @@ use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::{AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderSubmitted},
+    events::{
+        AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderInitialized, OrderReleased,
+        OrderSubmitted,
+    },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
     },
@@ -164,6 +167,40 @@ pub(crate) fn verify_retained_cash_submission(
     Ok(())
 }
 
+pub(crate) fn verify_release_terms(
+    intent: &crate::orders::PreparedOrder,
+    original: &OrderInitialized,
+    leg: &OrderInitialized,
+    release: &OrderReleased,
+    submitted: OrderSubmitted,
+) -> anyhow::Result<()> {
+    let (kind, tif) = intent.instruction().native_type();
+    anyhow::ensure!(
+        original.emulation_trigger.is_some()
+            && original.event_id != leg.event_id
+            && original.order_side == leg.order_side
+            && original.reduce_only == leg.reduce_only
+            && original.order_list_id == leg.order_list_id
+            && original.contingency_type == leg.contingency_type
+            && original.parent_order_id == leg.parent_order_id
+            && original.linked_order_ids == leg.linked_order_ids
+            && original.time_in_force == tif
+            && leg.emulation_trigger.is_none()
+            && leg.order_type == kind
+            && leg.time_in_force == tif
+            && leg.order_side == intent.side()
+            && leg.quantity.as_decimal() == intent.native_units(intent.lots())?.into()
+            && leg.price.map(|px| px.as_decimal()) == intent.native_price()
+            && leg.reduce_only == intent.reduction.is_some()
+            && !leg.post_only
+            && !leg.quote_quantity
+            && submitted.causation_id == Some(release.event_id)
+            && release.ts_event <= submitted.ts_event,
+        "order release differs from retained intent"
+    );
+    Ok(())
+}
+
 // A crash can leave the cache immediately before or after OrderSubmitted.
 // Compare the transformed initialization, since later revisions and partial
 // fills can change the working order without changing its original request.
@@ -186,34 +223,16 @@ pub(crate) fn verify_retained_release(
     else {
         anyhow::bail!("missing native order trigger history");
     };
-    let (kind, tif) = intent.instruction().native_type();
+    verify_release_terms(intent, original, leg, release, submitted)?;
     anyhow::ensure!(
-        original.emulation_trigger.is_some()
-            && original.event_id != leg.event_id
-            && original.order_side == leg.order_side
-            && original.reduce_only == leg.reduce_only
-            && original.order_list_id == leg.order_list_id
-            && original.contingency_type == leg.contingency_type
-            && original.parent_order_id == leg.parent_order_id
-            && original.linked_order_ids == leg.linked_order_ids
-            && original.time_in_force == tif
-            && leg.emulation_trigger.is_none()
-            && leg.order_type == kind
-            && leg.time_in_force == tif
-            && leg.order_side == intent.side()
-            && leg.quantity.as_decimal() == intent.native_units(intent.lots())?.into()
-            && leg.price.map(|px| px.as_decimal()) == intent.native_price()
-            && leg.reduce_only == intent.reduction.is_some()
-            && !leg.post_only
-            && !leg.quote_quantity
-            && submitted.causation_id == Some(release.event_id)
-            && release.ts_event <= submitted.ts_event
-            && events[..=index].iter().all(|event| {
-                event.client_order_id() == submitted.client_order_id
-                    && event.trader_id() == submitted.trader_id
-                    && event.strategy_id() == submitted.strategy_id
-                    && event.instrument_id() == submitted.instrument_id
-            }),
+        intent.derivative_release.as_deref().is_none_or(|trigger| {
+            &trigger.original == original && &trigger.limit == leg && &trigger.release == release
+        }) && events[..=index].iter().all(|event| {
+            event.client_order_id() == submitted.client_order_id
+                && event.trader_id() == submitted.trader_id
+                && event.strategy_id() == submitted.strategy_id
+                && event.instrument_id() == submitted.instrument_id
+        }),
         "order release differs from retained intent"
     );
     let tail = &events[index + 1..];

@@ -3389,6 +3389,8 @@ impl SandboxOrderClient {
     where
         F: FnOnce() -> anyhow::Result<()> + Send,
     {
+        use crate::{production_risk::AdmissionDenied, provider::InstrumentFamily};
+
         let slot = match slot {
             Some(slot) => slot,
             None => {
@@ -3401,14 +3403,29 @@ impl SandboxOrderClient {
         let slot = slot.verify(self, &order, at)?;
         order
             .dispatch_time_left(at, max_age_ns, self.class_terms.as_deref())
-            .context(crate::production_risk::AdmissionDenied::Stale)?;
+            .context(AdmissionDenied::Stale)?;
+
+        // Historical journals may lack trigger details. Require them for
+        // every new derivative release before publishing OrderSubmitted.
+        if order.release_submission().is_some()
+            && matches!(
+                order.family(),
+                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+            )
+        {
+            order
+                .derivative_release
+                .as_ref()
+                .context(AdmissionDenied::Risk)?;
+            order.validate().context(AdmissionDenied::Risk)?;
+        }
 
         let (cash, derivative) = match (&self.derivative_risk, admission) {
             (Some(profile), Some(SubmissionRisk::Derivative(funding)))
                 if self.environment() == Environment::Sandbox =>
             {
                 let proof = DerivativeAdmission::new(profile, &order, funding, at)
-                    .context(crate::production_risk::AdmissionDenied::Risk)?;
+                    .context(AdmissionDenied::Risk)?;
                 (None, Some(proof))
             }
             (Some(_), Some(SubmissionRisk::PricedContract(priced))) => {
@@ -3418,7 +3435,7 @@ impl SandboxOrderClient {
             }
             (None, Some(SubmissionRisk::Cash(evidence))) => (Some(evidence), None),
             (None, None) => (None, None),
-            _ => anyhow::bail!(crate::production_risk::AdmissionDenied::Risk),
+            _ => anyhow::bail!(AdmissionDenied::Risk),
         };
 
         if self.client.environment() == Environment::Production && derivative.is_none() {
@@ -3442,7 +3459,7 @@ impl SandboxOrderClient {
                 ),
                 _ => Err(anyhow::anyhow!("production list evidence mismatch")),
             }
-            .context(crate::production_risk::AdmissionDenied::Risk)?;
+            .context(AdmissionDenied::Risk)?;
         }
         let mut body = order.request_body()?;
         self.apply_short_consent(&order, &mut body)?;

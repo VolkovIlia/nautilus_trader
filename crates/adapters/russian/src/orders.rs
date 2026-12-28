@@ -17,7 +17,7 @@ use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     data::QuoteTick,
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
-    events::{OrderEventAny, OrderInitialized, OrderSubmitted},
+    events::{OrderEventAny, OrderInitialized, OrderReleased, OrderSubmitted},
     financial::{DatedTerms, ExactMoney, QuoteConvention, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
@@ -613,6 +613,76 @@ struct DispatchWindow {
     effective_to: Option<UnixNanos>,
 }
 
+// A trailing order can change while held. Keep both initializations and
+// the actual release, without copying an unbounded stream of price updates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DerivativeRelease {
+    pub(crate) original: OrderInitialized,
+    pub(crate) limit: OrderInitialized,
+    pub(crate) release: OrderReleased,
+}
+
+impl DerivativeRelease {
+    pub(crate) fn capture(order: &OrderAny) -> anyhow::Result<Box<Self>> {
+        let [
+            OrderEventAny::Initialized(original),
+            ..,
+            OrderEventAny::Initialized(limit),
+            OrderEventAny::Released(release),
+        ] = order.events_ref()
+        else {
+            anyhow::bail!("missing derivative trigger history");
+        };
+        Ok(Box::new(Self {
+            original: original.clone(),
+            limit: limit.clone(),
+            release: *release,
+        }))
+    }
+
+    fn verify(&self, order: &PreparedOrder) -> anyhow::Result<()> {
+        let submitted = order
+            .release_submission()
+            .context("missing derivative release submission")?;
+        let release = &self.release;
+        anyhow::ensure!(
+            matches!(
+                order.family(),
+                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+            ) && self.original.ts_init <= self.limit.ts_init
+                && self.limit.ts_init <= release.ts_init
+                && release.ts_init <= order.prepared_at()
+                && release.event_id != self.original.event_id
+                && release.event_id != self.limit.event_id
+                && release.trader_id == submitted.trader_id
+                && release.strategy_id == submitted.strategy_id
+                && release.instrument_id == submitted.instrument_id
+                && release.client_order_id == submitted.client_order_id
+                && [&self.original, &self.limit].iter().all(|init| {
+                    init.trader_id == release.trader_id
+                        && init.strategy_id == release.strategy_id
+                        && init.instrument_id == release.instrument_id
+                        && init.client_order_id == release.client_order_id
+                })
+                && self.limit.trigger_instrument_id
+                    == Some(
+                        self.original
+                            .trigger_instrument_id
+                            .unwrap_or(order.instrument())
+                    ),
+            "derivative trigger route or chronology changed"
+        );
+        crate::recovery::verify_release_terms(
+            order,
+            &self.original,
+            &self.limit,
+            release,
+            submitted,
+        )
+    }
+}
+
 /// Immutable prepared request. Native units are distinct from broker lots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedOrder {
@@ -647,6 +717,8 @@ pub struct PreparedOrder {
     futures_tick: Option<Box<FuturesTick>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release_submission: Option<Box<OrderSubmitted>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) derivative_release: Option<Box<DerivativeRelease>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct_submission: Option<Box<OrderSubmitted>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -860,6 +932,7 @@ impl PreparedOrder {
                 .then(|| FuturesTick::from_terms(terms).map(Box::new))
                 .transpose()?,
             release_submission: None,
+            derivative_release: None,
             list_submission: None,
             direct_submission: None,
             reprice_book: None,
@@ -1232,6 +1305,10 @@ impl PreparedOrder {
                     && event.causation_id.is_some_and(|id| id != event.event_id),
                 "invalid retained submission"
             );
+        }
+
+        if let Some(trigger) = &self.derivative_release {
+            trigger.verify(self)?;
         }
 
         if let Some(event) = &self.release_submission {
