@@ -172,6 +172,7 @@ impl From<LiveDataEngineConfig> for DataEngineConfig {
             disable_historical_cache: false,
             external_clients: config.external_clients,
             option_chain_trade_sources: HashMap::new(),
+            option_chain_trade_interval_ms: None,
             debug: config.debug,
         }
     }

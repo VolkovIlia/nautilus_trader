@@ -450,7 +450,30 @@ impl DataEngine {
                     if let Some(manager) =
                         self.create_option_chain_manager(cmd, None, greeks_convention)
                     {
-                        OptionChainManager::use_trade_reference(&manager, source);
+                        let sampling = self.config.option_chain_trade_interval_ms.map(|interval| {
+                            let weak = Rc::downgrade(&manager);
+                            let bootstrapper = self.option_chain_bootstrapper.clone();
+                            let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |event| {
+                                let Some(manager) = weak.upgrade() else {
+                                    return;
+                                };
+                                manager.borrow_mut().sample_reference_trade(event.ts_event);
+                                if let Some(engine) =
+                                    bootstrapper.as_ref().and_then(|b| b.engine.upgrade())
+                                {
+                                    let mut engine = engine.borrow_mut();
+                                    if engine.option_chain_expired(series_id) {
+                                        engine.expire_series(series_id);
+                                    }
+                                    engine.drain_deferred_commands();
+                                }
+                            });
+                            (
+                                DurationNanos::from_millis(u64::from(interval.get())),
+                                TimeEventCallback::from(callback),
+                            )
+                        });
+                        OptionChainManager::use_trade_reference(&manager, source, sampling);
                     }
                     return;
                 }
@@ -1174,9 +1197,10 @@ impl DataEngine {
                         engine.borrow_mut().refresh_chain_price(&cmd, convention);
                     }
                 });
-                let result = manager
-                    .borrow_mut()
-                    .start_reference_timer(TimeEventCallback::from(callback));
+                let result = manager.borrow_mut().start_reference_timer(
+                    DurationNanos::from_secs(15),
+                    TimeEventCallback::from(callback),
+                );
 
                 if let Err(e) = result {
                     let mut unsubscribe = UnsubscribeOptionChain::new(

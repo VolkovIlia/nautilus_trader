@@ -4813,12 +4813,22 @@ class _OptionTradeReplay(Strategy):
 
 
 @pytest.mark.parametrize("runner", ["engine", "node", "stream"])
-@pytest.mark.parametrize(("incomplete", "interval"), [(False, None), (False, 1000), (True, None)])
+@pytest.mark.parametrize(
+    ("incomplete", "interval", "sampling"),
+    [
+        (False, None, None),
+        (False, 1000, None),
+        (True, None, None),
+        (False, None, 15_000),
+        (False, 1000, 15_000),
+    ],
+)
 def test_option_chain_trade_replay(
     tmp_path: Path,
     runner: str,
     incomplete: bool,
     interval: int | None,
+    sampling: int | None,
 ) -> None:
     """
     Replay the same strategy with a frozen broker catalog and underlying trades.
@@ -4858,7 +4868,13 @@ def test_option_chain_trade_replay(
 
     if incomplete:
         del sources[high.id]
-    data_engine = DataEngineConfig(option_chain_trade_sources=sources)
+
+    data_engine = DataEngineConfig(
+        option_chain_trade_sources=sources,
+        option_chain_trade_interval_ms=sampling,
+    )
+
+    assert data_engine.option_chain_trade_interval_ms == sampling
     assert data_engine.option_chain_trade_sources == sources
     config = BacktestEngineConfig(bypass_logging=True, run_analysis=False, data_engine=data_engine)
     strategy = _OptionTradeReplay(StrategyConfig())
@@ -4866,6 +4882,14 @@ def test_option_chain_trade_replay(
     strategy.interval = interval
     strategy.seen = []
     second = 1_000_000_000
+    observations = [(2, "270.00"), (9, "280.00"), (50, "270.00")]
+    quote_times = (1, 3, 10, 40, 51, 60)
+
+    if sampling is not None:
+        # The first trade at 2s starts the timer. Samples fall at 17s, 32s and 47s.
+        observations = [(2, "270.00"), (7, "270.00"), (9, "280.00"), (45, "270.00")]
+        quote_times = (1, 3, 10, 18, 40, 46, 48, 60)
+
     trades = [
         TradeTick(
             equity.id,
@@ -4876,12 +4900,12 @@ def test_option_chain_trade_replay(
             at * second - 1,
             at * second,
         )
-        for at, price in [(2, "270.00"), (9, "280.00"), (50, "270.00")]
+        for at, price in observations
     ]
     size = Quantity.from_int(1)
     quotes = [
         QuoteTick(leg.id, Price.from_str("1.00"), Price.from_str("1.01"), size, size, ts, ts)
-        for at in (1, 3, 10, 40, 51, 60)
+        for at in quote_times
         for offset, leg in enumerate((low, high))
         for ts in [at * second + offset]
     ]
@@ -4962,18 +4986,47 @@ def test_option_chain_trade_replay(
         (51 * second, Decimal(270), low.id),
     ]
 
+    if sampling is not None:
+        expected = [
+            (3 * second, Decimal(270), low.id),
+            (10 * second, Decimal(270), low.id),
+            (18 * second + 1, Decimal(280), high.id),
+            (48 * second, Decimal(270), low.id),
+        ]
+
     if interval is None:
         assert strategy.seen == ([] if incomplete else expected)
     else:
-        changes = []
+        _assert_timed_option_changes(strategy.seen, low.id, high.id, sampling)
 
-        for at, strike, instrument in strategy.seen:
-            assert 3 * second <= at < 60 * second
-            assert not 39 * second <= at < 50 * second
 
-            if not changes or changes[-1] != (strike, instrument):
-                changes.append((strike, instrument))
-        assert changes == [(strike, instrument) for _, strike, instrument in expected]
+def _assert_timed_option_changes(
+    seen: list[tuple[int, Decimal, InstrumentId]],
+    low: InstrumentId,
+    high: InstrumentId,
+    sampling: int | None,
+) -> None:
+    second = 1_000_000_000
+    changes = []
+
+    for at, strike, instrument in seen:
+        assert 3 * second <= at < 60 * second
+        assert not 39 * second <= at < (50 if sampling is None else 47) * second
+
+        if sampling is not None and 10 * second <= at < 17 * second:
+            assert instrument == low
+
+        if not changes or changes[-1] != (strike, instrument):
+            changes.append((strike, instrument))
+    assert changes == [(Decimal(270), low), (Decimal(280), high), (Decimal(270), low)]
+
+
+def test_option_chain_trade_replay_rejects_zero_sampling_interval() -> None:
+    """
+    Reject a zero interval before installing a virtual timer.
+    """
+    with pytest.raises(ValueError, match="option_chain_trade_interval_ms must be positive"):
+        DataEngineConfig(option_chain_trade_interval_ms=0)
 
 
 def test_derivative_trading_window_keeps_original_contract_after_restart() -> None:

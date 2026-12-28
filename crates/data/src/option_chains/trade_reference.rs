@@ -35,6 +35,7 @@ pub(crate) struct TradeReference {
     start: UnixNanos,
     end: UnixNanos,
     last: Option<UnixNanos>,
+    pending: Option<(UnixNanos, UnixNanos, Price)>,
 }
 
 impl TradeReference {
@@ -96,23 +97,46 @@ impl TradeReference {
             start,
             end,
             last: None,
+            pending: None,
         }))
     }
 
     pub(super) fn observe(&mut self, trade: &TradeTick, now: UnixNanos) -> bool {
+        if !self.record(trade, now) {
+            return false;
+        }
+        self.sample(now).is_some()
+    }
+
+    pub(super) fn record(&mut self, trade: &TradeTick, now: UnixNanos) -> bool {
         if trade.instrument_id != self.instrument_id
             || trade.ts_event < self.start
             || trade.ts_event > trade.ts_init
             || trade.ts_init > now
             || self.last.is_some_and(|last| trade.ts_event < last)
+            || self.pending.is_some_and(|(event, received, _)| {
+                trade.ts_event < event || trade.ts_init < received
+            })
             || !self.fresh(trade.ts_event, now)
             || !trade.price.is_positive()
             || trade.price.raw() % self.tick.raw() != 0
         {
             return false;
         }
-        self.last = Some(trade.ts_event);
+        self.pending = Some((trade.ts_event, trade.ts_init, trade.price));
         true
+    }
+
+    // Incoming trades must not extend the lifetime of the selected reference
+    // until the scheduled observation has actually occurred.
+    pub(super) fn sample(&mut self, at: UnixNanos) -> Option<Price> {
+        let (event, received, price) = self.pending?;
+        if received > at || !self.fresh(event, at) {
+            return None;
+        }
+        self.pending = None;
+        self.last = Some(event);
+        Some(price)
     }
 
     fn fresh(&self, event: UnixNanos, now: UnixNanos) -> bool {
@@ -134,6 +158,42 @@ mod tests {
     use super::*;
 
     #[rstest]
+    fn pending_trade_cannot_extend_the_last_sample_or_be_used_before_receipt() {
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let mut source = TradeReference {
+            instrument_id: id,
+            tick: Price::from("0.01"),
+            start: 1.into(),
+            end: 100_000_000_000_u64.into(),
+            last: Some(1.into()),
+            pending: None,
+        };
+        let trade = TradeTick::new(
+            id,
+            Price::from("275.00"),
+            Quantity::from(10),
+            AggressorSide::Buy,
+            TradeId::new("2"),
+            30_000_000_000_u64.into(),
+            31_000_000_000_u64.into(),
+        );
+        assert!(source.record(&trade, trade.ts_init));
+        assert!(!source.ready(trade.ts_init));
+        assert_eq!(source.sample(trade.ts_event), None);
+        let earlier = TradeTick {
+            ts_event: 29_000_000_000_u64.into(),
+            ..trade
+        };
+        assert!(!source.record(&earlier, trade.ts_init));
+        assert_eq!(source.sample(trade.ts_init), Some(trade.price));
+        assert!(source.ready(trade.ts_init));
+        assert_eq!(source.sample(trade.ts_init), None);
+        assert!(source.record(&trade, trade.ts_init));
+        assert_eq!(source.sample(61_000_000_000_u64.into()), None);
+        assert!(!source.ready(61_000_000_000_u64.into()));
+    }
+
+    #[rstest]
     fn replay_uses_only_observed_on_grid_trades_until_the_exclusive_cutoff() {
         let id = InstrumentId::from("SBER-TQBR.MOEX");
         let mut reference = TradeReference {
@@ -142,6 +202,7 @@ mod tests {
             start: 10.into(),
             end: 60_000_000_000_u64.into(),
             last: None,
+            pending: None,
         };
         let trade = TradeTick::new(
             id,

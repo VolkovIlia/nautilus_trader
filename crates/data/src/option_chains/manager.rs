@@ -319,7 +319,11 @@ impl OptionChainManager {
         timer_name
     }
 
-    pub(crate) fn use_trade_reference(manager: &Rc<RefCell<Self>>, source: TradeReference) {
+    pub(crate) fn use_trade_reference(
+        manager: &Rc<RefCell<Self>>,
+        source: TradeReference,
+        sampling: Option<(DurationNanos, TimeEventCallback)>,
+    ) {
         let weak = Rc::downgrade(manager);
         let mut manager = manager.borrow_mut();
         let series = manager.aggregator.series_id();
@@ -327,7 +331,9 @@ impl OptionChainManager {
             format!("OptionChainTrade({series},{})", manager.slot),
             move |trade: &TradeTick| {
                 if let Some(manager) = weak.upgrade() {
-                    manager.borrow_mut().handle_reference_trade(trade);
+                    manager
+                        .borrow_mut()
+                        .handle_reference_trade(trade, sampling.as_ref());
                 }
             },
         );
@@ -337,29 +343,57 @@ impl OptionChainManager {
         manager.subscribe_greeks = false;
     }
 
-    fn handle_reference_trade(&mut self, trade: &TradeTick) {
+    fn handle_reference_trade(
+        &mut self,
+        trade: &TradeTick,
+        sampling: Option<&(DurationNanos, TimeEventCallback)>,
+    ) {
         let now = self.clock.borrow().timestamp_ns();
+        let Some((source, _)) = &mut self.trade_reference else {
+            return;
+        };
 
-        if let Some((source, _)) = &mut self.trade_reference
-            && source.observe(trade, now)
+        if self.reference_timer.is_some() {
+            source.record(trade, now);
+            return;
+        }
+
+        if !source.observe(trade, now) {
+            return;
+        }
+
+        if let Some((interval, callback)) = sampling
+            && let Err(e) = self.start_reference_timer(*interval, callback.clone())
         {
-            self.aggregator
-                .atm_tracker_mut()
-                .set_initial_price(trade.price);
-            self.maybe_bootstrap();
-            self.maybe_rebalance(now);
+            log::error!("Failed to start option chain replay timer: {e}");
+            return;
+        }
+
+        self.aggregator
+            .atm_tracker_mut()
+            .set_initial_price(trade.price);
+        self.maybe_bootstrap();
+        self.maybe_rebalance(now);
+    }
+
+    pub(crate) fn sample_reference_trade(&mut self, at: UnixNanos) {
+        if let Some((source, _)) = &mut self.trade_reference
+            && let Some(price) = source.sample(at)
+        {
+            self.refresh_reference(price, at);
         }
     }
 
     pub(crate) fn start_reference_timer(
         &mut self,
+        interval: DurationNanos,
         callback: TimeEventCallback,
     ) -> anyhow::Result<()> {
         let series = self.aggregator.series_id();
         let name = Ustr::from(&format!("OptionChainReference|{series}|{}", self.slot));
         self.clock.borrow_mut().set_timer_ns(
             &name,
-            DurationNanos::from_secs(15),
+            interval,
             None,
             None,
             Some(callback),

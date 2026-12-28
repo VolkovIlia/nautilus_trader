@@ -203,18 +203,28 @@ for option_id in option_ids:
     sources[option_id] = (provider.derivative_underlying_id(option_id), window[1])
 
 engine_config = BacktestEngineConfig(
-    data_engine=DataEngineConfig(option_chain_trade_sources=sources),
+    data_engine=DataEngineConfig(
+        option_chain_trade_sources=sources,
+        option_chain_trade_interval_ms=15_000,
+    ),
 )
 ```
 
 Include every leg in the series and use one verified underlying listing.
 The replay catalog is fixed at subscription. A partial mapping or conflicting
-underlying prevents activation. Replay follows each eligible trade received
-after subscription, using the engine clock, the exchange tick grid, the
-intersection of contract windows and a 30-second reference age limit.
-No slices are published with a stale reference. Historical ticks and the
-live polling interval can produce different observation times. This setting
-does not alter archived contracts or enable live polling.
+underlying prevents activation. The first eligible trade after subscription
+sets the initial strike. By default every eligible trade updates the reference.
+Set `option_chain_trade_interval_ms` to a positive interval to sample the latest
+received trade on the virtual clock, starting one interval after the first trade.
+The example uses the online client's 15-second cadence. In Rust the optional
+interval takes a `NonZeroU32`. The snapshot interval remains independent.
+
+The selected reference must satisfy the exchange tick grid, the intersection
+of contract windows and a 30-second age limit. A pending observation cannot
+extend the lifetime of the selected reference. Slices pause if it expires.
+Sampling reproduces the cadence, with differences possible due to network
+latency, missing trades and the time of the initial observation. These settings
+do not alter archived contracts or enable live polling.
 
 A change to the captured final trading time, futures delivery type or underlying
 position UID requires a reviewed reference. Existing snapshots without these

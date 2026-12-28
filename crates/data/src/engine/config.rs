@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, num::NonZeroU32, time::Duration};
 
 use nautilus_model::{
     enums::{BarAggregation, BarIntervalType},
@@ -82,6 +82,9 @@ pub struct DataEngineConfig {
     /// needs all legs mapped to the same underlying. Empty by default.
     #[builder(default)]
     pub option_chain_trade_sources: HashMap<InstrumentId, (InstrumentId, u64)>,
+    /// Optional sampling interval for mapped option chain trades, in milliseconds.
+    /// The first eligible trade seeds ATM immediately. By default every trade updates ATM.
+    pub option_chain_trade_interval_ms: Option<NonZeroU32>,
     /// If debug mode is active (will provide extra debug logging).
     #[builder(default)]
     pub debug: bool,

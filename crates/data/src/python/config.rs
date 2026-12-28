@@ -15,7 +15,7 @@
 
 //! Python bindings for data engine configuration.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, num::NonZeroU32, time::Duration};
 
 use nautilus_core::{datetime::get_timezone, python::to_pyvalue_err};
 use nautilus_model::{
@@ -72,6 +72,7 @@ impl DataEngineConfig {
         disable_historical_cache = None,
         time_bars_time_zone = None,
         option_chain_trade_sources = None,
+        option_chain_trade_interval_ms = None,
     ))]
     fn py_new(
         time_bars_build_with_no_updates: Option<bool>,
@@ -89,11 +90,19 @@ impl DataEngineConfig {
         disable_historical_cache: Option<bool>,
         time_bars_time_zone: Option<String>,
         option_chain_trade_sources: Option<HashMap<InstrumentId, (InstrumentId, u64)>>,
+        option_chain_trade_interval_ms: Option<u32>,
     ) -> PyResult<Self> {
         if let Some(name) = &time_bars_time_zone {
             get_timezone(name).map_err(to_pyvalue_err)?;
         }
 
+        let option_chain_trade_interval_ms = option_chain_trade_interval_ms
+            .map(|ms| {
+                NonZeroU32::new(ms).ok_or_else(|| {
+                    to_pyvalue_err("option_chain_trade_interval_ms must be positive")
+                })
+            })
+            .transpose()?;
         let time_bars_interval_type = match time_bars_interval_type {
             Some(value) => Some(coerce_bar_interval_type(&value)?),
             None => None,
@@ -118,6 +127,7 @@ impl DataEngineConfig {
             .maybe_time_bars_time_zone(time_bars_time_zone)
             .maybe_external_clients(external_clients)
             .maybe_option_chain_trade_sources(option_chain_trade_sources)
+            .maybe_option_chain_trade_interval_ms(option_chain_trade_interval_ms)
             .maybe_debug(debug)
             .build())
     }
@@ -202,6 +212,13 @@ impl DataEngineConfig {
     #[pyo3(name = "option_chain_trade_sources")]
     fn py_option_chain_trade_sources(&self) -> HashMap<InstrumentId, (InstrumentId, u64)> {
         self.option_chain_trade_sources.clone()
+    }
+
+    /// Sampling interval for mapped option chain trades. None selects every eligible trade.
+    #[getter]
+    #[pyo3(name = "option_chain_trade_interval_ms")]
+    fn py_option_chain_trade_interval_ms(&self) -> Option<u32> {
+        self.option_chain_trade_interval_ms.map(NonZeroU32::get)
     }
 
     #[getter]
