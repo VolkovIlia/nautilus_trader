@@ -3906,22 +3906,33 @@ impl ClassExecutionClient {
         })
     }
 
-    fn schedule_cancels(
+    fn cancel_snapshots(
         &self,
-        commands: Vec<CancelOrder>,
-        dispatch: Dispatch,
-    ) -> anyhow::Result<()> {
+        commands: &[CancelOrder],
+    ) -> anyhow::Result<Option<HashMap<ClientOrderId, OrderAny>>> {
+        let instrument = commands
+            .first()
+            .context("missing cancel target")?
+            .instrument_id;
+        let scoped_cancel = self.derivative_cancel_profile.is_some();
+
         if self.local_contracts.active() {
+            // A later DAY purchase can still be reconciling while a sibling
+            // has a confirmed working remainder. Recheck every target under
+            // the owner lock before dispatch.
+            let available = match self.admission.state() {
+                ClassAdmission::Ready => {
+                    self.derivative_mode == DerivativeMode::CancelOnly
+                        || self.derivative_mode.allows_day()
+                }
+                ClassAdmission::Recovering(_) => self.derivative_mode == DerivativeMode::Day,
+                ClassAdmission::Offline | ClassAdmission::Halted => false,
+            };
             anyhow::ensure!(
-                self.admission.state() == ClassAdmission::Ready
-                    && matches!(
-                        self.derivative_mode,
-                        DerivativeMode::CancelOnly | DerivativeMode::DayAndIoc
-                    ),
+                scoped_cancel && available && self.local_contracts.has_day(instrument),
                 "production contract cancellation unavailable"
             );
         }
-        let scoped_cancel = self.derivative_cancel_profile.is_some();
         anyhow::ensure!(
             (scoped_cancel || !self.submission_disabled())
                 && self.derivative_mode != DerivativeMode::Ioc
@@ -3930,12 +3941,8 @@ impl ClassExecutionClient {
         );
 
         if let Some(profile) = &self.derivative_cancel_profile {
-            Self::check_cancel_profile(profile, &commands)?;
+            Self::check_cancel_profile(profile, commands)?;
         }
-        let instrument = commands
-            .first()
-            .context("missing cancel target")?
-            .instrument_id;
         self.scope.listing(instrument)?;
         let snapshots = validate_cancel_targets(
             &self.cache,
@@ -3943,17 +3950,22 @@ impl ClassExecutionClient {
             self.account,
             self.trader,
             instrument,
-            &commands,
+            commands,
         )?;
+        Ok(scoped_cancel.then_some(snapshots))
+    }
+
+    fn schedule_cancels(
+        &self,
+        commands: Vec<CancelOrder>,
+        dispatch: Dispatch,
+    ) -> anyhow::Result<()> {
+        let snapshots = self.cancel_snapshots(&commands)?;
         let list = {
             let cache = self.cache.try_borrow()?;
             self.active_list.matching(&cache, &commands)
         };
-        self.schedule_order(ClassOrderAction::Cancel(
-            commands,
-            dispatch,
-            scoped_cancel.then_some(snapshots),
-        ))?;
+        self.schedule_order(ClassOrderAction::Cancel(commands, dispatch, snapshots))?;
 
         if let Some(list) = list {
             list.interrupt();
@@ -9482,6 +9494,66 @@ pub(crate) mod tests {
         });
     }
 
+    fn check_day_cancels(adapter: &ClassExecutionClient, cut: &ClassCut, last: UUID4) {
+        use ClassAdmission::{Halted, Offline, Ready, Recovering};
+
+        let owner = adapter.owner().unwrap().try_lock().unwrap();
+        let profile = adapter.derivative_cancel_profile.as_ref().unwrap();
+
+        for item in adapter.scope.instruments() {
+            let instrument = item.manifest.mapping.instrument;
+            let open: Vec<_> = cut
+                .orders
+                .iter()
+                .filter(|row| row.instrument_id == instrument && row.order_status.is_open())
+                .collect();
+
+            if open.is_empty() {
+                continue;
+            }
+            let cmd = CancelAllOrders::new(
+                adapter.trader,
+                Some(adapter.id),
+                profile.strategy_id,
+                instrument,
+                Some(OrderSide::Buy),
+                UUID4::new(),
+                cut.at,
+                None,
+                None,
+            );
+            let targets =
+                cancel_all_targets(&adapter.cache, adapter.id, adapter.account, &cmd).unwrap();
+            assert_eq!(targets.len(), open.len());
+            assert!(adapter.cancel_snapshots(&targets).is_err());
+            for (from, to) in [(Offline, Ready), (Ready, Recovering(last))] {
+                assert!(adapter.admission.transition(from, to));
+                let snapshots = adapter.cancel_snapshots(&targets).unwrap().unwrap();
+                for report in &open {
+                    let cached = &snapshots[&report.client_order_id.unwrap()];
+                    assert_eq!(cached.venue_order_id(), Some(report.venue_order_id));
+                    assert_eq!(cached.filled_qty(), report.filled_qty);
+                }
+                adapter
+                    .scope
+                    .validate_derivative_cancels(&owner, &snapshots, cut.at)
+                    .unwrap();
+                let plan = crate::execution_client::TBankReconciliationClient::cancel_plan(
+                    &owner,
+                    targets.clone(),
+                )
+                .unwrap();
+                assert_eq!(plan.len(), open.len());
+            }
+            let mut foreign = targets.clone();
+            foreign.last_mut().unwrap().venue_order_id = Some(VenueOrderId::from("foreign"));
+            assert!(adapter.cancel_snapshots(&foreign).is_err());
+            assert!(adapter.admission.transition(Recovering(last), Halted));
+            assert!(adapter.cancel_snapshots(&targets).is_err());
+            adapter.admission.close();
+        }
+    }
+
     pub(crate) fn check_contract_engine(
         path: &std::path::Path,
         scope: &ClassScope,
@@ -9678,14 +9750,15 @@ pub(crate) mod tests {
             .unwrap();
         // Preserve the live node's replay log when a later purchase
         // reuses the same netting position ID.
-        let config = (journal.purchase_count() > 1 && cut.orders.iter().any(|row| row.reduce_only))
-            .then(|| {
-                ExecutionEngineConfig::builder()
-                    .carry_replay_events_on_reopen(true)
-                    .build()
-                    .unwrap()
-            });
-        let mut engine = ExecutionEngine::new(clock, cache.clone(), config);
+        let engine_config = (journal.purchase_count() > 1
+            && cut.orders.iter().any(|row| row.reduce_only))
+        .then(|| {
+            ExecutionEngineConfig::builder()
+                .carry_replay_events_on_reopen(true)
+                .build()
+                .unwrap()
+        });
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), engine_config);
         engine.register_client(adapter).unwrap();
 
         for _ in 0..2 {
@@ -9826,6 +9899,32 @@ pub(crate) mod tests {
                 );
                 assert_eq!(position.signed_qty, cut.units);
             }
+        }
+
+        if let Some(policy) = journal.day_group()
+            && cut.orders.iter().any(|row| row.order_status.is_open())
+        {
+            let mut config = config;
+            let copy = path.with_file_name("day-cancels.jsonl");
+            std::fs::copy(path, &copy).unwrap();
+            config.reconciliation.journal_path = copy.clone();
+            let adapter = ClassExecutionClient::new(
+                client,
+                trader,
+                CacheView::new(cache.clone()),
+                Rc::new(RefCell::new(VirtualClock::new())),
+                ClassMode::ProductionDerivative(&config),
+            )
+            .unwrap()
+            .with_contract_day_group(policy.risk.clone(), policy.max_orders)
+            .unwrap();
+            let last = *journal
+                .production_contract_requests()
+                .unwrap()
+                .last()
+                .unwrap();
+            check_day_cancels(&adapter, cut, last);
+            assert_eq!(std::fs::read(path).unwrap(), std::fs::read(copy).unwrap());
         }
 
         // Rebuild separately from the native events for a subsequent

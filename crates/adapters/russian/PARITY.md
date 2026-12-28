@@ -5818,10 +5818,17 @@ stops, history and collateral again. A changed wallet, stale observation
 or missing order prevents dispatch. A fill can still race the final RPC.
 The limit counts submitted purchases and cannot be increased on restart.
 A fill, rejection or cancellation ends further purchases in the group.
-Cancellation and recovery remain available. This policy excludes sales,
-replacements, order lists, local trigger releases and IOC orders.
-Model tests cover recovery and admission. Live broker acceptance of
-concurrent DAY orders remains unverified.
+Use the standard single, batch or cancel-all commands for confirmed
+working orders, including partially filled orders. During reconciliation
+of a subsequent purchase, the client can still cancel a verified working
+remainder. It checks the original strategy, contract, venue order ID and
+execution history before dispatch. A disconnected or halted client rejects
+the request. Cancellation does not restore purchase capacity.
+
+This policy excludes sales, replacements, order lists, local trigger
+releases and IOC orders. Model tests cover admission, recovery and
+cancellation planning. Live acceptance and cancellation of concurrent
+DAY orders remain unverified.
 
 The production journal can retain a first standalone DAY or IOC purchase
 of its anchor future or option. Replay requires the original native
