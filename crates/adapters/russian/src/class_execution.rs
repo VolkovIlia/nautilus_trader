@@ -1456,12 +1456,16 @@ fn verify_contract_applied(
                     && position.trader_id == trader,
                 "recovered contract position differs from local purchase"
             );
-            submission::DerivativeOpening::recovered_purchase(cache, &order)?
+            submission::DerivativeOpening::recovered_contract(cache, &order)?
                 .verify(&cut.orders, &cut.facts)?;
             let (units, count) = positions.entry(target).or_insert((Decimal::ZERO, 0_usize));
-            *units = units
-                .checked_add(order.filled_qty().as_decimal())
-                .context("netting position overflow")?;
+            let filled = order.filled_qty().as_decimal();
+            *units = match order.order_side() {
+                OrderSide::Buy => units.checked_add(filled),
+                OrderSide::Sell => units.checked_sub(filled),
+            }
+            .filter(|remaining| *remaining >= Decimal::ZERO)
+            .context("invalid netting position quantity")?;
             *count = count
                 .checked_add(order.trade_ids().len())
                 .context("contract trade count overflow")?;
@@ -8982,7 +8986,10 @@ pub(crate) mod tests {
                 return;
             }
             cache.set_strategy_oms_type(native.strategy_id(), OmsType::Netting);
-            cache.add_order(native, None, Some(client), false).unwrap();
+            let target = original.position_id(&native.client_order_id()).copied();
+            cache
+                .add_order(native, target, Some(client), false)
+                .unwrap();
         }
         cache
             .add_account(AccountAny::from(cut.account_state(account, scope)))
@@ -9220,7 +9227,15 @@ pub(crate) mod tests {
             );
             let order = original.try_order_owned(&other).unwrap();
             let target = order.position_id();
-            cache.add_order(order, target, Some(client), false).unwrap();
+            cache
+                .add_order(
+                    order,
+                    original.position_id(&other).copied(),
+                    Some(client),
+                    false,
+                )
+                .unwrap();
+
             if let Some(position) = target {
                 if row.instrument_id != instrument && cache.position(&position).is_none() {
                     cache

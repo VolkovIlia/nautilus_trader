@@ -458,7 +458,7 @@ impl ReconciledSpotHistory {
                 multiplier.checked_mul(terms.increment) == Some(terms.tick_value),
                 "inexact option multiplier"
             );
-            admission.verify_option_debit(multiplier, previous)?;
+            admission.verify_option_execution(order, multiplier, previous)?;
         }
         let rub = |amount_nanos| ExactMoney {
             currency: Currency::RUB(),

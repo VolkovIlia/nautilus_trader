@@ -1958,6 +1958,29 @@ pub(super) async fn price_contracts(
                     balance.free,
                 )?;
             }
+
+            if settled.is_some()
+                && let ([order], [quote], Some(command)) = (
+                    orders.as_slice(),
+                    previews.as_slice(),
+                    batch.standalone_command(),
+                )
+                && quote.exchange_limit_orders
+            {
+                let mut priced = order.clone();
+                let id = priced.instrument();
+                let target = nautilus_common::cache::netting_position_id(id, strategy);
+                priced.reduction = Some((strategy, target));
+                priced.initial_submission_event(command, quote.account_id, None, end);
+                let item = scope.listing(id)?;
+                let multiplier = item
+                    .manifest
+                    .expected_underlying_units
+                    .filter(|_| item.manifest.family == InstrumentFamily::Option);
+                crate::production_risk::DerivativeAdmission::production_reduction(
+                    risk, &priced, quote, &history, balance, equity, multiplier,
+                )?;
+            }
             // Use free cash even when other assets contribute to equity.
             // A short cover has different collateral rules from a purchase.
             if orders.iter().all(|order| {

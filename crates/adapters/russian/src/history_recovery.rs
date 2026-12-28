@@ -2864,11 +2864,299 @@ pub(crate) mod tests {
         }
     }
 
+    fn verify_contract_exit(
+        source: &std::path::Path,
+        class: &crate::class_recovery::ClassScope,
+        opening: &ReconciledSpotHistory,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        original: &Cache,
+        rows: &[Value],
+        buy: &Value,
+    ) {
+        use nautilus_common::{cache::netting_position_id, messages::execution::SubmitOrder};
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            identifiers::{ClientId, ClientOrderId},
+            orders::{Order, OrderTestBuilder},
+            types::{AccountBalance, Money, Price, Quantity},
+        };
+
+        use crate::{
+            order_journal::OrderJournal, orders::PreparedOrder,
+            production_risk::DerivativeAdmission, provider::DerivativeOrderPreview,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sale.jsonl");
+        std::fs::copy(source, &path).unwrap();
+        let item = &class.verified;
+        let instrument = class.instrument();
+        let open = || OrderJournal::reopen_scoped(&path, "account", Some(instrument)).unwrap();
+        let mut journal = open();
+        let purchase = journal.production_contract_request().unwrap();
+        let entry = journal.order(purchase).unwrap();
+        let native = original.try_order_owned(&entry.client_order_id()).unwrap();
+        let target = netting_position_id(instrument, native.strategy_id());
+        let client = ClientId::from("TBANK");
+        let account = Environment::Production.account_id("account").unwrap();
+        let at = UnixNanos::from(opening.as_of.as_u64() + 1);
+        let exit = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(native.trader_id())
+            .strategy_id(native.strategy_id())
+            .instrument_id(instrument)
+            .client_order_id(ClientOrderId::from("EXIT"))
+            .side(OrderSide::Sell)
+            .price(Price::from("1.25"))
+            .quantity(Quantity::from(10))
+            .time_in_force(TimeInForce::Ioc)
+            .reduce_only(true)
+            .ts_init(at)
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &exit,
+            exit.trader_id(),
+            Some(client),
+            Some(target),
+            UUID4::new(),
+            at,
+        );
+        let mut cache = Cache::default();
+        cache.add_order(native, None, Some(client), false).unwrap();
+        cache
+            .add_order(exit, Some(target), Some(client), false)
+            .unwrap();
+        journal
+            .retain_admission(&cache, client, &cmd, item)
+            .unwrap();
+        let mut wire = cmd.clone();
+        wire.order_init.reduce_only = false;
+        wire.position_id = None;
+        let mut sale = PreparedOrder::from_command(
+            "account",
+            &wire,
+            item,
+            class.book.resolve(instrument, at, at).unwrap(),
+            at,
+            1_000,
+        )
+        .unwrap();
+        sale.reduction = Some((cmd.strategy_id, target));
+        sale.initial_submission_event(&cmd, account, None, at);
+        let rub = |nanos| {
+            Money::from_decimal_exact(
+                Decimal::try_from_i128_with_scale(nanos, 9).unwrap(),
+                Currency::RUB(),
+            )
+            .unwrap()
+        };
+        let guarantee = if sale.has_futures_tick() {
+            10_000_000_000
+        } else {
+            0
+        };
+        let free = opening.cash_nanos - guarantee;
+        let wallet =
+            AccountBalance::new_checked(rub(opening.cash_nanos), rub(guarantee), rub(free))
+                .unwrap();
+        let quote = DerivativeOrderPreview {
+            account_id: account,
+            instrument_id: instrument,
+            side: OrderSide::Sell,
+            lots: 2,
+            max_lots: 2,
+            position_units: 10,
+            projected_units: 0,
+            required_cash: Money::from("0.02 RUB"),
+            commission: Money::from("0.02 RUB"),
+            remaining_cash: rub(free - 20_000_000),
+            exchange_limit_orders: true,
+            observed_at: at,
+        };
+        let proof = |quote: &DerivativeOrderPreview, history: &ReconciledSpotHistory| {
+            DerivativeAdmission::production_reduction(
+                risk,
+                &sale,
+                quote,
+                history,
+                wallet,
+                100_000_000_000,
+                item.manifest.expected_underlying_units,
+            )
+        };
+        let mut changed = opening.clone();
+        changed.cash_nanos += 1;
+        assert!(proof(&quote, &changed).is_err());
+        let mut changed = opening.clone();
+        changed.positions.insert(instrument, Decimal::from(5));
+        assert!(proof(&quote, &changed).is_err());
+        let mut wrong = quote;
+        wrong.remaining_cash = Money::from("60 RUB");
+        assert!(proof(&wrong, opening).is_err());
+        let admission = proof(&quote, opening).unwrap();
+        journal
+            .admit_derivative(sale.clone(), admission.clone())
+            .unwrap();
+        drop(journal);
+        let pending = std::fs::read(&path).unwrap();
+        let scope = ContractHistory {
+            environment: Environment::Production,
+            account,
+            opened: 1.into(),
+            instruments: class.instruments(),
+            book: &class.book,
+        };
+        let money = |n: i128| json!({"currency":"rub","units":(n/1_000_000_000).to_string(),"nano":n%1_000_000_000});
+        let stamp = |n| {
+            UnixNanos::from(at.as_u64() + n)
+                .to_datetime_utc()
+                .to_string()
+        };
+        let future = sale.has_futures_tick();
+
+        for filled in [1_i64, 2] {
+            std::fs::write(&path, &pending).unwrap();
+            let mut journal = open();
+            assert_eq!(
+                journal.production_contract_requests().unwrap(),
+                vec![purchase, cmd.command_id]
+            );
+            assert!(
+                journal
+                    .admit_derivative(sale.clone(), admission.clone())
+                    .is_err()
+            );
+            let mut operations = rows.to_vec();
+            let mut execution = rows[1].clone();
+            let mut commission = rows[2].clone();
+            let mut state = buy.clone();
+            let gross = 1_260_000_000_i128 * i128::from(filled) * 5 * if future { 100 } else { 2 };
+            let fee = i128::from(filled) * 10_000_000;
+            execution["id"] = json!("sale");
+            execution["date"] = json!(stamp(4));
+            execution["type"] = json!("OPERATION_TYPE_SELL");
+            execution["quantityDone"] = json!((filled * 5).to_string());
+            execution["quantityRest"] = json!((10 - filled * 5).to_string());
+            execution["payment"] = money(gross);
+            execution["commission"] = money(-fee);
+            commission["id"] = json!("sale-fee");
+            commission["parentOperationId"] = json!("sale");
+            commission["payment"] = money(-fee);
+            commission["date"] = json!(stamp(5));
+            let mut stages = Vec::new();
+            let mut trades = Vec::new();
+
+            for n in 1..=filled {
+                let trade = format!("sale-{n}");
+                let time = stamp(u64::try_from(n).unwrap());
+                let price = json!({"units":"1","nano":260_000_000,"currency":if future {"pt."} else {"rub"}});
+                trades.push(json!({"num":trade,"date":time,"quantity":"5","price":price}));
+                stages.push(
+                    json!({"tradeId":trade,"executionTime":time,"quantity":"1","price":price}),
+                );
+            }
+            execution["tradesInfo"]["trades"] = json!(trades);
+            operations.extend([execution.clone(), commission]);
+            state["orderId"] = json!("sale");
+            state["orderRequestId"] = json!(cmd.command_id.to_string());
+            state["orderDate"] = json!(stamp(0));
+            state["direction"] = json!("ORDER_DIRECTION_SELL");
+            state["stages"] = json!(stages);
+            state["timeInForce"] = sale.request_body().unwrap()["timeInForce"].clone();
+            state["lotsExecuted"] = json!(filled.to_string());
+            state["executedOrderPrice"] = money(gross);
+            state["executedCommission"] = money(fee);
+            state["executionReportStatus"] = json!(if filled == 2 {
+                "EXECUTION_REPORT_STATUS_FILL"
+            } else {
+                "EXECUTION_REPORT_STATUS_CANCELLED"
+            });
+            let mut history = scope.replay((at.as_u64() + 10).into(), operations).unwrap();
+            for row in &mut history.executions {
+                let (op, wire) = if row.operation_id == "sale" {
+                    (&execution, &state)
+                } else {
+                    (&rows[1], buy)
+                };
+                let broker = scope.verify(row, op, wire.clone()).unwrap();
+                row.confirm_opening(&broker, item, wire).unwrap();
+                history.orders.insert(row.operation_id.clone(), broker);
+            }
+            assert_eq!(
+                history.cash_nanos,
+                opening.cash_nanos - fee + if future { 0 } else { gross }
+            );
+            assert_eq!(
+                history
+                    .positions
+                    .get(&instrument)
+                    .copied()
+                    .unwrap_or_default(),
+                Decimal::from(10 - filled * 5)
+            );
+            let mut changed = history.clone();
+            changed.cash_nanos += 1;
+            assert!(
+                journal
+                    .contract_group_progress(&changed, &[], HashMap::new())
+                    .is_err()
+            );
+            let mut changed = history.clone();
+            changed.positions.insert(instrument, Decimal::TEN);
+            assert!(
+                journal
+                    .contract_group_progress(&changed, &[], HashMap::new())
+                    .is_err()
+            );
+            let progress = journal
+                .contract_group_progress(&history, &[], HashMap::new())
+                .unwrap();
+            journal
+                .retain_contract_group(history.clone(), vec![], progress)
+                .unwrap();
+            drop(journal);
+            let restored = open();
+            assert!(restored.pending().is_empty());
+            assert_eq!(
+                restored.latest(cmd.command_id).unwrap().lots_executed,
+                filled
+            );
+            let mut next = cmd.order_init.clone();
+            next.client_order_id = ClientOrderId::from("REMAINDER");
+            next.event_id = UUID4::new();
+            next.ts_init = history.as_of;
+            next.ts_event = history.as_of;
+            next.quantity = Quantity::from(5);
+            let (_, batch) = crate::provider::DerivativeBatch::native_limits(
+                crate::orders::OrderInstruction::LimitIoc,
+                &[next],
+                class.instruments(),
+            )
+            .unwrap();
+            let held = restored.settled_contract_units(&batch);
+            if filled == 1 {
+                let held = held.unwrap();
+                assert_eq!(held[&instrument], 5);
+                restored.verify_settled_contracts(&history, &held).unwrap();
+            } else {
+                assert!(held.is_err());
+            }
+            crate::class_recovery::check_local_contract_replay(
+                &path,
+                class,
+                &restored,
+                &history,
+                &[],
+                &cache,
+            );
+        }
+    }
+
     pub(crate) fn verify_local_contract_settlement(
         path: &std::path::Path,
         item: &VerifiedInstrument,
         book: &TermsBook,
         order: &crate::orders::PreparedOrder,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
         cache: &Cache,
     ) {
         use nautilus_common::messages::execution::GenerateFillReports;
@@ -3165,6 +3453,9 @@ pub(crate) mod tests {
             let mut journal = open();
             assert!(journal.pending().is_empty());
             check_contract_reductions(path, &journal, &class, &history, true);
+            if filled == 2 {
+                verify_contract_exit(path, &class, &history, risk, cache, &rows, &wire);
+            }
             let latest = journal.latest(id).unwrap();
             assert_eq!(latest.lots_executed, filled);
             assert_eq!(

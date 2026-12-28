@@ -581,9 +581,13 @@ impl ClassCut {
             let facts = journal.contract_group_facts(id)?;
             crate::recovery::broker_fact_prefix(&report, &facts)?;
             let units = held.entry(order.instrument()).or_insert(Decimal::ZERO);
-            *units = units
-                .checked_add(report.filled_qty.as_decimal())
-                .context("contract group quantity overflow")?;
+            let filled = report.filled_qty.as_decimal();
+            *units = match order.side() {
+                OrderSide::Buy => units.checked_add(filled),
+                OrderSide::Sell => units.checked_sub(filled),
+            }
+            .filter(|remaining| *remaining >= Decimal::ZERO)
+            .context("invalid contract group quantity")?;
 
             for fact in facts {
                 anyhow::ensure!(

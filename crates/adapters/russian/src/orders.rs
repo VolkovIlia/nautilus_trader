@@ -1186,8 +1186,19 @@ impl PreparedOrder {
                         self.instruction,
                         OrderInstruction::LimitDay | OrderInstruction::LimitIoc
                     )
-                    && self.side == OrderSide::Buy
-                    && self.reduction.is_none()
+                    && match self.reduction {
+                        None => self.side == OrderSide::Buy,
+                        Some((strategy, target)) => {
+                            self.side == OrderSide::Sell
+                                && self.instruction == OrderInstruction::LimitIoc
+                                && !strategy.is_external()
+                                && target
+                                    == nautilus_common::cache::netting_position_id(
+                                        self.instrument,
+                                        strategy,
+                                    )
+                        }
+                    }
                     && self.listing.is_some()
                     && self.native_price.is_some_and(|price| {
                         (self.has_futures_tick() || price > Decimal::ZERO)

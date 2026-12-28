@@ -5680,6 +5680,20 @@ broker state. Cancellation and rejection require empty stages and explicit
 zero execution and fees. Replay rechecks those fields before publishing a
 native order status. An IOC cannot become a resting order.
 
+The journal and execution engine can also replay a retained reduce-only
+IOC sale against settled purchases. Its risk decision records the RUB
+balance, locked collateral, commission reserve and adjusted equity.
+Only the commission reduces free cash at admission. Replay verifies
+the target, original purchased units and the remaining quantity after
+earlier exits. It applies the executed quantity, including fills before
+a canceled remainder. A premium option sale credits the executed premium
+with the contract multiplier. Futures principal stays outside the cash
+ledger. Both instruments use the posted fees for the final fills.
+
+These paths have been tested with model broker responses for partial and
+complete sales after both DAY and IOC purchases. The execution factory
+still restricts new production orders to the explicit purchase policy.
+
 With the node stopped, call `recover_derivative_fills()` on
 `TBankProductionExecutionConfig` in Rust or
 `TBankProductionExecutionClientConfig` in Python to reconcile a single

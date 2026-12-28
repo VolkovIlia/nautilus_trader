@@ -4,7 +4,7 @@ use nautilus_core::UUID4;
 use nautilus_model::{
     enums::OrderSide,
     events::OrderSubmitted,
-    types::{Currency, Money, Quantity},
+    types::{AccountBalance, Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -479,7 +479,22 @@ pub(crate) struct DerivativeAdmission {
     price: Option<Decimal>,
     checked_at: UnixNanos,
     risk: ProductionDerivativeRisk,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reduction: Option<Box<ReductionQuote>>,
     funding: DerivativeFunding,
+}
+
+// Closing costs are individual commissions. Never treat premium proceeds
+// or margin release as buying power before execution.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReductionQuote {
+    observed_at: UnixNanos,
+    cash_nanos: i128,
+    locked_nanos: i128,
+    fee_nanos: i128,
+    equity_nanos: i128,
+    multiplier: Option<Decimal>,
 }
 
 impl DerivativeAdmission {
@@ -556,6 +571,7 @@ impl DerivativeAdmission {
             price: order.native_price(),
             checked_at,
             risk,
+            reduction: None,
             funding,
         };
         admission.verify(order, replacement)?;
@@ -701,6 +717,120 @@ impl DerivativeAdmission {
         Ok((debit, fee))
     }
 
+    pub(crate) fn production_reduction(
+        profile: &ProductionDerivativeRisk,
+        order: &PreparedOrder,
+        quote: &DerivativeOrderPreview,
+        history: &ReconciledSpotHistory,
+        balance: AccountBalance,
+        equity: i128,
+        multiplier: Option<Decimal>,
+    ) -> anyhow::Result<Self> {
+        let event = order
+            .direct_submission()
+            .context("missing native sale event")?;
+        let fee = profile.check_batch(std::slice::from_ref(quote))?;
+        let held = history
+            .positions
+            .get(&order.instrument())
+            .context("missing sale holding")?;
+        anyhow::ensure!(
+            history.account == order.account()
+                && event.account_id == Environment::Production.account_id(&history.account)?
+                && history.as_of <= order.prepared_at()
+                && *held == Decimal::from(quote.position_units)
+                && quote.account_id == event.account_id
+                && quote.instrument_id == order.instrument()
+                && quote.exchange_limit_orders
+                && quote.side == order.side()
+                && quote.lots == order.lots()
+                && quote.lots <= quote.max_lots
+                && balance.total.currency == Currency::RUB()
+                && balance.locked.currency == Currency::RUB()
+                && balance.free.currency == Currency::RUB()
+                && money_nanos(balance.total)? == history.cash_nanos
+                && balance
+                    .free
+                    .as_decimal()
+                    .checked_add(balance.locked.as_decimal())
+                    == Some(balance.total.as_decimal())
+                && quote.remaining_cash.currency == Currency::RUB()
+                && quote.commission.currency == Currency::RUB()
+                && quote.required_cash.currency == Currency::RUB(),
+            "invalid contract reduction quote"
+        );
+        let funding = DerivativeFunding {
+            held: quote.position_units,
+            projected: quote.projected_units,
+            debit: quote.required_cash.as_decimal(),
+            queue_debit: Decimal::ZERO,
+            remaining: quote.remaining_cash.as_decimal(),
+            adjusted_equity_nanos: equity,
+            fees_nanos: fee,
+        };
+        let mut admission = Self::new(profile, order, funding, event.ts_event)?;
+        admission.reduction = Some(Box::new(ReductionQuote {
+            observed_at: quote.observed_at,
+            cash_nanos: history.cash_nanos,
+            locked_nanos: money_nanos(balance.locked)?,
+            fee_nanos: fee,
+            equity_nanos: equity,
+            multiplier,
+        }));
+        admission.verify_production_reduction(order, quote.position_units, multiplier)?;
+        Ok(admission)
+    }
+
+    pub(crate) fn verify_production_reduction(
+        &self,
+        order: &PreparedOrder,
+        held: i64,
+        multiplier: Option<Decimal>,
+    ) -> anyhow::Result<()> {
+        let evidence = self.reduction.as_ref().context("missing reduction quote")?;
+        let free = evidence
+            .cash_nanos
+            .checked_sub(evidence.locked_nanos)
+            .context("contract collateral overflow")?;
+        let funding = &self.funding;
+        order.dispatch_time_left(self.checked_at, 120_000_000_000, None)?;
+        anyhow::ensure!(
+            order.is_derivative_ioc()
+                && order.side() == OrderSide::Sell
+                && order.reduction.is_some()
+                && order.direct_submission().is_some()
+                && order.short_strategy.is_none()
+                && evidence.locked_nanos >= 0
+                && evidence.observed_at <= order.prepared_at()
+                && evidence.multiplier == multiplier
+                && multiplier.is_some() == (order.family() == Some(InstrumentFamily::Option))
+                && held > 0
+                && funding.held == held
+                && held.checked_sub(self.units) == Some(funding.projected)
+                && funding.projected >= 0
+                && funding.queue_debit.is_zero()
+                && funding.fees_nanos == evidence.fee_nanos
+                && funding.adjusted_equity_nanos == evidence.equity_nanos
+                && funding.debit == Decimal::try_from_i128_with_scale(evidence.fee_nanos, 9)?
+                && funding.debit.checked_add(funding.remaining)
+                    == Some(Decimal::try_from_i128_with_scale(free, 9)?),
+            "production sale differs from held quantity or commission reserve"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_option_execution(
+        &self,
+        order: &PreparedOrder,
+        multiplier: Decimal,
+        previous: Option<&Self>,
+    ) -> anyhow::Result<()> {
+        if order.side() == OrderSide::Buy {
+            return self.verify_option_debit(multiplier, previous);
+        }
+        self.verify_production_reduction(order, self.funding.held, Some(multiplier))
+    }
+
     pub(crate) fn verify_production_opening(
         &self,
         order: &PreparedOrder,
@@ -720,7 +850,8 @@ impl DerivativeAdmission {
         let equity = self.risk.opening_equity(opening)?;
         order.dispatch_time_left(self.checked_at, 120_000_000_000, None)?;
         anyhow::ensure!(
-            opening.as_of <= order.prepared_at()
+            self.reduction.is_none()
+                && opening.as_of <= order.prepared_at()
                 && order.direct_submission().is_some()
                 && funding.held == 0
                 && funding.projected >= self.units

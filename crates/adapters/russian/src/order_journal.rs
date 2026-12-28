@@ -1014,7 +1014,14 @@ impl JournalWriter {
                         self.queued.len() == self.interrupted.len() + 1
                             && row.listing.is_some()
                             && row.list.is_none()
-                            && row.direct.is_some_and(|terms| !terms.reduce_only && terms.position.is_none()),
+                            && if order.reduction.is_some() {
+                                row.reduction.is_some()
+                            } else {
+                                row.reduction.is_none()
+                                    && row.direct.is_some_and(|terms| {
+                                        !terms.reduce_only && terms.position.is_none()
+                                    })
+                            },
                         "production derivative requires one standalone receipt"
                     );
                 }
@@ -5475,24 +5482,42 @@ impl OrderJournal {
     }
 
     pub(crate) fn production_contract_requests(&self) -> anyhow::Result<Vec<UUID4>> {
+        anyhow::ensure!(
+            self.contract_queue_resolved(true)?,
+            "unresolved production contract receipt"
+        );
+        self.ordered_contracts()
+    }
+
+    fn ordered_contracts(&self) -> anyhow::Result<Vec<UUID4>> {
         self.require_consistent_executions()?;
         let mut ids = self.requests();
         anyhow::ensure!(!ids.is_empty(), "expected one retained production contract");
         anyhow::ensure!(
             ids.iter()
                 .all(|id| self.is_production_contract(*id) && self.entries[id].admission.is_some())
-                && self.contract_queue_resolved(true)?
                 && !self.has_pending_list_members()?,
             "unresolved or mixed production contract scope"
         );
-        // Each validated cumulative debit strictly increases. Request UUIDs
-        // and broker list order do not encode admission order.
+        // Opening purchases share a cumulative reserve. Each IOC reduction
+        // follows a settled cut and has its own independent commission.
         ids.sort_unstable_by_key(|id| {
-            self.entries[id]
+            let entry = &self.entries[id];
+            let sale = entry.order.reduction.is_some();
+            let debit = entry
                 .admission
                 .as_ref()
                 .expect("checked admission")
-                .cumulative_debit()
+                .cumulative_debit();
+            (
+                sale,
+                if sale {
+                    rust_decimal::Decimal::ZERO
+                } else {
+                    debit
+                },
+                entry.order.prepared_at(),
+            )
         });
         Ok(ids)
     }
@@ -5526,6 +5551,41 @@ impl OrderJournal {
         fee: i128,
     ) -> anyhow::Result<()> {
         self.verify_contract_charge(self.production_contract_request()?, None, total, fee)
+    }
+
+    fn verify_production_reduction(
+        &self,
+        order: &PreparedOrder,
+        admission: &DerivativeAdmission,
+    ) -> anyhow::Result<()> {
+        let row = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
+            .queued
+            .get(&order.client_order_id())
+            .cloned()
+            .context("missing sale receipt")?;
+        row.check_contract_receipt()?;
+        let origin = row
+            .reduction
+            .as_ref()
+            .context("missing purchase references")?;
+        let requests = self.ordered_contracts()?;
+        let held =
+            self.purchase_holdings(&requests, row.trader, row.strategy, order.prepared_at())?;
+        anyhow::ensure!(
+            origin.ts_event <= order.prepared_at()
+                && origin.ts_init <= order.prepared_at()
+                && requests
+                    .iter()
+                    .all(|id| self.entries[id].order.prepared_at() < order.prepared_at()),
+            "contract sale predates its position"
+        );
+        let units = held
+            .get(&order.instrument())
+            .context("no settled contracts to sell")?;
+        admission.verify_production_reduction(order, *units, row.option_multiplier)
     }
 
     fn verify_production_purchase(
@@ -5637,6 +5697,7 @@ impl OrderJournal {
         batch: &crate::provider::DerivativeBatch<'_>,
     ) -> anyhow::Result<HashMap<InstrumentId, i64>> {
         let commands = batch.reduction_commands()?;
+        anyhow::ensure!(self.contract_queue_resolved(false)?, "unresolved reduction");
         let first = &commands[0].order_init;
         let at = commands
             .iter()
@@ -5671,10 +5732,7 @@ impl OrderJournal {
         at: UnixNanos,
     ) -> anyhow::Result<HashMap<InstrumentId, i64>> {
         self.verify_private_recovery_inventory()?;
-        anyhow::ensure!(
-            self.contract_queue_resolved(false)? && self.pending().is_empty(),
-            "unresolved contract purchase"
-        );
+        anyhow::ensure!(self.pending().is_empty(), "unresolved contract purchase");
         let mut held = HashMap::new();
 
         for &id in requests {
@@ -5685,8 +5743,7 @@ impl OrderJournal {
                 .context("missing contract owner")?;
             let state = entry.latest.as_ref().context("missing purchase state")?;
             anyhow::ensure!(
-                entry.order.side() == OrderSide::Buy
-                    && state.status.is_terminal()
+                state.status.is_terminal()
                     && trader == source.trader_id
                     && strategy == source.strategy_id
                     && at >= state.observed_at,
@@ -5699,12 +5756,17 @@ impl OrderJournal {
                     "missing settled contract costs"
                 );
                 let units = held.entry(entry.order.instrument()).or_insert(0_i64);
-                *units = units
-                    .checked_add(entry.order.native_units(state.lots_executed)?)
-                    .context("contract holding overflow")?;
+                let filled = entry.order.native_units(state.lots_executed)?;
+                *units = match entry.order.side() {
+                    OrderSide::Buy => units.checked_add(filled),
+                    OrderSide::Sell => units.checked_sub(filled),
+                }
+                .filter(|remaining| *remaining >= 0)
+                .context("invalid settled contract holding")?;
             }
         }
 
+        held.retain(|_, units| *units > 0);
         Ok(held)
     }
 
@@ -5730,7 +5792,10 @@ impl OrderJournal {
 
         for id in requests {
             let entry = &self.entries[&id];
-            if entry.order.instrument() == row.instrument && entry.costs.is_some() {
+            if entry.order.instrument() == row.instrument
+                && entry.order.side() == OrderSide::Buy
+                && entry.costs.is_some()
+            {
                 anyhow::ensure!(
                     listing.matches(&entry.order) && entry.order.family() == Some(direct.family),
                     "reduction contract differs from settled purchase"
@@ -6440,7 +6505,11 @@ impl OrderJournal {
                 if self.production_instrument.is_some()
                     && let Record::DerivativeSubmit { admission, .. } = record
                 {
-                    self.verify_production_purchase(order, admission)?;
+                    if order.reduction.is_some() {
+                        self.verify_production_reduction(order, admission)?;
+                    } else {
+                        self.verify_production_purchase(order, admission)?;
+                    }
                 } else if self.production_instrument.is_some() {
                     anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
@@ -8798,6 +8867,7 @@ mod tests {
                 &item,
                 &TermsBook::new(vec![terms.clone()]).unwrap(),
                 &order,
+                &risk,
                 &cache,
             );
         }

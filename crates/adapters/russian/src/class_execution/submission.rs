@@ -19,6 +19,7 @@ use crate::{
 pub(super) struct DerivativeOpening {
     init: UUID4,
     status: OrderStatus,
+    reduce_only: bool,
     fills: Vec<OrderFilled>,
     additions: Vec<Self>,
 }
@@ -83,7 +84,7 @@ impl DerivativeOpening {
         Ok(Some(opening))
     }
 
-    pub(super) fn recovered_purchase(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
+    pub(super) fn recovered_contract(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
         Self::capture_position(cache, entry, entry.status() == OrderStatus::PartiallyFilled)
     }
 
@@ -143,6 +144,7 @@ impl DerivativeOpening {
         Ok(Self {
             init: entry.init_id(),
             status: entry.status(),
+            reduce_only: entry.is_reduce_only(),
             fills,
             additions: Vec::new(),
         })
@@ -161,7 +163,9 @@ impl DerivativeOpening {
             .filter(|row| matches(row.client_order_id, row.venue_order_id));
         let report = orders.next().context("missing derivative opening report")?;
         anyhow::ensure!(
-            orders.next().is_none() && report.order_status == self.status && !report.reduce_only,
+            orders.next().is_none()
+                && report.order_status == self.status
+                && report.reduce_only == self.reduce_only,
             "ambiguous or changed derivative opening status"
         );
         let trades: Vec<_> = facts
