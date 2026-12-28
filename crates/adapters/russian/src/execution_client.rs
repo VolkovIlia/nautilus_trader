@@ -3842,6 +3842,45 @@ pub fn with_order_list_age(
     }))
 }
 
+/// Enable lists of distinct shares and funds on a production cash list profile.
+/// The returned configuration preserves all limits and the original list deadline.
+///
+/// # Errors
+/// Returns an error if list permission is missing or fewer than two equities have limits.
+pub fn with_mixed_cash_lists(config: &dyn ClientConfig) -> anyhow::Result<Box<dyn ClientConfig>> {
+    let (base, age) = list_age_config(config);
+    let mut policy = base
+        .as_any()
+        .downcast_ref::<ProfiledProductionConfig>()
+        .context("mixed lists require a production cash profile")?
+        .clone();
+    anyhow::ensure!(
+        policy.risk.allow_order_lists && policy.risk.exposure.is_some(),
+        "mixed lists require explicit production cash list permission"
+    );
+    let mut count = 0;
+
+    for id in policy.execution.equity_order_scope() {
+        if policy.risk.profile.limits.contains_key(&id)
+            && TBankProductionExecutionFactory::cash_order_limits(base, id)?.is_some()
+        {
+            count += 1;
+            if count == 2 {
+                break;
+            }
+        }
+    }
+    anyhow::ensure!(
+        count == 2,
+        "mixed lists require two profiled shares or funds"
+    );
+    policy.risk.allow_mixed_cash_lists = true;
+    match age {
+        Some(ns) => with_order_list_age(Box::new(policy), ns),
+        None => Ok(Box::new(policy)),
+    }
+}
+
 fn list_age_config(config: &dyn ClientConfig) -> (&dyn ClientConfig, Option<u64>) {
     if let Some(policy) = config.as_any().downcast_ref::<ListAgeConfig>() {
         (policy.base.as_ref(), Some(policy.age_ns))
@@ -4131,7 +4170,7 @@ impl ClientConfig for ContractOrderConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ProfiledProductionConfig {
     delivery: DeliveryPolicy,
     max_reprice_book_age_ns: Option<u64>,
@@ -4758,6 +4797,7 @@ impl TBankProductionExecutionConfig {
             execution: self,
             risk: crate::production_risk::ProductionAdmissionRisk {
                 allow_order_lists,
+                allow_mixed_cash_lists: false,
                 allow_immediate_limits: false,
                 profile,
                 exposure,

@@ -4732,6 +4732,7 @@ mod tests {
                     max_gross_exposure_rub_nanos: 200,
                 }),
                 allow_order_lists: false,
+                allow_mixed_cash_lists: false,
                 allow_immediate_limits: true,
                 max_working_orders: 1,
                 max_working_orders_per_instrument: 1,

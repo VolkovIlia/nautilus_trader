@@ -22,6 +22,7 @@ pub struct CashOrderLimits {
     pub max_working_orders_per_instrument: usize,
     pub time_in_force: Vec<TimeInForce>,
     pub allow_order_lists: bool,
+    pub allow_mixed_cash_lists: bool,
     pub max_reprice_book_age_ns: Option<u64>,
 }
 
@@ -123,6 +124,7 @@ impl TBankProductionExecutionFactory {
             max_working_orders_per_instrument: risk.max_working_orders_per_instrument,
             time_in_force,
             allow_order_lists: equity && risk.allow_order_lists,
+            allow_mixed_cash_lists: equity && risk.allow_mixed_cash_lists,
             max_reprice_book_age_ns: if equity {
                 policy.max_reprice_book_age_ns
             } else {
@@ -139,6 +141,65 @@ mod tests {
         orders::tests::{bond_fixture, fixture},
         production_risk::{CashExposureLimits, tests::setup},
     };
+
+    #[rstest::rstest]
+    fn mixed_cash_lists_preserve_limits_and_require_two_profiled_equities() {
+        let (first, terms) = fixture();
+        let id = terms.instrument;
+        let other = InstrumentId::from("SECOND.MOEX");
+        let (mut fund, mut dated) = fixture();
+        fund.manifest.family = InstrumentFamily::Fund;
+        fund.manifest.mapping.instrument = other;
+        fund.manifest.mapping.uid = "second".into();
+        fund.manifest.position_uid = "second-position".into();
+        dated.instrument = other;
+        dated.id = "second-terms".into();
+        fund.terms_id = dated.id.clone();
+        let (mut profile, _, _) = setup();
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: profile.broker_account.clone(),
+                token: "test-token".to_owned().into(),
+                journal_path: "unused".into(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![first, fund],
+            },
+            instrument: id,
+            terms: vec![terms, dated],
+            additional_instruments: vec![other],
+            max_age_ns: 10,
+        };
+        let exposure = CashExposureLimits {
+            max_purchase_rub_nanos: 100,
+            max_gross_exposure_rub_nanos: 200,
+        };
+        assert!(with_mixed_cash_lists(&config).is_err());
+        let one = config
+            .clone()
+            .with_cash_order_lists(profile.clone(), exposure, 3, 2);
+        assert!(with_mixed_cash_lists(one.as_ref()).is_err());
+        profile.limits.insert(other, profile.limits[&id].clone());
+        let no_lists =
+            config
+                .clone()
+                .with_instrument_order_limits(profile.clone(), Some(exposure), 3, 2);
+        assert!(with_mixed_cash_lists(no_lists.as_ref()).is_err());
+        let policy = config
+            .with_equity_order_policy(profile, exposure, 3, 2, true, Some(5), true)
+            .unwrap();
+        let base = with_order_list_age(policy, 20).unwrap();
+        let enabled = with_mixed_cash_lists(base.as_ref()).unwrap();
+        assert_eq!(list_age_config(enabled.as_ref()).1, Some(20));
+
+        for key in [id, other] {
+            let limits = TBankProductionExecutionFactory::cash_order_limits;
+            let mut original = limits(base.as_ref(), key).unwrap().unwrap();
+            assert!(!original.allow_mixed_cash_lists);
+            original.allow_mixed_cash_lists = true;
+            assert_eq!(limits(enabled.as_ref(), key).unwrap(), Some(original));
+        }
+    }
 
     #[rstest::rstest]
     fn cash_limits_follow_profile_and_listing(
@@ -197,6 +258,7 @@ mod tests {
             [TimeInForce::Day, TimeInForce::Ioc, TimeInForce::Fok]
         );
         assert!(row.allow_order_lists);
+        assert!(with_mixed_cash_lists(wrapped.as_ref()).is_err());
         assert_eq!(row.max_working_orders, 3);
         assert_eq!(row.max_working_orders_per_instrument, 2);
         assert_eq!(row.max_reprice_book_age_ns, Some(5));

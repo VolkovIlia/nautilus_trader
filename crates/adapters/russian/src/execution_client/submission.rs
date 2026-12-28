@@ -199,9 +199,13 @@ impl TBankReconciliationClient {
             if commands.iter().any(|leg| {
                 leg.instrument_id != instruments[instrument_index].manifest.mapping.instrument
             }) {
-                owner
-                    .journal()
-                    .retain_cash_list(&cache, self.id, &commands, &instruments)?;
+                owner.journal().retain_cash_list(
+                    &cache,
+                    self.id,
+                    &commands,
+                    &instruments,
+                    owner.mixed_cash_policy(),
+                )?;
             } else {
                 owner.journal().retain_list_admission(
                     &cache,
@@ -1088,6 +1092,7 @@ mod tests {
 
     #[rstest::rstest]
     fn mixed_cash_list_recovers_each_leg_after_restart(
+        #[values(false, true)] live: bool,
         #[values(0, 1, 2)] dispatched: usize,
         #[values(false, true)] events_only: bool,
         #[values(OrderSide::Buy, OrderSide::Sell)] second_side: OrderSide,
@@ -1107,7 +1112,7 @@ mod tests {
         second.manifest.ticker = "SECOND".into();
         second.manifest.family = InstrumentFamily::Fund;
         let client = ClientId::from("TBANK");
-        let account = recovery::tests::working_account(false);
+        let account = recovery::tests::working_account(live);
         let (mut cache, cmd) = crate::order_list::tests::cash_members(
             client,
             [
@@ -1128,10 +1133,45 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cash.jsonl");
-        let mut journal = recovery::tests::working_journal(&path, false);
-        recovery::tests::retain_cash_baseline(&mut journal);
+        let mut journal = recovery::tests::working_journal(&path, live);
+
+        if !live {
+            recovery::tests::retain_cash_baseline(&mut journal);
+        }
         drop(journal);
-        let owner = recovery::tests::reopen_with_limits(&path, false, cmd.strategy_id, 3, 3, 60);
+        let anchor = live.then_some(first_terms.instrument);
+        let owner = if live {
+            use crate::production_risk::{CashExposureLimits, ProductionAdmissionRisk};
+            let (mut profile, _, _) = crate::production_risk::tests::setup();
+            profile.strategy_id = cmd.strategy_id;
+            profile.limits.insert(
+                second_terms.instrument,
+                profile.limits[&first_terms.instrument].clone(),
+            );
+            let risk = ProductionAdmissionRisk {
+                profile,
+                allow_order_lists: true,
+                allow_mixed_cash_lists: true,
+                allow_immediate_limits: false,
+                exposure: Some(CashExposureLimits {
+                    max_purchase_rub_nanos: 2_010_000_000_000,
+                    max_gross_exposure_rub_nanos: 4_010_000_000_000,
+                }),
+                max_working_orders: 2,
+                max_working_orders_per_instrument: 2,
+            };
+            crate::execution::SandboxOrderClient::reopen_production(
+                &path,
+                "account",
+                "test-token".to_owned().into(),
+                1,
+                first_terms.instrument,
+                Some(risk),
+            )
+            .unwrap()
+        } else {
+            recovery::tests::reopen_with_limits(&path, false, cmd.strategy_id, 3, 3, 60)
+        };
         let legs =
             crate::order_list::cash_commands(&cache, &owner, client, cmd.trader_id, &cmd).unwrap();
         let items = vec![first, second];
@@ -1140,7 +1180,7 @@ mod tests {
             recovery::tests::working_journal(&dir.path().join("production.jsonl"), true);
         assert!(
             production
-                .retain_cash_list(&cache, client, &legs, &items)
+                .retain_cash_list(&cache, client, &legs, &items, None)
                 .is_err()
         );
 
@@ -1156,16 +1196,16 @@ mod tests {
             assert!(
                 owner
                     .journal()
-                    .retain_cash_list(&cache, client, &legs, &invalid)
+                    .retain_cash_list(&cache, client, &legs, &invalid, owner.mixed_cash_policy())
                     .is_err()
             );
         }
         owner
             .journal()
-            .retain_cash_list(&cache, client, &legs, &items)
+            .retain_cash_list(&cache, client, &legs, &items, owner.mixed_cash_policy())
             .unwrap();
         drop(owner);
-        let mut journal = OrderJournal::reopen_scoped(&path, "account", None).unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
         let legs: Vec<_> = legs.into_iter().map(Arc::new).collect();
         let mut reports = Vec::new();
 
@@ -1226,7 +1266,8 @@ mod tests {
             terms,
             max_age_ns: 100,
         };
-        let owner = recovery::tests::reopen_with_limits(&path, false, cmd.strategy_id, 3, 3, 60);
+        let owner = recovery::tests::reopen_with_limits(&path, live, cmd.strategy_id, 3, 3, 60);
+        assert!(owner.mixed_cash_policy().is_none());
         let adapter = TBankReconciliationClient::from_owner(client, &config.reconciliation, owner)
             .unwrap()
             .with_sandbox(

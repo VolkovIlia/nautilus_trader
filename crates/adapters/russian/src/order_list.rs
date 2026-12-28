@@ -450,14 +450,17 @@ pub(crate) fn cash_commands(
     trader: TraderId,
     cmd: &SubmitOrderList,
 ) -> anyhow::Result<Vec<SubmitOrder>> {
-    owner.verify_cash_list_scope(cmd.instrument_id, cmd.strategy_id, cmd.order_list.len())?;
+    owner.verify_cash_list_members(
+        cmd.strategy_id,
+        cmd.order_inits.iter().map(|init| init.instrument_id),
+    )?;
     checked_commands(
         cache,
         client,
         trader,
         cmd.instrument_id,
         cmd,
-        owner.environment() == Environment::Sandbox,
+        owner.environment() == Environment::Sandbox || owner.mixed_cash_policy().is_some(),
     )
 }
 

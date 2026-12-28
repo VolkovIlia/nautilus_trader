@@ -1083,16 +1083,14 @@ impl JournalWriter {
             if mixed {
                 let listing = row.listing.as_ref().context("missing mixed listing")?;
                 anyhow::ensure!(
-                    !self.production
-                        && matches!(
-                            direct.family,
-                            InstrumentFamily::Share | InstrumentFamily::Fund
-                        )
-                        && row.instrument.venue == first.instrument.venue
+                    matches!(
+                        direct.family,
+                        InstrumentFamily::Share | InstrumentFamily::Fund
+                    ) && row.instrument.venue == first.instrument.venue
                         && instruments.insert(row.instrument)
                         && uids.insert(&listing.mapping.uid)
                         && positions.insert(listing.details.position_uid()),
-                    "invalid mixed sandbox equity list"
+                    "invalid mixed equity list"
                 );
             } else {
                 anyhow::ensure!(
@@ -7218,6 +7216,20 @@ impl OrderJournal {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
             Record::QueuedLimit(_) | Record::ListAdmission { .. } => {
                 self.require_consistent_executions()?;
+
+                if let Record::ListAdmission { members, .. } = record
+                    && self.production_instrument.is_some()
+                    && members
+                        .iter()
+                        .any(|row| row.instrument != members[0].instrument)
+                {
+                    anyhow::ensure!(
+                        members
+                            .iter()
+                            .all(|row| self.production_scope.contains(&row.instrument)),
+                        "mixed list outside retained production scope"
+                    );
+                }
             }
             Record::InterruptedContract { id, .. } => {
                 self.require_consistent_executions()?;
@@ -8699,8 +8711,25 @@ impl OrderJournal {
         client: ClientId,
         commands: &[SubmitOrder],
         items: &[VerifiedInstrument],
+        policy: Option<&crate::production_risk::ProductionAdmissionRisk>,
     ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
+
+        if self.production_instrument.is_some() {
+            let risk = policy.context("missing production mixed list policy")?;
+            anyhow::ensure!(
+                risk.allow_order_lists
+                    && risk.allow_mixed_cash_lists
+                    && risk.exposure.is_some()
+                    && risk.profile.broker_account == self.account
+                    && commands.iter().all(|cmd| {
+                        cmd.strategy_id == risk.profile.strategy_id
+                            && risk.profile.limits.contains_key(&cmd.instrument_id)
+                            && self.production_scope.contains(&cmd.instrument_id)
+                    }),
+                "mixed list outside production policy"
+            );
+        }
         self.admission_writer()
             .retain_list_with_inventory(cache, client, commands, items)
     }

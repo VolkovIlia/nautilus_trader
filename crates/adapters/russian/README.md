@@ -881,8 +881,13 @@ Rust. In Python, set `allow_order_lists=True` in
 `exposure_limits_json`, `max_working_orders` and
 `max_working_orders_per_instrument`. Both counts must be at least two.
 The default is off, including profiles that allow several standalone orders.
-A group uses independent same-side DAY limits on one instrument. Each
-submission requires fresh capacity for all remaining orders and the
+This enables independent same-side DAY limits on one instrument.
+To submit a list of distinct shares and funds, also opt in with
+`execution_client::with_mixed_cash_lists(config.as_ref())?` in Rust or
+`config = config.with_mixed_cash_lists()` in Python. Both return a new
+configuration. At least two shares or funds must have explicit limits in
+the order scope. Multi-order amendments still require one instrument.
+Each submission requires fresh capacity for all remaining orders and the
 broker's estimate of their fees. A later refusal can leave earlier limits
 working. See [order list recovery](PARITY.md#direct-order-lists-at-t-bank)
 before retrying an interrupted submission. Production list execution

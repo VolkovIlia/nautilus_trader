@@ -1973,6 +1973,7 @@ pub(crate) mod tests {
         };
         let risk = ProductionAdmissionRisk {
             allow_order_lists: false,
+            allow_mixed_cash_lists: false,
             allow_immediate_limits: false,
             profile,
             exposure: Some(CashExposureLimits {

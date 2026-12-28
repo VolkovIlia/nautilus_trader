@@ -2449,7 +2449,6 @@ impl SandboxOrderClient {
         anyhow::ensure!(
             self.journal.rest_spot_baseline().is_some()
                 && remaining.len() + working.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS
-                && (!mixed || self.environment() == Environment::Sandbox)
                 && matches!(
                     reference.manifest.family,
                     crate::provider::InstrumentFamily::Share
@@ -2457,7 +2456,10 @@ impl SandboxOrderClient {
                 ),
             "cash list requires a reconciled share or fund account with recovery capacity"
         );
-        self.verify_cash_list_scope(first.instrument_id, first.strategy_id, remaining.len())?;
+        self.verify_cash_list_members(
+            first.strategy_id,
+            remaining.iter().map(|leg| leg.instrument_id),
+        )?;
         let mut budget = CashListBudget::default();
         // Working principal is already excluded from free cash. Reserve fees
         // separately as a broker may block principal alone.
@@ -2736,6 +2738,48 @@ impl SandboxOrderClient {
         Ok(order)
     }
 
+    pub(crate) fn mixed_cash_policy(
+        &self,
+    ) -> Option<&crate::production_risk::ProductionAdmissionRisk> {
+        self.risk
+            .as_ref()
+            .filter(|risk| risk.allow_mixed_cash_lists)
+    }
+
+    pub(crate) fn verify_cash_list_members(
+        &self,
+        strategy: StrategyId,
+        instruments: impl ExactSizeIterator<Item = InstrumentId> + Clone,
+    ) -> anyhow::Result<()> {
+        let count = instruments.len();
+        let first = instruments.clone().next().context("empty cash list")?;
+
+        if instruments.clone().all(|id| id == first) {
+            return self.verify_cash_list_scope(first, strategy, count);
+        }
+        let mut distinct = HashSet::new();
+
+        for id in instruments {
+            anyhow::ensure!(
+                id.venue == first.venue && distinct.insert(id),
+                "invalid mixed list instrument"
+            );
+            self.verify_cash_group_scope(id, strategy)?;
+        }
+
+        if self.environment() == Environment::Production {
+            let risk = self
+                .mixed_cash_policy()
+                .context("production mixed lists disabled")?;
+            self.verify_production_capacity(
+                risk,
+                &self.journal.pending(),
+                distinct.into_iter().map(|id| (id, 1)),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_cash_list_scope(
         &self,
         instrument: InstrumentId,
@@ -2789,7 +2833,10 @@ impl SandboxOrderClient {
         max_age_ns: u64,
         budget: &CashListBudget,
     ) -> anyhow::Result<()> {
-        self.verify_cash_list_scope(order.instrument(), strategy, budget.tail.len() + 1)?;
+        let members = std::iter::once(order)
+            .chain(&budget.tail)
+            .collect::<Vec<_>>();
+        self.verify_cash_list_members(strategy, members.iter().map(|leg| leg.instrument()))?;
         let risk = self
             .risk
             .as_ref()
@@ -2820,6 +2867,15 @@ impl SandboxOrderClient {
                     ),
                 "production list estimate differs from retained sequence"
             );
+        }
+
+        if budget
+            .tail
+            .iter()
+            .any(|next| next.instrument() != order.instrument())
+        {
+            return self
+                .check_mixed_cash_budget(strategy, &members, snapshot, at, max_age_ns, budget);
         }
         let mut units = order.native_units(order.lots())?;
         let mut purchases = Vec::new();
@@ -2893,23 +2949,124 @@ impl SandboxOrderClient {
         risk.check_cost(order, snapshot, purchase.as_ref())
     }
 
+    // Distinct listings share cash and gross exposure, never units. Reuse
+    // the single-order gate for each listing against the same working set.
+    fn check_mixed_cash_budget(
+        &self,
+        strategy: StrategyId,
+        members: &[&PreparedOrder],
+        snapshot: &crate::accounts::AccountObservation,
+        at: UnixNanos,
+        max_age_ns: u64,
+        budget: &CashListBudget,
+    ) -> anyhow::Result<()> {
+        use crate::provider::InstrumentFamily;
+
+        let risk = self
+            .mixed_cash_policy()
+            .context("production mixed lists disabled")?;
+        let mut requests = HashSet::new();
+        let mut clients = HashSet::new();
+        let mut uids = HashSet::new();
+        let mut positions = HashSet::new();
+        let mut working = Vec::new();
+
+        for id in self.journal.pending() {
+            let peer = self
+                .journal
+                .order(id)
+                .context("missing working cash list peer")?;
+
+            if peer.side() == OrderSide::Buy {
+                working.push(budget.cost(id)?);
+            }
+        }
+        let mut purchases = Vec::new();
+
+        for &leg in members {
+            let listing = leg.listing.as_ref().context("missing mixed listing")?;
+            anyhow::ensure!(
+                requests.insert(leg.request_id())
+                    && clients.insert(leg.client_order_id())
+                    && uids.insert(leg.uid())
+                    && positions.insert(listing.position_uid())
+                    && matches!(
+                        leg.family(),
+                        Some(InstrumentFamily::Share | InstrumentFamily::Fund)
+                    )
+                    && leg.instruction() == crate::orders::OrderInstruction::LimitDay
+                    && leg.price_unit() == crate::orders::PriceUnit::Currency
+                    && leg.production_bond_nominal().is_none()
+                    && leg.short_strategy.is_none()
+                    && leg.reduction.is_none()
+                    && leg.release_submission().is_none()
+                    && leg.bracket_submission.is_none()
+                    && leg.prepared_at() <= at
+                    && at.as_u64() - leg.prepared_at().as_u64() <= max_age_ns
+                    && self.journal.proves_not_dispatched(leg.request_id())
+                    && self
+                        .journal
+                        .request_for_client(leg.client_order_id())
+                        .is_none(),
+                "invalid production mixed list member"
+            );
+            let proposal = if leg.side() == OrderSide::Buy {
+                let proposed = budget.cost(leg.request_id())?;
+                purchases.push((leg, proposed));
+                Some(PurchaseBudget {
+                    proposed,
+                    peers: working.clone(),
+                })
+            } else {
+                let units = leg.native_units(leg.lots())?;
+                anyhow::ensure!(
+                    leg.spot_holding(snapshot)?
+                        .is_some_and(|row| row.unblocked >= units),
+                    "insufficient unblocked units for mixed list sale"
+                );
+                None
+            };
+            self.check_production_risk(strategy, leg, snapshot, at, max_age_ns, proposal.as_ref())?;
+        }
+        let adjusted = risk
+            .profile
+            .performance_snapshot(snapshot, self.journal.confirmed_transfers())?;
+        risk.profile.check_equity(&adjusted, budget.fees)?;
+        // The first buy can follow one or more sales. Never credit those
+        // proceeds or subtract their quantities from the account exposure.
+        if let Some((purchase, proposed)) = purchases.pop() {
+            working.extend(purchases.into_iter().map(|(_, cost)| cost));
+            risk.check_cost(
+                purchase,
+                &adjusted,
+                Some(&PurchaseBudget {
+                    proposed,
+                    peers: working,
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
     fn verify_production_capacity(
         &self,
         risk: &crate::production_risk::ProductionAdmissionRisk,
         pending: &[UUID4],
-        submitting: Option<(InstrumentId, usize)>,
+        submitting: impl IntoIterator<Item = (InstrumentId, usize)>,
     ) -> anyhow::Result<()> {
+        let mut total = pending.len();
+        let mut counts = HashMap::<InstrumentId, usize>::new();
+
+        for (instrument, count) in submitting {
+            total = total
+                .checked_add(count)
+                .context("working order count overflow")?;
+            *counts.entry(instrument).or_default() += count;
+        }
         anyhow::ensure!(
-            pending
-                .len()
-                .saturating_add(submitting.map_or(0, |(_, count)| count))
-                <= risk.max_working_orders,
+            total <= risk.max_working_orders,
             "production working order limit reached"
         );
-        let mut counts = HashMap::new();
-        if let Some((instrument, count)) = submitting {
-            counts.insert(instrument, count);
-        }
 
         for id in pending {
             let order = self.journal.order(*id).context("missing working order")?;
@@ -6589,6 +6746,219 @@ pub(crate) mod tests {
         legs[1].order_init.instrument_id = legs[1].instrument_id;
         legs[1].order_init.price = legs[0].order_init.price;
         assert!(prepare(&legs[1], &verified).is_err());
+    }
+
+    #[rstest::rstest]
+    fn production_mixed_cash_lists_count_pending_limits_per_listing() {
+        use crate::recovery::tests::{reopen_with_limits, working_journal, working_pair_on};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        let mut journal = working_journal(&path, true);
+        let _pair = working_pair_on(&mut journal, true, true);
+        drop(journal);
+        let strategy = StrategyId::from("CASH-001");
+        let mut owner = reopen_with_limits(&path, true, strategy, 4, 2, 60);
+        let risk = owner.risk.as_mut().unwrap();
+        risk.allow_order_lists = true;
+        risk.allow_mixed_cash_lists = true;
+        let check = |owner: &SandboxOrderClient, ids: [&str; 2]| {
+            owner.verify_cash_list_members(strategy, ids.into_iter().map(InstrumentId::from))
+        };
+        check(&owner, ["SECOND.MOEX", "NEXT.MOEX"]).unwrap();
+        assert!(check(&owner, ["TEST.MOEX", "SECOND.MOEX"]).is_err());
+        assert!(check(&owner, ["SECOND.MOEX", "TEST.MOEX"]).is_err());
+        owner
+            .risk
+            .as_mut()
+            .unwrap()
+            .max_working_orders_per_instrument = 3;
+        check(&owner, ["SECOND.MOEX", "TEST.MOEX"]).unwrap();
+        owner.risk.as_mut().unwrap().max_working_orders = 3;
+        assert!(check(&owner, ["SECOND.MOEX", "NEXT.MOEX"]).is_err());
+    }
+
+    #[rstest::rstest]
+    fn production_mixed_cash_list_checks_every_remaining_leg(
+        #[values(OrderSide::Buy, OrderSide::Sell)] first_side: OrderSide,
+        #[values(OrderSide::Buy, OrderSide::Sell)] second_side: OrderSide,
+    ) {
+        use nautilus_model::{financial::ExactMoney, identifiers::ClientId};
+
+        use crate::{
+            accounts::{AccountObservation, Holding},
+            order_list,
+            orders::tests::fixture,
+            production_risk,
+            provider::InstrumentFamily,
+            recovery::tests::{reopen_with_limits, working_account, working_journal},
+            risk::OrderFunding,
+        };
+
+        let (mut first, terms) = fixture();
+        let (mut fund, mut dated) = fixture();
+        let (_, mut snapshot, at) = production_risk::tests::setup();
+        first.observed_at = at;
+        fund.observed_at = at;
+        let other = InstrumentId::from("SECOND.MOEX");
+        fund.manifest.mapping.instrument = other;
+        fund.manifest.mapping.uid = "second".into();
+        fund.manifest.position_uid = "second-position".into();
+        fund.manifest.family = InstrumentFamily::Fund;
+        fund.manifest.mapping.lot_size = 5;
+        dated.instrument = other;
+        dated.id = "fund".into();
+        dated.money.lot_size = rust_decimal::Decimal::from(5);
+        fund.terms_id = dated.id.clone();
+        let client = ClientId::from("TBANK");
+        let (cache, cmd) = order_list::tests::cash_members(
+            client,
+            [(terms.instrument, first_side), (other, second_side)],
+        );
+        let strategy = cmd.strategy_id;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        drop(working_journal(&path, true));
+        let mut owner = reopen_with_limits(&path, true, strategy, 2, 2, 20);
+        let commands = |owner: &SandboxOrderClient| {
+            order_list::cash_commands(&cache, owner, client, cmd.trader_id, &cmd)
+        };
+        owner.risk.as_mut().unwrap().allow_order_lists = true;
+        assert!(commands(&owner).is_err());
+        owner.risk.as_mut().unwrap().allow_mixed_cash_lists = true;
+        let limit = owner
+            .risk
+            .as_mut()
+            .unwrap()
+            .profile
+            .limits
+            .remove(&other)
+            .unwrap();
+        assert!(commands(&owner).is_err());
+        owner
+            .risk
+            .as_mut()
+            .unwrap()
+            .profile
+            .limits
+            .insert(other, limit);
+        let legs: Vec<_> = commands(&owner)
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let rub = |amount_nanos| ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos,
+        };
+        snapshot.money.push(rub(5_000_000_000_000));
+        snapshot.reported_cash_exposure_rub_nanos = Some(0);
+        snapshot.reported_portfolio_value = Some(rub(5_000_000_000_000));
+        let mut budget = CashListBudget::default();
+        let mut prepared = Vec::new();
+
+        for (leg, (item, contract)) in legs.iter().zip([(first, terms), (fund, dated)]) {
+            let mut wire = leg.as_ref().clone();
+            wire.order_init.order_list_id = None;
+            let order =
+                PreparedOrder::from_command("account", &wire, &item, &contract, at, 1).unwrap();
+            let sell = order.side() == OrderSide::Sell;
+
+            if sell {
+                snapshot.holdings.push(Holding {
+                    instrument: contract.instrument,
+                    uid: item.manifest.mapping.uid,
+                    position_uid: item.manifest.position_uid,
+                    terms_id: contract.id,
+                    quantity: 20,
+                    unblocked: 20,
+                    blocked: 0,
+                });
+            }
+            budget
+                .record_estimate(
+                    &order,
+                    &ProductionOrderPreview {
+                        funding: OrderFunding::OwnFunds,
+                        lots: order.lots(),
+                        max_lots: order.lots(),
+                        principal: Money::from("2005 RUB"),
+                        accrued_interest: None,
+                        commission: Money::from("1 RUB"),
+                        estimated_cash_movement: Money::from(if sell {
+                            "2004 RUB"
+                        } else {
+                            "2006 RUB"
+                        }),
+                    },
+                )
+                .unwrap();
+            prepared.push(order);
+        }
+        let mut head = prepared.remove(0);
+        head.initial_submission_event(&legs[0], working_account(true), None, at);
+        order_list::retain_tail(&mut head, &legs[1..]);
+        budget.tail = prepared;
+        let check =
+            |owner: &SandboxOrderClient, snapshot: &AccountObservation, budget: &CashListBudget| {
+                owner.check_production_list(strategy, &head, snapshot, at, 1, budget)
+            };
+        check(&owner, &snapshot, &budget).unwrap();
+        let mut short = snapshot.clone();
+        short.reported_portfolio_value = Some(rub(4_997_000_000_000));
+        assert!(check(&owner, &short, &budget).is_err());
+        let mut stale = owner.risk.clone().unwrap();
+        stale.profile.day_start_secs += 86400;
+        let original = owner.risk.replace(stale);
+        assert!(check(&owner, &snapshot, &budget).is_err());
+        owner.risk = original;
+        owner
+            .risk
+            .as_mut()
+            .unwrap()
+            .profile
+            .limits
+            .get_mut(&other)
+            .unwrap()
+            .max_order_units = 19;
+        assert!(check(&owner, &snapshot, &budget).is_err());
+        owner
+            .risk
+            .as_mut()
+            .unwrap()
+            .profile
+            .limits
+            .get_mut(&other)
+            .unwrap()
+            .max_order_units = 20;
+
+        if let Some(position) = snapshot.holdings.last_mut() {
+            position.unblocked -= 1;
+            position.blocked += 1;
+            assert!(check(&owner, &snapshot, &budget).is_err());
+            let position = snapshot.holdings.last_mut().unwrap();
+            position.unblocked += 1;
+            position.blocked -= 1;
+        }
+
+        if !budget.purchases.is_empty() {
+            let gross = if budget.purchases.len() == 2 {
+                0
+            } else {
+                2_005_000_000_000
+            };
+            snapshot.reported_cash_exposure_rub_nanos = Some(gross + 1);
+            assert!(check(&owner, &snapshot, &budget).is_err());
+            snapshot.reported_cash_exposure_rub_nanos = Some(gross);
+            let request = *budget.purchases.keys().next().unwrap();
+            let quote = budget.purchases.remove(&request).unwrap();
+            assert!(check(&owner, &snapshot, &budget).is_err());
+            budget.purchases.insert(request, quote);
+        }
+        check(&owner, &snapshot, &budget).unwrap();
+        owner.journal.admit_submit(head.clone()).unwrap();
+        assert!(commands(&owner).is_err());
+        assert!(check(&owner, &snapshot, &budget).is_err());
     }
 
     #[rstest::rstest]

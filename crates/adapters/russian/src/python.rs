@@ -6752,6 +6752,7 @@ struct PyTBankProductionExecutionClientConfig {
     max_working_orders: usize,
     max_working_orders_per_instrument: usize,
     allow_order_lists: bool,
+    allow_mixed_cash_lists: bool,
     allow_immediate_limits: bool,
     allow_delivery_fok: bool,
     allow_delivery_ioc: bool,
@@ -6772,6 +6773,7 @@ pub(crate) fn check_cancellation_policy(
         max_working_orders: 1,
         max_working_orders_per_instrument: 1,
         allow_order_lists: false,
+        allow_mixed_cash_lists: false,
         allow_immediate_limits: false,
         allow_delivery_fok: false,
         allow_delivery_ioc: false,
@@ -6939,6 +6941,12 @@ impl PyTBankProductionExecutionClientConfig {
                 return Err(to_pyvalue_err("missing production cash profile"));
             }
         };
+        let execution = if self.allow_mixed_cash_lists {
+            crate::execution_client::with_mixed_cash_lists(execution.as_ref())
+                .map_err(to_pyvalue_err)?
+        } else {
+            execution
+        };
         with_list_age(execution, self.max_list_age_ns)
     }
 
@@ -7100,6 +7108,7 @@ impl PyTBankProductionExecutionClientConfig {
                 max_working_orders,
                 max_working_orders_per_instrument,
                 allow_order_lists,
+                allow_mixed_cash_lists: false,
                 allow_immediate_limits,
                 allow_delivery_fok,
                 allow_delivery_ioc,
@@ -7219,6 +7228,20 @@ impl PyTBankProductionExecutionClientConfig {
     #[getter]
     fn equity_order_scope(&self) -> Vec<InstrumentId> {
         self.execution.equity_order_scope()
+    }
+
+    /// Return a copy permitting distinct shares and funds in a production DAY list.
+    /// Requires explicit list permission and two profiled instruments.
+    fn with_mixed_cash_lists(&self) -> PyResult<Self> {
+        if !self.allow_order_lists {
+            return Err(to_pyvalue_err(
+                "mixed lists require explicit production cash list permission",
+            ));
+        }
+        let mut config = self.clone();
+        config.allow_mixed_cash_lists = true;
+        config.clone().into_native()?;
+        Ok(config)
     }
 
     /// Return the configured production limit order policy without opening the journal.

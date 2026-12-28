@@ -4794,9 +4794,20 @@ fees without credit for sales. Each sale requires unblocked units of its
 own instrument. After restart the client checks each undispatched member
 against its journal receipt before the engine records a local denial.
 
-In production, only single-instrument lists of shares or funds qualify. Explicitly
-[enable cash lists](README.md#production-cash-admission) with a scoped
-daily risk profile, portfolio exposure limits and order count limits.
+In production, first [enable cash lists](README.md#production-cash-admission)
+with a scoped daily risk profile, portfolio exposure limits and order count
+limits. That permission covers one share or fund per list. To use distinct
+shares and funds in one list, call `with_mixed_cash_lists(config.as_ref())?`
+from the Rust `execution_client` module or `config.with_mixed_cash_lists()`
+in Python. Use the returned copy for execution. At least two equities must
+be in both the order scope and the risk profile. Check
+`allow_mixed_cash_lists` in the instrument's `cash_order_limits` result
+or Python's `cash_order_limits_json`.
+
+Each distinct instrument consumes one slot in its own limit and one in the
+account limit. A sale in the first position still requires all later buys
+to fit within the gross exposure limit. Neither the proceeds nor a projected
+reduction in exposure can fund the remaining orders.
 Before each dispatch the client counts both working and remaining orders.
 It checks each purchase cap, combined gross exposure, aggregate position
 size, available cash and the equity floor after commissions. Only the
