@@ -21,6 +21,8 @@ struct Entry {
     live_pin: Option<ListingDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     iss_rub_principal: Option<accrual::RubPrincipal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    derivative_source: Option<Arc<str>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +46,7 @@ impl TBankInstrumentUniverse {
     pub fn from_catalogs(catalogs: &[(&Self, Option<&[InstrumentId]>)]) -> anyhow::Result<Self> {
         let mut manifests = Vec::new();
         let mut details = HashMap::new();
+        let mut derivative_sources = HashMap::new();
         let mut terms = Vec::new();
         let mut environment = None;
         let mut iss_fx_bonds = HashSet::new();
@@ -73,6 +76,10 @@ impl TBankInstrumentUniverse {
                     "overlapping catalog selections for {id}"
                 );
 
+                if let Some(source) = catalog.derivative_sources.get(&id) {
+                    derivative_sources.insert(id, Arc::clone(source));
+                }
+
                 if catalog.iss_fx_bonds.contains(&id) {
                     iss_fx_bonds.insert(id);
                 }
@@ -90,6 +97,7 @@ impl TBankInstrumentUniverse {
         universe.broker_fx_environment = environment;
         universe.iss_fx_bonds = iss_fx_bonds;
         universe.iss_rub_bonds = iss_rub_bonds;
+        universe.derivative_sources = derivative_sources;
         Ok(universe)
     }
 
@@ -110,12 +118,15 @@ impl TBankInstrumentUniverse {
                     catalog: self.listing_details.get(&id).cloned(),
                     live_pin: self.live_details.get(self.positions[&id]).cloned(),
                     iss_rub_principal: self.iss_rub_bonds.get(&id).cloned(),
+                    derivative_source: self.derivative_sources.get(&id).cloned(),
                 }
             })
             .collect();
         drop(pins);
         let selection = Snapshot {
-            version: if !self.iss_rub_bonds.is_empty() {
+            version: if !self.derivative_sources.is_empty() {
+                4
+            } else if !self.iss_rub_bonds.is_empty() {
                 3
             } else if !self.iss_fx_bonds.is_empty() {
                 2
@@ -147,13 +158,20 @@ impl TBankInstrumentUniverse {
             matches!(
                 (
                     selection.version,
+                    selection
+                        .entries
+                        .iter()
+                        .any(|entry| entry.derivative_source.is_some()),
                     selection.iss_fx_bonds.is_empty(),
                     selection
                         .entries
                         .iter()
                         .any(|entry| entry.iss_rub_principal.is_some())
                 ),
-                (1, true, false) | (2, false, false) | (3, _, true)
+                (1, false, true, false)
+                    | (2, false, false, false)
+                    | (3, false, _, true)
+                    | (4, true, _, _)
             ),
             "unsupported provider snapshot version"
         );
@@ -164,6 +182,7 @@ impl TBankInstrumentUniverse {
         let book = Arc::new(TermsBook::new(selection.terms)?);
         let mut manifests = Vec::with_capacity(selection.entries.len());
         let mut details = HashMap::new();
+        let mut derivative_sources = HashMap::new();
         let mut pins = HashMap::new();
         let mut iss_rub_bonds = HashMap::new();
 
@@ -232,6 +251,31 @@ impl TBankInstrumentUniverse {
                 iss_rub_bonds.insert(id, principal);
             }
 
+            if let Some(source) = entry.derivative_source {
+                let (at, details) = entry
+                    .catalog
+                    .as_ref()
+                    .context("missing derivative catalog")?;
+                let term = book.resolve(id, *at, *at)?;
+                anyhow::ensure!(
+                    matches!(
+                        entry.manifest.family,
+                        InstrumentFamily::Future | InstrumentFamily::Option
+                    ) && term.source_sha256 == evidence_digest(source.as_bytes()),
+                    "derivative catalog source mismatch"
+                );
+                let row: Value = serde_json::from_str(&source)?;
+                anyhow::ensure!(
+                    serde_json::to_string(&row)? == source.as_ref()
+                        && listing_details(entry.manifest.family, &row)? == *details,
+                    "inconsistent derivative catalog source"
+                );
+                entry
+                    .manifest
+                    .verify_reference(json!({"instrument":row}), &book, *at)?;
+                derivative_sources.insert(id, source);
+            }
+
             if let Some((at, listing)) = entry.catalog {
                 book.resolve(id, at, at)?;
 
@@ -268,6 +312,7 @@ impl TBankInstrumentUniverse {
             );
         }
         universe.iss_rub_bonds = iss_rub_bonds;
+        universe.derivative_sources = derivative_sources;
         if !pins.is_empty() {
             universe.commit_live_details(pins.into_iter().collect(), || Ok(()))?;
         }
@@ -282,6 +327,65 @@ mod tests {
 
     use super::*;
     use crate::provider::tests::listing;
+
+    #[rstest::rstest]
+    fn derivative_source_survives_selection_and_rejects_replaced_publications() {
+        let mut row = listing();
+        row.as_object_mut().unwrap().remove("shareType");
+        row["classCode"] = json!("SPBFUT");
+        row["futuresType"] = json!("DELIVERY_TYPE_PHYSICAL_DELIVERY");
+        row["minPriceIncrementAmount"] = json!({"units":"1"});
+        row["basicAssetSize"] = json!({"units":"100"});
+        row["basicAsset"] = json!("SBER");
+        row["assetType"] = json!("TYPE_SECURITY");
+        row["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        row["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
+        let catalog = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Future, row.clone())],
+            5.into(),
+        )
+        .unwrap();
+        let id = catalog.manifests[0].mapping.instrument;
+        let selected = TBankInstrumentUniverse::from_catalogs(&[(&catalog, Some(&[id]))]).unwrap();
+        let saved = selected.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+        let source = restored.derivative_source(id).unwrap().unwrap();
+        assert_eq!(source, serde_json::to_vec(&row).unwrap());
+        let (item, _) = restored.archived_contract(source).unwrap();
+        assert_eq!(item.observed_at, UnixNanos::from(5));
+        assert!(!item.api_trade_available);
+        let encode = |selection: Snapshot| {
+            let sha256 = evidence_digest(&serde_json::to_vec(&selection).unwrap());
+            serde_json::to_string(&Archive { selection, sha256 }).unwrap()
+        };
+        let original = || serde_json::from_str::<Archive>(&saved).unwrap().selection;
+        let mut legacy = original();
+        assert_eq!(legacy.version, 4);
+        legacy.version = 1;
+        legacy.entries[0].derivative_source = None;
+        let old = encode(legacy);
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&old).unwrap();
+        assert!(restored.derivative_source(id).unwrap().is_none());
+        assert_eq!(restored.snapshot_json().unwrap(), old);
+        restored.archived_contract(source).unwrap();
+
+        let mut wrong = original();
+        wrong.version = 1;
+        assert!(TBankInstrumentUniverse::from_snapshot_json(&encode(wrong)).is_err());
+
+        for replace_digest in [false, true] {
+            let mut wrong = original();
+            row["uid"] = json!("changed");
+            let changed = serde_json::to_string(&row).unwrap();
+            if replace_digest {
+                wrong.terms[0].source_sha256 = evidence_digest(changed.as_bytes());
+            }
+            wrong.entries[0].derivative_source = Some(changed.into());
+            assert!(TBankInstrumentUniverse::from_snapshot_json(&encode(wrong)).is_err());
+        }
+    }
 
     #[rstest::rstest]
     fn catalog_selection_preserves_revisions_and_restricts_fx_origin() {

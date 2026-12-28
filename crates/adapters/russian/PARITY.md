@@ -137,6 +137,19 @@ It cannot extend expired FX terms or establish coverage before the first
 publication. Use a trusted archive. Its checksum detects accidental changes.
 Store credentials separately.
 
+A version 4 snapshot retains the original serialized instrument object for
+each newly discovered future or option. Supply only public instrument fields
+when building a catalog from your own JSON. The snapshot includes all fields
+of each retained object. Selecting instruments with `from_catalogs` preserves
+those objects. Live refreshes leave the original publication unchanged.
+
+Rust `TBankInstrumentUniverse::derivative_source(id)` and Python
+`provider.derivative_source(instrument_id)` return the bytes covered by the
+original terms digest. Use them with `from_derivative_archives` in Python
+or `TBankSandboxDerivativeRecoveryConfig::from_archives` in Rust. Explicit
+manifests, earlier snapshots and non-derivatives return `None`. Keep separate
+original sources for those older contracts. Unknown IDs raise an error.
+
 Rust `TBankInstrumentUniverse::derivative_trading_window(id)` and Python
 `provider.derivative_trading_window_ns(instrument_id)` expose the first trade,
 last trade and expiry captured for a future or option. Python returns a tuple

@@ -2960,6 +2960,18 @@ impl PyTBankInstrumentProvider {
         })
     }
 
+    /// Return the original derivative catalog bytes, if retained by the provider.
+    fn derivative_source<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        self.universe
+            .derivative_source(instrument_id)
+            .map(|source| source.map(|bytes| PyBytes::new(py, bytes)))
+            .map_err(to_pyvalue_err)
+    }
+
     /// Export the ordered selection, contract identities and original dated publications.
     fn snapshot_json(&self) -> PyResult<String> {
         self.universe.snapshot_json().map_err(to_pyvalue_err)
@@ -5329,7 +5341,7 @@ impl TBankSandboxExecutionClientConfig {
         broker_account: String,
         token: String,
         journal_path: PathBuf,
-        provider: PyTBankInstrumentProvider,
+        provider: Py<PyTBankInstrumentProvider>,
         instrument_ids: Option<Vec<InstrumentId>>,
         timeout_secs: u64,
         max_operation_pages: usize,
@@ -5365,7 +5377,7 @@ impl TBankSandboxExecutionClientConfig {
         broker_account: String,
         token: String,
         journal_path: PathBuf,
-        providers: Vec<(PyTBankInstrumentProvider, Option<Vec<InstrumentId>>)>,
+        providers: Vec<PyCatalogSelection>,
         timeout_secs: u64,
         max_operation_pages: usize,
         max_age_ns: u64,
@@ -5377,7 +5389,7 @@ impl TBankSandboxExecutionClientConfig {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let selections = providers
                 .iter()
-                .map(|(provider, ids)| (&provider.universe, ids.as_deref()))
+                .map(|(provider, ids)| (&provider.get().universe, ids.as_deref()))
                 .collect::<Vec<_>>();
             let base = TBankSandboxExecutionConfig::from_providers(
                 broker_account,
@@ -5450,14 +5462,14 @@ impl TBankSandboxExecutionClientConfig {
         #[gen_stub(override_type(
             type_repr = "typing.Sequence[tuple[TBankInstrumentProvider, bytes]]"
         ))]
-        archives: Vec<(PyTBankInstrumentProvider, Bound<'_, PyBytes>)>,
+        archives: Vec<(Py<PyTBankInstrumentProvider>, Bound<'_, PyBytes>)>,
         timeout_secs: u64,
         max_operation_pages: usize,
         max_age_ns: u64,
     ) -> PyResult<Self> {
         let selections = archives
             .iter()
-            .map(|(provider, source)| (&provider.universe, source.as_bytes()))
+            .map(|(provider, source)| (&provider.get().universe, source.as_bytes()))
             .collect::<Vec<_>>();
         let config = TBankSandboxDerivativeRecoveryConfig::from_archives(
             TBankReconciliationConfig {
@@ -5480,7 +5492,7 @@ impl TBankSandboxExecutionClientConfig {
     fn with_current_derivatives<'py>(
         &self,
         py: Python<'py>,
-        providers: Vec<(PyTBankInstrumentProvider, Option<Vec<InstrumentId>>)>,
+        providers: Vec<PyCatalogSelection>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if !self.derivative_recovery {
             return Err(to_pyvalue_err("expected read-only derivative recovery"));
@@ -5489,7 +5501,7 @@ impl TBankSandboxExecutionClientConfig {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let selections = providers
                 .iter()
-                .map(|(provider, ids)| (&provider.universe, ids.as_deref()))
+                .map(|(provider, ids)| (&provider.get().universe, ids.as_deref()))
                 .collect::<Vec<_>>();
             let config = recovery
                 .with_current_derivatives(&selections)

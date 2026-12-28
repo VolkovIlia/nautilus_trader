@@ -10905,6 +10905,46 @@ async def test_sandbox_derivative_recovery_binds_reference_and_requires_original
         builder.build()
 
 
+def test_derivative_source_restores_mixed_catalog_without_external_files(tmp_path: Path) -> None:
+    """
+    Recover the original publication after selecting and reordering contract listings.
+    """
+    future = _future_listing("TYPE_SECURITY", "SBER")
+    future.update(uid="future-uid", positionUid="future-position", figi="future-figi")
+    option = _premium_option_listing()
+    for row in (future, option):
+        row["lastTradeDate"] = "1970-12-30T00:00:00Z"
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["future", future], ["option", option]]),
+        100,
+    )
+    ids = [row[0] for row in reversed(provider.mappings)]
+    selected = TBankInstrumentProvider.from_catalogs([(provider, ids)])
+    saved = selected.snapshot_json()
+    restored = TBankInstrumentProvider.from_snapshot_json(saved)
+    assert restored.snapshot_json() == saved
+    archives = []
+
+    for instrument, original in zip(ids, (option, future), strict=True):
+        source = restored.derivative_source(instrument)
+        assert source is not None
+        assert json.loads(source) == original
+        assert source == provider.derivative_source(instrument)
+        archives.append((restored, source))
+
+    config = TBankSandboxExecutionClientConfig.from_derivative_archives(
+        "demo-42",
+        "test-token",
+        tmp_path / "recovery.journal",
+        archives,
+    )
+    assert [item.instrument_id for item in config.instruments] == ids
+    with pytest.raises(ValueError, match="unconfigured"):
+        restored.derivative_source(InstrumentId.from_str("UNKNOWN.MOEX"))
+    shares = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    assert shares.derivative_source(shares.mappings[0][0]) is None
+
+
 @pytest.mark.asyncio
 async def test_derivative_archives_preserve_original_scope_and_disable_orders(
     tmp_path: Path,

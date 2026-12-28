@@ -1267,6 +1267,7 @@ pub struct TBankInstrumentUniverse {
     catalog: Arc<InstrumentCatalog>,
     securities: Arc<SecurityIndex>,
     listing_details: HashMap<InstrumentId, (UnixNanos, ListingDetails)>,
+    derivative_sources: HashMap<InstrumentId, Arc<str>>,
     live_details: Arc<LiveListings>,
     bond_publications: Arc<Mutex<HashMap<InstrumentId, accrual::BondPublication>>>,
     broker_fx_environment: Option<Environment>,
@@ -1377,6 +1378,7 @@ impl TBankInstrumentUniverse {
             book,
             positions,
             listing_details: HashMap::new(),
+            derivative_sources: HashMap::new(),
             live_details: Arc::default(),
             bond_publications: Arc::default(),
             broker_fx_environment: None,
@@ -1460,6 +1462,7 @@ impl TBankInstrumentUniverse {
         let mut identities = Vec::with_capacity(rows.len());
         let mut selections = Vec::with_capacity(rows.len());
         let mut publications = Vec::with_capacity(rows.len());
+        let mut derivative_sources = HashMap::new();
 
         for (family, row) in rows {
             family.validate_listing(row)?;
@@ -1533,13 +1536,18 @@ impl TBankInstrumentUniverse {
                     .remove(&instrument)
                     .context("missing dated foreign-nominal bond terms")?
             } else {
+                let source = serde_json::to_string(row)?;
+                let source_sha256 = evidence_digest(source.as_bytes());
+                if matches!(family, InstrumentFamily::Future | InstrumentFamily::Option) {
+                    derivative_sources.insert(instrument, Arc::from(source));
+                }
                 DatedTerms {
                     id: reference.uid,
                     instrument,
                     effective_from: observed_at,
                     effective_to: None,
                     available_at: observed_at,
-                    source_sha256: evidence_digest(&serde_json::to_vec(row)?),
+                    source_sha256,
                     supersedes: None,
                     money: MoneyTerms {
                         currency,
@@ -1582,6 +1590,7 @@ impl TBankInstrumentUniverse {
             identities,
         )?;
 
+        universe.derivative_sources = derivative_sources;
         for (manifest, (_, row)) in universe.manifests.iter().zip(rows) {
             manifest.verify_reference(json!({"instrument":row}), &universe.book, observed_at)?;
             universe.listing_details.insert(
@@ -1762,6 +1771,17 @@ impl TBankInstrumentUniverse {
             .context("missing verified contract")
     }
 
+    /// Original instrument object used to publish the catalog terms for a derivative.
+    /// Explicit manifests and older snapshots retain no source bytes. A later live
+    /// observation never replaces this publication.
+    ///
+    /// # Errors
+    /// Returns an error if the instrument is outside the selection.
+    pub fn derivative_source(&self, id: InstrumentId) -> anyhow::Result<Option<&[u8]>> {
+        self.manifest(&id)?;
+        Ok(self.derivative_sources.get(&id).map(|row| row.as_bytes()))
+    }
+
     pub(crate) fn archived_contract(
         &self,
         source: &[u8],
@@ -1772,12 +1792,7 @@ impl TBankInstrumentUniverse {
             .context("missing archived contract UID")?;
         let id = self.id_by_uid(uid)?;
         let manifest = self.manifest(&id)?;
-        let terms: Vec<_> = self
-            .book
-            .ordered_versions()
-            .into_iter()
-            .filter(|term| term.instrument == id)
-            .collect();
+        let terms: Vec<_> = self.book.publications(id).cloned().collect();
         // Catalog publications hash the serialized listing, while explicit
         // publications bind the exact instrument object bytes.
         let encoded;
