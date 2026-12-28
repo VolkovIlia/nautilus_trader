@@ -1,4 +1,4 @@
-//! Static production limits available to strategies before broker admission.
+//! Static cash limits available to strategies before broker admission.
 
 use nautilus_model::{
     enums::{OrderType, TimeInForce},
@@ -34,10 +34,220 @@ pub struct CashOrderLimits {
 /// A direct cash limit checked against the configured listing and operator policy.
 /// The value includes accrued bond interest and excludes commissions.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct CashOrderCheck {
-    pub limits: CashOrderLimits,
+pub struct CashOrderCheck<L = CashOrderLimits> {
+    pub limits: L,
     pub lots: i64,
     pub limit_value_rub_nanos: i128,
+}
+
+fn prepare_cash_limit<'a>(
+    rc: &'a TBankReconciliationConfig,
+    book: &'a TermsBook,
+    max_age_ns: u64,
+    init: &OrderInitialized,
+    position_id: Option<PositionId>,
+    at: UnixNanos,
+) -> anyhow::Result<(PreparedOrder, &'a VerifiedInstrument, &'a DatedTerms)> {
+    anyhow::ensure!(
+        init.ts_init <= at
+            && init.ts_event <= at
+            && init.order_type == OrderType::Limit
+            && init.order_list_id.is_none(),
+        "expected a standalone cash limit without future timestamps"
+    );
+    let item = rc
+        .instruments
+        .iter()
+        .find(|item| item.manifest.mapping.instrument == init.instrument_id)
+        .context("missing configured cash listing")?;
+    let mapping = &item.manifest.mapping;
+    anyhow::ensure!(
+        init.quantity.precision <= mapping.size_precision
+            && init
+                .price
+                .is_some_and(|price| price.precision <= mapping.price_precision),
+        "cash order exceeds configured price or quantity precision"
+    );
+    let target = nautilus_common::cache::netting_position_id(init.instrument_id, init.strategy_id);
+    anyhow::ensure!(
+        position_id.is_none_or(|id| id == target)
+            && (!init.reduce_only
+                || (init.order_side == OrderSide::Sell && position_id == Some(target))),
+        "invalid cash position target"
+    );
+    OrderAny::try_from(init.clone())?;
+    let mut wire = init.clone();
+    wire.reduce_only = false;
+    let instruction = PreparedOrder::check_instruction(&wire)?;
+    let terms = book.resolve(init.instrument_id, at, at)?;
+    anyhow::ensure!(
+        terms.money.currency == Currency::RUB(),
+        "expected RUB settlement"
+    );
+    let order = PreparedOrder::prepare(
+        &rc.broker_account,
+        init.event_id,
+        init.client_order_id,
+        item,
+        terms,
+        init.order_side,
+        instruction,
+        init.quantity.as_decimal(),
+        init.price.map(|price| price.as_decimal()),
+        at,
+        max_age_ns,
+    )?;
+
+    Ok((order, item, terms))
+}
+
+/// Static sandbox limit instructions. No production account or operator caps are inferred.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SandboxCashOrderLimits {
+    pub instrument_id: InstrumentId,
+    pub lot_size: u32,
+    pub time_in_force: Vec<TimeInForce>,
+}
+
+fn sandbox_cash_config(config: &dyn ClientConfig) -> anyhow::Result<&TBankSandboxExecutionConfig> {
+    let (base, _) = list_age_config(config);
+    let config = base
+        .as_any()
+        .downcast_ref::<TBankSandboxOrderConfig>()
+        .map(|policy| &policy.base)
+        .or_else(|| base.as_any().downcast_ref::<TBankSandboxExecutionConfig>())
+        .context("expected a trading sandbox configuration")?;
+    let rc = &config.reconciliation;
+    anyhow::ensure!(
+        (1..=120_000_000_000).contains(&config.max_age_ns)
+            && (1..=100).contains(&rc.max_operation_pages),
+        "invalid sandbox cash configuration"
+    );
+    reconciliation_ids(rc.instruments.iter().map(|item| &item.manifest))?;
+
+    if rc.sandbox_equity_order_scope().is_empty() {
+        crate::class_recovery::ClassScope::validate_sandbox_scope(&rc.instruments)?;
+    }
+    Ok(config)
+}
+
+impl TBankSandboxExecutionFactory {
+    /// Return the standalone limit instructions for a sandbox cash listing.
+    /// Returns None outside the cash inventory or in derivative recovery mode.
+    ///
+    /// # Errors
+    /// Returns an error if the sandbox inventory or configuration is invalid.
+    pub fn cash_order_limits(
+        config: &dyn ClientConfig,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<SandboxCashOrderLimits>> {
+        if list_age_config(config)
+            .0
+            .as_any()
+            .is::<TBankSandboxDerivativeRecoveryConfig>()
+        {
+            return Ok(None);
+        }
+        let config = sandbox_cash_config(config)?;
+        let Some(item) = config
+            .reconciliation
+            .instruments
+            .iter()
+            .find(|item| item.manifest.mapping.instrument == instrument_id)
+        else {
+            return Ok(None);
+        };
+
+        match item.manifest.family {
+            InstrumentFamily::Future | InstrumentFamily::Option => return Ok(None),
+            InstrumentFamily::Currency => {
+                crate::accounts::delivery_asset(item)?;
+            }
+            InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond => {}
+        }
+        let lot_size = item.manifest.mapping.lot_size;
+        anyhow::ensure!(lot_size > 0, "invalid sandbox cash lot size");
+        Ok(Some(SandboxCashOrderLimits {
+            instrument_id,
+            lot_size,
+            time_in_force: vec![TimeInForce::Day, TimeInForce::Ioc, TimeInForce::Fok],
+        }))
+    }
+
+    /// Check a standalone sandbox limit without broker I/O or journal access.
+    /// The client still checks the current account and active orders at dispatch.
+    ///
+    /// # Errors
+    /// Returns an error if the listing is stale or the order conflicts with the
+    /// sandbox route, instrument terms or position target.
+    pub fn check_cash_order(
+        config: &dyn ClientConfig,
+        init: &OrderInitialized,
+        position_id: Option<PositionId>,
+    ) -> anyhow::Result<CashOrderCheck<SandboxCashOrderLimits>> {
+        let limits = Self::cash_order_limits(config, init.instrument_id)?
+            .context("missing sandbox cash listing")?;
+        let config = sandbox_cash_config(config)?;
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let book = TermsBook::new(config.terms.clone())?;
+        let (order, item, terms) = prepare_cash_limit(
+            &config.reconciliation,
+            &book,
+            config.max_age_ns,
+            init,
+            position_id,
+            at,
+        )?;
+        let units = order.native_units(order.lots())?;
+        let value = match item.manifest.family {
+            InstrumentFamily::Bond => {
+                item.require_bond_window(init.ts_init.min(init.ts_event), at)?;
+                order.class_unit_limit(terms)?;
+                let nominal = crate::live_instruments::money(
+                    &item.source["instrument"]["nominal"],
+                    Currency::RUB(),
+                )?;
+                anyhow::ensure!(
+                    matches!(terms.money.quotation, QuoteConvention::CleanPercent {
+                        nominal: expected, nominal_currency, nominal_fx: None
+                    } if nominal == expected && nominal_currency == Currency::RUB()),
+                    "inconsistent sandbox bond terms"
+                );
+                crate::class_execution::bond_economics(
+                    item,
+                    terms,
+                    order.side(),
+                    Decimal::from(units),
+                    order.native_price().context("missing bond limit")?,
+                )?
+                .consideration
+                .dirty()?
+                .amount_nanos
+            }
+            InstrumentFamily::Currency => {
+                order.class_unit_limit(terms)?;
+                let asset = crate::accounts::delivery_asset(item)?;
+                let nominal =
+                    crate::live_instruments::money(&item.source["instrument"]["nominal"], asset)?;
+                anyhow::ensure!(
+                    matches!(terms.money.quotation, QuoteConvention::CurrencyPerQuoteNominal {
+                        quote_nominal
+                    } if quote_nominal == nominal),
+                    "inconsistent sandbox delivery terms"
+                );
+                order.cash_limit_value(item, units)?
+            }
+            InstrumentFamily::Share | InstrumentFamily::Fund => {
+                order.cash_limit_value(item, units)?
+            }
+            _ => anyhow::bail!("unsupported sandbox cash listing"),
+        };
+        Ok(CashOrderCheck {
+            limits,
+            lots: order.lots(),
+            limit_value_rub_nanos: value,
+        })
+    }
 }
 
 impl TBankProductionExecutionFactory {
@@ -66,59 +276,19 @@ impl TBankProductionExecutionFactory {
             policy.risk.profile.check_day(time)?;
         }
         anyhow::ensure!(
-            init.ts_init <= at
-                && init.ts_event <= at
-                && init.strategy_id == limits.strategy_id
-                && init.order_type == OrderType::Limit
-                && init.order_list_id.is_none()
+            init.strategy_id == limits.strategy_id
                 && limits.time_in_force.contains(&init.time_in_force),
             "order outside configured production cash route"
         );
         let execution = &policy.execution;
-        let item = execution
-            .reconciliation
-            .instruments
-            .iter()
-            .find(|item| item.manifest.mapping.instrument == init.instrument_id)
-            .context("missing configured cash listing")?;
-        let mapping = &item.manifest.mapping;
-        anyhow::ensure!(
-            init.quantity.precision <= mapping.size_precision
-                && init
-                    .price
-                    .is_some_and(|price| price.precision <= mapping.price_precision),
-            "cash order exceeds configured price or quantity precision"
-        );
-        let target =
-            nautilus_common::cache::netting_position_id(init.instrument_id, init.strategy_id);
-        anyhow::ensure!(
-            position_id.is_none_or(|id| id == target)
-                && (!init.reduce_only
-                    || (init.order_side == OrderSide::Sell && position_id == Some(target))),
-            "invalid cash position target"
-        );
-        OrderAny::try_from(init.clone())?;
-        let mut wire = init.clone();
-        wire.reduce_only = false;
-        let instruction = PreparedOrder::check_instruction(&wire)?;
         let book = TermsBook::new(execution.terms.clone())?;
-        let terms = book.resolve(init.instrument_id, at, at)?;
-        anyhow::ensure!(
-            terms.money.currency == Currency::RUB(),
-            "expected RUB settlement"
-        );
-        let mut order = PreparedOrder::prepare(
-            &execution.reconciliation.broker_account,
-            init.event_id,
-            init.client_order_id,
-            item,
-            terms,
-            init.order_side,
-            instruction,
-            init.quantity.as_decimal(),
-            init.price.map(|price| price.as_decimal()),
-            at,
+        let (mut order, item, terms) = prepare_cash_limit(
+            &execution.reconciliation,
+            &book,
             execution.max_age_ns,
+            init,
+            position_id,
+            at,
         )?;
 
         match item.manifest.family {
@@ -393,6 +563,65 @@ mod tests {
             .is_err()
         );
 
+        let sandbox = TBankSandboxExecutionConfig {
+            reconciliation: config.reconciliation.clone(),
+            terms: config.terms.clone(),
+            max_age_ns: config.max_age_ns,
+        };
+        let sandbox_check = TBankSandboxExecutionFactory::check_cash_order;
+        let rehearsal = sandbox_check(&sandbox, buy.init_event(), None).unwrap();
+        assert_eq!(rehearsal.lots, checked.lots);
+        assert_eq!(
+            rehearsal.limit_value_rub_nanos,
+            checked.limit_value_rub_nanos
+        );
+        assert_eq!(rehearsal.limits.instrument_id, id);
+        assert_eq!(rehearsal.limits.lot_size, checked.limits.lot_size);
+        let wrapped =
+            with_order_list_age(Box::new(sandbox.clone().with_exchange_session()), 10).unwrap();
+        assert_eq!(
+            sandbox_check(wrapped.as_ref(), sell.init_event(), Some(target)).unwrap(),
+            rehearsal
+        );
+        assert!(sandbox_check(&sandbox, sell.init_event(), None).is_err());
+        assert!(
+            sandbox_check(&sandbox, buy.init_event(), Some(PositionId::from("OTHER"))).is_err()
+        );
+        assert!(
+            TBankSandboxExecutionFactory::cash_order_limits(
+                &sandbox,
+                InstrumentId::from("OTHER.MOEX")
+            )
+            .unwrap()
+            .is_none()
+        );
+        let mut conflict = sandbox.clone();
+        conflict
+            .reconciliation
+            .instruments
+            .push(config.reconciliation.instruments[0].clone());
+        assert!(sandbox_check(&conflict, buy.init_event(), None).is_err());
+        let mut expired = sandbox.clone();
+        expired.reconciliation.instruments[0].observed_at = 1.into();
+        assert!(sandbox_check(&expired, buy.init_event(), None).is_err());
+
+        if matches!(family, InstrumentFamily::Currency | InstrumentFamily::Bond) {
+            let mut altered = sandbox.clone();
+            altered.reconciliation.instruments[0].source["instrument"]["nominal"]["units"] =
+                json!("1");
+            assert!(sandbox_check(&altered, buy.init_event(), None).is_err());
+        }
+
+        if family == InstrumentFamily::Bond {
+            let mut immediate = buy.init_event().clone();
+            immediate.time_in_force = TimeInForce::Ioc;
+            assert_eq!(
+                sandbox_check(&sandbox, &immediate, None).unwrap(),
+                rehearsal
+            );
+            assert!(check(enabled.as_ref(), &immediate, None).is_err());
+        }
+
         for (debit, gross) in [(value - 1, value), (value, value - 1)] {
             let tight = policy(config.clone(), debit, gross);
             assert!(check(tight.as_ref(), buy.init_event(), None).is_err());
@@ -427,6 +656,11 @@ mod tests {
                 _ => bad.order_list_id = Some(OrderListId::from("LIST")),
             }
             assert!(check(enabled.as_ref(), &bad, None).is_err(), "{field}");
+            if !matches!(field, "day" | "strategy")
+                && (field != "units" || family != InstrumentFamily::Bond)
+            {
+                assert!(sandbox_check(&sandbox, &bad, None).is_err(), "{field}");
+            }
         }
         let mut grid = config.clone();
         grid.terms[0].money.price_increment = Decimal::new(1, 1);

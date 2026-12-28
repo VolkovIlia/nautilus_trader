@@ -76,7 +76,7 @@ mod derivative_capabilities;
 mod derivative_routes;
 mod submission;
 
-pub use cash_limits::{CashOrderCheck, CashOrderLimits};
+pub use cash_limits::{CashOrderCheck, CashOrderLimits, SandboxCashOrderLimits};
 pub use derivative_capabilities::{DerivativeOrderCapabilities, DerivativeRouteCheck};
 pub use derivative_routes::{
     DerivativeOrderRoute, LongDayLimits, LongIocLimits, SandboxDerivativeOrderRoute,

@@ -5333,7 +5333,7 @@ fn remaining_cash_requirement(
         .context("sandbox purchase cost overflow")
 }
 
-fn bond_economics(
+pub(crate) fn bond_economics(
     verified: &crate::provider::VerifiedInstrument,
     terms: &DatedTerms,
     side: OrderSide,

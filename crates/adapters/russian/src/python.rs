@@ -6103,6 +6103,39 @@ impl TBankSandboxExecutionClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl TBankSandboxExecutionClientConfig {
+    /// Return standalone sandbox limit instructions without opening the journal.
+    fn cash_order_limits_json(&self, instrument_id: InstrumentId) -> PyResult<Option<String>> {
+        if self.derivative_recovery {
+            return Ok(None);
+        }
+        TBankSandboxExecutionFactory::cash_order_limits(&self.settlement_config(), instrument_id)
+            .map_err(to_pyvalue_err)?
+            .map(|limits| serde_json::to_string(&limits).map_err(to_pyvalue_err))
+            .transpose()
+    }
+
+    /// Check a standalone sandbox cash limit without contacting the broker.
+    /// Return JSON with limits, lots and RUB nanounits including accrued interest before fees.
+    #[pyo3(signature = (order, position_id=None))]
+    fn check_cash_order(
+        &self,
+        order: &Bound<'_, OrderInitialized>,
+        position_id: Option<PositionId>,
+    ) -> PyResult<String> {
+        if self.derivative_recovery {
+            return Err(to_pyvalue_err(
+                "sandbox derivative recovery cannot submit cash orders",
+            ));
+        }
+        let checked = TBankSandboxExecutionFactory::check_cash_order(
+            &self.settlement_config(),
+            &*order.try_borrow()?,
+            position_id,
+        )
+        .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&checked).map_err(to_pyvalue_err)
+    }
+
     /// Return a new sandbox configuration enforcing a daily derivative risk profile.
     /// The profile owns short limits and requires an exchange session.
     fn with_derivative_risk(&self, risk_profile_json: &str) -> PyResult<Self> {

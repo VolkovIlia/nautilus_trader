@@ -924,6 +924,22 @@ The check does not query the broker, inspect holdings or reserve funds.
 Use the broker preview for estimated fees. LiveNode independently checks
 the current account and active orders before dispatch.
 
+The same Python calls work on `TBankSandboxExecutionClientConfig`. In Rust,
+use `TBankSandboxExecutionFactory::cash_order_limits` and
+`TBankSandboxExecutionFactory::check_cash_order` with the sandbox configuration.
+The result is `CashOrderCheck<SandboxCashOrderLimits>`. Both environments
+report the exchange lot count, limit value and listing instructions. Sandbox
+limits contain only `instrument_id`, `lot_size` and `time_in_force`. Production
+also reports the operator's policy. Always check the target configuration
+before switching environments.
+
+The sandbox check accepts share and fund inventories, a single bond issue
+or a delivery inventory with distinct assets. It uses the configured nominal
+for delivery prices and the sandbox execution client's bond calculation
+for accrued interest. A derivative recovery configuration exposes no cash
+routes. Session availability, fees, balances and pending orders are checked
+separately by the running client.
+
 New production limits default to DAY. To admit standalone IOC and FOK
 limits on profiled shares and funds, pass `allow_immediate_limits=True`
 to Python's `TBankProductionExecutionClientConfig.verify` or set the last
