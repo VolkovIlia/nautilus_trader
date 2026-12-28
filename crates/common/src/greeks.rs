@@ -18,9 +18,10 @@
 use std::{cell::RefCell, collections::HashMap, fmt::Debug, rc::Rc};
 
 use ahash::AHashMap;
+use anyhow::Context;
 use jiff::tz::Offset;
 use nautilus_core::{
-    UnixNanos,
+    DurationNanos, UnixNanos,
     datetime::{NANOSECONDS_IN_DAY, NANOSECONDS_IN_SECOND, SECONDS_IN_DAY},
 };
 use nautilus_model::{
@@ -30,9 +31,9 @@ use nautilus_model::{
     },
     enums::{AssetClass, InstrumentClass, OptionKind, PositionSide, PriceType},
     identifiers::{InstrumentId, StrategyId, Venue},
-    instruments::{Instrument, any::InstrumentAny},
+    instruments::{Instrument, OptionContract, any::InstrumentAny},
     position::Position,
-    types::{Currency, Price, fixed::check_float_precision},
+    types::{Currency, Price, Quantity, fixed::check_float_precision},
 };
 use ustr::Ustr;
 
@@ -43,6 +44,34 @@ use crate::{
     msgbus,
     msgbus::TypedHandler,
 };
+
+/// Checks a caller-selected underlying against a listed option's pricing units.
+///
+/// # Errors
+///
+/// Returns an error if the supplied listing conflicts with the contract.
+pub fn check_option_trade_source(
+    leg: &OptionContract,
+    asset: &InstrumentAny,
+) -> anyhow::Result<()> {
+    let compatible = match (leg.asset_class, asset) {
+        (AssetClass::FX, InstrumentAny::CurrencyPair(_) | InstrumentAny::Commodity(_)) => {
+            asset.cash_asset_currency()?.is_some() && asset.multiplier() == Quantity::from(1)
+        }
+        _ => leg.asset_class == asset.asset_class(),
+    };
+    anyhow::ensure!(
+        compatible
+            && leg.id().venue == asset.id().venue
+            && leg.underlying.as_str() == asset.raw_symbol().as_str()
+            && asset.option_kind().is_none()
+            && asset.price_increment().is_positive()
+            && leg.underlying_instrument_id.is_none_or(|v| v == asset.id())
+            && leg.strike_currency == asset.quote_currency(),
+        "inconsistent option trade source"
+    );
+    Ok(())
+}
 
 const DEFAULT_INTEREST_RATE: f64 = 0.0425;
 const SECONDS_PER_YEAR: f64 = OPTION_PRICING_YEAR.as_secs_f64();
@@ -330,6 +359,7 @@ pub struct GreeksCalculator {
     cache: Rc<RefCell<Cache>>,
     clock: Rc<RefCell<dyn Clock>>,
     cached_futures_spreads: RefCell<AHashMap<InstrumentId, FuturesSpreadPrice>>,
+    option_chain_trade_sources: HashMap<InstrumentId, (InstrumentId, u64)>,
     cross_venue_underlyings: RefCell<AHashMap<Ustr, InstrumentId>>,
 }
 
@@ -340,8 +370,23 @@ impl GreeksCalculator {
             cache,
             clock,
             cached_futures_spreads: RefCell::new(AHashMap::new()),
+            option_chain_trade_sources: HashMap::new(),
             cross_venue_underlyings: RefCell::new(AHashMap::new()),
         }
+    }
+
+    /// Binds option IDs to verified underlying listings and exclusive trading cutoffs.
+    ///
+    /// Each bound valuation requires a two-sided quote and an underlying trade
+    /// at most 30 seconds old. Cached greeks do not identify their source and
+    /// are never reused for these legs, even as a volatility seed.
+    #[must_use]
+    pub fn with_option_chain_trade_sources(
+        mut self,
+        sources: HashMap<InstrumentId, (InstrumentId, u64)>,
+    ) -> Self {
+        self.option_chain_trade_sources = sources;
+        self
     }
 
     /// Creates a new [`GreeksCalculator`] from a registered native actor.
@@ -451,6 +496,10 @@ impl GreeksCalculator {
 
         let has_shocks = spot_shock != 0.0 || vol_shock != 0.0 || time_to_expiry_shock != 0.0;
 
+        let source = self.option_chain_trade_sources.get(&instrument_id).copied();
+        let use_cached_greeks = use_cached_greeks && source.is_none();
+        let update_vol = update_vol && source.is_none();
+
         // Unshocked cached greeks don't use the underlying, so skip resolving it
         if use_cached_greeks
             && !has_shocks
@@ -467,8 +516,10 @@ impl GreeksCalculator {
             return Ok(cached_greeks);
         }
 
-        let underlying_instrument_id =
-            self.resolve_underlying_instrument_id(&instrument, instrument_id)?;
+        let underlying_instrument_id = match source {
+            Some((id, _)) => id,
+            None => self.resolve_underlying_instrument_id(&instrument, instrument_id)?,
+        };
         let (greeks_data, db_dr, is_fresh) = self.calculate_option_greeks(
             &instrument,
             underlying_instrument_id,
@@ -531,6 +582,66 @@ impl GreeksCalculator {
         greeks_data.pnl = pnl;
 
         Ok(greeks_data)
+    }
+
+    fn trade_source_prices(
+        &self,
+        instrument: &InstrumentAny,
+        source: InstrumentId,
+        until: UnixNanos,
+        now: UnixNanos,
+    ) -> anyhow::Result<(f64, f64)> {
+        let InstrumentAny::OptionContract(leg) = instrument else {
+            anyhow::bail!("expected an option contract");
+        };
+        let cache = self.cache.borrow();
+        let asset = cache.try_instrument(&source)?;
+        check_option_trade_source(leg, asset)?;
+        let start = leg
+            .activation_ns
+            .max(asset.activation_ns().unwrap_or_default());
+        anyhow::ensure!(
+            now <= self.clock.borrow().timestamp_ns()
+                && now < until
+                && asset.expiration_ns().is_none_or(|end| now < end),
+            "outside option trade source window"
+        );
+        let fresh = |event: UnixNanos, init: UnixNanos| {
+            start <= event
+                && event <= init
+                && init <= now
+                && now.saturating_duration_since(event) <= DurationNanos::from_secs(30)
+        };
+        let trade = cache.trade(&source).context("missing underlying trade")?;
+        anyhow::ensure!(
+            fresh(trade.ts_event, trade.ts_init)
+                && trade.size.is_positive()
+                && trade.price.is_positive()
+                && trade.price.raw() % asset.price_increment().raw() == 0,
+            "invalid or stale underlying trade for {source}"
+        );
+        let quote = cache.quote(&leg.id()).context("missing option quote")?;
+        let tick = leg.price_increment;
+        anyhow::ensure!(
+            fresh(quote.ts_event, quote.ts_init)
+                && tick.is_positive()
+                && quote.bid_size.is_positive()
+                && quote.ask_size.is_positive()
+                && quote.bid_price.is_positive()
+                && quote.ask_price >= quote.bid_price
+                && quote.bid_price.raw() % tick.raw() == 0
+                && quote.ask_price.raw() % tick.raw() == 0,
+            "invalid or stale option quote for {}",
+            leg.id()
+        );
+        Ok((
+            price_as_f64(
+                quote.extract_price(PriceType::Mid)?,
+                leg.id(),
+                "option midpoint",
+            )?,
+            price_as_f64(trade.price, source, "underlying trade")?,
+        ))
     }
 
     fn check_option_valuation(
@@ -752,10 +863,18 @@ impl GreeksCalculator {
             instrument_id,
             "strike price",
         )?;
-        let option_price = self
-            .get_price(&instrument_id)?
-            .ok_or_else(|| anyhow::anyhow!("No price available for {instrument_id}"))?;
-        let underlying_price = self.get_underlying_price(underlying_instrument_id, currency)?;
+        let (option_price, underlying_price) = if let Some(&(source, until)) =
+            self.option_chain_trade_sources.get(&instrument_id)
+        {
+            self.trade_source_prices(instrument, source, UnixNanos::from(until), valuation_time)?
+        } else {
+            let option_price = self
+                .get_price(&instrument_id)?
+                .ok_or_else(|| anyhow::anyhow!("No price available for {instrument_id}"))?;
+            let underlying_price = self.get_underlying_price(underlying_instrument_id, currency)?;
+
+            (option_price, underlying_price)
+        };
 
         if let Some(vol_index_id) = vol_index_instrument_id {
             self.get_price(&vol_index_id)?
@@ -1140,21 +1259,26 @@ impl GreeksCalculator {
         for position in open_positions {
             let position_instrument_id = position.instrument_id;
 
-            if let Some(underlyings_list) = underlyings {
-                let mut skip_position = true;
+            if let Some(filters) = underlyings {
+                let matches = if let Some((source, _)) =
+                    self.option_chain_trade_sources.get(&position_instrument_id)
+                {
+                    let cache = self.cache.borrow();
+                    let Some(InstrumentAny::OptionContract(leg)) =
+                        cache.instrument(&position_instrument_id)
+                    else {
+                        anyhow::bail!("expected an option contract");
+                    };
+                    filters.iter().any(|name| {
+                        name == leg.underlying.as_str() || name == source.symbol.as_str()
+                    })
+                } else {
+                    filters
+                        .iter()
+                        .any(|name| position_instrument_id.symbol.as_str().starts_with(name))
+                };
 
-                for underlying in underlyings_list {
-                    if position_instrument_id
-                        .symbol
-                        .as_str()
-                        .starts_with(underlying)
-                    {
-                        skip_position = false;
-                        break;
-                    }
-                }
-
-                if skip_position {
+                if !matches {
                     continue;
                 }
             }
@@ -1797,11 +1921,9 @@ mod tests {
 
     use jiff::{Timestamp, civil::Date, tz::Offset};
     use nautilus_core::DurationNanos;
-    #[cfg(feature = "defi")]
-    use nautilus_model::{data::TradeTick, enums::AggressorSide};
     use nautilus_model::{
-        data::{IndexPriceUpdate, QuoteTick, YieldCurve},
-        enums::{AssetClass, OmsType, OptionKind, OrderSide, PositionSide},
+        data::{IndexPriceUpdate, QuoteTick, TradeTick, YieldCurve},
+        enums::{AggressorSide, AssetClass, OmsType, OptionKind, OrderSide, PositionSide},
         events::order::spec::OrderFilledSpec,
         identifiers::{
             ClientOrderId, InstrumentId, PositionId, StrategyId, Symbol, TradeId, Venue,
@@ -3072,6 +3194,82 @@ mod tests {
             .unwrap();
 
         (calculator, position, now_ns)
+    }
+
+    #[rstest]
+    #[case::at_limit(30, "150.00", true)]
+    #[case::stale(31, "150.00", false)]
+    #[case::off_tick(0, "150.005", false)]
+    fn test_bound_option_reprices_even_with_cached_greeks(
+        #[case] age: u64,
+        #[case] price: &str,
+        #[case] valid: bool,
+    ) {
+        let (calculator, position, now) = portfolio_option_calculator();
+        let id = position.instrument_id;
+        let source = InstrumentId::from("AAPL.OPRA");
+        let params = InstrumentGreeksParams::builder()
+            .instrument_id(id)
+            .cache_greeks(true)
+            .build();
+        let initial = params.calculate(&calculator).unwrap();
+        assert_eq!(initial.underlying_price, 150.05);
+        let until = (now + DurationNanos::from_secs(60)).as_u64();
+        let calculator =
+            calculator.with_option_chain_trade_sources(HashMap::from([(id, (source, until))]));
+        let trade = TradeTick::new(
+            source,
+            Price::from(price),
+            Quantity::from(1),
+            AggressorSide::Buy,
+            TradeId::new("SOURCE-1"),
+            now - DurationNanos::from_secs(age),
+            now,
+        );
+        calculator.cache.borrow_mut().add_trade(trade).unwrap();
+
+        for shock in [0.0, 1.0] {
+            let result = InstrumentGreeksParams::builder()
+                .instrument_id(id)
+                .use_cached_greeks(true)
+                .update_vol(true)
+                .spot_shock(shock)
+                .build()
+                .calculate(&calculator);
+
+            if valid {
+                assert_eq!(result.unwrap().underlying_price, 150.0 + shock);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("invalid or stale underlying trade")
+                );
+            }
+        }
+    }
+
+    #[rstest]
+    fn test_bound_portfolio_filter_uses_exact_underlying_and_trading_cutoff() {
+        let (calculator, position, now) = portfolio_option_calculator();
+        let id = position.instrument_id;
+        let source = InstrumentId::from("AAPL.OPRA");
+        let calculator = calculator
+            .with_option_chain_trade_sources(HashMap::from([(id, (source, now.as_u64()))]));
+        let filtered = |name: &str| {
+            PortfolioGreeksParams::builder()
+                .underlyings(vec![name.to_string()])
+                .build()
+                .calculate(&calculator)
+        };
+        assert_eq!(filtered("AAP").unwrap().delta, 0.0);
+        assert!(
+            filtered("AAPL")
+                .unwrap_err()
+                .to_string()
+                .contains("outside option trade source window")
+        );
     }
 
     fn assert_greeks_eq(actual: &GreeksData, expected: &GreeksData) {

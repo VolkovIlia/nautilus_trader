@@ -43,10 +43,20 @@ pub struct PyGreeksCalculator(GreeksCalculator);
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyGreeksCalculator {
+    /// Optional leg-to-listing bindings use the same format as `DataEngineConfig`.
+    /// Bound legs require a fresh quote and trade within 30 seconds of valuation.
     #[new]
+    #[pyo3(signature = (cache, clock, *, option_chain_trade_sources=None))]
     #[expect(clippy::needless_pass_by_value)]
-    fn py_new(cache: PyCache, clock: PyClock) -> Self {
-        Self(GreeksCalculator::new(cache.cache_rc(), clock.clock_rc()))
+    fn py_new(
+        cache: PyCache,
+        clock: PyClock,
+        option_chain_trade_sources: Option<HashMap<InstrumentId, (InstrumentId, u64)>>,
+    ) -> Self {
+        Self(
+            GreeksCalculator::new(cache.cache_rc(), clock.clock_rc())
+                .with_option_chain_trade_sources(option_chain_trade_sources.unwrap_or_default()),
+        )
     }
 
     #[expect(clippy::too_many_arguments, clippy::needless_pass_by_value)]

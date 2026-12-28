@@ -66,6 +66,7 @@ from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.backtest import DatedCashModule
 from nautilus_trader.backtest import DatedDividendModule
 from nautilus_trader.common import Environment
+from nautilus_trader.common import GreeksCalculator
 from nautilus_trader.common import netting_position_id
 from nautilus_trader.core import UUID4
 from nautilus_trader.data import DataEngineConfig
@@ -127,6 +128,7 @@ from nautilus_trader.model import OrderSubmitted
 from nautilus_trader.model import OrderType
 from nautilus_trader.model import OrderUpdated
 from nautilus_trader.model import PortfolioSnapshot
+from nautilus_trader.model import PositionOpened
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
@@ -4776,6 +4778,9 @@ def test_derivative_underlying_id_requires_unique_verified_position(family: str)
     restored = TBankInstrumentProvider.from_snapshot_json(source.snapshot_json())
     for provider in (source, restored):
         assert provider.derivative_underlying_id(contract) == share
+        reason = "missing option trading window" if family == "option" else "expected an option"
+        with pytest.raises(ValueError, match=reason):
+            provider.option_chain_trade_sources([contract])
         with pytest.raises(ValueError, match="expected a derivative"):
             provider.derivative_underlying_id(share)
 
@@ -4783,6 +4788,10 @@ def test_derivative_underlying_id_requires_unique_verified_position(family: str)
     ambiguous = TBankInstrumentProvider.from_listings(json.dumps([*rows, ["share", alias]]), 100)
     with pytest.raises(ValueError, match="ambiguous position UID"):
         ambiguous.derivative_underlying_id(contract)
+
+    if family == "option":
+        with pytest.raises(ValueError, match="ambiguous position UID"):
+            ambiguous.option_chain_trade_sources([contract])
 
     row["basicAssetPositionUid"] = "different"
     unrelated = TBankInstrumentProvider.from_listings(json.dumps(rows), 100)
@@ -4796,11 +4805,21 @@ def test_derivative_underlying_id_requires_unique_verified_position(family: str)
 
 
 class _OptionTradeReplay(Strategy):
+    sources: dict[InstrumentId, tuple[InstrumentId, int]]
+    valued: set[InstrumentId]
+    calculator: GreeksCalculator
+    position_checked: bool = False
     series: OptionSeriesId
     interval: int | None
     seen: list[tuple[int, Decimal, InstrumentId]]
 
     def on_start(self) -> None:
+        self.calculator = GreeksCalculator(
+            self.cache,
+            self.clock,
+            option_chain_trade_sources=self.sources,
+        )
+
         self.subscribe_option_chain(self.series, StrikeRange.atm_relative(0, 0), self.interval)
 
     def on_option_chain(self, chain: OptionChainSlice) -> None:
@@ -4810,6 +4829,67 @@ class _OptionTradeReplay(Strategy):
         assert leg is not None
         assert leg.greeks is None
         self.seen.append((chain.ts_init, chain.atm_strike.as_decimal(), leg.quote.instrument_id))
+
+        option_id = leg.quote.instrument_id
+        trade = self.cache.trade(self.sources[option_id][0])
+        assert trade is not None
+
+        # A sampled chain can lag a trade. Price only the ATM test premiums.
+        if trade.price == chain.atm_strike:
+            greeks = self.calculator.instrument_greeks(
+                option_id,
+                flat_interest_rate=0.0,
+                flat_dividend_yield=0.0,
+                use_cached_greeks=True,
+                cache_greeks=True,
+            )
+            assert greeks is not None
+            assert greeks.underlying_price == float(trade.price.as_decimal())
+            assert greeks.delta < 0
+
+            # A cached result cannot make a trade or quote visible before receipt.
+            with pytest.raises(ValueError, match="invalid or stale underlying trade"):
+                self.calculator.instrument_greeks(
+                    option_id,
+                    ts_event=trade.ts_init - 1,
+                    use_cached_greeks=True,
+                )
+
+            if leg.quote.ts_init > trade.ts_init:
+                with pytest.raises(ValueError, match="invalid or stale option quote"):
+                    self.calculator.instrument_greeks(
+                        option_id,
+                        ts_event=leg.quote.ts_init - 1,
+                        use_cached_greeks=True,
+                    )
+
+            if not self.valued:
+                self.submit_order(
+                    self.order_factory.market(option_id, OrderSide.BUY, Quantity.from_int(1)),
+                )
+            self.valued.add(option_id)
+
+    def on_position_opened(self, event: PositionOpened) -> None:
+        greeks = self.calculator.instrument_greeks(
+            event.instrument_id,
+            flat_interest_rate=0.0,
+            flat_dividend_yield=0.0,
+        )
+        assert greeks is not None
+        assert greeks.delta < 0
+        assert greeks.multiplier == 100
+
+        for name in ("SBER", "SBER-TQBR"):
+            portfolio = self.calculator.portfolio_greeks(
+                underlyings=[name],
+                flat_interest_rate=0.0,
+                flat_dividend_yield=0.0,
+            )
+            assert portfolio.delta == 100 * greeks.delta
+            assert portfolio.gamma == 100 * greeks.gamma
+
+        assert self.calculator.portfolio_greeks(underlyings=["PUT"]).delta == 0
+        self.position_checked = True
 
 
 @pytest.mark.parametrize("runner", ["engine", "node", "stream"])
@@ -4866,6 +4946,12 @@ def test_option_chain_trade_replay(
         assert window is not None
         sources[leg.id] = (provider.derivative_underlying_id(leg.id), window[1])
 
+    assert provider.option_chain_trade_sources([low.id, high.id]) == sources
+    with pytest.raises(ValueError, match="duplicate option"):
+        provider.option_chain_trade_sources([low.id, high.id, low.id])
+    with pytest.raises(ValueError, match="expected an option"):
+        provider.option_chain_trade_sources([low.id, equity.id])
+
     if incomplete:
         del sources[high.id]
 
@@ -4878,6 +4964,8 @@ def test_option_chain_trade_replay(
     assert data_engine.option_chain_trade_sources == sources
     config = BacktestEngineConfig(bypass_logging=True, run_analysis=False, data_engine=data_engine)
     strategy = _OptionTradeReplay(StrategyConfig())
+    strategy.sources = sources
+    strategy.valued = set()
     strategy.series = OptionSeriesId("MOEX", "SBER", "RUB", low.expiration_ns)
     strategy.interval = interval
     strategy.seen = []
@@ -4994,6 +5082,8 @@ def test_option_chain_trade_replay(
             (48 * second, Decimal(270), low.id),
         ]
 
+    assert strategy.position_checked is not incomplete
+    assert strategy.valued == (set() if incomplete else {low.id, high.id})
     if interval is None:
         assert strategy.seen == ([] if incomplete else expected)
     else:

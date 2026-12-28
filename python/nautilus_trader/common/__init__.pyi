@@ -1173,7 +1173,16 @@ class FileWriterConfig:
 
 @typing.final
 class GreeksCalculator:
-    def __new__(cls, cache: Cache, clock: Clock) -> GreeksCalculator: ...
+    def __new__(
+        cls,
+        cache: Cache,
+        clock: Clock,
+        *,
+        option_chain_trade_sources: typing.Mapping[
+            model.InstrumentId, tuple[model.InstrumentId, int]
+        ]
+        | None = None,
+    ) -> GreeksCalculator: ...
     def instrument_greeks(
         self,
         instrument_id: model.InstrumentId,

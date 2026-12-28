@@ -2210,6 +2210,39 @@ impl TBankInstrumentUniverse {
         self.id_by_position_uid(uid, None)
     }
 
+    /// Builds the trade source map for the data engine and greeks calculator.
+    ///
+    /// Each option must resolve to one selected underlying by position UID.
+    /// The caller selects the legs, which can span multiple series.
+    ///
+    /// # Errors
+    /// Returns an error if IDs repeat, a leg is not an option, a window is missing,
+    /// or an underlying cannot be resolved. No partial mapping is returned.
+    pub fn option_chain_trade_sources(
+        &self,
+        option_ids: &[InstrumentId],
+    ) -> anyhow::Result<HashMap<InstrumentId, (InstrumentId, u64)>> {
+        let mut sources = HashMap::with_capacity(option_ids.len());
+
+        for &id in option_ids {
+            anyhow::ensure!(
+                self.manifest(&id)?.family == InstrumentFamily::Option,
+                "expected an option contract for {id}"
+            );
+            let underlying = self.derivative_underlying_id(id)?;
+            let window = self
+                .derivative_trading_window(id)?
+                .with_context(|| format!("missing option trading window for {id}"))?;
+            anyhow::ensure!(
+                sources
+                    .insert(id, (underlying, window.last_trade.as_u64()))
+                    .is_none(),
+                "duplicate option contract {id}"
+            );
+        }
+        Ok(sources)
+    }
+
     /// Return the trading lifetime captured by the catalog or first committed
     /// live reference. Missing final trading evidence and non-derivatives return
     /// `None`. This does not indicate whether a session is open.

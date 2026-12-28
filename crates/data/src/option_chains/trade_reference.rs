@@ -18,14 +18,13 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
-use nautilus_common::cache::Cache;
+use nautilus_common::{cache::Cache, greeks::check_option_trade_source};
 use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_model::{
     data::TradeTick,
-    enums::AssetClass,
     identifiers::{InstrumentId, OptionSeriesId},
     instruments::{Instrument, InstrumentAny},
-    types::{Price, Quantity},
+    types::Price,
 };
 
 #[derive(Debug)]
@@ -73,20 +72,8 @@ impl TradeReference {
             let Some(InstrumentAny::OptionContract(leg)) = cache.instrument(&id) else {
                 anyhow::bail!("expected an option contract");
             };
-            let compatible = match (leg.asset_class, asset) {
-                (AssetClass::FX, InstrumentAny::CurrencyPair(_) | InstrumentAny::Commodity(_)) => {
-                    asset.cash_asset_currency()?.is_some()
-                        && asset.multiplier() == Quantity::from(1)
-                }
-                _ => leg.asset_class == asset.asset_class(),
-            };
-            anyhow::ensure!(
-                compatible
-                    && source == instrument_id
-                    && leg.underlying_instrument_id.is_none_or(|v| v == source)
-                    && leg.strike_currency == asset.quote_currency(),
-                "inconsistent option trade source"
-            );
+            anyhow::ensure!(source == instrument_id, "inconsistent option trade source");
+            check_option_trade_source(leg, asset)?;
             start = start.max(leg.activation_ns);
             end = end.min(UnixNanos::from(until));
         }

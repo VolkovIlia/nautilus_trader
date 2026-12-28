@@ -195,12 +195,7 @@ from the archived provider for the run. Each entry maps one option ID to
 its underlying ID and exclusive last trading time in UNIX nanoseconds.
 
 ```python
-sources = {}
-for option_id in option_ids:
-    window = provider.derivative_trading_window_ns(option_id)
-    if window is None:
-        raise ValueError(f"Missing trading window for {option_id}")
-    sources[option_id] = (provider.derivative_underlying_id(option_id), window[1])
+sources = provider.option_chain_trade_sources(option_ids)
 
 engine_config = BacktestEngineConfig(
     data_engine=DataEngineConfig(
@@ -225,6 +220,33 @@ extend the lifetime of the selected reference. Slices pause if it expires.
 Sampling reproduces the cadence, with differences possible due to network
 latency, missing trades and the time of the initial observation. These settings
 do not alter archived contracts or enable live polling.
+
+Pass the same provider mapping to the strategy's native calculator. Subscribe
+to underlying trades as well as option quotes in live mode. A reference poll
+for selecting strikes does not populate the trade cache.
+
+```python
+calculator = GreeksCalculator(self.cache, self.clock, option_chain_trade_sources=sources)
+greeks = calculator.instrument_greeks(
+    option_id,
+    flat_interest_rate=interest_rate,
+    flat_dividend_yield=dividend_yield,
+)
+```
+
+Rust callers use `GreeksCalculator::from_actor(self).with_option_chain_trade_sources(sources)`.
+For mapped contracts the calculator uses the latest underlying trade and the
+option midpoint. Both events must be within 30 seconds of valuation, received
+by that time and inside the joint trading window. Prices must respect both
+tick grids. Missing or invalid observations raise an error even when cached
+greeks exist. A previously captured book may still select strikes while being
+too old for valuation. Portfolio filters match the exact raw underlying or
+the listing symbol including its board. Portfolio greeks include the signed
+position quantity and contract multiplier. For example, a single long contract
+with a multiplier of 100 contributes 100 times the instrument delta.
+Unmapped instruments retain the
+standard pricing and filtering behavior. This uses the platform's European
+pricing model and caller-supplied rates. It does not supply broker greeks.
 
 A change to the captured final trading time, futures delivery type or underlying
 position UID requires a reviewed reference. Existing snapshots without these

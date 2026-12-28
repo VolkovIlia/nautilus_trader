@@ -3574,6 +3574,20 @@ impl PyTBankInstrumentProvider {
             .map_err(to_pyvalue_err)
     }
 
+    /// Map selected option IDs to underlying listings and exclusive trading cutoffs.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned sequence"
+    )]
+    fn option_chain_trade_sources(
+        &self,
+        option_ids: Vec<InstrumentId>,
+    ) -> PyResult<HashMap<InstrumentId, (InstrumentId, u64)>> {
+        self.universe
+            .option_chain_trade_sources(&option_ids)
+            .map_err(to_pyvalue_err)
+    }
+
     /// Resolve a supported candle for an explicit mapping list or offline replay.
     fn bar_mapping(&self, bar_type: BarType) -> PyResult<(PyRussianBarMapping, String)> {
         let (inner, uid) = self
