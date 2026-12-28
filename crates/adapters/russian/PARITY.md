@@ -171,6 +171,27 @@ Rust `TBankInstrumentUniverse::derivative_underlying_id(id)` and Python
 `basicAssetPositionUid` to a unique selected listing. Missing position
 links, self-references and ambiguous boards fail even if a ticker matches.
 
+When a catalog contains several boards for one underlying, select an
+explicit listing before configuring the data client or replay. Rust
+`TBankInstrumentUniverse::select_option_chain` accepts a native ID and
+an optional expiry in `UnixNanos`. Python uses the corresponding provider
+method. For example, with a combined share and option catalog:
+
+```python
+asset = provider.id_by_ticker("SBER", "TQBR")
+chain = provider.select_option_chain(asset, expiration_ns=expiry_ns)
+legs = [row[0] for row in chain.mappings[1:]]
+sources = chain.option_chain_trade_sources(legs)
+```
+
+The returned provider contains the specified listing first, followed by
+matching options in catalog order. Omit the expiry for all maturities.
+Within the requested maturities, ticker and broker position UID must agree
+and match the underlying class. A conflicting link or missing trading
+window fails the selection. Unrelated symbols with unrelated position UIDs
+are excluded. The selection preserves the original observations and dated
+terms. It does not check current trading permissions or session status.
+
 For a dynamic option chain select the underlying equity, currency pair or
 deliverable metal alongside the options. Use the ordinary Strategy subscription with a derived series
 ID, for example `OptionSeriesId("MOEX", "SBER", "RUB", expiry_ns)` and

@@ -2286,6 +2286,59 @@ impl TBankInstrumentUniverse {
         self.id_by_position_uid(uid, None)
     }
 
+    /// Selects one explicit underlying listing followed by its options in catalog order.
+    /// Omit expiry to include every observed maturity. This does not filter by session
+    /// or establish trading permission.
+    ///
+    /// # Errors
+    /// Returns an error if no legs match, a position link conflicts with the symbol
+    /// or asset class, or the selected chain lacks catalog or trading window evidence.
+    pub fn select_option_chain(
+        &self,
+        underlying: InstrumentId,
+        expiry: Option<UnixNanos>,
+    ) -> anyhow::Result<Self> {
+        let asset = self.manifest(&underlying)?;
+        let asset_type = match asset.family {
+            InstrumentFamily::Share | InstrumentFamily::Fund => "TYPE_SECURITY",
+            InstrumentFamily::Currency => "TYPE_CURRENCY",
+            _ => anyhow::bail!("unsupported option underlying {underlying}"),
+        };
+        let mut ids = vec![underlying];
+
+        for leg in &self.manifests {
+            if leg.family != InstrumentFamily::Option
+                || (expiry.is_some() && leg.expected_expiry != expiry)
+            {
+                continue;
+            }
+            let id = leg.mapping.instrument;
+            let (_, details) = self
+                .listing_details
+                .get(&id)
+                .context("catalog observation required")?;
+            let linked =
+                details.underlying_position.as_deref() == Some(asset.position_uid.as_str());
+            let named = details.contract[0].as_str() == Some(asset.ticker.as_str());
+
+            if !linked && !named {
+                continue;
+            }
+            anyhow::ensure!(
+                linked
+                    && named
+                    && details.contract[1].as_str() == Some(asset_type)
+                    && leg.position_uid != asset.position_uid,
+                "inconsistent option underlying for {id}"
+            );
+            self.derivative_trading_window(id)?
+                .with_context(|| format!("missing option trading window for {id}"))?;
+            ids.push(id);
+        }
+        anyhow::ensure!(ids.len() > 1, "no matching options for {underlying}");
+        Self::from_catalogs(&[(self, Some(&ids))])
+    }
+
     /// Builds the trade source map for the data engine and greeks calculator.
     ///
     /// Each option must resolve to one selected underlying by position UID.

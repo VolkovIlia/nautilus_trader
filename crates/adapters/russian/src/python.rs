@@ -3943,6 +3943,21 @@ impl PyTBankInstrumentProvider {
             .map_err(to_pyvalue_err)
     }
 
+    /// Select one explicit underlying listing and its options, optionally at one expiry.
+    #[pyo3(signature = (underlying, *, expiration_ns=None))]
+    fn select_option_chain(
+        &self,
+        underlying: InstrumentId,
+        expiration_ns: Option<u64>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            universe: self
+                .universe
+                .select_option_chain(underlying, expiration_ns.map(Into::into))
+                .map_err(to_pyvalue_err)?,
+        })
+    }
+
     /// Map selected option IDs to underlying listings and exclusive trading cutoffs.
     #[expect(
         clippy::needless_pass_by_value,

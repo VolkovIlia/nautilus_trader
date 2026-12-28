@@ -5072,6 +5072,51 @@ def test_derivative_underlying_id_requires_unique_verified_position(family: str)
         missing.derivative_underlying_id(contract)
 
 
+def test_select_option_chain_preserves_explicit_board_and_expiry_after_restart() -> None:
+    """
+    Select one board and reject conflicting option links.
+    """
+    alias = SHARE | {"uid": "other", "classCode": "TQTF"}
+    option = _premium_option_listing() | {
+        "uid": "put",
+        "positionUid": "put-position",
+        "basicAssetPositionUid": SHARE["positionUid"],
+        "lastTradeDate": "1970-01-01T00:01:00Z",
+    }
+    later = option | {
+        "uid": "later",
+        "positionUid": "later-position",
+        "ticker": "LATER",
+        "expirationDate": "1972-01-01T00:00:00Z",
+    }
+    rows = [["option", option], ["share", alias], ["option", later], ["share", SHARE]]
+    source = TBankInstrumentProvider.from_listings(json.dumps(rows), 100)
+    put = source.id_by_uid("put")
+    asset = source.id_by_uid("other")
+    window = source.derivative_trading_window_ns(put)
+    assert window is not None
+    with pytest.raises(ValueError, match="ambiguous position UID"):
+        source.derivative_underlying_id(put)
+
+    chain = source.select_option_chain(asset, expiration_ns=window[2])
+    restored = TBankInstrumentProvider.from_snapshot_json(chain.snapshot_json())
+    assert [row[0] for row in restored.mappings] == [asset, put]
+    assert restored.option_chain_trade_sources([put]) == {put: (asset, window[1])}
+    assert restored.derivative_source(put) == source.derivative_source(put)
+    assert [row[0] for row in source.select_option_chain(asset).mappings] == [
+        asset,
+        put,
+        source.id_by_uid("later"),
+    ]
+    with pytest.raises(ValueError, match="no matching options"):
+        source.select_option_chain(asset, expiration_ns=window[2] + 1)
+
+    later["basicAssetPositionUid"] = "unrelated"
+    conflict = TBankInstrumentProvider.from_listings(json.dumps(rows), 100)
+    with pytest.raises(ValueError, match="inconsistent option underlying"):
+        conflict.select_option_chain(asset)
+
+
 class _OptionTradeReplay(Strategy):
     sources: dict[InstrumentId, tuple[InstrumentId, int]]
     valued: set[InstrumentId]

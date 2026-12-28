@@ -231,6 +231,71 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn chain_reference_uses_only_the_selected_board_after_restore() {
+        let mut alias = listing();
+        alias["classCode"] = json!("SPEQ");
+        alias["uid"] = json!("secondary");
+        let rows = [
+            (InstrumentFamily::Share, listing()),
+            (InstrumentFamily::Option, option_listing()),
+            (InstrumentFamily::Share, alias),
+        ];
+        let full = TBankInstrumentUniverse::from_listings(&rows, 100.into()).unwrap();
+        let id = full.id_by_uid("option").unwrap();
+        let underlying = full.id_by_uid("secondary").unwrap();
+        assert!(full.derivative_underlying_id(id).is_err());
+        assert!(full.select_option_chain(id, None).is_err());
+        let chain = full
+            .select_option_chain(underlying, Some(1000.into()))
+            .unwrap();
+        let restored =
+            TBankInstrumentUniverse::from_snapshot_json(&chain.snapshot_json().unwrap()).unwrap();
+        assert!(restored.id_by_uid("uid").is_err());
+        let mut store = InstrumentStore::new();
+
+        for (_, row) in &rows[1..] {
+            let key = restored.id_by_uid(row["uid"].as_str().unwrap()).unwrap();
+            store.add(
+                restored
+                    .load_reference(key, json!({"instrument":row}), 101.into())
+                    .unwrap(),
+            );
+        }
+        let request = RequestOptionChainReferencePrice::new(
+            OptionSeriesId::new_derived(id.venue, "SBER".into(), "RUB".into(), 1000.into()),
+            id,
+            None,
+            UUID4::new(),
+            100.into(),
+            None,
+        );
+        let live = ChainReference::resolve(&restored, &store, &request).unwrap();
+        let replay = restored.option_chain_trade_sources(&[id]).unwrap();
+        assert_eq!(live.mapping.instrument, underlying);
+        assert_eq!(replay[&id], (underlying, live.window.last_trade.as_u64()));
+    }
+
+    #[rstest::rstest]
+    #[case("basicAssetPositionUid", json!("other"))]
+    #[case("basicAsset", json!("OTHER"))]
+    #[case("assetType", json!("TYPE_CURRENCY"))]
+    #[case("positionUid", json!("position"))]
+    fn select_option_chain_rejects_conflicting_leg(
+        #[case] field: &str,
+        #[case] value: serde_json::Value,
+    ) {
+        let mut option = option_listing();
+        option[field] = value;
+        let rows = [
+            (InstrumentFamily::Share, listing()),
+            (InstrumentFamily::Option, option),
+        ];
+        let full = TBankInstrumentUniverse::from_listings(&rows, 100.into()).unwrap();
+        let asset = full.id_by_uid("uid").unwrap();
+        assert!(full.select_option_chain(asset, None).is_err());
+    }
+
+    #[rstest::rstest]
     fn chain_reference_requires_selected_equity_and_matching_series() {
         let share = listing();
         let option = option_listing();
