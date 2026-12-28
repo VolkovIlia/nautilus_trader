@@ -1272,6 +1272,7 @@ impl TBankReconciliationClient {
     ) -> anyhow::Result<Vec<(UUID4, UUID4)>> {
         // Resolve the complete set before the first mutation. A missing or
         // conflicting journal identity must not cancel a prefix of the batch.
+        let mut command_ids = HashSet::new();
         let mut targets = HashSet::new();
         let mut plan = Vec::with_capacity(commands.len());
 
@@ -1284,6 +1285,7 @@ impl TBankReconciliationClient {
             anyhow::ensure!(
                 order.instrument() == cmd.instrument_id
                     && order.client_order_id() == cmd.client_order_id
+                    && command_ids.insert(cmd.command_id)
                     && targets.insert(id),
                 "duplicate or mismatched journal target"
             );
@@ -6812,6 +6814,8 @@ mod tests {
             vec![(retained, target), (batch.cancels[1].command_id, second)]
         );
         batch.cancels[0].command_id = UUID4::new();
+        batch.cancels[1].command_id = batch.cancels[0].command_id;
+        assert!(plan(&owner, batch.cancels.clone()).is_err());
         for conflict in [target, second, retained] {
             batch.cancels[1].command_id = conflict;
             assert!(validate_cancel_batch(&batch, batch.client_id.unwrap()).is_ok());

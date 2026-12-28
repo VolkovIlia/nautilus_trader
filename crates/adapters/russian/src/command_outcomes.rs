@@ -212,21 +212,51 @@ impl Dispatch {
         commands: Vec<CancelOrder>,
         sender: &EventSender<ExecutionEvent>,
     ) -> anyhow::Result<Vec<(UUID4, UUID4)>> {
-        let admission = async {
-            let plan =
-                crate::execution_client::TBankReconciliationClient::cancel_plan(owner, commands)?;
-            anyhow::ensure!(
-                owner.account_access().await?.full_access,
-                "account lacks cancellation access"
-            );
-            Ok::<_, anyhow::Error>(plan)
+        let plan = match crate::execution_client::TBankReconciliationClient::cancel_plan(
+            owner, commands,
+        ) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.deny(owner.journal(), None, sender)?;
+                return Err(e);
+            }
+        };
+        let journal = owner.journal();
+        // A retry only needs a status read. Do not make recovery depend on
+        // permission to send another cancellation.
+        if plan
+            .iter()
+            .all(|(_, target)| journal.has_cancel_intent(*target))
+        {
+            return Ok(plan);
         }
-        .await;
+        let access = owner.account_access().await.and_then(|access| {
+            anyhow::ensure!(access.full_access, "account lacks cancellation access");
+            Ok(())
+        });
 
-        if admission.is_err() {
-            self.deny(owner.journal(), None, sender)?;
+        match access {
+            Ok(()) => Ok(plan),
+            Err(e) => self.recover_retained_cancels(journal, plan, sender, e),
         }
-        admission
+    }
+
+    fn recover_retained_cancels(
+        &self,
+        journal: &OrderJournal,
+        mut plan: Vec<(UUID4, UUID4)>,
+        sender: &EventSender<ExecutionEvent>,
+        access_error: anyhow::Error,
+    ) -> anyhow::Result<Vec<(UUID4, UUID4)>> {
+        // Deny only commands proven undispatched. Keep the original order
+        // of previously sent targets for the caller's reconciliation pass.
+        self.deny(journal, None, sender)?;
+        plan.retain(|(_, target)| journal.has_cancel_intent(*target));
+        if plan.is_empty() {
+            return Err(access_error);
+        }
+        log::warn!("T-Bank new cancellations withheld during recovery: {access_error:#}");
+        Ok(plan)
     }
 
     async fn cancel(
@@ -690,8 +720,11 @@ mod tests {
         assert!(owner.journal().requests().is_empty());
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn retained_cancel_is_never_denied_after_restart() {
+    async fn retained_cancel_is_never_denied_after_restart(
+        #[values(false, true)] acknowledged: bool,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orders.jsonl");
         let mut journal = OrderJournal::create(&path, "account").unwrap();
@@ -718,6 +751,11 @@ mod tests {
         assert!(request.matches(account, &native));
         assert!(request.denial(&journal, account).is_some());
         journal.admit_cancel(cmd.command_id, id, 20.into()).unwrap();
+        if acknowledged {
+            journal
+                .acknowledge_cancel(cmd.command_id, 21.into())
+                .unwrap();
+        }
         drop(journal);
         let journal = OrderJournal::reopen(&path, "account").unwrap();
         assert!(request.denial(&journal, account).is_none());
@@ -744,6 +782,74 @@ mod tests {
             .unwrap();
         assert!(rx.try_recv().is_err());
         assert!(owner.journal().proves_not_dispatched(retry.command_id));
+        let before = std::fs::read(&path).unwrap();
+
+        for command in [cmd, retry.clone()] {
+            let targets = dispatch
+                .cancel_orders(&mut owner, vec![command], &sender)
+                .await
+                .unwrap();
+            assert_eq!(targets, vec![id]);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(rx.try_recv().is_err());
         assert!(retry_order.is_pending_cancel());
+    }
+
+    #[rstest]
+    fn mixed_cancellation_access_failure_recovers_only_retained_targets(
+        #[values(false, true)] production: bool,
+    ) {
+        use crate::{
+            execution_client::TBankReconciliationClient,
+            recovery::tests::{reopen_with_limits, working_journal, working_pair_on},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = working_journal(&path, production);
+        let mut pair = working_pair_on(&mut journal, true, true);
+        let id = pair.snapshots[0].0;
+        journal.admit_cancel(UUID4::new(), id, 20.into()).unwrap();
+        drop(journal);
+
+        let retry = cancellation(&mut pair.snapshots[0].1);
+        let fresh = cancellation(&mut pair.snapshots[1].1);
+        let mixed = Dispatch {
+            _lease: Arc::new(()),
+            account: pair.snapshots[0].1.account_id().unwrap(),
+            pending: vec![Request::from(&fresh), Request::from(&retry)],
+        };
+        let owner = reopen_with_limits(&path, production, retry.strategy_id, 3, 3, 60);
+        let before = std::fs::read(&path).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        let plan =
+            TBankReconciliationClient::cancel_plan(&owner, vec![fresh.clone(), retry.clone()])
+                .unwrap();
+        let retained = (retry.command_id, id);
+        let targets = mixed
+            .recover_retained_cancels(
+                owner.journal(),
+                plan,
+                &sender,
+                anyhow::anyhow!("access unavailable"),
+            )
+            .unwrap();
+        assert_eq!(targets, vec![retained]);
+        let ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected only the undispatched cancellation denial");
+        };
+        assert_eq!(event.causation_id, Some(fresh.command_id));
+        assert_eq!(event.client_order_id, fresh.client_order_id);
+        assert!(rx.try_recv().is_err());
+        pair.snapshots[1]
+            .1
+            .apply(OrderEventAny::CancelDenied(event))
+            .unwrap();
+        assert_eq!(pair.snapshots[1].1.status(), OrderStatus::Accepted);
+        assert!(pair.snapshots[0].1.is_pending_cancel());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

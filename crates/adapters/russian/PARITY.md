@@ -7242,8 +7242,14 @@ event linked to the pending command. The order and its confirmed fills
 must match the broker report. T-Bank checks both the command UUID and the
 target because cancel-all can journal a separate UUID for each request.
 A recorded cancellation, including one without an acknowledgement, rules
-out local denial. Recovery never sends another cancellation. Cash clients
-also prove interrupted modifications through the same retained journal
+out local denial. Recovery never sends another cancellation. A repeat
+command returns the original target for reconciliation without requesting
+new trading authority. If a valid batch mixes new and retained targets
+and the account access check fails, the client withholds all new sends
+and still reconciles the retained targets. Broker reads must succeed
+before the client can confirm an outcome.
+
+Cash clients also prove interrupted modifications through the same retained journal
 as the single-instrument clients.
 
 When restoring a confirmed replacement chain, the T-Bank client checks
