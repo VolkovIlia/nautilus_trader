@@ -60,6 +60,7 @@ pub(crate) struct MockDataClient {
     pub venue: Option<Venue>,
     pub recorder: Option<Rc<RefCell<Vec<DataCommand>>>>,
     pub allow_implicit_default_routing: bool,
+    pub option_chain_greeks: bool,
     fail_next_custom_subscribe: bool,
     fail_next_custom_unsubscribe: bool,
     fail_next_quotes_unsubscribe: bool,
@@ -103,6 +104,7 @@ impl MockDataClient {
             venue,
             recorder: None,
             allow_implicit_default_routing: true,
+            option_chain_greeks: true,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
             fail_next_quotes_unsubscribe: false,
@@ -131,6 +133,7 @@ impl MockDataClient {
             venue,
             recorder,
             allow_implicit_default_routing: true,
+            option_chain_greeks: true,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
             fail_next_quotes_unsubscribe: false,
@@ -205,6 +208,10 @@ impl MockDataClient {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for MockDataClient {
+    fn option_chain_subscribes_greeks(&self) -> bool {
+        self.option_chain_greeks
+    }
+
     fn client_id(&self) -> ClientId {
         self.client_id
     }

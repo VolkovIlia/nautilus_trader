@@ -4232,6 +4232,118 @@ fn test_option_chain_greeks_expiry_applies_across_conventions(
 }
 
 #[rstest]
+#[case::raw(None)]
+#[case::timed(Some(1_000))]
+fn test_quote_only_option_chain_refreshes_without_option_ticks(
+    #[case] interval: Option<u64>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let series = make_series_id();
+    let client_id = ClientId::from("QUOTES");
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    let mut client = MockDataClient::new_with_recorder(
+        Rc::clone(&fixture.clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        client_id,
+        Some(series.venue),
+        Some(Rc::clone(&recorder)),
+    );
+    client.option_chain_greeks = false;
+    let adapter =
+        DataClientAdapter::new(client_id, Some(series.venue), true, true, Box::new(client));
+    fixture.engine.borrow_mut().register_client(adapter, None);
+    let old = make_btc_option("50000.000", OptionKind::Call).id();
+    let next = make_btc_option("51000.000", OptionKind::Call);
+    let new = next.id();
+    cache.borrow_mut().add_instrument(next).unwrap();
+    let actor_id = fixture.actors[0];
+    get_actor_unchecked::<OptionChainActor>(&actor_id)
+        .subscribe_option_chain(
+            series,
+            StrikeRange::AtmRelative {
+                strikes_above: 0,
+                strikes_below: 0,
+            },
+            interval,
+            Some(client_id),
+            None,
+        )
+        .unwrap();
+    let respond = |request_id, price| {
+        let now = fixture.clock.borrow().timestamp_ns();
+        fixture
+            .engine
+            .borrow_mut()
+            .response(DataResponse::OptionChainReferencePrice(
+                OptionChainReferencePriceResponse::new(
+                    request_id, client_id, series, price, now, None,
+                ),
+            ));
+    };
+    let initial = option_chain_reference_price_request_id(&recorder);
+    respond(initial, Some(Price::from("50000.000")));
+    recorder.borrow_mut().clear();
+    let send_quote = |id| {
+        let now = fixture.clock.borrow().timestamp_ns().as_u64();
+        fixture
+            .engine
+            .borrow_mut()
+            .process_data(Data::Quote(make_quote(id, "101", "103", now)));
+    };
+    let count = || {
+        get_actor_unchecked::<OptionChainActor>(&actor_id)
+            .slices
+            .len()
+    };
+    send_quote(old);
+    advance_clock_and_dispatch(&fixture.clock, 15_000_000_000);
+    assert!(count() > 0);
+    let published = count();
+    let first = option_chain_reference_price_request_id(&recorder);
+    assert_ne!(first, initial);
+    advance_clock_and_dispatch(&fixture.clock, 15_000_000_000);
+    assert_eq!(recorder.borrow().len(), 1);
+    respond(first, None);
+    recorder.borrow_mut().clear();
+    send_quote(old);
+    advance_clock_and_dispatch(&fixture.clock, 15_000_000_000);
+    assert_eq!(count(), published);
+    let retry = option_chain_reference_price_request_id(&recorder);
+    respond(retry, Some(Price::from("51000.000")));
+    assert!(recorder.borrow().iter().any(|cmd| matches!(cmd,
+        DataCommand::Subscribe(SubscribeCommand::Quotes(q)) if q.instrument_ids == [new]
+    )));
+    assert!(recorder.borrow().iter().any(|cmd| matches!(cmd,
+        DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(q)) if q.instrument_ids == [old]
+    )));
+    send_quote(new);
+    advance_clock_and_dispatch(&fixture.clock, 1_000_000_000);
+    assert!(count() > published);
+    assert_eq!(
+        get_actor_unchecked::<OptionChainActor>(&actor_id)
+            .slices
+            .last()
+            .unwrap()
+            .atm_strike,
+        Some(Price::from("51000.000"))
+    );
+    recorder.borrow_mut().clear();
+    advance_clock_and_dispatch(&fixture.clock, 14_000_000_000);
+    let late = option_chain_reference_price_request_id(&recorder);
+    get_actor_unchecked::<OptionChainActor>(&actor_id)
+        .unsubscribe_option_chain(series, Some(client_id));
+    recorder.borrow_mut().clear();
+    respond(late, Some(Price::from("50000.000")));
+    advance_clock_and_dispatch(&fixture.clock, 30_000_000_000);
+    assert!(recorder.borrow().is_empty());
+    assert_eq!(fixture.clock.borrow().timer_count(), 0);
+    assert!(!fixture.engine.borrow().has_option_chain_manager(&series));
+    fixture.dispose();
+}
+
+#[rstest]
 fn test_option_chain_timer_slice_timestamps(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,

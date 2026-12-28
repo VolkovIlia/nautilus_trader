@@ -70,6 +70,8 @@ pub struct OptionChainManager {
     quote_handlers: Vec<TypedHandler<QuoteTick>>,
     greeks_handlers: Vec<TypedHandler<OptionGreeks>>,
     timer_name: Option<Ustr>,
+    reference_timer: Option<Ustr>,
+    awaiting_reference: bool,
     msgbus_priority: u32,
     bootstrapped: bool,
     deferred_cmd_queue: DeferredCommandQueue,
@@ -137,6 +139,8 @@ impl OptionChainManager {
             quote_handlers: Vec::new(),
             greeks_handlers: Vec::new(),
             timer_name: None,
+            reference_timer: None,
+            awaiting_reference: false,
             msgbus_priority,
             bootstrapped,
             deferred_cmd_queue,
@@ -312,6 +316,35 @@ impl OptionChainManager {
         timer_name
     }
 
+    pub(crate) fn start_reference_timer(
+        &mut self,
+        callback: TimeEventCallback,
+    ) -> anyhow::Result<()> {
+        let series = self.aggregator.series_id();
+        let name = Ustr::from(&format!("OptionChainReference|{series}|{}", self.slot));
+        self.clock.borrow_mut().set_timer_ns(
+            &name,
+            DurationNanos::from_secs(15),
+            None,
+            None,
+            Some(callback),
+            None,
+            Some(false),
+        )?;
+        self.reference_timer = Some(name);
+        Ok(())
+    }
+
+    pub(crate) fn await_reference(&mut self) {
+        self.awaiting_reference = true;
+    }
+
+    pub(crate) fn refresh_reference(&mut self, price: Price, now: UnixNanos) {
+        self.aggregator.atm_tracker_mut().set_initial_price(price);
+        self.awaiting_reference = false;
+        self.maybe_rebalance(now);
+    }
+
     /// Returns all instrument IDs in the full catalog (not just the active set).
     #[must_use]
     pub fn all_instrument_ids(&self) -> Vec<InstrumentId> {
@@ -378,7 +411,10 @@ impl OptionChainManager {
         }
 
         // Cancel timer
-        if let Some(timer_name) = self.timer_name.take() {
+        for timer_name in [self.timer_name.take(), self.reference_timer.take()]
+            .into_iter()
+            .flatten()
+        {
             let mut clk = clock.borrow_mut();
             if clk.timer_exists(&timer_name) {
                 clk.cancel_timer(&timer_name);
@@ -404,7 +440,7 @@ impl OptionChainManager {
             return;
         }
 
-        if greeks.convention != self.greeks_convention {
+        if self.reference_timer.is_some() || greeks.convention != self.greeks_convention {
             return;
         }
 
@@ -723,6 +759,10 @@ impl OptionChainManager {
             return;
         }
 
+        if self.awaiting_reference {
+            return;
+        }
+
         let ts_init = self.clock.borrow().timestamp_ns();
         let rebalance_time = if self.aggregator.is_delta() {
             ts_init
@@ -833,6 +873,8 @@ mod tests {
             quote_handlers: Vec::new(),
             greeks_handlers: Vec::new(),
             timer_name: None,
+            reference_timer: None,
+            awaiting_reference: false,
             msgbus_priority: 0,
             bootstrapped: true,
             deferred_cmd_queue: Rc::clone(&queue),
@@ -914,6 +956,8 @@ mod tests {
             quote_handlers: Vec::new(),
             greeks_handlers: Vec::new(),
             timer_name: None,
+            reference_timer: None,
+            awaiting_reference: false,
             msgbus_priority: 0,
             bootstrapped: false,
             deferred_cmd_queue: Rc::clone(&queue),
@@ -1227,6 +1271,8 @@ mod tests {
             quote_handlers: Vec::new(),
             greeks_handlers: Vec::new(),
             timer_name: None,
+            reference_timer: None,
+            awaiting_reference: false,
             msgbus_priority: 0,
             bootstrapped: true,
             deferred_cmd_queue: queue,

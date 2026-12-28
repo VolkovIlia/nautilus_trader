@@ -447,51 +447,92 @@ impl DataEngine {
                     .map(|i| i.id())
             }
         {
-            // A payload-free failure can remove the in-flight request before client cleanup
-            let mut command = cmd.clone();
-            command.client_id = Some(client_id);
-            let request_id = UUID4::new();
-            let ts_init = self.clock.borrow().timestamp_ns();
-
-            let request = RequestOptionChainReferencePrice::new(
-                series_id,
-                instrument_id,
-                Some(client_id),
-                request_id,
-                ts_init,
-                cmd.params.clone(),
-            );
-            let deadline_ns = ts_init.saturating_add(OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT);
-            self.pending_option_chain_requests.insert(
-                request_id,
-                PendingOptionChainRequest {
-                    command,
-                    deadline_ns,
-                    greeks_convention,
-                },
-            );
-
-            if !self.schedule_option_chain_reference_price_timeout() {
-                self.bootstrap_all_pending_option_chains();
-                return;
-            }
-
-            let req_cmd = RequestCommand::OptionChainReferencePrice(request);
-            if let Err(e) = self.execute_request(req_cmd) {
-                self.inflight_requests.remove(&request_id);
-                log::warn!("Failed to request option-chain reference price for {series_id}: {e}");
-
-                if let Some(pending) = self.pending_option_chain_requests.shift_remove(&request_id)
-                {
-                    self.maintain_option_chain_reference_price_timeout();
-                    self.create_option_chain_manager_with_greeks_bootstrap(pending);
-                }
-            }
-
+            self.request_chain_price(cmd, client_id, instrument_id, greeks_convention, false);
             return;
         }
 
         let _ = self.create_option_chain_manager(cmd, None, greeks_convention);
+    }
+
+    fn request_chain_price(
+        &mut self,
+        cmd: &SubscribeOptionChain,
+        client_id: ClientId,
+        instrument_id: InstrumentId,
+        greeks_convention: GreeksConvention,
+        refresh: bool,
+    ) {
+        let series_id = cmd.series_id;
+        // A payload-free failure can remove the in-flight request before client cleanup
+        let mut command = cmd.clone();
+        command.client_id = Some(client_id);
+        let request_id = UUID4::new();
+        let ts_init = self.clock.borrow().timestamp_ns();
+
+        let request = RequestOptionChainReferencePrice::new(
+            series_id,
+            instrument_id,
+            Some(client_id),
+            request_id,
+            ts_init,
+            cmd.params.clone(),
+        );
+        let deadline_ns = ts_init.saturating_add(OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT);
+        self.pending_option_chain_requests.insert(
+            request_id,
+            PendingOptionChainRequest {
+                command,
+                deadline_ns,
+                refresh,
+                greeks_convention,
+            },
+        );
+
+        if !self.schedule_option_chain_reference_price_timeout() {
+            self.bootstrap_all_pending_option_chains();
+            return;
+        }
+
+        let req_cmd = RequestCommand::OptionChainReferencePrice(request);
+        if let Err(e) = self.execute_request(req_cmd) {
+            self.inflight_requests.remove(&request_id);
+            log::warn!("Failed to request option-chain reference price for {series_id}: {e}");
+
+            if let Some(pending) = self.pending_option_chain_requests.shift_remove(&request_id) {
+                self.maintain_option_chain_reference_price_timeout();
+                self.create_option_chain_manager_with_greeks_bootstrap(pending);
+            }
+        }
+    }
+
+    fn refresh_chain_price(&mut self, cmd: &SubscribeOptionChain, convention: GreeksConvention) {
+        let series = cmd.series_id;
+        if self.option_chain_expired(series) {
+            self.expire_series(series);
+            self.drain_deferred_commands();
+            return;
+        }
+
+        let owner = cmd.owner_id();
+        let Some(manager) = self
+            .option_chain_managers
+            .get(&series)
+            .and_then(|owners| owners.get(&owner))
+        else {
+            return;
+        };
+        manager.borrow_mut().await_reference();
+
+        if self.pending_option_chain_requests.values().any(|pending| {
+            pending.command.series_id == series && pending.command.owner_id() == owner
+        }) {
+            return;
+        }
+
+        let sample = manager.borrow().all_instrument_ids().into_iter().min();
+        if let (Some(client), Some(instrument)) = (cmd.client_id, sample) {
+            self.request_chain_price(cmd, client, instrument, convention, true);
+        }
     }
 
     fn option_chain_expired(&self, series_id: OptionSeriesId) -> bool {
@@ -616,9 +657,7 @@ impl DataEngine {
 
             self.inflight_requests.remove(&request_id);
             let series_id = pending.command.series_id;
-            log::warn!(
-                "Option-chain reference price request timed out for {series_id}; bootstrapping from live data"
-            );
+            log::warn!("Option-chain reference price request timed out for {series_id}");
             self.create_option_chain_manager_with_greeks_bootstrap(pending);
         }
 
@@ -695,6 +734,10 @@ impl DataEngine {
         &mut self,
         pending: PendingOptionChainRequest,
     ) {
+        if pending.refresh {
+            return;
+        }
+
         let cmd = pending.command;
         let series_id = cmd.series_id;
         let owner_id = cmd.owner_id();
@@ -1050,6 +1093,22 @@ impl DataEngine {
         self.maintain_option_chain_reference_price_timeout();
         let series_id = pending.command.series_id;
 
+        if pending.refresh {
+            if self.option_chain_expired(series_id) {
+                self.expire_series(series_id);
+            } else if let Some(price) = resp.price
+                && let Some(manager) = self
+                    .option_chain_managers
+                    .get(&series_id)
+                    .and_then(|owners| owners.get(&pending.command.owner_id()))
+            {
+                let now = self.clock.borrow().timestamp_ns();
+                manager.borrow_mut().refresh_reference(price, now);
+            }
+            self.drain_deferred_commands();
+            return;
+        }
+
         if let Some(price) = resp.price {
             log::info!("Reference price for {series_id}: {price} (instant bootstrap)");
         } else {
@@ -1057,11 +1116,47 @@ impl DataEngine {
         }
 
         if resp.price.is_some() {
-            let _ = self.create_option_chain_manager(
-                &pending.command,
-                resp.price,
-                pending.greeks_convention,
-            );
+            let cmd = pending.command;
+            let convention = pending.greeks_convention;
+            let Some(manager) = self.create_option_chain_manager(&cmd, resp.price, convention)
+            else {
+                return;
+            };
+
+            if self
+                .get_client(cmd.client_id.as_ref(), Some(&series_id.venue))
+                .is_some_and(|client| !client.get_client().option_chain_subscribes_greeks())
+                && let Some(bootstrapper) = self.option_chain_bootstrapper.clone()
+            {
+                let owner = cmd.owner_id();
+                let client_id = cmd.client_id;
+                let weak = Rc::downgrade(&manager);
+                let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                    if weak.upgrade().is_some()
+                        && let Some(engine) = bootstrapper.engine.upgrade()
+                    {
+                        engine.borrow_mut().refresh_chain_price(&cmd, convention);
+                    }
+                });
+                let result = manager
+                    .borrow_mut()
+                    .start_reference_timer(TimeEventCallback::from(callback));
+
+                if let Err(e) = result {
+                    let mut unsubscribe = UnsubscribeOptionChain::new(
+                        series_id,
+                        UUID4::new(),
+                        self.clock.borrow().timestamp_ns(),
+                        client_id,
+                        Some(series_id.venue),
+                    );
+                    unsubscribe.correlation_id = Some(owner);
+                    self.unsubscribe_option_chain(&unsubscribe);
+                    log::error!(
+                        "Cannot schedule option chain reference refresh for {series_id}: {e}"
+                    );
+                }
+            }
         } else {
             self.create_option_chain_manager_with_greeks_bootstrap(pending);
         }
@@ -1093,6 +1188,7 @@ impl OptionChainBootstrapper {
 pub(super) struct PendingOptionChainRequest {
     command: SubscribeOptionChain,
     deadline_ns: UnixNanos,
+    refresh: bool,
     greeks_convention: GreeksConvention,
 }
 
@@ -1224,6 +1320,7 @@ mod tests {
             PendingOptionChainRequest {
                 command,
                 deadline_ns: UnixNanos::default(),
+                refresh: false,
                 greeks_convention: GreeksConvention::BlackScholes,
             },
         );

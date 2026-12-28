@@ -171,8 +171,13 @@ initial strike selection with an exchange last price for the verified
 underlying. The ticker, strike currency and series must match. Prices must
 be positive, on the underlying grid, within the trading window of every selected leg and
 at most 30 seconds old. A smaller configured book age limit also applies.
-This supplies an initial reference only. The adapter does not publish
-option Greeks or provide continuous ATM updates from this snapshot.
+For an active dynamic chain the engine requests another exchange last price
+every 15 seconds, including when option quotes are quiet. It pauses slice
+publication while awaiting a refresh and resumes after a valid response.
+A failed refresh retains the subscriptions and retries on a later timer tick.
+Only one reference request per owner and series can be outstanding.
+The interval controls polling, not the age of individual option quotes.
+Fixed strike subscriptions do not poll. The adapter does not publish Greeks.
 The manager subscribes to quotes and trading status for selected strikes.
 Delta selection requires a Greeks feed and is unavailable. If a valid
 reference cannot be obtained, unsubscribe the series before retrying or
