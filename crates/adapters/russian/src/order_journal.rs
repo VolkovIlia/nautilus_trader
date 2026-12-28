@@ -323,8 +323,47 @@ impl ExecutionConflictReview {
     }
 }
 
+#[derive(Default)]
+struct ContractHoldings {
+    units: HashMap<InstrumentId, i64>,
+    purchases: HashMap<InstrumentId, Vec<UUID4>>,
+}
+
+impl ContractHoldings {
+    fn apply(
+        &mut self,
+        instrument: InstrumentId,
+        id: UUID4,
+        side: OrderSide,
+        filled: i64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(filled > 0, "expected positive contract execution");
+        let prior = self.units.get(&instrument).copied().unwrap_or_default();
+        let remaining = match side {
+            OrderSide::Buy => prior.checked_add(filled),
+            OrderSide::Sell => prior.checked_sub(filled),
+        }
+        .filter(|remaining| *remaining >= 0)
+        .context("invalid settled contract holding")?;
+
+        if remaining == 0 {
+            self.units.remove(&instrument);
+            self.purchases.remove(&instrument);
+        } else {
+            self.units.insert(instrument, remaining);
+            if side == OrderSide::Buy {
+                self.purchases.entry(instrument).or_default().push(id);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
+    // Rebuilt on replay. A netting position may pass through flat, so
+    // neither side nor cumulative debit identifies submission order.
+    sequence: usize,
     order: PreparedOrder,
     admission: Option<Box<DerivativeAdmission>>,
     latest: Option<BrokerOrderObservation>,
@@ -4569,7 +4608,7 @@ impl OrderJournal {
                                 | BrokerOrderStatus::Partial
                                 | BrokerOrderStatus::Filled
                         ) && !self.has_cancel_intent(previous)
-                            && current.continues_list(prior, obs.observed_at)
+                            && current.continues_profile(prior, obs.observed_at)
                     })
                 });
                 anyhow::ensure!(
@@ -5551,26 +5590,7 @@ impl OrderJournal {
                 && !self.has_pending_list_members()?,
             "unresolved or mixed production contract scope"
         );
-        // Opening purchases share a cumulative reserve. Each IOC reduction
-        // follows a settled cut and has its own independent commission.
-        ids.sort_unstable_by_key(|id| {
-            let entry = &self.entries[id];
-            let sale = entry.order.reduction.is_some();
-            let debit = entry
-                .admission
-                .as_ref()
-                .expect("checked admission")
-                .cumulative_debit();
-            (
-                sale,
-                if sale {
-                    rust_decimal::Decimal::ZERO
-                } else {
-                    debit
-                },
-                entry.order.prepared_at(),
-            )
-        });
+        ids.sort_unstable_by_key(|id| self.entries[id].sequence);
         Ok(ids)
     }
 
@@ -5645,6 +5665,7 @@ impl OrderJournal {
         }
 
         let units = held
+            .units
             .get(&order.instrument())
             .context("no settled contracts to sell")?;
         admission.verify_production_reduction(order, *units, row.option_multiplier)
@@ -5665,6 +5686,43 @@ impl OrderJournal {
                 && order.side() == OrderSide::Buy,
             "purchase outside production contract scope"
         );
+        let multiplier = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
+            .queued
+            .get(&order.client_order_id())
+            .and_then(|receipt| receipt.option_multiplier);
+
+        if let Some((prior, history)) = admission.reopening() {
+            let event = order
+                .direct_submission()
+                .context("missing reopening submission")?;
+            anyhow::ensure!(
+                prior == self.ordered_contracts()?,
+                "reopening request sequence changed"
+            );
+            let held =
+                self.purchase_holdings(prior, event.trader_id, event.strategy_id, history.as_of)?;
+            anyhow::ensure!(
+                !prior.is_empty()
+                    && held.units.is_empty()
+                    && self.production_instrument == Some(order.instrument())
+                    && prior.iter().all(|id| {
+                        let entry = &self.entries[id];
+                        entry.order.prepared_at() < order.prepared_at()
+                            && entry.order.instrument() == order.instrument()
+                            && entry.order.uid() == order.uid()
+                            && entry.order.family() == order.family()
+                            && entry.admission.as_deref().is_some_and(|peer| {
+                                admission.continues_profile(peer, history.as_of)
+                            })
+                    }),
+                "reopening differs from settled contract history"
+            );
+            self.verify_settled_contracts(history, &held.units)?;
+            return admission.verify_production_opening(order, history, None, multiplier);
+        }
         let mut previous = None;
 
         for entry in self.entries.values() {
@@ -5693,13 +5751,6 @@ impl OrderJournal {
                 previous = Some(peer);
             }
         }
-        let multiplier = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
-            .queued
-            .get(&order.client_order_id())
-            .and_then(|receipt| receipt.option_multiplier);
         admission.verify_production_opening(order, opening, previous, multiplier)
     }
 
@@ -5779,7 +5830,7 @@ impl OrderJournal {
             cmd.strategy_id,
             at,
         )?;
-        anyhow::ensure!(held.is_empty(), "local contracts have not closed");
+        anyhow::ensure!(held.units.is_empty(), "local contracts have not closed");
         Ok(())
     }
 
@@ -5815,6 +5866,7 @@ impl OrderJournal {
         for cmd in commands {
             let init = &cmd.order_init;
             let units = held
+                .units
                 .get(&init.instrument_id)
                 .context("no local contract holding")?;
             anyhow::ensure!(
@@ -5822,7 +5874,7 @@ impl OrderJournal {
                 "sale exceeds settled contract holding"
             );
         }
-        Ok(held)
+        Ok(held.units)
     }
 
     fn purchase_holdings(
@@ -5831,10 +5883,10 @@ impl OrderJournal {
         trader: TraderId,
         strategy: StrategyId,
         at: UnixNanos,
-    ) -> anyhow::Result<HashMap<InstrumentId, i64>> {
+    ) -> anyhow::Result<ContractHoldings> {
         self.verify_private_recovery_inventory()?;
         anyhow::ensure!(self.pending().is_empty(), "unresolved contract purchase");
-        let mut held = HashMap::new();
+        let mut held = ContractHoldings::default();
 
         for &id in requests {
             let entry = &self.entries[&id];
@@ -5856,18 +5908,14 @@ impl OrderJournal {
                     entry.costs.is_some() && entry.contract_execution.is_some(),
                     "missing settled contract costs"
                 );
-                let units = held.entry(entry.order.instrument()).or_insert(0_i64);
-                let filled = entry.order.native_units(state.lots_executed)?;
-                *units = match entry.order.side() {
-                    OrderSide::Buy => units.checked_add(filled),
-                    OrderSide::Sell => units.checked_sub(filled),
-                }
-                .filter(|remaining| *remaining >= 0)
-                .context("invalid settled contract holding")?;
+                held.apply(
+                    entry.order.instrument(),
+                    id,
+                    entry.order.side(),
+                    entry.order.native_units(state.lots_executed)?,
+                )?;
             }
         }
-
-        held.retain(|_, units| *units > 0);
         Ok(held)
     }
 
@@ -5875,6 +5923,7 @@ impl OrderJournal {
         let requests = self.production_contract_requests()?;
         let held = self.purchase_holdings(&requests, row.trader, row.strategy, at)?;
         let units = held
+            .units
             .get(&row.instrument)
             .context("no settled contract to reduce")?;
         let listing = row
@@ -5889,22 +5938,19 @@ impl OrderJournal {
                 && direct.quantity.as_decimal() <= (*units).into(),
             "invalid reduction lot or quantity"
         );
-        let mut sources = Vec::new();
+        let sources = held
+            .purchases
+            .get(&row.instrument)
+            .context("missing opening purchases")?;
 
-        for id in requests {
-            let entry = &self.entries[&id];
-            if entry.order.instrument() == row.instrument
-                && entry.order.side() == OrderSide::Buy
-                && entry.costs.is_some()
-            {
-                anyhow::ensure!(
-                    listing.matches(&entry.order) && entry.order.family() == Some(direct.family),
-                    "reduction contract differs from settled purchase"
-                );
-                sources.push(id);
-            }
+        for id in sources {
+            let entry = &self.entries[id];
+            anyhow::ensure!(
+                listing.matches(&entry.order) && entry.order.family() == Some(direct.family),
+                "reduction contract differs from settled purchase"
+            );
         }
-        Ok(sources)
+        Ok(sources.clone())
     }
 
     pub(crate) fn verify_settled_contracts(
@@ -6589,7 +6635,12 @@ impl OrderJournal {
             | Record::ProductionPeerSubmit(order) => {
                 self.require_consistent_executions()?;
                 order.validate()?;
+
                 if let Record::DerivativeSubmit { admission, .. } = record {
+                    anyhow::ensure!(
+                        self.production_instrument.is_some() || admission.reopening().is_none(),
+                        "unexpected sandbox reopening"
+                    );
                     admission.verify(order, None)?;
                     self.verify_derivative_exposure(None, order, &self.pending(), admission)?;
                 } else if matches!(
@@ -7508,6 +7559,7 @@ impl OrderJournal {
         self.entries.insert(
             order.request_id(),
             Entry {
+                sequence: self.entries.len(),
                 order,
                 admission,
                 latest: None,
@@ -7533,6 +7585,7 @@ impl OrderJournal {
         self.entries.insert(
             request,
             Entry {
+                sequence: self.entries.len(),
                 order,
                 admission,
                 latest: None,
@@ -8360,6 +8413,34 @@ mod tests {
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
         verify_contract_submission(family, tif, 5, None);
+    }
+
+    #[rstest::rstest]
+    fn production_derivative_group_tracks_only_current_cycle_purchases() {
+        let instrument = InstrumentId::from("FUT.MOEX");
+        let other = InstrumentId::from("OPT.MOEX");
+        let mut held = ContractHoldings::default();
+        let [first, addition, peer, next] = std::array::from_fn(|_| UUID4::new());
+        held.apply(instrument, first, OrderSide::Buy, 2).unwrap();
+        held.apply(other, peer, OrderSide::Buy, 3).unwrap();
+        held.apply(instrument, addition, OrderSide::Buy, 1).unwrap();
+        held.apply(instrument, UUID4::new(), OrderSide::Sell, 1)
+            .unwrap();
+        assert_eq!(held.purchases[&instrument], [first, addition]);
+        assert!(
+            held.apply(instrument, UUID4::new(), OrderSide::Sell, 3)
+                .is_err()
+        );
+        assert_eq!(held.units[&instrument], 2);
+        held.apply(instrument, UUID4::new(), OrderSide::Sell, 2)
+            .unwrap();
+        assert!(!held.purchases.contains_key(&instrument));
+        assert!(!held.units.contains_key(&instrument));
+        held.apply(instrument, next, OrderSide::Buy, 1).unwrap();
+        assert_eq!(held.purchases[&instrument], [next]);
+        assert_eq!(held.units[&instrument], 1);
+        assert_eq!(held.purchases[&other], [peer]);
+        assert_eq!(held.units[&other], 3);
     }
 
     #[rstest::rstest]

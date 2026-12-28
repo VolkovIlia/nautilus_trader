@@ -481,7 +481,16 @@ pub(crate) struct DerivativeAdmission {
     risk: ProductionDerivativeRisk,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reduction: Option<Box<ReductionQuote>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reopening: Option<Box<ContractReopening>>,
     funding: DerivativeFunding,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContractReopening {
+    prior: Vec<UUID4>,
+    history: ReconciledSpotHistory,
 }
 
 // Closing costs are individual commissions. Never treat premium proceeds
@@ -529,6 +538,7 @@ impl DerivativeAdmission {
             current.reduction = Some(quote);
             current.verify_production_reduction(order, current.funding.held, multiplier)?;
         }
+        current.reopening = self.reopening;
         Ok(current)
     }
 
@@ -582,6 +592,7 @@ impl DerivativeAdmission {
             checked_at,
             risk,
             reduction: None,
+            reopening: None,
             funding,
         };
         admission.verify(order, replacement)?;
@@ -596,8 +607,8 @@ impl DerivativeAdmission {
             .context("missing derivative submission event")
     }
 
-    // Each leg needs a fresh funding decision under the original list policy.
-    pub(crate) fn continues_list(&self, previous: &Self, observed_at: UnixNanos) -> bool {
+    // A subsequent order must preserve the original risk policy and clock order.
+    pub(crate) fn continues_profile(&self, previous: &Self, observed_at: UnixNanos) -> bool {
         self.risk == previous.risk
             && self.checked_at >= previous.checked_at
             && self.checked_at >= observed_at
@@ -694,6 +705,28 @@ impl DerivativeAdmission {
         self.funding.debit
     }
 
+    pub(crate) fn bind_reopening(
+        &mut self,
+        prior: Vec<UUID4>,
+        history: ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.reopening.is_none()
+                && self.reduction.is_none()
+                && !prior.is_empty()
+                && history.positions.is_empty(),
+            "expected one flat contract reopening"
+        );
+        self.reopening = Some(Box::new(ContractReopening { prior, history }));
+        Ok(())
+    }
+
+    pub(crate) fn reopening(&self) -> Option<(&[UUID4], &ReconciledSpotHistory)> {
+        self.reopening
+            .as_ref()
+            .map(|value| (value.prior.as_slice(), &value.history))
+    }
+
     pub(crate) fn verify_day_peer(
         &self,
         peer: &Self,
@@ -702,7 +735,9 @@ impl DerivativeAdmission {
         let a = &self.risk.profile;
         let b = &peer.risk.profile;
         anyhow::ensure!(
-            self.instruction == OrderInstruction::LimitDay
+            self.reopening.is_none()
+                && peer.reopening.is_none()
+                && self.instruction == OrderInstruction::LimitDay
                 && peer.instruction == OrderInstruction::LimitDay
                 && self.checked_at >= peer.checked_at
                 && a.strategy_id == b.strategy_id
@@ -721,6 +756,17 @@ impl DerivativeAdmission {
     // DAY funding covers every working purchase. The difference between
     // consecutive decisions is the new order's individual reserve.
     fn incremental_charge(&self, previous: Option<&Self>) -> anyhow::Result<(Decimal, i128)> {
+        // A confirmed flat opening has its own wallet. A previous sale
+        // or unfilled DAY order contributes no reserve to this cycle.
+        let previous = if let Some(reopening) = &self.reopening {
+            anyhow::ensure!(
+                previous.is_none_or(|peer| reopening.prior.last() == Some(&peer.request)),
+                "unexpected predecessor for contract reopening"
+            );
+            None
+        } else {
+            previous
+        };
         let debit = self
             .funding
             .debit
@@ -945,6 +991,15 @@ impl DerivativeAdmission {
         let profile = &risk.profile;
         let id = order.instrument();
         let event = Self::event(replacement.map_or(order, |(_, initial)| initial))?;
+        anyhow::ensure!(
+            self.reopening.is_none()
+                || (replacement.is_none()
+                    && self.reduction.is_none()
+                    && order.side() == OrderSide::Buy
+                    && order.reduction.is_none()
+                    && order.direct_submission().is_some()),
+            "unexpected derivative reopening evidence"
+        );
         // A replacement has a new request ID but no second OrderSubmitted.
         // Price and exposure belong to this revision, ownership to the first submit.
         if let Some((target, initial)) = replacement {

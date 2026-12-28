@@ -3337,7 +3337,88 @@ pub(crate) mod tests {
                             rub(free),
                         )
                     };
-                    price(&estimate, cash, cash).unwrap();
+                    // Replay the next native intent in a separate journal so the
+                    // settled sale remains independently recoverable.
+                    let branch = dir.path().join("reopening.jsonl");
+                    std::fs::copy(&path, &branch).unwrap();
+                    let reopen = || {
+                        OrderJournal::reopen_scoped(&branch, "account", Some(instrument)).unwrap()
+                    };
+                    let mut journal = reopen();
+                    let mut fresh_cache = Cache::default();
+                    let new_order = OrderAny::try_from(candidate.order_init.clone()).unwrap();
+                    fresh_cache
+                        .add_order(new_order, None, Some(client), false)
+                        .unwrap();
+                    journal
+                        .retain_admission(&fresh_cache, client, candidate, item)
+                        .unwrap();
+                    let prior = vec![purchase, cmd.command_id];
+                    let proof = |ids, snapshot| {
+                        let mut priced = price(&estimate, cash, cash).unwrap();
+                        priced.bind_reopening(ids, snapshot).unwrap();
+                        let SubmissionRisk::PricedContract(priced) = priced else {
+                            panic!("expected priced reopening");
+                        };
+                        priced.recheck(risk, &order, now, 1_000).unwrap()
+                    };
+                    let bytes = std::fs::read(&branch).unwrap();
+                    let mut stale_cut = history.clone();
+                    stale_cut.cash_nanos += 1;
+
+                    for changed in [
+                        proof(vec![cmd.command_id, purchase], history.clone()),
+                        proof(vec![purchase], history.clone()),
+                        proof(prior.clone(), stale_cut),
+                    ] {
+                        assert!(journal.admit_derivative(order.clone(), changed).is_err());
+                        assert_eq!(std::fs::read(&branch).unwrap(), bytes);
+                    }
+                    journal
+                        .admit_derivative(order.clone(), proof(prior, history.clone()))
+                        .unwrap();
+                    drop(journal);
+                    let replay = reopen();
+                    assert_eq!(
+                        replay.production_contract_requests().unwrap(),
+                        vec![purchase, cmd.command_id, candidate.command_id]
+                    );
+                    assert!(
+                        replay
+                            .verify_long_only_history(risk, candidate.trader_id, item)
+                            .is_err()
+                    );
+
+                    if tif == TimeInForce::Day {
+                        assert!(
+                            replay
+                                .verify_contract_charge(
+                                    candidate.command_id,
+                                    Some(purchase),
+                                    debit,
+                                    10_000_000
+                                )
+                                .is_err()
+                        );
+                        replay
+                            .verify_contract_charge(
+                                candidate.command_id,
+                                Some(cmd.command_id),
+                                debit,
+                                10_000_000,
+                            )
+                            .unwrap();
+                        assert!(
+                            replay
+                                .verify_contract_charge(
+                                    candidate.command_id,
+                                    Some(cmd.command_id),
+                                    debit - 1,
+                                    10_000_000
+                                )
+                                .is_err()
+                        );
+                    }
                     assert!(price(&estimate, cash, opening.cash_nanos).is_err());
                     assert!(price(&estimate, cash + 1, cash).is_err());
                     let mut stale = estimate;

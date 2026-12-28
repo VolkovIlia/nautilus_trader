@@ -6746,6 +6746,13 @@ orders, fill identities, quantities and commissions before the adapter
 can publish the broker balance. A reduction can reference only the
 current cycle, even when a prior cycle has the same position ID.
 
+The journal replays contract submissions in append order. For a new
+cycle, the admission records the preceding request IDs in that order
+and the reconciled account history used to price the purchase. Replay
+checks the settled trades, cash, ownership and original risk limits.
+The new reserve excludes earlier fees and reservations. After a full
+exit, purchases in that cycle no longer authorize reductions.
+
 This preview writes no new intent. The purchase and long-only policies
 still authorize at most one opening purchase per journal.
 

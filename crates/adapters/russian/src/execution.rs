@@ -265,6 +265,17 @@ impl SubmissionRisk<'static> {
         })))
     }
 
+    pub(crate) fn bind_reopening(
+        &mut self,
+        prior: Vec<UUID4>,
+        history: crate::history_recovery::ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        let Self::PricedContract(priced) = self else {
+            anyhow::bail!("expected priced contract for reopening");
+        };
+        priced.admission.bind_reopening(prior, history)
+    }
+
     pub(crate) fn opening_purchase(
         profile: &crate::production_risk::ProductionDerivativeRisk,
         opening: &crate::history_recovery::ReconciledSpotHistory,

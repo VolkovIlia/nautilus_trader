@@ -2046,7 +2046,7 @@ pub(super) async fn price_contracts(
                 {
                     let mut priced = order.clone();
                     priced.initial_submission_event(command, quote.account_id, None, end);
-                    let evidence = crate::execution::SubmissionRisk::opening_purchase(
+                    let mut evidence = crate::execution::SubmissionRisk::opening_purchase(
                         risk,
                         &history,
                         scope.listing(order.instrument())?,
@@ -2055,6 +2055,11 @@ pub(super) async fn price_contracts(
                         equity,
                         balance.free,
                     )?;
+
+                    if settled.is_some() {
+                        evidence
+                            .bind_reopening(journal.production_contract_requests()?, history)?;
+                    }
                     return Ok(ContractPricing {
                         previews,
                         priced: Some((priced, evidence)),
