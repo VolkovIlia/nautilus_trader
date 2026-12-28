@@ -6640,9 +6640,21 @@ check the signed broker holding before requesting a price. A sale can
 reduce a long future or premium option. A purchase can cover a short
 future. The quantity must fit the observed position in whole lots.
 Flat positions, increases and reversals fail the batch. The estimate
-leaves the event unchanged and grants no trading authority. It does
-not establish which strategy owns the position. Sandbox execution
-still requires the strategy's native netting target and opening fills.
+leaves the event unchanged and grants no trading authority. For an
+observer opening the estimate cannot establish strategy ownership.
+Sandbox execution requires the strategy's native netting target and
+opening fills.
+
+After a local production purchase, stop the node and use the same
+journal with the original trader and strategy. Once all orders are
+terminal, pass native reduce-only IOC sell events to
+`preview_derivative_ioc` with the current daily profile. Each event
+must be created after the last purchase observation. The calculation
+adds executed units per contract across purchases, including fills
+before a cancellation. It checks the complete set of purchases and
+fees against broker history and the current position in every contract.
+A working remainder, an unrelated execution or a discrepancy in any leg
+blocks the whole estimate. The purchase policy still cannot send sales.
 
 For a native DAY purchase list, pass all members' `init_event` values
 in list order to the same `preview_derivative_day` method. Keep the original

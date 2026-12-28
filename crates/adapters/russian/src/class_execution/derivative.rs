@@ -1803,11 +1803,18 @@ pub(super) async fn price_contracts(
             .check_contract_command(client, cmd, &scope.verified)
     };
 
-    if let Some(client) = admitted {
+    let journal = owner.journal();
+    let settled = if let Some(client) = admitted {
         check_receipt(scope, client)?;
+        None
     } else {
-        batch.check_journal(owner.journal())?;
-    }
+        batch.check_journal(journal)?;
+        if journal.requests().is_empty() {
+            None
+        } else {
+            Some(journal.settled_contract_units(batch)?)
+        }
+    };
     let prior = owner
         .journal()
         .rest_spot_baseline()
@@ -1821,22 +1828,42 @@ pub(super) async fn price_contracts(
                 .await?;
             let fees = risk.check_batch(&previews)?;
             scope.refresh_listings(&client).await?;
-            let (history, cut, _) = if let Some(id) = admitted {
+            if let Some(id) = admitted {
                 check_receipt(scope, id)?;
                 prior.opening_execution_facts(owner.account_id()?, scope.instruments())?;
-                scope
-                    .verified_contract_history(&client, owner, &HashSet::new())
-                    .await?
+            } else if settled.is_some() {
+                prior.opening_execution_facts(owner.account_id()?, scope.instruments())?;
+
+                for id in journal.production_contract_requests()? {
+                    let order = journal.order(id).context("missing purchase")?;
+                    anyhow::ensure!(
+                        order.matches_listing(scope.listing(order.instrument())?),
+                        "contract purchase listing changed"
+                    );
+                }
             } else {
-                scope
-                    .verified_observer_opening(&client, owner, &HashSet::new())
-                    .await?
-            };
-            prior.verify_replay(&history)?;
-            anyhow::ensure!(
-                prior.orders == history.orders,
-                "derivative opening order identities changed"
-            );
+                scope.check_derivative_journal(journal)?;
+            }
+            let (history, cut, _) = scope
+                .verified_contract_history(&client, owner, &HashSet::new())
+                .await?;
+
+            if let Some(held) = &settled {
+                journal.verify_settled_contracts(&history, held)?;
+                anyhow::ensure!(
+                    previews.iter().all(|row| {
+                        held.get(&row.instrument_id) == Some(&row.position_units)
+                            && (0..row.position_units).contains(&row.projected_units)
+                    }),
+                    "preview differs from settled contract holding"
+                );
+            } else {
+                prior.verify_replay(&history)?;
+                anyhow::ensure!(
+                    prior.orders == history.orders,
+                    "derivative opening order identities changed"
+                );
+            }
             let current = cut
                 .production_inventory
                 .as_deref()
@@ -2266,6 +2293,8 @@ impl TBankProductionExecutionConfig {
 
     /// Check native IOC limits from one strategy against the production opening and daily profile.
     /// Reduce-only estimates require a smaller absolute position without changing its sign.
+    /// After local purchases, only the original trader and strategy may preview reduce-only
+    /// sales, once every purchase is terminal and all executions and fees reconcile.
     /// Requires a stopped node. No order is sent and no capital is reserved.
     ///
     /// # Errors
@@ -2311,7 +2340,7 @@ impl TBankProductionExecutionConfig {
         risk: &crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
         let mut scope = self.derivative_scope()?;
-        let owner = self.derivative_observer()?;
+        let owner = self.derivative_reconciliation_owner()?;
         let pricing = price_contracts(&mut scope, &owner, strategy, batch, risk, None).await?;
         Ok(pricing.previews)
     }

@@ -5562,6 +5562,105 @@ impl OrderJournal {
         Ok((obs, matched))
     }
 
+    // A canceled remainder never contributes to the quantity available to sell.
+    // Reject the whole batch before pricing if any purchase is still unsettled.
+    pub(crate) fn settled_contract_units(
+        &self,
+        batch: &crate::provider::DerivativeBatch<'_>,
+    ) -> anyhow::Result<HashMap<InstrumentId, i64>> {
+        let commands = batch.reduction_commands()?;
+        self.verify_private_recovery_inventory()?;
+        anyhow::ensure!(
+            self.contract_queue_resolved(false)? && self.pending().is_empty(),
+            "unresolved contract purchase"
+        );
+        let mut held = HashMap::new();
+
+        for id in self.production_contract_requests()? {
+            let entry = &self.entries[&id];
+            let source = entry
+                .order
+                .direct_submission()
+                .context("missing contract owner")?;
+            let state = entry.latest.as_ref().context("missing purchase state")?;
+            anyhow::ensure!(
+                entry.order.side() == OrderSide::Buy
+                    && state.status.is_terminal()
+                    && commands.iter().all(|cmd| {
+                        let init = &cmd.order_init;
+                        init.trader_id == source.trader_id
+                            && init.strategy_id == source.strategy_id
+                            && init.ts_init >= state.observed_at
+                            && init.ts_event >= state.observed_at
+                    }),
+                "unsettled, foreign or later contract purchase"
+            );
+
+            if state.lots_executed > 0 {
+                anyhow::ensure!(
+                    entry.costs.is_some() && entry.contract_execution.is_some(),
+                    "missing settled contract costs"
+                );
+                let units = held.entry(entry.order.instrument()).or_insert(0_i64);
+                *units = units
+                    .checked_add(entry.order.native_units(state.lots_executed)?)
+                    .context("contract holding overflow")?;
+            }
+        }
+
+        for cmd in commands {
+            let init = &cmd.order_init;
+            let units = held
+                .get(&init.instrument_id)
+                .context("no local contract holding")?;
+            anyhow::ensure!(
+                init.quantity.as_decimal() <= (*units).into(),
+                "sale exceeds settled contract holding"
+            );
+        }
+        Ok(held)
+    }
+
+    pub(crate) fn verify_settled_contracts(
+        &self,
+        history: &ReconciledSpotHistory,
+        held: &HashMap<InstrumentId, i64>,
+    ) -> anyhow::Result<()> {
+        history.verify_contract_payments()?;
+        let mut later = self.contract_extension(history)?;
+        let mut previous = None;
+
+        for id in self.production_contract_requests()? {
+            let entry = &self.entries[&id];
+            let state = entry.latest.as_ref().context("missing purchase state")?;
+            if state.lots_executed > 0 {
+                let (mut current, costs) =
+                    self.contract_trade(history, &later, id, previous, None)?;
+                anyhow::ensure!(
+                    current.observed_at >= state.observed_at,
+                    "stale purchase evidence"
+                );
+                current.observed_at = state.observed_at;
+                anyhow::ensure!(
+                    &current == state
+                        && costs.is_some()
+                        && later.remove(&VenueOrderId::from(current.venue_order_id.as_str())),
+                    "settled purchase changed"
+                );
+            }
+            previous = entry.admission.as_deref();
+        }
+        anyhow::ensure!(
+            later.is_empty()
+                && history.positions.len() == held.len()
+                && held
+                    .iter()
+                    .all(|(id, units)| history.positions.get(id) == Some(&(*units).into())),
+            "contract inventory differs from settled purchases"
+        );
+        Ok(())
+    }
+
     fn contract_extension(
         &self,
         history: &ReconciledSpotHistory,

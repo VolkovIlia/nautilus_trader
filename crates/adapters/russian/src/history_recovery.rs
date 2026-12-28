@@ -2360,6 +2360,90 @@ pub(crate) mod tests {
         ExecutionMassStatus,
     );
 
+    fn check_contract_reductions(
+        journal: &crate::order_journal::OrderJournal,
+        class: &crate::class_recovery::ClassScope,
+        history: &ReconciledSpotHistory,
+        terminal: bool,
+    ) {
+        use nautilus_model::{
+            enums::{OrderSide, OrderType, TimeInForce},
+            identifiers::{ClientOrderId, StrategyId, TraderId},
+            orders::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
+        use crate::{orders::OrderInstruction, provider::DerivativeBatch};
+        let first = journal.production_contract_requests().unwrap()[0];
+        let source = journal.order(first).unwrap().direct_submission().unwrap();
+        let mut exits = Vec::new();
+        for (index, (&instrument, units)) in history.positions.iter().enumerate() {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument)
+                .trader_id(source.trader_id)
+                .strategy_id(source.strategy_id)
+                .client_order_id(ClientOrderId::from(format!("EXIT-{index}").as_str()))
+                .side(OrderSide::Sell)
+                .price(Price::from("1.25"))
+                .quantity(Quantity::from(units.to_string().as_str()))
+                .time_in_force(TimeInForce::Ioc)
+                .reduce_only(true)
+                .ts_init(history.as_of)
+                .build();
+            exits.push(order.init_event().clone());
+        }
+        let check = |orders: &[_]| -> anyhow::Result<_> {
+            let (_, batch) = DerivativeBatch::native_limits(
+                OrderInstruction::LimitIoc,
+                orders,
+                class.instruments(),
+            )?;
+            batch.check_journal(journal)?;
+            journal.settled_contract_units(&batch)
+        };
+
+        if !terminal {
+            assert!(check(&exits).is_err());
+            return;
+        }
+        let held = check(&exits).unwrap();
+        journal.verify_settled_contracts(history, &held).unwrap();
+        let mut partial = exits[..1].to_vec();
+        let lot = journal.order(first).unwrap().native_units(1).unwrap();
+        partial[0].instrument_id = source.instrument_id;
+        partial[0].quantity = Quantity::from(lot);
+        assert_eq!(check(&partial).unwrap(), held);
+        partial[0].quantity = Quantity::from(held[&source.instrument_id] + lot);
+        assert!(check(&partial).is_err());
+        let mut changed = history.clone();
+        changed.orders.values_mut().next().unwrap().request_id = UUID4::new().to_string();
+        assert!(journal.verify_settled_contracts(&changed, &held).is_err());
+        let mut changed = history.clone();
+        changed.positions.clear();
+        assert!(journal.verify_settled_contracts(&changed, &held).is_err());
+        let mut changed = history.clone();
+        changed.executions[0].contract.as_mut().unwrap().fee_id = Some("different".into());
+        assert!(journal.verify_settled_contracts(&changed, &held).is_err());
+
+        for case in 0..7 {
+            let mut invalid = exits.clone();
+            let last = invalid.last_mut().unwrap();
+            match case {
+                0 => last.reduce_only = false,
+                1 => last.quantity = Quantity::from(held[&last.instrument_id] + 1),
+                2 => last.trader_id = TraderId::from("OTHER-001"),
+                3 => last.strategy_id = StrategyId::from("OTHER-001"),
+                4 => last.client_order_id = source.client_order_id,
+                5 => last.ts_event = 1.into(),
+                _ => last.order_side = OrderSide::Buy,
+            }
+            assert!(
+                check(&invalid).is_err(),
+                "accepted invalid reduction {case}"
+            );
+        }
+    }
+
     pub(crate) fn verify_group_execution(
         path: &std::path::Path,
         class: &crate::class_recovery::ClassScope,
@@ -2613,6 +2697,7 @@ pub(crate) mod tests {
                 if terminal { 0 } else { 2 }
             );
             let mut journal = open();
+            check_contract_reductions(&journal, class, &history, terminal);
             let mut later = history.clone();
             later.as_of = (history.as_of.as_u64() + 1).into();
             let repeat = journal
@@ -2962,6 +3047,7 @@ pub(crate) mod tests {
             let data = std::fs::read(path).unwrap();
             let mut journal = open();
             assert!(journal.pending().is_empty());
+            check_contract_reductions(&journal, &class, &history, true);
             let latest = journal.latest(id).unwrap();
             assert_eq!(latest.lots_executed, filled);
             assert_eq!(

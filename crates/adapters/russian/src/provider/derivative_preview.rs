@@ -545,6 +545,20 @@ impl<'a> DerivativeBatch<'a> {
         })
     }
 
+    pub(crate) fn reduction_commands(&self) -> anyhow::Result<&[SubmitOrder]> {
+        anyhow::ensure!(
+            self.instruction == OrderInstruction::LimitIoc
+                && self.list_id.is_none()
+                && !self.commands.is_empty()
+                && self.commands.len() == self.requests.len()
+                && self.commands.iter().all(|cmd| {
+                    cmd.order_init.reduce_only && cmd.order_init.order_side == OrderSide::Sell
+                }),
+            "local contract holdings require native reduce-only IOC sales"
+        );
+        Ok(&self.commands)
+    }
+
     pub(crate) fn standalone_command(&self) -> Option<&SubmitOrder> {
         match self.commands.as_slice() {
             [command] if self.list_id.is_none() => Some(command),
