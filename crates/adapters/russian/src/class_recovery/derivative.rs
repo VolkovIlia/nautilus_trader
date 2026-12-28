@@ -571,7 +571,7 @@ impl ClassCut {
                 && self.units == report.filled_qty.as_decimal()
                 && order.side() == OrderSide::Buy
                 && order
-                    .direct_submission()
+                    .contract_submission()
                     .is_some_and(|event| event.account_id == account),
             "expected one production contract purchase from flat inventory"
         );
@@ -770,7 +770,7 @@ impl ClassCut {
                 && order.side() == OrderSide::Buy
                 && order.instruction() == OrderInstruction::LimitDay
                 && order
-                    .direct_submission()
+                    .contract_submission()
                     .is_some_and(|event| event.account_id == account)
                 && same_working_order(state, listed)
                 && reserve.requests.len() == 1
@@ -2086,7 +2086,7 @@ pub(super) mod tests {
         let trader = journal
             .order(id)
             .unwrap()
-            .direct_submission()
+            .contract_submission()
             .unwrap()
             .trader_id;
         let units = history

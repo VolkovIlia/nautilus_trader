@@ -794,7 +794,7 @@ impl DerivativeAdmission {
     ) -> anyhow::Result<()> {
         let projected = Self::new(risk, order, self.funding.clone(), self.checked_at)?;
         anyhow::ensure!(
-            order.direct_submission().is_some()
+            order.contract_submission().is_some()
                 && self.request == order.request_id()
                 && self.submission == projected.submission
                 && self.risk == projected.risk,
@@ -1111,7 +1111,7 @@ impl DerivativeAdmission {
         anyhow::ensure!(
             self.reduction.is_none()
                 && opening.as_of <= order.prepared_at()
-                && order.direct_submission().is_some()
+                && order.contract_submission().is_some()
                 && funding.held == 0
                 && funding.projected >= self.units
                 && funding.queue_debit.is_zero()

@@ -5814,6 +5814,25 @@ and cancellation of the local DAY order under its original limits.
 Reopening the same journal cannot authorize another purchase, including
 after a rejection or cancellation.
 
+For a single conditional opening, use
+`config.with_derivative_trigger_purchase(risk)?` in Rust or
+`config.with_derivative_trigger_purchase(risk_profile_json)` in Python.
+This separate permission accepts only an emulated stop limit, limit if
+touched or trailing stop limit on the anchor future or option. Use the same
+instrument for the trigger and the purchase. Subscribe to the trigger feed
+and keep the node running. The trigger is local to OrderEmulator. A release
+can submit a real DAY or IOC limit buy. Direct purchases, sales, lists,
+replacements and additional entries are disabled.
+
+The client checks the contract window, strategy and position limits before
+release. The dispatch budget starts at release. The journal binds the
+original instruction, transformed limit and release to the funded
+submission. Recovery checks these events against the native cache. An
+interruption before submission produces a denial linked to the release.
+After submission, only recovery and cancellation of a verified working
+DAY remainder are permitted. Live dispatch and cancellation of released
+orders remain unverified.
+
 For a group of live DAY purchases, use
 `config.with_derivative_day_orders(risk, max_orders)?` in Rust or
 `config.with_derivative_day_orders(risk_profile_json, max_orders)` in Python.

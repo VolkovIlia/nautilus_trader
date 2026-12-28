@@ -617,6 +617,18 @@ impl ClassExecutionClient {
         Ok(self)
     }
 
+    pub(crate) fn with_contract_trigger_purchase(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Self> {
+        let mut client = self.with_contract_purchase(risk)?;
+        if !client.local_contracts.active() {
+            client.owner()?.try_lock()?.contract_triggers = true;
+            client.contract_triggers = true;
+        }
+        Ok(client)
+    }
+
     pub(crate) fn with_contract_purchase(
         mut self,
         risk: crate::production_risk::ProductionDerivativeRisk,
@@ -740,7 +752,15 @@ impl ClassScope {
             }
             let intent = journal.submission_intent(request)?;
             let authorized = if let Some(event) = intent.release_submission() {
-                journal.verify_class_reservation(request)?;
+                if journal.is_production_contract(request) {
+                    anyhow::ensure!(
+                        journal.production_contract_request()? == request
+                            && intent.contract_submission() == Some(event),
+                        "unexpected contract trigger cancellation"
+                    );
+                } else {
+                    journal.verify_class_reservation(request)?;
+                }
                 crate::recovery::verify_retained_release(intent, cached, event)?;
                 event.strategy_id == cached.strategy_id()
                     && event.trader_id == cached.trader_id()
@@ -1983,7 +2003,15 @@ pub(super) async fn price_contracts(
     batch: &DerivativeBatch<'_>,
     risk: &crate::production_risk::ProductionDerivativeRisk,
     admitted: Option<ClientId>,
+    trigger: Option<&crate::orders::DerivativeRelease>,
 ) -> anyhow::Result<ContractPricing> {
+    anyhow::ensure!(
+        trigger.is_none()
+            || admitted.is_some()
+                && owner.contract_triggers
+                && owner.journal().requests().is_empty(),
+        "unexpected contract trigger pricing"
+    );
     let requests = batch.requests.as_ref();
     let account = owner.journal().account();
     let started = clock();
@@ -2247,7 +2275,13 @@ pub(super) async fn price_contracts(
                     && quote.exchange_limit_orders
                 {
                     let mut priced = order.clone();
-                    priced.initial_submission_event(command, quote.account_id, None, end);
+                    priced.derivative_release = trigger.cloned().map(Box::new);
+                    priced.initial_submission_event(
+                        command,
+                        quote.account_id,
+                        trigger.map(|t| t.release.event_id),
+                        end,
+                    );
                     let mut evidence = crate::execution::SubmissionRisk::opening_purchase(
                         risk,
                         &history,
@@ -2650,7 +2684,8 @@ impl TBankProductionExecutionConfig {
     ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
         let mut scope = self.derivative_scope()?;
         let owner = self.derivative_reconciliation_owner()?;
-        let pricing = price_contracts(&mut scope, &owner, strategy, batch, risk, None).await?;
+        let pricing =
+            price_contracts(&mut scope, &owner, strategy, batch, risk, None, None).await?;
         Ok(pricing.previews)
     }
 

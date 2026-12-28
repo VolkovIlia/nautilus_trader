@@ -1074,7 +1074,25 @@ impl ClassExecutionClient {
                 "expected one production contract order"
             );
 
-            if closing {
+            if self.contract_triggers {
+                let order = cache.try_order_owned(&cmd.client_order_id)?;
+                let owner = self.owner()?.try_lock()?;
+                anyhow::ensure!(
+                    !closing
+                        && cmd.position_id.is_none()
+                        && !self.local_contracts.active()
+                        && owner.contract_triggers
+                        && owner.journal().requests().is_empty()
+                        && owner.journal().production_scope().len() == 1
+                        && owner.journal().contract_queue_resolved(false)?
+                        && order.status() == OrderStatus::Released
+                        && standalone_contract_trigger(&cache, &order, mode)
+                        && cache
+                            .positions_open(None, None, None, Some(&self.account), None)
+                            .is_empty(),
+                    "expected an isolated opening contract release"
+                );
+            } else if closing {
                 anyhow::ensure!(
                     self.local_contracts.active() && self.contract_reductions,
                     "contract sales disabled"
@@ -1162,6 +1180,15 @@ impl ClassExecutionClient {
         } else {
             self.resolve_standalone(&cache, cmd, mode, &mut snapshot)?
         };
+
+        if self.contract_triggers {
+            anyhow::ensure!(
+                release_id.is_some() && snapshot.trigger.is_some(),
+                "missing contract trigger"
+            );
+            cmd.ts_init = command_at;
+            crate::provider::DerivativeBatch::purchase(cmd, self.scope.instruments())?;
+        }
 
         if mode == DerivativeMode::Day {
             anyhow::ensure!(
@@ -1508,7 +1535,10 @@ impl Batch {
             };
             order.derivative_release = snapshot.trigger.take();
             let request = order.request_id();
-            let submitted = match order.direct_submission() {
+            let submitted = match order
+                .direct_submission()
+                .or_else(|| order.release_submission())
+            {
                 Some(event) => event,
                 None => order.initial_submission_event(cmd, self.account, release_id, clock()),
             };
@@ -1610,7 +1640,12 @@ impl Batch {
             };
             anyhow::ensure!(
                 !self.list
-                    && release_id.is_none()
+                    && owner.contract_triggers == release_id.is_some()
+                    && release_id
+                        == snapshot
+                            .trigger
+                            .as_ref()
+                            .map(|trigger| trigger.release.event_id)
                     && entry.is_none()
                     && (snapshot.peers.is_empty() || owner.allows_day_addition())
                     && owner.account_id()? == self.account
@@ -1643,6 +1678,7 @@ impl Batch {
                 &batch,
                 risk,
                 Some(self.id),
+                snapshot.trigger.as_deref(),
             )
             .await?;
             let (order, evidence) = pricing.priced.context("contract order unavailable")?;
@@ -1934,6 +1970,7 @@ mod tests {
     #[rstest::rstest]
     #[tokio::test]
     async fn production_derivative_purchase_denies_expired_command_before_rpc(
+        #[values(false, true)] triggered: bool,
         #[values(false, true)] future: bool,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
@@ -1951,6 +1988,11 @@ mod tests {
         drop(journal);
         let at = clock();
         item.observed_at = at;
+        item.source = serde_json::json!({"instrument":{
+            "firstTradeDate":"1970-01-01T00:00:00Z",
+            "lastTradeDate":"2098-01-01T00:00:00Z",
+            "expirationDate":"2099-01-01T00:00:00Z",
+        }});
         let client = ClientId::from("TBANK");
         let id = terms.instrument;
         let config = TBankProductionExecutionConfig {
@@ -1975,7 +2017,21 @@ mod tests {
             .price(Price::from("1.25"))
             .ts_init(12.into())
             .build();
-        let cmd = SubmitOrder::from_order(
+        let held = OrderAny::try_from(
+            crate::orders::DerivativeRelease::capture(&crate::execution::tests::released_purchase(
+                &native,
+                12.into(),
+            ))
+            .unwrap()
+            .original,
+        )
+        .unwrap();
+        let native = if triggered {
+            crate::execution::tests::released_purchase(&native, 12.into())
+        } else {
+            native
+        };
+        let mut cmd = SubmitOrder::from_order(
             &native,
             native.trader_id(),
             Some(client),
@@ -1983,6 +2039,15 @@ mod tests {
             UUID4::new(),
             12.into(),
         );
+        let cause = if triggered {
+            cmd.order_init = crate::orders::DerivativeRelease::capture(&native)
+                .unwrap()
+                .limit;
+            cmd.ts_init = 1.into();
+            crate::orders::validate_local_release(&cmd, &native).unwrap()
+        } else {
+            cmd.order_init.event_id
+        };
         let (mut profile, _, _) = setup();
         profile.strategy_id = cmd.strategy_id;
         let seconds = at.as_u64() / 1_000_000_000;
@@ -2017,10 +2082,14 @@ mod tests {
         cache.add_order(native, None, Some(client), false).unwrap();
         let cache = CacheView::new(Rc::new(RefCell::new(cache)));
         let node_clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let policy = config
-            .clone()
-            .with_derivative_purchase(risk.clone())
-            .unwrap();
+        let policy = if triggered {
+            config
+                .clone()
+                .with_derivative_trigger_purchase(risk.clone())
+        } else {
+            config.clone().with_derivative_purchase(risk.clone())
+        }
+        .unwrap();
         let create = || {
             TBankProductionExecutionFactory.create(
                 cmd.trader_id,
@@ -2036,18 +2105,24 @@ mod tests {
         let adapter = ClassExecutionClient::new(
             client,
             cmd.trader_id,
-            cache,
+            cache.clone(),
             node_clock,
             ClassMode::ProductionDerivative(&config),
         )
-        .unwrap()
-        .with_contract_purchase(risk)
+        .unwrap();
+        let adapter = if triggered {
+            adapter.with_contract_trigger_purchase(risk)
+        } else {
+            adapter.with_contract_purchase(risk)
+        }
         .unwrap();
         assert!(
             adapter
                 .admission
                 .transition(ClassAdmission::Offline, ClassAdmission::Ready)
         );
+        let check = adapter.order_release_check().unwrap();
+        assert_eq!(check(&cache.try_borrow().unwrap(), &held), triggered);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         nautilus_common::live::runner::set_exec_event_sender(tx);
         let before = std::fs::read(&path).unwrap();
@@ -2064,7 +2139,7 @@ mod tests {
         let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
             panic!("expected native denial before dispatch");
         };
-        assert_eq!(denied.causation_id, Some(cmd.order_init.event_id));
+        assert_eq!(denied.causation_id, Some(cause));
         assert_eq!(denied.client_order_id, cmd.client_order_id);
         {
             let owner = adapter.owner().unwrap().lock().await;

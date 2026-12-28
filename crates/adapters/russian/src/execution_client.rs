@@ -4070,6 +4070,7 @@ impl DeliveryPolicy {
 pub(crate) enum ContractPolicy {
     CancelOnly,
     OpeningPurchase,
+    TriggerPurchase,
     LongOnly,
     Cycles(u32),
     DayGroup(u32),
@@ -4392,6 +4393,19 @@ impl TBankProductionExecutionConfig {
         self.with_contract_policy(ContractPolicy::CancelOnly, risk)
     }
 
+    /// Permit a single opening purchase released by the native emulator.
+    /// Only standalone DAY and IOC limits on the anchor contract are eligible.
+    /// Direct orders are disabled. Reopening the journal never renews authority.
+    ///
+    /// # Errors
+    /// Returns an error if inventory is invalid or contract limits are missing.
+    pub fn with_derivative_trigger_purchase(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_contract_policy(ContractPolicy::TriggerPurchase, risk)
+    }
+
     /// Permit one opening DAY or IOC limit purchase of the anchor future or option.
     /// Requires a reconciled flat account and the original journal. Once a submission
     /// is retained, the same configuration permits recovery and DAY cancellation only.
@@ -4476,6 +4490,7 @@ impl TBankProductionExecutionConfig {
         if matches!(
             policy,
             ContractPolicy::OpeningPurchase
+                | ContractPolicy::TriggerPurchase
                 | ContractPolicy::LongOnly
                 | ContractPolicy::Cycles(_)
                 | ContractPolicy::DayGroup(_)
@@ -4758,6 +4773,9 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                 return Ok(Box::new(match config.policy {
                     ContractPolicy::CancelOnly => {
                         client.with_contract_cancellation(config.risk.clone())?
+                    }
+                    ContractPolicy::TriggerPurchase => {
+                        client.with_contract_trigger_purchase(config.risk.clone())?
                     }
                     ContractPolicy::OpeningPurchase => {
                         client.with_contract_purchase(config.risk.clone())?

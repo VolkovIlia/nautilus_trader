@@ -673,6 +673,21 @@ impl QueueReceipt {
                 },
             "invalid standalone contract receipt"
         );
+
+        if let Some(trigger) = &self.trigger {
+            use nautilus_model::enums::OrderType;
+            anyhow::ensure!(
+                self.reduction.is_none()
+                    && trigger.limit.trigger_instrument_id == Some(self.instrument)
+                    && matches!(
+                        trigger.original.order_type,
+                        OrderType::StopLimit
+                            | OrderType::LimitIfTouched
+                            | OrderType::TrailingStopLimit
+                    ),
+                "unsupported production contract trigger"
+            );
+        }
         Ok(())
     }
 
@@ -971,9 +986,10 @@ impl JournalWriter {
         anyhow::ensure!(
             !self.production
                 || self.queued.values().all(|other| {
-                    other.reduction.is_none() || self.interrupted.contains(&other.command)
+                    (other.reduction.is_none() && other.trigger.is_none())
+                        || self.interrupted.contains(&other.command)
                 }),
-            "outstanding contract reduction requires reconciliation"
+            "outstanding contract reduction or trigger requires reconciliation"
         );
 
         if let Some(listing) = &row.listing {
@@ -1083,16 +1099,17 @@ impl JournalWriter {
 
                 anyhow::ensure!(
                     row.trigger.is_none()
-                        || matches!(record, Record::DirectAdmission(_)) && !self.production,
+                        || matches!(record, Record::DirectAdmission(_))
+                            && (!self.production || row.reduction.is_none()),
                     "unexpected derivative release receipt"
                 );
 
-                if row.reduction.is_some() {
+                if row.reduction.is_some() || self.production && row.trigger.is_some() {
                     anyhow::ensure!(
                         matches!(record, Record::DirectAdmission(_))
                             && self.queued.len() == self.interrupted.len()
                             && self.recovering_contract.is_none(),
-                        "invalid or overlapping production reduction"
+                        "invalid or overlapping production contract receipt"
                     );
                     row.check_contract_receipt()?;
                 }
@@ -2188,6 +2205,17 @@ impl OrderJournal {
             .get(&cmd.client_order_id)
             .context("missing native contract receipt")?;
         row.check_contract_receipt()?;
+        if let Some(trigger) = &row.trigger {
+            let mut limit = trigger.limit.clone();
+            limit.trigger_instrument_id = None;
+            anyhow::ensure!(
+                self.entries.is_empty()
+                    && !closing
+                    && cmd.ts_init == trigger.release.ts_init
+                    && cmd.order_init == limit,
+                "contract command differs from released limit"
+            );
+        }
         let terms = row.direct.context("missing contract terms")?;
         anyhow::ensure!(
             row.reduction.is_some() == closing
@@ -5979,6 +6007,17 @@ impl OrderJournal {
             "purchase outside production contract scope"
         );
 
+        if order.release_submission().is_some() {
+            anyhow::ensure!(
+                self.entries.is_empty()
+                    && self.production_scope.len() == 1
+                    && admission.day_group.is_none()
+                    && admission.reopening().is_none()
+                    && order.contract_submission().is_some(),
+                "unexpected production contract release"
+            );
+        }
+
         if let Some(group) = &admission.day_group {
             crate::production_risk::DayGroup::check_limit(group.max_orders)?;
             anyhow::ensure!(
@@ -6971,6 +7010,17 @@ impl OrderJournal {
             Record::DirectAdmission(receipt) => {
                 self.require_consistent_executions()?;
                 receipt.check_direct()?;
+                if self.production_instrument.is_some() && receipt.trigger.is_some() {
+                    receipt.check_contract_receipt()?;
+                    anyhow::ensure!(
+                        self.entries.is_empty()
+                            && self.production_scope.len() == 1
+                            && self.production_instrument == Some(receipt.instrument)
+                            && receipt.reduction.is_none(),
+                        "unexpected production contract trigger"
+                    );
+                }
+
                 if let Some(origin) = &receipt.reduction {
                     receipt.check_contract_receipt()?;
                     anyhow::ensure!(
@@ -8868,7 +8918,15 @@ mod tests {
         #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
-        verify_contract_submission(family, tif, 10, None);
+        verify_contract_submission(family, tif, 10, None, false);
+    }
+
+    #[rstest::rstest]
+    fn production_derivative_trigger_purchase_replays_original_order(
+        #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
+        #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
+    ) {
+        verify_contract_submission(family, tif, 10, None, true);
     }
 
     #[rstest::rstest]
@@ -8876,7 +8934,7 @@ mod tests {
         #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
-        verify_contract_submission(family, tif, 5, None);
+        verify_contract_submission(family, tif, 5, None, false);
     }
 
     #[rstest::rstest]
@@ -9649,6 +9707,7 @@ mod tests {
             tif,
             5,
             Some((filled, crate::class_execution::postgres::restart_long_only)),
+            false,
         );
     }
 
@@ -9657,6 +9716,7 @@ mod tests {
         tif: TimeInForce,
         lot_size: u32,
         snapshot: Option<crate::history_recovery::tests::LongSnapshot>,
+        triggered: bool,
     ) {
         use nautilus_model::{
             enums::OrderType,
@@ -9706,7 +9766,19 @@ mod tests {
         );
         let mut order =
             PreparedOrder::from_command("account", &cmd, &item, &terms, at, 100).unwrap();
-        let event = order.initial_submission_event(&cmd, account, None, at);
+        let native = if triggered {
+            let released = crate::execution::tests::released_purchase(&native, at);
+            order.derivative_release =
+                Some(crate::orders::DerivativeRelease::capture(&released).unwrap());
+            released
+        } else {
+            native
+        };
+        let cause = order
+            .derivative_release
+            .as_ref()
+            .map(|t| t.release.event_id);
+        let event = order.initial_submission_event(&cmd, account, cause, at);
         let mut cache = Cache::default();
         cache
             .add_order(native.clone(), None, Some(client), false)
@@ -9758,9 +9830,21 @@ mod tests {
                 .admit_derivative(order.clone(), proof(funding.clone(), at))
                 .is_err()
         );
-        journal
-            .retain_admission(&cache, client, &cmd, &item)
-            .unwrap();
+
+        if triggered {
+            let mut released = cmd.clone();
+            released.order_init = crate::orders::DerivativeRelease::capture(&native)
+                .unwrap()
+                .limit;
+            journal
+                .admission_writer()
+                .retain_release(&cache, client, &released, &item)
+                .unwrap();
+        } else {
+            journal
+                .retain_admission(&cache, client, &cmd, &item)
+                .unwrap();
+        }
         drop(journal);
         verify_pending_purchase(&path, &cmd, &item, client);
         verify_interrupted_contract(
@@ -9863,7 +9947,11 @@ mod tests {
         );
         assert!(journal.undispatched_queue().unwrap().is_empty());
         let retained = journal.order(cmd.command_id).unwrap();
-        assert_eq!(retained.retained_event(&native).unwrap(), Some(event));
+        if triggered {
+            crate::recovery::verify_retained_release(retained, &native, event).unwrap();
+        } else {
+            assert_eq!(retained.retained_event(&native).unwrap(), Some(event));
+        }
         assert_eq!(
             retained.request_body().unwrap(),
             order.request_body().unwrap()
@@ -9886,6 +9974,7 @@ mod tests {
             terms.clone(),
             native.trader_id(),
             &risk,
+            triggered,
         );
 
         if lot_size == 10 {
@@ -9926,7 +10015,7 @@ mod tests {
                 snapshot,
             );
         }
-        verify_contract_factory(&path, item, terms, native.trader_id(), &risk);
+        verify_contract_factory(&path, item, terms, native.trader_id(), &risk, triggered);
         let without_receipt = original
             .lines()
             .filter(|row| !row.contains("DirectAdmission"))
@@ -10058,13 +10147,17 @@ mod tests {
             .borrow_mut()
             .add_order(native.clone(), None, Some(client), false)
             .unwrap();
+        let cause = order
+            .derivative_release
+            .as_ref()
+            .map_or(native.init_id(), |t| t.release.event_id);
         let mut fenced = Vec::new();
 
         for attempt in 0..3 {
             let adapter = create("TBANK").unwrap();
             assert_eq!(
                 adapter.retained_undispatched_orders().unwrap(),
-                vec![(id, native.init_id())]
+                vec![(id, cause)]
             );
 
             if attempt == 0 {
@@ -10079,12 +10172,11 @@ mod tests {
             engine.recover_retained_order_terminal(client, &[]).unwrap();
             let recovered = cache.borrow().try_order_owned(&id).unwrap();
             assert_eq!(recovered.status(), OrderStatus::Denied);
-            let [OrderEventAny::Initialized(_), OrderEventAny::Denied(denied)] =
-                recovered.events_ref()
-            else {
+            let [prior @ .., OrderEventAny::Denied(denied)] = recovered.events_ref() else {
                 panic!("expected exactly one native denial");
             };
-            assert_eq!(denied.causation_id, Some(native.init_id()));
+            assert_eq!(prior, native.events_ref());
+            assert_eq!(denied.causation_id, Some(cause));
             assert_eq!(std::fs::read(&path).unwrap(), fenced);
         }
         let open = || OrderJournal::reopen_scoped(&path, "account", Some(terms.instrument));
@@ -10124,6 +10216,7 @@ mod tests {
         terms: DatedTerms,
         trader: TraderId,
         risk: &crate::production_risk::ProductionDerivativeRisk,
+        triggered: bool,
     ) {
         use std::{cell::RefCell, rc::Rc};
 
@@ -10165,10 +10258,14 @@ mod tests {
         assert!(!client.settles_contract_expirations());
         assert!(create(&config).is_err());
         drop(client);
-        let policy = config
-            .clone()
-            .with_derivative_purchase(risk.clone())
-            .unwrap();
+        let policy = if triggered {
+            config
+                .clone()
+                .with_derivative_trigger_purchase(risk.clone())
+        } else {
+            config.clone().with_derivative_purchase(risk.clone())
+        }
+        .unwrap();
         let resumed = TBankProductionExecutionFactory
             .create(
                 trader,
@@ -10191,6 +10288,12 @@ mod tests {
                 Rc::new(RefCell::new(VirtualClock::new())),
             )
         };
+
+        if triggered {
+            assert!(resume(risk.clone()).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            return;
+        }
         let resumed = resume(risk.clone()).unwrap();
         assert!(resumed.requires_netting_reduction_target());
         drop(resumed);

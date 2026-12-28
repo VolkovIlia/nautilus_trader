@@ -39,7 +39,15 @@ pub(crate) fn retained_submission(
         .request_for_client(order.client_order_id())
         .context("missing retained request")?;
     let intent = journal.order(request).context("missing retained intent")?;
-    let Some(event) = journal.submission_intent(request)?.retained_event(order)? else {
+    let initial = journal.submission_intent(request)?;
+    let event = if journal.is_production_contract(request)
+        && let Some(event) = initial.release_submission()
+    {
+        verify_retained_release(initial, order, event)?;
+        event
+    } else if let Some(event) = initial.retained_event(order)? {
+        event
+    } else {
         return Ok(None);
     };
     let observed = journal

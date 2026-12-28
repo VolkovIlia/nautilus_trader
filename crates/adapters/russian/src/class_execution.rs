@@ -143,6 +143,7 @@ pub(crate) struct ClassExecutionClient {
     cancellations: ClassCancellations,
     connected: bool,
     derivative_mode: DerivativeMode,
+    contract_triggers: bool,
     contract_reductions: bool,
     derivative_cancel_profile: Option<crate::production_risk::ProductionCashRisk>,
     derivative_recovery: bool,
@@ -671,6 +672,7 @@ impl ClassExecutionClient {
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_mode: DerivativeMode::Standard,
+            contract_triggers: false,
             contract_reductions: false,
             derivative_cancel_profile: None,
             derivative_recovery,
@@ -1421,7 +1423,10 @@ fn verify_contract_order(
     let submitted = crate::recovery::retained_submission(journal, &order, report)?
         .context("missing original contract submission")?;
 
-    if order.status() == OrderStatus::Initialized {
+    if matches!(
+        order.status(),
+        OrderStatus::Initialized | OrderStatus::Released
+    ) {
         order.apply(OrderEventAny::Submitted(submitted))?;
     }
 
@@ -1632,7 +1637,10 @@ fn verify_class_working_orders(
                 .request_for_client(id)
                 .context("missing class recovery request")?;
 
-            if order.status() == OrderStatus::Initialized {
+            if order.status() == OrderStatus::Initialized
+                || order.status() == OrderStatus::Released
+                    && journal.is_production_contract(request)
+            {
                 let event = crate::recovery::retained_submission(journal, &order, report)?
                     .context("missing class order submission")?;
                 order.apply(OrderEventAny::Submitted(event))?;
@@ -2666,8 +2674,10 @@ impl ExecutionClient for ClassExecutionClient {
         let client = self.id;
         let multiple = self.scope.multiple_contracts();
         let mode = self.derivative_mode;
-        let enabled =
-            self.client.environment() == Environment::Sandbox && !self.submission_disabled();
+        let production = self.contract_triggers;
+        let anchor = self.scope.instrument();
+        let enabled = (self.client.environment() == Environment::Sandbox || production)
+            && !self.submission_disabled();
         let account = self.account;
         let trader = self.trader;
         let admission = Arc::downgrade(&self.admission);
@@ -2709,6 +2719,13 @@ impl ExecutionClient for ClassExecutionClient {
             let now = clock();
 
             if !enabled
+                || production
+                    && (order.instrument_id() != anchor
+                        || order.is_reduce_only()
+                        || !submission::standalone_contract_trigger(cache, order, mode)
+                        || !cache
+                            .positions_open(None, None, None, Some(&account), None)
+                            .is_empty())
                 || derivative.is_some_and(|window| window.is_none_or(|value| !value.contains(now)))
                 || order.trader_id() != trader
                 || derivative.is_some()
@@ -2760,6 +2777,15 @@ impl ExecutionClient for ClassExecutionClient {
                 return false;
             };
             let journal = owner.journal();
+
+            if production
+                && (!owner.contract_triggers
+                    || owner.derivative_risk.is_none()
+                    || !journal.requests().is_empty()
+                    || !journal.contract_queue_resolved(false).unwrap_or(false))
+            {
+                return false;
+            }
 
             if derivative.is_some() {
                 if let Some(risk) = &owner.derivative_risk {
@@ -3759,7 +3785,7 @@ impl ExecutionClient for ClassExecutionClient {
         if self.local_contracts.active()
             && matches!(
                 cached.status(),
-                OrderStatus::Initialized | OrderStatus::Submitted
+                OrderStatus::Initialized | OrderStatus::Released | OrderStatus::Submitted
             )
         {
             // The async order probe has no cache view. Let the lifecycle
@@ -3773,13 +3799,17 @@ impl ExecutionClient for ClassExecutionClient {
             let request = journal
                 .request_for_client(cmd.client_order_id)
                 .context("missing local contract request")?;
+            let intent = journal.submission_intent(request)?;
+            let retained = if let Some(event) = intent.release_submission() {
+                crate::recovery::verify_retained_release(intent, &cached, event)?;
+                intent.contract_submission()
+            } else {
+                intent.retained_event(&cached)?
+            };
             anyhow::ensure!(
                 cmd.venue_order_id.is_none()
                     && journal.is_production_contract(request)
-                    && journal
-                        .submission_intent(request)?
-                        .retained_event(&cached)?
-                        .is_some(),
+                    && retained.is_some(),
                 "invalid contract submission query"
             );
             self.requested_at.set(Some(clock()));

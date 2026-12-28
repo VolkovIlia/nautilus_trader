@@ -1256,8 +1256,16 @@ impl PreparedOrder {
             );
         }
 
+        let production_trigger = self.derivative_release.is_some()
+            && self.release_submission().is_some_and(|event| {
+                Environment::Production
+                    .account_id(&self.account)
+                    .is_ok_and(|id| id == event.account_id)
+            });
+
         if let Some(event) = self
             .direct_submission()
+            .or_else(|| self.release_submission().filter(|_| production_trigger))
             .or_else(|| self.list_submission().map(|(_, event)| event))
             .or_else(|| self.bracket_submission.as_ref().map(|entry| entry.event))
         {
@@ -1266,7 +1274,7 @@ impl PreparedOrder {
                 Some(InstrumentFamily::Future | InstrumentFamily::Option)
             );
             let production_limit = if contract {
-                self.direct_submission.is_some()
+                self.contract_submission().is_some()
                     && matches!(
                         self.instruction,
                         OrderInstruction::LimitDay | OrderInstruction::LimitIoc
@@ -1301,7 +1309,11 @@ impl PreparedOrder {
                         || self.production_bond_nominal.is_some())
             };
             anyhow::ensure!(
-                self.release_submission.is_none()
+                (self.release_submission.is_none()
+                    || production_trigger
+                        && self.direct_submission.is_none()
+                        && self.list_submission.is_none()
+                        && self.bracket_submission.is_none())
                     && (self.list_submission.is_none()
                         || (self.reduction.is_none()
                             && self.instruction == OrderInstruction::LimitDay))
@@ -1541,6 +1553,20 @@ impl PreparedOrder {
 
     pub(crate) fn direct_submission(&self) -> Option<OrderSubmitted> {
         self.direct_submission.as_deref().copied()
+    }
+
+    pub(crate) fn contract_submission(&self) -> Option<OrderSubmitted> {
+        self.direct_submission().or_else(|| {
+            let trigger = self.derivative_release.as_ref()?;
+
+            if self.reduction.is_some()
+                || !self.is_derivative_release()
+                || trigger.verify(self).is_err()
+            {
+                return None;
+            }
+            self.release_submission()
+        })
     }
 
     pub(crate) fn list_submission(&self) -> Option<(OrderListId, OrderSubmitted)> {

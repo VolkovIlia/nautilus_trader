@@ -145,6 +145,7 @@ pub struct SandboxOrderClient {
     bonds: Option<BondReferences>,
     class_terms: Option<Arc<TermsBook>>,
     contract_cancellation: Option<ContractCancellation>,
+    pub(crate) contract_triggers: bool,
     pub(crate) contract_reductions: bool,
     contract_entry_limit: u32,
     risk: Option<crate::production_risk::ProductionAdmissionRisk>,
@@ -314,7 +315,7 @@ impl SubmissionRisk<'static> {
         free: Money,
     ) -> anyhow::Result<Self> {
         let event = order
-            .direct_submission()
+            .contract_submission()
             .context("missing native purchase event")?;
         anyhow::ensure!(
             quote.exchange_limit_orders
@@ -579,6 +580,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
+            contract_triggers: false,
             contract_reductions: false,
             contract_entry_limit: 1,
         })
@@ -607,6 +609,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
+            contract_triggers: false,
             contract_reductions: false,
             contract_entry_limit: 1,
         })
@@ -646,6 +649,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
+            contract_triggers: false,
             contract_reductions: false,
             contract_entry_limit: 1,
         })
@@ -3328,6 +3332,14 @@ impl SandboxOrderClient {
         anyhow::ensure!(
             self.environment() == Environment::Production
                 && enabled
+                && self.contract_triggers == order.release_submission().is_some()
+                && (!self.contract_triggers
+                    || self.journal.requests().is_empty()
+                        && order
+                            .derivative_release
+                            .as_ref()
+                            .is_some_and(|trigger| command
+                                .is_some_and(|(start, _)| start == trigger.release.ts_init)))
                 && command.is_some_and(|(start, _)| start <= priced.quote_at)
                 && self.require_exchange_session
                 && self.class_terms.is_some()
@@ -7828,9 +7840,47 @@ pub(crate) mod tests {
         (item, terms, journal)
     }
 
+    pub(crate) fn released_purchase(native: &OrderAny, at: UnixNanos) -> OrderAny {
+        use nautilus_model::{
+            enums::TriggerType,
+            events::{OrderEventAny, OrderReleased},
+            orders::{Order, OrderTestBuilder},
+        };
+        let trigger = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(native.instrument_id())
+            .client_order_id(native.client_order_id())
+            .side(OrderSide::Buy)
+            .quantity(native.quantity())
+            .price(native.price().unwrap())
+            .trigger_price(native.price().unwrap())
+            .time_in_force(native.time_in_force())
+            .emulation_trigger(TriggerType::BidAsk)
+            .ts_init(1.into())
+            .build();
+        let mut leg = native.init_event().clone();
+        leg.trigger_instrument_id = Some(native.instrument_id());
+        let release = OrderReleased::new(
+            native.trader_id(),
+            native.strategy_id(),
+            native.instrument_id(),
+            native.client_order_id(),
+            native.price().unwrap(),
+            UUID4::new(),
+            at,
+            at,
+        );
+        OrderAny::from_events(vec![
+            OrderEventAny::Initialized(trigger.init_event().clone()),
+            OrderEventAny::Initialized(leg),
+            OrderEventAny::Released(release),
+        ])
+        .unwrap()
+    }
+
     #[rstest::rstest]
     #[tokio::test]
     async fn production_derivative_admission_precedes_publication(
+        #[values(false, true)] triggered: bool,
         #[values(false, true)] future: bool,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
@@ -7864,7 +7914,12 @@ pub(crate) mod tests {
             .price(Price::from("1.25"))
             .ts_init(at)
             .build();
-        let cmd = SubmitOrder::from_order(
+        let native = if triggered {
+            released_purchase(&native, at)
+        } else {
+            native
+        };
+        let mut cmd = SubmitOrder::from_order(
             &native,
             native.trader_id(),
             Some(client),
@@ -7873,10 +7928,39 @@ pub(crate) mod tests {
             at,
         );
         let mut cache = Cache::default();
-        cache.add_order(native, None, Some(client), false).unwrap();
-        journal
-            .retain_admission(&cache, client, &cmd, &item)
+        cache
+            .add_order(native.clone(), None, Some(client), false)
             .unwrap();
+        let trigger = if triggered {
+            cmd.order_init = crate::orders::DerivativeRelease::capture(&native)
+                .unwrap()
+                .limit;
+            journal
+                .admission_writer()
+                .retain_release(&cache, client, &cmd, &item)
+                .unwrap();
+            crate::orders::resolve_local_release(
+                &mut cmd,
+                &native,
+                &cache,
+                client,
+                Environment::Production,
+            )
+            .unwrap();
+            let mut changed = cmd.clone();
+            changed.ts_init = 1.into();
+            assert!(
+                journal
+                    .check_contract_command(client, &changed, &item)
+                    .is_err()
+            );
+            Some(crate::orders::DerivativeRelease::capture(&native).unwrap())
+        } else {
+            journal
+                .retain_admission(&cache, client, &cmd, &item)
+                .unwrap();
+            None
+        };
         let opening = journal.rest_spot_baseline().unwrap().clone();
         drop(journal);
         let mut owner = SandboxOrderClient::reopen_production(
@@ -7907,7 +7991,10 @@ pub(crate) mod tests {
             order,
             PreparedOrder::from_command("account", &cmd, &item, &terms, at, age).unwrap()
         );
-        let event = order.initial_submission_event(&cmd, account, None, at);
+        let cause = trigger.as_ref().map(|t| t.release.event_id);
+        order.derivative_release = trigger;
+        let event = order.initial_submission_event(&cmd, account, cause, at);
+        owner.contract_triggers = triggered;
         let (mut profile, _, _) = setup();
         profile.strategy_id = cmd.strategy_id;
         let seconds = at.as_u64() / 1_000_000_000;
@@ -7968,13 +8055,20 @@ pub(crate) mod tests {
             DerivativeMode::Ioc
         };
 
+        let timing = if triggered {
+            "changed_release_time"
+        } else {
+            "stale"
+        };
+
         for change in [
-            "profile", "cancel", "clock", "event", "session", "missing", "stale",
+            "policy", "profile", "cancel", "clock", "event", "session", "missing", timing,
         ] {
             let mut profile = risk.clone();
             let mut submitted = order.clone();
             let mut estimate = quote;
             let mut command = Some((at, age));
+            owner.contract_triggers = triggered != (change == "policy");
             owner.derivative_mode = mode;
             owner.require_exchange_session = true;
 
@@ -7986,7 +8080,8 @@ pub(crate) mod tests {
                     submitted.initial_submission_event(&cmd, account, None, at);
                 }
                 "session" => owner.require_exchange_session = false,
-                "missing" => {}
+                "policy" | "missing" => {}
+                "changed_release_time" => command = Some(((at.as_u64() - 1).into(), age)),
                 "stale" => {
                     let start = UnixNanos::from(at.as_u64() - age - 1);
                     estimate.observed_at = start;
@@ -8023,6 +8118,17 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
         owner.derivative_risk = Some(risk.clone());
+        let SubmissionRisk::PricedContract(priced) = price(quote).unwrap() else {
+            panic!("expected priced purchase");
+        };
+        let expired = UnixNanos::from(at.as_u64() + age + 1);
+        let stale = owner
+            .recheck_priced_contract(*priced, &order, Some((at, age)), expired, age)
+            .unwrap_err();
+        assert!(matches!(
+            stale.downcast_ref::<AdmissionDenied>(),
+            Some(AdmissionDenied::Stale)
+        ));
         let slot = owner
             .reserve_dispatch(&order, age, None, Some((at, age)))
             .await
@@ -8048,7 +8154,7 @@ pub(crate) mod tests {
         assert!(journal.check_contract_command(client, &cmd, &item).is_err());
         assert_eq!(journal.pending(), vec![cmd.command_id]);
         assert_eq!(
-            journal.order(cmd.command_id).unwrap().direct_submission(),
+            journal.order(cmd.command_id).unwrap().contract_submission(),
             Some(event)
         );
         assert!(journal.local_contracts().active());

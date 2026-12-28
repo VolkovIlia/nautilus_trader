@@ -6476,7 +6476,15 @@ pub(crate) fn check_cancellation_policy(
     assert!(policy.with_derivative_long_only(&profile).is_err());
     assert!(observer.with_derivative_long_only(&invalid).is_err());
     assert!(observer.with_derivative_long_only("{}").is_err());
+    let trigger = observer.with_derivative_trigger_purchase(&profile).unwrap();
+    assert!(trigger.with_derivative_purchase(&profile).is_err());
+    assert!(observer.with_derivative_trigger_purchase(&invalid).is_err());
     let purchase = observer.with_derivative_purchase(&profile).unwrap();
+    assert_eq!(
+        trigger.authorized_strategy_id(),
+        purchase.authorized_strategy_id()
+    );
+    assert!(purchase.with_derivative_trigger_purchase(&profile).is_err());
     assert_eq!(
         purchase.authorized_strategy_id(),
         Some(risk.profile.strategy_id)
@@ -6774,6 +6782,7 @@ impl PyTBankProductionExecutionClientConfig {
         match &self.contract_policy {
             Some((
                 ContractPolicy::OpeningPurchase
+                | ContractPolicy::TriggerPurchase
                 | ContractPolicy::LongOnly
                 | ContractPolicy::Cycles(_)
                 | ContractPolicy::DayGroup(_),
@@ -7231,6 +7240,13 @@ impl PyTBankProductionExecutionClientConfig {
     /// reduce this strategy's settled long position using IOC.
     fn with_derivative_cycles(&self, risk_profile_json: &str, max_entries: u32) -> PyResult<Self> {
         self.with_contract_policy(ContractPolicy::Cycles(max_entries), risk_profile_json)
+    }
+
+    /// Permit one standalone DAY or IOC purchase of the anchor future or option
+    /// released by `OrderEmulator`. Direct orders are disabled. The original journal
+    /// allows recovery and DAY cancellation after submission.
+    fn with_derivative_trigger_purchase(&self, risk_profile_json: &str) -> PyResult<Self> {
+        self.with_contract_policy(ContractPolicy::TriggerPurchase, risk_profile_json)
     }
 
     /// Permit one opening DAY or IOC limit purchase of the anchor future or option.
