@@ -231,6 +231,36 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case("1970-01-01T00:00:00.000000900Z", 900)]
+    #[case("1970-01-01T00:00:00.000001100Z", 1000)]
+    fn option_chain_quote_window_uses_earlier_cutoff(#[case] last: &str, #[case] end: u64) {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        nautilus_common::live::runner::set_data_event_sender(sender);
+        let mut row = option_listing();
+        row["lastTradeDate"] = json!(last);
+        let rows = [(InstrumentFamily::Option, row)];
+        let universe = TBankInstrumentUniverse::from_listings(&rows, 100.into()).unwrap();
+        let id = universe.id_by_uid("option").unwrap();
+        let transport = TBankClient::new(Environment::Sandbox, "fixture".into(), 1).unwrap();
+        let client = RussianHistoryDataClient::new(
+            ClientId::from("TBANK"),
+            Provider::TBank(transport.clone()),
+            vec![],
+            Some(TBankInstrumentProvider::new(transport, universe)),
+        )
+        .unwrap();
+        assert_eq!(
+            client.option_chain_quote_window(id).unwrap(),
+            Some(1.into()..end.into())
+        );
+        assert!(
+            client
+                .option_chain_quote_window(InstrumentId::from("UNKNOWN-SPBOPT.MOEX"))
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
     fn chain_reference_uses_only_the_selected_board_after_restore() {
         let mut alias = listing();
         alias["classCode"] = json!("SPEQ");

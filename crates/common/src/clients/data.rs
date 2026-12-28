@@ -15,8 +15,10 @@
 
 //! Data client trait definition.
 
+use std::ops::Range;
+
 use async_trait::async_trait;
-use nautilus_core::DurationNanos;
+use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_model::{
     data::BarType,
     identifiers::{ClientId, InstrumentId, Venue},
@@ -83,6 +85,19 @@ pub trait DataClient {
     /// By default, buffered quotes remain available until replaced.
     fn option_chain_quote_max_age(&self) -> Option<DurationNanos> {
         None
+    }
+
+    /// Optional exchange trading lifetime for a chain leg, with an exclusive end.
+    /// Clients that supply windows must cover every requested leg.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the required lifetime cannot be verified.
+    fn option_chain_quote_window(
+        &self,
+        _instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<Range<UnixNanos>>> {
+        Ok(None)
     }
 
     /// Whether dynamic option chains require an adapter-supplied reference deadline.

@@ -12,6 +12,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     num::NonZeroU64,
+    ops::Range,
     rc::Rc,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -30,7 +31,7 @@ use nautilus_common::{
     providers::{InstrumentProvider, InstrumentStore},
 };
 use nautilus_core::{
-    DurationNanos, Params, string::secret::SecretString, time::get_atomic_clock_realtime,
+    DurationNanos, Params, UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime,
 };
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
@@ -835,6 +836,25 @@ impl DataClient for RussianHistoryDataClient {
         };
         Some(nautilus_common::greeks::option_chain_max_age(
             client.max_book_age_ns,
+        ))
+    }
+
+    fn option_chain_quote_window(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<Range<UnixNanos>>> {
+        if !matches!(&self.provider, Provider::TBank(_)) {
+            return Ok(None);
+        }
+        let window = self
+            .instruments
+            .as_ref()
+            .context("option chain requires an online instrument provider")?
+            .universe()
+            .derivative_trading_window(instrument_id)?
+            .context("missing option trading window")?;
+        Ok(Some(
+            window.first_trade..window.last_trade.min(window.expiry),
         ))
     }
 

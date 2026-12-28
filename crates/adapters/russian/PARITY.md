@@ -222,7 +222,18 @@ The age limit is inclusive and the trading cutoff is exclusive. A fresh
 option quote cannot extend an expired underlying reference. A missing,
 expired or future-dated refresh keeps publication paused until a valid
 response arrives. The polling interval does not change either age limit.
-Fixed strike subscriptions do not poll. The adapter does not publish Greeks.
+Fixed strikes require no underlying trades or reference polling.
+Live T-Bank subscriptions require a verified trading window for each
+requested leg. For fixed strikes in replay, supply the provider's
+`option_chain_trade_sources` entries for every requested leg. If any
+selected leg is mapped, a partial mapping rejects the subscription.
+The engine checks each premium against its price grid, positive sizes,
+clock order and age at receipt and publication. A quote must originate
+at or after activation. It leaves the slice at the earlier of the last
+trading time and expiry, including during a quiet market. Resubscribe
+after refreshing a windowed catalog to include new listings.
+
+The adapter does not publish Greeks.
 The manager subscribes to quotes and trading status for selected strikes.
 For the optional local delta model see below. When the initial T-Bank
 request times out or returns no usable price, the owner keeps polling

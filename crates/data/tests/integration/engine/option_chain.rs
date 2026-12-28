@@ -4586,6 +4586,52 @@ fn test_option_chain_quote_age_at_publication(
 }
 
 #[rstest]
+fn test_option_chain_client_window_expires_buffered_quote(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let start = 1_700_000_000_000_000_000_u64;
+    clock.borrow().set_time(start.into());
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let series = make_series_id();
+    let client_id = ClientId::from("WINDOW");
+    let mut client = MockDataClient::new_with_recorder(
+        Rc::clone(&fixture.clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        client_id,
+        Some(series.venue),
+        None,
+    );
+    client.option_chain_greeks = false;
+    client.option_quote_window = Some(start.into()..(start + 3_000_000_000).into());
+    let adapter =
+        DataClientAdapter::new(client_id, Some(series.venue), true, true, Box::new(client));
+    fixture.engine.borrow_mut().register_client(adapter, None);
+    let actor_id = fixture.actors[0];
+    get_actor_unchecked::<OptionChainActor>(&actor_id)
+        .subscribe_option_chain(
+            series,
+            StrikeRange::Fixed(vec![Price::from("50000.000")]),
+            Some(1_000),
+            Some(client_id),
+            None,
+        )
+        .unwrap();
+    let id = make_btc_option("50000.000", OptionKind::Call).id();
+    fixture
+        .engine
+        .borrow_mut()
+        .process_data(Data::Quote(make_quote(id, "101", "103", start)));
+    advance_clock_and_dispatch(&fixture.clock, 2_000_000_000);
+    advance_clock_and_dispatch(&fixture.clock, 1_000_000_000);
+    let mut actor = get_actor_unchecked::<OptionChainActor>(&actor_id);
+    assert_eq!(actor.slices.len(), 1);
+    assert_eq!(actor.slices[0].ts_init.as_u64(), start + 2_000_000_000);
+    actor.unsubscribe_option_chain(series, Some(client_id));
+    fixture.dispose();
+}
+
+#[rstest]
 fn test_option_chain_timer_slice_timestamps(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,

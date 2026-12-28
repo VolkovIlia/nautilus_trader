@@ -13,9 +13,11 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::collections::HashMap;
+
 use indexmap::IndexMap;
 use nautilus_core::correctness::check_valid_string_utf8;
-use nautilus_model::enums::GreeksConvention;
+use nautilus_model::enums::{GreeksConvention, OptionKind};
 
 use super::{
     AHashSet, ClientId, DataEngine, DataResponse, DataResponseEnvelope, Debug, DeferredCommand,
@@ -27,7 +29,9 @@ use super::{
     UnsubscribeOptionGreeks, VecDeque, Venue, WeakCell, mem, msgbus, publish_external_data_command,
     switchboard,
 };
-use crate::option_chains::{local_delta::LocalDelta, trade_reference::TradeReference};
+use crate::option_chains::{
+    local_delta::LocalDelta, manager::QuoteLimits, trade_reference::TradeReference,
+};
 
 const OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT: DurationNanos = DurationNanos::from_secs(30);
 const OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT_TIMER: &str = "option-chain-reference-price-timeout";
@@ -151,6 +155,15 @@ impl DataEngine {
         if self
             .option_chain_instruments_expired
             .contains(&instrument.id())
+        {
+            return;
+        }
+
+        // A late listing has no verified cutoff in an already running replay.
+        if self
+            .config
+            .option_chain_trade_sources
+            .contains_key(&instrument.id())
         {
             return;
         }
@@ -740,6 +753,86 @@ impl DataEngine {
         self.maintain_option_chain_reference_price_timeout();
     }
 
+    // Fixed strikes have no reference trade to enforce their individual cutoffs.
+    fn option_chain_quote_limits(
+        &mut self,
+        cmd: &SubscribeOptionChain,
+        instruments: &HashMap<InstrumentId, (Price, OptionKind)>,
+    ) -> anyhow::Result<QuoteLimits> {
+        let series = cmd.series_id;
+        let mut limits = QuoteLimits::default();
+        let fixed = match &cmd.strike_range {
+            StrikeRange::Fixed(strikes) => Some(strikes),
+            _ => None,
+        };
+        let selected = instruments
+            .iter()
+            .filter(|(_, (strike, _))| fixed.is_none_or(|strikes| strikes.contains(strike)))
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        let mut cutoffs = HashMap::new();
+
+        if fixed.is_some() && !self.config.option_chain_trade_sources.is_empty() {
+            for id in &selected {
+                if let Some((_, end)) = self.config.option_chain_trade_sources.get(id) {
+                    cutoffs.insert(*id, UnixNanos::from(*end));
+                }
+            }
+
+            if !cutoffs.is_empty() {
+                anyhow::ensure!(
+                    cutoffs.len() == selected.len(),
+                    "incomplete fixed option mapping"
+                );
+                limits.max_age = Some(nautilus_common::greeks::option_chain_max_age(
+                    self.config.option_chain_max_age_ns,
+                ));
+            }
+        }
+        let cache = Rc::clone(&self.cache);
+        let cache = cache.borrow();
+        let client = self
+            .get_command_client(cmd.client_id.as_ref(), Some(&series.venue))
+            .map(|adapter| adapter.get_client().as_ref());
+
+        if let Some(age) = client.and_then(|c| c.option_chain_quote_max_age()) {
+            limits.max_age = Some(limits.max_age.map_or(age, |max| max.min(age)));
+        }
+
+        for &id in &selected {
+            let window = client
+                .map(|c| c.option_chain_quote_window(id))
+                .transpose()?
+                .flatten();
+            let cutoff = cutoffs.get(&id).copied();
+            if window.is_none() && cutoff.is_none() {
+                continue;
+            }
+            let leg = cache.try_instrument(&id)?;
+            let mut start = leg.activation_ns().unwrap_or_default();
+            let mut end = cutoff
+                .unwrap_or(series.expiration_ns)
+                .min(series.expiration_ns);
+
+            if let Some(window) = window {
+                start = start.max(window.start);
+                end = end.min(window.end);
+            }
+            anyhow::ensure!(
+                start < end && leg.price_increment().is_positive(),
+                "invalid option window or tick for {id}"
+            );
+            limits
+                .windows
+                .insert(id, (start..end, leg.price_increment()));
+        }
+        anyhow::ensure!(
+            limits.windows.is_empty() || limits.windows.len() == selected.len(),
+            "incomplete option quote windows"
+        );
+        Ok(limits)
+    }
+
     /// Creates and stores an `OptionChainManager` for the given subscription.
     fn create_option_chain_manager(
         &mut self,
@@ -789,6 +882,13 @@ impl DataEngine {
             })
             .expect("a free manager slot exists");
 
+        let limits = match self.option_chain_quote_limits(cmd, &instruments) {
+            Ok(limits) => limits,
+            Err(e) => {
+                log::error!("Invalid option quote limits for {series_id}: {e}");
+                return None;
+            }
+        };
         let manager_rc = {
             let client = self.get_command_client(cmd.client_id.as_ref(), Some(&series_id.venue));
             OptionChainManager::create_and_setup(
@@ -803,6 +903,7 @@ impl DataEngine {
                 deferred_cmd_queue,
                 slot,
                 local_delta,
+                limits,
             )
         };
 

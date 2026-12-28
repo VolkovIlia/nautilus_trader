@@ -62,6 +62,7 @@ pub(crate) struct MockDataClient {
     pub allow_implicit_default_routing: bool,
     pub require_reference_deadline: bool,
     pub option_chain_greeks: bool,
+    pub option_quote_window: Option<std::ops::Range<nautilus_core::UnixNanos>>,
     pub option_quote_age: Option<nautilus_core::DurationNanos>,
     fail_next_custom_subscribe: bool,
     fail_next_custom_unsubscribe: bool,
@@ -108,6 +109,7 @@ impl MockDataClient {
             allow_implicit_default_routing: true,
             require_reference_deadline: false,
             option_chain_greeks: true,
+            option_quote_window: None,
             option_quote_age: None,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
@@ -139,6 +141,7 @@ impl MockDataClient {
             allow_implicit_default_routing: true,
             require_reference_deadline: false,
             option_chain_greeks: true,
+            option_quote_window: None,
             option_quote_age: None,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
@@ -214,6 +217,13 @@ impl MockDataClient {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for MockDataClient {
+    fn option_chain_quote_window(
+        &self,
+        _id: InstrumentId,
+    ) -> anyhow::Result<Option<std::ops::Range<nautilus_core::UnixNanos>>> {
+        Ok(self.option_quote_window.clone())
+    }
+
     fn option_chain_quote_max_age(&self) -> Option<nautilus_core::DurationNanos> {
         self.option_quote_age
     }

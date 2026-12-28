@@ -5482,6 +5482,89 @@ def _assert_timed_option_changes(
 
 
 @pytest.mark.parametrize("interval", [None, 1000])
+def test_fixed_option_chain_checks_quote_window_without_spot_trades(interval: int | None) -> None:
+    """
+    Expire buffered premiums at the trading cutoff even without a new trade.
+    """
+    option = _premium_option_listing() | {
+        "uid": "option",
+        "firstTradeDate": "1970-01-01T00:00:02Z",
+        "minPriceIncrement": {"nano": 50_000_000},
+        "positionUid": "option-position",
+        "basicAssetPositionUid": SHARE["positionUid"],
+        "lastTradeDate": "1970-01-01T00:00:10Z",
+    }
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["share", SHARE], ["option", option]]),
+        100,
+    )
+    spot, leg = (
+        provider.load_reference(
+            provider.id_by_uid(row["uid"]),
+            json.dumps({"instrument": row}),
+            101,
+        )
+        for row in [SHARE, option]
+    )
+    sources = provider.option_chain_trade_sources([leg.id])
+
+    second = 1_000_000_000
+
+    config = DataEngineConfig(
+        option_chain_trade_sources=sources,
+        option_chain_max_age_ns=2 * second,
+    )
+
+    series = OptionSeriesId("MOEX", "SBER", "RUB", leg.expiration_ns)
+    seen: list[tuple[int, int]] = []
+    strike = Price.from_str("270")
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_option_chain(series, StrikeRange.fixed([strike]), interval)
+
+        def on_option_chain(self, chain: OptionChainSlice) -> None:
+            data = chain.get_put(strike)
+            assert data is not None
+            seen.append((chain.ts_init, data.quote.ts_event))
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, data_engine=config))
+    try:
+        engine.add_venue(
+            venue=spot.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(spot)
+        engine.add_instrument(leg)
+        engine.add_strategy(Reader(StrategyConfig()))
+        size = Quantity.from_int(1)
+        engine.add_data(
+            [
+                QuoteTick(
+                    leg.id,
+                    Price.from_str("1.03" if event == 7 else "1.00"),
+                    Price.from_str("1.05"),
+                    size,
+                    size,
+                    event * second,
+                    received * second,
+                )
+                for event, received in [(1, 1), (2, 2), (3, 6), (7, 7), (8, 8), (9, 10), (12, 12)]
+            ],
+        )
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert {event for _, event in seen} == {2 * second, 8 * second}
+    assert all(at < 10 * second and at - event <= 2 * second for at, event in seen)
+
+
+@pytest.mark.parametrize("interval", [None, 1000])
 @pytest.mark.parametrize(
     "mode",
     ["match", "outside", "missing_rate", "missing_source", "adjusted", "at_limit", "past_limit"],

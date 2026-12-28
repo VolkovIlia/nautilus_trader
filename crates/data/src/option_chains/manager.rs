@@ -18,7 +18,7 @@
 //! Each [`OptionChainManager`] instance is self-contained: it owns its aggregator,
 //! msgbus handlers, and timer for one subscription to an option series.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 
 use ahash::AHashSet;
 use nautilus_common::{
@@ -55,6 +55,38 @@ use crate::{
     engine::{DeferredCommand, DeferredCommandQueue},
 };
 
+#[derive(Debug, Default)]
+pub(crate) struct QuoteLimits {
+    pub max_age: Option<DurationNanos>,
+    pub windows: HashMap<InstrumentId, (Range<UnixNanos>, Price)>,
+}
+
+impl QuoteLimits {
+    fn enabled(&self) -> bool {
+        self.max_age.is_some() || !self.windows.is_empty()
+    }
+
+    fn accepts(&self, quote: &QuoteTick, now: UnixNanos) -> bool {
+        if quote.ts_event > quote.ts_init
+            || quote.ts_init > now
+            || self
+                .max_age
+                .is_some_and(|age| now.saturating_duration_since(quote.ts_event) > age)
+        {
+            return false;
+        }
+        self.windows.is_empty()
+            || self
+                .windows
+                .get(&quote.instrument_id)
+                .is_some_and(|(window, tick)| {
+                    window.contains(&quote.ts_event)
+                        && window.contains(&now)
+                        && nautilus_common::greeks::valid_option_trade_quote(quote, *tick)
+                })
+    }
+}
+
 /// Manages one option series subscription.
 ///
 /// A subscription that needs an ATM price can defer strike selection until the
@@ -83,7 +115,7 @@ pub struct OptionChainManager {
     client_id: Option<ClientId>,
     local_delta: Option<LocalDelta>,
     subscribe_greeks: bool,
-    quote_max_age: Option<DurationNanos>,
+    quote_limits: QuoteLimits,
     params: Option<Params>,
     greeks_feed_params: Option<Params>,
     greeks_convention: GreeksConvention,
@@ -110,6 +142,7 @@ impl OptionChainManager {
         deferred_cmd_queue: DeferredCommandQueue,
         slot: usize,
         local_delta: Option<LocalDelta>,
+        quote_limits: QuoteLimits,
     ) -> Rc<RefCell<Self>> {
         let owner_id = cmd.owner_id();
         let client_id = client.as_ref().map(|client| client.client_id);
@@ -155,9 +188,7 @@ impl OptionChainManager {
             deferred_cmd_queue,
             clock: Rc::clone(clock),
             client_id,
-            quote_max_age: client
-                .as_ref()
-                .and_then(|c| c.get_client().option_chain_quote_max_age()),
+            quote_limits,
             subscribe_greeks: local_delta.is_none()
                 && client
                     .as_ref()
@@ -600,14 +631,11 @@ impl OptionChainManager {
     }
 
     fn accepts_quote(&self, quote: &QuoteTick, now: UnixNanos) -> bool {
-        self.quote_max_age.is_none_or(|limit| {
-            quote.ts_event <= quote.ts_init
-                && quote.ts_init <= now
-                && now.saturating_duration_since(quote.ts_event) <= limit
-        }) && self
-            .trade_reference
-            .as_ref()
-            .is_none_or(|(source, _)| source.accepts_quote(quote, now))
+        (!self.quote_limits.enabled() || self.quote_limits.accepts(quote, now))
+            && self
+                .trade_reference
+                .as_ref()
+                .is_none_or(|(source, _)| source.accepts_quote(quote, now))
     }
 
     /// Routes an incoming quote tick to the aggregator, then bootstraps if ready.
@@ -625,7 +653,7 @@ impl OptionChainManager {
             return;
         }
 
-        if (self.quote_max_age.is_some() || self.trade_reference.is_some())
+        if (self.quote_limits.enabled() || self.trade_reference.is_some())
             && !self.accepts_quote(quote, self.clock.borrow().timestamp_ns())
         {
             self.aggregator.invalidate_quote(quote.instrument_id);
@@ -703,9 +731,18 @@ impl OptionChainManager {
         client: Option<&mut DataClientAdapter>,
         _clock: &Rc<RefCell<dyn Clock>>,
     ) -> bool {
-        // Trade replay is restricted to the catalog verified at subscription.
+        // Windowed and trade-referenced chains require a verified catalog at subscription.
         if self.local_delta.is_some()
             || self.trade_reference.is_some()
+            || !self.quote_limits.windows.is_empty()
+            || client.as_ref().is_some_and(|adapter| {
+                !matches!(
+                    adapter
+                        .get_client()
+                        .option_chain_quote_window(instrument_id),
+                    Ok(None)
+                )
+            })
             || !self.aggregator.add_instrument(instrument_id, strike, kind)
         {
             return false;
@@ -908,7 +945,7 @@ impl OptionChainManager {
             .aggregator
             .build_snapshot(ts_init, self.local_delta.is_none());
 
-        if self.quote_max_age.is_some() || self.trade_reference.is_some() {
+        if self.quote_limits.enabled() || self.trade_reference.is_some() {
             // A timer or a different leg can publish after a buffered quote ages out.
             for legs in [&mut slice.calls, &mut slice.puts] {
                 legs.retain(|_, data| self.accepts_quote(&data.quote, ts_init));
@@ -1032,7 +1069,7 @@ mod tests {
             client_id: Some(ClientId::from("DERIBIT")),
             local_delta: None,
             subscribe_greeks: true,
-            quote_max_age: None,
+            quote_limits: QuoteLimits::default(),
             params: None,
             greeks_feed_params: None,
             greeks_convention: GreeksConvention::BlackScholes,
@@ -1119,7 +1156,7 @@ mod tests {
             client_id: Some(ClientId::from("DERIBIT")),
             local_delta: None,
             subscribe_greeks: true,
-            quote_max_age: None,
+            quote_limits: QuoteLimits::default(),
             params: None,
             greeks_feed_params: None,
             greeks_convention: GreeksConvention::BlackScholes,
@@ -1438,7 +1475,7 @@ mod tests {
             client_id: Some(ClientId::from("DERIBIT")),
             local_delta: None,
             subscribe_greeks: true,
-            quote_max_age: None,
+            quote_limits: QuoteLimits::default(),
             params: None,
             greeks_feed_params: None,
             greeks_convention: GreeksConvention::BlackScholes,
