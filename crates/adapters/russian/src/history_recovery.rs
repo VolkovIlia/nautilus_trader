@@ -1532,6 +1532,91 @@ pub(crate) fn replay(
     )
 }
 
+/// Reconciled production cash and signed native units immediately before a Moscow day.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProductionCashOpening {
+    pub day_start_secs: u64,
+    pub cash_rub_nanos: i128,
+    pub holdings: HashMap<InstrumentId, i64>,
+}
+
+impl ProductionCashOpening {
+    /// A cash balance alone establishes equity only without carried securities.
+    #[must_use]
+    pub fn equity_rub_nanos(&self) -> Option<i128> {
+        self.holdings.is_empty().then_some(self.cash_rub_nanos)
+    }
+}
+
+// The caller must reconcile the full history against this same inventory before
+// publishing the prefix. Replay also checks that fees and trades stay together.
+pub(crate) fn cash_opening(
+    opened_at: UnixNanos,
+    cut: UnixNanos,
+    operations: &[Value],
+    inventory: &AccountObservation,
+    instruments: &[VerifiedInstrument],
+) -> anyhow::Result<ProductionCashOpening> {
+    let seconds = cut.as_u64() / 1_000_000_000;
+    let day_start_secs = seconds
+        .checked_sub((seconds + 3 * 3600) % 86_400)
+        .context("Moscow day before Unix epoch")?;
+    let midnight = UnixNanos::from(day_start_secs * 1_000_000_000);
+    anyhow::ensure!(
+        opened_at < midnight,
+        "account did not exist before Moscow midnight"
+    );
+
+    for window in [inventory.positions_window, inventory.portfolio_window] {
+        anyhow::ensure!(
+            cut <= window.started_at
+                && window.started_at <= window.received_at
+                && window.received_at.as_u64() / 1_000_000_000 < day_start_secs + 86_400,
+            "cash history observation crosses Moscow midnight"
+        );
+    }
+    let mut prefix = Vec::new();
+
+    for raw in operations {
+        let operation = Operation::deserialize(raw)?;
+        let prior = try_datetime_to_unix_nanos(operation.date)? < midnight;
+
+        if let Some(rows) = operation.trades_info {
+            for trade in rows.trades {
+                anyhow::ensure!(
+                    (try_datetime_to_unix_nanos(trade.date)? < midnight) == prior,
+                    "historical trade and operation straddle Moscow midnight"
+                );
+            }
+        }
+
+        if prior {
+            prefix.push(raw.clone());
+        }
+    }
+    let opening = spot_ledger(
+        &inventory.account,
+        opened_at,
+        (midnight.as_u64() - 1).into(),
+        prefix,
+        instruments,
+        ReplayScope::Production,
+    )?;
+    let holdings = opening
+        .positions
+        .into_iter()
+        .map(|(id, units)| {
+            let units = i64::try_from(units).context("invalid opening units")?;
+            Ok((id, units))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(ProductionCashOpening {
+        day_start_secs,
+        cash_rub_nanos: opening.cash_nanos,
+        holdings,
+    })
+}
+
 pub(crate) fn replay_production(
     account: &str,
     opened_at: UnixNanos,
@@ -6435,6 +6520,52 @@ pub(crate) mod tests {
             }),
         ];
         (start, end, verified, inventory, operations)
+    }
+
+    #[rstest::rstest]
+    fn production_cash_opening_excludes_midnight_and_preserves_carried_units() {
+        let (start, end, verified, inventory, mut rows) = spot_fixture();
+        let instruments = [verified];
+        let read =
+            |rows: &[Value]| cash_opening(start, end, rows, &inventory, &instruments).unwrap();
+        let opening = read(&rows);
+        assert_eq!(opening.day_start_secs, end.as_u64() / 1_000_000_000 - 10800);
+        assert_eq!(opening.cash_rub_nanos, 897_000_000_000);
+        assert_eq!(
+            opening.holdings,
+            HashMap::from([(InstrumentId::from("SBER.MOEX"), 10)])
+        );
+        assert_eq!(opening.equity_rub_nanos(), None);
+        let midnight = json!("2026-01-02T21:00:00Z");
+        rows[1]["date"] = midnight.clone();
+        rows[1]["tradesInfo"]["trades"][0]["date"] = midnight.clone();
+        rows[2]["date"] = midnight.clone();
+        rows[0]["date"] = json!("2026-01-02T20:59:59.999999999Z");
+        let flat = read(&rows);
+        assert!(flat.holdings.is_empty());
+        assert_eq!(flat.equity_rub_nanos(), Some(1_000_000_000_000));
+        rows[0]["date"] = midnight;
+        rows.reverse();
+        assert_eq!(read(&rows).equity_rub_nanos(), Some(0));
+    }
+
+    #[rstest::rstest]
+    fn production_cash_opening_rejects_split_evidence_and_incomplete_day() {
+        let (start, end, verified, mut inventory, rows) = spot_fixture();
+        let instruments = [verified];
+        let midnight = json!("2026-01-02T21:00:00Z");
+
+        for index in [1, 2] {
+            let mut split = rows.clone();
+            split[index]["date"] = midnight.clone();
+            assert!(cash_opening(start, end, &split, &inventory, &instruments).is_err());
+        }
+        let mut split = rows.clone();
+        split[1]["tradesInfo"]["trades"][0]["date"] = midnight;
+        assert!(cash_opening(start, end, &split, &inventory, &instruments).is_err());
+        assert!(cash_opening(end, end, &rows, &inventory, &instruments).is_err());
+        inventory.portfolio_window.received_at = (end.as_u64() + 21 * 3600 * 1_000_000_000).into();
+        assert!(cash_opening(start, end, &rows, &inventory, &instruments).is_err());
     }
 
     #[rstest::rstest]

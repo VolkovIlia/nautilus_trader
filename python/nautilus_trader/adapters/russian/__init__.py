@@ -40,6 +40,7 @@ __all__ = [
     "TBankBrokerReportCoverage",
     "TBankCandleHistory",
     "TBankCashHistoryAudit",
+    "TBankCashOpening",
     "TBankCashOrderPrice",
     "TBankCashTransferPosting",
     "TBankDailyCashEquity",

@@ -8495,6 +8495,31 @@ checks all buy estimates against the exact retained request IDs. It excludes
 only the predecessor of the order being replaced and never credits projected
 sale proceeds. Margin and post-fill price guarantees remain outside this check.
 
+To recover the opening cash and signed units for the current Moscow day,
+call `TBankInstrumentUniverse::audit_production_cash_day` in Rust or use
+the same verified provider in Python.
+
+```python
+audit, opening = await history_client.audit_production_cash_day(provider, broker_account)
+day_start_secs = opening.day_start_secs
+cash_rub_nanos = opening.cash_rub_nanos
+units_by_instrument = opening.holdings
+opening_equity = opening.equity_rub_nanos
+```
+
+The two reports share one set of broker operations. The client reconciles
+the complete history with current custody and replays the operations dated
+strictly before midnight. A transfer at midnight belongs to the new day.
+The opening requires an account that already existed before midnight.
+A trade split across the boundary or a fee separated from its trade by
+midnight prevents reconstruction. Use the ordinary history audit when
+only the current account is needed.
+
+For a flat opening, `equity_rub_nanos` returns the opening RUB balance.
+For carried securities it returns `None`. Obtain an independent valuation
+for that boundary before setting the risk profile. The report never
+authorizes trading or changes an existing profile.
+
 To inspect a reconciled production cash observation, use
 `ProductionCashHistoryAudit::daily_equity(&profile, fees_rub_nanos)`
 in Rust or `audit.daily_equity(risk_profile_json, fees_rub_nanos)` in

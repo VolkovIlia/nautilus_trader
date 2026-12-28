@@ -67,6 +67,69 @@ pub struct ProductionCashHistoryAudit {
     pub transfers: Vec<history_recovery::CashTransferPosting>,
 }
 
+pub(crate) struct CashHistoryCut {
+    after: ProductionCashAudit,
+    opened_at: UnixNanos,
+    cut: UnixNanos,
+    operations: Vec<Value>,
+    pub(crate) verified: Vec<VerifiedInstrument>,
+}
+
+impl CashHistoryCut {
+    pub(crate) fn opening(&self) -> anyhow::Result<history_recovery::ProductionCashOpening> {
+        history_recovery::cash_opening(
+            self.opened_at,
+            self.cut,
+            &self.operations,
+            &self.after.inventory,
+            &self.verified,
+        )
+    }
+
+    pub(crate) fn reconcile(
+        self,
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        history_recovery::ReconciledSpotHistory,
+        Vec<VerifiedInstrument>,
+    )> {
+        let Self {
+            after,
+            opened_at,
+            cut,
+            operations,
+            verified,
+        } = self;
+        let operations_count = operations.len();
+        let history = history_recovery::replay_production(
+            &after.inventory.account,
+            opened_at,
+            cut,
+            operations,
+            &after.inventory,
+            &verified,
+        )?;
+        let audit = ProductionCashHistoryAudit {
+            account: after,
+            operations: operations_count,
+            spot_executions: history.executions.len(),
+            trades: history
+                .executions
+                .iter()
+                .map(|execution| execution.trades.len())
+                .sum(),
+            bond_coupon_postings: history.bond_coupons.len(),
+            bond_coupons: history.bond_coupons.clone(),
+            dividends: history.dividends.clone(),
+            transfers: history
+                .transfers
+                .clone()
+                .context("missing production transfer history")?,
+        };
+        Ok((audit, history, verified))
+    }
+}
+
 /// A checked private-stream startup cut and the provenance of its portfolio snapshot.
 #[derive(Debug)]
 pub struct ProductionPrivateStreamAudit {
@@ -533,6 +596,19 @@ impl TBankClient {
         history_recovery::ReconciledSpotHistory,
         Vec<VerifiedInstrument>,
     )> {
+        self.production_cash_history_cut(account, manifests, book, max_age_ns, max_pages)
+            .await?
+            .reconcile()
+    }
+
+    pub(crate) async fn production_cash_history_cut(
+        &self,
+        account: &str,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<CashHistoryCut> {
         let verified = self.verify_cash_inventory(manifests, book, true).await?;
         let before = self
             .production_cash_cut(account, &verified, max_age_ns)
@@ -544,39 +620,25 @@ impl TBankClient {
         let cut = now();
         let operations =
             reconciliation::account_operations(self, account, opened_at, cut, max_pages).await?;
-        let operations_count = operations.len();
         let after = self
             .production_cash_cut(account, &verified, max_age_ns)
             .await?;
         before
             .inventory
             .verify_convergence(&after.inventory, now(), max_age_ns, max_age_ns)?;
-        let history = history_recovery::replay_production(
-            account,
+        anyhow::ensure!(
+            after.inventory.account == account
+                && after.access.account == account
+                && after.access.opened_at == Some(opened_at),
+            "production history account changed"
+        );
+        Ok(CashHistoryCut {
+            after,
             opened_at,
             cut,
             operations,
-            &after.inventory,
-            &verified,
-        )?;
-        let audit = ProductionCashHistoryAudit {
-            account: after,
-            operations: operations_count,
-            spot_executions: history.executions.len(),
-            trades: history
-                .executions
-                .iter()
-                .map(|execution| execution.trades.len())
-                .sum(),
-            bond_coupon_postings: history.bond_coupons.len(),
-            bond_coupons: history.bond_coupons.clone(),
-            dividends: history.dividends.clone(),
-            transfers: history
-                .transfers
-                .clone()
-                .context("missing production transfer history")?,
-        };
-        Ok((audit, history, verified))
+            verified,
+        })
     }
 
     /// Checks the selected funding limits and gets a production broker estimate for a limit order.

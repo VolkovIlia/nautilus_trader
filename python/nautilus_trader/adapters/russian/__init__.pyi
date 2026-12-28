@@ -30,6 +30,7 @@ __all__ = [
     "TBankBrokerReportCoverage",
     "TBankCandleHistory",
     "TBankCashHistoryAudit",
+    "TBankCashOpening",
     "TBankCashOrderPrice",
     "TBankCashTransferPosting",
     "TBankDailyCashEquity",
@@ -373,6 +374,17 @@ class TBankCashHistoryAudit:
     def daily_equity(self, risk_profile_json: str, fees_rub_nanos: int) -> TBankDailyCashEquity: ...
 
 @typing.final
+class TBankCashOpening:
+    @property
+    def day_start_secs(self) -> int: ...
+    @property
+    def cash_rub_nanos(self) -> int: ...
+    @property
+    def holdings(self) -> dict[model.InstrumentId, int]: ...
+    @property
+    def equity_rub_nanos(self) -> int | None: ...
+
+@typing.final
 class TBankCashOrderPrice:
     @property
     def lots(self) -> int: ...
@@ -600,6 +612,14 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[TBankCashHistoryAudit]: ...
+    def audit_production_cash_day(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        *,
+        max_age_ns: int = ...,
+        max_pages: int = 10,
+    ) -> typing.Awaitable[tuple[TBankCashHistoryAudit, TBankCashOpening]]: ...
     def futures_order_margin(
         self,
         provider: TBankInstrumentProvider,

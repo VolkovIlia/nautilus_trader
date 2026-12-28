@@ -2199,6 +2199,32 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Reconcile the current account and its opening cash and units before Moscow midnight.
+    #[pyo3(signature = (provider, account, *, max_age_ns=30_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankCashHistoryAudit, TBankCashOpening]]", imports = ("typing",)))]
+    fn audit_production_cash_day<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (audit, inner) = provider
+                .get()
+                .universe
+                .audit_production_cash_day(&client, &account, max_age_ns, max_pages)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok((
+                PyTBankCashHistoryAudit::from(audit),
+                PyTBankCashOpening { inner },
+            ))
+        })
+    }
+
     /// Estimate opening margin for a futures limit in exchange points and whole lots.
     /// Does not check wallet coverage, reserve funds or grant permission to trade.
     #[pyo3(signature = (provider, account, instrument_id, side, lots, price, *, max_age_ns=30_000_000_000))]
@@ -4996,6 +5022,41 @@ impl PyTBankBrokerReportCoverage {
     #[getter]
     fn matched_evidence_sha256(&self) -> &str {
         &self.inner.matched_evidence_sha256
+    }
+}
+
+/// Cash and signed units just before the audited Moscow day.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankCashOpening",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankCashOpening {
+    inner: crate::history_recovery::ProductionCashOpening,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankCashOpening {
+    #[getter]
+    fn day_start_secs(&self) -> u64 {
+        self.inner.day_start_secs
+    }
+
+    #[getter]
+    fn cash_rub_nanos(&self) -> i128 {
+        self.inner.cash_rub_nanos
+    }
+
+    #[getter]
+    fn holdings(&self) -> HashMap<InstrumentId, i64> {
+        self.inner.holdings.clone()
+    }
+
+    #[getter]
+    fn equity_rub_nanos(&self) -> Option<i128> {
+        self.inner.equity_rub_nanos()
     }
 }
 
@@ -8245,6 +8306,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankSandboxCommissionAudit>()?;
     m.add_class::<PyTBankBrokerReportCoverage>()?;
     m.add_class::<PyTBankCashHistoryAudit>()?;
+    m.add_class::<PyTBankCashOpening>()?;
     m.add_class::<PyTBankDailyCashEquity>()?;
     m.add_class::<PyTBankCashTransferPosting>()?;
     m.add_class::<PyTBankBondCouponPosting>()?;

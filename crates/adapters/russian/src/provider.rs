@@ -1959,8 +1959,33 @@ impl TBankInstrumentUniverse {
     ) -> anyhow::Result<ProductionCashHistoryAudit> {
         let (audit, _, _) = self
             .checked_cash_history(client, account, max_age_ns, max_pages)
-            .await?;
+            .await?
+            .reconcile()?;
         Ok(audit)
+    }
+
+    /// Reconcile the current portfolio and reconstruct cash and units before Moscow midnight.
+    /// Both results use the same broker operations and verified listings.
+    ///
+    /// # Errors
+    /// Returns an error if history is incomplete, the account opened today,
+    /// observations span midnight or a trade cannot be assigned to a single day.
+    pub async fn audit_production_cash_day(
+        &self,
+        client: &TBankClient,
+        account: &str,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        crate::history_recovery::ProductionCashOpening,
+    )> {
+        let cut = self
+            .checked_cash_history(client, account, max_age_ns, max_pages)
+            .await?;
+        let opening = cut.opening()?;
+        let (audit, _, _) = cut.reconcile()?;
+        Ok((audit, opening))
     }
 
     /// Compare production cash operations with saved report tasks for this inventory.
@@ -1978,7 +2003,8 @@ impl TBankInstrumentUniverse {
         crate::broker_report::validate_tasks(client.environment(), account, tasks)?;
         let (audit, history, verified) = self
             .checked_cash_history(client, account, max_age_ns, max_pages)
-            .await?;
+            .await?
+            .reconcile()?;
         let coverage = client
             .verify_broker_reports(tasks, &history, &verified)
             .await?;
@@ -1991,11 +2017,7 @@ impl TBankInstrumentUniverse {
         account: &str,
         max_age_ns: u64,
         max_pages: usize,
-    ) -> anyhow::Result<(
-        ProductionCashHistoryAudit,
-        crate::history_recovery::ReconciledSpotHistory,
-        Vec<VerifiedInstrument>,
-    )> {
+    ) -> anyhow::Result<crate::production_cash::CashHistoryCut> {
         anyhow::ensure!(
             client.environment() == Environment::Production,
             "production endpoint required"
@@ -2007,14 +2029,20 @@ impl TBankInstrumentUniverse {
         );
         self.check_position_scope()?;
         self.check_fx_environment(client)?;
-        let (audit, history, verified) = client
-            .production_cash_history(account, &self.manifests, &self.book, max_age_ns, max_pages)
+        let cut = client
+            .production_cash_history_cut(
+                account,
+                &self.manifests,
+                &self.book,
+                max_age_ns,
+                max_pages,
+            )
             .await?;
 
-        for listing in &verified {
+        for listing in &cut.verified {
             self.check_listing(listing)?;
         }
-        Ok((audit, history, verified))
+        Ok(cut)
     }
 
     /// Reverify every configured manifest against the selected broker environment.
