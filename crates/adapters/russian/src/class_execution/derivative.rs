@@ -559,6 +559,24 @@ impl ClassScope {
 }
 
 impl ClassExecutionClient {
+    pub(crate) fn with_contract_long_only(
+        mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.observes_production_derivative() && self.submission_disabled(),
+            "expected production contract observer"
+        );
+        let profile = risk.profile.clone();
+        self.owner()?
+            .try_lock()?
+            .enable_contract_long_only(risk, self.trader, &self.scope)?;
+        self.derivative_cancel_profile = Some(profile);
+        self.derivative_mode = DerivativeMode::DayAndIoc;
+        self.contract_reductions = true;
+        Ok(self)
+    }
+
     pub(crate) fn with_contract_purchase(
         mut self,
         risk: crate::production_risk::ProductionDerivativeRisk,

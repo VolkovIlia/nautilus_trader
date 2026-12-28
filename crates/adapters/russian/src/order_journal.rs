@@ -5377,6 +5377,46 @@ impl OrderJournal {
             )
     }
 
+    // A restart may resume one purchase followed by any number of settled
+    // reductions. Only a DAY entry can carry cancellation authority.
+    pub(crate) fn verify_long_only_history(
+        &self,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        trader: TraderId,
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<bool> {
+        let requests = self.production_contract_requests()?;
+        let mut day = false;
+
+        for (index, request) in requests.into_iter().enumerate() {
+            let entry = &self.entries[&request];
+            let order = &entry.order;
+            let event = order
+                .direct_submission()
+                .context("missing native submission")?;
+            anyhow::ensure!(
+                self.production_instrument == Some(order.instrument())
+                    && event.trader_id == trader
+                    && order.matches_listing(item)
+                    && if index == 0 {
+                        order.side() == OrderSide::Buy
+                    } else {
+                        order.side() == OrderSide::Sell
+                            && order.reduction.is_some()
+                            && order.is_derivative_ioc()
+                    },
+                "unexpected long-only contract history"
+            );
+            entry
+                .admission
+                .as_deref()
+                .context("missing contract admission")?
+                .verify_profile(order, risk)?;
+            day |= order.instruction() == OrderInstruction::LimitDay;
+        }
+        Ok(day)
+    }
+
     pub(crate) fn verify_contract_cancellation(
         &self,
         target: UUID4,
@@ -9138,6 +9178,22 @@ mod tests {
         assert!(!resumed.requires_netting_reduction_target());
         assert!(resumed.requires_durable_execution_facts());
         drop(resumed);
+        let resume = |profile| {
+            let policy = config.clone().with_derivative_long_only(profile).unwrap();
+            TBankProductionExecutionFactory.create(
+                trader,
+                "TBANK",
+                policy.as_ref(),
+                CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+        };
+        let resumed = resume(risk.clone()).unwrap();
+        assert!(resumed.requires_netting_reduction_target());
+        drop(resumed);
+        let mut altered = risk.clone();
+        altered.min_free_rub_nanos += 1;
+        assert!(resume(altered).is_err());
         config.reconciliation.instruments[0].manifest.position_uid = "foreign".into();
         assert!(create(&config).is_err());
         assert_eq!(std::fs::read(path).unwrap(), before);

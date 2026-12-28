@@ -5835,6 +5835,16 @@ pub(crate) fn check_cancellation_policy(
     let invalid = serde_json::to_string(&foreign).unwrap();
     assert!(observer.with_derivative_cancellation(&invalid).is_err());
     assert!(observer.with_derivative_cancellation("{}").is_err());
+    let long = observer.with_derivative_long_only(&profile).unwrap();
+    assert_eq!(
+        long.authorized_strategy_id(),
+        Some(risk.profile.strategy_id)
+    );
+    assert!(long.with_derivative_purchase(&profile).is_err());
+    assert!(long.with_derivative_cancellation(&profile).is_err());
+    assert!(policy.with_derivative_long_only(&profile).is_err());
+    assert!(observer.with_derivative_long_only(&invalid).is_err());
+    assert!(observer.with_derivative_long_only("{}").is_err());
     let purchase = observer.with_derivative_purchase(&profile).unwrap();
     assert_eq!(
         purchase.authorized_strategy_id(),
@@ -6131,7 +6141,9 @@ impl PyTBankProductionExecutionClientConfig {
     #[getter]
     fn authorized_strategy_id(&self) -> Option<StrategyId> {
         match &self.contract_policy {
-            Some((ContractPolicy::OpeningPurchase, risk)) => Some(risk.profile.strategy_id),
+            Some((ContractPolicy::OpeningPurchase | ContractPolicy::LongOnly, risk)) => {
+                Some(risk.profile.strategy_id)
+            }
             _ => self.risk.as_ref().map(|profile| profile.strategy_id),
         }
     }
@@ -6558,6 +6570,13 @@ impl PyTBankProductionExecutionClientConfig {
     /// New orders and replacements remain disabled.
     fn with_derivative_cancellation(&self, risk_profile_json: &str) -> PyResult<Self> {
         self.with_contract_policy(ContractPolicy::CancelOnly, risk_profile_json)
+    }
+
+    /// Permit one opening DAY or IOC purchase and targeted reduce-only IOC sales.
+    /// Only settled long positions owned by this strategy in the original journal
+    /// can be reduced. Rebooting does not renew the opening permission.
+    fn with_derivative_long_only(&self, risk_profile_json: &str) -> PyResult<Self> {
+        self.with_contract_policy(ContractPolicy::LongOnly, risk_profile_json)
     }
 
     /// Permit one opening DAY or IOC limit purchase of the anchor future or option.

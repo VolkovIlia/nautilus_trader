@@ -21,7 +21,9 @@ use nautilus_model::{
     enums::{OrderSide, OrderType},
     events::{AccountState, OrderSubmitted},
     financial::{DatedTerms, FinancialProjection, FinancialReceipt, TermsBook},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, VenueOrderId},
+    identifiers::{
+        AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId, VenueOrderId,
+    },
     orders::OrderAny,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money},
@@ -143,6 +145,7 @@ pub struct SandboxOrderClient {
     bonds: Option<BondReferences>,
     class_terms: Option<Arc<TermsBook>>,
     contract_cancellation: Option<ContractCancellation>,
+    pub(crate) contract_reductions: bool,
     risk: Option<crate::production_risk::ProductionAdmissionRisk>,
 }
 
@@ -537,6 +540,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
+            contract_reductions: false,
         })
     }
 
@@ -563,6 +567,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
+            contract_reductions: false,
         })
     }
 
@@ -600,6 +605,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
+            contract_reductions: false,
         })
     }
 
@@ -3241,6 +3247,54 @@ impl SandboxOrderClient {
         })
     }
 
+    pub(crate) fn recheck_priced_contract(
+        &self,
+        priced: PricedContract,
+        order: &PreparedOrder,
+        command: Option<(UnixNanos, u64)>,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<DerivativeAdmission> {
+        use crate::{
+            execution_client::DerivativeMode, orders::OrderInstruction,
+            production_risk::AdmissionDenied,
+        };
+        let enabled = match order.instruction() {
+            OrderInstruction::LimitDay => self.derivative_mode.allows_day(),
+            OrderInstruction::LimitIoc => matches!(
+                self.derivative_mode,
+                DerivativeMode::Ioc | DerivativeMode::DayAndIoc
+            ),
+            _ => false,
+        };
+        anyhow::ensure!(
+            self.environment() == Environment::Production
+                && enabled
+                && command.is_some_and(|(start, _)| start <= priced.quote_at)
+                && self.require_exchange_session
+                && self.class_terms.is_some()
+                && self.risk.is_none()
+                && self.journal.production_instrument() == Some(order.instrument())
+                && match order.side() {
+                    OrderSide::Sell =>
+                        self.contract_reductions
+                            && order.is_derivative_ioc()
+                            && order.reduction.is_some()
+                            && !self.journal.requests().is_empty(),
+                    OrderSide::Buy =>
+                        self.contract_cancellation.is_none()
+                            && self.journal.requests().is_empty()
+                            && order.reduction.is_none(),
+                },
+            AdmissionDenied::Risk
+        );
+        let profile = self
+            .derivative_risk
+            .as_ref()
+            .context(AdmissionDenied::Risk)?;
+        priced.recheck(profile, order, at, max_age_ns)
+    }
+
     // The callback may dispatch a native Submitted event only after durable
     // intent admission. Failure leaves the intent unresolved and sends no RPC.
     pub(crate) async fn submit_after_admission<F>(
@@ -3276,35 +3330,9 @@ impl SandboxOrderClient {
                     .context(crate::production_risk::AdmissionDenied::Risk)?;
                 (None, Some(proof))
             }
-            (Some(profile), Some(SubmissionRisk::PricedContract(priced)))
-                if self.environment() == Environment::Production =>
-            {
-                use crate::{
-                    execution_client::DerivativeMode, orders::OrderInstruction,
-                    production_risk::AdmissionDenied,
-                };
-                let enabled = match order.instruction() {
-                    OrderInstruction::LimitDay => self.derivative_mode.allows_day(),
-                    OrderInstruction::LimitIoc => matches!(
-                        self.derivative_mode,
-                        DerivativeMode::Ioc | DerivativeMode::DayAndIoc
-                    ),
-                    _ => false,
-                };
-                anyhow::ensure!(
-                    enabled
-                        && command.is_some_and(|(start, _)| start <= priced.quote_at)
-                        && self.require_exchange_session
-                        && self.class_terms.is_some()
-                        && self.risk.is_none()
-                        && self.contract_cancellation.is_none()
-                        && self.journal.production_instrument() == Some(order.instrument())
-                        && self.journal.requests().is_empty()
-                        && order.reduction.is_none()
-                        && order.side() == OrderSide::Buy,
-                    AdmissionDenied::Risk
-                );
-                let proof = priced.recheck(profile, &order, at, max_age_ns)?;
+            (Some(_), Some(SubmissionRisk::PricedContract(priced))) => {
+                let proof =
+                    self.recheck_priced_contract(*priced, &order, command, at, max_age_ns)?;
                 (None, Some(proof))
             }
             (None, Some(SubmissionRisk::Cash(evidence))) => (Some(evidence), None),
@@ -4040,6 +4068,43 @@ impl SandboxOrderClient {
         Ok(observations)
     }
 
+    pub(crate) fn enable_contract_long_only(
+        &mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+        trader: TraderId,
+        scope: &crate::class_recovery::ClassScope,
+    ) -> anyhow::Result<()> {
+        let book = Arc::clone(&scope.book);
+        if self.journal.requests().is_empty() {
+            self.enable_contract_purchase(risk, book)?;
+        } else {
+            anyhow::ensure!(
+                self.environment() == Environment::Production
+                    && self.risk.is_none()
+                    && self.contract_cancellation.is_none()
+                    && self.derivative_risk.is_none(),
+                "invalid production contract policy"
+            );
+            let day = self
+                .journal
+                .verify_long_only_history(&risk, trader, &scope.verified)?;
+
+            if day {
+                self.enable_contract_cancellation(
+                    risk.clone(),
+                    Arc::clone(&book),
+                    scope.max_age_ns,
+                )?;
+            }
+            self.derivative_mode = crate::execution_client::DerivativeMode::DayAndIoc;
+            self.derivative_risk = Some(risk);
+            self.require_exchange_session = true;
+            self.class_terms = Some(book);
+        }
+        self.contract_reductions = true;
+        Ok(())
+    }
+
     pub(crate) fn enable_contract_purchase(
         &mut self,
         risk: crate::production_risk::ProductionDerivativeRisk,
@@ -4680,7 +4745,7 @@ impl SandboxOrderClient {
 #[cfg(test)]
 pub(crate) mod tests {
     use nautilus_common::cache::Cache;
-    use nautilus_model::{enums::TimeInForce, identifiers::TraderId};
+    use nautilus_model::enums::TimeInForce;
 
     use super::*;
     use crate::orders::OrderInstruction;

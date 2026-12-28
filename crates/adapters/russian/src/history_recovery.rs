@@ -2893,10 +2893,22 @@ pub(crate) mod tests {
         let item = &class.verified;
         let instrument = class.instrument();
         let open = || OrderJournal::reopen_scoped(&path, "account", Some(instrument)).unwrap();
-        let mut journal = open();
-        let purchase = journal.production_contract_request().unwrap();
-        let entry = journal.order(purchase).unwrap();
+        let mut owner = crate::execution::SandboxOrderClient::reopen_production(
+            &path,
+            "account",
+            "fixture".into(),
+            1,
+            instrument,
+            None,
+        )
+        .unwrap();
+        let purchase = owner.journal().production_contract_request().unwrap();
+        let entry = owner.journal().order(purchase).unwrap();
         let native = original.try_order_owned(&entry.client_order_id()).unwrap();
+        owner
+            .enable_contract_long_only(risk.clone(), native.trader_id(), class)
+            .unwrap();
+        let journal = owner.journal();
         let target = netting_position_id(instrument, native.strategy_id());
         let client = ClientId::from("TBANK");
         let account = Environment::Production.account_id("account").unwrap();
@@ -3039,7 +3051,24 @@ pub(crate) mod tests {
         assert!(priced().recheck(risk, &changed, later, 1_000).is_err());
         let stale = UnixNanos::from(at.as_u64() + 1_001);
         assert!(priced().recheck(risk, &sale, stale, 1_000).is_err());
-        let admission = priced().recheck(risk, &sale, later, 1_000).unwrap();
+        let command = Some((cmd.ts_init, 1_000));
+        assert!(
+            owner
+                .recheck_priced_contract(*priced(), &sale, None, later, 1_000)
+                .is_err()
+        );
+        owner.contract_reductions = false;
+        assert!(
+            owner
+                .recheck_priced_contract(*priced(), &sale, command, later, 1_000)
+                .is_err()
+        );
+        owner.contract_reductions = true;
+        let admission = owner
+            .recheck_priced_contract(*priced(), &sale, command, later, 1_000)
+            .unwrap();
+        drop(owner);
+        let mut journal = open();
         journal
             .admit_derivative(sale.clone(), admission.clone())
             .unwrap();
@@ -3187,7 +3216,7 @@ pub(crate) mod tests {
             } else {
                 assert!(held.is_err());
             }
-            crate::class_recovery::check_local_contract_replay(
+            let retained = crate::class_recovery::check_local_contract_replay(
                 &path,
                 class,
                 &restored,
@@ -3195,6 +3224,16 @@ pub(crate) mod tests {
                 &[],
                 &cache,
             );
+
+            if filled == 1 {
+                crate::class_execution::tests::check_long_only_exit(
+                    &path,
+                    class,
+                    risk,
+                    retained,
+                    history.as_of,
+                );
+            }
         }
     }
 
@@ -3513,8 +3552,16 @@ pub(crate) mod tests {
                     crate::orders::BrokerOrderStatus::Cancelled
                 }
             );
-            crate::class_recovery::check_local_contract_replay(
+            let retained = crate::class_recovery::check_local_contract_replay(
                 path, &class, &journal, &history, &fills, cache,
+            );
+
+            crate::class_execution::tests::check_long_only_exit(
+                path,
+                &class,
+                risk,
+                retained,
+                history.as_of,
             );
 
             if let Some(prior) = &partial_cache {

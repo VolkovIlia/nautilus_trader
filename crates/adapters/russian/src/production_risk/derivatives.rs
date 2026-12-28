@@ -610,14 +610,25 @@ impl DerivativeAdmission {
         at: UnixNanos,
     ) -> anyhow::Result<()> {
         risk.profile.check_day(at)?;
+        anyhow::ensure!(
+            self.instruction == OrderInstruction::LimitDay,
+            "expected original DAY admission"
+        );
+        self.verify_profile(order, risk)
+    }
+
+    pub(crate) fn verify_profile(
+        &self,
+        order: &PreparedOrder,
+        risk: &ProductionDerivativeRisk,
+    ) -> anyhow::Result<()> {
         let projected = Self::new(risk, order, self.funding.clone(), self.checked_at)?;
         anyhow::ensure!(
-            self.instruction == OrderInstruction::LimitDay
-                && order.direct_submission().is_some()
+            order.direct_submission().is_some()
                 && self.request == order.request_id()
                 && self.submission == projected.submission
                 && self.risk == projected.risk,
-            "contract cancellation differs from original DAY admission"
+            "contract profile differs from original admission"
         );
         Ok(())
     }

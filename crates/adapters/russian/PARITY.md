@@ -5690,9 +5690,24 @@ a canceled remainder. A premium option sale credits the executed premium
 with the contract multiplier. Futures principal stays outside the cash
 ledger. Both instruments use the posted fees for the final fills.
 
-These paths have been tested with model broker responses for partial and
-complete sales after both DAY and IOC purchases. The execution factory
-still restricts new production orders to the explicit purchase policy.
+To authorize both the opening purchase and sales, select
+`config.with_derivative_long_only(risk)?` in Rust or
+`config.with_derivative_long_only(risk_profile_json)` in Python on the
+original production configuration. The same opening requirements apply.
+This policy can send real orders. Keep the profile, journal and native
+cache together. The original account, trader, strategy, contract, trading
+day and applicable limits must match on restart.
+
+Submit a standalone reduce-only IOC limit sell from the strategy with the
+netting position ID. Wait for the opening DAY or IOC order to become
+terminal and for all fills and commissions to reconcile. The strategy can
+sell part or all of the remaining lots. A further sale requires the prior
+sale to settle. Reopening the journal never grants a second purchase.
+The policy excludes short sales, lists, replacement and emulator releases.
+A new trading day requires a separate authorization and recovery review.
+
+Model broker responses cover partial and complete sales after both DAY
+and IOC purchases. Live broker execution of this policy remains unverified.
 
 With the node stopped, call `recover_derivative_fills()` on
 `TBankProductionExecutionConfig` in Rust or
@@ -5810,7 +5825,7 @@ orders. The preview creates an in-memory submission event for validation.
 It neither publishes the event nor writes an order intent. Lists and
 multi-order estimates cannot authorize a standalone purchase.
 
-The class worker prices an admitted purchase with the original
+The class worker prices an admitted purchase or reduction with the original
 `SubmitOrder` and broker request ID. It checks the pending receipt before
 broker reads, after refreshing the instrument and after dispatch pacing.
 An observer preview still rejects a reused identity. Repricing compares

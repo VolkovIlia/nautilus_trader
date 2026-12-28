@@ -4068,6 +4068,7 @@ impl DeliveryPolicy {
 pub(crate) enum ContractPolicy {
     CancelOnly,
     OpeningPurchase,
+    LongOnly,
 }
 
 #[derive(Debug)]
@@ -4400,6 +4401,19 @@ impl TBankProductionExecutionConfig {
         self.with_contract_policy(ContractPolicy::OpeningPurchase, risk)
     }
 
+    /// Permit one opening DAY or IOC purchase and targeted reduce-only IOC sales.
+    /// Only settled long positions owned by this strategy in the original journal
+    /// can be reduced. Rebooting does not renew the opening permission.
+    ///
+    /// # Errors
+    /// Returns an error if inventory or limits are invalid or the anchor has no limits.
+    pub fn with_derivative_long_only(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_contract_policy(ContractPolicy::LongOnly, risk)
+    }
+
     pub(crate) fn with_contract_policy(
         self,
         policy: ContractPolicy,
@@ -4419,7 +4433,10 @@ impl TBankProductionExecutionConfig {
             "profile outside production contract scope"
         );
 
-        if policy == ContractPolicy::OpeningPurchase {
+        if matches!(
+            policy,
+            ContractPolicy::OpeningPurchase | ContractPolicy::LongOnly
+        ) {
             anyhow::ensure!(
                 risk.profile.limits.contains_key(&self.instrument)
                     && scope.instruments().iter().all(|item| matches!(
@@ -4701,6 +4718,9 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                     }
                     ContractPolicy::OpeningPurchase => {
                         client.with_contract_purchase(config.risk.clone())?
+                    }
+                    ContractPolicy::LongOnly => {
+                        client.with_contract_long_only(config.risk.clone())?
                     }
                 }));
             }

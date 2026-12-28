@@ -1201,6 +1201,9 @@ class TBankProductionExecutionClientConfig:
     def with_derivative_cancellation(
         self, risk_profile_json: str
     ) -> TBankProductionExecutionClientConfig: ...
+    def with_derivative_long_only(
+        self, risk_profile_json: str
+    ) -> TBankProductionExecutionClientConfig: ...
     def with_derivative_purchase(
         self, risk_profile_json: str
     ) -> TBankProductionExecutionClientConfig: ...

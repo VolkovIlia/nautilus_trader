@@ -1010,8 +1010,9 @@ impl ClassExecutionClient {
         self.interrupted_releases
             .try_borrow()?
             .require_clear(&cache, self.account)?;
-        let production_purchase = self.observes_production_derivative();
-        if production_purchase {
+        let production_contract = self.observes_production_derivative();
+        let closing = production_contract && self.local_contracts.active();
+        if production_contract {
             anyhow::ensure!(
                 !list
                     && self
@@ -1019,12 +1020,18 @@ impl ClassExecutionClient {
                         .as_ref()
                         .is_some_and(|profile| profile.strategy_id == cmd.strategy_id)
                     && self.scope.instrument() == cmd.instrument_id
-                    && cmd.order_init.order_side == OrderSide::Buy
                     && matches!(mode, DerivativeMode::Day | DerivativeMode::Ioc),
-                "expected one production contract purchase"
+                "expected one production contract order"
             );
-            check_waiting(&cache, self.id, cmd)?;
-            PreparedOrder::check_command(cmd, cmd.instrument_id, clock())?;
+
+            if closing {
+                anyhow::ensure!(self.contract_reductions, "contract sales disabled");
+                crate::provider::DerivativeBatch::reduction(cmd, self.scope.instruments())?;
+                crate::order_list::check_unsubmitted(&cache, self.id, cmd)?;
+            } else {
+                check_waiting(&cache, self.id, cmd)?;
+                crate::provider::DerivativeBatch::purchase(cmd, self.scope.instruments())?;
+            }
         }
         let selected = self.scope.select(cmd.instrument_id)?;
         // Released exits retain their original trigger history and require
@@ -1042,18 +1049,17 @@ impl ClassExecutionClient {
         } else {
             None
         };
-        // A production purchase needs its own DirectAdmission before repricing.
-        // Queued sandbox receipts cannot authorize this request.
-        let independent = derivative_target.is_some()
-            || !production_purchase
-                && !list
-                && !self.scope.listings.is_empty()
-                && cmd.position_id.is_none()
-                && cmd.order_init.order_list_id.is_none()
-                && matches!(cmd.order_init.order_side, OrderSide::Buy | OrderSide::Sell)
-                && cmd.order_init.exec_algorithm_id.is_none()
-                && cmd.order_init.trigger_instrument_id.is_none()
-                && check_waiting(&cache, self.id, cmd).is_ok();
+        // Production orders need an exclusive DirectAdmission before repricing.
+        let independent = !production_contract
+            && (derivative_target.is_some()
+                || !list
+                    && !self.scope.listings.is_empty()
+                    && cmd.position_id.is_none()
+                    && cmd.order_init.order_list_id.is_none()
+                    && matches!(cmd.order_init.order_side, OrderSide::Buy | OrderSide::Sell)
+                    && cmd.order_init.exec_algorithm_id.is_none()
+                    && cmd.order_init.trigger_instrument_id.is_none()
+                    && check_waiting(&cache, self.id, cmd).is_ok());
 
         if command.is_err() && independent {
             command_time_left(cmd.ts_init, clock(), self.scope.max_age_ns)?;
@@ -1094,7 +1100,7 @@ impl ClassExecutionClient {
 
         if mode == DerivativeMode::Day {
             anyhow::ensure!(
-                production_purchase || independent || list || release_id.is_some(),
+                production_contract || independent || list || release_id.is_some(),
                 "DAY requires an independent unlinked purchase"
             );
         }
@@ -1114,7 +1120,18 @@ impl ClassExecutionClient {
         };
         let sender = try_get_exec_event_sender().context("missing execution sender")?;
 
-        if !list && !independent && release_id.is_none() {
+        if closing {
+            anyhow::ensure!(
+                snapshot.opening.is_some() && snapshot.units > Decimal::ZERO,
+                "expected a local long position"
+            );
+            self.owner()?.try_lock()?.journal().retain_admission(
+                &cache,
+                self.id,
+                cmd,
+                &selected.verified,
+            )?;
+        } else if !list && !independent && release_id.is_none() {
             self.admission_writer
                 .retain_admission(&cache, self.id, cmd, &selected.verified)?;
         }
@@ -1508,23 +1525,36 @@ impl Batch {
 
         if owner.environment() == Environment::Production && self.scope.is_derivative() {
             let [cmd] = remaining else {
-                anyhow::bail!("production contracts require one standalone purchase");
+                anyhow::bail!("production contracts require one standalone order");
             };
             anyhow::ensure!(
                 !self.list
                     && release_id.is_none()
                     && entry.is_none()
                     && snapshot.peers.is_empty()
-                    && snapshot.units.is_zero()
                     && owner.account_id()? == self.account
                     && cmd.ts_init == self.command_at,
-                "unexpected contract purchase scope"
+                "unexpected contract order scope"
             );
             let risk = owner
                 .derivative_risk
                 .as_ref()
                 .context("missing production contract profile")?;
-            let batch = crate::provider::DerivativeBatch::purchase(cmd, self.scope.instruments())?;
+            let batch = if cmd.order_init.reduce_only {
+                anyhow::ensure!(
+                    owner.contract_reductions
+                        && snapshot.units > Decimal::ZERO
+                        && snapshot.opening.is_some(),
+                    "contract sale requires a settled local long"
+                );
+                crate::provider::DerivativeBatch::reduction(cmd, self.scope.instruments())?
+            } else {
+                anyhow::ensure!(
+                    snapshot.units.is_zero(),
+                    "contract purchase requires a flat account"
+                );
+                crate::provider::DerivativeBatch::purchase(cmd, self.scope.instruments())?
+            };
             let pricing = derivative::price_contracts(
                 &mut self.scope,
                 owner,
@@ -1534,7 +1564,7 @@ impl Batch {
                 Some(self.id),
             )
             .await?;
-            let (order, evidence) = pricing.priced.context("contract purchase unavailable")?;
+            let (order, evidence) = pricing.priced.context("contract order unavailable")?;
             snapshot.verify(&pricing.cut)?;
             verify_other_inventory(&self.scope, &pricing.cut, &snapshot.other)?;
             let slot = owner

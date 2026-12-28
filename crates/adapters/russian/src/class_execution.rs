@@ -143,6 +143,7 @@ pub(crate) struct ClassExecutionClient {
     cancellations: ClassCancellations,
     connected: bool,
     derivative_mode: DerivativeMode,
+    contract_reductions: bool,
     derivative_cancel_profile: Option<crate::production_risk::ProductionCashRisk>,
     derivative_recovery: bool,
     local_contracts: LocalContracts,
@@ -644,6 +645,7 @@ impl ClassExecutionClient {
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_mode: DerivativeMode::Standard,
+            contract_reductions: false,
             derivative_cancel_profile: None,
             derivative_recovery,
             delivery_enabled: false,
@@ -663,7 +665,7 @@ impl ClassExecutionClient {
     fn submission_disabled(&self) -> bool {
         if self.observes_production_derivative() {
             return self.derivative_mode != DerivativeMode::DayAndIoc
-                || self.local_contracts.active();
+                || self.local_contracts.active() && !self.contract_reductions;
         }
         self.derivative_recovery
             || self.scope.multiple_contracts()
@@ -9132,6 +9134,122 @@ pub(crate) mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    pub(crate) fn check_long_only_exit(
+        source: &std::path::Path,
+        scope: &ClassScope,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        mut cache: Cache,
+        at: UnixNanos,
+    ) {
+        use nautilus_common::{cache::netting_position_id, clock::VirtualClock};
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
+        use crate::execution_client::{TBankProductionExecutionConfig, TBankReconciliationConfig};
+
+        let client = ClientId::from("TBANK");
+        let id = scope.instrument();
+        let target = netting_position_id(id, risk.profile.strategy_id);
+        let trader = cache.position(&target).unwrap().trader_id;
+        let exit = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader)
+            .strategy_id(risk.profile.strategy_id)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from("NEXT-EXIT"))
+            .side(OrderSide::Sell)
+            .price(Price::from("1.25"))
+            .quantity(Quantity::from(5))
+            .time_in_force(TimeInForce::Ioc)
+            .reduce_only(true)
+            .ts_init(at)
+            .build();
+        let cmd =
+            SubmitOrder::from_order(&exit, trader, Some(client), Some(target), UUID4::new(), at);
+        cache
+            .add_order(exit, Some(target), Some(client), false)
+            .unwrap();
+        let path = source.with_file_name("long-only.jsonl");
+        std::fs::copy(source, &path).unwrap();
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "fixture".into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: scope.instruments().to_vec(),
+            },
+            instrument: id,
+            terms: scope.book.ordered_versions(),
+            max_age_ns: 30_000_000_000,
+            additional_instruments: vec![],
+        };
+        let cache = CacheView::new(Rc::new(RefCell::new(cache)));
+        let create = || {
+            ClassExecutionClient::new(
+                client,
+                trader,
+                cache.clone(),
+                Rc::new(RefCell::new(VirtualClock::new())),
+                ClassMode::ProductionDerivative(&config),
+            )
+            .unwrap()
+            .with_contract_long_only(risk.clone())
+            .unwrap()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let adapter = create();
+            assert!(
+                adapter
+                    .admission
+                    .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            nautilus_common::live::runner::replace_exec_event_sender(tx);
+            let before = std::fs::read(&path).unwrap();
+            let mut wrong = cmd.clone();
+            wrong.position_id = None;
+            assert!(adapter.submit_order(wrong).is_err());
+            let mut wrong = cmd.clone();
+            wrong.order_init.reduce_only = false;
+            assert!(adapter.submit_order(wrong).is_err());
+            let mut wrong = cmd.clone();
+            wrong.order_init.order_side = OrderSide::Buy;
+            assert!(adapter.submit_order(wrong).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            // The original historical clock must deny before the first RPC.
+            adapter.submit_order(cmd.clone()).unwrap();
+            let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+                panic!("expected stale reduction denial");
+            };
+            assert_eq!(denied.causation_id, Some(cmd.order_init.event_id));
+            assert_eq!(denied.client_order_id, cmd.client_order_id);
+            let fenced = std::fs::read(&path).unwrap();
+            assert!(fenced.starts_with(&before) && fenced.len() > before.len());
+            drop(adapter);
+            let resumed = create();
+            assert!(
+                resumed
+                    .admission
+                    .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+            );
+            assert!(resumed.submit_order(cmd.clone()).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), fenced);
+            assert!(rx.try_recv().is_err());
+        });
+    }
+
     pub(crate) fn check_contract_engine(
         path: &std::path::Path,
         scope: &ClassScope,
@@ -9392,18 +9510,30 @@ pub(crate) mod tests {
         // restart with a terminal report and the original unpaid fees.
         let mut retained = Cache::default();
 
-        if report.order_status == OrderStatus::PartiallyFilled {
+        let partial = report.order_status == OrderStatus::PartiallyFilled;
+        if partial
+            || (scope.instruments().len() == 1
+                && cut.units > Decimal::ZERO
+                && cut
+                    .orders
+                    .iter()
+                    .all(|row| row.filled_qty.as_decimal() > Decimal::ZERO))
+        {
             let cache = cache.borrow();
             let order = cache.try_order_owned(&id).unwrap();
             let target = order.position_id().unwrap();
             let position = cache.position(&target).unwrap();
-            assert!(
-                position
-                    .events
-                    .iter()
-                    .filter(|fill| fill.client_order_id == id)
-                    .all(|fill| fill.commission.is_none())
-            );
+
+            if partial {
+                assert!(
+                    position
+                        .events
+                        .iter()
+                        .filter(|fill| fill.client_order_id == id)
+                        .all(|fill| fill.commission.is_none())
+                );
+            }
+            retained.add_client_account(client, account);
             retained.add_instrument(contract.clone()).unwrap();
             retained
                 .add_account(AccountAny::from(cut.account_state(account, scope)))
