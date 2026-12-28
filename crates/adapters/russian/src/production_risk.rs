@@ -134,7 +134,11 @@ impl crate::production_cash::ProductionCashHistoryAudit {
             "invalid daily cash profile"
         );
 
-        for window in [snapshot.positions_window, snapshot.portfolio_window] {
+        for window in [
+            self.window,
+            snapshot.positions_window,
+            snapshot.portfolio_window,
+        ] {
             profile.check_day(window.started_at)?;
             profile.check_day(window.received_at)?;
             anyhow::ensure!(
@@ -643,6 +647,8 @@ pub(crate) mod tests {
             amount_nanos: 0,
         });
         let audit = ProductionCashHistoryAudit {
+            window: inventory.positions_window,
+            executions: vec![],
             account: ProductionCashAudit {
                 access: AccountAccess {
                     account: inventory.account.clone(),
@@ -690,6 +696,7 @@ pub(crate) mod tests {
             received_at: at,
         };
         inventory.portfolio_window = inventory.positions_window;
+        audit.window = inventory.positions_window;
         inventory.reported_cash_exposure_rub_nanos = Some(0);
         inventory
             .reported_portfolio_value
@@ -715,6 +722,92 @@ pub(crate) mod tests {
             });
         }
         audit
+    }
+
+    #[rstest::rstest]
+    fn cash_opening_bounds_the_whole_history_read() {
+        let mut previous = boundary_audit(-3, false);
+        let mut current = boundary_audit(3, false);
+        let opening = crate::history_recovery::ProductionCashOpening {
+            day_start_secs: 75_600,
+            cash_rub_nanos: 0,
+            holdings: HashMap::new(),
+        };
+        let midnight = opening.day_start_secs * 1_000_000_000;
+        previous.window.started_at = (midnight - 5).into();
+        current.window.received_at = (midnight + 5).into();
+        assert_eq!(
+            current
+                .opening_equity_rub_nanos(&previous, &opening, 10)
+                .unwrap(),
+            0
+        );
+        assert!(current.stable_equity_rub_nanos(&previous, 9).is_err());
+        previous.window.received_at = midnight.into();
+        assert!(
+            current
+                .opening_equity_rub_nanos(&previous, &opening, 10)
+                .is_err()
+        );
+        previous.window.received_at = (midnight - 2).into();
+        current.window.started_at = (midnight - 1).into();
+        assert!(
+            current
+                .opening_equity_rub_nanos(&previous, &opening, 10)
+                .is_err()
+        );
+        current.window.started_at = previous.window.received_at;
+        assert!(current.stable_equity_rub_nanos(&previous, 10).is_err());
+        current.window.started_at = (midnight + 4).into();
+        assert!(current.stable_equity_rub_nanos(&previous, 10).is_err());
+        let (profile, mut report) = daily_audit();
+        report.window.started_at = (midnight - 1).into();
+        assert!(report.daily_equity(&profile, 0).is_err());
+    }
+
+    #[rstest::rstest]
+    fn cash_opening_detects_revised_fills_with_unchanged_counts(
+        #[values("id", "commission", "price", "units", "trade")] field: &str,
+    ) {
+        use nautilus_model::identifiers::TradeId;
+
+        use crate::history_recovery::{HistoricalSpotExecution, HistoricalSpotTrade};
+
+        let mut previous = boundary_audit(-1, true);
+        let mut current = boundary_audit(0, true);
+
+        for report in [&mut previous, &mut current] {
+            report.operations = 1;
+            report.spot_executions = 1;
+            report.trades = 1;
+            report.executions.push(HistoricalSpotExecution {
+                operation_id: "purchase".into(),
+                instrument_id: InstrumentId::from("TEST.MOEX"),
+                side: OrderSide::Buy,
+                commission_nanos: 1,
+                trades: vec![HistoricalSpotTrade {
+                    id: TradeId::from("trade"),
+                    at: 100.into(),
+                    units: 1,
+                    price_nanos: 900,
+                }],
+                bond_cash: None,
+                contract: None,
+                opening: None,
+            });
+        }
+        assert_eq!(current.stable_equity_rub_nanos(&previous, 1).unwrap(), 901);
+        let execution = &mut current.executions[0];
+
+        match field {
+            "id" => execution.operation_id.push('x'),
+            "commission" => execution.commission_nanos += 1,
+            "price" => execution.trades[0].price_nanos += 1,
+            "units" => execution.trades[0].units += 1,
+            "trade" => execution.trades[0].id = TradeId::from("other"),
+            _ => unreachable!(),
+        }
+        assert!(current.stable_equity_rub_nanos(&previous, 1).is_err());
     }
 
     #[rstest::rstest]

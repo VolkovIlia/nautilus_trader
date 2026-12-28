@@ -7015,6 +7015,11 @@ pub(crate) mod tests {
             replay_production("account", start, end, rows, &inventory, &[verified]).unwrap();
         let balance = inventory.recovery_cash_balance(history.cash_nanos).unwrap();
         let audit = ProductionCashHistoryAudit {
+            window: crate::accounts::ObservationWindow {
+                started_at: start,
+                received_at: end,
+            },
+            executions: history.executions.clone(),
             account: ProductionCashAudit {
                 access: AccountAccess {
                     account: inventory.account.clone(),
@@ -7037,6 +7042,23 @@ pub(crate) mod tests {
         Python::attach(|py| {
             let native = Py::new(py, PyTBankCashHistoryAudit::from(audit)).unwrap();
             let report = native.bind(py);
+            assert_eq!(
+                report
+                    .getattr("window_ns")
+                    .unwrap()
+                    .extract::<(u64, u64)>()
+                    .unwrap(),
+                (start.as_u64(), end.as_u64())
+            );
+            let json = report
+                .call_method0("executions_json")
+                .unwrap()
+                .extract::<String>()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Vec<HistoricalSpotExecution>>(&json).unwrap(),
+                history.executions
+            );
             assert_eq!(
                 report
                     .getattr("account_id")

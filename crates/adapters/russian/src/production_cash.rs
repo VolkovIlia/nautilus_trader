@@ -56,6 +56,10 @@ pub struct ProductionCashAudit {
 /// Production operations whose exact cash and security movements agree with current inventory.
 #[derive(Debug)]
 pub struct ProductionCashHistoryAudit {
+    /// Local interval covering both account reads and all operations pages.
+    pub window: ObservationWindow,
+    /// Executed operations in broker operation ID order with exact fees and trades.
+    pub executions: Vec<history_recovery::HistoricalSpotExecution>,
     pub account: ProductionCashAudit,
     pub operations: usize,
     pub spot_executions: usize,
@@ -84,7 +88,11 @@ impl ProductionCashHistoryAudit {
         let after = &self.account.inventory;
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_span_ns)
-                && before.portfolio_window.received_at < after.positions_window.started_at
+                && previous.window.received_at < self.window.started_at
+                && previous.window.started_at <= before.positions_window.started_at
+                && before.portfolio_window.received_at <= previous.window.received_at
+                && self.window.started_at <= after.positions_window.started_at
+                && after.portfolio_window.received_at <= self.window.received_at
                 && previous.account.access.account == before.account
                 && self.account.access.account == after.account
                 && self.account.access.opened_at == previous.account.access.opened_at
@@ -95,16 +103,15 @@ impl ProductionCashHistoryAudit {
                     .is_some_and(|at| at <= before.positions_window.started_at),
             "invalid cash audit scope or observation span"
         );
-        before.verify_convergence(
-            after,
-            after.portfolio_window.received_at,
-            max_span_ns,
-            max_span_ns,
-        )?;
+        previous
+            .window
+            .validate(self.window.received_at, max_span_ns, max_span_ns)?;
+        before.verify_convergence(after, self.window.received_at, max_span_ns, max_span_ns)?;
         anyhow::ensure!(
             previous.operations == self.operations
                 && previous.spot_executions == self.spot_executions
                 && previous.trades == self.trades
+                && previous.executions == self.executions
                 && previous.bond_coupon_postings == self.bond_coupon_postings
                 && previous.bond_coupons == self.bond_coupons
                 && previous.dividends == self.dividends
@@ -154,14 +161,8 @@ impl ProductionCashHistoryAudit {
         let after = &self.account.inventory;
         anyhow::ensure!(
             opening.day_start_secs % 86_400 == 21 * 3600
-                && previous
-                    .account
-                    .inventory
-                    .portfolio_window
-                    .received_at
-                    .as_u64()
-                    < midnight
-                && after.positions_window.started_at.as_u64() >= midnight,
+                && previous.window.received_at.as_u64() < midnight
+                && self.window.started_at.as_u64() >= midnight,
             "cash audits must straddle Moscow midnight"
         );
         let value = self.stable_equity_rub_nanos(previous, max_span_ns)?;
@@ -181,6 +182,7 @@ impl ProductionCashHistoryAudit {
 }
 
 pub(crate) struct CashHistoryCut {
+    window: ObservationWindow,
     after: ProductionCashAudit,
     opened_at: UnixNanos,
     cut: UnixNanos,
@@ -190,13 +192,20 @@ pub(crate) struct CashHistoryCut {
 
 impl CashHistoryCut {
     pub(crate) fn opening(&self) -> anyhow::Result<history_recovery::ProductionCashOpening> {
-        history_recovery::cash_opening(
+        let opening = history_recovery::cash_opening(
             self.opened_at,
             self.cut,
             &self.operations,
             &self.after.inventory,
             &self.verified,
-        )
+        )?;
+        anyhow::ensure!(
+            self.window.started_at.as_u64() / 1_000_000_000 >= opening.day_start_secs
+                && self.window.received_at.as_u64() / 1_000_000_000
+                    < opening.day_start_secs + 86_400,
+            "cash history observation crosses Moscow midnight"
+        );
+        Ok(opening)
     }
 
     pub(crate) fn reconcile(
@@ -207,6 +216,7 @@ impl CashHistoryCut {
         Vec<VerifiedInstrument>,
     )> {
         let Self {
+            window,
             after,
             opened_at,
             cut,
@@ -223,6 +233,8 @@ impl CashHistoryCut {
             &verified,
         )?;
         let audit = ProductionCashHistoryAudit {
+            window,
+            executions: history.executions.clone(),
             account: after,
             operations: operations_count,
             spot_executions: history.executions.len(),
@@ -723,6 +735,7 @@ impl TBankClient {
         max_pages: usize,
     ) -> anyhow::Result<CashHistoryCut> {
         let verified = self.verify_cash_inventory(manifests, book, true).await?;
+        let started_at = now();
         let before = self
             .production_cash_cut(account, &verified, max_age_ns)
             .await?;
@@ -736,9 +749,24 @@ impl TBankClient {
         let after = self
             .production_cash_cut(account, &verified, max_age_ns)
             .await?;
-        before
-            .inventory
-            .verify_convergence(&after.inventory, now(), max_age_ns, max_age_ns)?;
+        let window = ObservationWindow {
+            started_at,
+            received_at: now(),
+        };
+        window.validate(window.received_at, max_age_ns, max_age_ns)?;
+        before.inventory.verify_convergence(
+            &after.inventory,
+            window.received_at,
+            max_age_ns,
+            max_age_ns,
+        )?;
+        anyhow::ensure!(
+            started_at <= before.access.window.started_at
+                && before.inventory.portfolio_window.received_at <= cut
+                && cut <= after.access.window.started_at
+                && after.access.window.received_at <= after.inventory.positions_window.started_at,
+            "cash history observations out of order"
+        );
         anyhow::ensure!(
             after.inventory.account == account
                 && after.access.account == account
@@ -746,6 +774,7 @@ impl TBankClient {
             "production history account changed"
         );
         Ok(CashHistoryCut {
+            window,
             after,
             opened_at,
             cut,

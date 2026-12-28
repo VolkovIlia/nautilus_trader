@@ -5132,6 +5132,20 @@ impl PyTBankCashHistoryAudit {
             .map_err(to_pyvalue_err)
     }
 
+    /// Local start and end of both account reads and operations history in Unix nanoseconds.
+    #[getter]
+    fn window_ns(&self) -> (u64, u64) {
+        (
+            self.inner.window.started_at.as_u64(),
+            self.inner.window.received_at.as_u64(),
+        )
+    }
+
+    /// Return executed operations with exact commission and trade amounts in broker ID order.
+    fn executions_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.executions).map_err(to_pyvalue_err)
+    }
+
     /// Broker portfolio value at the observation, before adjusting for transfers.
     #[getter]
     fn portfolio_value_rub_nanos(&self) -> Option<i128> {

@@ -8605,10 +8605,20 @@ observed_equity = audit.opening_equity_rub_nanos(previous, opening, max_span_ns=
 ```
 
 Rust exposes the same comparison on `ProductionCashHistoryAudit`.
-The span from the earlier positions request to the later portfolio
-response must fit the supplied budget of at most 120 seconds.
+Each audit exposes its local observation interval as `window` in Rust
+and `window_ns` in Python. It starts before the first account read and
+ends after the last open order check. It includes all operations pages.
+The two intervals must be disjoint and their combined span, including
+the gap between them, must fit the supplied budget of at most 120 seconds.
+For opening equity the first interval must end before Moscow midnight
+and the second must start at or after midnight.
+
 The observations must agree on account identity, cash, positions,
-operation counts, recorded transfers and income, exposure and RUB value.
+operation counts, executions, recorded transfers and income, exposure
+and RUB value. Rust exposes the executions in `audit.executions`.
+Python callers can use `json.loads(audit.executions_json())` to inspect
+the same rows in broker operation ID order. Trade prices and operation
+commissions retain their exact integer nanounits.
 The opening cash and units must also match the observations.
 Use `audit.stable_equity_rub_nanos(previous, max_span_ns=...)` to check
 two successive valuations without requiring a day change.
