@@ -8495,6 +8495,22 @@ checks all buy estimates against the exact retained request IDs. It excludes
 only the predecessor of the order being replaced and never credits projected
 sale proceeds. Margin and post-fill price guarantees remain outside this check.
 
+To inspect a reconciled production cash observation, use
+`ProductionCashHistoryAudit::daily_equity(&profile, fees_rub_nanos)`
+in Rust or `audit.daily_equity(risk_profile_json, fees_rub_nanos)` in
+Python. Include outstanding and proposed fees exactly once. The result
+reports the broker valuation, signed net transfers, adjusted equity,
+equity after estimated fees and the daily floor in billionths of a ruble.
+The Rust method `above_floor()` and Python property `above_floor` both
+require equity after fees to exceed the floor. The profile must match
+the account and the Moscow day of both observation windows.
+This historical comparison grants no trading authority. The execution
+client checks fresh observations at dispatch.
+
+Python also exposes `audit.portfolio_value_rub_nanos` without a profile.
+It returns `None` if a RUB valuation is unavailable. A current valuation
+cannot establish the opening equity of an earlier observation period.
+
 Set `opening_equity_rub_nanos` to the equity immediately before the
 authorized Moscow day starts. For daily loss checks the client subtracts
 net confirmed external transfers since that instant from reported equity

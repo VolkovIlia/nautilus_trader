@@ -94,6 +94,59 @@ pub struct ProductionCashRisk {
     pub limits: HashMap<InstrumentId, CashPositionLimits>,
 }
 
+/// Daily equity at the audited portfolio cut. All amounts are billionths of a ruble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DailyCashEquity {
+    pub reported_rub_nanos: i128,
+    pub net_transfers_rub_nanos: i128,
+    pub adjusted_rub_nanos: i128,
+    pub after_fees_rub_nanos: i128,
+    pub floor_rub_nanos: i128,
+}
+
+impl DailyCashEquity {
+    /// Equality with the floor already blocks admission.
+    #[must_use]
+    pub fn above_floor(&self) -> bool {
+        self.after_fees_rub_nanos > self.floor_rub_nanos
+    }
+}
+
+impl crate::production_cash::ProductionCashHistoryAudit {
+    /// Apply a cash profile to this historical cut without granting trading permission.
+    /// Include all outstanding and proposed fees in the estimate.
+    ///
+    /// # Errors
+    /// Returns an error if the profile, account, observation day, transfers,
+    /// currency or estimated fees are inconsistent.
+    pub fn daily_equity(
+        &self,
+        profile: &ProductionCashRisk,
+        fees_rub_nanos: i128,
+    ) -> anyhow::Result<DailyCashEquity> {
+        let snapshot = &self.account.inventory;
+        anyhow::ensure!(
+            profile.valid_scope(&self.account.access.account)
+                && profile
+                    .limits
+                    .values()
+                    .all(|row| row.max_position_units > 0 && row.max_order_units > 0),
+            "invalid daily cash profile"
+        );
+
+        for window in [snapshot.positions_window, snapshot.portfolio_window] {
+            profile.check_day(window.started_at)?;
+            profile.check_day(window.received_at)?;
+            anyhow::ensure!(
+                window.started_at <= window.received_at,
+                "invalid audit observation window"
+            );
+        }
+        let adjusted = profile.performance_snapshot(snapshot, Some(&self.transfers))?;
+        profile.equity_at_cut(snapshot, &adjusted, fees_rub_nanos)
+    }
+}
+
 /// Additional buy-side limits in billionths of a ruble.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -381,20 +434,47 @@ impl ProductionCashRisk {
         snapshot: &AccountObservation,
         fee: i128,
     ) -> anyhow::Result<()> {
-        let equity = snapshot
+        anyhow::ensure!(
+            self.equity_at_cut(snapshot, snapshot, fee)?.above_floor(),
+            "production daily equity floor reached or invalid"
+        );
+        Ok(())
+    }
+
+    fn equity_at_cut(
+        &self,
+        snapshot: &AccountObservation,
+        adjusted: &AccountObservation,
+        fee: i128,
+    ) -> anyhow::Result<DailyCashEquity> {
+        let equity = adjusted
             .reported_portfolio_value
             .as_ref()
             .context("missing production equity")?;
         anyhow::ensure!(
             equity.currency == Currency::RUB()
+                && fee >= 0
                 && self.max_daily_loss_rub_nanos > 0
-                && self.opening_equity_rub_nanos > self.max_daily_loss_rub_nanos
-                && equity.amount_nanos.checked_sub(fee).is_some_and(
-                    |net| net > self.opening_equity_rub_nanos - self.max_daily_loss_rub_nanos
-                ),
+                && self.opening_equity_rub_nanos > self.max_daily_loss_rub_nanos,
             "production daily equity floor reached or invalid"
         );
-        Ok(())
+        let reported = snapshot
+            .reported_portfolio_value
+            .as_ref()
+            .context("missing production equity")?;
+        Ok(DailyCashEquity {
+            reported_rub_nanos: reported.amount_nanos,
+            net_transfers_rub_nanos: reported
+                .amount_nanos
+                .checked_sub(equity.amount_nanos)
+                .context("daily transfer overflow")?,
+            adjusted_rub_nanos: equity.amount_nanos,
+            after_fees_rub_nanos: equity
+                .amount_nanos
+                .checked_sub(fee)
+                .context("daily fee overflow")?,
+            floor_rub_nanos: self.opening_equity_rub_nanos - self.max_daily_loss_rub_nanos,
+        })
     }
 
     pub(crate) fn check_day(&self, at: UnixNanos) -> anyhow::Result<()> {
@@ -546,6 +626,145 @@ pub(crate) mod tests {
             futures_margin: None,
         };
         (profile, snapshot, now)
+    }
+
+    fn daily_audit() -> (
+        ProductionCashRisk,
+        crate::production_cash::ProductionCashHistoryAudit,
+    ) {
+        use crate::{
+            accounts::AccountAccess,
+            history_recovery::CashTransferPosting,
+            production_cash::{ProductionCashAudit, ProductionCashHistoryAudit},
+        };
+        let (profile, mut inventory, now) = setup();
+        inventory.money.push(ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos: 0,
+        });
+        let audit = ProductionCashHistoryAudit {
+            account: ProductionCashAudit {
+                access: AccountAccess {
+                    account: inventory.account.clone(),
+                    full_access: false,
+                    opened_at: Some(now),
+                    window: inventory.positions_window,
+                },
+                balance: inventory.recovery_cash_balance(0).unwrap(),
+                inventory,
+            },
+            operations: 2,
+            spot_executions: 0,
+            trades: 0,
+            bond_coupon_postings: 0,
+            bond_coupons: vec![],
+            dividends: vec![],
+            transfers: vec![
+                CashTransferPosting {
+                    operation_id: "in".into(),
+                    at: now,
+                    amount_nanos: 2,
+                },
+                CashTransferPosting {
+                    operation_id: "out".into(),
+                    at: now,
+                    amount_nanos: -3,
+                },
+            ],
+        };
+        (profile, audit)
+    }
+
+    #[rstest::rstest]
+    fn daily_equity_matches_admission_at_the_exact_floor(#[values(0, 1, 2, 3)] fee: i128) {
+        let (profile, audit) = daily_audit();
+        let result = audit.daily_equity(&profile, fee).unwrap();
+        assert_eq!(result.reported_rub_nanos, 901);
+        assert_eq!(result.net_transfers_rub_nanos, -1);
+        assert_eq!(result.adjusted_rub_nanos, 902);
+        assert_eq!(result.floor_rub_nanos, 900);
+        assert_eq!(result.after_fees_rub_nanos, 902 - fee);
+        assert_eq!(result.above_floor(), fee < 2);
+        let adjusted = profile
+            .performance_snapshot(&audit.account.inventory, Some(&audit.transfers))
+            .unwrap();
+        assert_eq!(
+            profile.check_equity(&adjusted, fee).is_ok(),
+            result.above_floor()
+        );
+    }
+
+    #[rstest::rstest]
+    fn daily_equity_rejects_wrong_scope_day_and_invalid_amounts() {
+        let (profile, mut audit) = daily_audit();
+        assert!(audit.daily_equity(&profile, -1).is_err());
+        assert!(profile.check_equity(&audit.account.inventory, -1).is_err());
+        let mut wrong = profile.clone();
+        wrong.day_start_secs += 86400;
+        assert!(audit.daily_equity(&wrong, 0).is_err());
+        wrong = profile.clone();
+        wrong.broker_account.push('x');
+        assert!(audit.daily_equity(&wrong, 0).is_err());
+        let end = audit.account.inventory.portfolio_window.received_at;
+        audit.account.inventory.portfolio_window.received_at =
+            (end.as_u64() + 86_400_000_000_000).into();
+        assert!(audit.daily_equity(&profile, 0).is_err());
+        audit.account.inventory.portfolio_window.received_at = end;
+        audit
+            .account
+            .inventory
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .currency = Currency::USD();
+        assert!(audit.daily_equity(&profile, 0).is_err());
+        audit.account.inventory.reported_portfolio_value = None;
+        assert!(audit.daily_equity(&profile, 0).is_err());
+    }
+
+    #[cfg(feature = "python")]
+    #[rstest::rstest]
+    fn python_daily_equity_uses_native_cash_profile() {
+        use pyo3::prelude::*;
+
+        let (profile, audit) = daily_audit();
+        let json = serde_json::to_string(&profile).unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let native = Py::new(py, crate::python::PyTBankCashHistoryAudit::from(audit)).unwrap();
+            let report = native.bind(py);
+            assert_eq!(
+                report
+                    .getattr("portfolio_value_rub_nanos")
+                    .unwrap()
+                    .extract::<i128>()
+                    .unwrap(),
+                901
+            );
+            let result = report.call_method1("daily_equity", (&json, 2)).unwrap();
+
+            for (field, expected) in [
+                ("reported_rub_nanos", 901),
+                ("net_transfers_rub_nanos", -1),
+                ("adjusted_rub_nanos", 902),
+                ("after_fees_rub_nanos", 900),
+                ("floor_rub_nanos", 900),
+            ] {
+                assert_eq!(
+                    result.getattr(field).unwrap().extract::<i128>().unwrap(),
+                    expected
+                );
+            }
+            assert!(
+                !result
+                    .getattr("above_floor")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+            assert!(report.call_method1("daily_equity", ("{}", 0)).is_err());
+            assert!(report.call_method1("daily_equity", (&json, -1)).is_err());
+        });
     }
 
     #[rstest::rstest]

@@ -4999,6 +4999,51 @@ impl PyTBankBrokerReportCoverage {
     }
 }
 
+/// Daily equity at a reconciled production cash observation.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankDailyCashEquity",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankDailyCashEquity {
+    inner: crate::production_risk::DailyCashEquity,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankDailyCashEquity {
+    #[getter]
+    fn reported_rub_nanos(&self) -> i128 {
+        self.inner.reported_rub_nanos
+    }
+
+    #[getter]
+    fn net_transfers_rub_nanos(&self) -> i128 {
+        self.inner.net_transfers_rub_nanos
+    }
+
+    #[getter]
+    fn adjusted_rub_nanos(&self) -> i128 {
+        self.inner.adjusted_rub_nanos
+    }
+
+    #[getter]
+    fn after_fees_rub_nanos(&self) -> i128 {
+        self.inner.after_fees_rub_nanos
+    }
+
+    #[getter]
+    fn floor_rub_nanos(&self) -> i128 {
+        self.inner.floor_rub_nanos
+    }
+
+    #[getter]
+    fn above_floor(&self) -> bool {
+        self.inner.above_floor()
+    }
+}
+
 /// Read-only cash history verified against current broker inventory.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -5024,6 +5069,34 @@ impl PyTBankCashHistoryAudit {
         Environment::Production
             .account_id(&self.inner.account.access.account)
             .map_err(to_pyvalue_err)
+    }
+
+    /// Broker portfolio value at the observation, before adjusting for transfers.
+    #[getter]
+    fn portfolio_value_rub_nanos(&self) -> Option<i128> {
+        self.inner
+            .account
+            .inventory
+            .reported_portfolio_value
+            .as_ref()
+            .filter(|value| value.currency == Currency::RUB())
+            .map(|value| value.amount_nanos)
+    }
+
+    /// Evaluate the observed Moscow day including outstanding and proposed fees.
+    /// This historical calculation does not authorize submission.
+    fn daily_equity(
+        &self,
+        risk_profile_json: &str,
+        fees_rub_nanos: i128,
+    ) -> PyResult<PyTBankDailyCashEquity> {
+        let profile = serde_json::from_str::<ProductionCashRisk>(risk_profile_json)
+            .map_err(|_| to_pyvalue_err("invalid production cash profile"))?;
+        let inner = self
+            .inner
+            .daily_equity(&profile, fees_rub_nanos)
+            .map_err(to_pyvalue_err)?;
+        Ok(PyTBankDailyCashEquity { inner })
     }
 
     /// Local receipt time of the last portfolio response in Unix nanoseconds.
@@ -8172,6 +8245,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankSandboxCommissionAudit>()?;
     m.add_class::<PyTBankBrokerReportCoverage>()?;
     m.add_class::<PyTBankCashHistoryAudit>()?;
+    m.add_class::<PyTBankDailyCashEquity>()?;
     m.add_class::<PyTBankCashTransferPosting>()?;
     m.add_class::<PyTBankBondCouponPosting>()?;
     m.add_class::<PyTBankDividendPosting>()?;

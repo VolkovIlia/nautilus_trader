@@ -42,6 +42,7 @@ __all__ = [
     "TBankCashHistoryAudit",
     "TBankCashOrderPrice",
     "TBankCashTransferPosting",
+    "TBankDailyCashEquity",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
     "TBankDerivativeOrderPreview",
