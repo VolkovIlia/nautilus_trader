@@ -5685,6 +5685,9 @@ The first durable submission records the full profile and order count.
 Keep the original journal, trader, strategy and cache on restart. The
 client checks every prior order against the broker and native cache.
 All must still be accepted, unfilled and free of cancellation requests.
+After waiting for an execution slot, the client reads working orders,
+stops, history and collateral again. A changed wallet, stale observation
+or missing order prevents dispatch. A fill can still race the final RPC.
 The limit counts submitted purchases and cannot be increased on restart.
 A fill, rejection or cancellation ends further purchases in the group.
 Cancellation and recovery remain available. This policy excludes sales,
@@ -5932,7 +5935,10 @@ a fourth purchase has only an admission receipt. Each restart checks for
 one denial linked to its initialization. The final two runs also restore
 an interrupted reduce-only IOC sale, verify the original netting target
 and check that the sale has exactly one denial and no executions.
-Broker transport and real dispatch remain outside this test.
+The separate test `production_derivative_day_policy_postgres_restart`
+repeats these checks with the option first and the original three-order
+DAY policy restored on each startup. Run it in its own empty database.
+Broker transport and real dispatch remain outside these tests.
 
 Run this opt-in test with the project schema in a fresh disposable
 `nautilus_moex_test` database on `127.0.0.1`. Set `POSTGRES_HOST`,

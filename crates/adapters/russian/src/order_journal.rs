@@ -8814,6 +8814,18 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "production-node")]
+    #[rstest::rstest]
+    #[ignore = "requires an empty, isolated PostgreSQL database named nautilus_moex_test"]
+    fn production_derivative_day_policy_postgres_restart() {
+        verify_contract_group_purchases(
+            true,
+            5,
+            Some(crate::class_execution::postgres::restart),
+            true,
+        );
+    }
+
     fn verify_contract_group_purchases(
         option_first: bool,
         lot_size: u32,

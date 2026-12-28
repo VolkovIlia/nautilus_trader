@@ -429,6 +429,31 @@ impl ReconciledSpotHistory {
 }
 
 impl ClassCut {
+    pub(crate) fn verify_day_refresh(
+        &self,
+        later: &Self,
+        now: UnixNanos,
+        age: u64,
+    ) -> anyhow::Result<()> {
+        self.require_fresh(now, age)?;
+        later.require_fresh(now, age)?;
+        anyhow::ensure!(
+            self.at <= later.started_at
+                && self.balances.len() == 1
+                && self.balances == later.balances,
+            "working DAY wallet or chronology changed"
+        );
+        let inventory = self
+            .production_inventory
+            .as_deref()
+            .context("missing initial DAY inventory")?;
+        let current = later
+            .production_inventory
+            .as_deref()
+            .context("missing final DAY inventory")?;
+        inventory.verify_convergence(current, now, age, age)
+    }
+
     pub(crate) fn has_verified_opening(&self) -> bool {
         self.opening_info.is_some()
     }
@@ -2119,6 +2144,33 @@ pub(super) mod tests {
             cut
         };
         let mut cut = snapshot(&reserve);
+
+        if group && working {
+            let mut next = snapshot(&reserve);
+            let now = (at + 16).into();
+            next.started_at = cut.at;
+            next.at = now;
+            let current = next.production_inventory.as_mut().unwrap();
+            current.positions_window = window(10);
+            current.portfolio_window = window(12);
+            cut.verify_day_refresh(&next, now, 16).unwrap();
+            assert!(cut.verify_day_refresh(&next, now, 15).is_err());
+            next.started_at = (at + 7).into();
+            assert!(cut.verify_day_refresh(&next, now, 16).is_err());
+            next.started_at = cut.at;
+            next.production_inventory
+                .as_mut()
+                .unwrap()
+                .blocked_money
+                .clear();
+            assert!(cut.verify_day_refresh(&next, now, 16).is_err());
+            next.production_inventory = cut.production_inventory.clone();
+            let current = next.production_inventory.as_mut().unwrap();
+            current.positions_window = window(10);
+            current.portfolio_window = window(12);
+            next.balances.clear();
+            assert!(cut.verify_day_refresh(&next, now, 16).is_err());
+        }
 
         if !fills.is_empty() {
             let mut wrong = fills.to_vec();

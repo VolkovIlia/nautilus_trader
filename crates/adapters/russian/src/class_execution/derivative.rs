@@ -1907,13 +1907,11 @@ async fn price_working_day(
     first
         .window
         .validate(end, scope.max_age_ns, scope.max_age_ns)?;
-    before.require_fresh(end, scope.max_age_ns)?;
-    cut.require_fresh(end, scope.max_age_ns)?;
+    before.verify_day_refresh(&cut, end, scope.max_age_ns)?;
     anyhow::ensure!(
         first.window.received_at <= before.started_at
             && before.at <= quote.observed_at
-            && quote.observed_at <= cut.started_at
-            && before.balances == cut.balances,
+            && quote.observed_at <= cut.started_at,
         "working DAY wallet or chronology changed"
     );
     scope.confirm_preview(
@@ -1935,7 +1933,6 @@ async fn price_working_day(
         .production_inventory
         .as_deref()
         .context("missing final DAY inventory")?;
-    left.verify_convergence(right, end, scope.max_age_ns, scope.max_age_ns)?;
     let funding = journal.price_working_day(&requests, risk, &quote, *balance)?;
     units.insert(id, quote.projected_units);
     let equity = risk.check_portfolio(

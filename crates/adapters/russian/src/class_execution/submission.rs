@@ -1620,6 +1620,20 @@ impl Batch {
                     Some((self.command_at, self.command_age)),
                 )
                 .await?;
+            // Execution pacing can outlast an earlier acceptance. Reconcile
+            // all reservations again before allowing another DAY purchase.
+            if owner.allows_day_addition() {
+                let (requests, _) = owner.journal().working_day_orders(cmd)?;
+                let current = self
+                    .scope
+                    .working_day_snapshot(&self.client, owner, &requests)
+                    .await?;
+                pricing
+                    .cut
+                    .verify_day_refresh(&current, clock(), self.scope.max_age_ns)?;
+                snapshot.verify(&current)?;
+                verify_other_inventory(&self.scope, &current, &snapshot.other)?;
+            }
             let now = clock();
             pricing.cut.require_fresh(now, self.scope.max_age_ns)?;
             self.scope.verified.require_derivative_window(now)?;

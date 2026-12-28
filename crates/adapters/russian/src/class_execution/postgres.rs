@@ -431,6 +431,14 @@ fn restart_cuts(
             .map(|item| item.manifest.mapping.instrument)
             .collect(),
     };
+    let day_group = crate::order_journal::OrderJournal::reopen_scoped(
+        &config.reconciliation.journal_path,
+        "account",
+        Some(config.instrument),
+    )
+    .unwrap()
+    .day_group()
+    .cloned();
     let mut orders: Vec<_> = status
         .order_reports()
         .values()
@@ -500,14 +508,26 @@ fn restart_cuts(
         let status = status.clone();
         let orders = orders.clone();
         let risk = risk.cloned();
+        let group = day_group.clone();
         std::thread::spawn(move || {
-            let policy = risk.map(|risk| {
-                if orders.len() == 3 {
-                    config.clone().with_derivative_cycles(risk, 2).unwrap()
-                } else {
-                    config.clone().with_derivative_long_only(risk).unwrap()
-                }
-            });
+            let policy = if let Some(group) = group {
+                assert_eq!(group.max_orders, 3);
+                assert!(risk.is_none());
+                Some(
+                    config
+                        .clone()
+                        .with_derivative_day_orders(group.risk, group.max_orders)
+                        .unwrap(),
+                )
+            } else {
+                risk.map(|risk| {
+                    if orders.len() == 3 {
+                        config.clone().with_derivative_cycles(risk, 2).unwrap()
+                    } else {
+                        config.clone().with_derivative_long_only(risk).unwrap()
+                    }
+                })
+            };
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
