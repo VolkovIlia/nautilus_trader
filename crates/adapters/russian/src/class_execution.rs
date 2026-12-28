@@ -2677,7 +2677,7 @@ impl ExecutionClient for ClassExecutionClient {
         let multiple = self.scope.multiple_contracts();
         let mode = self.derivative_mode;
         let triggers = self.contract_triggers;
-        let production = triggers != ContractTriggers::None;
+        let production = self.observes_production_derivative();
         let anchor = self.scope.instrument();
         let enabled = (self.client.environment() == Environment::Sandbox || production)
             && !self.submission_disabled();
@@ -2722,9 +2722,17 @@ impl ExecutionClient for ClassExecutionClient {
             let now = clock();
 
             let closing = order.is_reduce_only();
+            // A strategy can ask before submitting a fresh direct limit. An
+            // emulator release always follows the original trigger checks.
+            let direct = derivative.is_some()
+                && order.status() == OrderStatus::Initialized
+                && order.emulation_trigger().is_none()
+                && order.events_ref().len() == 1
+                && !cache.order_exists(&order.client_order_id());
 
             if !enabled
                 || production
+                    && !direct
                     && (order.instrument_id() != anchor
                         || closing != (order.order_side() == OrderSide::Sell)
                         || !triggers.requires(order.order_side())
@@ -2746,10 +2754,12 @@ impl ExecutionClient for ClassExecutionClient {
                         order.client_order_id(),
                     )
                     .is_err()
-                        || order.is_reduce_only()
+                        || !direct
+                            && order.is_reduce_only()
                             && submission::protective_opening(cache, order, client, account)
                                 .is_err())
                 || multiple
+                    && !direct
                     && (!submission::standalone_contract_trigger(cache, order, mode)
                         || !order.is_reduce_only()
                             && cache
@@ -2784,6 +2794,19 @@ impl ExecutionClient for ClassExecutionClient {
                 return false;
             };
             let journal = owner.journal();
+
+            if direct && (production || multiple || owner.derivative_risk.is_some()) {
+                return owner.contract_triggers == triggers
+                    && owner.derivative_mode == mode
+                    && submission::check_direct_contract(
+                        cache, order, &owner, client, account, &contracts, now,
+                    )
+                    .is_ok();
+            }
+
+            if direct && closing {
+                return false;
+            }
 
             if production
                 && (owner.contract_triggers != triggers
@@ -9565,7 +9588,7 @@ pub(crate) mod tests {
         source: &std::path::Path,
         scope: &ClassScope,
         risk: &crate::production_risk::ProductionDerivativeRisk,
-        mut cache: Cache,
+        cache: Cache,
         at: UnixNanos,
         reentry: Option<UUID4>,
         triggered: bool,
@@ -9598,6 +9621,7 @@ pub(crate) mod tests {
         let mut cmd =
             SubmitOrder::from_order(&exit, trader, Some(client), Some(target), UUID4::new(), at);
         let mut cause = cmd.order_init.event_id;
+        let direct = exit.clone();
         let exit = if triggered {
             let released = crate::execution::tests::released_contract(&exit, at, at);
             let trigger = crate::orders::DerivativeRelease::capture(&released).unwrap();
@@ -9607,9 +9631,6 @@ pub(crate) mod tests {
         } else {
             exit
         };
-        cache
-            .add_order(exit, Some(target), Some(client), false)
-            .unwrap();
         let path = source.with_file_name("long-only.jsonl");
         std::fs::copy(source, &path).unwrap();
         let config = TBankProductionExecutionConfig {
@@ -9626,7 +9647,8 @@ pub(crate) mod tests {
             max_age_ns: 30_000_000_000,
             additional_instruments: vec![],
         };
-        let cache = CacheView::new(Rc::new(RefCell::new(cache)));
+        let storage = Rc::new(RefCell::new(cache));
+        let cache = CacheView::new(storage.clone());
         let paired = crate::order_journal::OrderJournal::reopen_scoped(&path, "account", Some(id))
             .unwrap()
             .has_protective_exit();
@@ -9661,6 +9683,26 @@ pub(crate) mod tests {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             nautilus_common::live::runner::replace_exec_event_sender(tx);
             let before = std::fs::read(&path).unwrap();
+
+            {
+                let adapter = create(triggered);
+                let owner = adapter.owner().unwrap().try_lock().unwrap();
+                let ready = submission::check_direct_contract(
+                    &cache.try_borrow().unwrap(),
+                    &direct,
+                    &owner,
+                    client,
+                    adapter.account,
+                    scope.instruments(),
+                    at,
+                );
+                assert_eq!(ready.is_ok(), !triggered, "{ready:?}");
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+            storage
+                .borrow_mut()
+                .add_order(exit, Some(target), Some(client), false)
+                .unwrap();
 
             if reentry.is_none() && !paired {
                 let other = create(!triggered);

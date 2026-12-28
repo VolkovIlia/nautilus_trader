@@ -804,6 +804,119 @@ pub(crate) fn contract_trigger_instruction(
         && !original.quote_quantity
 }
 
+// An initialized strategy order has no cache route yet. Resolve the
+// prospective netting target without installing an order or a receipt.
+pub(super) fn check_direct_contract(
+    cache: &Cache,
+    order: &OrderAny,
+    owner: &SandboxOrderClient,
+    client: ClientId,
+    account: AccountId,
+    contracts: &[VerifiedInstrument],
+    now: UnixNanos,
+) -> anyhow::Result<()> {
+    use crate::provider::DerivativeBatch;
+
+    let journal = owner.journal();
+    let risk = owner
+        .derivative_risk
+        .as_ref()
+        .context("missing contract profile")?;
+    risk.validate(journal.account(), order.strategy_id(), contracts, now)?;
+    let init = order.init_event();
+    risk.profile.check_day(init.ts_init)?;
+    risk.profile.check_day(init.ts_event)?;
+    let closing = init.reduce_only;
+    let production = owner.environment() == Environment::Production;
+    let id = init.instrument_id;
+    let target = nautilus_common::cache::netting_position_id(id, init.strategy_id);
+    let mode = owner.derivative_mode;
+    anyhow::ensure!(
+        !owner.contract_triggers.requires(init.order_side)
+            && init.ts_init <= now
+            && init.ts_event <= now
+            && init.order_list_id.is_none()
+            && matches!(init.time_in_force, TimeInForce::Day | TimeInForce::Ioc)
+            && (mode == DerivativeMode::Standard
+                || mode == DerivativeMode::DayAndIoc
+                || mode == DerivativeMode::Day && init.time_in_force == TimeInForce::Day
+                || mode == DerivativeMode::Ioc && init.time_in_force == TimeInForce::Ioc)
+            && journal.pending().is_empty()
+            && journal.contract_queue_resolved(false)?,
+        "direct contract route unavailable"
+    );
+    journal.require_consistent_executions()?;
+    let item = contracts
+        .iter()
+        .find(|item| item.manifest.mapping.instrument == id)
+        .context("missing contract reference")?;
+    item.check_contract_prices(init)?;
+    anyhow::ensure!(
+        cache
+            .orders_for_position(&target)
+            .iter()
+            .all(|peer| peer.is_closed()),
+        "unresolved derivative position order"
+    );
+    let positions = cache.positions_open(None, Some(&id), None, Some(&account), None);
+    let quantity = init.quantity.as_decimal();
+    let held = match positions.as_slice() {
+        [] => Decimal::ZERO,
+        [position] if position.id == target => position.signed_qty,
+        _ => anyhow::bail!("unexpected contract inventory"),
+    };
+    let instruction = OrderInstruction::from_native(init.order_type, init.time_in_force)?;
+    let (_, batch) =
+        DerivativeBatch::native_limits(instruction, std::slice::from_ref(init), contracts)?;
+    let cmd = batch
+        .standalone_command()
+        .context("missing direct command")?;
+    journal.check_preview_identity(cmd, None)?;
+
+    if closing {
+        let entry = class_reduction_entry(order, cache, client, account, target)?;
+        DerivativeOpening::for_reduction(cache, &entry, init.ts_init)?
+            .context("missing derivative position history")?;
+
+        if production {
+            anyhow::ensure!(owner.contract_reductions, "contract sales disabled");
+            let settled = journal.settled_contract_units(&batch, None)?;
+            anyhow::ensure!(
+                settled
+                    .get(&id)
+                    .is_some_and(|units| Decimal::from(*units) == held),
+                "contract position differs from journal"
+            );
+        }
+    } else if production {
+        anyhow::ensure!(
+            init.order_side == OrderSide::Buy
+                && journal.production_instrument() == Some(id)
+                && cache
+                    .positions_open(None, None, None, Some(&account), None)
+                    .is_empty(),
+            "expected flat contract opening"
+        );
+
+        if !journal.requests().is_empty() {
+            anyhow::ensure!(owner.allows_contract_reopening(), "entry limit reached");
+            journal.check_flat_contract_preview(cmd)?;
+        }
+    } else {
+        anyhow::ensure!(
+            (init.order_side == OrderSide::Buy && held >= Decimal::ZERO)
+                || (init.time_in_force == TimeInForce::Ioc && held <= Decimal::ZERO),
+            "expected an opening order or targeted reduction"
+        );
+    }
+    let delta = if order.is_buy() { quantity } else { -quantity };
+    let projected = held
+        .checked_add(delta)
+        .context("contract position overflow")?;
+    anyhow::ensure!(projected.is_integer(), "fractional contract remainder");
+    risk.check_position(id, u64::try_from(quantity)?, i64::try_from(projected)?)
+}
+
 // A trigger must stay local when the native position has already used
 // the strategy's capacity. Broker funding is checked again on dispatch.
 pub(super) fn check_trigger_limits(
@@ -2181,6 +2294,30 @@ mod tests {
         );
         let check = adapter.order_release_check().unwrap();
         assert_eq!(check(&cache.try_borrow().unwrap(), &held), triggered);
+        let direct = |quantity: u64, ts| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(id)
+                .client_order_id(ClientOrderId::from("FRESH"))
+                .side(OrderSide::Buy)
+                .time_in_force(tif)
+                .quantity(Quantity::from(quantity))
+                .price(Price::from("1.25"))
+                .ts_init(ts)
+                .build()
+        };
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(
+            check(&cache.try_borrow().unwrap(), &direct(10, at)),
+            !triggered
+        );
+        assert!(!check(&cache.try_borrow().unwrap(), &direct(30, at)));
+        assert!(!check(&cache.try_borrow().unwrap(), &direct(11, at)));
+        assert!(!check(&cache.try_borrow().unwrap(), &direct(10, 1.into())));
+        {
+            let _guard = adapter.owner().unwrap().lock().await;
+            assert!(!check(&cache.try_borrow().unwrap(), &direct(10, at)));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         nautilus_common::live::runner::set_exec_event_sender(tx);
         let before = std::fs::read(&path).unwrap();
@@ -5479,6 +5616,22 @@ mod tests {
         );
         let check = adapter.order_release_check().unwrap();
         assert!(!check(&cache.borrow(), &order));
+        let direct = |quantity: u64, tif| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(id)
+                .client_order_id(ClientOrderId::from("DIRECT-EXIT"))
+                .side(side)
+                .time_in_force(tif)
+                .price(Price::from("100.00"))
+                .quantity(Quantity::from(quantity))
+                .reduce_only(true)
+                .ts_init(now)
+                .build()
+        };
+        assert!(check(&cache.borrow(), &direct(1, TimeInForce::Ioc)));
+        assert!(check(&cache.borrow(), &direct(2, TimeInForce::Ioc)));
+        assert!(!check(&cache.borrow(), &direct(3, TimeInForce::Ioc)));
+        assert!(!check(&cache.borrow(), &direct(1, TimeInForce::Day)));
         let cmd = SubmitOrder::from_order(
             &order,
             order.trader_id(),

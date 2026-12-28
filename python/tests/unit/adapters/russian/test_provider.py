@@ -2195,6 +2195,133 @@ def _premium_option_listing() -> dict:
     return option
 
 
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("option", [False, True])
+@pytest.mark.parametrize(("partial", "max_exits"), [(False, 1), (True, 1), (True, 2)])
+def test_contract_window_native_round_trip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chunk_size: int | None,
+    option: bool,
+    partial: bool,
+    max_exits: int,
+) -> None:
+    """
+    Run the same IOC strategy with native margin and premium accounting.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from contract_window import ContractWindow
+    from contract_window import ContractWindowConfig
+
+    listing = _premium_option_listing() if option else _future_listing("TYPE_SECURITY", "SBER")
+    family = "option" if option else "future"
+    provider = TBankInstrumentProvider.from_listings(json.dumps([[family, listing]]), 100)
+    key = provider.mappings[0][0]
+    source = json.dumps({"instrument": listing})
+
+    def quote(ts: int, bid: str, ask: str, size: int = 2) -> QuoteTick:
+        return QuoteTick(
+            key,
+            Price.from_str(bid),
+            Price.from_str(ask),
+            Quantity.from_int(size),
+            Quantity.from_int(2),
+            ts,
+            ts,
+        )
+
+    contract = (
+        provider.load_reference(key, source, 101)
+        if option
+        else provider.load_futures_reference(source, 101, quote(101, "1.00", "1.01"))
+    )
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([contract])
+    catalog.write_quotes(
+        [
+            quote(200, "1.00", "1.01"),
+            quote(300, "1.10", "1.11"),
+            quote(400, "1.00", "1.01"),
+            quote(500, "0.95", "0.96"),
+            quote(600, "1.02", "1.03", 1 if partial else 2),
+            quote(610, "1.02", "1.03"),
+            quote(700, "1.03", "1.04"),
+            quote(750, "1.04", "1.05"),
+        ],
+    )
+
+    venue = BacktestVenueConfig(
+        name="MOEX",
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        book_type=BookType.L1_MBP,
+        base_currency=Currency.from_str("RUB"),
+        starting_balances=["10000 RUB"],
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+    )
+
+    run = BacktestRunConfig(
+        venues=[venue],
+        data=[
+            BacktestDataConfig(
+                data_type=kind,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=key,
+            )
+            for kind in (NautilusDataType.Instrument, NautilusDataType.QuoteTick)
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        start=150,
+        end=800,
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    config = ContractWindowConfig(
+        instrument_id=key,
+        strategy_id=StrategyId("ContractWindow-001"),
+        oms_type=OmsType.NETTING,
+        first_trade=250,
+        exit_from=500,
+        lots=2,
+        entry_cap=Price.from_str("1.01"),
+        exit_floor=Price.from_str("1.00"),
+        max_quote_age_ns=10,
+        retry_interval_ns=50,
+        max_exits=max_exits,
+    )
+
+    strategy = ContractWindow(config)
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, strategy)
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(run.id)
+        orders = sorted(cache.orders(), key=lambda o: o.ts_init)
+        assert [o.ts_init for o in orders] == (
+            [400, 600, 700] if partial and max_exits == 2 else [400, 600]
+        )
+        assert all(o.time_in_force == TimeInForce.IOC for o in orders)
+        assert all(o.position_id == netting_position_id(key, strategy.strategy_id) for o in orders)
+        assert orders[0].is_buy
+        assert not orders[0].is_reduce_only
+        assert all(o.is_sell and o.is_reduce_only for o in orders[1:])
+        assert orders[0].filled_qty == Quantity.from_int(2)
+
+        if partial and max_exits == 1:
+            (position,) = cache.positions_open()
+            assert position.signed_qty == Decimal(1)
+            assert orders[1].filled_qty == Quantity.from_int(1)
+            return
+        assert sum(o.filled_qty.as_decimal() for o in orders[1:]) == Decimal(2)
+        assert not cache.positions_open()
+        assert len(cache.positions_closed()) == 1
+    finally:
+        node.dispose()
+
+
 class _TargetedDerivativePair(Strategy):
     future: InstrumentId
     option: InstrumentId
@@ -11285,6 +11412,21 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
     with pytest.raises(ValueError, match="cancellation policy"):
         cancellation.with_derivative_ioc()
     trading = guarded.with_derivative_ioc()
+
+    for contract in ids.values():
+        key = InstrumentId.from_str(contract)
+        for inactive in (config, guarded, cancellation, day):
+            assert inactive.long_ioc_limits_json(key) is None
+
+        for enabled in (combined, trading):
+            assert json.loads(enabled.long_ioc_limits_json(key)) == {
+                "strategy_id": "TEST-001",
+                "day_start_secs": 75600,
+                "lot_size": 1,
+                "max_order_units": 1,
+                "max_position_units": 2,
+            }
+
     with pytest.raises(ValueError, match="without IOC"):
         trading.with_derivative_cancellation()
     with pytest.raises(ValueError, match="no other mode"):
@@ -11590,7 +11732,43 @@ async def test_sandbox_derivative_profile_is_bound_to_the_factory(
     bound.create_journal()
     builder = LiveNode.builder("RISK", TraderId("TESTER-042"), Environment.SANDBOX)
     node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), bound).build()
-    node.dispose()
+    try:
+        from contract_window import ContractWindow
+        from contract_window import ContractWindowConfig
+
+        params = {
+            "instrument_id": InstrumentId.from_str(instrument),
+            "strategy_id": StrategyId("TEST-001"),
+            "oms_type": OmsType.NETTING,
+            "first_trade": 75600 * 10**9,
+            "exit_from": 79200 * 10**9,
+            "lots": 1,
+            "entry_cap": Price.from_str("1.01"),
+            "exit_floor": Price.from_str("1.00"),
+            "max_quote_age_ns": 10**9,
+            "retry_interval_ns": 10**9,
+            "max_exits": 2,
+        }
+
+        with pytest.raises(ValueError, match="requires direct"):
+            ContractWindowConfig.for_broker(config, **params)
+
+        for changed, reason in (
+            ({"lots": 2}, "size exceeds"),
+            ({"first_trade": 0}, "Moscow day"),
+            ({"strategy_id": StrategyId("OTHER-001")}, "strategy outside"),
+            ({"oms_type": OmsType.HEDGING}, "NETTING"),
+        ):
+            with pytest.raises(ValueError, match=reason):
+                ContractWindowConfig.for_broker(bound, **(params | changed))
+        routed = ContractWindowConfig.for_broker(bound, **params)
+        assert routed.account_id == bound.account_id
+        assert routed.exec_client == ClientId(TBankSandboxExecutionClientFactory().name())
+        strategy = ContractWindow(routed)
+        node.add_strategy(strategy)
+        assert strategy.strategy_id == params["strategy_id"]
+    finally:
+        node.dispose()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")

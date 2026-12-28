@@ -3084,6 +3084,68 @@ not open the journal or contact the broker. The running node still
 checks remaining entries, current instrument terms, held and projected
 positions, open orders, funding, session and risk before dispatch.
 
+### One contract strategy across environments
+
+[ContractWindow](../../../examples/live/russian/contract_window.py) runs on
+native quotes with NETTING and an explicit strategy ID. It attempts one
+long IOC entry at the ask up to a cap. From the exit time it submits
+reduce-only IOC sales at the bid down to a floor. A fresh quote can
+retry the remaining quantity after the configured delay. Exhausted
+attempts, a low bid, a rejection or an offline node can leave exposure.
+Monitor the actual position. Use a dedicated account and retain its
+original cache, strategy identity and journal for recovery.
+
+Use the same parameter dictionary for replay and live registration.
+Prices are native quotes, times are Unix nanoseconds and size is in lots.
+Choose a window within the authorized Moscow day. The live configuration
+does not start a node or create a journal.
+
+```python
+from contract_window import ContractWindow, ContractWindowConfig
+
+parameters = dict(
+    instrument_id=contract_id,
+    strategy_id=strategy_id,
+    oms_type=OmsType.NETTING,
+    first_trade=start_ns,
+    exit_from=exit_ns,
+    lots=order_lots,
+    entry_cap=entry_price,
+    exit_floor=minimum_sale_price,
+    max_quote_age_ns=quote_budget_ns,
+    retry_interval_ns=retry_delay_ns,
+    max_exits=exit_attempts,
+)
+replay = ContractWindow(ContractWindowConfig(**parameters))
+backtest_node.add_strategy(run.id, replay)
+
+live = ContractWindow(ContractWindowConfig.for_broker(execution, **parameters))
+live_node.add_strategy(live)
+```
+
+For replay, load the dated contract definitions and quote ticks into
+BacktestNode. For LiveNode, register the execution configuration and
+its matching data and execution factories before adding the strategy.
+Use a sandbox derivative profile for one contract. For multiple
+contracts also enable IOC or DAY and IOC. Production requires explicit
+authorization for direct entry and reduction, for example
+`with_derivative_long_only`. This configuration can send real orders.
+
+Both Python configurations expose `long_ioc_limits_json(instrument_id)`.
+In Rust use `TBankSandboxOrderConfig::long_ioc_limits` or
+`TBankProductionExecutionFactory::long_ioc_limits`. Missing routes yield
+`None`. The limits describe the configured day, strategy and native size
+bounds. They do not prove that an entry remains available.
+
+Before submitting a new direct limit, the strategy uses
+`cache.can_release_order(order, client_id=...)`. For profiled contracts
+the client checks the idle command lane, session window, journal and
+netting inventory. A production sale also requires agreement between
+the settled journal quantity and the native position. Pass the actual
+netting target when submitting a sale. This readiness check is for
+standalone orders on a quiet account. It cannot reserve the lane or
+predict admission of additions to a working DAY group.
+
 ## Managed L2 books
 
 Use the standard strategy subscription to receive complete exchange books

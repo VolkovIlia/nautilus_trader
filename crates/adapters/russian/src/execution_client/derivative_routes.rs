@@ -36,6 +36,93 @@ pub struct DerivativeOrderRoute {
     pub order_emulator: bool,
 }
 
+/// Configured limits for a direct IOC purchase and a targeted reduce-only IOC sale.
+/// The profile day and remaining capacity still require validation at submission.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct LongIocLimits {
+    pub strategy_id: StrategyId,
+    pub day_start_secs: u64,
+    pub lot_size: u32,
+    pub max_order_units: i64,
+    pub max_position_units: i64,
+}
+
+impl ContractPolicy {
+    pub(crate) fn long_ioc_limits(
+        self,
+        config: &TBankProductionExecutionConfig,
+        risk: &ProductionDerivativeRisk,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<LongIocLimits>> {
+        let routes = self.routes(config, risk)?;
+        let mut direct = routes.iter().filter(|row| {
+            row.instrument_id == instrument_id
+                && row.time_in_force == TimeInForce::Ioc
+                && !row.order_emulator
+        });
+
+        if !direct.clone().any(|row| row.side == OrderSide::Sell) {
+            return Ok(None);
+        }
+        Ok(direct
+            .find(|row| row.side == OrderSide::Buy)
+            .map(|row| LongIocLimits {
+                strategy_id: row.strategy_id,
+                day_start_secs: row.day_start_secs,
+                lot_size: row.lot_size,
+                max_order_units: row.max_order_units,
+                max_position_units: row.max_position_units,
+            }))
+    }
+}
+
+impl TBankSandboxOrderConfig {
+    /// Return the profiled limits for a direct IOC long round trip, if configured.
+    #[must_use]
+    pub fn long_ioc_limits(&self, instrument_id: InstrumentId) -> Option<LongIocLimits> {
+        let risk = self.derivative_risk.as_ref()?;
+        let contracts = &self.base.reconciliation.instruments;
+
+        if !matches!(
+            self.derivative_mode,
+            DerivativeMode::Ioc | DerivativeMode::DayAndIoc
+        ) && !(self.derivative_mode == DerivativeMode::Standard && contracts.len() == 1)
+        {
+            return None;
+        }
+        let limits = risk.profile.limits.get(&instrument_id)?;
+        let item = contracts
+            .iter()
+            .find(|item| item.manifest.mapping.instrument == instrument_id)?;
+        Some(LongIocLimits {
+            strategy_id: risk.profile.strategy_id,
+            day_start_secs: risk.profile.day_start_secs,
+            lot_size: item.manifest.mapping.lot_size,
+            max_order_units: limits.max_order_units,
+            max_position_units: limits.max_position_units,
+        })
+    }
+}
+
+impl VerifiedInstrument {
+    pub(crate) fn check_contract_prices(&self, init: &OrderInitialized) -> anyhow::Result<()> {
+        for price in [init.price, init.trigger_price, init.activation_price]
+            .into_iter()
+            .flatten()
+        {
+            let value = price.as_decimal();
+            anyhow::ensure!(
+                price.precision <= self.manifest.mapping.price_precision
+                    && (self.manifest.family == InstrumentFamily::Future || value > Decimal::ZERO)
+                    && value.checked_rem(self.min_price_increment) == Some(Decimal::ZERO),
+                "contract price outside instrument grid"
+            );
+        }
+
+        Ok(())
+    }
+}
+
 impl ContractPolicy {
     pub(crate) fn routes(
         self,
@@ -153,18 +240,7 @@ impl ContractPolicy {
             .context("missing contract inventory")?;
         OrderAny::try_from(init.clone())?;
 
-        for price in [init.price, init.trigger_price, init.activation_price]
-            .into_iter()
-            .flatten()
-        {
-            let value = price.as_decimal();
-            anyhow::ensure!(
-                price.precision <= item.manifest.mapping.price_precision
-                    && (item.manifest.family == InstrumentFamily::Future || value > Decimal::ZERO)
-                    && value.checked_rem(item.min_price_increment) == Some(Decimal::ZERO),
-                "contract price outside instrument grid"
-            );
-        }
+        item.check_contract_prices(init)?;
 
         if route.order_emulator {
             anyhow::ensure!(
@@ -192,6 +268,22 @@ impl ContractPolicy {
 }
 
 impl TBankProductionExecutionFactory {
+    /// Return the profiled limits for a direct IOC long round trip, if configured.
+    ///
+    /// # Errors
+    /// Returns an error if the configured contract inventory is inconsistent.
+    pub fn long_ioc_limits(
+        config: &dyn ClientConfig,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<LongIocLimits>> {
+        let Some(config) = config.as_any().downcast_ref::<ContractOrderConfig>() else {
+            return Ok(None);
+        };
+        config
+            .policy
+            .long_ioc_limits(&config.execution, &config.risk, instrument_id)
+    }
+
     /// List configured production contract routes, independently of remaining journal capacity.
     /// Observers, cancellation-only and cash policies have no derivative submission routes.
     ///
@@ -283,6 +375,20 @@ mod tests {
         assert!(routes(&config).unwrap().is_empty());
         let configured = config.with_contract_policy(policy, risk).unwrap();
         let rows = routes(configured.as_ref()).unwrap();
+        let limits =
+            TBankProductionExecutionFactory::long_ioc_limits(configured.as_ref(), id).unwrap();
+        assert_eq!(
+            limits.is_some(),
+            matches!(policy, ContractPolicy::LongOnly | ContractPolicy::Cycles(_))
+        );
+        assert!(
+            TBankProductionExecutionFactory::long_ioc_limits(
+                configured.as_ref(),
+                InstrumentId::from("OTHER.MOEX")
+            )
+            .unwrap()
+            .is_none()
+        );
         let check = |event: &OrderInitialized, target| {
             TBankProductionExecutionFactory::check_derivative_order(
                 configured.as_ref(),

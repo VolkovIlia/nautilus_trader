@@ -74,7 +74,7 @@ mod amendment;
 mod derivative_routes;
 mod submission;
 
-pub use derivative_routes::DerivativeOrderRoute;
+pub use derivative_routes::{DerivativeOrderRoute, LongIocLimits};
 
 fn private_failure(stage: PrivateStreamStage, e: anyhow::Error) -> anyhow::Error {
     if e.is::<ClientConnectionIssue>() {
