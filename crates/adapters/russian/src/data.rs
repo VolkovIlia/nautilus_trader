@@ -5,6 +5,7 @@
 
 mod books;
 mod definitions;
+mod option_chain;
 
 use std::{
     any::Any,
@@ -806,6 +807,10 @@ impl DataClient for RussianHistoryDataClient {
         false
     }
 
+    fn option_chain_subscribes_greeks(&self) -> bool {
+        false
+    }
+
     fn start(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1112,6 +1117,13 @@ impl DataClient for RussianHistoryDataClient {
             }
         })?;
         Ok(())
+    }
+
+    fn request_option_chain_reference_price(
+        &self,
+        request: RequestOptionChainReferencePrice,
+    ) -> anyhow::Result<()> {
+        self.request_chain_reference(request)
     }
 
     fn request_quotes(&self, request: RequestQuotes) -> anyhow::Result<()> {
@@ -1440,7 +1452,7 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn subscribe_option_greeks(&mut self, _cmd: SubscribeOptionGreeks) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+        anyhow::bail!("option Greeks feed unavailable")
     }
 
     fn unsubscribe(&mut self, _cmd: &UnsubscribeCustomData) -> anyhow::Result<()> {
@@ -1567,7 +1579,7 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn unsubscribe_option_greeks(&mut self, _cmd: &UnsubscribeOptionGreeks) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+        anyhow::bail!("option Greeks feed unavailable")
     }
 }
 

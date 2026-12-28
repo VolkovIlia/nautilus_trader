@@ -158,6 +158,27 @@ earlier of the two remaining boundaries. Session status and broker permissions
 are separate checks. Non-derivatives and snapshots lacking the last trade
 time return `None`. Unknown instrument IDs raise an error.
 
+Rust `TBankInstrumentUniverse::derivative_underlying_id(id)` and Python
+`provider.derivative_underlying_id(id)` resolve the broker's
+`basicAssetPositionUid` to a unique selected listing. Missing position
+links, self-references and ambiguous boards fail even if a ticker matches.
+
+For a dynamic equity option chain select the underlying equity alongside
+the options. Use the ordinary Strategy subscription with a derived series
+ID, for example `OptionSeriesId("MOEX", "SBER", "RUB", expiry_ns)` and
+`StrikeRange.atm_relative(1, 1)`. The online T-Bank client bootstraps the
+initial strike selection with an exchange last price for the verified
+underlying. The ticker, strike currency and series must match. Prices must
+be positive, on the equity grid, within the option trading lifetime and
+at most 30 seconds old. A smaller configured book age limit also applies.
+This supplies an initial reference only. The adapter does not publish
+option Greeks or provide continuous ATM updates from this snapshot.
+The manager subscribes to quotes and trading status for selected strikes.
+Delta selection requires a Greeks feed and is unavailable. If a valid
+reference cannot be obtained, unsubscribe the series before retrying or
+switching to fixed strikes. Select one listing per underlying position,
+for example SBER on TQBR. A slice requires a two-sided quote from the feed.
+
 A change to the captured final trading time, futures delivery type or underlying
 position UID requires a reviewed reference. Existing snapshots without these
 fields retain their original publication times. A legacy explicit live pin can

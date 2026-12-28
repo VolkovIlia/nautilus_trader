@@ -2180,6 +2180,36 @@ impl TBankInstrumentUniverse {
         Ok(self.listing_isin(manifest))
     }
 
+    /// Resolves the selected listing identified by a derivative's underlying position UID.
+    ///
+    /// # Errors
+    /// Returns an error if the derivative lacks verified underlying identity or the
+    /// position does not identify exactly one other selected listing.
+    pub fn derivative_underlying_id(&self, id: InstrumentId) -> anyhow::Result<InstrumentId> {
+        let manifest = self.manifest(&id)?;
+        anyhow::ensure!(
+            matches!(
+                manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            ),
+            "expected a derivative"
+        );
+        let _guard = self
+            .listing_details
+            .is_empty()
+            .then(|| self.live_details.lock())
+            .transpose()?;
+        let uid = self
+            .listing_details
+            .get(&id)
+            .map(|(_, details)| details)
+            .or_else(|| self.live_details.get(self.positions[&id]))
+            .and_then(|details| details.underlying_position.as_deref())
+            .context("missing verified underlying position UID")?;
+        anyhow::ensure!(uid != manifest.position_uid, "self-referencing derivative");
+        self.id_by_position_uid(uid, None)
+    }
+
     /// Return the trading lifetime captured by the catalog or first committed
     /// live reference. Missing final trading evidence and non-derivatives return
     /// `None`. This does not indicate whether a session is open.

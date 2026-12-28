@@ -70,6 +70,14 @@ pub trait DataClient {
         true
     }
 
+    /// Whether option chains should request a Greeks feed alongside quotes.
+    ///
+    /// Defaults to the existing subscription behavior. Quote-only adapters can
+    /// opt out when they supply a separate initial reference price.
+    fn option_chain_subscribes_greeks(&self) -> bool {
+        true
+    }
+
     /// Starts the data client.
     ///
     /// # Errors

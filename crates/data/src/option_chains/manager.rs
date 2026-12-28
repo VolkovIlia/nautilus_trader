@@ -75,6 +75,7 @@ pub struct OptionChainManager {
     deferred_cmd_queue: DeferredCommandQueue,
     clock: Rc<RefCell<dyn Clock>>,
     client_id: Option<ClientId>,
+    subscribe_greeks: bool,
     params: Option<Params>,
     greeks_feed_params: Option<Params>,
     greeks_convention: GreeksConvention,
@@ -113,7 +114,7 @@ impl OptionChainManager {
 
         if let Some(price) = initial_atm_price {
             tracker.set_initial_price(price);
-            log::info!("Pre-populated ATM with forward price: {price}");
+            log::info!("Pre-populated ATM with reference price: {price}");
         }
         let aggregator =
             OptionChainAggregator::new(series_id, cmd.strike_range.clone(), tracker, instruments);
@@ -141,6 +142,9 @@ impl OptionChainManager {
             deferred_cmd_queue,
             clock: Rc::clone(clock),
             client_id,
+            subscribe_greeks: client
+                .as_ref()
+                .is_none_or(|c| c.get_client().option_chain_subscribes_greeks()),
             params: cmd.params.clone(),
             greeks_feed_params: cmd.greeks_feed_params(),
             greeks_convention,
@@ -643,6 +647,10 @@ impl OptionChainManager {
                     self.params.clone(),
                 )),
             ]
+            .into_iter()
+            .filter(|command| {
+                self.subscribe_greeks || !matches!(command, SubscribeCommand::OptionGreeks(_))
+            })
         })
     }
 
@@ -830,6 +838,7 @@ mod tests {
             deferred_cmd_queue: Rc::clone(&queue),
             clock,
             client_id: Some(ClientId::from("DERIBIT")),
+            subscribe_greeks: true,
             params: None,
             greeks_feed_params: None,
             greeks_convention: GreeksConvention::BlackScholes,
@@ -910,6 +919,7 @@ mod tests {
             deferred_cmd_queue: Rc::clone(&queue),
             clock,
             client_id: Some(ClientId::from("DERIBIT")),
+            subscribe_greeks: true,
             params: None,
             greeks_feed_params: None,
             greeks_convention: GreeksConvention::BlackScholes,
@@ -926,6 +936,30 @@ mod tests {
             ..Default::default()
         };
         manager.handle_greeks(&greeks);
+    }
+
+    #[rstest]
+    fn test_quote_only_chain_balances_quotes_and_status_without_greeks() {
+        let (mut manager, _) = make_option_chain_manager();
+        let id = manager.all_instrument_ids()[0];
+        assert_eq!(manager.subscribe_commands(id).count(), 3);
+        manager.subscribe_greeks = false;
+        let subscriptions: Vec<_> = manager.subscribe_commands(id).collect();
+        assert!(matches!(
+            subscriptions.as_slice(),
+            [
+                SubscribeCommand::Quotes(_),
+                SubscribeCommand::InstrumentStatus(_)
+            ]
+        ));
+        let releases: Vec<_> = manager.instrument_unsubscribe_commands(id).collect();
+        assert!(matches!(
+            releases.as_slice(),
+            [
+                UnsubscribeCommand::Quotes(_),
+                UnsubscribeCommand::InstrumentStatus(_)
+            ]
+        ));
     }
 
     #[rstest]
@@ -1198,6 +1232,7 @@ mod tests {
             deferred_cmd_queue: queue,
             clock,
             client_id: Some(ClientId::from("DERIBIT")),
+            subscribe_greeks: true,
             params: None,
             greeks_feed_params: None,
             greeks_convention: GreeksConvention::BlackScholes,

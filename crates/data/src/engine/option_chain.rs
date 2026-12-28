@@ -401,6 +401,15 @@ impl DataEngine {
             return;
         }
 
+        if matches!(cmd.strike_range, StrikeRange::Delta { .. })
+            && self
+                .get_client(cmd.client_id.as_ref(), Some(&series_id.venue))
+                .is_some_and(|client| !client.get_client().option_chain_subscribes_greeks())
+        {
+            log::error!("Delta strike selection requires an option Greeks feed for {series_id}");
+            return;
+        }
+
         let owner_id = cmd.owner_id();
 
         if self
@@ -689,6 +698,14 @@ impl DataEngine {
         let cmd = pending.command;
         let series_id = cmd.series_id;
         let owner_id = cmd.owner_id();
+
+        if self
+            .get_client(cmd.client_id.as_ref(), Some(&series_id.venue))
+            .is_some_and(|client| !client.get_client().option_chain_subscribes_greeks())
+        {
+            log::warn!("Cannot initialize {series_id} without a reference price or Greeks feed");
+            return;
+        }
 
         let Some(manager) = self.create_option_chain_manager(&cmd, None, pending.greeks_convention)
         else {
@@ -1014,9 +1031,7 @@ impl DataEngine {
         if let Some(price) = resp.price {
             log::info!("Reference price for {series_id}: {price} (instant bootstrap)");
         } else {
-            log::info!(
-                "No reference price available for {series_id}, will bootstrap from live data",
-            );
+            log::info!("No reference price available for {series_id}");
         }
 
         if resp.price.is_some() {

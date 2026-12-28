@@ -3567,6 +3567,13 @@ impl PyTBankInstrumentProvider {
         self.universe.figi(instrument_id).map_err(to_pyvalue_err)
     }
 
+    /// Resolve the unique selected underlying using the verified derivative position link.
+    fn derivative_underlying_id(&self, instrument_id: InstrumentId) -> PyResult<InstrumentId> {
+        self.universe
+            .derivative_underlying_id(instrument_id)
+            .map_err(to_pyvalue_err)
+    }
+
     /// Resolve a supported candle for an explicit mapping list or offline replay.
     fn bar_mapping(&self, bar_type: BarType) -> PyResult<(PyRussianBarMapping, String)> {
         let (inner, uid) = self

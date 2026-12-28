@@ -4751,6 +4751,47 @@ def test_option_premium_risk_rejects_mismatched_terms_before_registration(change
         engine.dispose()
 
 
+@pytest.mark.parametrize("family", ["future", "option"])
+def test_derivative_underlying_id_requires_unique_verified_position(family: str) -> None:
+    """
+    Keep the broker's position link across restart and reject ticker-only matches.
+    """
+    row = (
+        _premium_option_listing()
+        if family == "option"
+        else _future_listing("TYPE_SECURITY", "SBER")
+    )
+    row.update(
+        uid="contract",
+        positionUid="contract-position",
+        basicAssetPositionUid=SHARE["positionUid"],
+    )
+    rows = [["share", SHARE], [family, row]]
+    source = TBankInstrumentProvider.from_listings(json.dumps(rows), 100)
+    share = source.id_by_uid(SHARE["uid"])
+    contract = source.id_by_uid("contract")
+    restored = TBankInstrumentProvider.from_snapshot_json(source.snapshot_json())
+    for provider in (source, restored):
+        assert provider.derivative_underlying_id(contract) == share
+        with pytest.raises(ValueError, match="expected a derivative"):
+            provider.derivative_underlying_id(share)
+
+    alias = SHARE | {"uid": "other", "classCode": "TQTF"}
+    ambiguous = TBankInstrumentProvider.from_listings(json.dumps([*rows, ["share", alias]]), 100)
+    with pytest.raises(ValueError, match="ambiguous position UID"):
+        ambiguous.derivative_underlying_id(contract)
+
+    row["basicAssetPositionUid"] = "different"
+    unrelated = TBankInstrumentProvider.from_listings(json.dumps(rows), 100)
+    with pytest.raises(ValueError, match="unknown position UID"):
+        unrelated.derivative_underlying_id(contract)
+
+    del row["basicAssetPositionUid"]
+    missing = TBankInstrumentProvider.from_listings(json.dumps(rows), 100)
+    with pytest.raises(ValueError, match="missing verified underlying"):
+        missing.derivative_underlying_id(contract)
+
+
 def test_derivative_trading_window_keeps_original_contract_after_restart() -> None:
     """
     Reject revised trading cutoffs and underlying identities after restart.
