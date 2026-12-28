@@ -192,6 +192,16 @@ window fails the selection. Unrelated symbols with unrelated position UIDs
 are excluded. The selection preserves the original observations and dated
 terms. It does not check current trading permissions or session status.
 
+Use `await client.refresh_active_derivatives(chain)` to update a saved
+chain. The Rust method accepts the same selection by reference. The first
+listing must be the underlying and all other entries must be matching
+options. The client verifies the underlying again by UID and checks the
+active option catalog for every expiry represented in the snapshot.
+New strikes follow surviving legs. The original board and dated terms
+remain fixed. New expiries require a fresh selection. An empty chain,
+a missing active leg or a conflicting identity fails the entire refresh.
+Keep the prior provider for journal recovery.
+
 For a dynamic option chain select the underlying equity, currency pair or
 deliverable metal alongside the options. Use the ordinary Strategy subscription with a derived series
 ID, for example `OptionSeriesId("MOEX", "SBER", "RUB", expiry_ns)` and

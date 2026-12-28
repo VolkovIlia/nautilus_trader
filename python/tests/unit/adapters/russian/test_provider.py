@@ -5117,6 +5117,36 @@ def test_select_option_chain_preserves_explicit_board_and_expiry_after_restart()
         conflict.select_option_chain(asset)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["position", "alias", "window"])
+async def test_refresh_option_chain_rejects_bad_scope_before_io(conflict: str) -> None:
+    """
+    Validate the full saved chain before requesting active contracts.
+    """
+    option = _premium_option_listing() | {
+        "uid": "put",
+        "positionUid": "put-position",
+        "basicAssetPositionUid": SHARE["positionUid"],
+        "lastTradeDate": "1970-01-01T00:01:00Z",
+    }
+    rows = [["share", SHARE], ["option", option]]
+    reason = "invalid option chain selection"
+
+    if conflict == "position":
+        option["basicAssetPositionUid"] = "other"
+        reason = "inconsistent option underlying"
+    elif conflict == "alias":
+        rows.append(["share", SHARE | {"uid": "alias", "classCode": "TQTF"}])
+    else:
+        del option["lastTradeDate"]
+        reason = "missing option trading window"
+
+    source = TBankInstrumentProvider.from_listings(json.dumps(rows), 100)
+    history = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match=reason):
+        await history.refresh_active_derivatives(source)
+
+
 class _OptionTradeReplay(Strategy):
     sources: dict[InstrumentId, tuple[InstrumentId, int]]
     valued: set[InstrumentId]

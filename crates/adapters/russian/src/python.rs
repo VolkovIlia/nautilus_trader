@@ -2007,7 +2007,8 @@ impl PyTBankHistoryClient {
         })
     }
 
-    /// Refresh all active families in a derivative catalog, preserving original publications.
+    /// Refresh active derivative families or the selected underlying and option expiries.
+    /// Preserve original publications for surviving contracts.
     /// Keep the previous snapshot for journal recovery, including retired contracts.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
     fn refresh_active_derivatives<'py>(

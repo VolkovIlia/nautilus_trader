@@ -36,6 +36,8 @@ struct Archive {
 
 impl TBankClient {
     /// Refresh the active MOEX families represented in a derivative catalog.
+    /// For a selected option chain, reverify the underlying listing and restrict
+    /// new strikes to the expiries represented in the prior selection.
     /// Keep surviving contracts in their original order with their dated terms.
     /// Retain the previous snapshot separately for journal recovery.
     ///
@@ -47,6 +49,22 @@ impl TBankClient {
         previous: &TBankInstrumentUniverse,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
         previous.check_fx_environment(self)?;
+        if let [asset, _, ..] = previous.manifests.as_slice()
+            && matches!(
+                asset.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Currency
+            )
+        {
+            let legs = previous.saved_option_legs(asset)?;
+            let current = self
+                .moex_active_derivatives(InstrumentKind::Options)
+                .await?;
+            let reference = self
+                .verify_instrument(asset, &previous.current_book())
+                .await?;
+            previous.check_listing(&reference)?;
+            return legs.reconcile_option_chain(previous, asset, &current, reference.observed_at);
+        }
         let mut families = Vec::new();
 
         for manifest in &previous.manifests {
@@ -77,6 +95,56 @@ impl TBankClient {
 }
 
 impl TBankInstrumentUniverse {
+    fn saved_option_legs(&self, asset: &InstrumentManifest) -> anyhow::Result<Self> {
+        let ids = self.option_chain_legs(asset, |_| true)?;
+        anyhow::ensure!(
+            ids.len() + 1 == self.manifests.len()
+                && self.listing_details.contains_key(&asset.mapping.instrument),
+            "invalid option chain selection"
+        );
+        Self::from_catalogs(&[(self, Some(&ids))])
+    }
+
+    fn reconcile_option_chain(
+        &self,
+        previous: &Self,
+        asset: &InstrumentManifest,
+        current: &Self,
+        at: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        let expiries = self
+            .manifests
+            .iter()
+            .filter_map(|leg| leg.expected_expiry)
+            .collect::<HashSet<_>>();
+        let ids = current.option_chain_legs(asset, |expiry| expiries.contains(&expiry))?;
+
+        // A reassignment outside the selected expiries must not escape detection.
+        for (id, uid) in &self.retired_derivatives {
+            anyhow::ensure!(
+                !current.positions.contains_key(id) && !current.ids.contains_key(uid),
+                "conflicting retired derivative identity for {id}"
+            );
+        }
+
+        for leg in &self.manifests {
+            let id = leg.mapping.instrument;
+            if !self.active_window(id)?.contains(at) {
+                anyhow::ensure!(
+                    !current.positions.contains_key(&id)
+                        && !current.ids.contains_key(&leg.mapping.uid),
+                    "reused expired derivative identity for {id}"
+                );
+            }
+        }
+        let selected = Self::from_catalogs(&[(current, Some(&ids))])?;
+        let refreshed = self.reconcile_derivatives(&selected, at)?;
+        Self::from_catalogs(&[
+            (previous, Some(&[asset.mapping.instrument])),
+            (&refreshed, None),
+        ])
+    }
+
     fn active_window(&self, id: InstrumentId) -> anyhow::Result<DerivativeTradingWindow> {
         anyhow::ensure!(
             self.listing_details.contains_key(&id),
@@ -520,6 +588,112 @@ mod tests {
         row["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
         row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
         row
+    }
+
+    fn option(ticker: &str, expiry: u64) -> Value {
+        let mut row = future_listing();
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("futuresType");
+        fields.remove("minPriceIncrementAmount");
+        row["uid"] = json!(ticker);
+        row["ticker"] = json!(ticker);
+        row["lot"] = json!(1);
+        row["positionUid"] = json!(format!("{ticker}-position"));
+        row["basicAssetPositionUid"] = json!("position");
+        row["classCode"] = json!("SPBOPT");
+        row["direction"] = json!("OPTION_DIRECTION_CALL");
+        row["style"] = json!("OPTION_STYLE_EUROPEAN");
+        row["strikePrice"] = json!({"units":"270","currency":"rub"});
+        row["paymentType"] = json!("OPTION_PAYMENT_TYPE_PREMIUM");
+        row["settlementType"] = json!("OPTION_EXECUTION_TYPE_CASH_SETTLEMENT");
+        row["settlementCurrency"] = json!("rub");
+        row["expirationDate"] = json!(format!("1970-01-01T00:00:00.{expiry:09}Z"));
+        row
+    }
+
+    #[rstest::rstest]
+    fn option_chain_refresh_retains_publications_and_scopes_new_strikes() {
+        let prior = TBankInstrumentUniverse::from_listings(
+            &[
+                (InstrumentFamily::Share, listing()),
+                (InstrumentFamily::Option, option("OLD", 20)),
+                (InstrumentFamily::Option, option("KEEP", 30)),
+            ],
+            5.into(),
+        )
+        .unwrap();
+        let saved = prior.snapshot_json().unwrap();
+        let prior = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        let asset = &prior.manifests[0];
+        let legs = prior.saved_option_legs(asset).unwrap();
+        let mut new = option("NEW", 30);
+        new["strikePrice"]["units"] = json!("280");
+        let mut other = option("OTHER", 30);
+        other["basicAssetPositionUid"] = json!("other-position");
+        other["basicAsset"] = json!("OTHER");
+        let mut rows = vec![
+            (InstrumentFamily::Option, new),
+            (InstrumentFamily::Option, other),
+            (InstrumentFamily::Option, option("LATER", 40)),
+            (InstrumentFamily::Option, option("KEEP", 30)),
+            (InstrumentFamily::Option, option("OLD", 20)),
+        ];
+        let fresh = TBankInstrumentUniverse::from_listings(&rows, 7.into()).unwrap();
+        let refreshed = legs
+            .reconcile_option_chain(&prior, asset, &fresh, 8.into())
+            .unwrap();
+        let ids = refreshed
+            .mappings()
+            .map(|m| m.instrument)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids[3], fresh.id_by_uid("NEW").unwrap());
+        let original =
+            TBankInstrumentUniverse::from_catalogs(&[(&refreshed, Some(&ids[..3]))]).unwrap();
+        assert_eq!(original.snapshot_json().unwrap(), saved);
+        rows.pop();
+        let missing = TBankInstrumentUniverse::from_listings(&rows, 9.into()).unwrap();
+        assert!(
+            legs.reconcile_option_chain(&prior, asset, &missing, 10.into())
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    fn option_chain_refresh_rejects_reuse_outside_the_selected_expiry() {
+        let prior = TBankInstrumentUniverse::from_listings(
+            &[
+                (InstrumentFamily::Share, listing()),
+                (InstrumentFamily::Option, option("OLD", 20)),
+            ],
+            5.into(),
+        )
+        .unwrap();
+        let asset = &prior.manifests[0];
+        let legs = prior.saved_option_legs(asset).unwrap();
+        let mut next = option("NEW", 20);
+        next["lastTradeDate"] = json!("1970-01-01T00:00:00.000000019Z");
+        let mut rows = vec![(InstrumentFamily::Option, next)];
+        let fresh = TBankInstrumentUniverse::from_listings(&rows, 16.into()).unwrap();
+        let rolled = legs
+            .reconcile_option_chain(&prior, asset, &fresh, 16.into())
+            .unwrap();
+        assert_eq!(rolled.retired_derivatives.len(), 1);
+        let mut reused = option("OTHER", 40);
+        reused["uid"] = json!("OLD");
+        reused["lastTradeDate"] = json!("1970-01-01T00:00:00.000000035Z");
+        rows.push((InstrumentFamily::Option, reused));
+        let current = TBankInstrumentUniverse::from_listings(&rows, 17.into()).unwrap();
+        assert!(
+            legs.reconcile_option_chain(&prior, asset, &current, 17.into())
+                .is_err()
+        );
+        let remaining = rolled.saved_option_legs(asset).unwrap();
+        assert!(
+            remaining
+                .reconcile_option_chain(&rolled, asset, &current, 17.into())
+                .is_err()
+        );
     }
 
     fn futures(rows: &[Value], at: u64) -> TBankInstrumentUniverse {

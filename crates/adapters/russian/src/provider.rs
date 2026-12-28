@@ -2299,16 +2299,27 @@ impl TBankInstrumentUniverse {
         expiry: Option<UnixNanos>,
     ) -> anyhow::Result<Self> {
         let asset = self.manifest(&underlying)?;
+        let mut ids = self.option_chain_legs(asset, |at| expiry.is_none_or(|value| at == value))?;
+        ids.insert(0, underlying);
+        Self::from_catalogs(&[(self, Some(&ids))])
+    }
+
+    fn option_chain_legs(
+        &self,
+        asset: &InstrumentManifest,
+        include: impl Fn(UnixNanos) -> bool,
+    ) -> anyhow::Result<Vec<InstrumentId>> {
+        let underlying = asset.mapping.instrument;
         let asset_type = match asset.family {
             InstrumentFamily::Share | InstrumentFamily::Fund => "TYPE_SECURITY",
             InstrumentFamily::Currency => "TYPE_CURRENCY",
             _ => anyhow::bail!("unsupported option underlying {underlying}"),
         };
-        let mut ids = vec![underlying];
+        let mut ids = Vec::new();
 
         for leg in &self.manifests {
             if leg.family != InstrumentFamily::Option
-                || (expiry.is_some() && leg.expected_expiry != expiry)
+                || !include(leg.expected_expiry.context("missing option expiry")?)
             {
                 continue;
             }
@@ -2335,8 +2346,8 @@ impl TBankInstrumentUniverse {
                 .with_context(|| format!("missing option trading window for {id}"))?;
             ids.push(id);
         }
-        anyhow::ensure!(ids.len() > 1, "no matching options for {underlying}");
-        Self::from_catalogs(&[(self, Some(&ids))])
+        anyhow::ensure!(!ids.is_empty(), "no matching options for {underlying}");
+        Ok(ids)
     }
 
     /// Builds the trade source map for the data engine and greeks calculator.
