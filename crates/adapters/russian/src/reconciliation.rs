@@ -1,7 +1,7 @@
 //! Bounded broker operation collection and strict terminal fill matching.
 //! Read-only RPCs; no retries of mutating calls and no inference of missing costs.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -59,6 +59,16 @@ fn operation_start(order: &PreparedOrder) -> nautilus_core::UnixNanos {
         .into()
 }
 
+// Compare before projecting to money and fills. A replacement posting can
+// preserve both the debit ID and amount while changing its timestamp.
+fn stable_sandbox_posting(
+    first: (Value, Option<Value>),
+    second: &(Value, Option<Value>),
+) -> anyhow::Result<(Value, Option<Value>)> {
+    anyhow::ensure!(&first == second, "unstable sandbox commission audit");
+    Ok(first)
+}
+
 impl OrderJournal {
     pub(crate) fn retain_disputed_sandbox_trades(
         &mut self,
@@ -71,8 +81,7 @@ impl OrderJournal {
         anyhow::ensure!(
             self.production_instrument().is_none()
                 && self.matched_costs(request).is_none()
-                && self.unconfirmed_replacement().is_none()
-                && &first == second,
+                && self.unconfirmed_replacement().is_none(),
             "disputed trade requires stable unmatched sandbox evidence"
         );
         let mut obs = self
@@ -83,7 +92,7 @@ impl OrderJournal {
             obs.status.is_terminal() && obs.lots_executed > 0,
             "expected terminal sandbox order with executions"
         );
-        let (operation, debit) = first;
+        let (operation, debit) = stable_sandbox_posting(first, second)?;
         let debit = debit.context("missing disputed sandbox debit")?;
         let (audit, stages) =
             self.audit_sandbox_execution(request, verified, operation, Some(&debit))?;
@@ -129,6 +138,28 @@ impl OrderJournal {
     }
 }
 
+// A per-RPC timeout cannot bound two paginated reads. Check elapsed time
+// again after polling because synchronous replay can overrun a Tokio timer.
+pub(crate) async fn bounded_sandbox_audit<T>(
+    max_age_ns: u64,
+    audit: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        (1..=120_000_000_000).contains(&max_age_ns),
+        "invalid sandbox audit age"
+    );
+    let budget = Duration::from_nanos(max_age_ns);
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(budget, audit)
+        .await
+        .context("sandbox audit timed out")??;
+    anyhow::ensure!(
+        start.elapsed() <= budget,
+        "sandbox audit exceeded age limit"
+    );
+    Ok(result)
+}
+
 impl crate::execution_client::TBankSandboxExecutionConfig {
     /// Compare a terminal share or fund order with its posted operation and fee debit.
     /// Without an order ID, inspect the quarantined request. Requires a stopped node.
@@ -141,6 +172,17 @@ impl crate::execution_client::TBankSandboxExecutionConfig {
         &self,
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<crate::reports::SandboxCommissionAudit> {
+        bounded_sandbox_audit(
+            self.max_age_ns,
+            Box::pin(self.read_order_commission(client_order_id)),
+        )
+        .await
+    }
+
+    async fn read_order_commission(
+        &self,
+        client_order_id: Option<ClientOrderId>,
+    ) -> anyhow::Result<SandboxCommissionAudit> {
         use crate::tbank::Environment;
         let config = &self.reconciliation;
         let journal =
@@ -191,19 +233,26 @@ impl crate::execution_client::TBankSandboxExecutionConfig {
                 observation.actual_commission == prior.actual_commission,
                 "sandbox order commission changed since journal observation"
             );
-            let (operation, debit) =
+            let posting =
                 sandbox_operation_and_fee(&client, order, &observation, config.max_operation_pages)
                     .await?;
-            let (audit, stages) =
-                journal.audit_sandbox_execution(request, verified, operation, debit.as_ref())?;
-            crate::reports::verify_execution_prefix(order, &observation, &stages)?;
-            let debit_id = debit.map(|row| row["id"].clone());
-            Ok::<_, anyhow::Error>((audit, stages, observation.order_date, debit_id))
+            Ok::<_, anyhow::Error>((observation, posting))
         };
-        let first = read().await?;
-        let second = read().await?;
-        anyhow::ensure!(first == second, "unstable sandbox commission audit");
-        Ok(first.0)
+        let (first, posting) = read().await?;
+        let (second, repeated) = read().await?;
+        second.follows(&first)?;
+        anyhow::ensure!(
+            first.order_date == second.order_date,
+            "unstable sandbox commission audit"
+        );
+        let (operation, debit) = stable_sandbox_posting(posting, &repeated)?;
+        let (audit, stages) =
+            journal.audit_sandbox_execution(request, verified, operation, debit.as_ref())?;
+
+        for observation in [&first, &second] {
+            crate::reports::verify_execution_prefix(order, observation, &stages)?;
+        }
+        Ok(audit)
     }
 }
 
@@ -662,6 +711,52 @@ fn decode_active_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn sandbox_posting_rejects_retimed_trade_or_debit_with_unchanged_totals() {
+        let trade = json!({"id":"trade", "date":"2026-01-01T10:00:00Z"});
+        let debit = json!({"id":"fee", "date":"2026-01-01T10:00:00Z", "payment":{"nano":-500}});
+        let original = (trade.clone(), Some(debit.clone()));
+        assert_eq!(
+            stable_sandbox_posting(original.clone(), &original).unwrap(),
+            original
+        );
+
+        for mut changed in [trade, debit] {
+            changed["date"] = json!("2026-01-01T10:00:01Z");
+            let repeated = if changed["id"] == "trade" {
+                (changed, original.1.clone())
+            } else {
+                (original.0.clone(), Some(changed))
+            };
+            assert!(stable_sandbox_posting(original.clone(), &repeated).is_err());
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn sandbox_audit_bounds_the_entire_read() {
+        for age in [0, 120_000_000_001] {
+            assert!(
+                bounded_sandbox_audit::<()>(age, async {
+                    panic!("invalid age must fail before reading")
+                })
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            bounded_sandbox_audit(1_000_000, std::future::pending::<anyhow::Result<()>>())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            bounded_sandbox_audit(120_000_000_000, async { Ok(42) })
+                .await
+                .unwrap(),
+            42
+        );
+    }
 
     #[rstest::rstest]
     fn operation_cursor_requires_a_consistent_end_and_unique_progress() {

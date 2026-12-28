@@ -5738,7 +5738,8 @@ order with the executed operation and its linked fee debit. The Rust method
 `TBankSandboxExecutionConfig::audit_order_commission` and Python method
 below use two independent broker reads under the journal lock. Pass the
 client order ID to inspect a particular order or omit it to inspect the
-quarantined request.
+quarantined request. The complete operation and linked debit must agree
+across both reads, including posting times.
 
 ```python
 audit = await execution_config.audit_order_commission()
@@ -5763,6 +5764,12 @@ call `TBankSandboxExecutionConfig::audit_cash_balance` in Rust or
 The audit requires stable custody and cash, no active orders or stops,
 and a terminal journal order for every trade since opening. Later deposits
 and withdrawals require separate reconciliation.
+
+Each audit uses one `max_age_ns` budget for the entire call, including
+pagination and replay. For the cash audit, both history reads must fall
+between the two account snapshots. The first history cutoff must cover
+every retained terminal order observation. After a timeout or clock
+regression, repeat the complete audit while the node is stopped.
 
 Compare `wallet_rub_nanos` with `operations_rub_nanos` from replay and
 `orders_rub_nanos` from the same replay using order fees in place of

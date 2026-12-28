@@ -12,7 +12,7 @@ use crate::{
     execution_client::TBankSandboxExecutionConfig,
     order_journal::OrderJournal,
     provider::VerifiedInstrument,
-    reconciliation::{account_operations, active_requests},
+    reconciliation::{account_operations, active_requests, bounded_sandbox_audit},
     reports::SandboxCommissionAudit,
     tbank::{Environment, TBankClient},
 };
@@ -51,6 +51,10 @@ impl TBankSandboxExecutionConfig {
     /// Returns an error if the journal, listings, trades or custody are incomplete,
     /// the broker reads are unstable, or an operation cannot be attributed.
     pub async fn audit_cash_balance(&self) -> anyhow::Result<SandboxCashAudit> {
+        bounded_sandbox_audit(self.max_age_ns, Box::pin(self.read_cash_balance())).await
+    }
+
+    async fn read_cash_balance(&self) -> anyhow::Result<SandboxCashAudit> {
         let config = &self.reconciliation;
         let account = &config.broker_account;
         let journal = OrderJournal::read_scoped(&config.journal_path, account, None)?;
@@ -58,8 +62,7 @@ impl TBankSandboxExecutionConfig {
             .rest_spot_baseline()
             .context("missing sandbox opening history")?;
         anyhow::ensure!(
-            (1..=120_000_000_000).contains(&self.max_age_ns)
-                && (1..=100).contains(&config.max_operation_pages)
+            (1..=100).contains(&config.max_operation_pages)
                 && journal.unconfirmed_replacement().is_none(),
             "invalid sandbox cash audit limits or pending replacement"
         );
@@ -94,17 +97,25 @@ impl TBankSandboxExecutionConfig {
             // Pagination order may vary. Compare the full records, including debit
             // IDs and timestamps that are not retained in the projected totals.
             rows.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-            Ok::<_, anyhow::Error>((at, rows))
+            Ok::<_, anyhow::Error>((at, get_atomic_clock_realtime().get_time_ns(), rows))
         };
-        let (at, first) = read().await?;
-        let (through, repeated) = read().await?;
+        let (at, end, first) = read().await?;
+        let (through, finish, repeated) = read().await?;
         anyhow::ensure!(
-            through >= at && first == repeated,
+            first == repeated,
             "sandbox operation evidence changed between reads"
         );
         drop(repeated);
         let (ledger, fees) = audit_history(&journal, opening, &config.instruments, at, first)?;
         let (after, right) = inventory().await?;
+        verify_audit_sequence([
+            left.window.received_at,
+            at,
+            end,
+            through,
+            finish,
+            after.positions_window.started_at,
+        ])?;
         after.verify_positions(&ledger.positions)?;
         unencumbered_cash_balance(
             &before,
@@ -122,6 +133,14 @@ impl TBankSandboxExecutionConfig {
             fees,
         )
     }
+}
+
+fn verify_audit_sequence(times: [UnixNanos; 6]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        times.is_sorted(),
+        "sandbox history reads outside account observation interval"
+    );
+    Ok(())
 }
 
 fn project(
@@ -209,6 +228,11 @@ fn audit_history(
             .latest(request)
             .context("missing sandbox observation")?;
         anyhow::ensure!(obs.status.is_terminal(), "nonterminal sandbox order");
+        anyhow::ensure!(
+            obs.observed_at <= at,
+            "sandbox observation after history cutoff"
+        );
+
         if obs.lots_executed == 0 {
             continue;
         }
@@ -250,6 +274,19 @@ mod tests {
             posted_fee_rub_nanos: posted,
             journal_has_conflict: true,
             execution_facts: Vec::new(),
+        }
+    }
+
+    #[rstest::rstest]
+    fn rejects_clock_regression_at_each_history_boundary() {
+        let times = [1, 2, 3, 4, 5, 6].map(UnixNanos::from);
+        verify_audit_sequence(times).unwrap();
+        verify_audit_sequence([1.into(); 6]).unwrap();
+
+        for index in 1..times.len() {
+            let mut out_of_order = times;
+            out_of_order.swap(index - 1, index);
+            assert!(verify_audit_sequence(out_of_order).is_err());
         }
     }
 
@@ -323,6 +360,15 @@ mod tests {
             "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BROKER_FEE",
             "payment":trade["commission"]
         });
+        let error = audit_history(
+            &journal,
+            &opening,
+            instruments,
+            19.into(),
+            vec![debit.clone(), trade.clone()],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("after history cutoff"));
         let read = |rows| audit_history(&journal, &opening, instruments, 20.into(), rows);
         assert!(read(vec![trade.clone()]).is_err());
         let (ledger, fees) = read(vec![debit.clone(), trade.clone()]).unwrap();
