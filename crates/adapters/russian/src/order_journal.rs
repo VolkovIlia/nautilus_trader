@@ -2643,6 +2643,7 @@ impl OrderJournal {
             if cmd.open_only && obs.status.is_terminal() {
                 continue;
             }
+            self.verify_private_progress(&entry.order, obs)?;
             let mut report = crate::reports::order_report(account, &entry.order, obs)?;
 
             if obs.status.is_terminal() {
@@ -3580,6 +3581,34 @@ impl OrderJournal {
         order.native_units(lots)
     }
 
+    // REST may legitimately lag either private stream. Keep its observation
+    // for reconciliation, but never treat it as current execution evidence.
+    fn verify_private_progress(
+        &self,
+        order: &PreparedOrder,
+        obs: &BrokerOrderObservation,
+    ) -> anyhow::Result<()> {
+        if obs.status.is_terminal() {
+            return Ok(());
+        }
+        let venue = &obs.venue_order_id;
+
+        if let Some(trades) = self.private_order_trades.get(venue) {
+            anyhow::ensure!(
+                trades.units <= order.native_units(obs.lots_executed)?,
+                "order observation lags private trades"
+            );
+        }
+
+        if let Some(state) = self.private_state(venue) {
+            anyhow::ensure!(
+                !state.status.is_terminal() && state.executed <= obs.lots_executed,
+                "order observation lags private order state"
+            );
+        }
+        Ok(())
+    }
+
     fn private_trades_exceed_limit(
         &self,
         uid: &str,
@@ -3877,6 +3906,7 @@ impl OrderJournal {
             .latest
             .as_ref()
             .context("missing execution prefix observation")?;
+        self.verify_private_progress(&entry.order, observation)?;
         let stages = self
             .stages(id)
             .context("missing execution stage inventory")?;
@@ -5417,6 +5447,7 @@ impl OrderJournal {
             let intent = self.order(id).context("missing working order intent")?;
             let initial = self.submission_intent(id)?;
             let obs = self.latest(id).context("unknown working order outcome")?;
+            self.verify_private_progress(intent, obs)?;
             anyhow::ensure!(
                 obs.status == crate::orders::BrokerOrderStatus::New
                     && obs.lots_executed == 0
@@ -7671,6 +7702,7 @@ impl OrderJournal {
                     .latest
                     .as_ref()
                     .context("missing original order observation")?;
+                self.verify_private_progress(&original.order, observed)?;
                 anyhow::ensure!(
                     observed.status == crate::orders::BrokerOrderStatus::New
                         && observed.lots_executed == 0,
@@ -12538,6 +12570,190 @@ mod tests {
                 if trades_first { 2 } else { 1 }
             );
         }
+    }
+
+    #[rstest::rstest]
+    fn private_cancellation_fences_only_the_lagging_venue_order(
+        #[values(false, true)] production: bool,
+    ) {
+        use crate::{
+            orders::BrokerOrderStatus,
+            recovery::tests::{working_journal, working_pair},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = working_journal(&path, production);
+        let pair = working_pair(&mut journal, true);
+        let id = pair.snapshots[0].0;
+        let peer = pair.snapshots[1].0;
+        let mut obs = journal.latest(id).unwrap().clone();
+        let first = PrivateOrderState {
+            session: UUID4::new(),
+            ordinal: 1,
+            stream_id: "orders".into(),
+            account: "account".into(),
+            venue_order_id: obs.venue_order_id.clone(),
+            request_id: Some(id.to_string()),
+            instrument_uid: journal.order(id).unwrap().uid().into(),
+            side: OrderSide::Buy,
+            status: BrokerOrderStatus::Cancelled,
+            order_type: 1,
+            time_in_force: 1,
+            lot_size: 10,
+            requested: 2,
+            executed: 0,
+            left: 0,
+            cancelled: 2,
+            created_at: obs.order_date,
+            completion_at: Some(14.into()),
+            received_at: 14.into(),
+            trades: vec![],
+            provisional: false,
+        };
+        journal.observe_private_state(first).unwrap();
+        let mut query = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            30.into(),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(journal.retained_order_status_reports(&query).is_err());
+        assert!(journal.complete_execution_prefix(id).is_err());
+        journal.verify_working_limits(&[peer]).unwrap();
+        query.instrument_id = Some(journal.order(peer).unwrap().instrument());
+        assert_eq!(
+            journal.retained_order_status_reports(&query).unwrap().len(),
+            1
+        );
+        obs.status = BrokerOrderStatus::Cancelled;
+        obs.observed_at = 15.into();
+        journal.observe(obs).unwrap();
+        query.instrument_id = None;
+        assert_eq!(
+            journal.retained_order_status_reports(&query).unwrap().len(),
+            1
+        );
+        assert_eq!(journal.pending(), vec![peer]);
+    }
+
+    #[rstest::rstest]
+    fn private_trade_fences_lagging_working_limit(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] trade_first: bool,
+    ) {
+        use nautilus_model::{financial::ExactMoney, types::Quantity};
+        use rust_decimal::Decimal;
+
+        use crate::orders::{BrokerOrderStatus, OrderInstruction, tests::fixture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("working.jsonl");
+        let order = prepared();
+        let id = order.request_id();
+        let scope = production.then_some(order.instrument());
+        let mut journal = crate::recovery::tests::working_journal(&path, production);
+        journal.admit_submit(order.clone()).unwrap();
+        let mut obs = BrokerOrderObservation {
+            request_id: id,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 2,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 13.into(),
+            order_date: Some(12.into()),
+        };
+        let query = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            30.into(),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        if !trade_first {
+            journal.observe(obs.clone()).unwrap();
+            journal.verify_working_limits(&[id]).unwrap();
+            assert_eq!(
+                journal.retained_order_status_reports(&query).unwrap().len(),
+                1
+            );
+        }
+        journal
+            .observe_private(PrivateTradeBatch {
+                session: UUID4::new(),
+                ordinal: 1,
+                stream_id: "trades".into(),
+                account: order.account().into(),
+                venue_order_id: obs.venue_order_id.clone(),
+                instrument_uid: order.uid().into(),
+                side: order.side(),
+                created_at: 14.into(),
+                received_at: 15.into(),
+                trades: vec![PrivateTrade {
+                    trade_id: "first".into(),
+                    quantity: 10,
+                    quote_nanos: 100_250_000_000,
+                    execution_at: 14.into(),
+                }],
+            })
+            .unwrap();
+
+        if trade_first {
+            obs.observed_at = 16.into();
+            journal.observe(obs.clone()).unwrap();
+        }
+        let (instrument, terms) = fixture();
+        let revised = PreparedOrder::prepare(
+            order.account(),
+            UUID4::new(),
+            order.client_order_id(),
+            &instrument,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::from(100)),
+            15.into(),
+            5,
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            assert!(journal.verify_working_limits(&[id]).is_err());
+            assert!(journal.retained_order_status_reports(&query).is_err());
+            assert!(journal.complete_execution_prefix(id).is_err());
+            assert!(journal.admit_replace(id, revised.clone()).is_err());
+            assert_eq!(journal.pending(), vec![id]);
+            drop(journal);
+            journal = OrderJournal::reopen_scoped(&path, order.account(), scope).unwrap();
+        }
+        obs.status = BrokerOrderStatus::Partial;
+        obs.lots_executed = 1;
+        obs.stages.push(BrokerFillStage {
+            trade_id: "first".into(),
+            lots: 1,
+            price: ExactMoney {
+                currency: "RUB".parse().unwrap(),
+                amount_nanos: 100_250_000_000,
+            },
+            execution_at: 14.into(),
+        });
+        obs.observed_at = 17.into();
+        journal.observe(obs).unwrap();
+        assert_eq!(journal.complete_execution_prefix(id).unwrap().len(), 1);
+        let reports = journal.retained_order_status_reports(&query).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].filled_qty, Quantity::from(10));
     }
 
     #[rstest::rstest]

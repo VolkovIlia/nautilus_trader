@@ -15173,14 +15173,9 @@ def test_offline_order_submission_source_before_broker_reply(
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("market", [False, True])
-def test_offline_journal_partial_execution_from_saved_catalog(tmp_path: Path, market: bool) -> None:
-    """
-    Recover exact native quantities without inventing a final commission.
-    """
+def _partial_execution_records(path: Path, market: bool) -> tuple[str, Equity, dict, dict]:
     provider, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
     saved = provider.snapshot_json()
-    path = tmp_path / "partial.jsonl"
     TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]").create_journal()
     request = UUID4()
 
@@ -15227,6 +15222,67 @@ def test_offline_journal_partial_execution_from_saved_catalog(tmp_path: Path, ma
         "order_date": 101,
     }
 
+    return saved, equity, order, observation
+
+
+def test_offline_journal_waits_for_status_after_private_trade(tmp_path: Path) -> None:
+    """
+    Refuse stale open reports until the broker confirms the privately observed fill.
+    """
+    path = tmp_path / "lagging.jsonl"
+    _, equity, order, partial = _partial_execution_records(path, market=False)
+    initial = partial | {
+        "status": "EXECUTION_REPORT_STATUS_NEW",
+        "lots_executed": 0,
+        "stages": [],
+    }
+
+    batch = {
+        "session": str(UUID4()),
+        "ordinal": 1,
+        "stream_id": "trades",
+        "account": "demo",
+        "venue_order_id": partial["venue_order_id"],
+        "instrument_uid": order["uid"],
+        "side": order["side"],
+        "created_at": 103,
+        "received_at": 104,
+        "trades": [
+            {
+                "trade_id": "one",
+                "quantity": 10,
+                "quote_nanos": order["price_nanos"],
+                "execution_at": 102,
+            },
+        ],
+    }
+
+    with path.open("ab") as stream:
+        for record in [{"Submit": order}, {"Observe": initial}, {"PrivateTrades": batch}]:
+            stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+
+    before = path.read_bytes()
+    for _ in range(2):
+        journal = TBankOrderJournal(path, "demo")
+        with pytest.raises(RuntimeError, match="order observation lags private trades"):
+            journal.read_order_status_reports(instrument_id=equity.id, open_only=True)
+    assert path.read_bytes() == before
+
+    with path.open("ab") as stream:
+        record = {"Observe": partial | {"observed_at": 105}}
+        stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+
+    (report,) = journal.read_order_status_reports(open_only=True)
+    assert report.filled_qty == Quantity.from_int(10)
+
+
+@pytest.mark.parametrize("market", [False, True])
+def test_offline_journal_partial_execution_from_saved_catalog(tmp_path: Path, market: bool) -> None:
+    """
+    Recover exact native quantities without inventing a final commission.
+    """
+    path = tmp_path / "partial.jsonl"
+    saved, equity, order, observation = _partial_execution_records(path, market)
     with path.open("ab") as stream:
         for record in [{"Submit": order}, {"Observe": observation}]:
             stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")

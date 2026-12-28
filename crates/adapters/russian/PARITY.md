@@ -5793,7 +5793,16 @@ counterparts verify the listing of every local order before applying filters.
 Keep every journaled listing in the config and use `instrument_id` to select
 one contract. An incomplete inventory fails even for an empty time window.
 
-Offline open statuses can be stale. The default query covers local orders.
+Offline open statuses reflect the last broker observation. A private trade
+or order update can arrive before the corresponding REST response. If the
+private streams already show more executed units or a terminal state, the
+journal retains the delayed response for reconciliation. It rejects status
+queries covering that order, complete execution prefix reads and attempts
+to replace it as unfilled. This check also applies after restart. Refresh
+the broker status and reconcile the executions before retrying. An
+instrument filter can still select an unaffected listing.
+
+The default query covers local orders.
 To include executed orders from the verified opening, use the original
 instrument definitions and request the opening explicitly.
 
