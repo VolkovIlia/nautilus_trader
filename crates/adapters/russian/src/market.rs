@@ -435,32 +435,59 @@ where
     Ok(rows)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusResponse {
+    trading_statuses: Vec<Value>,
+}
+
+fn decode_status(
+    mapping: &MarketMapping,
+    row: Value,
+    at: UnixNanos,
+) -> anyhow::Result<TradingStatus> {
+    let wire: WireStatus = serde_json::from_value(row).context("invalid trading status")?;
+    wire.decode(mapping, at)
+}
+
 fn decode_statuses(
     mappings: &[MarketMapping],
     response: Value,
     at: UnixNanos,
 ) -> anyhow::Result<Vec<TradingStatus>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Response {
-        #[serde(default)]
-        trading_statuses: Vec<Value>,
-    }
-
-    let response: Response = serde_json::from_value(response)?;
+    let response: StatusResponse = serde_json::from_value(response)?;
     decode_snapshot_rows(mappings, response.trading_statuses, |mapping, row| {
-        let wire: WireStatus = serde_json::from_value(row).context("invalid trading status")?;
-        wire.decode(mapping, at)
+        decode_status(mapping, row, at)
     })
+}
+
+fn decode_status_snapshot(
+    mappings: &[MarketMapping],
+    response: Value,
+    at: UnixNanos,
+) -> anyhow::Result<Vec<Option<TradingStatus>>> {
+    let response: StatusResponse = serde_json::from_value(response)?;
+    let mut rows = bind_snapshot_rows(mappings, response.trading_statuses)?;
+    mappings
+        .iter()
+        .map(|mapping| {
+            rows.remove(&mapping.instrument)
+                .map(|row| {
+                    decode_status(mapping, row, at).with_context(|| {
+                        format!("invalid trading status for {}", mapping.instrument)
+                    })
+                })
+                .transpose()
+        })
+        .collect()
 }
 
 // Bind rows before parsing their payloads. The broker can return a UID
 // without a price even when the listing has a trading status.
-fn decode_snapshot_rows<T>(
+fn bind_snapshot_rows(
     mappings: &[MarketMapping],
     rows: Vec<Value>,
-    decode: impl Fn(&MarketMapping, Value) -> anyhow::Result<T>,
-) -> anyhow::Result<Vec<T>> {
+) -> anyhow::Result<HashMap<InstrumentId, Value>> {
     let mut by_uid = HashMap::new();
 
     for row in rows {
@@ -477,6 +504,15 @@ fn decode_snapshot_rows<T>(
             mapping.instrument
         );
     }
+    Ok(by_uid)
+}
+
+fn decode_snapshot_rows<T>(
+    mappings: &[MarketMapping],
+    rows: Vec<Value>,
+    decode: impl Fn(&MarketMapping, Value) -> anyhow::Result<T>,
+) -> anyhow::Result<Vec<T>> {
+    let mut by_uid = bind_snapshot_rows(mappings, rows)?;
     let mut result = Vec::with_capacity(mappings.len());
     let mut failures = Vec::new();
 
@@ -1304,6 +1340,24 @@ impl TBankClient {
         collect_snapshot_batches(mappings, |batch| self.trading_statuses(batch)).await
     }
 
+    /// Discover trading statuses in request order, including listings omitted by the broker.
+    /// Each group of up to 16 has its own receipt time. A missing row yields `None`
+    /// and grants no permissions. Use `batched_trading_statuses` for strict checks.
+    ///
+    /// # Errors
+    /// Returns an error if the selection is invalid, a request fails, or a response
+    /// lacks a status array or contains malformed, foreign or duplicate rows.
+    pub async fn trading_status_snapshot(
+        &self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<Vec<Option<TradingStatus>>> {
+        collect_snapshot_batches(mappings, |batch| async move {
+            let response = self.status_response(batch).await?;
+            decode_status_snapshot(batch, response, get_atomic_clock_realtime().get_time_ns())
+        })
+        .await
+    }
+
     /// Read current permissions for one group of up to 16 instruments in request order.
     /// The receipt timestamp is shared, but the exchange states need not be simultaneous.
     ///
@@ -1315,19 +1369,22 @@ impl TBankClient {
         mappings: &[MarketMapping],
     ) -> anyhow::Result<Vec<TradingStatus>> {
         validate_snapshot_batch(mappings)?;
-        let ids: Vec<_> = mappings.iter().map(|m| m.uid.as_str()).collect();
-        let response = self
-            .post(
-                "MarketDataService",
-                "GetTradingStatuses",
-                json!({"instrumentId": ids}),
-            )
-            .await?;
+        let response = self.status_response(mappings).await?;
         decode_statuses(
             mappings,
             response,
             get_atomic_clock_realtime().get_time_ns(),
         )
+    }
+
+    async fn status_response(&self, mappings: &[MarketMapping]) -> anyhow::Result<Value> {
+        let ids: Vec<_> = mappings.iter().map(|m| m.uid.as_str()).collect();
+        self.post(
+            "MarketDataService",
+            "GetTradingStatuses",
+            json!({"instrumentId": ids}),
+        )
+        .await
     }
 }
 
@@ -1425,6 +1482,53 @@ pub(crate) mod tests {
                 ..mapping()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn trading_status_snapshot_preserves_omissions_across_groups() {
+        let mappings = snapshot_selection();
+        let statuses = collect_snapshot_batches(&mappings, |batch| async move {
+            let rows = batch.iter().rev()
+                .filter(|m| !matches!(m.uid.as_str(), "uid-0" | "uid-15" | "uid-16" | "uid-34"))
+                .map(|m| json!({"instrumentUid":m.uid,"tradingStatus":"SECURITY_TRADING_STATUS_NORMAL_TRADING",
+                                "onlyBestPrice":true,"limitOrderAvailableFlag":true}))
+                .collect::<Vec<_>>();
+            let response = json!({"tradingStatuses":rows});
+            assert!(decode_statuses(batch, response.clone(), received()).is_err());
+            decode_status_snapshot(batch, response, received())
+        }).await.unwrap();
+        assert_eq!(statuses.len(), mappings.len());
+
+        for (index, row) in statuses.iter().enumerate() {
+            if matches!(index, 0 | 15 | 16 | 34) {
+                assert!(row.is_none());
+            } else {
+                let status = row.as_ref().unwrap();
+                assert_eq!(status.instrument, mappings[index].instrument);
+                assert_eq!(status.observed_at, received());
+                assert!(!status.limit_orders);
+            }
+        }
+        let empty = decode_status_snapshot(&[mapping()], json!({"tradingStatuses":[]}), received())
+            .unwrap();
+        assert!(matches!(empty.as_slice(), [None]));
+    }
+
+    #[rstest::rstest]
+    fn trading_status_snapshot_rejects_invalid_evidence() {
+        let row = json!({"instrumentUid":"verified-uid","tradingStatus":"SECURITY_TRADING_STATUS_NORMAL_TRADING"});
+
+        for response in [
+            json!({}),
+            json!({"tradingStatuses":null}),
+            json!({"tradingStatuses":[row,row]}),
+            json!({"tradingStatuses":[{"instrumentUid":"foreign","tradingStatus":"status"}]}),
+            json!({"tradingStatuses":[{"tradingStatus":"status"}]}),
+            json!({"tradingStatuses":[{"instrumentUid":"verified-uid","tradingStatus":" "}]}),
+            json!({"tradingStatuses":[{"instrumentUid":"verified-uid","tradingStatus":"status","apiTradeAvailableFlag":1}]}),
+        ] {
+            assert!(decode_status_snapshot(&[mapping()], response, received()).is_err());
+        }
     }
 
     #[tokio::test]

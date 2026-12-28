@@ -1517,13 +1517,14 @@ fn provider_snapshot_mappings(
 
 fn snapshot_mappings(
     instruments: Vec<(PyRussianBarMapping, String)>,
+    validate: fn(&[MarketMapping]) -> anyhow::Result<()>,
 ) -> PyResult<Vec<MarketMapping>> {
     let mappings = instruments
         .into_iter()
         .map(|(mapping, uid)| MarketMapping::from_bar(mapping.inner, &uid))
         .collect::<anyhow::Result<Vec<_>>>()
         .map_err(to_pyvalue_err)?;
-    crate::market::validate_snapshot_batch(&mappings).map_err(to_pyvalue_err)?;
+    validate(&mappings).map_err(to_pyvalue_err)?;
     Ok(mappings)
 }
 
@@ -3001,7 +3002,7 @@ impl PyTBankHistoryClient {
         py: Python<'py>,
         instruments: Vec<(PyRussianBarMapping, String)>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mappings = snapshot_mappings(instruments)?;
+        let mappings = snapshot_mappings(instruments, crate::market::validate_snapshot_batch)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let statuses = client
@@ -3011,6 +3012,28 @@ impl PyTBankHistoryClient {
             Ok(statuses
                 .into_iter()
                 .map(|inner| PyTBankTradingStatus { inner })
+                .collect::<Vec<_>>())
+        })
+    }
+
+    /// Discover statuses across groups of mappings, retaining None for omitted UIDs.
+    /// Any malformed, duplicate or unexpected row fails the entire read.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankTradingStatus | None]]", imports = ("typing",)))]
+    fn trading_status_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        instruments: Vec<(PyRussianBarMapping, String)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = snapshot_mappings(instruments, crate::market::validate_snapshot_selection)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let statuses = client
+                .trading_status_snapshot(&mappings)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(statuses
+                .into_iter()
+                .map(|row| row.map(|inner| PyTBankTradingStatus { inner }))
                 .collect::<Vec<_>>())
         })
     }
@@ -3068,7 +3091,7 @@ impl PyTBankHistoryClient {
         py: Python<'py>,
         instruments: Vec<(PyRussianBarMapping, String)>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mappings = snapshot_mappings(instruments)?;
+        let mappings = snapshot_mappings(instruments, crate::market::validate_snapshot_batch)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let quotes = client

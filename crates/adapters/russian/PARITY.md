@@ -1041,6 +1041,27 @@ or unexpected UIDs. The shared receipt time does not imply a simultaneous
 exchange observation. Catalog flags alone cannot establish current trading
 status or liquidity.
 
+For catalog discovery, use `TBankClient::trading_status_snapshot(&mappings)`
+in Rust or `client.trading_status_snapshot` in Python. A broker response
+can omit an issue that still appears in the DFA catalog. The snapshot
+keeps one slot per requested mapping and returns `None` for each omitted UID.
+
+```python
+selection = [issue for issue in issues if issue.price_increment is not None]
+mappings = [
+    issue.bar_mapping(BarType.from_str(f"{issue.instrument_id}-1-MINUTE-LAST-EXTERNAL"))
+    for issue in selection
+]
+statuses = await client.trading_status_snapshot(mappings)
+missing = [issue.uid for issue, status in zip(selection, statuses, strict=True) if status is None]
+```
+
+The selection must be nonempty and unique across all groups. Each group
+of up to 16 has its own receipt time. A failed request, missing status
+array, malformed row, duplicate or foreign UID fails the entire read.
+An omitted status conveys no permission. Keep the strict
+`trading_statuses` or `batched_trading_statuses` checks for order decisions.
+
 Use `TBankClient::last_prices(&mappings).await?` or
 `await client.last_prices([(mapping, uid), (other_mapping, other_uid)])`
 for exchange prices with the same selection and ordering rules. Each

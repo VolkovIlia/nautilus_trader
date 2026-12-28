@@ -784,6 +784,9 @@ class TBankHistoryClient:
     def trading_statuses(
         self, instruments: typing.Sequence[tuple[RussianBarMapping, str]]
     ) -> typing.Awaitable[list[TBankTradingStatus]]: ...
+    def trading_status_snapshot(
+        self, instruments: typing.Sequence[tuple[RussianBarMapping, str]]
+    ) -> typing.Awaitable[list[TBankTradingStatus | None]]: ...
     def batched_trading_statuses(
         self, provider: TBankInstrumentProvider, instrument_ids: typing.Sequence[model.InstrumentId]
     ) -> typing.Awaitable[list[TBankTradingStatus]]: ...

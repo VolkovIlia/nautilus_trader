@@ -7441,6 +7441,30 @@ def test_batched_snapshots_validate_entire_selection_before_io(method: str) -> N
         read(provider, [*ids, InstrumentId.from_str("OTHER.MOEX")])
 
 
+@pytest.mark.parametrize("environment", ["production", "sandbox"])
+def test_trading_status_snapshot_checks_mappings_across_groups_before_io(environment: str) -> None:
+    """
+    Reject malformed or repeated mappings beyond the first group before any broker read.
+    """
+    client = TBankHistoryClient(environment, "test-token")
+    selection = []
+
+    for index in range(17):
+        bars = BarType.from_str(f"TEST{index}-DFA.TBANK_DFA-1-MINUTE-LAST-EXTERNAL")
+        selection.append((RussianBarMapping(bars, 2, 0, "1"), f"uid-{index}"))
+
+    with pytest.raises(ValueError, match="empty snapshot selection"):
+        client.trading_status_snapshot([])
+    with pytest.raises(ValueError, match="duplicate snapshot"):
+        client.trading_status_snapshot([*selection, (selection[0][0], "other")])
+    with pytest.raises(ValueError, match="duplicate snapshot"):
+        client.trading_status_snapshot([*selection[:-1], (selection[-1][0], selection[0][1])])
+    with pytest.raises(ValueError, match="invalid instrument"):
+        client.trading_status_snapshot([*selection[:-1], (selection[-1][0], "bad/uid")])
+    with pytest.raises(ValueError, match="1 to 16"):
+        client.trading_statuses(selection)
+
+
 def test_last_price_snapshot_requires_verified_instruments_before_io() -> None:
     """
     Reject ambiguous exchange price requests before contacting the broker.
