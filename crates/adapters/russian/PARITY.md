@@ -5926,8 +5926,12 @@ The in-memory queue binds an exit to the original opening order and its
 position fills. A different opening under the same netting ID invalidates
 the waiting exit even if its quantity and broker timestamp match. Before
 dispatch, every opening trade must match the broker report and final
-commission, including fees settled later in the position. Single-contract
-reductions and replacements also verify these trades. A replacement checks
+commission, including fees settled later in the position. For a position
+increased by subsequent orders, the client checks every increase recorded
+in the current position. Each order must be terminal, belong to the same
+route and strategy, and have settled fills matching the position. A later
+increase invalidates a queued exit. The same checks apply during recovery,
+single-contract reductions and replacements. A replacement checks
 the opening against the original order creation time so a later position
 under the same ID cannot satisfy the check.
 

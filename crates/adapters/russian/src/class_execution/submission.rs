@@ -20,6 +20,7 @@ pub(super) struct DerivativeOpening {
     init: UUID4,
     status: OrderStatus,
     fills: Vec<OrderFilled>,
+    additions: Vec<Self>,
 }
 
 impl DerivativeOpening {
@@ -41,24 +42,49 @@ impl DerivativeOpening {
             entry.ts_last() <= requested_at,
             "derivative reduction predates its entry"
         );
-        Self::capture(cache, entry).map(Some)
+        let mut opening = Self::capture(cache, entry)?;
+        let target = entry.position_id().context("missing derivative position")?;
+        let position = cache
+            .position(&target)
+            .context("missing derivative opening")?;
+        let client = cache
+            .client_id(&entry.client_order_id())
+            .context("missing derivative route")?;
+        // Inspect only this lifetime of the position. Older orders may
+        // share its netting ID, and previous reductions do not add exposure.
+        anyhow::ensure!(
+            position.opening_order_id == entry.client_order_id()
+                && entry.is_closed()
+                && !entry.is_reduce_only(),
+            "unsettled or changed derivative opening"
+        );
+        let mut seen = std::collections::HashSet::from([entry.client_order_id()]);
+        for fill in &position.events {
+            if fill.order_side != entry.order_side() || !seen.insert(fill.client_order_id) {
+                continue;
+            }
+            let peer = cache.try_order_owned(&fill.client_order_id)?;
+            anyhow::ensure!(
+                peer.is_closed()
+                    && !peer.is_reduce_only()
+                    && peer.ts_last() <= requested_at
+                    && peer.account_id() == entry.account_id()
+                    && peer.strategy_id() == entry.strategy_id()
+                    && peer.trader_id() == entry.trader_id()
+                    && peer.instrument_id() == entry.instrument_id()
+                    && peer.position_id() == Some(target)
+                    && cache.position_id(&fill.client_order_id) == Some(&target)
+                    && peer.order_side() == entry.order_side()
+                    && cache.client_id(&fill.client_order_id) == Some(client),
+                "unsettled, foreign or later derivative addition"
+            );
+            opening.additions.push(Self::capture(cache, &peer)?);
+        }
+        Ok(Some(opening))
     }
 
     pub(super) fn recovered_purchase(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
-        let opening =
-            Self::capture_position(cache, entry, entry.status() == OrderStatus::PartiallyFilled)?;
-        let position = cache
-            .position(&entry.position_id().context("missing contract position")?)
-            .context("missing contract purchase")?;
-        anyhow::ensure!(
-            position
-                .events
-                .iter()
-                .filter(|fill| fill.client_order_id == entry.client_order_id())
-                .eq(&opening.fills),
-            "recovered position events differ from the original contract fills"
-        );
-        Ok(opening)
+        Self::capture_position(cache, entry, entry.status() == OrderStatus::PartiallyFilled)
     }
 
     fn capture(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
@@ -90,6 +116,9 @@ impl DerivativeOpening {
                             && &settled == *fragment
                             && settled.position_id == Some(target)
                             && settled.client_order_id == entry.client_order_id()
+                            && settled.instrument_id == entry.instrument_id()
+                            && settled.order_side == entry.order_side()
+                            && Some(settled.account_id) == entry.account_id()
                             && settled.trader_id == entry.trader_id()
                             && settled.strategy_id == entry.strategy_id(),
                         "derivative opening fill differs from position"
@@ -103,10 +132,19 @@ impl DerivativeOpening {
             }
         }
         anyhow::ensure!(!fills.is_empty(), "missing derivative opening fills");
+        anyhow::ensure!(
+            position
+                .events
+                .iter()
+                .filter(|fill| fill.client_order_id == entry.client_order_id())
+                .eq(&fills),
+            "recovered position events differ from the original contract fills"
+        );
         Ok(Self {
             init: entry.init_id(),
             status: entry.status(),
             fills,
+            additions: Vec::new(),
         })
     }
 
@@ -123,7 +161,7 @@ impl DerivativeOpening {
             .filter(|row| matches(row.client_order_id, row.venue_order_id));
         let report = orders.next().context("missing derivative opening report")?;
         anyhow::ensure!(
-            orders.next().is_none() && report.order_status == self.status,
+            orders.next().is_none() && report.order_status == self.status && !report.reduce_only,
             "ambiguous or changed derivative opening status"
         );
         let trades: Vec<_> = facts
@@ -139,6 +177,10 @@ impl DerivativeOpening {
             crate::recovery::verify_active_fill(fill, fact)?;
         }
         anyhow::ensure!(expected.is_empty(), "unexpected derivative opening trade");
+
+        for addition in &self.additions {
+            addition.verify(reports, facts)?;
+        }
         Ok(())
     }
 }
@@ -2075,6 +2117,58 @@ mod tests {
         (entry, fact)
     }
 
+    fn restored_exit(
+        cache: &mut Cache,
+        cmd: &SubmitOrder,
+        account: AccountId,
+        name: &str,
+        at: u64,
+        size: u64,
+    ) -> OrderStatusReport {
+        let target = cmd.position_id.unwrap();
+        let client = cmd.client_id.unwrap();
+        let id = cmd.instrument_id;
+        let side = cmd.order_init.order_side;
+        let venue = VenueOrderId::from(name);
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from(name))
+            .side(side)
+            .time_in_force(TimeInForce::Day)
+            .quantity(Quantity::from(size))
+            .price(Price::from("100.00"))
+            .ts_init(at.into())
+            .reduce_only(true)
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(&order, account, venue))
+            .unwrap();
+        cache
+            .add_order(order.clone(), Some(target), Some(client), false)
+            .unwrap();
+        OrderStatusReport::new(
+            account,
+            id,
+            Some(order.client_order_id()),
+            venue,
+            Some(side),
+            OrderType::Limit,
+            TimeInForce::Day,
+            OrderStatus::Accepted,
+            order.quantity(),
+            Quantity::from(0),
+            22.into(),
+            22.into(),
+            23.into(),
+            None,
+        )
+        .with_price(order.price().unwrap())
+        .with_reduce_only(true)
+    }
+
     #[rstest::rstest]
     #[case::short_future(OrderSide::Buy, false)]
     #[case::long_future(OrderSide::Sell, false)]
@@ -2105,46 +2199,8 @@ mod tests {
             .opening
             .unwrap();
         let (entry, fact) = opening_evidence(&opening);
-        let mut add_exit = |name: &str, at: u64, size: u64| {
-            let venue = VenueOrderId::from(name);
-            let mut order = OrderTestBuilder::new(OrderType::Limit)
-                .instrument_id(id)
-                .client_order_id(ClientOrderId::from(name))
-                .side(side)
-                .time_in_force(TimeInForce::Day)
-                .quantity(Quantity::from(size))
-                .price(Price::from("100.00"))
-                .ts_init(at.into())
-                .reduce_only(true)
-                .build();
-            order
-                .apply(TestOrderEventStubs::submitted(&order, account))
-                .unwrap();
-            order
-                .apply(TestOrderEventStubs::accepted(&order, account, venue))
-                .unwrap();
-            cache
-                .add_order(order.clone(), Some(target), Some(client), false)
-                .unwrap();
-            OrderStatusReport::new(
-                account,
-                id,
-                Some(order.client_order_id()),
-                venue,
-                Some(side),
-                OrderType::Limit,
-                TimeInForce::Day,
-                OrderStatus::Accepted,
-                order.quantity(),
-                Quantity::from(0),
-                22.into(),
-                22.into(),
-                23.into(),
-                None,
-            )
-            .with_price(order.price().unwrap())
-            .with_reduce_only(true)
-        };
+        let mut add_exit =
+            |name, at, size| restored_exit(&mut cache, &cmd, account, name, at, size);
         let mut first = add_exit("FIRST", 20, 2);
         let mut second = add_exit("SECOND", 21, 1);
         let stale = add_exit("STALE", 13, 1);
@@ -2203,6 +2259,107 @@ mod tests {
         assert!(verify(&cache, &[first.clone(), second.clone()], facts).is_err());
         second.order_status = OrderStatus::Canceled;
         verify(&cache, &[first, second], facts).unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case(OrderSide::Buy, false)]
+    #[case(OrderSide::Sell, false)]
+    #[case(OrderSide::Sell, true)]
+    fn derivative_exit_requires_all_additions(#[case] side: OrderSide, #[case] option: bool) {
+        use nautilus_model::identifiers::TradeId;
+
+        use crate::class_execution::tests::{replay_future, replay_option};
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        let id = config.terms[0].instrument;
+        let instrument = if option {
+            InstrumentAny::OptionContract(replay_option(id))
+        } else {
+            InstrumentAny::FuturesContract(replay_future(id))
+        };
+        let mut cache = cache.borrow_mut();
+        let cmd = ioc_exit(&mut cache, &instrument, client, account, side, 1);
+        let target = cmd.position_id.unwrap();
+        let before = DerivativeTarget::resolve(&cache, client, account, &cmd)
+            .unwrap()
+            .opening
+            .unwrap();
+        let mut addition = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from("SECOND"))
+            .side(before.fills[0].order_side)
+            .time_in_force(TimeInForce::Ioc)
+            .quantity(Quantity::from(1))
+            .price(Price::from("100.00"))
+            .build();
+        cache
+            .add_order(addition.clone(), Some(target), Some(client), false)
+            .unwrap();
+        let submitted = TestOrderEventStubs::submitted(&addition, account);
+        cache.update_order(&submitted).unwrap();
+        addition.apply(submitted).unwrap();
+        let accepted =
+            TestOrderEventStubs::accepted(&addition, account, VenueOrderId::from("SECOND-VENUE"));
+        cache.update_order(&accepted).unwrap();
+        addition.apply(accepted).unwrap();
+        let fill = TestOrderEventStubs::filled(
+            &addition,
+            &instrument,
+            Some(TradeId::from("T2")),
+            Some(target),
+            addition.price(),
+            Some(Quantity::from(1)),
+            None,
+            Some(Money::from("0.02 RUB")),
+            Some(16.into()),
+            Some(account),
+        );
+        cache.update_order(&fill).unwrap();
+        let mut position = cache.position(&target).unwrap().clone();
+        position.apply(&fill.into());
+        cache.update_position(&position).unwrap();
+        let entry = cache.try_order_owned(&position.opening_order_id).unwrap();
+        assert!(DerivativeOpening::for_reduction(&cache, &entry, 15.into()).is_err());
+        let after = DerivativeTarget::resolve(&cache, client, account, &cmd)
+            .unwrap()
+            .opening
+            .unwrap();
+        assert_ne!(before, after);
+        let (first, original) = opening_evidence(&before);
+        let (second, extra) = opening_evidence(&after.additions[0]);
+        let mut reports = [first, second];
+        let mut facts = [original, extra];
+        after.verify(&reports, &facts).unwrap();
+        reports[1].reduce_only = true;
+        assert!(after.verify(&reports, &facts).is_err());
+        reports[1].reduce_only = false;
+        assert!(after.verify(&reports[..1], &facts).is_err());
+        assert!(after.verify(&reports, &facts[..1]).is_err());
+        let mut snapshot = Snapshot::capture(&cache, client, account, &cmd).unwrap();
+        snapshot
+            .bind_target(DerivativeTarget::resolve(&cache, client, account, &cmd).unwrap())
+            .unwrap();
+        snapshot.verify_queued_opening(Some(&after)).unwrap();
+        assert!(snapshot.verify_queued_opening(Some(&before)).is_err());
+
+        // Restore a working exit that needs both purchases. A second exit
+        // cannot reserve an additional unit from the same netting position.
+        let full = restored_exit(&mut cache, &cmd, account, "FULL", 20, 3);
+        let excess = restored_exit(&mut cache, &cmd, account, "EXCESS", 21, 1);
+        let restore = |reports: &[OrderStatusReport], facts: &[ExecutionFillFact]| {
+            verify_derivative_exits(&cache, client, account, reports, facts)
+        };
+        let mut broker = reports.to_vec();
+        broker.push(full);
+        restore(&broker, &facts).unwrap();
+        assert!(restore(&broker, &facts[..1]).is_err());
+        broker.push(excess);
+        assert!(restore(&broker, &facts).is_err());
+        facts[1].commission = FillCommission::Unknown;
+        assert!(after.verify(&reports, &facts).is_err());
+        assert!(restore(&broker[..3], &facts).is_err());
     }
 
     #[rstest::rstest]
