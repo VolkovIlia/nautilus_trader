@@ -1781,7 +1781,7 @@ pub(crate) fn partial_contract_facts(
         obs.status == BrokerOrderStatus::Partial
             && order.instruction() == OrderInstruction::LimitDay
             && order
-                .direct_submission()
+                .contract_submission()
                 .is_some_and(|event| event.account_id == account)
             && matches!(
                 order.family(),

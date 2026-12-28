@@ -8923,10 +8923,11 @@ mod tests {
 
     #[rstest::rstest]
     fn production_derivative_trigger_purchase_replays_original_order(
+        #[values(5, 10)] lot_size: u32,
         #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
-        verify_contract_submission(family, tif, 10, None, true);
+        verify_contract_submission(family, tif, lot_size, None, true);
     }
 
     #[rstest::rstest]
@@ -9708,6 +9709,24 @@ mod tests {
             5,
             Some((filled, crate::class_execution::postgres::restart_long_only)),
             false,
+        );
+    }
+
+    #[cfg(feature = "production-node")]
+    #[rstest::rstest]
+    #[case::future(InstrumentFamily::Future, TimeInForce::Day)]
+    #[case::option(InstrumentFamily::Option, TimeInForce::Ioc)]
+    #[ignore = "each case requires an empty, isolated PostgreSQL database named nautilus_moex_test"]
+    fn production_derivative_trigger_postgres_restart(
+        #[case] family: InstrumentFamily,
+        #[case] tif: TimeInForce,
+    ) {
+        verify_contract_submission(
+            family,
+            tif,
+            5,
+            Some((2, crate::class_execution::postgres::restart_long_only)),
+            true,
         );
     }
 

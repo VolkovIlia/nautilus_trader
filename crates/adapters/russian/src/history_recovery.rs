@@ -3951,7 +3951,22 @@ pub(crate) mod tests {
             let data = std::fs::read(path).unwrap();
             let mut journal = open();
             assert!(journal.pending().is_empty());
-            check_contract_reductions(path, &journal, &class, &history, true);
+
+            if order.release_submission().is_some() {
+                let event = order.contract_submission().unwrap();
+                assert!(
+                    journal
+                        .verify_long_only_history(risk, event.trader_id, item)
+                        .is_err()
+                );
+                assert!(
+                    journal
+                        .verify_cycle_history(risk, event.trader_id, item, 2)
+                        .is_err()
+                );
+            } else {
+                check_contract_reductions(path, &journal, &class, &history, true);
+            }
             let latest = journal.latest(id).unwrap();
             assert_eq!(latest.lots_executed, filled);
             assert_eq!(
@@ -3966,29 +3981,44 @@ pub(crate) mod tests {
                 path, &class, &journal, &history, &fills, cache,
             );
 
-            if filled == 2 {
-                if let Some((_, restart)) = snapshot {
-                    restart(path, &class, cache, state, status, risk);
+            if order.release_submission().is_none() {
+                if filled == 2 {
+                    if let Some((_, restart)) = snapshot {
+                        restart(path, &class, cache, state, status, risk);
+                    }
+                    verify_contract_exit(
+                        path,
+                        &class,
+                        &history,
+                        risk,
+                        cache,
+                        (&rows, &wire),
+                        snapshot,
+                    );
                 }
-                verify_contract_exit(
+
+                crate::class_execution::tests::check_long_only_exit(
                     path,
                     &class,
-                    &history,
                     risk,
-                    cache,
-                    (&rows, &wire),
-                    snapshot,
+                    retained,
+                    history.as_of,
+                    None,
                 );
+            } else {
+                if let Some((expected, restart)) = snapshot
+                    && filled == expected
+                {
+                    restart(path, &class, cache, state, status, risk);
+                }
+                let cached = retained.try_order_owned(&order.client_order_id()).unwrap();
+                crate::recovery::verify_retained_release(
+                    order,
+                    &cached,
+                    order.release_submission().unwrap(),
+                )
+                .unwrap();
             }
-
-            crate::class_execution::tests::check_long_only_exit(
-                path,
-                &class,
-                risk,
-                retained,
-                history.as_of,
-                None,
-            );
 
             if let Some(prior) = &partial_cache {
                 crate::class_recovery::check_local_contract_replay(

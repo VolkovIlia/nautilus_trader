@@ -29,6 +29,8 @@ enum Prior {
     Settled,
     ExitInitialized,
     ExitDenied,
+    TriggerReleased,
+    TriggerSettled,
     EntryInitialized,
     SaleInitialized,
     ReentryInitialized,
@@ -139,6 +141,39 @@ impl ExecutionClient for ReplayClient {
                         assert_eq!(order.status(), OrderStatus::Filled);
                         assert_eq!(order.trade_ids().len(), 2);
                     }
+                }
+                self.connected = true;
+                return Ok(());
+            }
+            Prior::TriggerReleased | Prior::TriggerSettled => {
+                assert!(!self.adapter.requires_netting_reduction_target());
+                let reports = self.status.order_reports();
+                assert_eq!(reports.len(), 1);
+                let report = reports.values().next().unwrap();
+                let id = report.client_order_id.unwrap();
+                let order = cache.try_order_owned(&id)?;
+                assert_eq!(cache.client_id(&id), Some(&self.client_id()));
+                let event = self.adapter.retained_release_submission(report)?.unwrap();
+                let [
+                    OrderEventAny::Initialized(stop),
+                    OrderEventAny::Initialized(limit),
+                    OrderEventAny::Released(release),
+                    tail @ ..,
+                ] = order.events_ref()
+                else {
+                    panic!("lost conditional purchase history");
+                };
+                assert!(stop.emulation_trigger.is_some());
+                assert_eq!(limit.trigger_instrument_id, Some(order.instrument_id()));
+                assert_eq!(event.causation_id, Some(release.event_id));
+
+                if self.prior == Prior::TriggerReleased {
+                    assert!(facts.is_empty() && tail.is_empty());
+                    assert!(cache.position_id(&id).is_none());
+                    assert_eq!(order.status(), OrderStatus::Released);
+                } else {
+                    assert_eq!(tail.first(), Some(&OrderEventAny::Submitted(event)));
+                    check_recovery(&cache, &self.state, &self.status);
                 }
                 self.connected = true;
                 return Ok(());
@@ -285,6 +320,12 @@ impl ExecutionClient for ReplayClient {
     }
     fn retained_undispatched_orders(&self) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
         self.adapter.retained_undispatched_orders()
+    }
+    fn retained_release_submission(
+        &self,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        self.adapter.retained_release_submission(report)
     }
     fn retained_direct_submission(
         &self,
@@ -458,6 +499,11 @@ fn restart_cuts(
         });
 
         match orders.as_slice() {
+            [entry] if entry.status() == OrderStatus::Released => &[
+                Prior::TriggerReleased,
+                Prior::TriggerSettled,
+                Prior::TriggerSettled,
+            ],
             [entry] if !entry.is_reduce_only() => &[
                 Prior::EntryInitialized,
                 Prior::LongSettled,
@@ -521,7 +567,12 @@ fn restart_cuts(
                 )
             } else {
                 risk.map(|risk| {
-                    if orders.len() == 3 {
+                    if matches!(prior, Prior::TriggerReleased | Prior::TriggerSettled) {
+                        config
+                            .clone()
+                            .with_derivative_trigger_purchase(risk)
+                            .unwrap()
+                    } else if orders.len() == 3 {
                         config.clone().with_derivative_cycles(risk, 2).unwrap()
                     } else {
                         config.clone().with_derivative_long_only(risk).unwrap()
@@ -550,7 +601,10 @@ async fn run_node(
     let trader = orders[0].trader_id();
     let db = PostgresCacheConfig::default();
 
-    if matches!(prior, Prior::Initialized | Prior::EntryInitialized) {
+    if matches!(
+        prior,
+        Prior::Initialized | Prior::EntryInitialized | Prior::TriggerReleased
+    ) {
         seed_cache(&db, &config, &orders, &state, status.client_id).await;
     } else if prior == Prior::ReentryInitialized {
         let next = &orders[2];
@@ -608,6 +662,8 @@ async fn run_node(
     if !matches!(
         prior,
         Prior::EntryInitialized
+            | Prior::TriggerReleased
+            | Prior::TriggerSettled
             | Prior::SaleInitialized
             | Prior::ReentryInitialized
             | Prior::LongSettled
@@ -741,6 +797,17 @@ async fn seed_cache(
         .unwrap();
     for order in orders {
         writer.add_order(order, Some(client)).unwrap();
+        if order.status() == OrderStatus::Released {
+            let trigger = crate::orders::DerivativeRelease::capture(order).unwrap();
+            let OrderAny::Limit(mut limit) = OrderAny::try_from(trigger.limit).unwrap() else {
+                panic!("expected released limit");
+            };
+            limit.prepend_events([OrderEventAny::Initialized(trigger.original)].into_iter());
+            writer
+                .add_order(&OrderAny::Limit(limit), Some(client))
+                .unwrap();
+            writer.update_order_from_state(order).unwrap();
+        }
     }
     let loaded = writer.load_full_recovery().await.unwrap();
     assert_eq!(loaded.cache.orders.len(), orders.len());

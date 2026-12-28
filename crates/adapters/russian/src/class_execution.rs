@@ -5817,7 +5817,10 @@ fn publish_contract_replay(
         }
         let id = report.client_order_id.context("missing contract owner")?;
         let cached = cache.try_order_owned(&id)?;
-        if cached.status() == OrderStatus::Initialized {
+        if matches!(
+            cached.status(),
+            OrderStatus::Initialized | OrderStatus::Released
+        ) {
             let submitted = crate::recovery::retained_submission(journal, &cached, report)?
                 .context("missing durable contract submission")?;
             send(
@@ -9397,7 +9400,10 @@ pub(crate) mod tests {
                 .try_order_owned(&row.client_order_id.unwrap())
                 .unwrap();
 
-            if native.status() != OrderStatus::Initialized {
+            if !matches!(
+                native.status(),
+                OrderStatus::Initialized | OrderStatus::Released
+            ) {
                 return;
             }
             cache.set_strategy_oms_type(native.strategy_id(), OmsType::Netting);
@@ -9834,7 +9840,10 @@ pub(crate) mod tests {
 
         if report.order_status == OrderStatus::PartiallyFilled {
             let mut submitted = order.clone();
-            if submitted.status() == OrderStatus::Initialized {
+            if matches!(
+                submitted.status(),
+                OrderStatus::Initialized | OrderStatus::Released
+            ) {
                 let event = crate::recovery::retained_submission(journal, &submitted, report)
                     .unwrap()
                     .unwrap();
