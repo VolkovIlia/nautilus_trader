@@ -1,10 +1,15 @@
 //! Static production limits available to strategies before broker admission.
 
-use nautilus_model::enums::TimeInForce;
+use nautilus_model::{
+    enums::{OrderType, TimeInForce},
+    financial::QuoteConvention,
+    identifiers::PositionId,
+    types::Currency,
+};
 use serde::Serialize;
 
 use super::*;
-use crate::production_risk::ProductionAdmissionRisk;
+use crate::{orders::PreparedOrder, production_risk::ProductionAdmissionRisk};
 
 /// Configured limits for direct, fully funded production limit orders.
 /// The account, session, holdings, daily loss and working orders are checked at dispatch.
@@ -26,7 +31,137 @@ pub struct CashOrderLimits {
     pub max_reprice_book_age_ns: Option<u64>,
 }
 
+/// A direct cash limit checked against the configured listing and operator policy.
+/// The value includes accrued bond interest and excludes commissions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CashOrderCheck {
+    pub limits: CashOrderLimits,
+    pub lots: i64,
+    pub limit_value_rub_nanos: i128,
+}
+
 impl TBankProductionExecutionFactory {
+    /// Check a standalone cash limit using the configured reference snapshot.
+    /// No broker I/O, journal access or reservation is performed. Dispatch
+    /// still checks the current account, fees, session and refreshed listing.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot is stale or the order conflicts with
+    /// the dated terms, route, size limits or purchase caps.
+    pub fn check_cash_order(
+        config: &dyn ClientConfig,
+        init: &OrderInitialized,
+        position_id: Option<PositionId>,
+    ) -> anyhow::Result<CashOrderCheck> {
+        let limits = Self::cash_order_limits(config, init.instrument_id)?
+            .context("missing production cash order limits")?;
+        let (base, _) = list_age_config(config);
+        let policy = base
+            .as_any()
+            .downcast_ref::<ProfiledProductionConfig>()
+            .context("missing production cash profile")?;
+        let at = get_atomic_clock_realtime().get_time_ns();
+
+        for time in [at, init.ts_init, init.ts_event] {
+            policy.risk.profile.check_day(time)?;
+        }
+        anyhow::ensure!(
+            init.ts_init <= at
+                && init.ts_event <= at
+                && init.strategy_id == limits.strategy_id
+                && init.order_type == OrderType::Limit
+                && init.order_list_id.is_none()
+                && limits.time_in_force.contains(&init.time_in_force),
+            "order outside configured production cash route"
+        );
+        let execution = &policy.execution;
+        let item = execution
+            .reconciliation
+            .instruments
+            .iter()
+            .find(|item| item.manifest.mapping.instrument == init.instrument_id)
+            .context("missing configured cash listing")?;
+        let mapping = &item.manifest.mapping;
+        anyhow::ensure!(
+            init.quantity.precision <= mapping.size_precision
+                && init
+                    .price
+                    .is_some_and(|price| price.precision <= mapping.price_precision),
+            "cash order exceeds configured price or quantity precision"
+        );
+        let target =
+            nautilus_common::cache::netting_position_id(init.instrument_id, init.strategy_id);
+        anyhow::ensure!(
+            position_id.is_none_or(|id| id == target)
+                && (!init.reduce_only
+                    || (init.order_side == OrderSide::Sell && position_id == Some(target))),
+            "invalid cash position target"
+        );
+        OrderAny::try_from(init.clone())?;
+        let mut wire = init.clone();
+        wire.reduce_only = false;
+        let instruction = PreparedOrder::check_instruction(&wire)?;
+        let book = TermsBook::new(execution.terms.clone())?;
+        let terms = book.resolve(init.instrument_id, at, at)?;
+        anyhow::ensure!(
+            terms.money.currency == Currency::RUB(),
+            "expected RUB settlement"
+        );
+        let mut order = PreparedOrder::prepare(
+            &execution.reconciliation.broker_account,
+            init.event_id,
+            init.client_order_id,
+            item,
+            terms,
+            init.order_side,
+            instruction,
+            init.quantity.as_decimal(),
+            init.price.map(|price| price.as_decimal()),
+            at,
+            execution.max_age_ns,
+        )?;
+
+        match item.manifest.family {
+            InstrumentFamily::Bond => {
+                item.require_bond_window(init.ts_init.min(init.ts_event), at)?;
+                let expected = item.production_bond_order_nominal()?;
+                anyhow::ensure!(
+                    matches!(terms.money.quotation, QuoteConvention::CleanPercent {
+                        nominal, nominal_currency, nominal_fx: None
+                    } if nominal == expected && nominal_currency == Currency::RUB())
+                        && item.bond_accrued()? >= Decimal::ZERO,
+                    "inconsistent cash bond terms"
+                );
+                order = order.with_production_bond_nominal(expected)?;
+            }
+            InstrumentFamily::Currency => order.bind_production_delivery(item, terms)?,
+            InstrumentFamily::Share | InstrumentFamily::Fund => {}
+            _ => anyhow::bail!("unsupported cash listing"),
+        }
+        let units = order.native_units(order.lots())?;
+        anyhow::ensure!(
+            units <= limits.max_order_units
+                && (init.order_side == OrderSide::Sell || units <= limits.max_position_units),
+            "order exceeds configured cash units"
+        );
+        let value = order.cash_limit_value(item, units)?;
+
+        if init.order_side == OrderSide::Buy {
+            anyhow::ensure!(
+                limits.max_purchase_rub_nanos.is_none_or(|cap| value <= cap)
+                    && limits
+                        .max_gross_exposure_rub_nanos
+                        .is_none_or(|cap| value <= cap),
+                "cash limit value exceeds configured purchase or gross exposure cap"
+            );
+        }
+        Ok(CashOrderCheck {
+            limits,
+            lots: order.lots(),
+            limit_value_rub_nanos: value,
+        })
+    }
+
     /// Returns static limits for a profiled security or delivery instrument.
     /// Returns None for observation, derivative or unprofiled routes.
     ///
@@ -118,7 +253,11 @@ impl TBankProductionExecutionFactory {
                 .exposure
                 .map(|limits| limits.max_gross_exposure_rub_nanos),
             max_working_orders: risk.max_working_orders,
-            max_working_orders_per_instrument: risk.max_working_orders_per_instrument,
+            max_working_orders_per_instrument: if equity {
+                risk.max_working_orders_per_instrument
+            } else {
+                1
+            },
             time_in_force,
             allow_order_lists: equity && risk.allow_order_lists,
             allow_mixed_cash_lists: equity && risk.allow_mixed_cash_lists,
@@ -138,6 +277,185 @@ mod tests {
         orders::tests::{bond_fixture, fixture},
         production_risk::{CashExposureLimits, tests::setup},
     };
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Share, TimeInForce::Day, 2_005_000_000_000)]
+    #[case(InstrumentFamily::Fund, TimeInForce::Ioc, 2_005_000_000_000)]
+    #[case(InstrumentFamily::Bond, TimeInForce::Day, 20_090_000_000_000)]
+    #[case(InstrumentFamily::Currency, TimeInForce::Ioc, 20_050_000_000)]
+    fn cash_check_uses_native_units_and_target_without_opening_journal(
+        #[case] family: InstrumentFamily,
+        #[case] tif: TimeInForce,
+        #[case] value: i128,
+    ) {
+        use nautilus_model::{identifiers::OrderListId, orders::OrderTestBuilder};
+        use serde_json::json;
+
+        let (mut item, mut terms) = if family == InstrumentFamily::Bond {
+            bond_fixture()
+        } else {
+            fixture()
+        };
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let id = terms.instrument;
+        item.manifest.family = family;
+        item.observed_at = at;
+
+        if family == InstrumentFamily::Bond {
+            let row = &mut item.source["instrument"];
+            row["placementDate"] = json!("2000-01-01T00:00:00Z");
+            row["maturityDate"] = json!("2100-01-01T00:00:00Z");
+            row["indexedNominalFlag"] = json!(false);
+        } else if family == InstrumentFamily::Currency {
+            item.source =
+                json!({"instrument":{"currency":"rub","nominal":{"currency":"kzt","units":"100"}}});
+            terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(100),
+            };
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-opened");
+        let (mut profile, _, _) = setup();
+        let seconds = at.as_u64() / 1_000_000_000;
+        profile.day_start_secs = seconds - (seconds + 10_800) % 86_400;
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: profile.broker_account.clone(),
+                token: "fixture".into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![item],
+            },
+            instrument: id,
+            terms: vec![terms],
+            max_age_ns: 30_000_000_000,
+            additional_instruments: vec![],
+        };
+        let policy = |config: TBankProductionExecutionConfig, purchase, gross| {
+            let exposure = CashExposureLimits {
+                max_purchase_rub_nanos: purchase,
+                max_gross_exposure_rub_nanos: gross,
+            };
+
+            match family {
+                InstrumentFamily::Bond => {
+                    config.with_risk_and_exposure(profile.clone(), Some(exposure))
+                }
+                InstrumentFamily::Currency => config
+                    .with_delivery_limits(profile.clone(), exposure, false, true)
+                    .unwrap(),
+                _ => config
+                    .with_equity_order_policy(profile.clone(), exposure, 1, 1, false, None, true)
+                    .unwrap(),
+            }
+        };
+        let strategy = profile.strategy_id;
+        let target = nautilus_common::cache::netting_position_id(id, strategy);
+        let make = |side, reduce| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(id)
+                .strategy_id(strategy)
+                .side(side)
+                .reduce_only(reduce)
+                .quantity(Quantity::from(20))
+                .price(Price::from("100.25"))
+                .time_in_force(tif)
+                .ts_init(at)
+                .build()
+        };
+        let buy = make(OrderSide::Buy, false);
+        let sell = make(OrderSide::Sell, true);
+        let check = TBankProductionExecutionFactory::check_cash_order;
+        assert!(check(&config, buy.init_event(), None).is_err());
+        let enabled = policy(config.clone(), value, value);
+        let checked = check(enabled.as_ref(), buy.init_event(), None).unwrap();
+        assert_eq!(checked.limit_value_rub_nanos, value);
+        assert_eq!(
+            checked.lots,
+            if family == InstrumentFamily::Bond {
+                20
+            } else {
+                2
+            }
+        );
+        assert_eq!(
+            check(enabled.as_ref(), sell.init_event(), Some(target)).unwrap(),
+            checked
+        );
+        assert!(check(enabled.as_ref(), sell.init_event(), None).is_err());
+        assert!(
+            check(
+                enabled.as_ref(),
+                sell.init_event(),
+                Some(PositionId::from("OTHER"))
+            )
+            .is_err()
+        );
+
+        for (debit, gross) in [(value - 1, value), (value, value - 1)] {
+            let tight = policy(config.clone(), debit, gross);
+            assert!(check(tight.as_ref(), buy.init_event(), None).is_err());
+            assert!(check(tight.as_ref(), sell.init_event(), Some(target)).is_ok());
+        }
+
+        for field in [
+            "units",
+            "step",
+            "price_precision",
+            "size_precision",
+            "strategy",
+            "day",
+            "future",
+            "reduce",
+            "tif",
+            "post",
+            "list",
+        ] {
+            let mut bad = buy.init_event().clone();
+            match field {
+                "units" => bad.quantity = Quantity::from(21),
+                "step" => bad.price = Some(Price::from("100.251")),
+                "price_precision" => bad.price = Some(Price::from("100.250")),
+                "size_precision" => bad.quantity = Quantity::from("20.0"),
+                "strategy" => bad.strategy_id = StrategyId::from("OTHER-001"),
+                "day" => bad.ts_init = 1.into(),
+                "future" => bad.ts_event = u64::MAX.into(),
+                "reduce" => bad.reduce_only = true,
+                "tif" => bad.time_in_force = TimeInForce::Gtc,
+                "post" => bad.post_only = true,
+                _ => bad.order_list_id = Some(OrderListId::from("LIST")),
+            }
+            assert!(check(enabled.as_ref(), &bad, None).is_err(), "{field}");
+        }
+        let mut grid = config.clone();
+        grid.terms[0].money.price_increment = Decimal::new(1, 1);
+        grid.reconciliation.instruments[0].min_price_increment = Decimal::new(1, 1);
+        assert!(check(policy(grid, value, value).as_ref(), buy.init_event(), None).is_err());
+        let mut stale = config.clone();
+        stale.reconciliation.instruments[0].observed_at = 1.into();
+        assert!(check(policy(stale, value, value).as_ref(), buy.init_event(), None).is_err());
+
+        if family == InstrumentFamily::Bond {
+            let mut indexed = config.clone();
+            indexed.reconciliation.instruments[0].source["instrument"]["indexedNominalFlag"] =
+                json!(true);
+            assert!(
+                check(
+                    policy(indexed, value, value).as_ref(),
+                    buy.init_event(),
+                    None
+                )
+                .is_err()
+            );
+        }
+
+        #[cfg(feature = "python")]
+        if family == InstrumentFamily::Share {
+            crate::python::check_cash_order_binding(config, profile, buy.init_event(), &checked);
+        }
+        assert!(!path.exists());
+    }
 
     #[rstest::rstest]
     fn mixed_cash_lists_preserve_limits_and_require_two_profiled_equities() {
@@ -280,6 +598,7 @@ mod tests {
         let row = limits(wrapped.as_ref(), other).unwrap().unwrap();
         assert_eq!(row.time_in_force, [TimeInForce::Day]);
         assert_eq!(row.lot_size, 1);
+        assert_eq!(row.max_working_orders_per_instrument, 1);
         assert!(!row.allow_order_lists);
         assert_eq!(row.max_reprice_book_age_ns, None);
     }

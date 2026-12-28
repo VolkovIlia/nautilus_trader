@@ -7083,6 +7083,53 @@ struct PyTBankProductionExecutionClientConfig {
 }
 
 #[cfg(test)]
+pub(crate) fn check_cash_order_binding(
+    execution: TBankProductionExecutionConfig,
+    profile: ProductionCashRisk,
+    init: &OrderInitialized,
+    expected: &crate::execution_client::CashOrderCheck,
+) {
+    let value = expected.limit_value_rub_nanos;
+    let config = PyTBankProductionExecutionClientConfig {
+        execution,
+        max_list_age_ns: None,
+        max_reprice_book_age_ns: None,
+        risk: Some(profile),
+        contract_policy: None,
+        exposure_limits: Some(CashExposureLimits {
+            max_purchase_rub_nanos: value,
+            max_gross_exposure_rub_nanos: value,
+        }),
+        max_working_orders: 1,
+        max_working_orders_per_instrument: 1,
+        allow_order_lists: false,
+        mixed_cash_lists: MixedCashLists::Disabled,
+        allow_immediate_limits: true,
+        allow_delivery_fok: false,
+        allow_delivery_ioc: false,
+    };
+    Python::initialize();
+    Python::attach(|py| {
+        let config = Py::new(py, config).unwrap();
+        let order = Py::new(py, init.clone()).unwrap();
+        let encoded = config
+            .bind(py)
+            .call_method1("check_cash_order", (&order,))
+            .unwrap()
+            .extract::<String>()
+            .unwrap();
+        assert_eq!(encoded, serde_json::to_string(expected).unwrap());
+        let wrong = Py::new(py, PositionId::from("OTHER")).unwrap();
+        assert!(
+            config
+                .bind(py)
+                .call_method1("check_cash_order", (&order, wrong))
+                .is_err()
+        );
+    });
+}
+
+#[cfg(test)]
 pub(crate) fn check_cancellation_policy(
     execution: TBankProductionExecutionConfig,
     risk: &crate::production_risk::ProductionDerivativeRisk,
@@ -7593,6 +7640,25 @@ impl PyTBankProductionExecutionClientConfig {
             .map_err(to_pyvalue_err)?
             .map(|limits| serde_json::to_string(&limits).map_err(to_pyvalue_err))
             .transpose()
+    }
+
+    /// Check a standalone cash limit against the configured listing and operator policy.
+    /// Return JSON with limits, lots and RUB nanounits including accrued interest before fees.
+    /// Does not contact the broker, reserve funds or authorize execution.
+    #[pyo3(signature = (order, position_id=None))]
+    fn check_cash_order(
+        &self,
+        order: &Bound<'_, OrderInitialized>,
+        position_id: Option<PositionId>,
+    ) -> PyResult<String> {
+        let config = self.clone().into_native()?;
+        let checked = TBankProductionExecutionFactory::check_cash_order(
+            config.as_ref(),
+            &*order.try_borrow()?,
+            position_id,
+        )
+        .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&checked).map_err(to_pyvalue_err)
     }
 
     /// Return configured limits for direct IOC entry and reduction, or None without both routes.

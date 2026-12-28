@@ -900,6 +900,30 @@ does not open a journal, reserve funds or check current broker permissions.
 Use the [weekly strategy](../../../examples/live/russian/weekly_workflow.md)
 for an example of sizing an entry from the same configuration as LiveNode.
 
+For a standalone limit, call
+`TBankProductionExecutionFactory::check_cash_order(config.as_ref(), &init, position_id)`
+in Rust or `execution.check_cash_order(order.init_event, position_id)` in Python.
+Use the same target as the strategy. A reduce-only sale requires its native
+NETTING position ID. An untargeted purchase uses `None`. The Rust result is
+`CashOrderCheck`. Python returns the same fields as JSON.
+
+```python
+checked = json.loads(execution.check_cash_order(order.init_event))
+lots = checked["lots"]
+limit_value = Decimal(checked["limit_value_rub_nanos"]).scaleb(-9)
+```
+
+The check uses the configured listing snapshot and rejects stale metadata,
+so run it shortly after configuration. It checks the current Moscow day,
+strategy, side, instruction, lot and tick grids, order size and individual
+purchase against the configured caps. The limit value uses the full quantity,
+includes accrued interest for eligible bonds and accounts for the quotation
+nominal on delivery instruments. It excludes commissions. The returned
+`limits` report one working order per bond issue even if shares permit more.
+The check does not query the broker, inspect holdings or reserve funds.
+Use the broker preview for estimated fees. LiveNode independently checks
+the current account and active orders before dispatch.
+
 New production limits default to DAY. To admit standalone IOC and FOK
 limits on profiled shares and funds, pass `allow_immediate_limits=True`
 to Python's `TBankProductionExecutionClientConfig.verify` or set the last

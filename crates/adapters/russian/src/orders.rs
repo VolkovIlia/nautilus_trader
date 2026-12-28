@@ -1972,24 +1972,25 @@ impl PreparedOrder {
                     .is_some_and(|p| ratio(p, Decimal::ONE, 9).ok() == Some(price)),
             "invalid retained spot buy limit price"
         );
-        let limit = if let Some(nominal) = self.production_bond_nominal {
-            let clean = Decimal::try_from_i128_with_scale(price, 9)?
-                .checked_mul(nominal)
-                .and_then(|amount| amount.checked_div(Decimal::from(100)))
-                .context("bond reservation clean limit overflow")?;
-            ratio(
-                clean
-                    .checked_add(verified.bond_accrued()?)
-                    .context("bond reservation overflow")?,
-                Decimal::ONE,
-                9,
-            )?
-        } else {
-            price
-        };
+        self.cash_limit_value(verified, units)
+    }
+
+    pub(crate) fn cash_limit_value(
+        &self,
+        verified: &VerifiedInstrument,
+        units: i64,
+    ) -> anyhow::Result<i128> {
+        let mut limit = self.cash_price_nanos()?.context("missing cash limit")?;
+
+        if self.production_bond_nominal.is_some() {
+            let accrued = ratio(verified.bond_accrued()?, Decimal::ONE, 9)?;
+            limit = limit
+                .checked_add(accrued)
+                .context("bond reservation overflow")?;
+        }
         limit
             .checked_mul(i128::from(units))
-            .context("remaining buy notional overflow")
+            .context("cash limit value overflow")
     }
 
     /// Exact REST protobuf-JSON request, with margin consent deliberately disabled.
