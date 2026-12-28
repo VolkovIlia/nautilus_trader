@@ -7694,6 +7694,10 @@ sending cancellations. Strategy-scoped cancel-all can send one command per
 order. Distinct targets share one exclusive command reservation. Broker
 calls remain serialized. Submissions and modifications are refused until the
 group finishes. Each target still requires its own confirmed result.
+Before publishing pending events, native Strategy rejects duplicate order
+IDs and conflicting cached accounts or execution clients in both
+`cancel_orders` and `modify_orders`. An explicit client must agree with
+each known route. Send separate batches for different accounts.
 A batch does not guarantee atomic cancellation at the broker.
 
 During an execution conflict, a connected client can still request

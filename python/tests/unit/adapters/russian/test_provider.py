@@ -116,6 +116,7 @@ from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderInitialized
 from nautilus_trader.model import OrderListId
 from nautilus_trader.model import OrderModifyDenied
+from nautilus_trader.model import OrderPendingCancel
 from nautilus_trader.model import OrderRejected
 from nautilus_trader.model import OrderReleased
 from nautilus_trader.model import OrderSide
@@ -2716,6 +2717,78 @@ def test_contract_window_declines_inconsistent_cached_entry(
         cache = node.get_engine_cache(run.id)
         assert [o.ts_init for o in cache.orders()] == [300]
         assert not cache.positions_open()
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("option", [False, True])
+@pytest.mark.parametrize("action", ["cancel", "batch", "all", "modify", "modifies"])
+def test_pending_cancel_after_partial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    option: bool,
+    action: str,
+) -> None:
+    """
+    Keep a single cancellation in flight while one lot fills before its acknowledgement.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    run, config = _contract_group_run(tmp_path, 1, option, False, True, cancel_delay=50)
+    leg = config.contracts[0]
+    observed = []
+
+    class CancelDuringFill(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(leg.instrument_id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_event == 300:
+                order = self.order_factory.limit(
+                    leg.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(leg.lots),
+                    leg.entry_cap,
+                    time_in_force=TimeInForce.DAY,
+                    post_only=False,
+                )
+                self.submit_order(order)
+                self.clock.set_time_alert_ns("cancel", 302)
+            elif quote.ts_event == 305:
+                (order,) = self.cache.orders()
+                key = order.client_order_id
+                assert order.status == OrderStatus.PENDING_CANCEL
+                assert order.filled_qty == Quantity.from_int(1)
+                assert self.cache.is_order_pending_cancel_local(key)
+                price = Price.from_str("1.00")
+
+                if action == "cancel":
+                    self.cancel_order(key)
+                elif action == "batch":
+                    self.cancel_orders([key])
+                elif action == "all":
+                    self.cancel_all_orders(leg.instrument_id)
+                elif action == "modify":
+                    self.modify_order(key, price=price)
+                else:
+                    with pytest.raises(RuntimeError, match="BatchModifyOrders"):
+                        self.modify_orders([(key, None, price, None)])
+                observed.append(self.cache.order(key).events() == order.events())
+
+        def on_time_event(self, event: Any) -> None:
+            assert event.name == "cancel"
+            (order,) = self.cache.orders()
+            self.cancel_order(order.client_order_id)
+
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, CancelDuringFill(StrategyConfig()))
+        assert len(node.run()) == 1
+        assert observed == [True]
+        (order,) = node.get_engine_cache(run.id).orders()
+        assert order.status == OrderStatus.CANCELED
+        assert order.filled_qty == Quantity.from_int(1)
+        assert sum(isinstance(e, OrderPendingCancel) for e in order.events()) == 1
     finally:
         node.dispose()
 
@@ -9785,6 +9858,24 @@ def test_cash_order_commands_require_owner(oms_type: OmsType, modify: bool, batc
         for order in engine.cache.orders():
             assert order.status == OrderStatus.ACCEPTED
             assert order.events() == before[order.client_order_id]
+
+
+@pytest.mark.parametrize("modify", [False, True])
+def test_cash_duplicate_batch_target(modify: bool) -> None:
+    """
+    Refuse a repeated target before marking either command pending.
+    """
+    with _working_limits(OmsType.NETTING) as (engine, owner, _):
+        key = owner.order_id
+        before = engine.cache.order(key).events()
+        if modify:
+            updates = [(key, None, Price.from_str(p), None) for p in ("99.50", "99.60")]
+            with pytest.raises(RuntimeError, match="duplicate"):
+                owner.modify_orders(updates)
+        else:
+            with pytest.raises(RuntimeError, match="duplicate"):
+                owner.cancel_orders([key, key])
+        assert engine.cache.order(key).events() == before
 
 
 class _ReducingExit(Strategy):

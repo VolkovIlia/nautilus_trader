@@ -492,8 +492,8 @@ pub trait Strategy: DataActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered, the orders span multiple instruments,
-    /// contain emulated/local orders, or a child modify is invalid.
+    /// Returns an error if the strategy is unregistered, a target is repeated or local,
+    /// orders span multiple instruments, accounts or clients, or a child modify is invalid.
     fn modify_orders(
         &mut self,
         updates: Vec<BatchModifyOrder>,
@@ -516,18 +516,12 @@ pub trait Strategy: DataActor {
             )
         };
 
-        let orders: Vec<OrderAny> = {
-            let cache_rc = StrategyNative::strategy_core_mut(self).cache_rc();
-            let cache = cache_rc.borrow();
-            updates
-                .iter()
-                .map(|(client_order_id, _, _, _)| {
-                    cache
-                        .try_order_owned(client_order_id)
-                        .map_err(|e| anyhow::anyhow!("Cannot modify order: {e}"))
-                })
-                .collect::<Result<_, _>>()?
-        };
+        let orders = snapshot_batch_orders(
+            &StrategyNative::strategy_core(self).cache_ref(),
+            updates.iter().map(|update| update.0),
+            client_id,
+            "modify",
+        )?;
 
         let instrument_id = orders[0].instrument_id();
 
@@ -720,8 +714,8 @@ pub trait Strategy: DataActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered, the orders span multiple instruments,
-    /// or contain emulated/local orders.
+    /// Returns an error if the strategy is unregistered, a target is repeated or local,
+    /// or orders span multiple instruments, accounts or execution clients.
     fn cancel_orders(
         &mut self,
         client_order_ids: Vec<ClientOrderId>,
@@ -744,19 +738,12 @@ pub trait Strategy: DataActor {
             )
         };
 
-        // TODO: Snapshot all orders from the cache. See `cancel_order` for the rationale.
-        let orders: Vec<OrderAny> = {
-            let cache_rc = StrategyNative::strategy_core_mut(self).cache_rc();
-            let cache = cache_rc.borrow();
-            client_order_ids
-                .iter()
-                .map(|id| {
-                    cache
-                        .try_order_owned(id)
-                        .map_err(|e| anyhow::anyhow!("Cannot cancel order: {e}"))
-                })
-                .collect::<Result<_, _>>()?
-        };
+        let orders = snapshot_batch_orders(
+            &StrategyNative::strategy_core(self).cache_ref(),
+            client_order_ids.into_iter(),
+            client_id,
+            "cancel",
+        )?;
 
         let instrument_id = orders[0].instrument_id();
 
@@ -775,6 +762,7 @@ pub trait Strategy: DataActor {
             }
         }
 
+        let params = params.filter(|params| !params.is_empty());
         let mut cancels = Vec::with_capacity(orders.len());
 
         for order in orders {
@@ -2872,6 +2860,49 @@ fn has_trigger_price(order_type: OrderType) -> bool {
             order_type,
             OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
         )
+}
+
+// One batch is dispatched through a single execution client. Resolve the
+// complete selection before any pending events can re-enter the cache.
+fn snapshot_batch_orders(
+    cache: &Cache,
+    ids: impl ExactSizeIterator<Item = ClientOrderId>,
+    mut client: Option<ClientId>,
+    operation: &str,
+) -> anyhow::Result<Vec<OrderAny>> {
+    let mut seen = AHashSet::with_capacity(ids.len());
+    let mut orders = Vec::with_capacity(ids.len());
+    let mut account = None;
+
+    for id in ids {
+        anyhow::ensure!(
+            seen.insert(id),
+            "Cannot batch {operation} duplicate order {id}"
+        );
+        let order = cache
+            .try_order_owned(&id)
+            .map_err(|e| anyhow::anyhow!("Cannot {operation} order: {e}"))?;
+
+        if let Some(&origin) = cache.client_id(&id) {
+            anyhow::ensure!(
+                client.is_none_or(|selected| selected == origin),
+                "Cannot batch {operation} orders for different execution clients"
+            );
+            client = Some(origin);
+        }
+
+        if let Some(owner) = order.account_id() {
+            anyhow::ensure!(
+                account.is_none_or(|selected| selected == owner),
+                "Cannot batch {operation} orders for different accounts"
+            );
+            account = Some(owner);
+        } else if !order.is_closed() && !order.is_active_local() && !order.is_pending_cancel() {
+            required_account_id(&order, operation)?;
+        }
+        orders.push(order);
+    }
+    Ok(orders)
 }
 
 fn check_order_owner(
@@ -6982,6 +7013,73 @@ mod tests {
             format!("Cannot modify order: {ORDER_NOT_FOUND}: {missing_id}")
         );
         assert!(risk_messages.get_messages().is_empty());
+    }
+
+    #[rstest]
+    #[case("duplicate")]
+    #[case("accounts")]
+    #[case("clients")]
+    #[case("explicit")]
+    fn test_batch_routes_checked_before_pending_events(
+        #[values(false, true)] modify: bool,
+        #[case] conflict: &str,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        let first = make_accepted_limit_order("O-FIRST");
+        let mut second = make_accepted_limit_order("O-SECOND");
+        let client = ClientId::from("CLIENT-A");
+        let other = ClientId::from("CLIENT-B");
+
+        if conflict == "accounts" {
+            let mut events = second.events_ref().to_vec();
+
+            for event in &mut events {
+                match event {
+                    OrderEventAny::Submitted(e) => e.account_id = AccountId::from("ACC-002"),
+                    OrderEventAny::Accepted(e) => e.account_id = AccountId::from("ACC-002"),
+                    _ => {}
+                }
+            }
+            second = OrderAny::from_events(events).unwrap();
+        }
+        let cache_rc = strategy.core.cache_rc();
+        let route = if conflict == "clients" { other } else { client };
+        cache_rc
+            .borrow_mut()
+            .add_order(first.clone(), None, Some(client), false)
+            .unwrap();
+        cache_rc
+            .borrow_mut()
+            .add_order(second.clone(), None, Some(route), false)
+            .unwrap();
+        let mut ids = vec![first.client_order_id(), second.client_order_id()];
+        if conflict == "duplicate" {
+            ids.push(first.client_order_id());
+        }
+        let requested = (conflict == "explicit").then_some(other);
+        let result = if modify {
+            let price = Some(Price::from("51000.0"));
+            strategy.modify_orders(
+                ids.into_iter().map(|id| (id, None, price, None)).collect(),
+                requested,
+                None,
+            )
+        } else {
+            strategy.cancel_orders(ids, requested, None)
+        };
+        let reason = if conflict == "explicit" {
+            "clients"
+        } else {
+            conflict
+        };
+        assert!(result.unwrap_err().to_string().contains(reason));
+        let cache = cache_rc.borrow();
+        for order in [first, second] {
+            let cached = cache.order(&order.client_order_id()).unwrap();
+            assert_eq!(cached.events_ref(), order.events_ref());
+            assert!(!cache.is_order_pending_cancel_local(&order.client_order_id()));
+        }
     }
 
     #[rstest]
