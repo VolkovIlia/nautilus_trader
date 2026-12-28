@@ -415,7 +415,7 @@ impl CashListBudget {
         cut: &crate::production_cash::ProductionCashAudit,
         estimates: &[(PreparedOrder, ProductionOrderPreview)],
         limits: Option<crate::production_risk::CashExposureLimits>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Self> {
         let mut budget = Self::default();
         let mut instruments = HashSet::new();
 
@@ -445,6 +445,50 @@ impl CashListBudget {
         {
             limits.check_purchases(before, budget.purchases.values())?;
             limits.check_purchases(&cut.inventory, budget.purchases.values())?;
+        }
+        Ok(budget)
+    }
+
+    // History comes from a quiet account. Neither a sale nor an unsettled
+    // deposit may finance another leg or restore the daily loss allowance.
+    pub(crate) fn check_preview_profile(
+        &self,
+        history: &crate::production_cash::ProductionCashHistoryAudit,
+        profile: &crate::production_risk::ProductionCashRisk,
+        before: &crate::accounts::AccountObservation,
+        cut: &crate::production_cash::ProductionCashAudit,
+        estimates: &[(PreparedOrder, ProductionOrderPreview)],
+        max_age_ns: u64,
+    ) -> anyhow::Result<()> {
+        let end = cut.inventory.portfolio_window.received_at;
+        let first = &history.account;
+        history.window.validate(end, max_age_ns, max_age_ns)?;
+        anyhow::ensure!(
+            first.access.opened_at.is_some()
+                && first.access.opened_at == cut.access.opened_at
+                && first.access.account == cut.access.account
+                && first.access.full_access
+                && cut.access.full_access
+                && first.balance == cut.balance
+                && history.window.received_at <= cut.access.window.started_at,
+            "profile preview requires unchanged full access and settled inventory"
+        );
+        first
+            .inventory
+            .verify_convergence(before, end, max_age_ns, max_age_ns)?;
+        profile.check_day(history.window.started_at)?;
+        profile.check_day(history.window.received_at)?;
+
+        for snapshot in [&first.inventory, before, &cut.inventory] {
+            let adjusted = profile.performance_snapshot(snapshot, Some(&history.transfers))?;
+
+            for (order, _) in estimates {
+                profile.check(profile.strategy_id, order, &adjusted, end, max_age_ns, 0)?;
+            }
+
+            if !self.purchases.is_empty() {
+                profile.check_equity(&adjusted, self.fees)?;
+            }
         }
         Ok(())
     }
@@ -7325,6 +7369,80 @@ pub(crate) mod tests {
             cut.inventory.holdings.clear();
             assert!(check(&before, &cut, &estimates, limits).is_err());
         }
+    }
+
+    #[rstest::rstest]
+    fn cash_preview_applies_verified_transfers_position_limits_and_commission() {
+        use crate::{
+            production_cash::{OrderFunding, ProductionCashAudit},
+            production_risk::tests::daily_audit,
+        };
+
+        let (mut profile, mut history) = daily_audit();
+        let at = history.window.received_at;
+        let free = Money::from("2006 RUB");
+        history.account.balance =
+            AccountBalance::new_checked(free, Money::zero(Currency::RUB()), free).unwrap();
+        history.account.access.full_access = true;
+        history
+            .account
+            .inventory
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos = 2_006_000_000_000;
+        profile.opening_equity_rub_nanos = 2_006_000_000_000;
+        profile.max_daily_loss_rub_nanos = 1_000_000_000;
+        let before = history.account.inventory.clone();
+        let mut cut = ProductionCashAudit {
+            access: history.account.access.clone(),
+            inventory: before.clone(),
+            balance: history.account.balance,
+        };
+        let (mut item, terms) = crate::orders::tests::fixture();
+        item.observed_at = at;
+        let equity = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("profile"),
+            &item,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            20.into(),
+            Some(rust_decimal::Decimal::new(10025, 2)),
+            at,
+            5,
+        )
+        .unwrap();
+        let estimates = [(
+            equity,
+            ProductionOrderPreview {
+                funding: OrderFunding::OwnFunds,
+                lots: 2,
+                max_lots: 2,
+                principal: Money::from("2005 RUB"),
+                accrued_interest: None,
+                commission: Money::from("1 RUB"),
+                estimated_cash_movement: Money::from("2006 RUB"),
+            },
+        )];
+        let budget = CashListBudget::verify_previews(&before, &cut, &estimates, None).unwrap();
+        let check = |audit: &_, risk: &_, account: &_| {
+            budget.check_preview_profile(audit, risk, &before, account, &estimates, 1)
+        };
+        // The net withdrawal of one nanoruble puts performance just above the floor.
+        check(&history, &profile, &cut).unwrap();
+        history.transfers[1].amount_nanos += 1;
+        assert!(check(&history, &profile, &cut).is_err());
+        history.transfers[1].amount_nanos -= 1;
+        let id = estimates[0].0.instrument();
+        profile.limits.get_mut(&id).unwrap().max_position_units -= 1;
+        assert!(check(&history, &profile, &cut).is_err());
+        profile.limits.get_mut(&id).unwrap().max_position_units += 1;
+        check(&history, &profile, &cut).unwrap();
+        cut.access.full_access = false;
+        assert!(check(&history, &profile, &cut).is_err());
     }
 
     #[rstest::rstest]

@@ -632,7 +632,7 @@ pub(crate) mod tests {
         (profile, snapshot, now)
     }
 
-    fn daily_audit() -> (
+    pub(crate) fn daily_audit() -> (
         ProductionCashRisk,
         crate::production_cash::ProductionCashHistoryAudit,
     ) {

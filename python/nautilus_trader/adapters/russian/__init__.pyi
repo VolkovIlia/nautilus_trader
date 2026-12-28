@@ -724,6 +724,8 @@ class TBankHistoryClient:
         *,
         max_age_ns: int = ...,
         exposure_limits_json: str | None = None,
+        risk_profile_json: str | None = None,
+        max_pages: int = 10,
     ) -> typing.Awaitable[list[TBankOrderPreview]]: ...
     def preview_delivery_orders(
         self,

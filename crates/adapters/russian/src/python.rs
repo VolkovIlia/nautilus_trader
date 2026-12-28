@@ -2525,9 +2525,14 @@ impl PyTBankHistoryClient {
     }
 
     /// Check distinct share, fund and bond limits against a single RUB account.
-    /// Optional exposure limits cover each debit and aggregate marked purchases.
+    /// A daily production profile requires explicit exposure limits and verified history.
+    /// Without a profile the optional exposure limits cover each debit and aggregate purchases.
     /// Returns estimates in input order without submitting or reserving any orders.
-    #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000, exposure_limits_json=None))]
+    #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000, exposure_limits_json=None, risk_profile_json=None, max_pages=10))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit profile and history bounds"
+    )]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankOrderPreview]]", imports = ("typing",)))]
     fn preview_cash_orders<'py>(
         &self,
@@ -2537,21 +2542,39 @@ impl PyTBankHistoryClient {
         requests: Vec<(InstrumentId, OrderSide, i64, Price)>,
         max_age_ns: u64,
         exposure_limits_json: Option<&str>,
+        risk_profile_json: Option<&str>,
+        max_pages: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
         let limits = parse_exposure_limits(exposure_limits_json)?;
+        let risk = risk_profile_json
+            .map(serde_json::from_str::<ProductionCashRisk>)
+            .transpose()
+            .map_err(|_| to_pyvalue_err("invalid production cash profile"))?;
+        let profiled = match (risk, limits) {
+            (Some(profile), Some(caps)) => Some((profile, caps)),
+            (Some(_), None) => {
+                return Err(to_pyvalue_err("profile preview requires exposure limits"));
+            }
+            (None, _) => None,
+        };
         let requests = own_funds_requests(requests);
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let previews = client
-                .preview_cash_orders_with_limits(
-                    &account,
-                    &provider.get().universe,
-                    &requests,
-                    max_age_ns,
-                    limits,
-                )
-                .await
-                .map_err(to_pyruntime_err)?;
+            let universe = &provider.get().universe;
+            let previews = if let Some((profile, caps)) = profiled {
+                client
+                    .preview_cash_orders_with_profile(
+                        &account, universe, &requests, max_age_ns, caps, &profile, max_pages,
+                    )
+                    .await
+            } else {
+                client
+                    .preview_cash_orders_with_limits(
+                        &account, universe, &requests, max_age_ns, limits,
+                    )
+                    .await
+            }
+            .map_err(to_pyruntime_err)?;
             Ok(previews
                 .into_iter()
                 .map(|inner| PyTBankOrderPreview { inner })

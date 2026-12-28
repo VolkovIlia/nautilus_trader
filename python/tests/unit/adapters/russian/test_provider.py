@@ -6120,6 +6120,40 @@ async def test_preview_cash_orders_checks_every_leg_before_io(environment: str) 
 
 
 @pytest.mark.asyncio
+async def test_preview_cash_orders_requires_matching_daily_profile_before_io() -> None:
+    """
+    Reject malformed or misplaced risk limits before contacting the broker.
+    """
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    instrument = provider.mappings[0][0]
+    requests = [(instrument, OrderSide.BUY, 1, Price.from_str("101.00"))]
+    client = TBankHistoryClient("production", "test-token")
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+    limits = json.dumps({"max_purchase_rub_nanos": 1, "max_gross_exposure_rub_nanos": 2})
+    profile = json.dumps(
+        {
+            "broker_account": "test",
+            "strategy_id": "TEST-001",
+            "day_start_secs": 75600,
+            "opening_equity_rub_nanos": 1000,
+            "max_daily_loss_rub_nanos": 100,
+            "limits": {str(instrument): {"max_order_units": 10, "max_position_units": 10}},
+        },
+    )
+    with pytest.raises(ValueError, match="invalid production cash profile"):
+        await client.preview_cash_orders(provider, "test", requests, risk_profile_json="{}")
+    with pytest.raises(ValueError, match="profile preview requires exposure limits"):
+        await client.preview_cash_orders(provider, "test", requests, risk_profile_json=profile)
+    params = {"risk_profile_json": profile, "exposure_limits_json": limits}
+    with pytest.raises(RuntimeError, match="production endpoint required"):
+        await sandbox.preview_cash_orders(provider, "test", requests, **params)
+    with pytest.raises(RuntimeError, match="invalid production cash risk scope"):
+        await client.preview_cash_orders(provider, "other", requests, **params)
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await client.preview_cash_orders(provider, "test", requests, **params)
+
+
+@pytest.mark.asyncio
 async def test_option_premium_checks_family_lots_and_budget_before_io() -> None:
     """
     Reject unrelated contracts and invalid option requests before I/O.

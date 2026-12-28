@@ -2805,6 +2805,22 @@ any configured gross exposure cap for new purchases. The purchase cap includes
 commission and accrued interest. A successful estimate does not establish
 support for submitting the same instruments together as a native order list.
 
+For a production preview under the operator's daily limits, supply
+`risk_profile_json` together with `exposure_limits_json` in the same call.
+Rust callers use `TBankClient::preview_cash_orders_with_profile`.
+The client first reconciles the complete cash history. Set `max_pages`
+to bound the operations query. The history and all estimates must fit
+the same `max_age_ns` budget. Each request must fit the instrument's
+order and position limits in native units. If any leg buys securities,
+the account must remain above the daily equity floor after adjusting for
+confirmed transfers and subtracting all estimated fees. A sale alone can
+reduce an existing position when the floor has been reached.
+
+The check requires full account access and no working orders or stops.
+It reads no order journal and grants no strategy or order list permission.
+The execution client checks the actual strategy, working orders and
+current broker state at admission.
+
 A native DAY limit can request several securities of a fixed-nominal RUB
 issue with one security per lot. RiskEngine checks dirty consideration or
 title for the entire order. T-Bank execution checks accrued interest again

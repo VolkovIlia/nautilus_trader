@@ -19,7 +19,7 @@ use crate::{
         CashOrderPrice, OrderFunding, ProductionCashAudit, ProductionOrderPreview,
         ProductionOrderPreviewRequest, verify_cash_price,
     },
-    production_risk::CashExposureLimits,
+    production_risk::{CashExposureLimits, ProductionCashRisk},
     tbank::{Environment, TBankClient},
 };
 
@@ -140,6 +140,69 @@ impl TBankClient {
         max_age_ns: u64,
         limits: Option<CashExposureLimits>,
     ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
+        self.checked_cash_previews(account, provider, requests, max_age_ns, limits, None)
+            .await
+    }
+
+    /// Estimate DAY limits under an operator profile and portfolio-wide RUB caps.
+    /// Requires production access and reconciles the complete cash history first.
+    /// No journal is opened and a successful preview grants no trading authority.
+    ///
+    /// # Errors
+    /// Returns an error if the scope, account observations, fees or limits disagree.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit profile, account and audit bounds"
+    )]
+    pub async fn preview_cash_orders_with_profile(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        requests: &[ProductionOrderPreviewRequest],
+        max_age_ns: u64,
+        limits: CashExposureLimits,
+        profile: &ProductionCashRisk,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
+        anyhow::ensure!(
+            self.environment() == Environment::Production,
+            "production endpoint required"
+        );
+        let scope = profile.limits.keys().copied().collect::<Vec<_>>();
+        crate::execution_client::validate_production_scope(
+            &provider.manifests,
+            account,
+            &scope,
+            Some(profile),
+        )?;
+        profile.check_day(get_atomic_clock_realtime().get_time_ns())?;
+        anyhow::ensure!(
+            (1..=100).contains(&max_pages)
+                && requests
+                    .iter()
+                    .all(|request| profile.limits.contains_key(&request.instrument_id)),
+            "cash preview outside profile or invalid history page limit"
+        );
+        self.checked_cash_previews(
+            account,
+            provider,
+            requests,
+            max_age_ns,
+            Some(limits),
+            Some((profile, max_pages)),
+        )
+        .await
+    }
+
+    async fn checked_cash_previews(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        requests: &[ProductionOrderPreviewRequest],
+        max_age_ns: u64,
+        limits: Option<CashExposureLimits>,
+        risk: Option<(&ProductionCashRisk, usize)>,
+    ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
         if let Some(limits) = limits {
             limits.validate()?;
         }
@@ -152,7 +215,18 @@ impl TBankClient {
         let mut mappings = Vec::new();
 
         for request in requests {
-            quantities.push(self.cash_request_units(account, provider, request, max_age_ns)?);
+            let units = self.cash_request_units(account, provider, request, max_age_ns)?;
+
+            if let Some((profile, _)) = risk {
+                anyhow::ensure!(
+                    profile
+                        .limits
+                        .get(&request.instrument_id)
+                        .is_some_and(|row| units <= row.max_order_units),
+                    "production order size exceeds profile"
+                );
+            }
+            quantities.push(units);
             let manifest = provider.manifest(&request.instrument_id)?;
             manifests.push(manifest);
             mappings.push(manifest.mapping.clone());
@@ -161,6 +235,14 @@ impl TBankClient {
         provider.check_position_scope()?;
         provider.check_spot_inventory()?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let history = if let Some((profile, pages)) = risk {
+                let audit = provider
+                    .audit_production_cash_history(self, account, max_age_ns, pages)
+                    .await?;
+                Some((audit, profile))
+            } else {
+                None
+            };
             let access = self.account_access(account).await?;
             let verified = provider.verify_all(self).await?;
             self.require_quiet_account(account).await?;
@@ -249,7 +331,15 @@ impl TBankClient {
                 balance,
                 inventory,
             };
-            CashListBudget::verify_previews(&before, &cut, &estimates, limits)?;
+            let budget = CashListBudget::verify_previews(&before, &cut, &estimates, limits)?;
+
+            if let Some((audit, profile)) = history {
+                profile.check_day(end)?;
+                audit.window.validate(end, max_age_ns, max_age_ns)?;
+                budget.check_preview_profile(
+                    &audit, profile, &before, &cut, &estimates, max_age_ns,
+                )?;
+            }
             Ok(estimates.into_iter().map(|(_, preview)| preview).collect())
         })
         .await
