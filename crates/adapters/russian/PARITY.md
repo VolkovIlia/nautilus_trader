@@ -5798,6 +5798,12 @@ counterparts verify the listing of every local order before applying filters.
 Keep every journaled listing in the config and use `instrument_id` to select
 one contract. An incomplete inventory fails even for an empty time window.
 
+An order status query over the journal cannot return an empty list
+while a private order or trade lacks a local venue order binding.
+Live bulk queries first refresh retained orders to resolve lost
+acknowledgements. An unresolved binding stops the query before filters
+are applied. No external order is adopted automatically.
+
 Offline open statuses reflect the last broker observation. A private trade
 or order update can arrive before the corresponding REST response. If the
 private streams already show more executed units or a terminal state, the
@@ -5939,6 +5945,14 @@ for order_id in {fill.venue_order_id for fill in opening}:
     )
     print(order_id, [(trade.trade_id, trade.commission) for trade in trades])
 ```
+
+Before recording opening history, the journal rejects private orders
+and trades with no local venue order binding. This applies to both
+sandbox and production. A matching wallet balance cannot establish
+ownership of an unknown trade. Delivery reconciliation repeats this check
+on restart, including when every local order was cancelled without a fill.
+Account-wide recovery reports also require each local order observation
+to cover the latest private execution progress.
 
 After complete broker reconciliation, LiveNode rebuilds missing closed
 cycles for account-scoped external netting positions from the retained

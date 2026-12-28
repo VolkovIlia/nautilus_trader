@@ -15519,6 +15519,31 @@ def test_offline_journal_delivery_nominal(tmp_path: Path, private: bool) -> None
     assert path.read_bytes() == data
 
 
+@pytest.mark.parametrize("open_only", [False, True])
+def test_offline_journal_waits_for_private_trade_ownership(tmp_path: Path, open_only: bool) -> None:
+    """
+    Refuse empty inventory until the venue order is linked to a local request.
+    """
+    path = tmp_path / "unbound.jsonl"
+    _, equity, order, partial = _partial_execution_records(path, market=False)
+    batch = _private_trade_batch(order, partial["venue_order_id"], "one")
+    with path.open("ab") as stream:
+        stream.write(json.dumps({"PrivateTrades": batch}, separators=(",", ":")).encode() + b"\n")
+
+    before = path.read_bytes()
+    journal = TBankOrderJournal(path, "demo")
+    with pytest.raises(RuntimeError, match="unresolved private trade inventory"):
+        journal.read_order_status_reports(open_only=open_only)
+    assert path.read_bytes() == before
+
+    with path.open("ab") as stream:
+        for record in [{"Submit": order}, {"Observe": partial}]:
+            stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+
+    (status,) = journal.read_order_status_reports(instrument_id=equity.id, open_only=open_only)
+    assert status.filled_qty == Quantity.from_int(10)
+
+
 def test_offline_journal_waits_for_status_after_private_trade(tmp_path: Path) -> None:
     """
     Refuse stale open reports until the broker confirms the privately observed fill.

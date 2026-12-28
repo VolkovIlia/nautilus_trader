@@ -2069,7 +2069,7 @@ impl OrderJournal {
         &mut self,
         history: crate::history_recovery::ReconciledSpotHistory,
     ) -> anyhow::Result<()> {
-        self.require_consistent_executions()?;
+        self.verify_private_ownership()?;
         anyhow::ensure!(
             self.entries.is_empty(),
             "baseline requires a journal without native orders"
@@ -2627,7 +2627,7 @@ impl OrderJournal {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         crate::reports::validate_order_query(cmd)?;
-        self.require_consistent_executions()?;
+        self.verify_private_ownership()?;
         anyhow::ensure!(
             self.unconfirmed_replacement.is_none(),
             "unresolved replacement"
@@ -5434,20 +5434,14 @@ impl OrderJournal {
         Ok(())
     }
 
-    fn verify_private_inventory_inner(
-        &self,
-        allow_partial: bool,
-        recovered: Option<&HashMap<UUID4, BrokerOrderObservation>>,
-    ) -> anyhow::Result<()> {
-        self.require_consistent_executions()?;
-        let mut temporary = HashSet::new();
+    // Before reporting a complete account snapshot, resolve every private
+    // venue order. Working executions may still be awaiting settlement.
+    pub(crate) fn verify_private_ownership(&self) -> anyhow::Result<()> {
+        self.verify_private_bindings(&HashSet::new())
+    }
 
-        for obs in recovered.into_iter().flat_map(|orders| orders.values()) {
-            anyhow::ensure!(
-                temporary.insert(obs.venue_order_id.as_str()),
-                "duplicate recovered venue order"
-            );
-        }
+    fn verify_private_bindings(&self, temporary: &HashSet<&str>) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
         let bound = |venue: &str| self.aliases.contains_key(venue) || temporary.contains(venue);
         anyhow::ensure!(
             self.private_states.keys().all(|venue| bound(venue)),
@@ -5459,6 +5453,23 @@ impl OrderJournal {
                 .all(|trade| bound(&trade.venue_order_id)),
             "unresolved private trade inventory"
         );
+        Ok(())
+    }
+
+    fn verify_private_inventory_inner(
+        &self,
+        allow_partial: bool,
+        recovered: Option<&HashMap<UUID4, BrokerOrderObservation>>,
+    ) -> anyhow::Result<()> {
+        let mut temporary = HashSet::new();
+
+        for obs in recovered.into_iter().flat_map(|orders| orders.values()) {
+            anyhow::ensure!(
+                temporary.insert(obs.venue_order_id.as_str()),
+                "duplicate recovered venue order"
+            );
+        }
+        self.verify_private_bindings(&temporary)?;
 
         for (id, entry) in &self.entries {
             if self.abandoned_replacements.contains(id) {
@@ -9438,6 +9449,82 @@ mod tests {
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,
+        }
+    }
+
+    #[rstest::rstest]
+    fn opening_history_rejects_unresolved_private_inventory(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] trade: bool,
+    ) {
+        use crate::orders::BrokerOrderStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opening.jsonl");
+        let order = prepared();
+        let scope = production.then_some(order.instrument());
+        let mut journal = OrderJournal::create_scoped(&path, "account", scope).unwrap();
+        let history = opening_history("opening-request");
+
+        if trade {
+            journal
+                .observe_private(PrivateTradeBatch {
+                    session: UUID4::new(),
+                    ordinal: 1,
+                    stream_id: "trades".into(),
+                    account: "account".into(),
+                    venue_order_id: "unknown".into(),
+                    instrument_uid: order.uid().into(),
+                    side: OrderSide::Buy,
+                    created_at: 7.into(),
+                    received_at: 8.into(),
+                    trades: vec![PrivateTrade {
+                        trade_id: "unknown-trade".into(),
+                        quantity: 10,
+                        quote_nanos: 100_000_000_000,
+                        execution_at: 7.into(),
+                    }],
+                })
+                .unwrap();
+        } else {
+            journal
+                .observe_private_state(PrivateOrderState {
+                    session: UUID4::new(),
+                    ordinal: 1,
+                    stream_id: "orders".into(),
+                    account: "account".into(),
+                    venue_order_id: "unknown".into(),
+                    request_id: None,
+                    instrument_uid: order.uid().into(),
+                    side: OrderSide::Buy,
+                    status: BrokerOrderStatus::New,
+                    order_type: 1,
+                    time_in_force: 1,
+                    lot_size: 10,
+                    requested: 1,
+                    executed: 0,
+                    left: 1,
+                    cancelled: 0,
+                    created_at: Some(7.into()),
+                    completion_at: None,
+                    received_at: 8.into(),
+                    trades: vec![],
+                    provisional: false,
+                })
+                .unwrap();
+        }
+        drop(journal);
+
+        let before = std::fs::read(&path).unwrap();
+
+        for _ in 0..2 {
+            let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+            let error = journal
+                .retain_rest_spot_baseline(history.clone())
+                .unwrap_err();
+            assert!(error.to_string().contains("unresolved private"));
+            assert!(journal.rest_spot_baseline().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
 

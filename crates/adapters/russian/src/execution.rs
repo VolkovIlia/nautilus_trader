@@ -1764,6 +1764,7 @@ impl SandboxOrderClient {
         history: &crate::history_recovery::ReconciledSpotHistory,
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        self.journal.verify_private_inventory()?;
         let prior = self
             .journal
             .rest_spot_baseline()
@@ -5050,6 +5051,9 @@ impl SandboxOrderClient {
             before == after && after == active,
             "active broker inventory incomplete or changed"
         );
+        // A missing acknowledgement can acquire its venue ID during the
+        // reads above. Only now can we rule out unbound private events.
+        self.journal.verify_private_ownership()?;
         Ok(reports)
     }
 
@@ -6484,6 +6488,7 @@ pub(crate) mod tests {
         use crate::{
             accounts::ReportedCurrency,
             orders::tests::fixture,
+            private_stream::{PrivateTrade, PrivateTradeBatch},
             production_risk,
             provider::InstrumentFamily,
             recovery::tests::{reopen_working, working_account, working_journal},
@@ -6660,9 +6665,43 @@ pub(crate) mod tests {
         let opening = owner.journal.rest_spot_baseline().unwrap();
         assert!(
             owner
-                .verify_delivery_ledger(opening, &[verified])
+                .verify_delivery_ledger(opening, std::slice::from_ref(&verified))
                 .unwrap()
                 .is_empty()
+        );
+
+        // A flat wallet and a cancelled local order do not explain a
+        // private trade from an unknown venue order after reconnect.
+        owner
+            .journal
+            .observe_private(PrivateTradeBatch {
+                session: UUID4::new(),
+                ordinal: 1,
+                stream_id: "delivery".into(),
+                account: order.account().into(),
+                venue_order_id: "external".into(),
+                instrument_uid: order.uid().into(),
+                side,
+                created_at: 16.into(),
+                received_at: 17.into(),
+                trades: vec![PrivateTrade {
+                    trade_id: "unknown".into(),
+                    quantity: order.native_units(1).unwrap(),
+                    quote_nanos: 1_002_500_000,
+                    execution_at: 16.into(),
+                }],
+            })
+            .unwrap();
+        drop(owner);
+
+        let owner = reopen_working(&path, true, strategy, 1);
+        let opening = owner.journal.rest_spot_baseline().unwrap();
+        assert!(
+            owner
+                .verify_delivery_ledger(opening, &[verified])
+                .unwrap_err()
+                .to_string()
+                .contains("unresolved private trade inventory")
         );
     }
 

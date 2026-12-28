@@ -1883,11 +1883,13 @@ impl ClassScope {
         account: AccountId,
         requests: &[UUID4],
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        journal.verify_private_ownership()?;
         requests
             .iter()
             .map(|&id| {
                 let order = journal.order(id).context("missing class order")?;
                 let observed = journal.latest(id).context("missing class observation")?;
+                journal.verify_private_progress(order, observed)?;
                 reports::order_report(account, order, observed)
             })
             .collect()
@@ -2909,10 +2911,15 @@ mod tests {
     }
 
     #[rstest]
-    fn class_restart_matches_remaining_requests_after_one_order_closes() {
+    fn class_restart_matches_remaining_requests_after_one_order_closes(
+        #[values(false, true)] external: bool,
+    ) {
         use nautilus_model::identifiers::ClientOrderId;
 
-        use crate::orders::{BrokerOrderObservation, tests::bond_fixture};
+        use crate::{
+            orders::{BrokerOrderObservation, tests::bond_fixture},
+            private_stream::{PrivateTrade, PrivateTradeBatch},
+        };
 
         let (verified, terms) = bond_fixture();
         let dir = tempfile::tempdir().unwrap();
@@ -2987,6 +2994,42 @@ mod tests {
         assert_eq!(reports[1].ts_accepted, UnixNanos::from(12_u64));
         active.insert(pending[0].to_string());
         assert!(ClassScope::working_requests(&journal, &active).is_err());
+
+        let working = journal.latest(pending[1]).unwrap();
+        let venue = if external {
+            "external".to_owned()
+        } else {
+            working.venue_order_id.clone()
+        };
+        journal
+            .observe_private(PrivateTradeBatch {
+                session: UUID4::new(),
+                ordinal: 1,
+                stream_id: "trades".into(),
+                account: "account".into(),
+                venue_order_id: venue,
+                instrument_uid: verified.manifest.mapping.uid.clone(),
+                side: OrderSide::Buy,
+                created_at: 18.into(),
+                received_at: 19.into(),
+                trades: vec![PrivateTrade {
+                    trade_id: "new-trade".into(),
+                    quantity: i64::from(verified.manifest.mapping.lot_size),
+                    quote_nanos: 100_000_000_000,
+                    execution_at: 18.into(),
+                }],
+            })
+            .unwrap();
+        drop(journal);
+
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let error = ClassScope::order_reports(&journal, account, &pending).unwrap_err();
+        let expected = if external {
+            "unresolved private trade inventory"
+        } else {
+            "order observation lags private trades"
+        };
+        assert!(error.to_string().contains(expected));
     }
 
     #[rstest]
