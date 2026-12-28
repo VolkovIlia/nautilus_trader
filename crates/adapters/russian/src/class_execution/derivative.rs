@@ -2185,6 +2185,29 @@ impl TBankProductionExecutionConfig {
                             .get(&order.instrument())
                             .is_none_or(|held| *held >= Decimal::ZERO)
                 }) {
+                    // For a standalone native purchase on a flat account, exercise
+                    // the same admission as dispatch. Never publish or persist
+                    // the preview event. Closed sessions still allow pricing.
+                    if let ([order], [quote], Some(command)) = (
+                        orders.as_slice(),
+                        previews.as_slice(),
+                        batch.standalone_command(),
+                    ) && history.positions.is_empty()
+                        && quote.exchange_limit_orders
+                    {
+                        let mut priced = order.clone();
+                        priced.initial_submission_event(command, quote.account_id, None, end);
+                        crate::execution::SubmissionRisk::opening_purchase(
+                            risk,
+                            &history,
+                            scope.listing(order.instrument())?,
+                            &priced,
+                            quote,
+                            equity,
+                            balance.free,
+                        )?;
+                        return Ok(previews);
+                    }
                     let funding = risk.opening_funding(
                         &history,
                         scope.instruments(),

@@ -5756,6 +5756,20 @@ restart between the journal write and the cache update repeats recovery
 without duplicating the denial. A missing or conflicting order blocks
 recovery. Offline previews cannot resolve an interrupted admission.
 
+A standalone native DAY or IOC purchase preview on a flat production
+account uses the dispatch funding checks when the exchange accepts limit
+orders. The preview creates an in-memory submission event for validation.
+It neither publishes the event nor writes an order intent. Lists and
+multi-order estimates cannot authorize a standalone purchase.
+
+The internal dispatch path binds the priced order and its event to the
+original risk decision. After rate limiting it checks the command clock,
+quote age, current terms, execution mode and applicable risk limits before
+committing the intent. Tests interrupt event publication before any broker
+call and recover the original intent from the journal. Production factories
+still disable new contract orders. Live submission and broker acknowledgement
+remain unverified.
+
 For a local production DAY purchase, pass the configuration returned by
 `config.with_derivative_cancellation(risk)?` in Rust or
 `config.with_derivative_cancellation(risk_profile_json)` in Python to the

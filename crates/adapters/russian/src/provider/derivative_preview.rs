@@ -512,6 +512,13 @@ impl<'a> DerivativeBatch<'a> {
         })
     }
 
+    pub(crate) fn standalone_command(&self) -> Option<&SubmitOrder> {
+        match self.commands.as_slice() {
+            [command] if self.list_id.is_none() => Some(command),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn instruction(&self) -> OrderInstruction {
         self.instruction
     }
@@ -983,6 +990,7 @@ mod tests {
         let listings = [first, second];
         let (_, batch) =
             DerivativeBatch::native_limits(OrderInstruction::LimitDay, &orders, &listings).unwrap();
+        assert!(batch.standalone_command().is_none());
         let resolve = |id| Ok(&listings[usize::from(id == b)].manifest);
         let mut plan = batch.plan(resolve).unwrap();
         assert_eq!(plan.mappings.len(), 2);
@@ -1130,6 +1138,8 @@ mod tests {
         };
         let (_, batch) = build(&list.order_inits).unwrap();
         assert_eq!(batch.list_id, Some(list.order_list.id));
+        let (_, single_member) = build(&list.order_inits[..1]).unwrap();
+        assert!(single_member.standalone_command().is_none());
         let at = get_atomic_clock_realtime().get_time_ns();
         let mut refreshed = item.clone();
         refreshed.observed_at = at;
@@ -1336,6 +1346,14 @@ mod tests {
             .prepare(0, "account", &refreshed, &terms, 0, (at, 1))
             .unwrap();
         assert_eq!(order.client_order_id(), init.client_order_id);
+        let standalone = batch.standalone_command().unwrap();
+        assert_eq!(standalone.order_init.event_id, init.event_id);
+        assert_eq!(standalone.command_id, order.request_id());
+        assert!(
+            DerivativeBatch::limits(&batch.requests)
+                .standalone_command()
+                .is_none()
+        );
         assert_eq!(order.native_price(), init.price.map(|px| px.as_decimal()));
         assert_eq!(order.native_units(order.lots()).unwrap(), 20);
         let body = order.request_body().unwrap();
