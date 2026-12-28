@@ -209,7 +209,7 @@ pub(crate) enum ClassMode<'a> {
 }
 
 impl ClassScope {
-    fn configured(
+    pub(crate) fn configured(
         rc: &crate::execution_client::TBankReconciliationConfig,
         terms: &[DatedTerms],
         max_age_ns: u64,
@@ -5112,7 +5112,7 @@ fn verify_pending_cash(
         if order.opens_short() {
             let limit = funding.max_short_lots.context("short futures disabled")?;
             anyhow::ensure!(
-                verified.source["instrument"]["shortEnabledFlag"].as_bool() == Some(true)
+                verified.short_enabled() == Some(true)
                     && held
                         .checked_add(Decimal::from(requested))
                         .is_some_and(|total| total <= Decimal::from(limit)),

@@ -93,7 +93,7 @@ impl PreviewPosition {
                 units,
                 lot,
                 item.manifest.family == InstrumentFamily::Future,
-                item.source["instrument"]["shortEnabledFlag"].as_bool() == Some(true),
+                item.short_enabled() == Some(true),
             )? == self.projected,
             "derivative preview no longer matches position"
         );
@@ -668,7 +668,7 @@ impl<'a> DerivativeBatch<'a> {
                 units,
                 item.manifest.mapping.lot_size,
                 item.manifest.family == InstrumentFamily::Future,
-                item.source["instrument"]["shortEnabledFlag"].as_bool() == Some(true),
+                item.short_enabled() == Some(true),
             )?;
             let reducing = next.unsigned_abs() < held.unsigned_abs();
             anyhow::ensure!(
@@ -1074,7 +1074,7 @@ impl TBankClient {
                     units,
                     item.manifest.mapping.lot_size,
                     item.manifest.family == InstrumentFamily::Future,
-                    item.source["instrument"]["shortEnabledFlag"].as_bool() == Some(true),
+                    item.short_enabled() == Some(true),
                 )?;
                 let max_lots = priced_capacity(self, &order, terms).await?;
                 let (position_units, projected_units) =

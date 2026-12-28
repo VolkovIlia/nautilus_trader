@@ -513,6 +513,10 @@ impl VerifiedInstrument {
         Ok(())
     }
 
+    pub(crate) fn short_enabled(&self) -> Option<bool> {
+        self.source["instrument"]["shortEnabledFlag"].as_bool()
+    }
+
     pub(crate) fn require_derivative_window(&self, at: UnixNanos) -> anyhow::Result<()> {
         if matches!(
             self.manifest.family,

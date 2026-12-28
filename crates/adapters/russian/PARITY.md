@@ -3109,6 +3109,44 @@ As in production, the check validates the configured day and order
 without accessing the journal or broker. Current terms, inventory,
 market permissions and account limits still apply at execution.
 
+### Compare configured routes with current broker permissions
+
+Use the execution configuration to check one to sixteen distinct contracts
+without opening the journal or submitting an order. The execution profile
+must cover the current Moscow day and every requested listing. The request
+uses the configured account, environment and freshness budget. A changed
+listing, stale observation or missing route fails the entire request.
+
+```python
+reports = json.loads(await config.derivative_order_capabilities([future_id, option_id]))
+for report in reports:
+    for check in report["checks"]:
+        route = check["route"]
+        print(
+            route["instrument_id"],
+            route["side"],
+            route["position_id"],
+            check["profile_lots"],
+            check["reported_lots"],
+            check["constraints"],
+        )
+```
+
+Rust exposes `TBankSandboxOrderConfig::derivative_order_capabilities` and
+`TBankProductionExecutionFactory::derivative_order_capabilities`.
+Each report contains one `observation` from the account capability batch.
+Checks use the margin bucket for futures and the own-funds bucket for
+premium options. An absent or negative broker permission to open a short
+adds `short_permission` only to short entries. See `short_enabled` on
+the observation for the raw flag, including `null` when unavailable.
+
+`profile_lots` is the smaller of the per-order and directional position
+limits in whole lots. A cover uses the short limit. A sale from a long
+position uses the long limit. `reported_lots` comes from an unpriced
+broker query and can be missing. Neither value accounts for all working
+orders, actual holdings, price-specific limits or the remaining daily
+budget. The running node still performs its full admission checks.
+
 ### One contract strategy across environments
 
 [ContractWindow](../../../examples/live/russian/contract_window.py) runs on

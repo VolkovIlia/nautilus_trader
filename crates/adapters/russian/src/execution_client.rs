@@ -71,9 +71,11 @@ use crate::{
 };
 
 mod amendment;
+mod derivative_capabilities;
 mod derivative_routes;
 mod submission;
 
+pub use derivative_capabilities::{DerivativeOrderCapabilities, DerivativeRouteCheck};
 pub use derivative_routes::{
     DerivativeOrderRoute, LongDayLimits, LongIocLimits, SandboxDerivativeOrderRoute,
 };

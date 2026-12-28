@@ -849,7 +849,9 @@ impl ClassScope {
         Ok(())
     }
 
-    fn derivative_provider(&self) -> anyhow::Result<crate::provider::TBankInstrumentUniverse> {
+    pub(crate) fn derivative_provider(
+        &self,
+    ) -> anyhow::Result<crate::provider::TBankInstrumentUniverse> {
         let provider = crate::provider::TBankInstrumentUniverse::new(
             self.instruments()
                 .iter()

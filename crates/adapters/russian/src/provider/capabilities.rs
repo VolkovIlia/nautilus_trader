@@ -46,6 +46,8 @@ pub enum OrderConstraint {
     OrderFamily,
     SubmissionDay,
     ExchangePermission,
+    /// A futures short entry needs explicit permission in the refreshed listing.
+    ShortPermission,
     MissingLotLimit,
     ZeroLotLimit,
 }
@@ -86,6 +88,8 @@ pub struct InstrumentCapabilities {
     pub within_derivative_lifetime: Option<bool>,
     pub buy_available: bool,
     pub sell_available: bool,
+    /// Raw broker permission. Only a positive value permits a new futures short.
+    pub short_enabled: Option<bool>,
     pub trading_status: TradingStatus,
     /// Exchange phase and broker API flags only, independent of wallet limits.
     pub exchange_limit_orders: bool,
@@ -309,6 +313,7 @@ impl Observation {
                 order_checks,
                 buy_available: item.buy_available,
                 sell_available: item.sell_available,
+                short_enabled: item.short_enabled(),
                 exchange_limit_orders: self
                     .status
                     .require_exchange_order(OrderInstruction::LimitDay)

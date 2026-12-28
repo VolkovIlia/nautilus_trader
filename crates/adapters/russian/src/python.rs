@@ -5546,6 +5546,26 @@ impl TBankSandboxExecutionClientConfig {
         serde_json::to_string(&routes).map_err(to_pyvalue_err)
     }
 
+    /// Return fresh account observations and checks for configured routes as JSON.
+    /// This does not submit orders, reserve funds or open the journal.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
+    fn derivative_order_capabilities<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_ids: Vec<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let policy = self
+            .profiled_derivative_policy()?
+            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let reports = policy
+                .derivative_order_capabilities(&instrument_ids)
+                .await
+                .map_err(to_pyruntime_err)?;
+            serde_json::to_string(&reports).map_err(to_pyvalue_err)
+        })
+    }
+
     /// Check a native sandbox initialization and target without reserving or sending an order.
     #[pyo3(signature = (order, position_id=None))]
     fn check_derivative_order(
@@ -6893,6 +6913,28 @@ impl PyTBankProductionExecutionClientConfig {
             .routes(&self.execution, risk)
             .map_err(to_pyvalue_err)?;
         serde_json::to_string(&routes).map_err(to_pyvalue_err)
+    }
+
+    /// Return fresh account observations and checks for configured routes as JSON.
+    /// This does not submit orders, reserve funds or open the journal.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
+    fn derivative_order_capabilities<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_ids: Vec<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (policy, risk) = self
+            .contract_policy
+            .clone()
+            .ok_or_else(|| to_pyvalue_err("missing production derivative policy"))?;
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let reports = policy
+                .capabilities(&config, &risk, &instrument_ids)
+                .await
+                .map_err(to_pyruntime_err)?;
+            serde_json::to_string(&reports).map_err(to_pyvalue_err)
+        })
     }
 
     /// Check a native order against strategy, day, target and size and return its route as JSON.

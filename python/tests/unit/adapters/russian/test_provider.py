@@ -12126,6 +12126,19 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
 
     _check_sandbox_derivative_routes(config, limits, ids, path, native_limit)
 
+    keys = [InstrumentId.from_str(ids[family]) for family in ("future", "option")]
+    with pytest.raises(ValueError, match="missing sandbox derivative profile"):
+        config.derivative_order_capabilities(keys)
+    with pytest.raises(RuntimeError, match="expected configured derivative routes"):
+        await cancellation.derivative_order_capabilities(keys)
+    with pytest.raises(RuntimeError, match="expected configured derivative routes"):
+        await combined.derivative_order_capabilities([])
+    with pytest.raises(RuntimeError, match="expected configured derivative routes"):
+        await combined.derivative_order_capabilities([*keys, InstrumentId.from_str("OTHER.MOEX")])
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await combined.derivative_order_capabilities(keys)
+    assert not path.exists()
+
     future = native_limit("future", "future-buy")
     option = native_limit("option", "option-buy")
     with pytest.raises(ValueError, match="missing sandbox derivative profile"):
