@@ -8520,6 +8520,34 @@ For carried securities it returns `None`. Obtain an independent valuation
 for that boundary before setting the risk profile. The report never
 authorizes trading or changes an existing profile.
 
+For carried holdings, retain a reconciled audit immediately before
+Moscow midnight. After midnight, request the day audit with the same
+account and instrument universe. Both reads require a quiet account.
+
+```python
+# Before midnight
+previous = await history_client.audit_production_cash_history(provider, broker_account)
+
+# After midnight
+audit, opening = await history_client.audit_production_cash_day(provider, broker_account)
+observed_equity = audit.opening_equity_rub_nanos(previous, opening, max_span_ns=120_000_000_000)
+```
+
+Rust exposes the same comparison on `ProductionCashHistoryAudit`.
+The span from the earlier positions request to the later portfolio
+response must fit the supplied budget of at most 120 seconds.
+The observations must agree on account identity, cash, positions,
+operation counts, recorded transfers and income, exposure and RUB value.
+The opening cash and units must also match the observations.
+Use `audit.stable_equity_rub_nanos(previous, max_span_ns=...)` to check
+two successive valuations without requiring a day change.
+
+The result gives the common broker valuation on either side of the
+boundary. Changes between reads or delayed broker corrections can escape
+detection. No exact midnight tick is inferred. Two daytime observations
+cannot establish an earlier opening value. Neither comparison sets
+the trading profile.
+
 To inspect a reconciled production cash observation, use
 `ProductionCashHistoryAudit::daily_equity(&profile, fees_rub_nanos)`
 in Rust or `audit.daily_equity(risk_profile_json, fees_rub_nanos)` in

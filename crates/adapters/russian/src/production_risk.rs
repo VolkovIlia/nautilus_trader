@@ -675,6 +675,130 @@ pub(crate) mod tests {
         (profile, audit)
     }
 
+    fn boundary_audit(
+        offset: i64,
+        carried: bool,
+    ) -> crate::production_cash::ProductionCashHistoryAudit {
+        let (_, mut audit) = daily_audit();
+        let at = (75_600_000_000_000_u64.checked_add_signed(offset).unwrap()).into();
+        audit.account.access.opened_at = Some(1.into());
+        audit.operations = 0;
+        audit.transfers.clear();
+        let inventory = &mut audit.account.inventory;
+        inventory.positions_window = ObservationWindow {
+            started_at: at,
+            received_at: at,
+        };
+        inventory.portfolio_window = inventory.positions_window;
+        inventory.reported_cash_exposure_rub_nanos = Some(0);
+        inventory
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos = 0;
+
+        if carried {
+            inventory.reported_cash_exposure_rub_nanos = Some(901);
+            inventory
+                .reported_portfolio_value
+                .as_mut()
+                .unwrap()
+                .amount_nanos = 901;
+            inventory.holdings.push(Holding {
+                instrument: InstrumentId::from("TEST.MOEX"),
+                uid: "uid".into(),
+                position_uid: "position".into(),
+                terms_id: "terms".into(),
+                unblocked: 1,
+                blocked: 0,
+                quantity: 1,
+            });
+        }
+        audit
+    }
+
+    #[rstest::rstest]
+    fn cash_opening_requires_exact_matching_values_across_midnight(
+        #[values(false, true)] carried: bool,
+    ) {
+        use crate::history_recovery::ProductionCashOpening;
+
+        let prior = boundary_audit(-1, carried);
+        let current = boundary_audit(0, carried);
+        let opening = ProductionCashOpening {
+            day_start_secs: 75_600,
+            cash_rub_nanos: 0,
+            holdings: if carried {
+                HashMap::from([(InstrumentId::from("TEST.MOEX"), 1)])
+            } else {
+                HashMap::new()
+            },
+        };
+        let expected = if carried { 901 } else { 0 };
+        assert_eq!(
+            current
+                .opening_equity_rub_nanos(&prior, &opening, 1)
+                .unwrap(),
+            expected
+        );
+        let later = boundary_audit(1, carried);
+        assert_eq!(
+            later.stable_equity_rub_nanos(&current, 1).unwrap(),
+            expected
+        );
+        assert!(
+            later
+                .opening_equity_rub_nanos(&current, &opening, 1)
+                .is_err()
+        );
+        assert!(later.opening_equity_rub_nanos(&prior, &opening, 1).is_err());
+        assert!(prior.stable_equity_rub_nanos(&current, 1).is_err());
+        assert!(current.stable_equity_rub_nanos(&current, 1).is_err());
+        assert!(
+            current
+                .stable_equity_rub_nanos(&prior, 120_000_000_001)
+                .is_err()
+        );
+        let mut wrong = opening;
+        wrong.cash_rub_nanos = 1;
+        assert!(current.opening_equity_rub_nanos(&prior, &wrong, 1).is_err());
+        wrong.cash_rub_nanos = 0;
+        wrong.holdings.insert(InstrumentId::from("TEST.MOEX"), 2);
+        assert!(current.opening_equity_rub_nanos(&prior, &wrong, 1).is_err());
+    }
+
+    #[rstest::rstest]
+    fn cash_opening_rejects_revised_activity_and_marks(
+        #[values(
+            "amount", "activity", "account", "exposure", "position", "income", "missing", "terms"
+        )]
+        fault: &str,
+    ) {
+        let previous = boundary_audit(-1, true);
+        let mut current = boundary_audit(0, true);
+        let inventory = &mut current.account.inventory;
+
+        match fault {
+            "amount" => {
+                inventory
+                    .reported_portfolio_value
+                    .as_mut()
+                    .unwrap()
+                    .amount_nanos += 1;
+                inventory.reported_cash_exposure_rub_nanos = Some(902);
+            }
+            "activity" => current.operations += 1,
+            "account" => current.account.access.account.push('x'),
+            "exposure" => inventory.reported_cash_exposure_rub_nanos = None,
+            "position" => inventory.holdings[0].quantity += 1,
+            "income" => current.transfers = daily_audit().1.transfers,
+            "missing" => inventory.reported_portfolio_value = None,
+            "terms" => inventory.holdings[0].terms_id.push('x'),
+            _ => unreachable!(),
+        }
+        assert!(current.stable_equity_rub_nanos(&previous, 1).is_err());
+    }
+
     #[rstest::rstest]
     fn daily_equity_matches_admission_at_the_exact_floor(#[values(0, 1, 2, 3)] fee: i128) {
         let (profile, audit) = daily_audit();

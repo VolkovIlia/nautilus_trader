@@ -67,6 +67,119 @@ pub struct ProductionCashHistoryAudit {
     pub transfers: Vec<history_recovery::CashTransferPosting>,
 }
 
+impl ProductionCashHistoryAudit {
+    /// Compare successive reconciled observations of one account and return
+    /// the unchanged RUB valuation. The span covers both broker reads.
+    /// This does not establish an atomic snapshot or grant trading authority.
+    ///
+    /// # Errors
+    /// Returns an error if observations overlap, exceed the supplied span (up to
+    /// 120 seconds), or disagree on custody, operations, exposure or valuation.
+    pub fn stable_equity_rub_nanos(
+        &self,
+        previous: &Self,
+        max_span_ns: u64,
+    ) -> anyhow::Result<i128> {
+        let before = &previous.account.inventory;
+        let after = &self.account.inventory;
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_span_ns)
+                && before.portfolio_window.received_at < after.positions_window.started_at
+                && previous.account.access.account == before.account
+                && self.account.access.account == after.account
+                && self.account.access.opened_at == previous.account.access.opened_at
+                && self
+                    .account
+                    .access
+                    .opened_at
+                    .is_some_and(|at| at <= before.positions_window.started_at),
+            "invalid cash audit scope or observation span"
+        );
+        before.verify_convergence(
+            after,
+            after.portfolio_window.received_at,
+            max_span_ns,
+            max_span_ns,
+        )?;
+        anyhow::ensure!(
+            previous.operations == self.operations
+                && previous.spot_executions == self.spot_executions
+                && previous.trades == self.trades
+                && previous.bond_coupon_postings == self.bond_coupon_postings
+                && previous.bond_coupons == self.bond_coupons
+                && previous.dividends == self.dividends
+                && previous.transfers == self.transfers
+                && previous.account.balance == self.account.balance,
+            "cash audit activity changed"
+        );
+        let value = after
+            .reported_portfolio_value
+            .context("missing portfolio valuation")?;
+        let exposure = after
+            .reported_cash_exposure_rub_nanos
+            .context("missing reconciled cash exposure")?;
+        let (wallet, locked) = after.recovery_cash_components()?;
+        anyhow::ensure!(
+            value.currency == Currency::RUB()
+                && exposure >= 0
+                && locked == 0
+                && wallet.amount_nanos.checked_add(exposure) == Some(value.amount_nanos)
+                && after.recovery_cash_balance(wallet.amount_nanos)? == self.account.balance
+                && before.reported_portfolio_value == Some(value)
+                && before.reported_cash_exposure_rub_nanos == Some(exposure)
+                && before.reported_averages == after.reported_averages
+                && before.bond_marks == after.bond_marks
+                && before.bond_exposure_adjustment == after.bond_exposure_adjustment,
+            "cash audit valuations differ or are incomplete"
+        );
+        Ok(value.amount_nanos)
+    }
+
+    /// Check the broker valuation immediately around a reconstructed Moscow opening.
+    /// The two audits bound the observation interval, not an exact tick at midnight.
+    ///
+    /// # Errors
+    /// Returns an error if the audits do not straddle midnight, the opening
+    /// inventory differs, or the two valuations cannot be reconciled.
+    pub fn opening_equity_rub_nanos(
+        &self,
+        previous: &Self,
+        opening: &history_recovery::ProductionCashOpening,
+        max_span_ns: u64,
+    ) -> anyhow::Result<i128> {
+        let midnight = opening
+            .day_start_secs
+            .checked_mul(1_000_000_000)
+            .context("invalid opening timestamp")?;
+        let after = &self.account.inventory;
+        anyhow::ensure!(
+            opening.day_start_secs % 86_400 == 21 * 3600
+                && previous
+                    .account
+                    .inventory
+                    .portfolio_window
+                    .received_at
+                    .as_u64()
+                    < midnight
+                && after.positions_window.started_at.as_u64() >= midnight,
+            "cash audits must straddle Moscow midnight"
+        );
+        let value = self.stable_equity_rub_nanos(previous, max_span_ns)?;
+        let positions = opening
+            .holdings
+            .iter()
+            .map(|(id, units)| (*id, Decimal::from(*units)))
+            .collect();
+        after.verify_positions(&positions)?;
+        anyhow::ensure!(
+            after.recovery_cash_balance(opening.cash_rub_nanos)? == self.account.balance
+                && opening.equity_rub_nanos().is_none_or(|cash| cash == value),
+            "opening balance disagrees with audited portfolio"
+        );
+        Ok(value)
+    }
+}
+
 pub(crate) struct CashHistoryCut {
     after: ProductionCashAudit,
     opened_at: UnixNanos,

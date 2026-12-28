@@ -5144,6 +5144,27 @@ impl PyTBankCashHistoryAudit {
             .map(|value| value.amount_nanos)
     }
 
+    /// Return the unchanged broker valuation across two reconciled observations.
+    #[pyo3(signature = (previous, *, max_span_ns))]
+    fn stable_equity_rub_nanos(&self, previous: &Self, max_span_ns: u64) -> PyResult<i128> {
+        self.inner
+            .stable_equity_rub_nanos(&previous.inner, max_span_ns)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Require matching valuations and opening inventory across Moscow midnight.
+    #[pyo3(signature = (previous, opening, *, max_span_ns))]
+    fn opening_equity_rub_nanos(
+        &self,
+        previous: &Self,
+        opening: &PyTBankCashOpening,
+        max_span_ns: u64,
+    ) -> PyResult<i128> {
+        self.inner
+            .opening_equity_rub_nanos(&previous.inner, &opening.inner, max_span_ns)
+            .map_err(to_pyvalue_err)
+    }
+
     /// Evaluate the observed Moscow day including outstanding and proposed fees.
     /// This historical calculation does not authorize submission.
     fn daily_equity(
