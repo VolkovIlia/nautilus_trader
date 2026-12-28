@@ -1966,6 +1966,10 @@ impl DataEngine {
     }
 
     fn process_response(&mut self, mut envelope: DataResponseEnvelope, catalog_writeback: bool) {
+        if !self.accept_option_chain_response(&envelope) {
+            return;
+        }
+
         let request = self.inflight_requests.remove(envelope.correlation_id());
         let source_completed = envelope.completed();
 

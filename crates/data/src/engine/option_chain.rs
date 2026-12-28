@@ -18,8 +18,8 @@ use nautilus_core::correctness::check_valid_string_utf8;
 use nautilus_model::enums::GreeksConvention;
 
 use super::{
-    AHashSet, ClientId, DataEngine, Debug, DeferredCommand, DurationNanos, Instrument,
-    InstrumentAny, InstrumentClass, InstrumentId, OptionChainManager,
+    AHashSet, ClientId, DataEngine, DataResponse, DataResponseEnvelope, Debug, DeferredCommand,
+    DurationNanos, Instrument, InstrumentAny, InstrumentClass, InstrumentId, OptionChainManager,
     OptionChainReferencePriceResponse, OptionGreeks, OptionSeriesId, Params, Price, Rc, RefCell,
     RequestCommand, RequestOptionChainReferencePrice, StrikeRange, SubscribeCommand,
     SubscribeOptionChain, SubscribeOptionGreeks, SubscriptionKey, TimeEvent, TimeEventCallback,
@@ -1000,31 +1000,53 @@ impl DataEngine {
         }
     }
 
+    // Validate before consuming the in-flight request. The timeout callback may
+    // still be queued when a late adapter response reaches the engine.
+    pub(super) fn accept_option_chain_response(&mut self, envelope: &DataResponseEnvelope) -> bool {
+        let request_id = envelope.correlation_id();
+        let Some(pending) = self.pending_option_chain_requests.get(request_id) else {
+            return true;
+        };
+
+        if self.clock.borrow().timestamp_ns() >= pending.deadline_ns {
+            self.handle_option_chain_reference_price_timeout();
+            return false;
+        }
+
+        if let Some(response) = envelope.response()
+            && !matches!(response, DataResponse::OptionChainReferencePrice(r)
+                if Some(r.client_id) == pending.command.client_id
+                    && r.series_id == pending.command.series_id)
+        {
+            log::warn!("Ignoring mismatched option-chain response for {request_id}");
+            return false;
+        }
+
+        if envelope.response().is_some()
+            && (!envelope.completed() || envelope.failure_reason().is_some())
+        {
+            log::warn!("Ignoring incomplete or failed reference price for {request_id}");
+            return false;
+        }
+
+        true
+    }
+
     pub(super) fn handle_option_chain_reference_price_response(
         &mut self,
         correlation_id: &UUID4,
         resp: &OptionChainReferencePriceResponse,
     ) {
-        let Some(pending) = self.pending_option_chain_requests.get(correlation_id) else {
+        let Some(pending) = self
+            .pending_option_chain_requests
+            .shift_remove(correlation_id)
+        else {
             log::debug!(
                 "No pending option chain request for correlation_id={correlation_id}, ignoring"
             );
             return;
         };
 
-        if resp.series_id != pending.command.series_id {
-            log::warn!(
-                "Ignoring option-chain reference price response for {}: pending series is {}",
-                resp.series_id,
-                pending.command.series_id,
-            );
-            return;
-        }
-
-        let pending = self
-            .pending_option_chain_requests
-            .shift_remove(correlation_id)
-            .expect("checked above");
         self.maintain_option_chain_reference_price_timeout();
         let series_id = pending.command.series_id;
 

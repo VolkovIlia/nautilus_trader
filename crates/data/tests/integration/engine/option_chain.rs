@@ -22,7 +22,7 @@ use nautilus_common::{
         registry::{deregister_actor, get_actor_unchecked, register_actor},
     },
     component::Component,
-    messages::data::DataRequestFailed,
+    messages::data::{DataRequestFailed, DataResponseEnvelope},
     nautilus_actor,
     runner::{SyncDataCommandSender, set_data_cmd_sender},
 };
@@ -2370,6 +2370,83 @@ fn test_unsubscribe_option_chain_cancels_pending_reference_price_request(
     assert_eq!(data_engine.borrow().pending_option_chain_request_count(), 0);
     assert!(!data_engine.borrow().has_option_chain_manager(&series_id));
     assert_eq!(clock.borrow().timer_count(), 0);
+}
+
+#[rstest]
+#[case::other_client("OTHER", true, None, false)]
+#[case::timeout_before_timer_dispatch("DERIBIT-CHAIN", true, None, true)]
+#[case::failed("DERIBIT-CHAIN", true, Some("failed"), false)]
+#[case::partial("DERIBIT-CHAIN", false, None, false)]
+fn test_option_chain_rejects_untrusted_reference_price(
+    #[case] client: &str,
+    #[case] completed: bool,
+    #[case] failure: Option<&str>,
+    #[case] expired: bool,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    fixture.subscribe(
+        0,
+        StrikeRange::AtmRelative {
+            strikes_above: 1,
+            strikes_below: 1,
+        },
+        None,
+    );
+    let request_id = option_chain_reference_price_request_id(&fixture.recorder);
+    if expired {
+        let deadline = fixture
+            .clock
+            .borrow()
+            .next_time_ns("option-chain-reference-price-timeout")
+            .unwrap();
+        fixture.clock.borrow().set_time(deadline);
+    }
+    let response = DataResponse::OptionChainReferencePrice(OptionChainReferencePriceResponse::new(
+        request_id,
+        ClientId::new(client),
+        make_series_id(),
+        Some(Price::from("50000.000")),
+        UnixNanos::from(1),
+        None,
+    ));
+    let mut envelope = DataResponseEnvelope::new(response, completed, None);
+    if let Some(reason) = failure {
+        envelope = envelope.with_failure(reason.to_owned());
+    }
+    fixture.engine.borrow_mut().response_envelope(envelope);
+    assert!(
+        !fixture
+            .recorder
+            .borrow()
+            .iter()
+            .any(|cmd| matches!(cmd, DataCommand::Subscribe(SubscribeCommand::Quotes(_))))
+    );
+
+    if expired {
+        assert_eq!(
+            fixture.engine.borrow().pending_option_chain_request_count(),
+            0
+        );
+        assert!(fixture.recorder.borrow().iter().any(|cmd| matches!(
+            cmd,
+            DataCommand::Subscribe(SubscribeCommand::OptionGreeks(_))
+        )));
+    } else {
+        assert_eq!(
+            fixture.engine.borrow().pending_option_chain_request_count(),
+            1
+        );
+        fixture.resolve_reference_price(Price::from("50000.000"));
+        assert!(
+            fixture
+                .engine
+                .borrow()
+                .has_option_chain_manager(&make_series_id())
+        );
+    }
+    fixture.dispose();
 }
 
 #[rstest]
