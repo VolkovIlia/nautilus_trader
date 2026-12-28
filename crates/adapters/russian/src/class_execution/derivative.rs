@@ -749,33 +749,30 @@ impl ClassScope {
                 // renewing it. Only a working remainder needs today's grant.
                 let retained = journal.cancel_intent_at(request);
                 let state = journal.latest(request).context("missing contract state")?;
-                let authority = if state.status.is_terminal() {
-                    anyhow::ensure!(state.observed_at <= at, "contract outcome is in the future");
+                anyhow::ensure!(
+                    state.observed_at <= at,
+                    "contract observation is in the future"
+                );
+                let authority = if let Some(sent_at) = retained {
+                    anyhow::ensure!(sent_at <= at, "cancellation predates retained intent");
+                    sent_at
+                } else if state.status.is_terminal() {
                     order.prepared_at()
                 } else {
                     at
                 };
-                owner.verify_cancel_authority(request, retained.unwrap_or(authority))?;
+                owner.verify_cancel_authority(request, authority)?;
                 let report = reports::order_report(owner.account_id()?, order, state)?;
 
-                if let Some(sent_at) = retained {
-                    anyhow::ensure!(sent_at <= at, "cancellation predates retained intent");
-                    crate::recovery::verify_order_report_identity(
-                        cached,
-                        cached.trader_id(),
-                        &report,
-                    )?;
-                } else {
-                    // A fill can reach the journal before the cache thread.
-                    // Settled targets remain read-only in the dispatch plan.
-                    anyhow::ensure!(
-                        !cached.is_closed()
-                            && cached.venue_order_id() == Some(report.venue_order_id),
-                        "production cancellation requires a matching open native order"
-                    );
-                    let facts = journal.contract_group_facts(request)?;
-                    verify_contract_query_prefix(cached, &report, &facts)?;
-                }
+                // A fill can reach the journal before the cache thread. Even a
+                // read-only retry must agree with the recorded trades before
+                // another member of this batch can be sent.
+                anyhow::ensure!(
+                    !cached.is_closed() && cached.venue_order_id() == Some(report.venue_order_id),
+                    "production cancellation requires a matching open native order"
+                );
+                let facts = journal.contract_group_facts(request)?;
+                verify_contract_query_prefix(cached, &report, &facts)?;
             }
             let intent = journal.submission_intent(request)?;
             let authorized = if let Some(event) = intent.release_submission() {

@@ -9564,11 +9564,52 @@ pub(crate) mod tests {
                     .is_err()
             );
             let retained = journal.order(request).unwrap().client_order_id();
+            let sent = journal.cancel_intent_at(request).unwrap();
+            scope
+                .validate_derivative_cancels(owner, &snapshots, sent)
+                .unwrap();
+            let original = snapshots[&retained].events_ref().to_vec();
+            let mut prefix = original.clone();
+            assert!(matches!(prefix.pop(), Some(OrderEventAny::Filled(_))));
+            snapshots.insert(retained, OrderAny::from_events(prefix).unwrap());
+            scope
+                .validate_derivative_cancels(owner, &snapshots, sent)
+                .unwrap();
+
+            // A previously sent cancellation must not mask a conflicting
+            // fill when a sibling is still eligible for dispatch.
+            for change in ["trade", "fee", "time"] {
+                let mut events = original.clone();
+                let Some(OrderEventAny::Filled(fill)) = events.last_mut() else {
+                    unreachable!();
+                };
+
+                match change {
+                    "trade" => fill.trade_id = TradeId::from("foreign"),
+                    "fee" => fill.commission = Some(Money::from("1 RUB")),
+                    _ => fill.ts_event = (fill.ts_event.as_u64() + 1).into(),
+                }
+                let changed = OrderAny::from_events(events).unwrap();
+                snapshots.insert(retained, changed.clone());
+                assert!(
+                    scope
+                        .validate_derivative_cancels(owner, &snapshots, sent)
+                        .is_err(),
+                    "{change}"
+                );
+                let retry = HashMap::from([(retained, changed)]);
+                assert!(
+                    scope
+                        .validate_derivative_cancels(owner, &retry, at)
+                        .is_err()
+                );
+            }
+            snapshots.insert(retained, OrderAny::from_events(original).unwrap());
             snapshots.retain(|client, _| *client == retained);
             scope
                 .validate_derivative_cancels(owner, &snapshots, at)
                 .unwrap();
-            let before = journal.cancel_intent_at(request).unwrap().as_u64() - 1;
+            let before = sent.as_u64() - 1;
             assert!(
                 scope
                     .validate_derivative_cancels(owner, &snapshots, before.into())
@@ -9579,6 +9620,20 @@ pub(crate) mod tests {
         scope
             .validate_derivative_cancels(owner, &snapshots, at)
             .unwrap();
+        for request in journal.pending() {
+            let client = journal.order(request).unwrap().client_order_id();
+            let working = HashMap::from([(client, snapshots[&client].clone())]);
+            let observed = journal.latest(request).unwrap().observed_at;
+            scope
+                .validate_derivative_cancels(owner, &working, observed)
+                .unwrap();
+            let before = (observed.as_u64() - 1).into();
+            assert!(
+                scope
+                    .validate_derivative_cancels(owner, &working, before)
+                    .is_err()
+            );
+        }
         let closed = journal.production_contract_requests().unwrap()[2];
         let client = journal.order(closed).unwrap().client_order_id();
         snapshots.insert(client, cache.try_order_owned(&client).unwrap());

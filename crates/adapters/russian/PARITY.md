@@ -6444,8 +6444,12 @@ the new requests it could not send.
 
 A repeated request for a journaled cancellation can trigger read-only
 recovery on a later day under the original policy. The client checks
-the recorded intent time and never resends it. A new cancellation still
-requires current trading authority. A batch that includes a new request
+the recorded intent time and never resends it. Every target, including
+a retry, must have an observation no later than the validation time.
+Before sending any new request, the client checks cached fills on all
+targets against the journal. A changed trade ID, execution time or
+unverified commission on a retry blocks dispatch for the entire batch.
+A new cancellation still requires current trading authority. A batch that includes a new request
 outside the authorized day fails validation before dispatch. Tests use
 model histories for working and partially filled orders. Real contract
 cancellation remains unverified.
