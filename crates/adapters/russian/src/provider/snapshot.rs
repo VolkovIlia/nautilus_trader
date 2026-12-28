@@ -32,7 +32,126 @@ struct Archive {
     sha256: String,
 }
 
+impl TBankClient {
+    /// Refresh the active MOEX families represented in a derivative catalog.
+    /// Keep surviving contracts in their original order with their dated terms.
+    /// Retain the previous snapshot separately for journal recovery.
+    ///
+    /// # Errors
+    /// Returns an error if active contracts disappear, terms or identities change,
+    /// the catalog lacks derivative lifetimes or a broker request fails.
+    pub async fn refresh_active_derivatives(
+        &self,
+        previous: &TBankInstrumentUniverse,
+    ) -> anyhow::Result<TBankInstrumentUniverse> {
+        previous.check_fx_environment(self)?;
+        let mut families = Vec::new();
+
+        for manifest in &previous.manifests {
+            anyhow::ensure!(
+                matches!(
+                    manifest.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                ),
+                "expected a derivative catalog"
+            );
+            previous.active_window(manifest.mapping.instrument)?;
+            if !families.contains(&manifest.family) {
+                families.push(manifest.family);
+            }
+        }
+
+        let mut families = families.into_iter();
+        let first = families.next().context("empty derivative catalog")?;
+        let current = self.moex_active_derivatives(first.catalog()).await?;
+        let current = if let Some(second) = families.next() {
+            let other = self.moex_active_derivatives(second.catalog()).await?;
+            TBankInstrumentUniverse::from_catalogs(&[(&current, None), (&other, None)])?
+        } else {
+            current
+        };
+        previous.reconcile_derivatives(&current, get_atomic_clock_realtime().get_time_ns())
+    }
+}
+
 impl TBankInstrumentUniverse {
+    fn active_window(&self, id: InstrumentId) -> anyhow::Result<DerivativeTradingWindow> {
+        anyhow::ensure!(
+            self.listing_details.contains_key(&id),
+            "catalog observation required for {id}"
+        );
+        self.derivative_trading_window(id)?
+            .with_context(|| format!("missing trading window for {id}"))
+    }
+
+    fn reconcile_derivatives(&self, current: &Self, at: UnixNanos) -> anyhow::Result<Self> {
+        let mut retained = Vec::new();
+        let mut added = Vec::new();
+        let prior_book = self.current_book();
+        let fresh_book = current.current_book();
+
+        for prior in &self.manifests {
+            let id = prior.mapping.instrument;
+            let window = self.active_window(id)?;
+            let (observed, details) = &self.listing_details[&id];
+            anyhow::ensure!(
+                *observed <= at && window.first_trade <= at,
+                "premature derivative observation for {id}"
+            );
+
+            if !window.contains(at) {
+                anyhow::ensure!(
+                    !current.positions.contains_key(&id),
+                    "reused expired derivative identity for {id}"
+                );
+                continue;
+            }
+
+            let (latest, listing) = current
+                .listing_details
+                .get(&id)
+                .with_context(|| format!("missing active contract {id}"))?;
+            anyhow::ensure!(
+                latest >= observed
+                    && current.manifest(&id)? == prior
+                    && listing == details
+                    && prior_book.resolve(id, at, at)?.money
+                        == fresh_book.resolve(id, at, at)?.money,
+                "changed derivative catalog for {id}"
+            );
+            retained.push(id);
+        }
+
+        for manifest in &current.manifests {
+            let id = manifest.mapping.instrument;
+            let window = current.active_window(id)?;
+            anyhow::ensure!(
+                current.listing_details[&id].0 <= at && window.contains(at),
+                "invalid active derivative observation for {id}"
+            );
+
+            if !self.positions.contains_key(&id) {
+                anyhow::ensure!(
+                    !self.ids.contains_key(&manifest.mapping.uid),
+                    "reassigned derivative UID for {id}"
+                );
+                added.push(id);
+            }
+        }
+
+        let mut selections = Vec::new();
+        if !retained.is_empty() {
+            selections.push((self, Some(retained.as_slice())));
+        }
+
+        if !added.is_empty() {
+            selections.push((current, Some(added.as_slice())));
+        }
+        let mut result = Self::from_catalogs(&selections)?;
+        result.broker_fx_environment = self.broker_fx_environment;
+        Ok(result)
+    }
+
     /// Compose an ordered catalog from independently observed listings.
     /// Each selection retains its original identity, observation time and all
     /// dated publications. Use `None` to include a complete catalog.
@@ -328,8 +447,7 @@ mod tests {
     use super::*;
     use crate::provider::tests::listing;
 
-    #[rstest::rstest]
-    fn derivative_source_survives_selection_and_rejects_replaced_publications() {
+    fn future_listing() -> Value {
         let mut row = listing();
         row.as_object_mut().unwrap().remove("shareType");
         row["classCode"] = json!("SPBFUT");
@@ -341,6 +459,85 @@ mod tests {
         row["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
         row["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
         row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
+        row
+    }
+
+    fn futures(rows: &[Value], at: u64) -> TBankInstrumentUniverse {
+        let listings = rows
+            .iter()
+            .cloned()
+            .map(|row| (InstrumentFamily::Future, row))
+            .collect::<Vec<_>>();
+        TBankInstrumentUniverse::from_listings(&listings, at.into()).unwrap()
+    }
+
+    #[rstest::rstest]
+    fn refresh_retains_active_publications_and_retires_only_at_cutoff() {
+        let old = future_listing();
+        let mut new = old.clone();
+        new["ticker"] = json!("SRH7");
+        new["uid"] = json!("next");
+        new["positionUid"] = json!("next-position");
+        new["lastTradeDate"] = json!("1970-01-01T00:00:00.000000019Z");
+        let previous = futures(std::slice::from_ref(&old), 5);
+        let saved = previous.snapshot_json().unwrap();
+        let mut updated = old;
+        updated["tradingStatus"] = json!("SECURITY_TRADING_STATUS_NORMAL_TRADING");
+        let fresh = futures(&[new.clone(), updated], 7);
+        let result = previous.reconcile_derivatives(&fresh, 8.into()).unwrap();
+        assert_eq!(
+            result.manifests,
+            [previous.manifests[0].clone(), fresh.manifests[0].clone()]
+        );
+        let id = previous.manifests[0].mapping.instrument;
+        let retained = TBankInstrumentUniverse::from_catalogs(&[(&result, Some(&[id]))]).unwrap();
+        assert_eq!(retained.snapshot_json().unwrap(), saved);
+
+        let next = futures(&[new], 10);
+        assert!(result.reconcile_derivatives(&next, 14.into()).is_err());
+        let retired = result.reconcile_derivatives(&next, 15.into()).unwrap();
+        assert_eq!(retired.manifests, next.manifests);
+        assert_eq!(previous.snapshot_json().unwrap(), saved);
+    }
+
+    #[rstest::rstest]
+    #[case("minPriceIncrementAmount",json!({"units":"2"}))]
+    #[case("uid",json!("replaced"))]
+    #[case("ticker",json!("SRH7"))]
+    #[case("positionUid",json!("other"))]
+    #[case("lastTradeDate",json!("1970-01-01T00:00:00.000000016Z"))]
+    fn refresh_rejects_changed_derivative_catalog(#[case] field: &str, #[case] change: Value) {
+        let mut row = future_listing();
+        let previous = futures(std::slice::from_ref(&row), 5);
+        row[field] = change;
+        let fresh = futures(&[row], 7);
+        assert!(previous.reconcile_derivatives(&fresh, 8.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("ticker", "SRH7")]
+    #[case("uid", "replacement")]
+    fn refresh_rejects_expired_identity_reuse(#[case] field: &str, #[case] change: &str) {
+        let mut row = future_listing();
+        let previous = futures(std::slice::from_ref(&row), 5);
+        row[field] = json!(change);
+        row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000019Z");
+        let fresh = futures(&[row], 16);
+        assert!(previous.reconcile_derivatives(&fresh, 16.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    fn refresh_rejects_stale_derivative_observations() {
+        let row = future_listing();
+        let previous = futures(std::slice::from_ref(&row), 5);
+        let fresh = futures(&[row], 7);
+        assert!(previous.reconcile_derivatives(&fresh, 6.into()).is_err());
+        assert!(fresh.reconcile_derivatives(&previous, 8.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    fn derivative_source_survives_selection_and_rejects_replaced_publications() {
+        let mut row = future_listing();
         let catalog = TBankInstrumentUniverse::from_listings(
             &[(InstrumentFamily::Future, row.clone())],
             5.into(),

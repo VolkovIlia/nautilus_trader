@@ -505,6 +505,9 @@ class TBankHistoryClient:
         self, method: str
     ) -> typing.Awaitable[list[tuple[model.InstrumentId | None, str, str | None, str, str]]]: ...
     def moex_active_derivatives(self, method: str) -> typing.Awaitable[TBankInstrumentProvider]: ...
+    def refresh_active_derivatives(
+        self, previous: TBankInstrumentProvider
+    ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def moex_account_instruments(
         self,
         account: str,

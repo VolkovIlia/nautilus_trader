@@ -1503,6 +1503,24 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Refresh all active families in a derivative catalog, preserving original publications.
+    /// Keep the previous snapshot for journal recovery, including retired contracts.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
+    fn refresh_active_derivatives<'py>(
+        &self,
+        py: Python<'py>,
+        previous: Py<PyTBankInstrumentProvider>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let universe = client
+                .refresh_active_derivatives(&previous.get().universe)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankInstrumentProvider { universe })
+        })
+    }
+
     /// Discover current holdings and optional additional MOEX listings in one verified provider.
     /// Set `history_max_pages` to include trades and identified income since account opening.
     /// Set `max_fx_age_ns` for current foreign bond estimates using this account.

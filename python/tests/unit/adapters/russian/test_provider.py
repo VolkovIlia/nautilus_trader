@@ -6668,6 +6668,22 @@ async def test_active_derivatives_rejects_unrelated_catalogs_before_io() -> None
             await history.moex_active_derivatives(method)
 
 
+@pytest.mark.asyncio
+async def test_refresh_active_derivatives_checks_catalog_before_io() -> None:
+    """
+    Require derivatives with known trading windows before fetching either family.
+    """
+    history = TBankHistoryClient("sandbox", "test-token")
+    shares = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    with pytest.raises(RuntimeError, match="expected a derivative catalog"):
+        await history.refresh_active_derivatives(shares)
+
+    row = _future_listing("TYPE_SECURITY", "SBER")
+    futures = TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
+    with pytest.raises(RuntimeError, match="missing trading window"):
+        await history.refresh_active_derivatives(futures)
+
+
 def test_catalog_rejects_non_catalog_method_before_io() -> None:
     """
     Limit discovery to the broker catalog endpoints.

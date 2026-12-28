@@ -702,6 +702,17 @@ The execution client checks the refreshed contract window before submitting
 or replacing a derivative order. Cancellation and historical recovery
 remain available outside that window.
 
+Use Rust `TBankClient::refresh_active_derivatives` or Python
+`await client.refresh_active_derivatives(previous)` with a catalog of futures,
+options or both. This fetches every active listing for each represented family,
+even when the previous selection was a subset. Surviving contracts keep their
+order, original observations and dated terms. New contracts follow them.
+A missing or disabled contract before its cutoff, a changed identity or a
+different monetary tick rejects the entire refresh. Keep the previous snapshot
+for journal recovery after contracts leave the active selection. This check
+cannot detect contracts omitted from both observations or establish permission
+to trade.
+
 For full broker reference data use Rust `TBankClient::instrument_catalog` or
 Python `json.loads(await client.instrument_catalog_json("StructuredNotes"))`.
 These return the broker response including rows outside MOEX. The same
