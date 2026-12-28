@@ -2708,7 +2708,7 @@ impl Cache {
         self.has_trading_status_gap(&instrument_id)
     }
 
-    /// Returns the event and receipt times of the last confirmed recovery in nanoseconds.
+    /// Returns the event and receipt times of the last confirmed recovery.
     #[pyo3(name = "trading_status_recovery")]
     fn py_trading_status_recovery(&self, instrument_id: InstrumentId) -> Option<(u64, u64)> {
         self.trading_status_recovery(&instrument_id)

@@ -6788,6 +6788,58 @@ pub(crate) fn check_cancellation_policy(
 }
 
 impl PyTBankProductionExecutionClientConfig {
+    fn into_native(self) -> PyResult<Box<dyn ClientConfig>> {
+        if let Some((policy, risk)) = self.contract_policy {
+            return self
+                .execution
+                .with_contract_policy(policy, risk)
+                .map_err(to_pyvalue_err);
+        }
+        let execution: Box<dyn ClientConfig> = match (self.risk, self.max_reprice_book_age_ns) {
+            (Some(risk), None) if self.allow_delivery_fok || self.allow_delivery_ioc => self
+                .execution
+                .with_delivery_limits(
+                    risk,
+                    self.exposure_limits
+                        .ok_or_else(|| to_pyvalue_err("missing delivery exposure limits"))?,
+                    self.allow_delivery_fok,
+                    self.allow_delivery_ioc,
+                )
+                .map_err(to_pyvalue_err)?,
+            (Some(risk), window) if self.allow_immediate_limits || window.is_some() => self
+                .execution
+                .with_equity_order_policy(
+                    risk,
+                    self.exposure_limits
+                        .ok_or_else(|| to_pyvalue_err("missing production exposure limits"))?,
+                    self.max_working_orders,
+                    self.max_working_orders_per_instrument,
+                    self.allow_order_lists,
+                    window,
+                    self.allow_immediate_limits,
+                )
+                .map_err(to_pyvalue_err)?,
+            (Some(risk), None) if self.allow_order_lists => self.execution.with_cash_order_lists(
+                risk,
+                self.exposure_limits
+                    .ok_or_else(|| to_pyvalue_err("missing production list exposure limits"))?,
+                self.max_working_orders,
+                self.max_working_orders_per_instrument,
+            ),
+            (Some(risk), None) => self.execution.with_instrument_order_limits(
+                risk,
+                self.exposure_limits,
+                self.max_working_orders,
+                self.max_working_orders_per_instrument,
+            ),
+            (None, None) => Box::new(self.execution),
+            (_, Some(_)) => {
+                return Err(to_pyvalue_err("missing production cash profile"));
+            }
+        };
+        with_list_age(execution, self.max_list_age_ns)
+    }
+
     fn with_contract_policy(
         &self,
         policy: ContractPolicy,
@@ -7065,6 +7117,19 @@ impl PyTBankProductionExecutionClientConfig {
     #[getter]
     fn equity_order_scope(&self) -> Vec<InstrumentId> {
         self.execution.equity_order_scope()
+    }
+
+    /// Return the configured production limit order policy without opening the journal.
+    /// Account exposure, trading status and daily loss still require dispatch checks.
+    fn cash_order_limits_json(&self, instrument_id: InstrumentId) -> PyResult<Option<String>> {
+        if self.risk.is_none() {
+            return Ok(None);
+        }
+        let config = self.clone().into_native()?;
+        TBankProductionExecutionFactory::cash_order_limits(config.as_ref(), instrument_id)
+            .map_err(to_pyvalue_err)?
+            .map(|limits| serde_json::to_string(&limits).map_err(to_pyvalue_err))
+            .transpose()
     }
 
     /// Return configured limits for direct IOC entry and reduction, or None without both routes.
@@ -7951,69 +8016,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "TBankProductionExecutionClientConfig".to_owned(),
             |py, config| {
                 let config = config.extract::<PyTBankProductionExecutionClientConfig>(py)?;
-                if let Some((policy, risk)) = config.contract_policy {
-                    return config
-                        .execution
-                        .with_contract_policy(policy, risk)
-                        .map_err(to_pyvalue_err);
-                }
-                let execution: Box<dyn ClientConfig> =
-                    match (config.risk, config.max_reprice_book_age_ns) {
-                        (Some(risk), None)
-                            if config.allow_delivery_fok || config.allow_delivery_ioc =>
-                        {
-                            config
-                                .execution
-                                .with_delivery_limits(
-                                    risk,
-                                    config.exposure_limits.ok_or_else(|| {
-                                        to_pyvalue_err("missing delivery exposure limits")
-                                    })?,
-                                    config.allow_delivery_fok,
-                                    config.allow_delivery_ioc,
-                                )
-                                .map_err(to_pyvalue_err)?
-                        }
-                        (Some(risk), window)
-                            if config.allow_immediate_limits || window.is_some() =>
-                        {
-                            config
-                                .execution
-                                .with_equity_order_policy(
-                                    risk,
-                                    config.exposure_limits.ok_or_else(|| {
-                                        to_pyvalue_err("missing production exposure limits")
-                                    })?,
-                                    config.max_working_orders,
-                                    config.max_working_orders_per_instrument,
-                                    config.allow_order_lists,
-                                    window,
-                                    config.allow_immediate_limits,
-                                )
-                                .map_err(to_pyvalue_err)?
-                        }
-                        (Some(risk), None) if config.allow_order_lists => {
-                            config.execution.with_cash_order_lists(
-                                risk,
-                                config.exposure_limits.ok_or_else(|| {
-                                    to_pyvalue_err("missing production list exposure limits")
-                                })?,
-                                config.max_working_orders,
-                                config.max_working_orders_per_instrument,
-                            )
-                        }
-                        (Some(risk), None) => config.execution.with_instrument_order_limits(
-                            risk,
-                            config.exposure_limits,
-                            config.max_working_orders,
-                            config.max_working_orders_per_instrument,
-                        ),
-                        (None, None) => Box::new(config.execution),
-                        (_, Some(_)) => {
-                            return Err(to_pyvalue_err("missing production cash profile"));
-                        }
-                    };
-                with_list_age(execution, config.max_list_age_ns)
+                config.into_native()
             },
         )
         .map_err(to_pyruntime_err)?;

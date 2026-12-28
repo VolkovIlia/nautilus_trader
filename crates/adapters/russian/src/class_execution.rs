@@ -11577,6 +11577,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn production_delivery_factory_requires_complete_scope_and_disables_orders() {
         use nautilus_common::{clock::VirtualClock, factories::ExecutionClientFactory};
+        use nautilus_model::enums::TimeInForce;
 
         use crate::execution_client::{
             TBankProductionExecutionConfig, TBankProductionExecutionFactory,
@@ -11663,6 +11664,14 @@ pub(crate) mod tests {
                 .clone()
                 .with_delivery_limits(profile.clone(), exposure, fok, true)
                 .unwrap();
+            let limits =
+                TBankProductionExecutionFactory::cash_order_limits(policy.as_ref(), second)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(limits.lot_size, 1000);
+            assert!(!limits.time_in_force.contains(&TimeInForce::Day));
+            assert!(limits.time_in_force.contains(&TimeInForce::Ioc));
+            assert_eq!(limits.time_in_force.contains(&TimeInForce::Fok), fok);
             let client = TBankProductionExecutionFactory
                 .create(trader, "TBANK", policy.as_ref(), cache(), clock())
                 .unwrap();

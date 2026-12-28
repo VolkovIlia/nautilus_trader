@@ -459,6 +459,37 @@ def _cash_node(
     )
 
 
+def _entry_limits(
+    execution: TBankSandboxExecutionClientConfig | TBankProductionExecutionClientConfig,
+    symbol: InstrumentId,
+    max_entry_units: int | None,
+    max_notional_rub: Decimal,
+) -> tuple[int | None, Decimal]:
+    if not max_notional_rub.is_finite() or max_notional_rub <= 0:
+        raise ValueError("positive RUB order limit required")
+
+    if max_entry_units is not None and (type(max_entry_units) is not int or max_entry_units < 1):
+        raise ValueError("positive whole entry units required")
+
+    max_entry_rub = max_notional_rub
+
+    if isinstance(execution, TBankProductionExecutionClientConfig):
+        encoded = execution.cash_order_limits_json(symbol)
+        if encoded is None:
+            raise ValueError("candidate outside production risk profile")
+        limits = json.loads(encoded)
+        cap = min(limits["max_order_units"], limits["max_position_units"])
+        max_entry_units = cap if max_entry_units is None else min(cap, max_entry_units)
+        if max_entry_units < limits["lot_size"]:
+            raise ValueError("entry limit below one production lot")
+
+        for field in ("max_purchase_rub_nanos", "max_gross_exposure_rub_nanos"):
+            if limits[field] is not None:
+                max_entry_rub = min(max_entry_rub, Decimal(f"{limits[field]}e-9"))
+
+    return max_entry_units, max_entry_rub
+
+
 def build_weekly_node(
     candidate: dict[str, Any],
     *,
@@ -471,6 +502,7 @@ def build_weekly_node(
     max_notional_rub: Decimal,
     entry_equity_floor_rub: Decimal,
     halt_marker: Path,
+    max_entry_units: int | None = None,
 ) -> tuple[LiveNode, WeeklyCash]:
     """
     Register the frozen strategy on a reconciled broker node without starting it.
@@ -497,6 +529,13 @@ def build_weekly_node(
 
     if not entry_equity_floor_rub.is_finite() or entry_equity_floor_rub <= 0:
         raise ValueError("positive RUB entry equity floor required")
+
+    max_entry_units, max_entry_rub = _entry_limits(
+        execution,
+        symbol,
+        max_entry_units,
+        max_notional_rub,
+    )
     bar = bar_type(symbol)
     config = WeeklyCashConfig.from_candidate(
         candidate,
@@ -504,6 +543,8 @@ def build_weekly_node(
         first_trade=first_trade,
         final_exit=final_exit,
         live=True,
+        max_entry_units=max_entry_units,
+        max_entry_rub=max_entry_rub,
         strategy_id=strategy_id,
         data_client=TBANK_CLIENT_ID,
         exec_client=ClientId(factory.name()),

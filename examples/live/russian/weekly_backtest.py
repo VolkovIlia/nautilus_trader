@@ -105,6 +105,8 @@ def run_fold(
     path=None,
     *,
     limit_offset_ticks: int | None = None,
+    max_entry_units: int | None = None,
+    max_entry_rub: Decimal | None = None,
 ) -> dict[str, Any]:
     """
     Run and report one strategy configuration for a calendar window.
@@ -153,6 +155,8 @@ def run_fold(
         WeeklyCashConfig.from_candidate(
             candidate,
             instrument_bars,
+            max_entry_units=max_entry_units,
+            max_entry_rub=max_entry_rub,
             first_trade=ns(instant(start)),
             final_exit=ns(instant(end, 16)),
         ),
@@ -199,6 +203,8 @@ def run_fold(
 
         return {
             **candidate,
+            **({"max_entry_units": max_entry_units} if max_entry_units is not None else {}),
+            **({"max_entry_rub": str(max_entry_rub)} if max_entry_rub is not None else {}),
             "window": list(window),
             "fee": str(fee),
             "net_pnl_rub": str(actual - STARTING_CASH),

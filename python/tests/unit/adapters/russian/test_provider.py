@@ -11724,7 +11724,16 @@ WEEKLY_EXAMPLES = Path(__file__).resolve().parents[5] / "examples/live/russian"
 
 
 @pytest.mark.parametrize("offset", [None, 0, 2, 100])
-def test_weekly_strategy_netting_cycle(offset: int | None) -> None:
+@pytest.mark.parametrize(
+    ("units", "budget", "expected"),
+    [(None, None, None), (19, None, 10), (35, Decimal(2200), 20)],
+)
+def test_weekly_strategy_netting_cycle(
+    offset: int | None,
+    units: int | None,
+    budget: Decimal | None,
+    expected: int | None,
+) -> None:
     """
     Run the shared strategy on native MOEX bars with market or DAY limit execution.
     """
@@ -11743,6 +11752,8 @@ def test_weekly_strategy_netting_cycle(offset: int | None) -> None:
         first_trade=first,
         final_exit=first + 4 * hour,
         limit_offset_ticks=offset,
+        max_entry_units=units,
+        max_entry_rub=budget,
         strategy_id=StrategyId("WeeklyCash-042"),
     )
     strategy = strategy_module["WeeklyCash"](config)
@@ -11775,7 +11786,8 @@ def test_weekly_strategy_netting_cycle(offset: int | None) -> None:
         assert buy.side == OrderSide.BUY
         assert sell.side == OrderSide.SELL
         assert buy.time_in_force == sell.time_in_force == TimeInForce.DAY
-        assert buy.quantity == sell.quantity == Quantity.from_str("30" if offset == 100 else "40")
+        target_units = expected if expected is not None else (30 if offset == 100 else 40)
+        assert buy.quantity == sell.quantity == Quantity.from_int(target_units)
         assert strategy.strategy_id == StrategyId("WeeklyCash-042")
         target = netting_position_id(equity.id, strategy.strategy_id)
         assert buy.position_id == sell.position_id == target
@@ -12161,11 +12173,15 @@ def test_weekly_candidate_cannot_override_routing(
         "slow": 32,
         "limit_offset_ticks": 0,
         "account_id": "unexpected",
+        "max_entry_units": 50000,
+        "max_entry_rub": 50000,
         "live": True,
     }
 
     config = WeeklyCashConfig.from_candidate(candidate, bar, first_trade=0, final_exit=1)
     assert config.account_id is None
+    assert config.max_entry_units is None
+    assert config.max_entry_rub is None
     assert not config.live
     assert config.limit_offset_ticks == 0
 
@@ -12236,6 +12252,22 @@ def test_weekly_broker_strategy_routing(
     with pytest.raises(ValueError, match="order scope"):
         weekly.build_weekly_node(candidate, **options)
     execution.equity_order_scope = [InstrumentId.from_str(candidate["instrument"])]
+    if production:
+        execution.cash_order_limits_json.return_value = None
+        with pytest.raises(ValueError, match="risk profile"):
+            weekly.build_weekly_node(candidate, **options)
+
+        limits = {
+            "max_order_units": 29,
+            "max_position_units": 18,
+            "lot_size": 10,
+            "max_purchase_rub_nanos": 950_000_000_001,
+            "max_gross_exposure_rub_nanos": 900_000_000_001,
+        }
+
+        execution.cash_order_limits_json.return_value = json.dumps(limits)
+        with pytest.raises(ValueError, match="below one production lot"):
+            weekly.build_weekly_node(candidate, **options, max_entry_units=9)
 
     def offline_node(config, factory, trader, database, bar, limit):
         assert config is execution
@@ -12253,6 +12285,10 @@ def test_weekly_broker_strategy_routing(
         assert strategy.strategy_id == strategy_id
         assert strategy.account_scope == {"account_id": execution.account_id}
         assert strategy.weekly_config.limit_offset_ticks == 2
+        assert strategy.weekly_config.max_entry_units == (18 if production else None)
+        assert strategy.weekly_config.max_entry_rub == (
+            Decimal("900.000000001") if production else Decimal(1000)
+        )
         assert strategy.risk_halted
     finally:
         node.dispose()
@@ -12331,6 +12367,23 @@ def test_weekly_day_backtest_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert result["orders"] == 2
     assert result["closed_positions"] == 1
     assert result["denied_orders"] == 0
+
+    capped = module["run_fold"](
+        tmp_path,
+        str(equity.id),
+        "passive",
+        1,
+        2,
+        ("2026-03-16", "2026-03-16"),
+        Decimal("0.001"),
+        limit_offset_ticks=2,
+        max_entry_units=9,
+        max_entry_rub=Decimal(10000),
+    )
+    assert capped["max_entry_units"] == 9
+    assert capped["max_entry_rub"] == "10000"
+    assert capped["orders"] == capped["denied_orders"] == 0
+    assert capped["closed_positions"] == 0
 
 
 @pytest.mark.parametrize("family", ["share", "fund"])

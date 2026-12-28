@@ -72,6 +72,22 @@ Historical replay, paper trading and the broker trade phase all use
 candidate supplies the instrument, signal, periods and optional tick offset.
 The caller supplies the trading window and account routing.
 
+Use `max_entry_units` and `max_entry_rub` on `WeeklyCashConfig` or
+`weekly_backtest.run_fold` to replay the same entry caps. The account
+configuration owns these values. The frozen research candidate cannot
+override them. Sizing retains the allocation, volume and price checks,
+applies both caps and rounds down to whole lots. A cap below one lot
+leaves the strategy flat. Exits still use the owned position.
+
+`build_weekly_node` uses `max_notional_rub` as an entry budget in both
+broker environments and accepts an optional `max_entry_units`. For
+production it also takes the smallest configured per-order and position
+unit cap, and bounds the budget by the purchase and gross exposure caps.
+Registration fails if the strategy lacks a profile for this instrument
+or the unit cap cannot accommodate a lot. This sizing step does not
+reserve funds. Broker fees, other positions and pending orders can
+further restrict the amount at dispatch.
+
 For a T-Bank node, supply a verified sandbox or production execution
 configuration and a PostgreSQL cache. The builder selects the corresponding
 environment and factories. It enables startup reconciliation and the risk

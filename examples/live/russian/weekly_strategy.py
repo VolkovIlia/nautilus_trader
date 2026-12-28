@@ -99,6 +99,8 @@ class WeeklyCashConfig(StrategyConfig):
         first_trade,
         final_exit,
         allocation=Decimal("0.80"),
+        max_entry_units: int | None = None,
+        max_entry_rub: Decimal | None = None,
         live=False,
         data_client=None,
         exec_client=None,
@@ -128,6 +130,18 @@ class WeeklyCashConfig(StrategyConfig):
         if not 0 < allocation <= Decimal("0.90"):
             raise ValueError("invalid cash allocation")
 
+        if max_entry_units is not None and (
+            type(max_entry_units) is not int or max_entry_units < 1
+        ):
+            raise ValueError("positive whole entry units required")
+
+        if max_entry_rub is not None and (
+            not isinstance(max_entry_rub, Decimal)
+            or not max_entry_rub.is_finite()
+            or max_entry_rub <= 0
+        ):
+            raise ValueError("positive decimal RUB entry budget required")
+
         if limit_offset_ticks is not None and (
             type(limit_offset_ticks) is not int or limit_offset_ticks < 0
         ):
@@ -144,6 +158,8 @@ class WeeklyCashConfig(StrategyConfig):
         self.first_trade = first_trade
         self.final_exit = final_exit
         self.allocation = allocation
+        self.max_entry_units = max_entry_units
+        self.max_entry_rub = max_entry_rub
         self.live = live
         self.data_client = data_client
         self.exec_client = exec_client
@@ -676,12 +692,17 @@ class WeeklyCash(Strategy):
             raise RuntimeError("strategy instrument is missing from the native cache")
         lot = instrument.lot_size.as_decimal()
         budget = cash * self.weekly_config.allocation
+        if self.weekly_config.max_entry_rub is not None:
+            budget = min(budget, self.weekly_config.max_entry_rub)
         limit = self._limit_price(OrderSide.BUY, bar.close)
         price = bar.close if limit is None else limit
         quantity = min(
             budget / (price.as_decimal() * Decimal("1.01")),
             bar.volume.as_decimal() * Decimal("0.01"),
         )
+
+        if self.weekly_config.max_entry_units is not None:
+            quantity = min(quantity, Decimal(self.weekly_config.max_entry_units))
         lots = (quantity / lot).to_integral_value(rounding=ROUND_FLOOR)
         if lots > 0:
             self.place(OrderSide.BUY, lot * lots, reference=bar.close)

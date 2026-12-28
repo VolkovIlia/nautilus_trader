@@ -839,6 +839,17 @@ in both cases. Missing prices, missing accrued interest or conflicting
 totals prevent purchases under these limits. A replacement counts only the revised consideration for
 its target. Covered sales retain their existing checks.
 
+Inspect a configured instrument with
+`TBankProductionExecutionFactory::cash_order_limits(config.as_ref(), id)`
+in Rust or `execution.cash_order_limits_json(instrument_id)` in Python.
+Both return `None` for unprofiled instruments, observers and derivative
+routes. The result describes the configured direct limit instructions,
+lot size, strategy, Moscow day, unit caps, optional RUB caps in nanounits,
+working order counts and list and repricing permissions. This lookup
+does not open a journal, reserve funds or check current broker permissions.
+Use the [weekly strategy](../../../examples/live/russian/weekly_workflow.md)
+for an example of sizing an entry from the same configuration as LiveNode.
+
 New production limits default to DAY. To admit standalone IOC and FOK
 limits on profiled shares and funds, pass `allow_immediate_limits=True`
 to Python's `TBankProductionExecutionClientConfig.verify` or set the last
