@@ -968,8 +968,12 @@ This path supplies no tradable instrument definition or settlement model.
 
 ### Data subscriptions
 
-The empty bar mapping list above is sufficient for instrument, depth and
-quote requests. Add explicit bar mappings for candles. Use the same instruments
+With an empty mapping list, the online T-Bank data client resolves supported
+external LAST candles from the selected provider for history, subscriptions
+and calendar checks. A nonempty list restricts candles to those exact bar types.
+Use `provider.bar_mapping(bar_type)` in Python or
+`TBankInstrumentUniverse::bar_mapping` in Rust to build explicit entries,
+including the required list for offline replay. Use the same instruments
 with the ordinary Parquet catalog and backtest engine. A selected catalog row
 supplies a current grid. A fixed grid can introduce historical bias. For
 dated history, supply independent publications and manifests to
@@ -3709,7 +3713,7 @@ REST-only clients without private readers do not register this endpoint.
 
 ## Session coverage for historical requests
 
-Attach a `RussianTradingCalendar` to an explicit bar mapping in Python.
+Attach a `RussianTradingCalendar` to a configured or provider-resolved bar type in Python.
 In Rust, wrap the client configuration in `SessionDataConfig` and key each
 `CalendarPolicy` by native `BarType`. Both factories support calendars on
 fixed and dated mappings. The ISS factory also accepts a historical cache.

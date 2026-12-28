@@ -3288,17 +3288,10 @@ impl PyTBankHistoryClient {
             .universe
             .historical_terms()
             .ok_or_else(|| to_pyvalue_err("dated instrument definitions required"))?;
-        let market = provider
+        let (mapping, uid) = provider
             .universe
-            .mapping(bar_type.instrument_id())
-            .ok_or_else(|| to_pyvalue_err("bar instrument outside provider inventory"))?;
-        let mapping = BarMapping {
-            bar_type,
-            price_precision: market.price_precision,
-            size_precision: market.size_precision,
-            volume_multiplier: Decimal::from(market.lot_size),
-        };
-        let uid = market.uid.clone();
+            .bar_mapping(bar_type)
+            .map_err(to_pyvalue_err)?;
         let policy = history_cache_policy("T-Bank", cache_directory, offline)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -3572,6 +3565,15 @@ impl PyTBankInstrumentProvider {
     /// Return the FIGI captured at discovery, or None for listings without one.
     fn figi(&self, instrument_id: InstrumentId) -> PyResult<Option<&str>> {
         self.universe.figi(instrument_id).map_err(to_pyvalue_err)
+    }
+
+    /// Resolve a supported candle for an explicit mapping list or offline replay.
+    fn bar_mapping(&self, bar_type: BarType) -> PyResult<(PyRussianBarMapping, String)> {
+        let (inner, uid) = self
+            .universe
+            .bar_mapping(bar_type)
+            .map_err(to_pyvalue_err)?;
+        Ok((PyRussianBarMapping { inner }, uid))
     }
 
     /// Native ID, broker UID, price precision, size precision and lot size in selection order.

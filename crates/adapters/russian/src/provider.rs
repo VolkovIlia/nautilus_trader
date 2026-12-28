@@ -38,7 +38,7 @@ use nautilus_core::{
     UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::QuoteTick,
+    data::{BarType, QuoteTick},
     financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
     identifiers::{InstrumentId, Symbol},
     instruments::{Bond, BondMaturity, Equity, Instrument, InstrumentAny},
@@ -2242,6 +2242,25 @@ impl TBankInstrumentUniverse {
     /// Native identity, broker UID, precision and lot size in selection order.
     pub fn mappings(&self) -> impl Iterator<Item = &MarketMapping> {
         self.manifests.iter().map(|m| &m.mapping)
+    }
+
+    /// Resolves an external LAST candle against the selected instrument grid.
+    ///
+    /// # Errors
+    /// Returns an error if the instrument is unknown or the bar specification is unsupported.
+    pub fn bar_mapping(&self, bar_type: BarType) -> anyhow::Result<(BarMapping, String)> {
+        let market = self
+            .mapping(bar_type.instrument_id())
+            .context("bar instrument outside provider inventory")?;
+        market.validate()?;
+        let mapping = BarMapping {
+            bar_type,
+            price_precision: market.price_precision,
+            size_precision: market.size_precision,
+            volume_multiplier: market.lot_size.into(),
+        };
+        crate::tbank::interval(mapping.minutes()?)?;
+        Ok((mapping, market.uid.clone()))
     }
 
     pub(crate) fn mapping(&self, id: InstrumentId) -> Option<&MarketMapping> {

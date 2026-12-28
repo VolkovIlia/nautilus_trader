@@ -5628,6 +5628,26 @@ def _candle_archive(
     return archive, digest, request, body, received
 
 
+def test_provider_candle_mapping_checks_inventory_and_interval() -> None:
+    """
+    Resolve only supported external candles from selected listings.
+    """
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 20)
+    bar_type = BarType.from_str("SBER-TQBR.MOEX-2-HOUR-LAST-EXTERNAL")
+    mapping, uid = provider.bar_mapping(bar_type)
+    assert uid == SHARE["uid"]
+    TBankDataClientConfig([(mapping, uid)], "sandbox", "test-token", provider=provider)
+
+    for invalid, reason in (
+        ("SBER-TQTF.MOEX-2-HOUR-LAST-EXTERNAL", "outside provider inventory"),
+        ("SBER-TQBR.MOEX-3-HOUR-LAST-EXTERNAL", "unsupported T-Bank interval"),
+        ("SBER-TQBR.MOEX-1-MINUTE-BID-EXTERNAL", "only LAST"),
+        ("SBER-TQBR.MOEX-1-MINUTE-LAST-INTERNAL", "standard external bar type"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            provider.bar_mapping(BarType.from_str(invalid))
+
+
 @pytest.mark.parametrize("period", ["2-MINUTE", "3-MINUTE", "2-HOUR", "4-HOUR"])
 def test_candle_intervals_register_with_native_live_node(period: str) -> None:
     """

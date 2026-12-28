@@ -230,7 +230,7 @@ impl ClientConfig for TBankBookDataConfig {
 }
 
 /// Authenticate definitions on connection and use the same terms for historical bars.
-/// Empty bar selections allow quote and depth subscriptions from the universe alone.
+/// An empty mapping list resolves supported candle types from the universe on demand.
 #[derive(Clone, Debug)]
 pub struct TBankProviderDataConfig {
     pub base: TBankDataConfig,
@@ -492,14 +492,27 @@ impl RussianHistoryDataClient {
             history_cache: None,
         })
     }
+
+    fn bar_selection(&self, bar_type: BarType) -> anyhow::Result<Selection> {
+        if self.selections.is_empty()
+            && let Some(provider) = &self.instruments
+        {
+            let (mapping, uid) = provider.universe().bar_mapping(bar_type)?;
+            return Ok(Selection::TBank(mapping, uid));
+        }
+        self.selections
+            .get(&bar_type)
+            .cloned()
+            .context("unmapped bar type")
+    }
+
     fn install_calendars(
         &mut self,
         calendars: HashMap<BarType, CalendarPolicy>,
     ) -> anyhow::Result<()> {
         for (bar_type, policy) in &calendars {
             let selection = self
-                .selections
-                .get(bar_type)
+                .bar_selection(*bar_type)
                 .context("calendar has unmapped bar type")?;
             anyhow::ensure!(
                 policy.calendar.instrument == bar_type.instrument_id(),
@@ -507,7 +520,7 @@ impl RussianHistoryDataClient {
             );
 
             let id = bar_type.instrument_id();
-            let board = match selection {
+            let board = match &selection {
                 Selection::Moex(_, security) => Some(security.board.as_str()),
                 Selection::TBank(..) => match &self.instruments {
                     Some(provider) => Some(provider.universe().class_code(id)?),
@@ -927,11 +940,7 @@ impl DataClient for RussianHistoryDataClient {
             "historical request admission exhausted"
         );
         let bar_type = request.single_bar_type()?;
-        let selection = self
-            .selections
-            .get(&bar_type)
-            .context("unmapped bar type")?
-            .clone();
+        let selection = self.bar_selection(bar_type)?;
         let start = request.start.context("explicit UTC start is required")?;
         let end = request.end.context("explicit UTC end is required")?;
         let (from, to, availability) = history_window(
@@ -1399,19 +1408,15 @@ impl DataClient for RussianHistoryDataClient {
         let client = client.clone();
         let cursor = candles::Cursor::parse(cmd.params.as_ref())?;
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
-            let Selection::TBank(mapping, uid) = self
-                .selections
-                .get(&bar_type)
-                .context("unmapped T-Bank bar type")?
-            else {
+            let Selection::TBank(mapping, uid) = self.bar_selection(bar_type)? else {
                 anyhow::bail!("provider mismatch");
             };
             let calendar = self.calendars.get(&bar_type).map(|p| &p.calendar);
             let start = cursor.resume_start(now, calendar)?;
             self.streams.subscribe_candles(
                 client.clone(),
-                *mapping,
-                uid.clone(),
+                mapping,
+                uid,
                 candles::Recovery {
                     start,
                     scheduled_days: cursor.days,
@@ -1822,7 +1827,46 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn provider_calendar_requires_the_verified_class_code() {
+    fn provider_candles_respect_explicit_selection_and_grid() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        set_data_event_sender(tx);
+        let (universe, _) =
+            TBankInstrumentUniverse::from_shares(vec![listing()], 20_u64.into()).unwrap();
+        let market = universe.mappings().next().unwrap().clone();
+        let transport =
+            TBankClient::new(Environment::Sandbox, "test-token".to_owned().into(), 1).unwrap();
+        let client = |selections| {
+            RussianHistoryDataClient::new(
+                ClientId::from("TBANK"),
+                Provider::TBank(transport.clone()),
+                selections,
+                Some(TBankInstrumentProvider::new(
+                    transport.clone(),
+                    universe.clone(),
+                )),
+            )
+            .unwrap()
+        };
+        let automatic = client(vec![]);
+        let minute = "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap();
+        let hour = "SBER-TQBR.MOEX-4-HOUR-LAST-EXTERNAL".parse().unwrap();
+        let selected = automatic.bar_selection(minute).unwrap();
+        let explicit = client(vec![selected]);
+        assert!(explicit.bar_selection(hour).is_err());
+
+        for selection in [
+            explicit.bar_selection(minute),
+            automatic.bar_selection(hour),
+        ] {
+            let Selection::TBank(mapping, uid) = selection.unwrap() else {
+                panic!("expected T-Bank candles");
+            };
+            assert_eq!(MarketMapping::from_bar(mapping, &uid).unwrap(), market);
+        }
+    }
+
+    #[rstest::rstest]
+    fn provider_calendar_requires_the_verified_class_code(#[values(true, false)] explicit: bool) {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
         set_data_event_sender(tx);
         let (universe, _) =
@@ -1843,7 +1887,11 @@ mod tests {
         let mut client = RussianHistoryDataClient::new(
             ClientId::from("TBANK"),
             Provider::TBank(transport),
-            vec![Selection::TBank(mapping, market.uid)],
+            if explicit {
+                vec![Selection::TBank(mapping, market.uid)]
+            } else {
+                vec![]
+            },
             Some(provider),
         )
         .unwrap();
