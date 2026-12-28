@@ -4071,6 +4071,7 @@ pub(crate) enum ContractPolicy {
     CancelOnly,
     OpeningPurchase,
     TriggerPurchase,
+    TriggerExit,
     LongOnly,
     Cycles(u32),
     DayGroup(u32),
@@ -4419,6 +4420,18 @@ impl TBankProductionExecutionConfig {
         self.with_contract_policy(ContractPolicy::OpeningPurchase, risk)
     }
 
+    /// Permit one direct DAY or IOC purchase and protective IOC limit sales
+    /// released by `OrderEmulator` against the settled local long position.
+    ///
+    /// # Errors
+    /// Returns an error if inventory is invalid or contract limits are missing.
+    pub fn with_derivative_trigger_exit(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_contract_policy(ContractPolicy::TriggerExit, risk)
+    }
+
     /// Permit one opening DAY or IOC purchase and targeted reduce-only IOC sales.
     /// Only settled long positions owned by this strategy in the original journal
     /// can be reduced. Rebooting does not renew the opening permission.
@@ -4491,6 +4504,7 @@ impl TBankProductionExecutionConfig {
             policy,
             ContractPolicy::OpeningPurchase
                 | ContractPolicy::TriggerPurchase
+                | ContractPolicy::TriggerExit
                 | ContractPolicy::LongOnly
                 | ContractPolicy::Cycles(_)
                 | ContractPolicy::DayGroup(_)
@@ -4785,6 +4799,9 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                     }
                     ContractPolicy::Cycles(limit) => {
                         client.with_contract_cycles(config.risk.clone(), limit)?
+                    }
+                    ContractPolicy::TriggerExit => {
+                        client.with_contract_trigger_exit(config.risk.clone())?
                     }
                     ContractPolicy::LongOnly => {
                         client.with_contract_long_only(config.risk.clone())?

@@ -6476,6 +6476,11 @@ pub(crate) fn check_cancellation_policy(
     assert!(policy.with_derivative_long_only(&profile).is_err());
     assert!(observer.with_derivative_long_only(&invalid).is_err());
     assert!(observer.with_derivative_long_only("{}").is_err());
+    let exit = observer.with_derivative_trigger_exit(&profile).unwrap();
+    assert_eq!(exit.authorized_strategy_id(), long.authorized_strategy_id());
+    assert!(exit.with_derivative_trigger_purchase(&profile).is_err());
+    assert!(long.with_derivative_trigger_exit(&profile).is_err());
+    assert!(observer.with_derivative_trigger_exit(&invalid).is_err());
     let trigger = observer.with_derivative_trigger_purchase(&profile).unwrap();
     assert!(trigger.with_derivative_purchase(&profile).is_err());
     assert!(observer.with_derivative_trigger_purchase(&invalid).is_err());
@@ -6783,6 +6788,7 @@ impl PyTBankProductionExecutionClientConfig {
             Some((
                 ContractPolicy::OpeningPurchase
                 | ContractPolicy::TriggerPurchase
+                | ContractPolicy::TriggerExit
                 | ContractPolicy::LongOnly
                 | ContractPolicy::Cycles(_)
                 | ContractPolicy::DayGroup(_),
@@ -7240,6 +7246,12 @@ impl PyTBankProductionExecutionClientConfig {
     /// reduce this strategy's settled long position using IOC.
     fn with_derivative_cycles(&self, risk_profile_json: &str, max_entries: u32) -> PyResult<Self> {
         self.with_contract_policy(ContractPolicy::Cycles(max_entries), risk_profile_json)
+    }
+
+    /// Permit one direct DAY or IOC purchase and protective IOC limit sales
+    /// released by `OrderEmulator` against the settled local long position.
+    fn with_derivative_trigger_exit(&self, risk_profile_json: &str) -> PyResult<Self> {
+        self.with_contract_policy(ContractPolicy::TriggerExit, risk_profile_json)
     }
 
     /// Permit one standalone DAY or IOC purchase of the anchor future or option

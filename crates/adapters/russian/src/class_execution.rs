@@ -143,7 +143,7 @@ pub(crate) struct ClassExecutionClient {
     cancellations: ClassCancellations,
     connected: bool,
     derivative_mode: DerivativeMode,
-    contract_triggers: bool,
+    contract_trigger_side: Option<OrderSide>,
     contract_reductions: bool,
     derivative_cancel_profile: Option<crate::production_risk::ProductionCashRisk>,
     derivative_recovery: bool,
@@ -672,7 +672,7 @@ impl ClassExecutionClient {
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_mode: DerivativeMode::Standard,
-            contract_triggers: false,
+            contract_trigger_side: None,
             contract_reductions: false,
             derivative_cancel_profile: None,
             derivative_recovery,
@@ -2674,7 +2674,9 @@ impl ExecutionClient for ClassExecutionClient {
         let client = self.id;
         let multiple = self.scope.multiple_contracts();
         let mode = self.derivative_mode;
-        let production = self.contract_triggers;
+        let trigger_side = self.contract_trigger_side;
+        let production = trigger_side.is_some();
+        let closing = trigger_side == Some(OrderSide::Sell);
         let anchor = self.scope.instrument();
         let enabled = (self.client.environment() == Environment::Sandbox || production)
             && !self.submission_disabled();
@@ -2721,11 +2723,13 @@ impl ExecutionClient for ClassExecutionClient {
             if !enabled
                 || production
                     && (order.instrument_id() != anchor
-                        || order.is_reduce_only()
+                        || order.is_reduce_only() != closing
+                        || trigger_side != Some(order.order_side())
                         || !submission::standalone_contract_trigger(cache, order, mode)
-                        || !cache
-                            .positions_open(None, None, None, Some(&account), None)
-                            .is_empty())
+                        || !closing
+                            && !cache
+                                .positions_open(None, None, None, Some(&account), None)
+                                .is_empty())
                 || derivative.is_some_and(|window| window.is_none_or(|value| !value.contains(now)))
                 || order.trader_id() != trader
                 || derivative.is_some()
@@ -2779,9 +2783,10 @@ impl ExecutionClient for ClassExecutionClient {
             let journal = owner.journal();
 
             if production
-                && (!owner.contract_triggers
+                && (owner.contract_trigger_side != trigger_side
                     || owner.derivative_risk.is_none()
-                    || !journal.requests().is_empty()
+                    || journal.requests().is_empty() == closing
+                    || !journal.pending().is_empty()
                     || !journal.contract_queue_resolved(false).unwrap_or(false))
             {
                 return false;
@@ -9560,6 +9565,7 @@ pub(crate) mod tests {
         mut cache: Cache,
         at: UnixNanos,
         reentry: Option<UUID4>,
+        triggered: bool,
     ) {
         use nautilus_common::{cache::netting_position_id, clock::VirtualClock};
         use nautilus_model::{
@@ -9586,8 +9592,18 @@ pub(crate) mod tests {
             .reduce_only(true)
             .ts_init(at)
             .build();
-        let cmd =
+        let mut cmd =
             SubmitOrder::from_order(&exit, trader, Some(client), Some(target), UUID4::new(), at);
+        let mut cause = cmd.order_init.event_id;
+        let exit = if triggered {
+            let released = crate::execution::tests::released_contract(&exit, at, at);
+            let trigger = crate::orders::DerivativeRelease::capture(&released).unwrap();
+            cause = trigger.release.event_id;
+            cmd.order_init = trigger.limit;
+            released
+        } else {
+            exit
+        };
         cache
             .add_order(exit, Some(target), Some(client), false)
             .unwrap();
@@ -9608,7 +9624,7 @@ pub(crate) mod tests {
             additional_instruments: vec![],
         };
         let cache = CacheView::new(Rc::new(RefCell::new(cache)));
-        let create = || {
+        let create = |protective| {
             let client = ClassExecutionClient::new(
                 client,
                 trader,
@@ -9617,7 +9633,9 @@ pub(crate) mod tests {
                 ClassMode::ProductionDerivative(&config),
             )
             .unwrap();
-            if reentry.is_some() {
+            if protective {
+                client.with_contract_trigger_exit(risk.clone()).unwrap()
+            } else if reentry.is_some() {
                 client.with_contract_cycles(risk.clone(), 2).unwrap()
             } else {
                 client.with_contract_long_only(risk.clone()).unwrap()
@@ -9628,15 +9646,25 @@ pub(crate) mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut adapter = create();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            nautilus_common::live::runner::replace_exec_event_sender(tx);
+            let before = std::fs::read(&path).unwrap();
+
+            if reentry.is_none() {
+                let other = create(!triggered);
+                assert!(
+                    other
+                        .admission
+                        .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+                );
+                assert!(other.submit_order(cmd.clone()).is_err());
+            }
+            let mut adapter = create(triggered);
             assert!(
                 adapter
                     .admission
                     .transition(ClassAdmission::Offline, ClassAdmission::Ready)
             );
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            nautilus_common::live::runner::replace_exec_event_sender(tx);
-            let before = std::fs::read(&path).unwrap();
             let mut wrong = cmd.clone();
             wrong.position_id = None;
             assert!(adapter.submit_order(wrong).is_err());
@@ -9656,7 +9684,7 @@ pub(crate) mod tests {
             let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
                 panic!("expected stale reduction denial");
             };
-            assert_eq!(denied.causation_id, Some(cmd.order_init.event_id));
+            assert_eq!(denied.causation_id, Some(cause));
             assert_eq!(denied.client_order_id, cmd.client_order_id);
             let fenced = std::fs::read(&path).unwrap();
             assert!(fenced.starts_with(&before) && fenced.len() > before.len());
@@ -9676,7 +9704,7 @@ pub(crate) mod tests {
             // has released its journal owner. Drain it before restart.
             adapter.disconnect().await.unwrap();
             drop(adapter);
-            let resumed = create();
+            let resumed = create(triggered);
             assert!(
                 resumed
                     .admission

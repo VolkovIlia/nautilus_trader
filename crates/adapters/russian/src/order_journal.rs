@@ -677,7 +677,7 @@ impl QueueReceipt {
         if let Some(trigger) = &self.trigger {
             use nautilus_model::enums::OrderType;
             anyhow::ensure!(
-                self.reduction.is_none()
+                self.reduction.is_some() == trigger.original.reduce_only
                     && trigger.limit.trigger_instrument_id == Some(self.instrument)
                     && matches!(
                         trigger.original.order_type,
@@ -799,8 +799,11 @@ impl QueueReceipt {
                 && cache.client_id(&self.id) == Some(&client)
                 && order.init_id() == self.init
                 && self.reduction.as_ref().is_none_or(|origin| {
-                    order.init_event().ts_init == origin.ts_init
-                        && order.init_event().ts_event == origin.ts_event
+                    let init = self
+                        .trigger
+                        .as_ref()
+                        .map_or(order.init_event(), |trigger| &trigger.limit);
+                    init.ts_init == origin.ts_init && init.ts_event == origin.ts_event
                 })
                 && order.order_list_id() == self.list
                 && (self.lot_size.is_none() || !order.is_post_only() && !order.is_quote_quantity())
@@ -1098,9 +1101,7 @@ impl JournalWriter {
                 );
 
                 anyhow::ensure!(
-                    row.trigger.is_none()
-                        || matches!(record, Record::DirectAdmission(_))
-                            && (!self.production || row.reduction.is_none()),
+                    row.trigger.is_none() || matches!(record, Record::DirectAdmission(_)),
                     "unexpected derivative release receipt"
                 );
 
@@ -1416,6 +1417,16 @@ impl AdmissionWriter {
         cmd: &SubmitOrder,
         item: &VerifiedInstrument,
     ) -> anyhow::Result<()> {
+        let receipt = Self::release_receipt(cache, client, cmd, item)?;
+        self.append(&Record::DirectAdmission(receipt))
+    }
+
+    fn release_receipt(
+        cache: &Cache,
+        client: ClientId,
+        cmd: &SubmitOrder,
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<QueueReceipt> {
         let order = cache.try_order_owned(&cmd.client_order_id)?;
         crate::orders::validate_local_release(cmd, &order)?;
         anyhow::ensure!(
@@ -1427,7 +1438,7 @@ impl AdmissionWriter {
         );
         let mut receipt = Self::order_receipt(cache, client, cmd, item, &order)?;
         receipt.trigger = Some(DerivativeRelease::capture(&order)?);
-        self.append(&Record::DirectAdmission(receipt))
+        Ok(receipt)
     }
 
     fn direct_receipt(
@@ -2209,8 +2220,7 @@ impl OrderJournal {
             let mut limit = trigger.limit.clone();
             limit.trigger_instrument_id = None;
             anyhow::ensure!(
-                self.entries.is_empty()
-                    && !closing
+                self.entries.is_empty() != closing
                     && cmd.ts_init == trigger.release.ts_init
                     && cmd.order_init == limit,
                 "contract command differs from released limit"
@@ -5672,7 +5682,8 @@ impl OrderJournal {
             let entry = &self.entries[&request];
             let order = &entry.order;
             let event = order
-                .direct_submission()
+                .contract_submission()
+                .filter(|_| order.side() == OrderSide::Sell || order.release_submission().is_none())
                 .context("missing native submission")?;
             anyhow::ensure!(
                 self.production_instrument == Some(order.instrument())
@@ -6387,7 +6398,11 @@ impl OrderJournal {
             let entry = &self.entries[&id];
             let source = entry
                 .order
-                .direct_submission()
+                .contract_submission()
+                .filter(|_| {
+                    entry.order.side() == OrderSide::Sell
+                        || entry.order.release_submission().is_none()
+                })
                 .context("missing contract owner")?;
             let state = entry.latest.as_ref().context("missing purchase state")?;
             anyhow::ensure!(
@@ -6416,6 +6431,12 @@ impl OrderJournal {
 
     fn reduction_sources(&self, row: &QueueReceipt, at: UnixNanos) -> anyhow::Result<Vec<UUID4>> {
         let requests = self.production_contract_requests()?;
+        // The netting ID can survive a round trip. A release must never
+        // move a protective order onto a later position.
+        let at = row.trigger.as_ref().map_or(at, |trigger| {
+            at.min(trigger.original.ts_init)
+                .min(trigger.original.ts_event)
+        });
         let held = self.purchase_holdings(&requests, row.trader, row.strategy, at)?;
         let units = held
             .units
@@ -7013,10 +7034,9 @@ impl OrderJournal {
                 if self.production_instrument.is_some() && receipt.trigger.is_some() {
                     receipt.check_contract_receipt()?;
                     anyhow::ensure!(
-                        self.entries.is_empty()
+                        self.entries.is_empty() != receipt.reduction.is_some()
                             && self.production_scope.len() == 1
-                            && self.production_instrument == Some(receipt.instrument)
-                            && receipt.reduction.is_none(),
+                            && self.production_instrument == Some(receipt.instrument),
                         "unexpected production contract trigger"
                     );
                 }
@@ -8448,7 +8468,19 @@ impl OrderJournal {
         item: &VerifiedInstrument,
     ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
-        let mut receipt = AdmissionWriter::direct_receipt(cache, client, cmd, item)?;
+        let mut receipt = if self.production_instrument.is_some()
+            && cmd.order_init.reduce_only
+            && matches!(
+                item.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )
+            && cache.try_order(&cmd.client_order_id)?.status() == OrderStatus::Released
+        {
+            AdmissionWriter::release_receipt(cache, client, cmd, item)?
+        } else {
+            AdmissionWriter::direct_receipt(cache, client, cmd, item)?
+        };
+
         if self.production_instrument.is_some()
             && cmd.order_init.reduce_only
             && matches!(
@@ -8456,13 +8488,19 @@ impl OrderJournal {
                 InstrumentFamily::Future | InstrumentFamily::Option
             )
         {
-            crate::order_list::check_unsubmitted(cache, client, cmd)?;
+            let mut wire = cmd.clone();
+            if let Some(trigger) = &receipt.trigger {
+                wire.order_init.trigger_instrument_id = None;
+                wire.ts_init = trigger.release.ts_init;
+            } else {
+                crate::order_list::check_unsubmitted(cache, client, cmd)?;
+            }
             anyhow::ensure!(
                 cmd.client_id.is_none_or(|id| id == client),
                 "invalid contract reduction client"
             );
             let init = &cmd.order_init;
-            crate::provider::DerivativeBatch::reduction(cmd, std::slice::from_ref(item))?;
+            crate::provider::DerivativeBatch::reduction(&wire, std::slice::from_ref(item))?;
             let purchases = self.reduction_sources(&receipt, init.ts_init.min(init.ts_event))?;
             receipt.reduction = Some(Box::new(ContractReduction {
                 purchases,
@@ -9707,7 +9745,11 @@ mod tests {
             family,
             tif,
             5,
-            Some((filled, crate::class_execution::postgres::restart_long_only)),
+            Some((
+                filled,
+                false,
+                crate::class_execution::postgres::restart_long_only,
+            )),
             false,
         );
     }
@@ -9725,8 +9767,35 @@ mod tests {
             family,
             tif,
             5,
-            Some((2, crate::class_execution::postgres::restart_long_only)),
+            Some((
+                2,
+                false,
+                crate::class_execution::postgres::restart_long_only,
+            )),
             true,
+        );
+    }
+
+    #[cfg(feature = "production-node")]
+    #[rstest::rstest]
+    #[case::future(InstrumentFamily::Future, TimeInForce::Day, 1)]
+    #[case::option(InstrumentFamily::Option, TimeInForce::Ioc, 2)]
+    #[ignore = "each case requires an empty, isolated PostgreSQL database named nautilus_moex_test"]
+    fn production_derivative_exit_postgres_restart(
+        #[case] family: InstrumentFamily,
+        #[case] tif: TimeInForce,
+        #[case] filled: i64,
+    ) {
+        verify_contract_submission(
+            family,
+            tif,
+            5,
+            Some((
+                filled,
+                true,
+                crate::class_execution::postgres::restart_long_only,
+            )),
+            false,
         );
     }
 

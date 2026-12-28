@@ -617,14 +617,24 @@ impl ClassExecutionClient {
         Ok(self)
     }
 
+    pub(crate) fn with_contract_trigger_exit(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Self> {
+        let mut client = self.with_contract_long_only(risk)?;
+        client.owner()?.try_lock()?.contract_trigger_side = Some(OrderSide::Sell);
+        client.contract_trigger_side = Some(OrderSide::Sell);
+        Ok(client)
+    }
+
     pub(crate) fn with_contract_trigger_purchase(
         self,
         risk: crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Self> {
         let mut client = self.with_contract_purchase(risk)?;
         if !client.local_contracts.active() {
-            client.owner()?.try_lock()?.contract_triggers = true;
-            client.contract_triggers = true;
+            client.owner()?.try_lock()?.contract_trigger_side = Some(OrderSide::Buy);
+            client.contract_trigger_side = Some(OrderSide::Buy);
         }
         Ok(client)
     }
@@ -2008,8 +2018,8 @@ pub(super) async fn price_contracts(
     anyhow::ensure!(
         trigger.is_none()
             || admitted.is_some()
-                && owner.contract_triggers
-                && owner.journal().requests().is_empty(),
+                && trigger.is_some_and(|t| owner.contract_trigger_side == Some(t.limit.order_side)
+                    && t.limit.reduce_only != owner.journal().requests().is_empty()),
         "unexpected contract trigger pricing"
     );
     let requests = batch.requests.as_ref();
@@ -2239,7 +2249,13 @@ pub(super) async fn price_contracts(
                 let id = priced.instrument();
                 let target = nautilus_common::cache::netting_position_id(id, strategy);
                 priced.reduction = Some((strategy, target));
-                priced.initial_submission_event(command, quote.account_id, None, end);
+                priced.derivative_release = trigger.cloned().map(Box::new);
+                priced.initial_submission_event(
+                    command,
+                    quote.account_id,
+                    trigger.map(|t| t.release.event_id),
+                    end,
+                );
                 let evidence = crate::execution::SubmissionRisk::contract_reduction(
                     risk,
                     &history,

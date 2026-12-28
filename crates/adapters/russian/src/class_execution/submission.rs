@@ -948,6 +948,29 @@ impl ClassExecutionClient {
                 "standalone order differs from native initialization"
             );
         }
+        // Production reduction pricing needs the original target and reduce-only flag.
+        if release.is_some() && self.contract_trigger_side == Some(OrderSide::Sell) {
+            anyhow::ensure!(
+                snapshot.peers.is_empty()
+                    && cmd.order_init.reduce_only
+                    && cmd.position_id == cache.position_id(&cmd.client_order_id).copied()
+                    && standalone_contract_trigger(cache, &order, mode),
+                "expected an exclusive protective contract release"
+            );
+            crate::bracket::verify_netting_route(
+                cmd,
+                &order,
+                cache,
+                self.id,
+                self.account,
+                cmd.position_id
+                    .context("missing protective contract target")?,
+                |_| false,
+            )?;
+            snapshot.opening = Some(protective_opening(cache, &order, self.id, self.account)?);
+            snapshot.trigger = Some(DerivativeRelease::capture(&order)?);
+            return Ok((release, None, submission_time(cmd, &order, release)?));
+        }
         let entry =
             resolve_class_target(cmd, &order, cache, self.id, self.account, &snapshot.peers)?;
         anyhow::ensure!(
@@ -1074,23 +1097,29 @@ impl ClassExecutionClient {
                 "expected one production contract order"
             );
 
-            if self.contract_triggers {
+            if self.contract_trigger_side == Some(OrderSide::Buy)
+                || closing && self.contract_trigger_side == Some(OrderSide::Sell)
+            {
                 let order = cache.try_order_owned(&cmd.client_order_id)?;
                 let owner = self.owner()?.try_lock()?;
                 anyhow::ensure!(
-                    !closing
-                        && cmd.position_id.is_none()
-                        && !self.local_contracts.active()
-                        && owner.contract_triggers
-                        && owner.journal().requests().is_empty()
+                    self.contract_trigger_side == Some(order.order_side())
+                        && closing == order.is_reduce_only()
+                        && closing == cmd.position_id.is_some()
+                        && closing == self.local_contracts.active()
+                        && owner.contract_trigger_side == self.contract_trigger_side
+                        && owner.journal().requests().is_empty() != closing
+                        && owner.journal().pending().is_empty()
                         && owner.journal().production_scope().len() == 1
                         && owner.journal().contract_queue_resolved(false)?
                         && order.status() == OrderStatus::Released
                         && standalone_contract_trigger(&cache, &order, mode)
-                        && cache
-                            .positions_open(None, None, None, Some(&self.account), None)
-                            .is_empty(),
-                    "expected an isolated opening contract release"
+                        && (closing && self.contract_reductions
+                            || !closing
+                                && cache
+                                    .positions_open(None, None, None, Some(&self.account), None)
+                                    .is_empty()),
+                    "expected an isolated contract release"
                 );
             } else if closing {
                 anyhow::ensure!(
@@ -1181,13 +1210,17 @@ impl ClassExecutionClient {
             self.resolve_standalone(&cache, cmd, mode, &mut snapshot)?
         };
 
-        if self.contract_triggers {
+        if self.contract_trigger_side == Some(cmd.order_init.order_side) {
             anyhow::ensure!(
                 release_id.is_some() && snapshot.trigger.is_some(),
                 "missing contract trigger"
             );
             cmd.ts_init = command_at;
-            crate::provider::DerivativeBatch::purchase(cmd, self.scope.instruments())?;
+            if closing {
+                crate::provider::DerivativeBatch::reduction(cmd, self.scope.instruments())?;
+            } else {
+                crate::provider::DerivativeBatch::purchase(cmd, self.scope.instruments())?;
+            }
         }
 
         if mode == DerivativeMode::Day {
@@ -1220,7 +1253,7 @@ impl ClassExecutionClient {
             self.owner()?.try_lock()?.journal().retain_admission(
                 &cache,
                 self.id,
-                cmd,
+                original.as_deref().unwrap_or(cmd),
                 &selected.verified,
             )?;
         } else if snapshot.trigger.is_some()
@@ -1640,7 +1673,8 @@ impl Batch {
             };
             anyhow::ensure!(
                 !self.list
-                    && owner.contract_triggers == release_id.is_some()
+                    && (owner.contract_trigger_side == Some(cmd.order_init.order_side))
+                        == release_id.is_some()
                     && release_id
                         == snapshot
                             .trigger
@@ -2110,7 +2144,7 @@ mod tests {
             ClassMode::ProductionDerivative(&config),
         )
         .unwrap();
-        let adapter = if triggered {
+        let mut adapter = if triggered {
             adapter.with_contract_trigger_purchase(risk)
         } else {
             adapter.with_contract_purchase(risk)
@@ -2150,6 +2184,8 @@ mod tests {
         assert!(fenced.starts_with(&before) && fenced.len() > before.len());
         assert!(adapter.submit_order(cmd.clone()).is_err());
         assert!(rx.try_recv().is_err());
+        // Publishing the denial can precede the worker dropping its journal handle.
+        adapter.disconnect().await.unwrap();
         drop(adapter);
         let journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
         assert!(journal.contract_queue_resolved(false).unwrap());

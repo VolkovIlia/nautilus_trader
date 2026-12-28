@@ -5906,6 +5906,25 @@ sale to settle. Reopening the journal never grants a second purchase.
 The policy excludes short sales, lists, replacement and emulator releases.
 A new trading day requires a separate authorization and recovery review.
 
+For protective sales after one direct purchase, select
+`config.with_derivative_trigger_exit(risk)?` in Rust or
+`config.with_derivative_trigger_exit(risk_profile_json)` in Python.
+This policy can send real orders. Buy the anchor future or option with
+a standalone DAY or IOC limit. After the purchase settles, submit a local
+reduce-only IOC stop limit, limit if touched or trailing stop limit sell
+with the native netting position ID. Use the same instrument for the
+trigger and execution. Keep the node and trigger feed running. A local
+stop offers no protection while the node is offline.
+
+The client checks the original trigger time against the settled position
+and binds the release to its opening purchases in the journal. A reused
+netting ID cannot transfer an older stop to another position. A partial
+exit can leave exposure. Wait for settlement before submitting a fresh
+protective order for the remaining lots. Direct sales, combinations with
+a conditional opening, short sales and reentry are disabled. Keep the
+original journal and native cache on restart. Live broker execution of
+protective sales remains unverified.
+
 To authorize multiple entries, use
 `config.with_derivative_cycles(risk, max_entries)?` in Rust or
 `config.with_derivative_cycles(risk_profile_json, max_entries)` in Python

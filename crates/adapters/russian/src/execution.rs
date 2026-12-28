@@ -145,7 +145,7 @@ pub struct SandboxOrderClient {
     bonds: Option<BondReferences>,
     class_terms: Option<Arc<TermsBook>>,
     contract_cancellation: Option<ContractCancellation>,
-    pub(crate) contract_triggers: bool,
+    pub(crate) contract_trigger_side: Option<OrderSide>,
     pub(crate) contract_reductions: bool,
     contract_entry_limit: u32,
     risk: Option<crate::production_risk::ProductionAdmissionRisk>,
@@ -580,7 +580,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
-            contract_triggers: false,
+            contract_trigger_side: None,
             contract_reductions: false,
             contract_entry_limit: 1,
         })
@@ -609,7 +609,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
-            contract_triggers: false,
+            contract_trigger_side: None,
             contract_reductions: false,
             contract_entry_limit: 1,
         })
@@ -649,7 +649,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
-            contract_triggers: false,
+            contract_trigger_side: None,
             contract_reductions: false,
             contract_entry_limit: 1,
         })
@@ -3332,14 +3332,14 @@ impl SandboxOrderClient {
         anyhow::ensure!(
             self.environment() == Environment::Production
                 && enabled
-                && self.contract_triggers == order.release_submission().is_some()
-                && (!self.contract_triggers
-                    || self.journal.requests().is_empty()
-                        && order
-                            .derivative_release
-                            .as_ref()
-                            .is_some_and(|trigger| command
-                                .is_some_and(|(start, _)| start == trigger.release.ts_init)))
+                && (self.contract_trigger_side == Some(order.side()))
+                    == order.release_submission().is_some()
+                && (order.release_submission().is_none()
+                    || order
+                        .derivative_release
+                        .as_ref()
+                        .is_some_and(|trigger| command
+                            .is_some_and(|(start, _)| start == trigger.release.ts_init)))
                 && command.is_some_and(|(start, _)| start <= priced.quote_at)
                 && self.require_exchange_session
                 && self.class_terms.is_some()
@@ -7841,6 +7841,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn released_purchase(native: &OrderAny, at: UnixNanos) -> OrderAny {
+        released_contract(native, 1.into(), at)
+    }
+
+    pub(crate) fn released_contract(native: &OrderAny, held: UnixNanos, at: UnixNanos) -> OrderAny {
         use nautilus_model::{
             enums::TriggerType,
             events::{OrderEventAny, OrderReleased},
@@ -7849,13 +7853,16 @@ pub(crate) mod tests {
         let trigger = OrderTestBuilder::new(OrderType::StopLimit)
             .instrument_id(native.instrument_id())
             .client_order_id(native.client_order_id())
-            .side(OrderSide::Buy)
+            .trader_id(native.trader_id())
+            .strategy_id(native.strategy_id())
+            .side(native.order_side())
+            .reduce_only(native.is_reduce_only())
             .quantity(native.quantity())
             .price(native.price().unwrap())
             .trigger_price(native.price().unwrap())
             .time_in_force(native.time_in_force())
             .emulation_trigger(TriggerType::BidAsk)
-            .ts_init(1.into())
+            .ts_init(held)
             .build();
         let mut leg = native.init_event().clone();
         leg.trigger_instrument_id = Some(native.instrument_id());
@@ -7994,7 +8001,7 @@ pub(crate) mod tests {
         let cause = trigger.as_ref().map(|t| t.release.event_id);
         order.derivative_release = trigger;
         let event = order.initial_submission_event(&cmd, account, cause, at);
-        owner.contract_triggers = triggered;
+        owner.contract_trigger_side = triggered.then_some(OrderSide::Buy);
         let (mut profile, _, _) = setup();
         profile.strategy_id = cmd.strategy_id;
         let seconds = at.as_u64() / 1_000_000_000;
@@ -8068,7 +8075,8 @@ pub(crate) mod tests {
             let mut submitted = order.clone();
             let mut estimate = quote;
             let mut command = Some((at, age));
-            owner.contract_triggers = triggered != (change == "policy");
+            owner.contract_trigger_side =
+                (triggered != (change == "policy")).then_some(OrderSide::Buy);
             owner.derivative_mode = mode;
             owner.require_exchange_session = true;
 

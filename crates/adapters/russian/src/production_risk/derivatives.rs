@@ -953,7 +953,7 @@ impl DerivativeAdmission {
         multiplier: Option<Decimal>,
     ) -> anyhow::Result<Self> {
         let event = order
-            .direct_submission()
+            .contract_submission()
             .context("missing native sale event")?;
         let fee = profile.check_batch(std::slice::from_ref(quote))?;
         let held = history
@@ -1045,7 +1045,7 @@ impl DerivativeAdmission {
                         ),
                     ))
                 && order
-                    .direct_submission()
+                    .contract_submission()
                     .is_some_and(|event| event.causation_id.is_some())
                 && order.short_strategy.is_none()
                 && evidence.locked_nanos >= 0

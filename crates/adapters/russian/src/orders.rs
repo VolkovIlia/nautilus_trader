@@ -1559,10 +1559,7 @@ impl PreparedOrder {
         self.direct_submission().or_else(|| {
             let trigger = self.derivative_release.as_ref()?;
 
-            if self.reduction.is_some()
-                || !self.is_derivative_release()
-                || trigger.verify(self).is_err()
-            {
+            if !self.is_derivative_release() || trigger.verify(self).is_err() {
                 return None;
             }
             self.release_submission()

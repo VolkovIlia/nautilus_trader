@@ -2866,6 +2866,7 @@ pub(crate) mod tests {
 
     pub(crate) type LongSnapshot = (
         i64,
+        bool,
         fn(
             &std::path::Path,
             &crate::class_recovery::ClassScope,
@@ -2882,7 +2883,7 @@ pub(crate) mod tests {
         opening: &ReconciledSpotHistory,
         risk: &crate::production_risk::ProductionDerivativeRisk,
         original: &Cache,
-        (rows, buy): (&[Value], &Value),
+        (rows, buy, triggered): (&[Value], &Value, bool),
         snapshot: Option<LongSnapshot>,
     ) {
         use nautilus_common::{cache::netting_position_id, messages::execution::SubmitOrder};
@@ -2921,6 +2922,7 @@ pub(crate) mod tests {
         owner
             .enable_contract_long_only(risk.clone(), native.trader_id(), class)
             .unwrap();
+        owner.contract_trigger_side = triggered.then_some(OrderSide::Sell);
         let journal = owner.journal();
         let target = netting_position_id(instrument, native.strategy_id());
         let client = ClientId::from("TBANK");
@@ -2948,11 +2950,33 @@ pub(crate) mod tests {
         );
         let mut cache = Cache::default();
         cache.add_order(native, None, Some(client), false).unwrap();
+        let mut receipt = cmd.clone();
+        let mut trigger = None;
+        let exit = if triggered {
+            let released = crate::execution::tests::released_contract(&exit, opening.as_of, at);
+            let captured = crate::orders::DerivativeRelease::capture(&released).unwrap();
+            receipt.order_init = captured.limit.clone();
+            receipt.ts_init = opening.as_of;
+            trigger = Some(captured);
+            let mut stale = Cache::default();
+            let early = crate::execution::tests::released_contract(&exit, 1.into(), at);
+            stale
+                .add_order(early, Some(target), Some(client), false)
+                .unwrap();
+            assert!(
+                journal
+                    .retain_admission(&stale, client, &receipt, item)
+                    .is_err()
+            );
+            released
+        } else {
+            exit
+        };
         cache
             .add_order(exit, Some(target), Some(client), false)
             .unwrap();
         journal
-            .retain_admission(&cache, client, &cmd, item)
+            .retain_admission(&cache, client, &receipt, item)
             .unwrap();
         let batch = DerivativeBatch::reduction(&cmd, class.instruments()).unwrap();
         let held = journal
@@ -2998,7 +3022,9 @@ pub(crate) mod tests {
             )
             .unwrap();
         sale.reduction = Some((cmd.strategy_id, target));
-        sale.initial_submission_event(&cmd, account, None, at);
+        let cause = trigger.as_ref().map(|t| t.release.event_id);
+        sale.derivative_release = trigger;
+        sale.initial_submission_event(&cmd, account, cause, at);
         let rub = |nanos| {
             Money::from_decimal_exact(
                 Decimal::try_from_i128_with_scale(nanos, 9).unwrap(),
@@ -3077,6 +3103,13 @@ pub(crate) mod tests {
                 .is_err()
         );
         owner.contract_reductions = true;
+        owner.contract_trigger_side = (!triggered).then_some(OrderSide::Sell);
+        assert!(
+            owner
+                .recheck_priced_contract(*priced(), &sale, command, later, 1_000)
+                .is_err()
+        );
+        owner.contract_trigger_side = triggered.then_some(OrderSide::Sell);
         let admission = owner
             .recheck_priced_contract(*priced(), &sale, command, later, 1_000)
             .unwrap();
@@ -3575,6 +3608,7 @@ pub(crate) mod tests {
                         retained,
                         next.as_of,
                         Some(candidate.command_id),
+                        false,
                     );
 
                     if snapshot.is_some() && (tif == TimeInForce::Day) == future {
@@ -3626,7 +3660,7 @@ pub(crate) mod tests {
                 &cache,
             );
 
-            if let Some((selected, restart)) = snapshot
+            if let Some((selected, _, restart)) = snapshot
                 && selected == filled
             {
                 restart(&path, class, &cache, state, status, risk);
@@ -3644,6 +3678,7 @@ pub(crate) mod tests {
                     retained,
                     history.as_of,
                     None,
+                    triggered,
                 );
             }
         }
@@ -3983,7 +4018,7 @@ pub(crate) mod tests {
 
             if order.release_submission().is_none() {
                 if filled == 2 {
-                    if let Some((_, restart)) = snapshot {
+                    if let Some((_, _, restart)) = snapshot {
                         restart(path, &class, cache, state, status, risk);
                     }
                     verify_contract_exit(
@@ -3992,8 +4027,17 @@ pub(crate) mod tests {
                         &history,
                         risk,
                         cache,
-                        (&rows, &wire),
-                        snapshot,
+                        (&rows, &wire, false),
+                        snapshot.filter(|(_, triggered, _)| !triggered),
+                    );
+                    verify_contract_exit(
+                        path,
+                        &class,
+                        &history,
+                        risk,
+                        cache,
+                        (&rows, &wire, true),
+                        snapshot.filter(|(_, triggered, _)| *triggered),
                     );
                 }
 
@@ -4004,9 +4048,10 @@ pub(crate) mod tests {
                     retained,
                     history.as_of,
                     None,
+                    false,
                 );
             } else {
-                if let Some((expected, restart)) = snapshot
+                if let Some((expected, _, restart)) = snapshot
                     && filled == expected
                 {
                     restart(path, &class, cache, state, status, risk);
