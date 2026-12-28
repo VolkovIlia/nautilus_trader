@@ -5760,6 +5760,15 @@ update. Released orders require exclusive admission and
 never join the queue. The client checks the session and funding again
 before dispatch.
 
+For standalone sandbox derivative releases the execution client records
+both initialization events and the release in the journal before the
+asynchronous funding checks. If startup finds this receipt without a
+submission, ExecutionEngine verifies the native order and records a local
+denial caused by that release. A second recovery preserves the denial.
+A conflicting release, submission or broker report prevents this local
+outcome. Without a receipt or a matching submission an interrupted release
+still blocks new risk. No recovery path resubmits the trigger.
+
 A released DAY order reserves the account until it closes. Recovery
 checks the recorded risk decision, the transformed limit and the release
 identity before applying a missing submission through ExecutionEngine.

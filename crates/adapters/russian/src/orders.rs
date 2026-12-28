@@ -641,24 +641,16 @@ impl DerivativeRelease {
         }))
     }
 
-    fn verify(&self, order: &PreparedOrder) -> anyhow::Result<()> {
-        let submitted = order
-            .release_submission()
-            .context("missing derivative release submission")?;
+    pub(crate) fn verify_route(&self) -> anyhow::Result<()> {
         let release = &self.release;
         anyhow::ensure!(
-            matches!(
-                order.family(),
-                Some(InstrumentFamily::Future | InstrumentFamily::Option)
-            ) && self.original.ts_init <= self.limit.ts_init
+            self.original.emulation_trigger.is_some()
+                && self.limit.emulation_trigger.is_none()
+                && self.original.event_id != self.limit.event_id
+                && self.original.ts_init <= self.limit.ts_init
                 && self.limit.ts_init <= release.ts_init
-                && release.ts_init <= order.prepared_at()
                 && release.event_id != self.original.event_id
                 && release.event_id != self.limit.event_id
-                && release.trader_id == submitted.trader_id
-                && release.strategy_id == submitted.strategy_id
-                && release.instrument_id == submitted.instrument_id
-                && release.client_order_id == submitted.client_order_id
                 && [&self.original, &self.limit].iter().all(|init| {
                     init.trader_id == release.trader_id
                         && init.strategy_id == release.strategy_id
@@ -669,9 +661,29 @@ impl DerivativeRelease {
                     == Some(
                         self.original
                             .trigger_instrument_id
-                            .unwrap_or(order.instrument())
+                            .unwrap_or(release.instrument_id)
                     ),
             "derivative trigger route or chronology changed"
+        );
+        Ok(())
+    }
+
+    fn verify(&self, order: &PreparedOrder) -> anyhow::Result<()> {
+        self.verify_route()?;
+        let submitted = order
+            .release_submission()
+            .context("missing derivative release submission")?;
+        let release = &self.release;
+        anyhow::ensure!(
+            matches!(
+                order.family(),
+                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+            ) && release.ts_init <= order.prepared_at()
+                && release.trader_id == submitted.trader_id
+                && release.strategy_id == submitted.strategy_id
+                && release.instrument_id == submitted.instrument_id
+                && release.client_order_id == submitted.client_order_id,
+            "derivative trigger differs from submission"
         );
         crate::recovery::verify_release_terms(
             order,

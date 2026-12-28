@@ -2958,13 +2958,20 @@ impl ExecutionClient for ClassExecutionClient {
         let cache = self.cache.try_borrow()?;
         let mut orders = Vec::new();
 
-        for row in receipts {
+        for row in &receipts {
             row.verify_native(&cache, self.id, self.trader, self.scope.instruments())?;
-            orders.push((row.id, row.init));
+            orders.push((row.id, row.release_id().unwrap_or(row.init)));
         }
 
         if self.observes_production_derivative() {
             owner.journal().fence_interrupted_contract()?;
+        }
+        let mut interrupted = self.interrupted_releases.try_borrow_mut()?;
+
+        for row in receipts {
+            if let Some(release) = row.release_id() {
+                interrupted.mark_undispatched(row.id, release);
+            }
         }
         Ok(orders)
     }

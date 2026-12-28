@@ -719,7 +719,9 @@ pub trait ExecutionClient {
     }
 
     /// Returns standalone orders accepted into a durable local queue but never
-    /// sent to the venue. Only used during retained startup reconciliation.
+    /// sent to the venue. Each ID is paired with the initialization event ID
+    /// or, for a transformed emulator order, its release event ID.
+    /// Only used during retained startup reconciliation.
     ///
     /// # Errors
     /// Returns an error if local dispatch evidence is ambiguous or inconsistent.

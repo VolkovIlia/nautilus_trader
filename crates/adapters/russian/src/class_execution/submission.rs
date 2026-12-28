@@ -1196,6 +1196,15 @@ impl ClassExecutionClient {
                 cmd,
                 &selected.verified,
             )?;
+        } else if snapshot.trigger.is_some()
+            && let Some(released) = &original
+            && released.order_init.order_list_id.is_none()
+            && released.order_init.contingency_type.is_none()
+            && released.order_init.parent_order_id.is_none()
+            && released.order_init.exec_algorithm_id.is_none()
+        {
+            self.admission_writer
+                .retain_release(&cache, self.id, released, &selected.verified)?;
         } else if !list && !independent && release_id.is_none() {
             self.admission_writer
                 .retain_admission(&cache, self.id, cmd, &selected.verified)?;
@@ -1232,6 +1241,7 @@ impl ClassExecutionClient {
             (None, active)
         };
         let mut batch = Batch {
+            release_id,
             active,
             list,
             derivative_debit: Decimal::ZERO,
@@ -1263,7 +1273,7 @@ impl ClassExecutionClient {
                     .run_queue(&mut owner, waiting, Arc::clone(&commands[0]), snapshot)
                     .await;
             } else {
-                Box::pin(batch.run(&mut owner, commands, snapshot, release_id, entry)).await;
+                Box::pin(batch.run(&mut owner, commands, snapshot, entry)).await;
             }
         })?;
         Ok(())
@@ -1290,6 +1300,7 @@ impl ClassBudget {
 }
 
 struct Batch {
+    release_id: Option<UUID4>,
     list: bool,
     active: Option<Arc<ListAdmission>>,
     derivative_debit: Decimal,
@@ -1348,7 +1359,11 @@ impl Batch {
                 )
             };
 
-            if self.client.environment() == Environment::Production && self.scope.is_derivative() {
+            if self.scope.is_derivative() && self.release_id.is_some() {
+                event.causation_id = self.release_id;
+            } else if self.client.environment() == Environment::Production
+                && self.scope.is_derivative()
+            {
                 event.causation_id = Some(cmd.order_init.event_id);
             }
 
@@ -1373,7 +1388,7 @@ impl Batch {
             Some(target) => (Arc::clone(&target.command), target.entry.take()),
             None => (Arc::clone(native), None),
         };
-        Box::pin(self.run(owner, vec![cmd], snapshot, None, entry)).await
+        Box::pin(self.run(owner, vec![cmd], snapshot, entry)).await
     }
 
     async fn run_queue(
@@ -1425,9 +1440,9 @@ impl Batch {
         owner: &mut SandboxOrderClient,
         commands: Vec<Arc<SubmitOrder>>,
         mut snapshot: Snapshot,
-        release_id: Option<UUID4>,
         entry: Option<OrderAny>,
     ) -> bool {
+        let release_id = self.release_id;
         // A lifecycle poll can own the journal during submit_commands.
         // Resolve the short limit after acquiring the same lock as admission.
         if self.scope.multiple_contracts() {
@@ -4903,7 +4918,8 @@ mod tests {
     #[case(DerivativeMode::DayAndIoc, TimeInForce::Ioc)]
     #[case(DerivativeMode::Day, TimeInForce::Day)]
     #[case(DerivativeMode::DayAndIoc, TimeInForce::Day)]
-    fn contract_stop_uses_selected_window_and_profile(
+    #[tokio::test]
+    async fn contract_stop_uses_selected_window_and_profile(
         #[case] mode: DerivativeMode,
         #[case] tif: TimeInForce,
         #[values(false, true)] future: bool,
@@ -5176,6 +5192,36 @@ mod tests {
         let snapshot = Snapshot::capture(&cache.borrow(), client, account, released).unwrap();
         assert!(snapshot.peers.is_empty());
         assert!(check_waiting(&cache.borrow(), client, released).is_err());
+        // Save the durable state while the worker is unable to start pricing.
+        // On this run the old virtual release also exercises local expiry.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::set_exec_event_sender(tx);
+        {
+            let owner = adapter.owner().unwrap().lock().await;
+            adapter.submit_order(released.clone()).unwrap();
+            assert!(owner.journal().requests().is_empty());
+            assert_eq!(owner.journal().undispatched_queue().unwrap().len(), 1);
+            std::fs::copy(
+                &config.reconciliation.journal_path,
+                dir.path().join("interrupted-release.jsonl"),
+            )
+            .unwrap();
+        }
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+            panic!("expected expired release denial");
+        };
+        let cached = cache
+            .borrow()
+            .try_order_owned(&released.client_order_id)
+            .unwrap();
+        let OrderEventAny::Released(release) = cached.last_event() else {
+            panic!("expected original release");
+        };
+        assert_eq!(denied.causation_id, Some(release.event_id));
         check_contract_stop_recovery(dir.path(), &config, &adapter, &cache, released, &policy);
     }
 
@@ -5414,6 +5460,22 @@ mod tests {
                 .unwrap();
         let path = dir.path().join("protective.jsonl");
         let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let item = &config.reconciliation.instruments[index];
+        journal
+            .admission_writer()
+            .retain_release(&cache, client, released, item)
+            .unwrap();
+        let pending = journal.undispatched_queue().unwrap();
+        assert_eq!(pending.len(), 1);
+        pending[0]
+            .verify_native(
+                &cache,
+                client,
+                cmd.trader_id,
+                &config.reconciliation.instruments,
+            )
+            .unwrap();
+        assert_eq!(pending[0].release_id(), cause);
         let mut wrong = prepared.clone();
         wrong.reduction = Some((cmd.strategy_id, PositionId::from("OTHER")));
         assert!(journal.admit_derivative(wrong, proof.clone()).is_err());
@@ -5677,6 +5739,18 @@ mod tests {
         assert!(adapter.scope.check_contract_pending(&journal).is_err());
         let path = dir.join("profiled.jsonl");
         let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let item = &config.reconciliation.instruments[index];
+        let writer = journal.admission_writer();
+        writer
+            .retain_release(&cache.borrow(), adapter.id, released, item)
+            .unwrap();
+        assert!(
+            writer
+                .retain_release(&cache.borrow(), adapter.id, released, item)
+                .is_err()
+        );
+        assert_eq!(journal.undispatched_queue().unwrap().len(), 1);
+        check_undispatched_release(dir, config, adapter, released, &cached, cause);
         assert!(journal.admit_derivative(legacy, proof.clone()).is_err());
         assert!(journal.admit_derivative(prepared.clone(), old).is_err());
         let mut changed = prepared.clone();
@@ -5697,6 +5771,7 @@ mod tests {
         assert!(journal.admit_derivative(changed, proof.clone()).is_err());
         assert!(journal.requests().is_empty());
         journal.admit_derivative(prepared, proof).unwrap();
+        assert!(journal.undispatched_queue().unwrap().is_empty());
         drop(journal);
         let submissions = OrderJournal::read_order_submissions(&path, "account", None).unwrap();
         assert_eq!(submissions.len(), 1);
@@ -5785,6 +5860,87 @@ mod tests {
             let mut config = config.clone();
             config.reconciliation.journal_path = path;
             check_working_contract_stop(&config, adapter, cache, reopened, wire.command_id, policy);
+        }
+    }
+
+    fn check_undispatched_release(
+        dir: &std::path::Path,
+        config: &TBankSandboxExecutionConfig,
+        adapter: &ClassExecutionClient,
+        cmd: &SubmitOrder,
+        cached: &OrderAny,
+        cause: UUID4,
+    ) {
+        use nautilus_execution::engine::ExecutionEngine;
+
+        use crate::recovery::InterruptedReleases;
+
+        let mut config = config.clone();
+        let path = dir.join("interrupted-release.jsonl");
+        config.reconciliation.journal_path = path.clone();
+        let client = adapter.id;
+        let account = adapter.account;
+        let id = cmd.client_order_id;
+        let mut native = Cache::default();
+        native
+            .add_order(cached.clone(), None, Some(client), false)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let cache = Rc::new(RefCell::new(native));
+        let mut time = VirtualClock::new();
+        time.advance_time(20.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(time));
+        let restarted = ClassExecutionClient::new(
+            client,
+            cmd.trader_id,
+            CacheView::new(cache.clone()),
+            clock.clone(),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap();
+        let held = Rc::clone(&restarted.interrupted_releases);
+        *held.borrow_mut() =
+            InterruptedReleases::capture(&cache.borrow(), client, cmd.trader_id, |_| true);
+        assert!(
+            held.borrow()
+                .require_clear(&cache.borrow(), account)
+                .is_err()
+        );
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(restarted)).unwrap();
+        let mut events = cached.events_ref().to_vec();
+        let Some(OrderEventAny::Released(event)) = events.last_mut() else {
+            panic!("expected release");
+        };
+        event.event_id = UUID4::new();
+        let other = OrderAny::from_events(events).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(other, None, Some(client), true)
+            .unwrap();
+        assert!(engine.recover_retained_order_terminal(client, &[]).is_err());
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::Released
+        );
+        cache
+            .borrow_mut()
+            .add_order(cached.clone(), None, Some(client), true)
+            .unwrap();
+
+        for _ in 0..2 {
+            engine.recover_retained_order_terminal(client, &[]).unwrap();
+            let cache = cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Denied);
+            assert_eq!(order.events_ref().len(), cached.events_ref().len() + 1);
+            let OrderEventAny::Denied(denial) = order.last_event() else {
+                panic!("expected denial");
+            };
+            assert_eq!(denial.causation_id, Some(cause));
+            assert!(order.account_id().is_none());
+            held.borrow().require_clear(&cache, account).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
 

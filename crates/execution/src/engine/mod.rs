@@ -2174,13 +2174,50 @@ impl ExecutionEngine {
         client: ClientId,
         first: Option<&OrderAny>,
         id: ClientOrderId,
-        init: UUID4,
+        cause: UUID4,
         now: UnixNanos,
     ) -> anyhow::Result<Option<OrderEventAny>> {
         let mut order = cache.try_order_owned(&id)?;
+        // A released order has two initializations. A receipt for either
+        // initialization alone cannot establish that the release was unsent.
+        let events = order.events_ref();
+        let history = match events {
+            [prior @ .., OrderEventAny::Denied(_)] => prior,
+            _ => events,
+        };
+        let released = match history {
+            [
+                OrderEventAny::Initialized(original),
+                updates @ ..,
+                OrderEventAny::Initialized(transformed),
+                OrderEventAny::Released(release),
+            ] => {
+                first.is_none()
+                    && original.emulation_trigger.is_some()
+                    && original.event_id != transformed.event_id
+                    && original.event_id != cause
+                    && transformed.event_id != cause
+                    && release.event_id == cause
+                    && release.client_order_id == id
+                    && release.instrument_id == order.instrument_id()
+                    && release.strategy_id == order.strategy_id()
+                    && release.trader_id == order.trader_id()
+                    && transformed.emulation_trigger.is_none()
+                    && updates.iter().all(|event| {
+                        matches!(
+                            event,
+                            OrderEventAny::Emulated(_)
+                                | OrderEventAny::Updated(_)
+                                | OrderEventAny::ModifyDenied(_)
+                                | OrderEventAny::CancelDenied(_)
+                        )
+                    })
+            }
+            _ => false,
+        };
         anyhow::ensure!(
             cache.client_id(&id) == Some(&client)
-                && order.init_id() == init
+                && (released || order.init_id() == cause)
                 && order.order_list_id() == first.and_then(Order::order_list_id)
                 && order.init_event().order_list_id == order.order_list_id()
                 && first.is_none_or(|head| order.trader_id() == head.trader_id()
@@ -2198,12 +2235,16 @@ impl ExecutionEngine {
             "undispatched order {id} conflicts with native identity"
         );
 
-        if order.status() == OrderStatus::Denied && order.events_ref().len() == 2 {
+        if order.status() == OrderStatus::Denied
+            && (events.len() == 2
+                || released
+                    && matches!(events.last(), Some(OrderEventAny::Denied(event)) if event.causation_id == Some(cause)))
+        {
             return Ok(None);
         }
         anyhow::ensure!(
-            order.status() == OrderStatus::Initialized
-                && order.events_ref().len() == 1
+            (order.status() == OrderStatus::Initialized && events.len() == 1
+                || order.status() == OrderStatus::Released && released)
                 && order.ts_last() <= now,
             "undispatched order {id} has conflicting native events"
         );
@@ -2214,6 +2255,8 @@ impl ExecutionEngine {
             id,
             if first.is_some() {
                 "List interrupted before dispatch"
+            } else if released {
+                "Release interrupted before dispatch"
             } else {
                 "Queue interrupted before dispatch"
             }
@@ -2222,7 +2265,7 @@ impl ExecutionEngine {
             now,
             now,
         );
-        denied.causation_id = Some(init);
+        denied.causation_id = Some(cause);
         let event = OrderEventAny::Denied(denied);
         order.apply(event.clone())?;
         Ok(Some(event))

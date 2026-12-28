@@ -24,13 +24,13 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus},
-    events::OrderSubmitted,
+    events::{OrderEventAny, OrderSubmitted},
     financial::TermsBook,
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
         TraderId, VenueOrderId,
     },
-    orders::Order,
+    orders::{Order, OrderAny},
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
     types::{AccountBalance, Price, Quantity},
 };
@@ -46,7 +46,8 @@ use crate::{
     },
     market::MarketMapping,
     orders::{
-        BrokerFillStage, BrokerOrderObservation, ListingDetails, OrderInstruction, PreparedOrder,
+        BrokerFillStage, BrokerOrderObservation, DerivativeRelease, ListingDetails,
+        OrderInstruction, PreparedOrder,
     },
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
     production_risk::DerivativeAdmission,
@@ -494,6 +495,8 @@ pub(crate) struct QueueReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<DirectOrder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<Box<DerivativeRelease>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     list: Option<OrderListId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lot_size: Option<u32>,
@@ -568,12 +571,58 @@ impl QueueReceipt {
             command: cmd.command_id,
             delivery: None,
             direct: None,
+            trigger: None,
             list: cmd.order_init.order_list_id,
             lot_size: None,
             listing: None,
             option_multiplier: None,
             reduction: None,
         }
+    }
+
+    pub(crate) fn release_id(&self) -> Option<UUID4> {
+        self.trigger
+            .as_ref()
+            .map(|trigger| trigger.release.event_id)
+    }
+
+    fn check_release(&self, trigger: &DerivativeRelease) -> anyhow::Result<()> {
+        trigger.verify_route()?;
+        let terms = self.direct.context("missing derivative release terms")?;
+        let original = &trigger.original;
+        let limit = &trigger.limit;
+        let release = &trigger.release;
+        anyhow::ensure!(
+            matches!(
+                terms.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            ) && self.list.is_none()
+                && self.listing.is_some()
+                && self.lot_size.is_none()
+                && self.delivery.is_none()
+                && self.init == limit.event_id
+                && release.client_order_id == self.id
+                && release.instrument_id == self.instrument
+                && release.trader_id == self.trader
+                && release.strategy_id == self.strategy
+                && [original, limit].iter().all(|init| {
+                    init.order_side == terms.side
+                        && init.reduce_only == terms.reduce_only
+                        && init.order_list_id.is_none()
+                        && init.contingency_type.is_none()
+                        && init.parent_order_id.is_none()
+                        && init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
+                        && init.exec_algorithm_id.is_none()
+                        && !init.quote_quantity
+                        && !init.post_only
+                })
+                && (limit.order_type, limit.time_in_force) == terms.instruction.native_type()
+                && original.time_in_force == limit.time_in_force
+                && limit.price == terms.price
+                && limit.quantity == terms.quantity,
+            "invalid derivative release receipt"
+        );
+        Ok(())
     }
 
     fn check_direct(&self) -> anyhow::Result<()> {
@@ -698,11 +747,29 @@ impl QueueReceipt {
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<()> {
         let order = cache.try_order_owned(&self.id)?;
-        anyhow::ensure!(
+        let lifecycle = if let Some(trigger) = &self.trigger {
+            let history = match (order.status(), order.events_ref()) {
+                (OrderStatus::Released, events) => events,
+                (OrderStatus::Denied, [events @ .., OrderEventAny::Denied(denial)])
+                    if denial.causation_id == Some(trigger.release.event_id) =>
+                {
+                    events
+                }
+                _ => anyhow::bail!("unexpected derivative release outcome"),
+            };
+            matches!(history, [
+                OrderEventAny::Initialized(original), ..,
+                OrderEventAny::Initialized(limit), OrderEventAny::Released(release),
+            ] if original == &trigger.original && limit == &trigger.limit && release == &trigger.release)
+        } else {
             matches!(
                 (order.status(), order.events_ref().len()),
                 (OrderStatus::Initialized, 1) | (OrderStatus::Denied, 2)
-            ) && order.account_id().is_none()
+            )
+        };
+        anyhow::ensure!(
+            lifecycle
+                && order.account_id().is_none()
                 && order.venue_order_id().is_none()
                 && order.filled_qty().is_zero(),
             "undispatched receipt conflicts with native order lifecycle"
@@ -777,7 +844,13 @@ impl QueueReceipt {
             || self
                 .direct
                 .is_some_and(|direct| direct.family == InstrumentFamily::Currency);
-        let event = if let Some(list) = self.list {
+        let event = if let Some(trigger) = &self.trigger {
+            anyhow::ensure!(
+                order.derivative_release.as_deref() == Some(trigger),
+                "derivative release changed after admission"
+            );
+            order.release_submission()
+        } else if let Some(list) = self.list {
             order
                 .list_submission()
                 .filter(|(id, _)| *id == list)
@@ -798,7 +871,8 @@ impl QueueReceipt {
                             matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
                         }
                 })
-                && event.is_some_and(|event| event.causation_id == Some(self.init)
+                && event.is_some_and(|event| event.causation_id
+                    == Some(self.release_id().unwrap_or(self.init))
                     && event.trader_id == self.trader
                     && event.strategy_id == self.strategy),
             "submission conflicts with queued order"
@@ -877,6 +951,11 @@ impl JournalWriter {
     }
 
     fn check_receipt(&self, row: &QueueReceipt) -> anyhow::Result<()> {
+        if let Some(trigger) = &row.trigger {
+            row.check_release(trigger)?;
+            self.check_identity(row.id, row.command, trigger.original.event_id)?;
+            self.check_identity(row.id, row.command, trigger.release.event_id)?;
+        }
         let closing = self.production
             && row.direct.is_some_and(|terms| {
                 terms.reduce_only
@@ -1000,6 +1079,12 @@ impl JournalWriter {
                 anyhow::ensure!(
                     row.list.is_none() && row.lot_size.is_none(),
                     "unexpected standalone receipt metadata"
+                );
+
+                anyhow::ensure!(
+                    row.trigger.is_none()
+                        || matches!(record, Record::DirectAdmission(_)) && !self.production,
+                    "unexpected derivative release receipt"
                 );
 
                 if row.reduction.is_some() {
@@ -1130,6 +1215,10 @@ impl JournalWriter {
         self.queued.insert(row.id, row.clone());
         self.queued_commands.insert(row.command);
         self.queued_inits.insert(row.init);
+        if let Some(trigger) = &row.trigger {
+            self.queued_inits.insert(trigger.original.event_id);
+            self.queued_inits.insert(trigger.release.event_id);
+        }
     }
 
     fn track(&mut self, record: &Record) {
@@ -1303,13 +1392,34 @@ impl AdmissionWriter {
         self.append(&Record::DirectAdmission(receipt))
     }
 
+    pub(crate) fn retain_release(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        cmd: &SubmitOrder,
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<()> {
+        let order = cache.try_order_owned(&cmd.client_order_id)?;
+        crate::orders::validate_local_release(cmd, &order)?;
+        anyhow::ensure!(
+            cache.client_id(&cmd.client_order_id) == Some(&client)
+                && cmd.client_id.is_none_or(|id| id == client)
+                && cache.position_id(&cmd.client_order_id).copied() == cmd.position_id
+                && order.account_id().is_none(),
+            "derivative release route changed"
+        );
+        let mut receipt = Self::order_receipt(cache, client, cmd, item, &order)?;
+        receipt.trigger = Some(DerivativeRelease::capture(&order)?);
+        self.append(&Record::DirectAdmission(receipt))
+    }
+
     fn direct_receipt(
         cache: &Cache,
         client: ClientId,
         cmd: &SubmitOrder,
         item: &VerifiedInstrument,
     ) -> anyhow::Result<QueueReceipt> {
-        let mut receipt = QueueReceipt::new(client, cmd);
+        let receipt = QueueReceipt::new(client, cmd);
         let order = cache.try_order_owned(&receipt.id)?;
         anyhow::ensure!(
             order.status() == OrderStatus::Initialized
@@ -1320,6 +1430,17 @@ impl AdmissionWriter {
             "expected original standalone order"
         );
 
+        Self::order_receipt(cache, client, cmd, item, &order)
+    }
+
+    fn order_receipt(
+        cache: &Cache,
+        client: ClientId,
+        cmd: &SubmitOrder,
+        item: &VerifiedInstrument,
+        order: &OrderAny,
+    ) -> anyhow::Result<QueueReceipt> {
+        let mut receipt = QueueReceipt::new(client, cmd);
         if item.manifest.family == InstrumentFamily::Option {
             receipt.option_multiplier = item.manifest.expected_underlying_units;
         }

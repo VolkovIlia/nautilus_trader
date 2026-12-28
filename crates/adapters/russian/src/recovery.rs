@@ -293,9 +293,13 @@ pub(crate) fn verify_cash_submission(
 
 /// A released stop has left the emulator but may not yet have an account ID.
 /// Capture it before strategies start. Never infer a broker outcome or resubmit
-/// from the trigger alone. Require a matching submission before allowing new risk.
+/// from the trigger alone. An undispatched release requires both a verified
+/// receipt and a native denial tied to that release.
 #[derive(Debug, Default)]
-pub(crate) struct InterruptedReleases(Vec<(ClientOrderId, Option<UUID4>)>);
+pub(crate) struct InterruptedReleases {
+    captured: Vec<(ClientOrderId, Option<UUID4>)>,
+    undispatched: HashSet<(ClientOrderId, UUID4)>,
+}
 
 impl InterruptedReleases {
     pub(crate) fn capture(
@@ -331,12 +335,29 @@ impl InterruptedReleases {
                 ids.push((id, release));
             }
         }
-        Self(ids)
+        Self {
+            captured: ids,
+            undispatched: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn mark_undispatched(&mut self, id: ClientOrderId, release: UUID4) {
+        self.undispatched.insert((id, release));
     }
 
     pub(crate) fn require_clear(&self, cache: &Cache, account: AccountId) -> anyhow::Result<()> {
-        for (id, release) in &self.0 {
+        for (id, release) in &self.captured {
             let order = cache.try_order_ref(id)?;
+
+            if let Some(cause) = release
+                && self.undispatched.contains(&(*id, *cause))
+                && order.status() == OrderStatus::Denied
+                && order.account_id().is_none()
+                && matches!(order.events_ref(), [.., OrderEventAny::Released(event), OrderEventAny::Denied(denial)]
+                    if event.event_id == *cause && denial.causation_id == Some(*cause))
+            {
+                continue;
+            }
             anyhow::ensure!(
                 release.is_some()
                     && order.account_id() == Some(account)
