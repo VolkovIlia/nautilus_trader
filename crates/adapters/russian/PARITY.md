@@ -5747,6 +5747,15 @@ original event ID. A resting acceptance follows the verified reservation.
 An unchanged working report leaves a pending cancellation unresolved.
 These transitions have been exercised with model broker responses.
 
+If a process stops between `DirectAdmission` and `DerivativeSubmit`, the
+execution factory checks the original trader, route and listing against
+the receipt. Recovery needs the original cached order and its initialization
+event. It records `InterruptedContract` before the execution engine denies
+the order. The marker permanently blocks dispatch of that command. A second
+restart between the journal write and the cache update repeats recovery
+without duplicating the denial. A missing or conflicting order blocks
+recovery. Offline previews cannot resolve an interrupted admission.
+
 For a local production DAY purchase, pass the configuration returned by
 `config.with_derivative_cancellation(risk)?` in Rust or
 `config.with_derivative_cancellation(risk_profile_json)` in Python to the
@@ -5770,7 +5779,10 @@ and delegates order identity and fee capabilities to the T-Bank adapter.
 It checks the restored cache before reconciliation, then verifies order
 links, position quantities, trade identities, fees and the RUB wallet.
 The first two runs have four trades and two pending fees. The last two
-have five trades with final fees. Broker transport and real dispatch
+have five trades with final fees. Alongside the three dispatched orders,
+a fourth order has only an admission receipt. Each restart checks that
+the cache contains exactly one denial linked to its initialization.
+Broker transport and real dispatch
 remain outside this test.
 
 Run this opt-in test with the project schema in a fresh disposable

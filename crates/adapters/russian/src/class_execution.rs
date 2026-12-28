@@ -548,7 +548,9 @@ impl ClassExecutionClient {
         let book = &scope.book;
         let derivative_recovery = matches!(mode, ClassMode::DerivativeRecovery(_));
         let owner = match mode {
-            ClassMode::ProductionDerivative(config) => config.derivative_reconciliation_owner()?,
+            ClassMode::ProductionDerivative(config) => {
+                config.derivative_runtime_owner(id, trader)?
+            }
             ClassMode::ProductionDelivery(config) => {
                 let anchor = config.instrument;
                 anyhow::ensure!(
@@ -806,16 +808,51 @@ impl ClassExecutionClient {
         price_orders(&verified, terms)
     }
 
+    fn verify_interrupted_contracts(
+        &self,
+        journal: &crate::order_journal::OrderJournal,
+        require_denial: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            journal.contract_queue_resolved(!require_denial)?,
+            "contract admission requires durable interruption record"
+        );
+        let receipts = journal.undispatched_queue()?;
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let cache = self.cache.try_borrow()?;
+        anyhow::ensure!(
+            cache.account(&self.account).is_some(),
+            "missing interrupted contract account"
+        );
+
+        for row in receipts {
+            row.verify_native(&cache, self.id, self.trader, self.scope.instruments())?;
+
+            if require_denial {
+                anyhow::ensure!(
+                    cache.try_order(&row.id)?.status() == OrderStatus::Denied,
+                    "interrupted contract requires native recovery"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn native_cut(&self, cut: &ClassCut, require_cash: bool) -> anyhow::Result<()> {
         let owner = self
-            .local_contracts
-            .active()
+            .observes_production_derivative()
             .then(|| {
                 self.owner()?
                     .try_lock()
                     .context("contract recovery lane busy")
             })
             .transpose()?;
+
+        if let Some(owner) = &owner {
+            self.verify_interrupted_contracts(owner.journal(), true)?;
+        }
         let native = native_inventory(
             &self.cache,
             &self.scope,
@@ -823,9 +860,12 @@ impl ClassExecutionClient {
             self.trader,
             self.client_id(),
             cut,
-            owner.as_ref().map_or(InventoryCheck::Current, |owner| {
-                InventoryCheck::LocalContract(owner.journal())
-            }),
+            owner
+                .as_ref()
+                .filter(|_| self.local_contracts.active())
+                .map_or(InventoryCheck::Current, |owner| {
+                    InventoryCheck::LocalContract(owner.journal())
+                }),
         )?;
 
         if require_cash {
@@ -2774,6 +2814,10 @@ impl ExecutionClient for ClassExecutionClient {
             row.verify_native(&cache, self.id, self.trader, self.scope.instruments())?;
             orders.push((row.id, row.init));
         }
+
+        if self.observes_production_derivative() {
+            owner.journal().fence_interrupted_contract()?;
+        }
         Ok(orders)
     }
 
@@ -2895,6 +2939,9 @@ impl ExecutionClient for ClassExecutionClient {
             verify_class_reductions(&cache, owner.journal(), self.trader, self.id, self.account)?;
         }
 
+        if self.observes_production_derivative() {
+            self.verify_interrupted_contracts(owner.journal(), false)?;
+        }
         let working = self.retained_purchase_cut(&owner).await?;
         let baseline = owner.journal().rest_spot_baseline();
 
@@ -3440,7 +3487,10 @@ impl ExecutionClient for ClassExecutionClient {
             )?;
         }
 
-        if !self.observes_production_derivative() || self.local_contracts.active() {
+        if !self.observes_production_derivative()
+            || self.local_contracts.active()
+            || !owner.journal().undispatched_queue()?.is_empty()
+        {
             owner.journal().verify_recovery_batch(
                 &cache,
                 self.id,

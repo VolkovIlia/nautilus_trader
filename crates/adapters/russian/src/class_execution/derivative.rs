@@ -1769,7 +1769,27 @@ impl TBankProductionExecutionConfig {
     }
 
     pub(super) fn derivative_reconciliation_owner(&self) -> anyhow::Result<SandboxOrderClient> {
+        self.checked_contract_owner(self.contract_journal_owner()?)
+    }
+
+    pub(super) fn derivative_runtime_owner(
+        &self,
+        client: ClientId,
+        trader: TraderId,
+    ) -> anyhow::Result<SandboxOrderClient> {
         let owner = self.contract_journal_owner()?;
+        owner.journal().prepare_contract_recovery(
+            client,
+            trader,
+            &self.reconciliation.instruments,
+        )?;
+        self.checked_contract_owner(owner)
+    }
+
+    fn checked_contract_owner(
+        &self,
+        owner: SandboxOrderClient,
+    ) -> anyhow::Result<SandboxOrderClient> {
         let journal = owner.journal();
         if journal.requests().is_empty() {
             ClassScope::check_observer_journal(journal, self.instrument)?;

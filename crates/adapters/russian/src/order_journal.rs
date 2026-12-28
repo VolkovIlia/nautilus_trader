@@ -143,6 +143,11 @@ enum Record {
     QueuedDelivery(QueueReceipt),
     QueuedLimit(QueueReceipt),
     DirectAdmission(QueueReceipt),
+    InterruptedContract {
+        id: ClientOrderId,
+        command: UUID4,
+        init: UUID4,
+    },
     ListAdmission {
         command: UUID4,
         members: Vec<QueueReceipt>,
@@ -531,6 +536,33 @@ impl QueueReceipt {
         Ok(())
     }
 
+    fn check_contract_purchase(&self) -> anyhow::Result<()> {
+        self.check_direct()?;
+        let direct = self.direct.context("missing contract receipt")?;
+        anyhow::ensure!(
+            self.list.is_none()
+                && self.lot_size.is_none()
+                && self.listing.is_some()
+                && !self.strategy.is_external()
+                && !direct.reduce_only
+                && direct.position.is_none()
+                && direct.side == OrderSide::Buy
+                && matches!(
+                    direct.instruction,
+                    OrderInstruction::LimitDay | OrderInstruction::LimitIoc
+                )
+                && match direct.family {
+                    InstrumentFamily::Future => self.option_multiplier.is_none(),
+                    InstrumentFamily::Option => self
+                        .option_multiplier
+                        .is_some_and(|size| size.is_sign_positive() && !size.is_zero()),
+                    _ => false,
+                },
+            "expected standalone contract purchase receipt"
+        );
+        Ok(())
+    }
+
     fn check_queued_limit(&self, production: bool) -> anyhow::Result<()> {
         let terms = self.direct.context("missing queued limit terms")?;
         let lot = self.lot_size.context("missing queued lot size")?;
@@ -757,6 +789,9 @@ struct JournalWriter {
     opening_requests: HashSet<String>,
     submitted: HashSet<ClientOrderId>,
     requests: HashSet<UUID4>,
+    // Keep the original receipt for repeatable native denial after a second crash.
+    interrupted: HashSet<UUID4>,
+    recovering_contract: Option<UUID4>,
     queued_commands: HashSet<UUID4>,
     queued_inits: HashSet<UUID4>,
 }
@@ -880,10 +915,31 @@ impl JournalWriter {
                 );
                 self.check_receipt(row)?;
             }
+            Record::InterruptedContract { id, command, init } => {
+                let row = self
+                    .queued
+                    .get(id)
+                    .context("missing interrupted contract receipt")?;
+                row.check_contract_purchase()?;
+                anyhow::ensure!(
+                    self.production
+                        && row.command == *command
+                        && row.init == *init
+                        && self.queued.len() == self.interrupted.len() + 1
+                        && !self.interrupted.contains(command),
+                    "conflicting interrupted contract identity"
+                );
+            }
             Record::Submit(order)
             | Record::DerivativeSubmit { order, .. }
             | Record::ProductionPeerSubmit(order) => {
                 self.check_opening_identity(order.client_order_id(), order.request_id())?;
+                anyhow::ensure!(
+                    !self.interrupted.contains(&order.request_id())
+                        && self.recovering_contract != Some(order.request_id()),
+                    "interrupted contract cannot be dispatched"
+                );
+
                 for (id, _, command) in &order.list_tail {
                     self.check_opening_identity(*id, *command)?;
                 }
@@ -896,7 +952,7 @@ impl JournalWriter {
                         .get(&order.client_order_id())
                         .context("missing production derivative receipt")?;
                     anyhow::ensure!(
-                        self.queued.len() == 1
+                        self.queued.len() == self.interrupted.len() + 1
                             && row.listing.is_some()
                             && row.list.is_none()
                             && row.direct.is_some_and(|terms| !terms.reduce_only && terms.position.is_none()),
@@ -1001,6 +1057,10 @@ impl JournalWriter {
                 for member in members {
                     self.track_receipt(member);
                 }
+            }
+            Record::InterruptedContract { command, .. } => {
+                self.interrupted.insert(*command);
+                self.recovering_contract = None;
             }
             Record::Submit(order)
             | Record::DerivativeSubmit { order, .. }
@@ -1394,6 +1454,8 @@ impl OrderJournal {
                 opening_requests: HashSet::new(),
                 submitted: HashSet::new(),
                 requests: HashSet::new(),
+                interrupted: HashSet::new(),
+                recovering_contract: None,
                 queued_commands: HashSet::new(),
                 queued_inits: HashSet::new(),
             })),
@@ -5182,6 +5244,93 @@ impl OrderJournal {
             .verify_cancellation(&entry.order, risk, at)
     }
 
+    // Only the execution factory can recover an admission that never reached
+    // DerivativeSubmit. An offline preview must not consume this evidence.
+    pub(crate) fn prepare_contract_recovery(
+        &self,
+        client: ClientId,
+        trader: TraderId,
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<()> {
+        let receipts = self.undispatched_queue()?;
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        let mut pending = None;
+
+        for row in receipts {
+            row.check_contract_purchase()?;
+            let item = instruments
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == row.instrument)
+                .context("missing interrupted contract listing")?;
+            anyhow::ensure!(
+                row.client == client
+                    && row.trader == trader
+                    && self.production_scope.contains(&row.instrument)
+                    && self
+                        .rest_spot_baseline()
+                        .is_some_and(|opening| opening.contract_postings.is_some())
+                    && row
+                        .direct
+                        .is_some_and(|terms| terms.family == item.manifest.family)
+                    && row.listing.as_deref() == Some(&AdmissionListing::capture(item))
+                    && row.option_multiplier
+                        == item
+                            .manifest
+                            .expected_underlying_units
+                            .filter(|_| item.manifest.family == InstrumentFamily::Option),
+                "interrupted contract owner or listing changed"
+            );
+
+            if !writer.interrupted.contains(&row.command) {
+                anyhow::ensure!(
+                    pending.replace(row.command).is_none(),
+                    "multiple interrupted contract admissions"
+                );
+            }
+        }
+        writer.recovering_contract = pending;
+        Ok(())
+    }
+
+    pub(crate) fn contract_queue_resolved(&self, allow_recovery: bool) -> anyhow::Result<bool> {
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        Ok(writer.queued.values().all(|row| {
+            writer.interrupted.contains(&row.command)
+                || allow_recovery && writer.recovering_contract == Some(row.command)
+        }))
+    }
+
+    pub(crate) fn fence_interrupted_contract(&self) -> anyhow::Result<()> {
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+
+        if let Some(command) = writer.recovering_contract {
+            let row = writer
+                .queued
+                .values()
+                .find(|row| row.command == command)
+                .context("lost interrupted contract receipt")?;
+            let record = Record::InterruptedContract {
+                id: row.id,
+                command,
+                init: row.init,
+            };
+            writer.append(&record)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn production_contract_requests(&self) -> anyhow::Result<Vec<UUID4>> {
         self.require_consistent_executions()?;
         let mut ids = self.requests();
@@ -5189,7 +5338,7 @@ impl OrderJournal {
         anyhow::ensure!(
             ids.iter()
                 .all(|id| self.is_production_contract(*id) && self.entries[id].admission.is_some())
-                && self.undispatched_queue()?.is_empty()
+                && self.contract_queue_resolved(true)?
                 && !self.has_pending_list_members()?,
             "unresolved or mixed production contract scope"
         );
@@ -5813,6 +5962,24 @@ impl OrderJournal {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
             Record::QueuedLimit(_) | Record::ListAdmission { .. } => {
                 self.require_consistent_executions()?;
+            }
+            Record::InterruptedContract { id, .. } => {
+                self.require_consistent_executions()?;
+                let writer = self
+                    .writer
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+                let row = writer
+                    .queued
+                    .get(id)
+                    .context("unknown interrupted contract")?;
+                anyhow::ensure!(
+                    self.production_scope.contains(&row.instrument)
+                        && self
+                            .rest_spot_baseline()
+                            .is_some_and(|opening| opening.contract_postings.is_some()),
+                    "interrupted contract outside production opening"
+                );
             }
             Record::DirectAdmission(receipt) => {
                 self.require_consistent_executions()?;
@@ -6888,6 +7055,7 @@ impl OrderJournal {
             | Record::QueuedIoc(_)
             | Record::QueuedDelivery(_)
             | Record::DirectAdmission(_)
+            | Record::InterruptedContract { .. }
             | Record::ListAdmission { .. } => {}
             Record::ExtendProductionScope { instruments } => {
                 self.production_scope.extend(instruments);
@@ -7611,7 +7779,7 @@ impl OrderJournal {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{enums::TimeInForce, financial::DatedTerms};
+    use nautilus_model::{enums::TimeInForce, financial::DatedTerms, orders::OrderAny};
 
     use super::*;
     use crate::orders::tests::prepared;
@@ -8137,6 +8305,14 @@ mod tests {
             .retain_admission(&cache, client, &cmd, &item)
             .unwrap();
         drop(journal);
+        verify_interrupted_contract(
+            &path,
+            &item,
+            &terms,
+            &native,
+            &order,
+            proof(funding.clone(), at),
+        );
         let before = std::fs::read(&path).unwrap();
         let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
         assert!(journal.admit_submit(order.clone()).is_err());
@@ -8291,6 +8467,115 @@ mod tests {
             .join("\n");
         std::fs::write(&path, without_receipt + "\n").unwrap();
         assert!(OrderJournal::reopen_scoped(&path, "account", anchor).is_err());
+    }
+
+    fn verify_interrupted_contract(
+        source: &Path,
+        item: &VerifiedInstrument,
+        terms: &DatedTerms,
+        native: &OrderAny,
+        order: &PreparedOrder,
+        proof: DerivativeAdmission,
+    ) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{
+            cache::CacheView, clock::VirtualClock, factories::ExecutionClientFactory,
+        };
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::events::OrderEventAny;
+
+        use crate::execution_client::{
+            TBankProductionExecutionConfig, TBankProductionExecutionFactory,
+            TBankReconciliationConfig,
+        };
+
+        let path = source.with_file_name("interrupted.jsonl");
+        std::fs::copy(source, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let client = ClientId::from("TBANK");
+        let id = native.client_order_id();
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "fixture".into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![item.clone()],
+            },
+            instrument: terms.instrument,
+            terms: vec![terms.clone()],
+            max_age_ns: 30_000_000_000,
+            additional_instruments: vec![],
+        };
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut clock = VirtualClock::new();
+        clock.advance_time(native.ts_last(), true);
+        let clock = Rc::new(RefCell::new(clock));
+        let create = |name| {
+            TBankProductionExecutionFactory.create(
+                native.trader_id(),
+                name,
+                &config,
+                CacheView::new(cache.clone()),
+                clock.clone(),
+            )
+        };
+        assert!(create("OTHER").is_err());
+        let adapter = create("TBANK").unwrap();
+        assert!(adapter.retained_undispatched_orders().is_err());
+        drop(adapter);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        cache
+            .borrow_mut()
+            .add_order(native.clone(), None, Some(client), false)
+            .unwrap();
+        let mut fenced = Vec::new();
+
+        for attempt in 0..3 {
+            let adapter = create("TBANK").unwrap();
+            assert_eq!(
+                adapter.retained_undispatched_orders().unwrap(),
+                vec![(id, native.init_id())]
+            );
+
+            if attempt == 0 {
+                // Simulate process loss after the journal fence, before the cache write.
+                drop(adapter);
+                fenced = std::fs::read(&path).unwrap();
+                assert!(fenced.starts_with(&before) && fenced.len() > before.len());
+                continue;
+            }
+            let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+            engine.register_client(adapter).unwrap();
+            engine.recover_retained_order_terminal(client, &[]).unwrap();
+            let recovered = cache.borrow().try_order_owned(&id).unwrap();
+            assert_eq!(recovered.status(), OrderStatus::Denied);
+            let [OrderEventAny::Initialized(_), OrderEventAny::Denied(denied)] =
+                recovered.events_ref()
+            else {
+                panic!("expected exactly one native denial");
+            };
+            assert_eq!(denied.causation_id, Some(native.init_id()));
+            assert_eq!(std::fs::read(&path).unwrap(), fenced);
+        }
+        let open = || OrderJournal::reopen_scoped(&path, "account", Some(terms.instrument));
+        let mut journal = open().unwrap();
+        assert!(journal.requests().is_empty());
+        assert!(!journal.local_contracts().active());
+        assert!(journal.contract_queue_resolved(false).unwrap());
+        assert!(journal.admit_derivative(order.clone(), proof).is_err());
+        drop(journal);
+        assert_eq!(std::fs::read(&path).unwrap(), fenced);
+        std::fs::write(&path, [&fenced[..], &fenced[before.len()..]].concat()).unwrap();
+        assert!(open().is_err());
+        let wrong = String::from_utf8(fenced[before.len()..].to_vec())
+            .unwrap()
+            .replace(&native.init_id().to_string(), &UUID4::new().to_string());
+        std::fs::write(&path, [before.as_slice(), wrong.as_bytes()].concat()).unwrap();
+        assert!(open().is_err());
+        std::fs::write(&path, &fenced).unwrap();
     }
 
     fn verify_contract_factory(

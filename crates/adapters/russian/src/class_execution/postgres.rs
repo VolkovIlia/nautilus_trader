@@ -118,6 +118,16 @@ impl ExecutionClient for ReplayClient {
             pending
         );
 
+        let interrupted = cache.try_order_owned(&ClientOrderId::from("INTERRUPTED"))?;
+        assert_eq!(
+            interrupted.status(),
+            if self.prior == Prior::Initialized {
+                OrderStatus::Initialized
+            } else {
+                OrderStatus::Denied
+            }
+        );
+
         for report in self.status.order_reports().values() {
             let id = report.client_order_id.unwrap();
             let order = cache.order(&id).unwrap();
@@ -178,6 +188,9 @@ impl ExecutionClient for ReplayClient {
         self.adapter
             .supports_deferred_margin_option_fill(instrument)
     }
+    fn retained_undispatched_orders(&self) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
+        self.adapter.retained_undispatched_orders()
+    }
     fn retained_direct_submission(
         &self,
         order: &OrderAny,
@@ -212,6 +225,62 @@ impl ExecutionClient for ReplayClient {
     }
 }
 
+// Each broker cut uses a fresh journal copy. Recreate the same receipt
+// beside the three dispatched contracts in both copies.
+fn interrupted_purchase(
+    config: &TBankProductionExecutionConfig,
+    client: ClientId,
+    first: &OrderAny,
+) -> OrderAny {
+    use nautilus_model::{
+        enums::{OrderType, TimeInForce},
+        orders::OrderTestBuilder,
+        types::{Price, Quantity},
+    };
+
+    use crate::order_journal::OrderJournal;
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(first.trader_id())
+        .strategy_id(first.strategy_id())
+        .client_order_id(ClientOrderId::from("INTERRUPTED"))
+        .instrument_id(config.instrument)
+        .init_id(UUID4::from("e1613166-edfe-4ee2-94f1-0dd787aed161"))
+        .side(OrderSide::Buy)
+        .time_in_force(TimeInForce::Day)
+        .quantity(Quantity::from(10))
+        .price(Price::from("1.25"))
+        .ts_init(first.init_event().ts_init)
+        .build();
+    let command = SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        Some(client),
+        None,
+        UUID4::from("63460a15-b64c-4c12-972c-d5d1e4cfc69c"),
+        order.ts_last(),
+    );
+    let mut cache = Cache::default();
+    cache
+        .add_order(order.clone(), None, Some(client), false)
+        .unwrap();
+    let journal = OrderJournal::reopen_scoped(
+        &config.reconciliation.journal_path,
+        "account",
+        Some(config.instrument),
+    )
+    .unwrap();
+    journal
+        .retain_admission(
+            &cache,
+            client,
+            &command,
+            &config.reconciliation.instruments[0],
+        )
+        .unwrap();
+    order
+}
+
 pub(crate) fn restart(
     path: &Path,
     scope: &ClassScope,
@@ -243,7 +312,7 @@ pub(crate) fn restart(
             .map(|item| item.manifest.mapping.instrument)
             .collect(),
     };
-    let orders: Vec<_> = status
+    let mut orders: Vec<_> = status
         .order_reports()
         .values()
         .map(|row| {
@@ -252,6 +321,8 @@ pub(crate) fn restart(
                 .unwrap()
         })
         .collect();
+    orders.sort_by_key(|order| order.client_order_id());
+    orders.push(interrupted_purchase(&config, status.client_id, &orders[0]));
     let initial = status
         .execution_facts()
         .iter()
@@ -361,12 +432,26 @@ async fn seed_cache(
         writer.add_order(order, Some(client)).unwrap();
     }
     let loaded = writer.load_full_recovery().await.unwrap();
-    assert_eq!(loaded.cache.orders.len(), 3);
+    assert_eq!(loaded.cache.orders.len(), 4);
     assert_eq!(loaded.cache.instruments.len(), 2);
     writer.close().unwrap();
 }
 
 fn check_recovery(cache: &Cache, state: &AccountState, status: &ExecutionMassStatus) {
+    let interrupted = cache
+        .try_order_owned(&ClientOrderId::from("INTERRUPTED"))
+        .unwrap();
+    assert_eq!(interrupted.status(), OrderStatus::Denied);
+    let [
+        OrderEventAny::Initialized(init),
+        OrderEventAny::Denied(denied),
+    ] = interrupted.events_ref()
+    else {
+        panic!("expected exactly one denial after restart");
+    };
+    assert_eq!(denied.causation_id, Some(init.event_id));
+    assert!(interrupted.venue_order_id().is_none());
+    assert!(interrupted.position_id().is_none());
     assert_eq!(
         cache.load_execution_fact_deltas().unwrap().len(),
         status.execution_facts().len()
