@@ -23,6 +23,7 @@ crate-type = ["rlib"]
 default = []
 extension-module = ["python", "pyo3/extension-module"]
 python = [
+  "dep:serde_json",
   "nautilus-analysis/python",
   "nautilus-common/python",
   "nautilus-model/python",
@@ -42,6 +43,7 @@ nautilus-model = { workspace = true }
 
 pyo3 = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 ahash = { workspace = true }
 anyhow = { workspace = true }

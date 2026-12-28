@@ -42,16 +42,17 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, WeakCell, correctness::CorrectnessResult};
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    data::{Bar, MarkPriceUpdate, QuoteTick},
+    data::{Bar, InstrumentClose, MarkPriceUpdate, QuoteTick},
     enums::{
-        InstrumentClass, OmsType, OptionPremiumStyle, OrderType, PositionAdjustmentType,
-        PositionSide, PriceType,
+        InstrumentClass, InstrumentCloseType, OmsType, OptionPremiumStyle, OrderType,
+        PositionAdjustmentType, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     financial::{
-        CashAuthority, CashReason, FinancialAction, FinancialEvent, FinancialProjection,
-        FuturesOrderReservations, PostedOptionCash, PostedVariationMargin, ReportedBondIncome,
-        ReportedBondValuation, ReportedDividendIncome, TermsBook,
+        BondConsideration, CashAuthority, CashReason, FinancialAction, FinancialEvent,
+        FinancialProjection, FuturesOrderReservations, PostedOptionCash, PostedVariationMargin,
+        PublishedBondQuote, QuantityUnit, ReportedBondIncome, ReportedBondValuation,
+        ReportedDividendIncome, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -1973,6 +1974,96 @@ impl Portfolio {
         };
         (bond.ts_init() <= init && init <= now && now.as_u64() - event.as_u64() <= max_age_ns)
             .then_some(price)
+    }
+
+    /// Return the cached end-of-session clean percentage with its original timestamps.
+    /// The age budget applies to exchange time on the portfolio clock.
+    #[must_use]
+    pub fn bond_session_close(
+        &self,
+        instrument_id: &InstrumentId,
+        max_age_ns: u64,
+    ) -> Option<InstrumentClose> {
+        self.bond_session_close_at(
+            instrument_id,
+            max_age_ns,
+            self.clock.borrow().timestamp_ns(),
+        )
+    }
+
+    fn bond_session_close_at(
+        &self,
+        instrument_id: &InstrumentId,
+        max_age_ns: u64,
+        now: UnixNanos,
+    ) -> Option<InstrumentClose> {
+        let cache = self.cache.borrow();
+        let InstrumentAny::Bond(bond) = cache.instrument(instrument_id)? else {
+            return None;
+        };
+        let close = cache.instrument_close(instrument_id)?;
+
+        if max_age_ns == 0
+            || close.instrument_id != *instrument_id
+            || close.close_type != InstrumentCloseType::EndOfSession
+            || close.ts_event.is_zero()
+            || bond
+                .activation_ns()
+                .is_some_and(|start| close.ts_event < start)
+            || bond.maturity_at().is_some_and(|end| now >= end)
+            || bond.ts_init() > close.ts_init
+            || close.ts_event > close.ts_init
+            || close.ts_init > now
+            || now.as_u64() - close.ts_event.as_u64() > max_age_ns
+        {
+            return None;
+        }
+        bond.validate_observation_price(close.close_price).ok()?;
+        Some(*close)
+    }
+
+    /// Value the account's current signed net position at a session close with
+    /// independently published settlement accrual. Includes unsettled trades.
+    /// This indicative calculation does not change marks, PnL or balances.
+    ///
+    /// # Errors
+    /// Returns an error if the position is flat, the price is stale, the
+    /// evidence disagrees, terms change or amounts exceed exact representation.
+    pub fn bond_close_valuation(
+        &self,
+        account_id: &AccountId,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        max_age_ns: u64,
+    ) -> anyhow::Result<BondConsideration> {
+        let id = quote.instrument;
+        let now = self.clock.borrow().timestamp_ns();
+        let close = self
+            .bond_session_close_at(&id, max_age_ns, now)
+            .ok_or_else(|| anyhow::anyhow!("missing or stale bond session close"))?;
+        anyhow::ensure!(
+            close.ts_init <= quote.available_at
+                && quote.trade_at <= now
+                && quote.clean_percent == close.close_price.as_decimal(),
+            "bond quote does not match available session close"
+        );
+        let terms = book.unchanged_terms(id, close.ts_event, now, now.max(quote.settlement_at))?;
+        anyhow::ensure!(terms.id == quote.terms_id, "bond close terms mismatch");
+        let cache = self.cache.borrow();
+        anyhow::ensure!(cache.account(account_id).is_some(), "unknown bond account");
+        let Some(InstrumentAny::Bond(bond)) = cache.instrument(&id) else {
+            anyhow::bail!("missing bond definition");
+        };
+        let quantity = self.net_position_for_account(&id, Some(account_id))?;
+        anyhow::ensure!(!quantity.is_zero(), "no net bond position");
+        let mut value = bond.consideration(book, quote, quantity.abs(), QuantityUnit::Native)?;
+        value.dirty()?;
+
+        if quantity.is_sign_negative() {
+            value.clean.amount_nanos = -value.clean.amount_nanos;
+            value.accrued.amount_nanos = -value.accrued.amount_nanos;
+        }
+        Ok(value)
     }
 
     /// Return the account's clean bond value and accrued interest, in that order.
@@ -7291,7 +7382,169 @@ mod tests {
         assert_eq!(read(PriceType::Last, u64::MAX), None);
     }
 
+    #[rstest]
+    fn bond_close_valuation_checks_account_chronology_and_continuous_terms() {
+        use nautilus_model::{accounts::CashAccount, financial::DatedTerms, instruments::Bond};
+
+        let (bond, fill, book) = reported_bond_with_terms();
+        let id = fill.instrument_id;
+        let account = fill.account_id;
+        let cash = Money::from("2000 RUB");
+        let event = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![AccountBalance::new(cash, Money::zero(fill.currency), cash)],
+            vec![],
+            true,
+            UUID4::new(),
+            10.into(),
+            10.into(),
+            Some(fill.currency),
+        );
+        let position = Position::from_reported_bond_fill(&bond, fill).unwrap();
+        // A node can reload the definition after the session but before receiving
+        // its closing price. Economic terms still have to cover the session itself.
+        let bond = InstrumentAny::Bond(
+            Bond::new(
+                id,
+                Symbol::from("OFZ"),
+                1.into(),
+                864_000_000_000_000.into(),
+                13.into(),
+                14.into(),
+                2,
+                &book,
+            )
+            .unwrap(),
+        );
+        let mut cache = Cache::new(None, None);
+        cache.add_instrument(bond).unwrap();
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(event, false, false)))
+            .unwrap();
+        cache.add_position(&position, OmsType::Netting).unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(cache));
+        let portfolio_clock = Rc::clone(&clock);
+        let portfolio = Portfolio::new(portfolio_clock, Rc::clone(&cache), None);
+        let close = InstrumentClose::new(
+            id,
+            Price::from("99.00"),
+            InstrumentCloseType::EndOfSession,
+            12.into(),
+            15.into(),
+        );
+        let quote = PublishedBondQuote {
+            instrument: id,
+            terms_id: "bond".into(),
+            trade_at: 20.into(),
+            settlement_at: 30.into(),
+            available_at: 18.into(),
+            accrual_source_sha256: "b".repeat(64),
+            clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(198, 2),
+        };
+        let read = |age| portfolio.bond_session_close(&id, age);
+        let value = |book: &TermsBook, quote: &PublishedBondQuote| {
+            portfolio.bond_close_valuation(&account, book, quote, 8)
+        };
+        clock.borrow_mut().set_time(14.into());
+        assert_eq!(read(8), None);
+        cache.borrow_mut().add_instrument_close(close).unwrap();
+        assert_eq!(read(8), None);
+        clock.borrow_mut().set_time(15.into());
+        assert_eq!(read(3), Some(close));
+        assert!(value(&book, &quote).is_err());
+        clock.borrow_mut().set_time(20.into());
+        assert_eq!(read(0), None);
+        assert_eq!(read(7), None);
+        assert_eq!(read(8), Some(close));
+        assert_eq!(portfolio.bond_clean_price(&id, PriceType::Last, 8), None);
+        let result = value(&book, &quote).unwrap();
+        assert_eq!(result.clean.amount_nanos, 2_376_000_000_000);
+        assert_eq!(result.accrued.amount_nanos, 5_940_000_000);
+        assert_eq!(result.dirty().unwrap().amount_nanos, 2_381_940_000_000);
+        assert!(
+            portfolio
+                .bond_close_valuation(&AccountId::from("MOEX-002"), &book, &quote, 8)
+                .is_err()
+        );
+
+        for invalid in [
+            PublishedBondQuote {
+                clean_percent: Decimal::from(98),
+                ..quote.clone()
+            },
+            PublishedBondQuote {
+                available_at: 14.into(),
+                trade_at: 14.into(),
+                ..quote.clone()
+            },
+            PublishedBondQuote {
+                available_at: 14.into(),
+                ..quote.clone()
+            },
+            PublishedBondQuote {
+                available_at: 21.into(),
+                ..quote.clone()
+            },
+        ] {
+            assert!(value(&book, &invalid).is_err());
+        }
+
+        let mut late = book.ordered_versions();
+        late[0].available_at = 13.into();
+        assert!(value(&TermsBook::new(late).unwrap(), &quote).is_err());
+
+        for start in [13_u64, 25, 30] {
+            let mut versions = book.ordered_versions();
+            let temporary = DatedTerms {
+                id: "temporary".into(),
+                effective_from: start.into(),
+                effective_to: Some((start + 1).into()),
+                available_at: 19.into(),
+                supersedes: Some("bond".into()),
+                ..versions[0].clone()
+            };
+            versions.push(temporary);
+            let revised = TermsBook::new(versions).unwrap();
+            assert!(value(&revised, &quote).is_err());
+        }
+
+        for invalid in [
+            InstrumentClose {
+                ts_init: 13.into(),
+                ..close
+            },
+            InstrumentClose {
+                close_type: InstrumentCloseType::ContractExpired,
+                ..close
+            },
+            InstrumentClose {
+                close_price: Price::from("99.0"),
+                ..close
+            },
+            InstrumentClose {
+                ts_event: 16.into(),
+                ..close
+            },
+        ] {
+            cache.borrow_mut().add_instrument_close(invalid).unwrap();
+            assert_eq!(read(8), None);
+        }
+        cache.borrow_mut().add_instrument_close(close).unwrap();
+        clock.borrow_mut().set_time(21.into());
+        assert!(value(&book, &quote).is_err());
+        clock.borrow_mut().set_time(864_000_000_000_000.into());
+        assert_eq!(read(u64::MAX), None);
+    }
+
     fn reported_bond_fixture() -> (InstrumentAny, OrderFilled) {
+        let (bond, fill, _) = reported_bond_with_terms();
+        (bond, fill)
+    }
+
+    fn reported_bond_with_terms() -> (InstrumentAny, OrderFilled, TermsBook) {
         use nautilus_model::{
             financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention},
             instruments::Bond,
@@ -7345,7 +7598,7 @@ mod tests {
             .ts_event(10.into())
             .build();
         let bond = InstrumentAny::Bond(bond);
-        (bond, fill)
+        (bond, fill, book)
     }
 
     #[rstest::rstest]

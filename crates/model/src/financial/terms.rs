@@ -754,6 +754,35 @@ impl TermsBook {
         }
         Ok(result)
     }
+
+    /// Require the publication known at observation to remain in force through
+    /// the inclusive valuation or settlement time, as known at decision time.
+    ///
+    /// # Errors
+    /// Returns an error if times are invalid or coverage changes or lapses.
+    pub fn unchanged_terms(
+        &self,
+        instrument: InstrumentId,
+        observed: UnixNanos,
+        decision: UnixNanos,
+        through: UnixNanos,
+    ) -> anyhow::Result<&DatedTerms> {
+        anyhow::ensure!(
+            observed <= decision && decision <= through,
+            "invalid observation window"
+        );
+        let terms = self.resolve(instrument, observed, observed)?;
+        let end = through
+            .as_u64()
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("invalid valuation time"))?;
+        let visible = self.require_coverage(instrument, observed, end.into(), decision)?;
+        anyhow::ensure!(
+            visible.len() == 1 && visible[0].id == terms.id,
+            "terms changed after observation"
+        );
+        Ok(terms)
+    }
 }
 
 /// Point-in-time clean quotation with independently sourced accrued interest.

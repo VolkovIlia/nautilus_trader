@@ -1354,11 +1354,7 @@ impl TBankInstrumentUniverse {
             );
         }
         let book = self.current_book();
-        let original = book.resolve(id, close.ts_event, close.ts_event)?;
-        anyhow::ensure!(
-            original == book.resolve(id, at, at)?,
-            "bond terms changed since session close"
-        );
+        book.unchanged_terms(id, close.ts_event, at, at)?;
         let (bond, quote) = self.bond_mark(id, snapshot, close.close_price.as_decimal())?;
         anyhow::ensure!(
             bond.activation_ns()

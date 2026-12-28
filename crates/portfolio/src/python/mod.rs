@@ -25,8 +25,10 @@ use nautilus_common::python::config_error_to_pyvalue_err;
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::{
     accounts::AccountAny,
+    data::InstrumentClose,
     enums::PriceType,
     events::PortfolioSnapshot,
+    financial::TermsBook,
     identifiers::{AccountId, InstrumentId, PositionId, Venue},
     python::account::account_any_to_pyobject,
     types::{Currency, Money, Price},
@@ -357,6 +359,46 @@ impl PyPortfolio {
         self.0
             .borrow()
             .bond_clean_price(&instrument_id, price_type, max_age_ns)
+    }
+
+    /// Return a fresh native session close for a bond, or None.
+    #[pyo3(name = "bond_session_close")]
+    fn py_bond_session_close(
+        &self,
+        instrument_id: InstrumentId,
+        max_age_ns: u64,
+    ) -> Option<InstrumentClose> {
+        self.0
+            .borrow()
+            .bond_session_close(&instrument_id, max_age_ns)
+    }
+
+    /// Return currency and signed clean, accrued and dirty values in billionths.
+    /// Use the terms and quote JSON accepted by `Bond.order_requirements`.
+    /// The quantity is the account's current net position, including unsettled trades.
+    #[pyo3(name = "bond_close_valuation_nanos")]
+    fn py_bond_close_valuation_nanos(
+        &self,
+        account_id: AccountId,
+        terms_json: &str,
+        quote_json: &str,
+        max_age_ns: u64,
+    ) -> PyResult<(Currency, i128, i128, i128)> {
+        let book = TermsBook::new(serde_json::from_str(terms_json).map_err(to_pyvalue_err)?)
+            .map_err(to_pyvalue_err)?;
+        let quote = serde_json::from_str(quote_json).map_err(to_pyvalue_err)?;
+        let value = self
+            .0
+            .borrow()
+            .bond_close_valuation(&account_id, &book, &quote, max_age_ns)
+            .map_err(to_pyvalue_err)?;
+        let dirty = value.dirty().map_err(to_pyvalue_err)?;
+        Ok((
+            dirty.currency,
+            value.clean.amount_nanos,
+            value.accrued.amount_nanos,
+            dirty.amount_nanos,
+        ))
     }
 
     /// Return clean bond value and accrued interest, or None without a complete valuation.

@@ -1621,6 +1621,28 @@ an expiry or settlement event invalidates this valuation. Authenticate the
 archived inputs before replay. Future cash settlement still requires its
 own evidence.
 
+Strategies can also read the native close and value the account's current
+net position, including unsettled trades, directly through the portfolio.
+
+```python
+close = self.portfolio.bond_session_close(instrument_id, max_close_age_ns)
+if close is not None:
+    currency, clean, accrued, dirty = self.portfolio.bond_close_valuation_nanos(
+        account_id, terms_json, quote_json, max_close_age_ns
+    )
+```
+
+The JSON inputs follow `Bond.order_requirements`. In Rust pass a `TermsBook`
+and a `PublishedBondQuote` to `Portfolio::bond_close_valuation`. The quote
+identifies the issue and must match its cached clean price. Supply verified
+accrual captured at or after close receipt and available by quote time.
+A node may reload the definition after the session and before receipt of
+the close. The portfolio checks exchange age at query time and requires one continuous
+publication from close through the later of query and settlement. Even a
+temporary revision invalidates the price. A missing account or flat position
+raises an error. The signed amounts are in billionths of settlement currency.
+This indicative value leaves account marks, PnL and buying power unchanged.
+
 On 2026-12-13 the sandbox calendar agreed exactly for 154 of 172
 foreign-nominal bonds from the retained MOEX selection (94/111 USD,
 48/49 CNY, 10/10 EUR, 2/2 CHF) and for the RUB control SU26238RMFS4.

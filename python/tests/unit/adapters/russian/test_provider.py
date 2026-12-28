@@ -5279,6 +5279,52 @@ def _observation_bond() -> Bond:
     return _bond_with_terms()[0]
 
 
+def _capture_bond_valuation(
+    strategy: Strategy,
+    bond: Bond,
+    terms: list[dict],
+    account: AccountId,
+    flat: bool,
+    valuations: list,
+) -> None:
+    now = strategy.clock.timestamp_ns()
+    if now == 104:
+        strategy.cache.add_instrument_close(
+            InstrumentClose(
+                bond.id,
+                Price.from_str("65.00"),
+                InstrumentCloseType.END_OF_SESSION,
+                102,
+                103,
+            ),
+        )
+
+    quote = {
+        "instrument": str(bond.id),
+        "terms_id": terms[0]["id"],
+        "trade_at": now,
+        "settlement_at": now,
+        "available_at": now,
+        "accrual_source_sha256": "c" * 64,
+        "clean_percent": "65.00",
+        "accrued_per_bond": "3",
+    }
+
+    def valuation():
+        return strategy.portfolio.bond_close_valuation_nanos(
+            account,
+            json.dumps(terms),
+            json.dumps(quote),
+            14,
+        )
+
+    if flat:
+        with pytest.raises(ValueError, match="no net bond position"):
+            valuation()
+    else:
+        valuations.append(valuation())
+
+
 @pytest.mark.parametrize("use_node", [False, True])
 def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node: bool) -> None:
     """
@@ -5334,6 +5380,7 @@ def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node
     }
 
     observed = []
+    valuations = []
 
     class BondTrader(Strategy):
         def on_start(self) -> None:
@@ -5348,6 +5395,7 @@ def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node
             assert self.portfolio.is_completely_net_flat(account_id=account) == flat
             assert self.portfolio.net_position(bond.id, account_id=other) == 0
             assert self.portfolio.is_completely_net_flat(account_id=other)
+            _capture_bond_valuation(self, bond, terms, account, flat, valuations)
             observed.append(
                 (
                     self.clock.timestamp_ns(),
@@ -5416,6 +5464,15 @@ def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node
         (112, 0, 0),
         (113, 0, 0),
         (116, 0, 0),
+    ]
+    assert valuations == [
+        (
+            Currency.from_str("RUB"),
+            650_000_000_000 * qty,
+            3_000_000_000 * qty,
+            653_000_000_000 * qty,
+        )
+        for qty in (10, 20, 20, 20, 10)
     ]
     assert report["complete"]
     # One percentage point on 20 bonds at RUB 1,000 par, less RUB 4 in fees.
@@ -5714,6 +5771,7 @@ def test_bond_observation_node_keeps_status_close_and_denies_routeless_order(
             self.subscribe_instrument_close(item.id)
 
         def on_instrument_status(self, event: InstrumentStatus) -> None:
+            assert self.portfolio.bond_session_close(item.id, 100) is None
             observed.append((event, self.clock.timestamp_ns()))
             self.submit_order(
                 self.order_factory.limit(
@@ -5729,6 +5787,8 @@ def test_bond_observation_node_keeps_status_close_and_denies_routeless_order(
             denials.append(event.reason)
 
         def on_instrument_close(self, event: InstrumentClose) -> None:
+            assert self.portfolio.bond_session_close(item.id, 10) == event
+            assert self.portfolio.bond_session_close(item.id, 9) is None
             observed.append(
                 (self.cache.instrument_close(event.instrument_id), self.clock.timestamp_ns()),
             )

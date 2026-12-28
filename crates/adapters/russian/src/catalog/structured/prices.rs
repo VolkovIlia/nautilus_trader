@@ -253,16 +253,7 @@ impl StructuredNotePrice {
         max_age_ns: u64,
     ) -> anyhow::Result<(Decimal, UnixNanos, &'a DatedTerms)> {
         let (price, event) = self.checked(at, max_age_ns)?;
-        let terms = book.resolve(self.instrument_id, event, event)?;
-        let end = at
-            .as_u64()
-            .checked_add(1)
-            .context("invalid note valuation time")?;
-        let visible = book.require_coverage(self.instrument_id, event, end.into(), at)?;
-        anyhow::ensure!(
-            visible.len() == 1 && visible[0].id == terms.id,
-            "structured note terms changed after observation"
-        );
+        let terms = book.unchanged_terms(self.instrument_id, event, at, at)?;
         let money = terms.money;
         anyhow::ensure!(
             money.currency.code.as_str() == self.note.currency
