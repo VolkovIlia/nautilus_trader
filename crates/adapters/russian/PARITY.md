@@ -5802,6 +5802,12 @@ to replace it as unfilled. This check also applies after restart. Refresh
 the broker status and reconcile the executions before retrying. An
 instrument filter can still select an unaffected listing.
 
+The execution client also checks live order status responses against
+private progress before publishing them. This applies to individual
+requests and paired sandbox reads. A cancellation probe can still check
+whether the remaining order is active while its reported fill count lags.
+The probe cannot publish a fill or confirm a cancellation on its own.
+
 The default query covers local orders.
 To include executed orders from the verified opening, use the original
 instrument definitions and request the opening explicitly.

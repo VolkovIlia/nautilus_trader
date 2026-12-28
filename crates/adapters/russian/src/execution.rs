@@ -4832,12 +4832,29 @@ impl SandboxOrderClient {
             self.journal.validate_cancel_observation(&obs)?;
             obs
         } else {
-            self.record_order_state(request_id, raw, at)?
+            // A cancellation probe checks only whether the order is still
+            // active. A lagging fill count must not suppress cancellation.
+            self.retain_order_state(request_id, raw, at)?
         };
         Ok(!observation.status.is_terminal())
     }
 
     pub(crate) fn record_order_state(
+        &mut self,
+        request_id: UUID4,
+        raw: serde_json::Value,
+        at: UnixNanos,
+    ) -> anyhow::Result<BrokerOrderObservation> {
+        let obs = self.retain_order_state(request_id, raw, at)?;
+        let order = self
+            .journal
+            .order(request_id)
+            .context("unknown original request")?;
+        self.journal.verify_private_progress(order, &obs)?;
+        Ok(obs)
+    }
+
+    fn retain_order_state(
         &mut self,
         request_id: UUID4,
         raw: serde_json::Value,
@@ -5635,6 +5652,69 @@ pub(crate) mod tests {
                 .validate_cancel_identity(command, rows[1].0)
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    fn private_trade_blocks_lagging_recovery_but_allows_cancel_probe(
+        #[values(false, true)] production: bool,
+    ) {
+        use serde_json::json;
+
+        use crate::{
+            orders::tests::prepared,
+            private_stream::{PrivateTrade, PrivateTradeBatch},
+            recovery::tests::{reopen_working, working_journal},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("day.jsonl");
+        let order = prepared();
+        let id = order.request_id();
+        let raw = json!({
+            "orderId":"venue", "orderRequestId":id.to_string(), "instrumentUid":order.uid(),
+            "direction":"ORDER_DIRECTION_BUY", "orderType":"ORDER_TYPE_LIMIT",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+            "lotsRequested":"2", "lotsExecuted":"0",
+            "initialSecurityPrice":{"currency":"rub","units":"100","nano":250_000_000},
+            "orderDate":"1970-01-01T00:00:00.000000013Z"
+        });
+        working_journal(&path, production)
+            .admit_submit(order.clone())
+            .unwrap();
+        let mut owner = reopen_working(&path, production, StrategyId::from("S-001"), 1);
+        owner
+            .record_order_state(id, raw.clone(), 14.into())
+            .unwrap();
+        owner
+            .journal
+            .observe_private(PrivateTradeBatch {
+                session: UUID4::new(),
+                ordinal: 1,
+                stream_id: "trades".into(),
+                account: order.account().into(),
+                venue_order_id: "venue".into(),
+                instrument_uid: order.uid().into(),
+                side: order.side(),
+                created_at: 15.into(),
+                received_at: 16.into(),
+                trades: vec![PrivateTrade {
+                    trade_id: "first".into(),
+                    quantity: 10,
+                    quote_nanos: 100_250_000_000,
+                    execution_at: 15.into(),
+                }],
+            })
+            .unwrap();
+        drop(owner);
+
+        let mut owner = reopen_working(&path, production, StrategyId::from("S-001"), 1);
+        let error = owner
+            .record_order_state(id, raw.clone(), 17.into())
+            .unwrap_err();
+        assert!(error.to_string().contains("lags private trades"));
+        assert!(owner.check_cancel_state(id, raw, 18.into()).unwrap());
+        assert_eq!(owner.journal.pending(), vec![id]);
+        assert_eq!(owner.journal.private_trades_for(id).unwrap().len(), 1);
     }
 
     #[rstest::rstest]

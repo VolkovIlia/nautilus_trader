@@ -3583,7 +3583,7 @@ impl OrderJournal {
 
     // REST may legitimately lag either private stream. Keep its observation
     // for reconciliation, but never treat it as current execution evidence.
-    fn verify_private_progress(
+    pub(crate) fn verify_private_progress(
         &self,
         order: &PreparedOrder,
         obs: &BrokerOrderObservation,
