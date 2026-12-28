@@ -4245,12 +4245,22 @@ sessions. A failed session stops and requires explicit release and repair.
 Use the standard strategy subscription `subscribe_instrument_status` with
 the T-Bank data client. Initial and periodic snapshots use
 [GetTradingStatuses](https://developer.tbank.ru/invest/api/market-data-service-get-trading-statuses)
-for groups of 2 to 16 active instruments. The client discards an invalid
-batch in full and checks each UID separately with `GetTradingStatus`,
-which also handles single subscriptions.
+for groups of 2 to 16 active instruments. If the broker omits a UID, the
+client publishes verified statuses first and requests only the omitted
+statuses individually. A malformed response, foreign UID or duplicate
+invalidates the entire group. The client then checks every UID separately
+with `GetTradingStatus`, which also handles single subscriptions.
 One call with distinct new instruments shares an acknowledged
 [status stream](src/subscriptions/snapshot.rs) per group of up to 16. The client
 requires the complete set of requested UIDs before accepting stream events.
+If a status subscription fails and some instruments have no status even
+after individual reads, the client tries a new stream for the remaining
+instruments. That stream requires its own complete acknowledgement. Only
+its members report a connected socket. Periodic REST checks still include
+all active subscriptions. The client also retries the full group every
+30 seconds while an active subscription is excluded. It continues reading
+the smaller stream during the replacement handshake. A successful stream
+subscription does not require the REST status to recover first.
 Each instrument has its own clock and change detection. Unsubscribing one
 member fences its callbacks immediately. Reconnecting any remaining member
 reopens the group and excludes released instruments. Live frames continue

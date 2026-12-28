@@ -421,6 +421,10 @@ impl Observation {
 }
 
 impl Observer {
+    pub(super) fn status_unavailable(&self) -> bool {
+        self.previous.as_deref() == Some("STATUS_UNAVAILABLE")
+    }
+
     pub(super) fn apply(
         &mut self,
         instrument: InstrumentId,

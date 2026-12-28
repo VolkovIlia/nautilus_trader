@@ -11,6 +11,7 @@ mod definitions;
 mod initial_quote;
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fmt::Display,
     sync::{Arc, Mutex},
@@ -1119,6 +1120,28 @@ impl SnapshotMember {
             .is_ok_and(|s| s.state != Readiness::Released)
     }
 
+    fn status_unavailable(&self) -> bool {
+        self.observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status_unavailable()
+    }
+
+    async fn refresh(
+        &self,
+        client: &TBankClient,
+        mapping: &MarketMapping,
+        kind: Kind,
+        cancel: &CancellationToken,
+        sender: &EventSender<DataEvent>,
+    ) -> bool {
+        if !self.active() {
+            return true;
+        }
+        let event = Observation::snapshot(client, mapping, kind).await;
+        self.publish(mapping.instrument, event, cancel, sender)
+    }
+
     fn publish(
         &self,
         id: InstrumentId,
@@ -1142,6 +1165,27 @@ impl SnapshotMember {
     }
 }
 
+// Publish verified rows before waiting on a missing status. A price or
+// close without a value is already a complete observation for that UID.
+fn publish_snapshot_group<'a>(
+    routes: impl Iterator<Item = (&'a SnapshotMember, &'a MarketMapping)>,
+    events: Vec<Option<Observation>>,
+    kind: Kind,
+    cancel: &CancellationToken,
+    sender: &EventSender<DataEvent>,
+) -> Option<Vec<(&'a SnapshotMember, &'a MarketMapping)>> {
+    let mut missing = Vec::new();
+
+    for ((member, mapping), event) in routes.zip(events) {
+        if kind == Kind::Status && event.is_none() {
+            missing.push((member, mapping));
+        } else if !member.publish(mapping.instrument, event, cancel, sender) {
+            return None;
+        }
+    }
+    Some(missing)
+}
+
 async fn refresh_snapshots(
     client: &TBankClient,
     mappings: &[MarketMapping],
@@ -1160,15 +1204,20 @@ async fn refresh_snapshots(
 
         if active.len() > 1 {
             let batch = match kind {
-                Kind::Status => client.trading_statuses(&active).await.map(|statuses| {
-                    statuses
-                        .into_iter()
-                        .map(|status| {
-                            let at = status.observed_at;
-                            Some(Observation::Status(status.source_status, at, at))
-                        })
-                        .collect::<Vec<_>>()
-                }),
+                Kind::Status => client
+                    .trading_status_snapshot(&active)
+                    .await
+                    .map(|statuses| {
+                        statuses
+                            .into_iter()
+                            .map(|row| {
+                                row.map(|status| {
+                                    let at = status.observed_at;
+                                    Observation::Status(status.source_status, at, at)
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    }),
                 Kind::Index => client.last_price_snapshot(&active).await.map(|prices| {
                     prices
                         .into_iter()
@@ -1185,14 +1234,25 @@ async fn refresh_snapshots(
 
             match batch {
                 Ok(events) => {
-                    return routes.into_iter().zip(active).zip(events).all(
-                        |((member, mapping), event)| {
-                            member.publish(mapping.instrument, event, cancel, sender)
-                        },
-                    );
+                    let Some(missing) = publish_snapshot_group(
+                        routes.into_iter().zip(&active),
+                        events,
+                        kind,
+                        cancel,
+                        sender,
+                    ) else {
+                        return false;
+                    };
+
+                    for (member, mapping) in missing {
+                        if !member.refresh(client, mapping, kind, cancel, sender).await {
+                            return false;
+                        }
+                    }
+                    return true;
                 }
                 Err(e) => {
-                    // Never publish a partial group. Read each UID independently
+                    // Discard an invalid group. Read each UID independently
                     // so one unavailable instrument cannot mask the rest.
                     log::warn!(
                         "T-Bank {kind:?} batch failed, refreshing individual instruments: {e:#}"
@@ -1203,14 +1263,35 @@ async fn refresh_snapshots(
     }
 
     for (mapping, member) in mappings.iter().zip(members) {
-        if member.active() {
-            let event = Observation::snapshot(client, mapping, kind).await;
-            if !member.publish(mapping.instrument, event, cancel, sender) {
-                return false;
-            }
+        if !member.refresh(client, mapping, kind, cancel, sender).await {
+            return false;
         }
     }
     true
+}
+
+// A failed handshake never authorizes a subset of its routes. Open a
+// separate stream for the remaining members and require a fresh full ACK.
+fn status_retry_routes(members: &[SnapshotMember], kind: Kind) -> Option<Vec<usize>> {
+    if kind != Kind::Status || !members.iter().any(SnapshotMember::status_unavailable) {
+        return None;
+    }
+    let routes: Vec<_> = members
+        .iter()
+        .enumerate()
+        .filter(|(_, member)| member.active() && !member.status_unavailable())
+        .map(|(index, _)| index)
+        .collect();
+    (!routes.is_empty()).then_some(routes)
+}
+
+fn rejoin_status_group(members: &[SnapshotMember], routes: &[usize], periodic: bool) -> bool {
+    routes.len() < members.len()
+        && members.iter().enumerate().any(|(index, member)| {
+            !routes.contains(&index)
+                && member.active()
+                && (periodic || !member.status_unavailable())
+        })
 }
 
 async fn run_snapshot(
@@ -1230,12 +1311,15 @@ async fn run_snapshot(
         .collect();
     let observe = async {
         let retry = Duration::from_secs(30);
+        let mut replacement = None;
 
         loop {
             // Remove released routes only between streams so in-flight frames
             // still resolve against the exact set acknowledged by the broker.
             for index in (0..members.len()).rev() {
                 if !members[index].active() {
+                    // A pending handshake covered the old membership.
+                    replacement = None;
                     members.remove(index);
                     mappings.remove(index);
                 }
@@ -1244,36 +1328,53 @@ async fn run_snapshot(
             if members.is_empty() {
                 return;
             }
-            let published =
-                refresh_snapshots(&client, &mappings, &members, kind, &cancel, &sender).await;
-
-            if !published {
-                return;
-            }
-            // The broker exposes session closes only through GetClosePrices.
-            if kind == Kind::Close {
-                tokio::time::sleep(retry).await;
-                continue;
-            }
-            let mut stream = match client.snapshot_stream(&mappings, kind).await {
-                Ok(stream) => stream,
+            let connected = if let Some(stream) = replacement.take() {
+                Ok(stream)
+            } else {
+                if !refresh_snapshots(&client, &mappings, &members, kind, &cancel, &sender).await {
+                    return;
+                }
+                // The broker exposes session closes only through GetClosePrices.
+                if kind == Kind::Close {
+                    tokio::time::sleep(retry).await;
+                    continue;
+                }
+                client.snapshot_stream(&mappings, kind).await
+            };
+            let (mut stream, routes, selected) = match connected {
+                Ok(stream) => (
+                    stream,
+                    (0..members.len()).collect::<Vec<_>>(),
+                    Cow::Borrowed(mappings.as_slice()),
+                ),
                 Err(e) => {
                     log::warn!(
                         "T-Bank {kind:?} subscription failed for {} instruments: {e:#}",
                         mappings.len()
                     );
-                    tokio::time::sleep(retry).await;
-                    continue;
+                    let Some(routes) = status_retry_routes(&members, kind) else {
+                        tokio::time::sleep(retry).await;
+                        continue;
+                    };
+                    let selected: Vec<_> = routes.iter().map(|&i| mappings[i].clone()).collect();
+                    match client.snapshot_stream(&selected, kind).await {
+                        Ok(stream) => (stream, routes, Cow::Owned(selected)),
+                        Err(e) => {
+                            log::warn!("T-Bank status subscription retry failed: {e:#}");
+                            tokio::time::sleep(retry).await;
+                            continue;
+                        }
+                    }
                 }
             };
             let reconnect = CancellationToken::new();
-            let sessions: Vec<_> = members
+            let sessions: Vec<_> = routes
                 .iter()
-                .filter_map(|m| Session::join(&m.publication, reconnect.clone()))
+                .filter_map(|&i| Session::join(&members[i].publication, reconnect.clone()))
                 .collect();
 
             if sessions.is_empty() {
-                return;
+                continue;
             }
             // Keep reading the acknowledged stream during REST reconciliation.
             // Neither a slow member nor a refresh tick may drop a pending frame.
@@ -1281,22 +1382,44 @@ async fn run_snapshot(
                 let reconcile = async {
                     let mut refresh = tokio::time::interval(retry);
                     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut periodic = false;
+
                     loop {
                         refresh.tick().await;
 
                         if !refresh_snapshots(&client, &mappings, &members, kind, &cancel, &sender)
                             .await
                         {
-                            break;
+                            return None;
                         }
+
+                        // A UID can recover on gRPC before REST. Keep consuming
+                        // the current stream until a full replacement is verified.
+                        if rejoin_status_group(&members, &routes, periodic) {
+                            if members.iter().any(|member| !member.active()) {
+                                // Rebuild the selection without released routes.
+                                reconnect.cancel();
+                                return None;
+                            }
+
+                            match client.snapshot_stream(&mappings, kind).await {
+                                Ok(stream) => return Some(stream),
+                                Err(e) => {
+                                    log::warn!("T-Bank status group still unavailable: {e:#}");
+                                }
+                            }
+                        }
+                        periodic = true;
                     }
                 };
                 let receive = async {
                     loop {
-                        let (index, observation) = match stream.next(&mappings).await {
+                        let (slot, observation) = match stream.next(&selected).await {
                             Ok(update) => update,
                             Err(e) => break Some(e),
                         };
+
+                        let index = routes[slot];
 
                         if !members[index].publish(
                             mappings[index].instrument,
@@ -1311,7 +1434,13 @@ async fn run_snapshot(
                 tokio::select! {
                     biased;
                     () = reconnect.cancelled() => continue,
-                    () = reconcile => return,
+                    next = reconcile => {
+                        if next.is_none() && !reconnect.is_cancelled() {
+                            return;
+                        }
+                        replacement = next;
+                        continue;
+                    },
                     result = receive => result,
                 }
             };
@@ -1320,7 +1449,7 @@ async fn run_snapshot(
             };
             log::warn!(
                 "T-Bank {kind:?} stream interrupted for {} instruments: {error:#}",
-                mappings.len()
+                selected.len()
             );
             drop(stream);
             let requested = reconnect.is_cancelled();
@@ -1783,6 +1912,108 @@ mod tests {
         streams.unsubscribe_snapshot(mappings[1].instrument, Kind::Close);
         assert!(cancel.is_cancelled());
         assert!(streams.snapshots.is_empty());
+    }
+
+    #[rstest::rstest]
+    fn status_group_publishes_verified_members_before_recovering_only_omissions() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let cancel = CancellationToken::new();
+        let mappings = (0..4)
+            .map(|i| MarketMapping {
+                instrument: InstrumentId::from(format!("D{i}-DFA.TBANK_DFA").as_str()),
+                uid: format!("uid-{i}"),
+                lot_size: 1,
+                price_precision: 2,
+                size_precision: 0,
+            })
+            .collect::<Vec<_>>();
+        let members = mappings
+            .iter()
+            .map(|_| SnapshotMember {
+                publication: Arc::new(Mutex::new(Publication::new(SocketStateSink::new(|_| {})))),
+                observer: Mutex::default(),
+            })
+            .collect::<Vec<_>>();
+        let open = |at: u64| {
+            Some(Observation::Status(
+                "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
+                at.into(),
+                at.into(),
+            ))
+        };
+        let refresh = |at| {
+            publish_snapshot_group(
+                members.iter().zip(&mappings),
+                vec![None, open(at), None, open(at)],
+                Kind::Status,
+                &cancel,
+                &sender,
+            )
+            .unwrap()
+        };
+        let missing = refresh(10);
+        assert_eq!(missing.len(), 2);
+        assert_eq!(missing[0].1.instrument, mappings[0].instrument);
+        assert_eq!(missing[1].1.instrument, mappings[2].instrument);
+
+        for index in [1, 3] {
+            let DataEvent::Data(Data::InstrumentStatus(status)) =
+                rx.try_recv().unwrap().dispatch(std::convert::identity)
+            else {
+                panic!("expected instrument status");
+            };
+            assert_eq!(status.instrument_id, mappings[index].instrument);
+            assert_eq!(status.ts_init, UnixNanos::from(10));
+            assert_eq!(status.is_trading, Some(true));
+        }
+        assert!(rx.try_recv().is_err());
+        let (member, mapping) = missing[0];
+        assert!(member.publish(
+            mapping.instrument,
+            Some(Observation::Status(
+                "STATUS_UNAVAILABLE".into(),
+                11.into(),
+                11.into()
+            )),
+            &cancel,
+            &sender
+        ));
+        let DataEvent::Data(Data::InstrumentStatus(unavailable)) =
+            rx.try_recv().unwrap().dispatch(std::convert::identity)
+        else {
+            panic!("expected unavailable status");
+        };
+        assert_eq!(unavailable.instrument_id, mapping.instrument);
+        assert_eq!(unavailable.is_trading, None);
+        let routes = status_retry_routes(&members, Kind::Status).unwrap();
+        assert_eq!(routes, [1, 2, 3]);
+        assert!(!rejoin_status_group(&members, &routes, false));
+        assert!(rejoin_status_group(&members, &routes, true));
+        assert!(status_retry_routes(&members, Kind::Index).is_none());
+        assert_eq!(refresh(20).len(), 2);
+        assert!(member.publish(mapping.instrument, open(9), &cancel, &sender));
+        assert!(rx.try_recv().is_err());
+        assert!(member.publish(mapping.instrument, open(21), &cancel, &sender));
+        assert!(rx.try_recv().is_ok());
+        assert!(rejoin_status_group(&members, &routes, false));
+        assert!(status_retry_routes(&members, Kind::Status).is_none());
+        member.publication.lock().unwrap().state = Readiness::Released;
+        assert!(!rejoin_status_group(&members, &routes, false));
+        assert!(!rejoin_status_group(&members, &routes, true));
+
+        for kind in [Kind::Index, Kind::Close] {
+            let retries = publish_snapshot_group(
+                members.iter().zip(&mappings),
+                vec![None, None, None, None],
+                kind,
+                &cancel,
+                &sender,
+            )
+            .unwrap();
+            assert!(retries.is_empty());
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
