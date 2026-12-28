@@ -5827,31 +5827,38 @@ impl OrderJournal {
             self.verify_settled_contracts(history, &held.units)?;
             return admission.verify_production_opening(order, history, None, multiplier);
         }
+
+        if self.entries.is_empty() {
+            return admission.verify_production_opening(order, opening, None, multiplier);
+        }
+
+        // A NEW observation can outlive a cancel intent or a private
+        // execution. Neither is authority for another purchase.
+        let requests = self.ordered_contracts()?;
+        self.verify_working_limits(&requests)?;
         let mut previous = None;
 
-        for entry in self.entries.values() {
+        for id in requests {
+            let entry = &self.entries[&id];
             let peer = entry
                 .admission
                 .as_deref()
-                .context("mixed delivery and contract orders")?;
+                .context("missing working contract admission")?;
             admission.verify_day_peer(peer, order.instrument())?;
             anyhow::ensure!(
-                entry
-                    .latest
-                    .as_ref()
-                    .is_some_and(|obs| obs.status == crate::orders::BrokerOrderStatus::New
-                        && obs.lots_executed == 0)
-                    && entry.order.direct_submission().map(|event| event.trader_id)
-                        == order.direct_submission().map(|event| event.trader_id)
-                    && (entry.order.instrument() != order.instrument()
-                        || entry.order.uid() == order.uid()
-                            && entry.order.family() == order.family()),
-                "expected acknowledged unfilled DAY purchases for one trader"
+                entry.order.direct_submission().map(|event| event.trader_id)
+                    == order.direct_submission().map(|event| event.trader_id),
+                "expected DAY purchases for one trader"
             );
 
-            if entry.sequence.checked_add(1) == Some(self.entries.len()) {
-                previous = Some(peer);
+            if entry.order.instrument() == order.instrument() {
+                self.verify_cash_peer(&entry.order, order)?;
+                anyhow::ensure!(
+                    entry.order.family() == order.family(),
+                    "working contract family changed"
+                );
             }
+            previous = Some(peer);
         }
         admission.verify_production_opening(order, opening, previous, multiplier)
     }
@@ -8831,6 +8838,32 @@ mod tests {
 
             if index > 0 {
                 let before = std::fs::read(&path).unwrap();
+                // A cancellation acknowledgement is not a terminal order
+                // observation. Reopen the journal between intent and admission.
+                for target in journal.pending() {
+                    let copy = dir.path().join("pending-cancel.jsonl");
+                    std::fs::copy(&path, &copy).unwrap();
+                    let cancel = UUID4::new();
+                    let mut peer = OrderJournal::reopen_scoped(&copy, "account", anchor).unwrap();
+                    peer.admit_cancel(cancel, target, now).unwrap();
+
+                    for acknowledged in [false, true] {
+                        if acknowledged {
+                            peer.acknowledge_cancel(cancel, now).unwrap();
+                        }
+                        drop(peer);
+                        peer = OrderJournal::reopen_scoped(&copy, "account", anchor).unwrap();
+                        let retained = std::fs::read(&copy).unwrap();
+                        let err = peer
+                            .admit_derivative(order.clone(), proof(&risk, funding.clone()))
+                            .unwrap_err();
+                        assert!(
+                            err.to_string()
+                                .contains("working orders must be independent unfilled DAY limits")
+                        );
+                        assert_eq!(std::fs::read(&copy).unwrap(), retained);
+                    }
+                }
                 let mut other = risk.clone();
                 other.max_batch_debit_rub_nanos += 1;
                 assert!(

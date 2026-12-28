@@ -5797,6 +5797,10 @@ For concurrent local DAY purchases, the production factory and
 scope covers the contracts. Each new purchase requires an acknowledged
 group, a common account, trader, strategy and funding policy, and a flat
 opening. Repeated purchases share the position limit for their contract.
+A retained cancel request blocks further purchases against that group,
+including after restart. A cancel acknowledgement alone cannot release
+the reserve. Recovery must confirm the terminal state and reconcile
+the wallet before a subsequent cycle.
 The difference between consecutive cumulative funding decisions gives
 each individual reserve and fee. Cancellation releases only that order's
 reserve. Both active lists must agree with the individual broker states,
