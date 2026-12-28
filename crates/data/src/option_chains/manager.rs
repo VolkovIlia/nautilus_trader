@@ -595,6 +595,13 @@ impl OptionChainManager {
             return;
         }
 
+        if let Some((source, _)) = &self.trade_reference
+            && !source.accepts_quote(quote, self.clock.borrow().timestamp_ns())
+        {
+            self.aggregator.invalidate_quote(quote.instrument_id);
+            return;
+        }
+
         self.aggregator.update_quote(quote);
         self.maybe_bootstrap();
 
@@ -862,7 +869,15 @@ impl OptionChainManager {
         self.maybe_rebalance(rebalance_time);
 
         let series_id = self.aggregator.series_id();
-        let slice = self.aggregator.snapshot(ts_init);
+        let mut slice = self.aggregator.snapshot(ts_init);
+
+        if let Some((source, _)) = &self.trade_reference {
+            // A timer or a different leg can publish after a buffered quote ages out.
+            for legs in [&mut slice.calls, &mut slice.puts] {
+                legs.retain(|_, data| source.accepts_quote(&data.quote, ts_init));
+            }
+        }
+
         if slice.is_empty() {
             log::debug!("OptionChainSlice empty for {series_id}, skipping publish");
             return;

@@ -5108,9 +5108,11 @@ class _OptionTradeReplay(Strategy):
         (False, 1000, 15_000),
     ],
 )
+@pytest.mark.parametrize("bad_updates", [False, True])
 def test_option_chain_trade_replay(
     tmp_path: Path,
     runner: str,
+    bad_updates: bool,
     incomplete: bool,
     interval: int | None,
     sampling: int | None,
@@ -5122,6 +5124,7 @@ def test_option_chain_trade_replay(
         _premium_option_listing()
         | {
             "uid": f"option-{strike}",
+            "minPriceIncrement": {"nano": 50_000_000 if bad_updates else 10_000_000},
             "ticker": f"PUT{strike}",
             "positionUid": f"position-{strike}",
             "basicAssetPositionUid": SHARE["positionUid"],
@@ -5195,13 +5198,7 @@ def test_option_chain_trade_replay(
         )
         for at, price in observations
     ]
-    size = Quantity.from_int(1)
-    quotes = [
-        QuoteTick(leg.id, Price.from_str("1.00"), Price.from_str("1.01"), size, size, ts, ts)
-        for at in quote_times
-        for offset, leg in enumerate((low, high))
-        for ts in [at * second + offset]
-    ]
+    quotes = _option_replay_quotes(low.id, high.id, quote_times, bad_updates)
     fee = MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0))
     rub = Currency.from_str("RUB")
 
@@ -5292,7 +5289,34 @@ def test_option_chain_trade_replay(
     if interval is None:
         assert strategy.seen == ([] if incomplete else expected)
     else:
-        _assert_timed_option_changes(strategy.seen, low.id, high.id, sampling)
+        _assert_timed_option_changes(strategy.seen, low.id, high.id, sampling, bad_updates)
+
+
+def _option_replay_quotes(
+    low_id: InstrumentId,
+    high_id: InstrumentId,
+    quote_times: tuple[int, ...],
+    bad_updates: bool,
+) -> list[QuoteTick]:
+    second = 1_000_000_000
+    size = Quantity.from_int(1)
+    ask_price = Price.from_str("1.05" if bad_updates else "1.01")
+    quotes = [
+        QuoteTick(leg, Price.from_str("1.00"), ask_price, size, size, ts, ts)
+        for at in quote_times
+        for offset, leg in enumerate((low_id, high_id))
+        for ts in [at * second + offset]
+    ]
+
+    if bad_updates:
+        # A bad update invalidates the previously buffered leg even on a timer.
+        for at, bid, ask in [(4, "1.03", "1.05"), (5, "1.10", "1.05"), (6, "1.00", "1.07")]:
+            ts = at * second
+            quotes.append(
+                QuoteTick(low_id, Price.from_str(bid), Price.from_str(ask), size, size, ts, ts),
+            )
+        quotes.sort(key=lambda tick: tick.ts_init)
+    return quotes
 
 
 def _assert_timed_option_changes(
@@ -5300,12 +5324,15 @@ def _assert_timed_option_changes(
     low: InstrumentId,
     high: InstrumentId,
     sampling: int | None,
+    bad_updates: bool,
 ) -> None:
     second = 1_000_000_000
     changes = []
 
     for at, strike, instrument in seen:
         assert 3 * second <= at < 60 * second
+        if bad_updates:
+            assert not 5 * second <= at < 10 * second
         assert not 39 * second <= at < (50 if sampling is None else 47) * second
 
         if sampling is not None and 10 * second <= at < 17 * second:

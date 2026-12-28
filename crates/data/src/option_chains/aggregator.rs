@@ -344,6 +344,24 @@ impl OptionChainAggregator {
             .copied()
     }
 
+    /// Discard an unusable leg without removing its subscription or another
+    /// listing at the same strike.
+    pub(super) fn invalidate_quote(&mut self, id: InstrumentId) {
+        if let Some((strike, kind)) = self.instruments.get(&id) {
+            let buffer = match kind {
+                OptionKind::Call => &mut self.call_buffer,
+                OptionKind::Put => &mut self.put_buffer,
+            };
+
+            if buffer
+                .get(strike)
+                .is_some_and(|data| data.quote.instrument_id == id)
+            {
+                buffer.remove(strike);
+            }
+        }
+    }
+
     /// Handles an incoming quote tick by updating the accumulator buffers.
     pub fn update_quote(&mut self, quote: &QuoteTick) {
         if self.is_expired(quote.ts_event) {

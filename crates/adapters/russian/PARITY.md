@@ -217,6 +217,11 @@ interval takes a `NonZeroU32`. The snapshot interval remains independent.
 The selected reference must satisfy the exchange tick grid, the intersection
 of contract windows and a 30-second age limit. A pending observation cannot
 extend the lifetime of the selected reference. Slices pause if it expires.
+For mapped series each option quote must also be no more than 30 seconds
+old at publication. Both sides need positive size and positive prices on
+the contract's tick grid, with the ask at or above the bid. An invalid update
+removes that leg from the buffer until a valid quote arrives. Other eligible
+legs remain visible. A new underlying trade cannot refresh an old premium.
 Sampling reproduces the cadence, with differences possible due to network
 latency, missing trades and the time of the initial observation. These settings
 do not alter archived contracts or enable live polling.

@@ -18,10 +18,13 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
-use nautilus_common::{cache::Cache, greeks::check_option_trade_source};
+use nautilus_common::{
+    cache::Cache,
+    greeks::{check_option_trade_source, valid_option_trade_quote},
+};
 use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_model::{
-    data::TradeTick,
+    data::{QuoteTick, TradeTick},
     identifiers::{InstrumentId, OptionSeriesId},
     instruments::{Instrument, InstrumentAny},
     types::Price,
@@ -31,6 +34,7 @@ use nautilus_model::{
 pub(crate) struct TradeReference {
     pub(super) instrument_id: InstrumentId,
     tick: Price,
+    leg_ticks: HashMap<InstrumentId, Price>,
     start: UnixNanos,
     end: UnixNanos,
     last: Option<UnixNanos>,
@@ -65,6 +69,7 @@ impl TradeReference {
             .unwrap_or(series.expiration_ns)
             .min(series.expiration_ns);
 
+        let mut leg_ticks = HashMap::with_capacity(legs.len());
         for id in legs {
             let &(source, until) = sources
                 .get(&id)
@@ -74,6 +79,7 @@ impl TradeReference {
             };
             anyhow::ensure!(source == instrument_id, "inconsistent option trade source");
             check_option_trade_source(leg, asset)?;
+            leg_ticks.insert(id, leg.price_increment);
             start = start.max(leg.activation_ns);
             end = end.min(UnixNanos::from(until));
         }
@@ -81,11 +87,23 @@ impl TradeReference {
         Ok(Some(Self {
             instrument_id,
             tick,
+            leg_ticks,
             start,
             end,
             last: None,
             pending: None,
         }))
+    }
+
+    pub(super) fn accepts_quote(&self, quote: &QuoteTick, now: UnixNanos) -> bool {
+        quote.ts_event >= self.start
+            && quote.ts_event <= quote.ts_init
+            && quote.ts_init <= now
+            && self.fresh(quote.ts_event, now)
+            && self
+                .leg_ticks
+                .get(&quote.instrument_id)
+                .is_some_and(|&tick| valid_option_trade_quote(quote, tick))
     }
 
     pub(super) fn observe(&mut self, trade: &TradeTick, now: UnixNanos) -> bool {
@@ -105,6 +123,7 @@ impl TradeReference {
                 trade.ts_event < event || trade.ts_init < received
             })
             || !self.fresh(trade.ts_event, now)
+            || !trade.size.is_positive()
             || !trade.price.is_positive()
             || trade.price.raw() % self.tick.raw() != 0
         {
@@ -145,11 +164,80 @@ mod tests {
     use super::*;
 
     #[rstest]
+    fn replay_checks_each_leg_at_receipt_and_again_at_publication() {
+        let id = InstrumentId::from("PUT270-SPBOPT.MOEX");
+        let source = TradeReference {
+            instrument_id: InstrumentId::from("SBER-TQBR.MOEX"),
+            tick: Price::from("0.01"),
+            leg_ticks: HashMap::from([(id, Price::from("0.05"))]),
+            start: 10.into(),
+            end: 60_000_000_000_u64.into(),
+            last: None,
+            pending: None,
+        };
+        let quote = QuoteTick::new(
+            id,
+            Price::from("1.00"),
+            Price::from("1.05"),
+            Quantity::from(1),
+            Quantity::from(1),
+            10.into(),
+            12.into(),
+        );
+        assert!(!source.accepts_quote(&quote, 11.into()));
+        assert!(source.accepts_quote(&quote, 12.into()));
+        assert!(source.accepts_quote(&quote, 30_000_000_010_u64.into()));
+        assert!(!source.accepts_quote(&quote, 30_000_000_011_u64.into()));
+
+        for invalid in [
+            QuoteTick {
+                ts_event: 9.into(),
+                ..quote
+            },
+            QuoteTick {
+                ts_event: 13.into(),
+                ..quote
+            },
+            QuoteTick {
+                instrument_id: source.instrument_id,
+                ..quote
+            },
+            QuoteTick {
+                bid_size: Quantity::from(0),
+                ..quote
+            },
+            QuoteTick {
+                ask_size: Quantity::from(0),
+                ..quote
+            },
+            QuoteTick {
+                bid_price: Price::from("0.00"),
+                ..quote
+            },
+            QuoteTick {
+                bid_price: Price::from("1.03"),
+                ..quote
+            },
+            QuoteTick {
+                ask_price: Price::from("1.07"),
+                ..quote
+            },
+            QuoteTick {
+                ask_price: Price::from("0.95"),
+                ..quote
+            },
+        ] {
+            assert!(!source.accepts_quote(&invalid, 20.into()));
+        }
+    }
+
+    #[rstest]
     fn pending_trade_cannot_extend_the_last_sample_or_be_used_before_receipt() {
         let id = InstrumentId::from("SBER-TQBR.MOEX");
         let mut source = TradeReference {
             instrument_id: id,
             tick: Price::from("0.01"),
+            leg_ticks: HashMap::new(),
             start: 1.into(),
             end: 100_000_000_000_u64.into(),
             last: Some(1.into()),
@@ -186,6 +274,7 @@ mod tests {
         let mut reference = TradeReference {
             instrument_id: id,
             tick: Price::from("0.01"),
+            leg_ticks: HashMap::new(),
             start: 10.into(),
             end: 60_000_000_000_u64.into(),
             last: None,

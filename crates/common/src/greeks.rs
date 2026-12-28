@@ -25,9 +25,13 @@ use nautilus_core::{
     datetime::{NANOSECONDS_IN_DAY, NANOSECONDS_IN_SECOND, SECONDS_IN_DAY},
 };
 use nautilus_model::{
-    data::greeks::{
-        GreeksData, OPTION_PRICING_YEAR, OptionGreekValues, OptionValuationError, PortfolioGreeks,
-        black_scholes_greeks_checked, check_option_inputs, imply_vol_and_greeks_checked,
+    data::{
+        QuoteTick,
+        greeks::{
+            GreeksData, OPTION_PRICING_YEAR, OptionGreekValues, OptionValuationError,
+            PortfolioGreeks, black_scholes_greeks_checked, check_option_inputs,
+            imply_vol_and_greeks_checked,
+        },
     },
     enums::{AssetClass, InstrumentClass, OptionKind, PositionSide, PriceType},
     identifiers::{InstrumentId, StrategyId, Venue},
@@ -71,6 +75,18 @@ pub fn check_option_trade_source(
         "inconsistent option trade source"
     );
     Ok(())
+}
+
+/// Checks the two-sided premium used for a trade-referenced option valuation.
+#[must_use]
+pub fn valid_option_trade_quote(quote: &QuoteTick, tick: Price) -> bool {
+    tick.is_positive()
+        && quote.bid_size.is_positive()
+        && quote.ask_size.is_positive()
+        && quote.bid_price.is_positive()
+        && quote.ask_price >= quote.bid_price
+        && quote.bid_price.raw() % tick.raw() == 0
+        && quote.ask_price.raw() % tick.raw() == 0
 }
 
 const DEFAULT_INTEREST_RATE: f64 = 0.0425;
@@ -621,16 +637,9 @@ impl GreeksCalculator {
             "invalid or stale underlying trade for {source}"
         );
         let quote = cache.quote(&leg.id()).context("missing option quote")?;
-        let tick = leg.price_increment;
         anyhow::ensure!(
             fresh(quote.ts_event, quote.ts_init)
-                && tick.is_positive()
-                && quote.bid_size.is_positive()
-                && quote.ask_size.is_positive()
-                && quote.bid_price.is_positive()
-                && quote.ask_price >= quote.bid_price
-                && quote.bid_price.raw() % tick.raw() == 0
-                && quote.ask_price.raw() % tick.raw() == 0,
+                && valid_option_trade_quote(quote, leg.price_increment),
             "invalid or stale option quote for {}",
             leg.id()
         );
