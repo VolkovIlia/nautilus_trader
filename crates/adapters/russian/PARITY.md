@@ -163,13 +163,13 @@ Rust `TBankInstrumentUniverse::derivative_underlying_id(id)` and Python
 `basicAssetPositionUid` to a unique selected listing. Missing position
 links, self-references and ambiguous boards fail even if a ticker matches.
 
-For a dynamic equity option chain select the underlying equity alongside
-the options. Use the ordinary Strategy subscription with a derived series
+For a dynamic option chain select the underlying equity, currency pair or
+deliverable metal alongside the options. Use the ordinary Strategy subscription with a derived series
 ID, for example `OptionSeriesId("MOEX", "SBER", "RUB", expiry_ns)` and
 `StrikeRange.atm_relative(1, 1)`. The online T-Bank client bootstraps the
 initial strike selection with an exchange last price for the verified
 underlying. The ticker, strike currency and series must match. Prices must
-be positive, on the equity grid, within the option trading lifetime and
+be positive, on the underlying grid, within the trading window of every selected leg and
 at most 30 seconds old. A smaller configured book age limit also applies.
 This supplies an initial reference only. The adapter does not publish
 option Greeks or provide continuous ATM updates from this snapshot.
@@ -177,7 +177,11 @@ The manager subscribes to quotes and trading status for selected strikes.
 Delta selection requires a Greeks feed and is unavailable. If a valid
 reference cannot be obtained, unsubscribe the series before retrying or
 switching to fixed strikes. Select one listing per underlying position,
-for example SBER on TQBR. A slice requires a two-sided quote from the feed.
+for example SBER on TQBR or CNYRUB_TOM on CETS. A slice requires a
+two-sided quote from the feed. Currency and metal references require a
+price per single deliverable unit. The option contract size and spot lot
+do not scale that price. A multi-unit nominal requires separate evidence
+of the strike convention and is rejected.
 
 A change to the captured final trading time, futures delivery type or underlying
 position UID requires a reviewed reference. Existing snapshots without these

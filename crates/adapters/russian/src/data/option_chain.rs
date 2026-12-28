@@ -1,7 +1,11 @@
-//! Bootstrap dynamic equity option strikes with a verified exchange last price.
+//! Bootstrap dynamic option strikes with a verified exchange last price.
 
 use nautilus_core::UnixNanos;
-use nautilus_model::{enums::AssetClass, instruments::InstrumentAny, types::Price};
+use nautilus_model::{
+    enums::AssetClass,
+    instruments::{Instrument, InstrumentAny},
+    types::{Price, Quantity},
+};
 
 use super::*;
 use crate::{market::MarketLastPrice, provider::DerivativeTradingWindow};
@@ -28,32 +32,68 @@ impl ChainReference {
                 && series.venue == id.venue
                 && series.underlying == option.underlying
                 && series.expiration_ns == option.expiration_ns
-                && series.settlement_currency == option.settlement_currency.code
-                && option.asset_class == AssetClass::Equity,
-            "T-Bank equity option series mismatch"
+                && series.settlement_currency == option.settlement_currency.code,
+            "T-Bank option series mismatch"
         );
         let underlying = universe.derivative_underlying_id(id)?;
-        let Some(InstrumentAny::Equity(equity)) = store.find(&underlying) else {
-            anyhow::bail!("missing T-Bank underlying equity definition");
-        };
+        let asset = store
+            .find(&underlying)
+            .context("missing T-Bank underlying definition")?;
+
+        match (option.asset_class, asset) {
+            (AssetClass::Equity, InstrumentAny::Equity(_)) => {}
+            (AssetClass::FX, InstrumentAny::CurrencyPair(_) | InstrumentAny::Commodity(_)) => {
+                // A contract multiplier scales its premium, never the displayed strike.
+                anyhow::ensure!(
+                    asset.cash_asset_currency()?.is_some()
+                        && asset.multiplier() == Quantity::from(1),
+                    "option reference requires a unit deliverable quote"
+                );
+            }
+            _ => anyhow::bail!("option underlying asset class mismatch"),
+        }
         anyhow::ensure!(
-            equity.raw_symbol.as_str() == series.underlying.as_str()
-                && equity.currency == option.strike_currency
-                && option
-                    .underlying_instrument_id
-                    .is_none_or(|value| value == underlying),
-            "option underlying or strike currency mismatch"
+            asset.raw_symbol().as_str() == series.underlying.as_str(),
+            "option underlying symbol mismatch"
         );
-        let mapping = universe
-            .mapping(underlying)
-            .context("unmapped equity")?
-            .clone();
-        let window = universe
+        let mut window = universe
             .derivative_trading_window(id)?
             .context("missing option trading window")?;
+        // DataEngine requests one representative but activates every matching leg.
+        for instrument in store.get_all().values() {
+            let InstrumentAny::OptionContract(leg) = instrument else {
+                continue;
+            };
+
+            if leg.id.venue != series.venue
+                || leg.underlying != series.underlying
+                || leg.expiration_ns != series.expiration_ns
+                || leg.settlement_currency.code != series.settlement_currency
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                leg.asset_class == option.asset_class
+                    && leg.strike_currency == asset.quote_currency()
+                    && leg
+                        .underlying_instrument_id
+                        .is_none_or(|value| value == underlying)
+                    && universe.derivative_underlying_id(leg.id)? == underlying,
+                "option underlying or strike currency mismatch"
+            );
+            let bounds = universe
+                .derivative_trading_window(leg.id)?
+                .context("missing option trading window")?;
+            window.first_trade = window.first_trade.max(bounds.first_trade);
+            window.last_trade = window.last_trade.min(bounds.last_trade);
+        }
+        let mapping = universe
+            .mapping(underlying)
+            .context("unmapped underlying")?
+            .clone();
         Ok(Self {
             mapping,
-            tick: equity.price_increment,
+            tick: asset.price_increment(),
             window,
         })
     }
@@ -155,16 +195,14 @@ impl RussianHistoryDataClient {
 #[cfg(test)]
 mod tests {
     use nautilus_core::UUID4;
-    use nautilus_model::identifiers::OptionSeriesId;
+    use nautilus_model::{identifiers::OptionSeriesId, types::Currency};
     use serde_json::json;
 
     use super::*;
     use crate::provider::{InstrumentFamily, tests::listing};
 
-    #[rstest::rstest]
-    fn chain_reference_requires_selected_equity_and_matching_series() {
-        let share = listing();
-        let option = json!({
+    fn option_listing() -> serde_json::Value {
+        json!({
             "uid":"option", "positionUid":"option-position", "ticker":"OPT",
             "classCode":"SPBOPT", "currency":"rub", "exchange":"MOEX",
             "realExchange":"REAL_EXCHANGE_MOEX", "lot":1, "apiTradeAvailableFlag":true,
@@ -177,7 +215,13 @@ mod tests {
             "firstTradeDate":"1970-01-01T00:00:00.000000001Z",
             "lastTradeDate":"1970-01-01T00:00:00.000000900Z",
             "expirationDate":"1970-01-01T00:00:00.000001Z"
-        });
+        })
+    }
+
+    #[rstest::rstest]
+    fn chain_reference_requires_selected_equity_and_matching_series() {
+        let share = listing();
+        let option = option_listing();
         let rows = [
             (InstrumentFamily::Share, share),
             (InstrumentFamily::Option, option),
@@ -214,6 +258,90 @@ mod tests {
         assert!(ChainReference::resolve(&universe, &store, &request).is_err());
         request.series_id = original;
         request.series_id.underlying = "GAZP".into();
+        assert!(ChainReference::resolve(&universe, &store, &request).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("cny", "1", true)]
+    #[case("xau", "1", true)]
+    #[case("xag", "1", true)]
+    #[case("kzt", "100", false)]
+    fn chain_reference_compares_deliverable_unit_prices(
+        #[case] code: &str,
+        #[case] units: &str,
+        #[case] supported: bool,
+    ) {
+        let asset = json!({
+            "uid":"uid", "positionUid":"position", "ticker":"ASSET_TOM",
+            "classCode":"CETS", "realExchange":"REAL_EXCHANGE_MOEX", "exchange":"FX",
+            "currency":"rub", "lot":1000, "isoCurrencyName":code,
+            "nominal":{"currency":code,"units":units}, "minPriceIncrement":{"nano":2_500_000}
+        });
+        let mut put = option_listing();
+        put["assetType"] = json!("TYPE_CURRENCY");
+        put["basicAsset"] = json!("ASSET_TOM");
+        let mut call = put.clone();
+        call["direction"] = json!("OPTION_DIRECTION_CALL");
+        call["uid"] = json!("call");
+        call["positionUid"] = json!("call-position");
+        call["ticker"] = json!("CALL");
+        call["lastTradeDate"] = json!("1970-01-01T00:00:00.000000800Z");
+        let rows = [
+            (InstrumentFamily::Currency, asset),
+            (InstrumentFamily::Option, put),
+            (InstrumentFamily::Option, call),
+        ];
+        let universe = TBankInstrumentUniverse::from_listings(&rows, 100.into()).unwrap();
+        let mut store = InstrumentStore::new();
+
+        for (_, row) in rows {
+            let key = universe.id_by_uid(row["uid"].as_str().unwrap()).unwrap();
+            store.add(
+                universe
+                    .load_reference(key, json!({"instrument":row}), 101.into())
+                    .unwrap(),
+            );
+        }
+        let id = universe.id_by_uid("option").unwrap();
+        let request = RequestOptionChainReferencePrice::new(
+            OptionSeriesId::new_derived(id.venue, "ASSET_TOM".into(), "RUB".into(), 1000.into()),
+            id,
+            None,
+            UUID4::new(),
+            100.into(),
+            None,
+        );
+        let result = ChainReference::resolve(&universe, &store, &request);
+
+        if !supported {
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("unit deliverable quote")
+            );
+            return;
+        }
+        let reference = result.unwrap();
+        let last = MarketLastPrice {
+            instrument: universe.id_by_uid("uid").unwrap(),
+            price: Price::from("12.0025"),
+            ts_event: 120.into(),
+            ts_init: 125.into(),
+        };
+        assert_eq!(reference.price(last, 799.into(), None).unwrap(), last.price);
+        assert!(reference.price(last, 800.into(), None).is_err());
+        let other = universe.id_by_uid("call").unwrap();
+        let Some(InstrumentAny::OptionContract(mut leg)) = store.find(&other).cloned() else {
+            panic!("expected an option");
+        };
+        leg.underlying_instrument_id = Some(InstrumentId::from("OTHER-CETS.MOEX"));
+        store.add(InstrumentAny::OptionContract(leg.clone()));
+        assert!(ChainReference::resolve(&universe, &store, &request).is_err());
+        leg.underlying_instrument_id = None;
+        leg.strike_currency = Currency::USD();
+        store.add(InstrumentAny::OptionContract(leg));
         assert!(ChainReference::resolve(&universe, &store, &request).is_err());
     }
 
