@@ -476,6 +476,23 @@ interval works without a broker connection.
 
 ### T-Bank account inventory
 
+Use `client.open_accounts().await?` on `TBankClient` in Rust or
+`await client.open_accounts()` on `TBankHistoryClient` in Python to
+discover open accounts in the configured environment. The result preserves
+broker order. Rust returns `(AccountId, AccountAccess)` pairs. Each Python
+`TBankAccountAccess` exposes the broker ID,
+environment-specific Nautilus account ID, full or read-only access, opening
+time when reported and the request window in nanoseconds. Choose an account
+by its explicit broker ID. Discovery never selects an account, opens an
+order journal or authorizes trading. Broker access and the strategy's
+production risk profile are separate checks.
+
+```python
+accounts = await client.open_accounts()
+selected = next(row for row in accounts if row.broker_account == configured_id)
+provider = await client.moex_account_instruments(selected.broker_account, instruments)
+```
+
 Both environments require explicit lists in live position, portfolio, order,
 stop and withdrawal responses, including empty lists. Positions must report
 the limit loading flag. Optional portfolio valuations cannot replace

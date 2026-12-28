@@ -201,7 +201,6 @@ impl WireMoney {
 }
 #[derive(Deserialize)]
 struct Accounts {
-    #[serde(default)]
     accounts: Vec<WireAccount>,
 }
 #[derive(Deserialize)]
@@ -451,14 +450,20 @@ fn cash(rows: Vec<WireMoney>, blocked: bool) -> anyhow::Result<Vec<ExactMoney>> 
     Ok(result)
 }
 
-pub(crate) fn access(
-    account: &str,
+fn access(account: &str, value: Value, window: ObservationWindow) -> anyhow::Result<AccountAccess> {
+    account_rows(value, window, Some(account))?
+        .pop()
+        .context("configured broker account absent")
+}
+
+fn account_rows(
     value: Value,
     window: ObservationWindow,
-) -> anyhow::Result<AccountAccess> {
+    selected: Option<&str>,
+) -> anyhow::Result<Vec<AccountAccess>> {
     let response: Accounts = serde_json::from_value(value)?;
     let mut seen = HashSet::new();
-    let mut result = None;
+    let mut result = Vec::new();
 
     for row in response.accounts {
         anyhow::ensure!(
@@ -466,26 +471,53 @@ pub(crate) fn access(
             "duplicate or missing account identity"
         );
 
-        if row.id == account {
-            anyhow::ensure!(row.status == "ACCOUNT_STATUS_OPEN", "account is not open");
-            let full_access = match row.access_level.as_str() {
-                "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS" => true,
-                "ACCOUNT_ACCESS_LEVEL_READ_ONLY" => false,
-                _ => anyhow::bail!("account access unavailable"),
-            };
-            let opened_at = row
-                .opened_date
-                .map(nautilus_core::datetime::try_datetime_to_unix_nanos)
-                .transpose()?;
-            result = Some(AccountAccess {
-                account: account.to_owned(),
-                full_access,
-                opened_at,
-                window,
-            });
+        if let Some(account) = selected {
+            if row.id != account {
+                continue;
+            }
+        } else if row.status != "ACCOUNT_STATUS_OPEN" {
+            continue;
         }
+        anyhow::ensure!(row.status == "ACCOUNT_STATUS_OPEN", "account is not open");
+        let full_access = match row.access_level.as_str() {
+            "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS" => true,
+            "ACCOUNT_ACCESS_LEVEL_READ_ONLY" => false,
+            _ => anyhow::bail!("account access unavailable"),
+        };
+        let opened_at = row
+            .opened_date
+            .map(nautilus_core::datetime::try_datetime_to_unix_nanos)
+            .transpose()?;
+        result.push(AccountAccess {
+            account: row.id,
+            full_access,
+            opened_at,
+            window,
+        });
     }
-    result.context("configured broker account absent")
+    Ok(result)
+}
+
+fn open_account_rows(
+    value: Value,
+    window: ObservationWindow,
+    environment: crate::tbank::Environment,
+) -> anyhow::Result<Vec<(AccountId, AccountAccess)>> {
+    anyhow::ensure!(
+        window.started_at <= window.received_at,
+        "account observation clock regressed"
+    );
+    account_rows(value, window, None)?
+        .into_iter()
+        .map(|row| {
+            anyhow::ensure!(
+                row.opened_at
+                    .is_none_or(|opened| opened <= window.received_at),
+                "account opening is later than the observation"
+            );
+            Ok((environment.account_id(&row.account)?, row))
+        })
+        .collect()
 }
 
 fn family_name(family: InstrumentFamily) -> &'static str {
@@ -1809,8 +1841,24 @@ struct RawInventory {
 }
 
 impl TBankClient {
+    /// Return each open account's native ID and reported access in broker order.
+    /// No account is selected and no execution policy is granted.
+    ///
+    /// # Errors
+    /// Returns an error if the request fails or the account identities, access
+    /// levels or observation times are invalid.
+    pub async fn open_accounts(&self) -> anyhow::Result<Vec<(AccountId, AccountAccess)>> {
+        let (raw, window) = self.read_accounts().await?;
+        open_account_rows(raw, window, self.environment())
+    }
+
     pub(crate) async fn account_access(&self, account: &str) -> anyhow::Result<AccountAccess> {
         segment(account)?;
+        let (raw, window) = self.read_accounts().await?;
+        access(account, raw, window)
+    }
+
+    async fn read_accounts(&self) -> anyhow::Result<(Value, ObservationWindow)> {
         let started_at = now();
         let raw = match self.environment() {
             crate::tbank::Environment::Sandbox => {
@@ -1826,14 +1874,13 @@ impl TBankClient {
                 .await?
             }
         };
-        access(
-            account,
+        Ok((
             raw,
             ObservationWindow {
                 started_at,
                 received_at: now(),
             },
-        )
+        ))
     }
 
     pub(crate) async fn account_withdrawal(
@@ -2193,6 +2240,72 @@ mod tests {
             started_at: a.into(),
             received_at: b.into(),
         }
+    }
+
+    #[rstest::rstest]
+    fn open_accounts_preserve_broker_order_and_configured_access() {
+        let stamp = window(1, 3);
+        let full = json!({
+            "id": "first",
+            "status": "ACCOUNT_STATUS_OPEN",
+            "accessLevel": "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS",
+            "openedDate": "1970-01-01T00:00:00.000000001Z"
+        });
+        let read = json!({
+            "id": "second",
+            "status": "ACCOUNT_STATUS_OPEN",
+            "accessLevel": "ACCOUNT_ACCESS_LEVEL_READ_ONLY"
+        });
+        let closed = json!({
+            "id": "old",
+            "status": "ACCOUNT_STATUS_CLOSED",
+            "accessLevel": "ACCOUNT_ACCESS_LEVEL_NO_ACCESS"
+        });
+        let response = json!({"accounts":[read,closed,full]});
+        let rows = account_rows(response.clone(), stamp, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].account, "second");
+        assert!(!rows[0].full_access);
+        assert_eq!(rows[0].opened_at, None);
+        assert_eq!(rows[1], access("first", response.clone(), stamp).unwrap());
+        assert_eq!(rows[1].opened_at, Some(1.into()));
+        assert!(rows[1].full_access);
+        assert_eq!(rows[1].window, stamp);
+        assert!(access("old", response.clone(), stamp).is_err());
+        assert!(access("missing", response, stamp).is_err());
+        assert!(
+            account_rows(json!({"accounts":[]}), stamp, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(account_rows(json!({}), stamp, None).is_err());
+        assert!(account_rows(json!({"accounts":[read,full,read]}), stamp, None).is_err());
+        let unsupported =
+            json!({"id":"other","status":"ACCOUNT_STATUS_OPEN","accessLevel":"unknown"});
+        let raw = json!({"accounts":[full,unsupported]});
+        assert!(account_rows(raw.clone(), stamp, None).is_err());
+        assert_eq!(access("first", raw, stamp).unwrap(), rows[1]);
+    }
+
+    #[rstest::rstest]
+    fn open_accounts_scope_native_ids_and_reject_invalid_observations() {
+        use crate::tbank::Environment::{Production, Sandbox};
+        let response = |id: &str| {
+            json!({"accounts": [{
+                "id": id, "status": "ACCOUNT_STATUS_OPEN",
+                "accessLevel": "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS",
+                "openedDate": "1970-01-01T00:00:00.000000003Z"
+            }]})
+        };
+        let rows = |env| open_account_rows(response("test"), window(2, 3), env).unwrap();
+        let sandbox = rows(Sandbox);
+        let production = rows(Production);
+        assert_eq!(sandbox[0].0, AccountId::from("TBANK_SANDBOX-test"));
+        assert_eq!(production[0].0, AccountId::from("TBANK_PRODUCTION-test"));
+        assert_eq!(sandbox[0].1, production[0].1);
+        assert!(open_account_rows(response("test"), window(4, 3), Production).is_err());
+        assert!(open_account_rows(response("test"), window(1, 2), Sandbox).is_err());
+        assert!(open_account_rows(response("bad/id"), window(2, 3), Sandbox).is_err());
     }
 
     #[rstest::rstest]

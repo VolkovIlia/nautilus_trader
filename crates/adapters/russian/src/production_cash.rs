@@ -899,23 +899,11 @@ impl TBankClient {
     }
 
     async fn production_account_access(&self, account: &str) -> anyhow::Result<AccountAccess> {
-        segment(account)?;
-        let started_at = now();
-        let raw_access = self
-            .post(
-                "UsersService",
-                "GetAccounts",
-                json!({"status": "ACCOUNT_STATUS_OPEN"}),
-            )
-            .await?;
-        accounts::access(
-            account,
-            raw_access,
-            ObservationWindow {
-                started_at,
-                received_at: now(),
-            },
-        )
+        anyhow::ensure!(
+            self.environment() == Environment::Production,
+            "production account access requires a production client"
+        );
+        self.account_access(account).await
     }
 
     async fn production_cash_observation(

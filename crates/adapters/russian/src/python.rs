@@ -1765,6 +1765,50 @@ impl PyTBankOrderPreview {
     }
 }
 
+/// Open account reported by the selected broker environment.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankAccountAccess",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankAccountAccess {
+    inner: crate::accounts::AccountAccess,
+    account_id: AccountId,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankAccountAccess {
+    #[getter]
+    fn account_id(&self) -> AccountId {
+        self.account_id
+    }
+
+    #[getter]
+    fn broker_account(&self) -> &str {
+        &self.inner.account
+    }
+
+    #[getter]
+    fn full_access(&self) -> bool {
+        self.inner.full_access
+    }
+
+    #[getter]
+    fn opened_at_ns(&self) -> Option<u64> {
+        self.inner.opened_at.map(|stamp| stamp.as_u64())
+    }
+
+    #[getter]
+    fn window_ns(&self) -> (u64, u64) {
+        (
+            self.inner.window.started_at.as_u64(),
+            self.inner.window.received_at.as_u64(),
+        )
+    }
+}
+
 /// Read-only T-Bank history client with explicit sandbox or production endpoint.
 #[derive(Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -1792,6 +1836,19 @@ impl PyTBankHistoryClient {
 
     fn __repr__(&self) -> &'static str {
         "TBankHistoryClient"
+    }
+
+    /// List open accounts without selecting one or enabling execution.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankAccountAccess]]", imports = ("typing",)))]
+    fn open_accounts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let accounts = client.open_accounts().await.map_err(to_pyruntime_err)?;
+            Ok(accounts
+                .into_iter()
+                .map(|(account_id, inner)| PyTBankAccountAccess { inner, account_id })
+                .collect::<Vec<_>>())
+        })
     }
 
     /// Return a client using paced ticker and board lookups for explicit MOEX selections.
@@ -8084,6 +8141,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankCashOrderPrice>()?;
     m.add_class::<PyTBankOptionOrderPremium>()?;
     m.add_class::<PyTBankOrderPreview>()?;
+    m.add_class::<PyTBankAccountAccess>()?;
     m.add_class::<PyTBankHistoryClient>()?;
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;

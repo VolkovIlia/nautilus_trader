@@ -25,6 +25,7 @@ __all__ = [
     "RussianBarCoverage",
     "RussianBarMapping",
     "RussianTradingCalendar",
+    "TBankAccountAccess",
     "TBankBondCouponPosting",
     "TBankBrokerReportCoverage",
     "TBankCandleHistory",
@@ -275,6 +276,19 @@ class RussianTradingCalendar:
     ) -> RussianBarCoverage: ...
 
 @typing.final
+class TBankAccountAccess:
+    @property
+    def account_id(self) -> model.AccountId: ...
+    @property
+    def broker_account(self) -> str: ...
+    @property
+    def full_access(self) -> bool: ...
+    @property
+    def opened_at_ns(self) -> int | None: ...
+    @property
+    def window_ns(self) -> tuple[int, int]: ...
+
+@typing.final
 class TBankBondCouponPosting:
     @property
     def operation_id(self) -> str: ...
@@ -503,6 +517,7 @@ class TBankHistoryClient:
     def __new__(
         cls, environment: str, token: str, timeout_secs: int = 30
     ) -> TBankHistoryClient: ...
+    def open_accounts(self) -> typing.Awaitable[list[TBankAccountAccess]]: ...
     def with_direct_lookups(self) -> TBankHistoryClient: ...
     def structured_note_prices(
         self, notes: typing.Sequence[TBankStructuredNote], source: str
