@@ -1,5 +1,7 @@
 //! Production accounts can be observed without inventing historical derivative fills.
 
+use std::collections::hash_map::Entry;
+
 use nautilus_common::messages::execution::{GenerateOrderStatusReport, GenerateOrderStatusReports};
 use nautilus_model::enums::OrderStatus;
 
@@ -16,6 +18,34 @@ pub(super) struct PurchaseReserve {
     requests: HashSet<String>,
     total: i128,
     futures: i128,
+}
+
+// Keep each pass on its own side of the wallet observation. Overlap
+// only two paced status reads and retain each response's receipt time.
+async fn read_contract_states<F>(
+    requests: &[UUID4],
+    read: impl Fn(UUID4) -> F,
+) -> anyhow::Result<HashMap<UUID4, (Value, UnixNanos)>>
+where
+    F: Future<Output = anyhow::Result<(Value, UnixNanos)>>,
+{
+    let mut seen = HashSet::with_capacity(requests.len());
+    anyhow::ensure!(
+        requests.iter().all(|id| seen.insert(*id)),
+        "duplicate contract state request"
+    );
+    let mut states = HashMap::with_capacity(requests.len());
+    let (pairs, remainder) = requests.as_chunks::<2>();
+    for &[first, second] in pairs {
+        let (left, right) = tokio::try_join!(read(first), read(second))?;
+        states.insert(first, left);
+        states.insert(second, right);
+    }
+
+    if let [last] = remainder {
+        states.insert(*last, read(*last).await?);
+    }
+    Ok(states)
 }
 
 fn verify_contract_group(
@@ -429,6 +459,24 @@ impl ReconciledSpotHistory {
 }
 
 impl ClassCut {
+    // Include the inventory and order reads that bracket the wallet. A
+    // fresh wallet alone cannot authorize retention of an expired group.
+    fn include_contract_reads(
+        &mut self,
+        start: UnixNanos,
+        end: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<()> {
+        self.require_fresh(end, max_age_ns)?;
+        anyhow::ensure!(
+            start <= self.started_at && end.as_u64() - start.as_u64() <= max_age_ns,
+            "invalid or stale contract reconciliation window"
+        );
+        self.started_at = start;
+        self.at = end;
+        Ok(())
+    }
+
     pub(crate) fn verify_day_refresh(
         &self,
         later: &Self,
@@ -1131,7 +1179,7 @@ impl ClassScope {
         let requests = owner.journal().production_contract_requests()?;
         if requests.len() > 1 {
             return self
-                .contract_group_cut(client, owner, account, &requests, None)
+                .contract_group_cut(client, owner, account, &requests, clock(), None)
                 .await;
         }
         let id = owner.journal().production_contract_request()?;
@@ -1206,11 +1254,9 @@ impl ClassScope {
         let before = client
             .account_observation(journal.account(), self.instruments())
             .await?;
-        let mut cut = self
-            .contract_group_cut(client, owner, account, requests, Some(&before))
+        let cut = self
+            .contract_group_cut(client, owner, account, requests, start, Some(&before))
             .await?;
-        cut.started_at = start;
-        cut.require_fresh(clock(), self.max_age_ns)?;
         cut.settled_contract_fills()
     }
 
@@ -1222,9 +1268,9 @@ impl ClassScope {
         owner: &mut SandboxOrderClient,
         account: AccountId,
         requests: &[UUID4],
+        start: UnixNanos,
         quiet_inventory: Option<&AccountObservation>,
     ) -> anyhow::Result<ClassCut> {
-        let start = clock();
         let active =
             crate::reconciliation::active_derivative_orders(client, owner.journal(), &self.book)
                 .await?;
@@ -1257,17 +1303,18 @@ impl ClassScope {
             .values()
             .map(|order| order.request_id.as_str())
             .collect();
-        let mut unfilled = HashMap::new();
-
-        for &id in requests {
-            if !executed.contains(id.as_str()) {
-                unfilled.insert(id, owner.read_contract_state(id).await?);
-            }
-        }
+        let unexecuted: Vec<_> = requests
+            .iter()
+            .copied()
+            .filter(|id| !executed.contains(id.as_str()))
+            .collect();
+        let unfilled =
+            read_contract_states(&unexecuted, |id| owner.read_contract_state(id)).await?;
         let progress = journal.contract_group_progress(&history, &active, unfilled)?;
         let mut reserve = PurchaseReserve::default();
         let mut previous = None;
         let mut margins = HashMap::new();
+        let mut listings = HashMap::new();
 
         for row in &progress {
             let state = &row.observation;
@@ -1280,19 +1327,24 @@ impl ClassScope {
             );
 
             if !state.status.is_terminal() {
-                let item = item.refreshed(client, &self.book).await?;
+                // Repeated contracts share one verified reference in this
+                // cut only. Each remaining order still gets its own price.
+                let item = match listings.entry(order.instrument()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(item.refreshed(client, &self.book).await?),
+                };
                 let at = clock();
                 item.require_derivative_window(at)?;
                 let terms = self.book.resolve(order.instrument(), at, at)?;
                 anyhow::ensure!(
-                    order.matches_listing(&item) && terms.id == order.terms_id(),
+                    order.matches_listing(item) && terms.id == order.terms_id(),
                     "contract group terms changed"
                 );
                 let (amount, fee) = Self::purchase_cost(
                     client,
                     order,
                     order.lots() - state.lots_executed,
-                    &item,
+                    item,
                     terms,
                     &mut margins,
                 )
@@ -1321,13 +1373,8 @@ impl ClassScope {
             cut.opening_at = first.ts_init;
         }
 
-        let mut unfilled = HashMap::new();
-
-        for &id in requests {
-            if !executed.contains(id.as_str()) {
-                unfilled.insert(id, owner.read_contract_state(id).await?);
-            }
-        }
+        let unfilled =
+            read_contract_states(&unexecuted, |id| owner.read_contract_state(id)).await?;
         let confirmed =
             crate::reconciliation::active_derivative_orders(client, journal, &self.book).await?;
         owner.verify_no_stops().await?;
@@ -1341,20 +1388,20 @@ impl ClassScope {
         }
         let final_rows = journal.contract_group_progress(&history, &confirmed, unfilled)?;
         anyhow::ensure!(
-            progress
-                .iter()
-                .zip(&final_rows)
-                .all(|(a, b)| same_working_order(&a.observation, &b.observation)),
+            progress.len() == final_rows.len()
+                && progress
+                    .iter()
+                    .zip(&final_rows)
+                    .all(|(a, b)| same_working_order(&a.observation, &b.observation)),
             "contract orders changed during wallet observation"
         );
+        cut.include_contract_reads(start, clock(), self.max_age_ns)?;
         owner.retain_contract_group(history, confirmed, final_rows)?;
         let journal = owner.journal();
         journal.verify_private_recovery_inventory()?;
         verify_contract_group(journal, requests, &active, &reserve)?;
         cut.bind_contract_group(journal, account, requests, &reserve)?;
-        cut.started_at = start;
-        cut.at = clock();
-        cut.require_fresh(cut.at, self.max_age_ns)?;
+        cut.require_fresh(clock(), self.max_age_ns)?;
         Ok(cut)
     }
 
@@ -1368,6 +1415,11 @@ impl ClassScope {
     ) -> anyhow::Result<ClassCut> {
         let start = clock();
         let journal = owner.journal();
+        anyhow::ensure!(
+            requests == journal.ordered_contracts()?
+                && requests.iter().all(|id| !journal.has_cancel_intent(*id)),
+            "expected the full uncanceled DAY group"
+        );
         let opening = journal
             .rest_spot_baseline()
             .context("missing contract opening")?;
@@ -1378,11 +1430,12 @@ impl ClassScope {
         let mut reserve = PurchaseReserve::default();
         let mut margins = HashMap::new();
         let mut prior = None;
+        let mut states = read_contract_states(requests, |id| owner.read_contract_state(id)).await?;
 
         for &id in requests {
             let order = journal.order(id).context("missing working DAY order")?;
             let saved = journal.latest(id).context("missing working DAY outcome")?;
-            let (raw, observed) = owner.read_contract_state(id).await?;
+            let (raw, observed) = states.remove(&id).context("missing working DAY state")?;
             let current = BrokerOrderObservation::decode_unfilled_contract(order, &raw, observed)?;
             anyhow::ensure!(
                 current.status == BrokerOrderStatus::New
@@ -1431,9 +1484,7 @@ impl ClassScope {
         verify_contract_group(journal, requests, &confirmed, &reserve)?;
         journal.verify_private_recovery_inventory()?;
         cut.bind_contract_reports(journal, owner.account_id()?, requests, &reserve)?;
-        cut.started_at = start;
-        cut.at = clock();
-        cut.require_fresh(cut.at, self.max_age_ns)?;
+        cut.include_contract_reads(start, clock(), self.max_age_ns)?;
         Ok(cut)
     }
 
@@ -1583,7 +1634,7 @@ impl ClassScope {
 
         for row in reports.iter().filter(|row| row.order_status.is_open()) {
             let instrument = row.instrument_id;
-            if let std::collections::hash_map::Entry::Vacant(entry) = verified.entry(instrument) {
+            if let Entry::Vacant(entry) = verified.entry(instrument) {
                 entry.insert(
                     self.listing(instrument)?
                         .refreshed(client, &self.book)
@@ -1947,6 +1998,65 @@ pub(super) mod tests {
     use super::*;
     use crate::accounts::{AccountAccess, ObservationWindow, decode};
 
+    #[tokio::test]
+    async fn contract_state_reads_preserve_identity_across_pairs_and_tail() {
+        use std::cell::Cell;
+
+        let ids = [UUID4::new(), UUID4::new(), UUID4::new()];
+        let in_flight = Cell::new(0);
+        let peak = Cell::new(0);
+        let completed = Cell::new(0_u64);
+        let read = |id| {
+            let (in_flight, peak, completed) = (&in_flight, &peak, &completed);
+            async move {
+                in_flight.set(in_flight.get() + 1);
+                peak.set(peak.get().max(in_flight.get()));
+                tokio::task::yield_now().await;
+
+                if id == ids[0] {
+                    tokio::task::yield_now().await;
+                }
+                completed.set(completed.get() + 1);
+                in_flight.set(in_flight.get() - 1);
+                Ok((json!(id), completed.get().into()))
+            }
+        };
+        assert!(read_contract_states(&[], read).await.unwrap().is_empty());
+        assert!(
+            read_contract_states(&[ids[0], ids[1], ids[0]], read)
+                .await
+                .is_err()
+        );
+        assert_eq!(completed.get(), 0);
+        let rows = read_contract_states(&ids, read).await.unwrap();
+        assert_eq!(peak.get(), 2);
+        assert_eq!(rows.len(), 3);
+        for (index, time) in [(0, 2_u64), (1, 1), (2, 3)] {
+            assert_eq!(rows[&ids[index]], (json!(ids[index]), time.into()));
+        }
+        let again = read_contract_states(&ids, read).await.unwrap();
+        assert_eq!(again[&ids[0]].1.as_u64(), 5);
+        assert_eq!(completed.get(), 6);
+    }
+
+    #[tokio::test]
+    async fn contract_state_reads_stop_before_later_pairs_on_error() {
+        use std::cell::Cell;
+
+        let ids = [UUID4::new(), UUID4::new(), UUID4::new()];
+        let calls = Cell::new(0);
+        let result = read_contract_states(&ids, |id| {
+            calls.set(calls.get() + 1);
+            async move {
+                anyhow::ensure!(id != ids[1], "unavailable state");
+                Ok((json!(id), 1.into()))
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 2);
+    }
+
     pub(crate) fn check_local_contract_replay(
         path: &std::path::Path,
         scope: &ClassScope,
@@ -2144,6 +2254,26 @@ pub(super) mod tests {
             cut
         };
         let mut cut = snapshot(&reserve);
+
+        if group {
+            let mut window = snapshot(&reserve);
+            let start = (at - 1).into();
+            let end = (at + 10).into();
+            assert!(window.include_contract_reads(start, end, 10).is_err());
+            assert!(
+                window
+                    .include_contract_reads((at + 1).into(), end, 11)
+                    .is_err()
+            );
+            assert!(
+                window
+                    .include_contract_reads(start, (at + 7).into(), 11)
+                    .is_err()
+            );
+            assert_eq!((window.started_at, window.at), (cut.started_at, cut.at));
+            window.include_contract_reads(start, end, 11).unwrap();
+            assert_eq!((window.started_at, window.at), (start, end));
+        }
 
         if group && working {
             let mut next = snapshot(&reserve);

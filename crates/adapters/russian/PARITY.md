@@ -6059,6 +6059,14 @@ that raced the cancellation. Grouped contract cancellations use one
 account reconciliation after dispatch. The client matches each selected
 order and its executions before publishing results in request order.
 
+During group recovery the client reads individual unfilled order states
+in pairs before and again after the wallet observation. Both passes use
+the existing execution rate limiter. An incomplete pair stops the pass.
+Repeated instruments share a reference refresh within that reconciliation.
+Every working remainder still receives an individual collateral and fee
+estimate. The full observation window must be fresh before journal update
+and again before the client returns the result.
+
 A repeated request for a journaled cancellation can trigger read-only
 recovery on a later day under the original policy. The client checks
 the recorded intent time and never resends it. A new cancellation still
