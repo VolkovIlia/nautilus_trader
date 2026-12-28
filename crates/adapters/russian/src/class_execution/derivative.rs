@@ -1947,6 +1947,17 @@ pub(super) async fn price_contracts(
                 fees,
                 end,
             )?;
+
+            if batch.instruction() == OrderInstruction::LimitIoc {
+                batch.verify_ioc_wallet(
+                    account,
+                    &history.positions,
+                    scope.instruments(),
+                    &orders,
+                    &previews,
+                    balance.free,
+                )?;
+            }
             // Use free cash even when other assets contribute to equity.
             // A short cover has different collateral rules from a purchase.
             if orders.iter().all(|order| {

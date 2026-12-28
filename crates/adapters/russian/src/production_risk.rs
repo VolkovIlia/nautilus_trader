@@ -6,7 +6,7 @@ use std::{borrow::Cow, collections::HashMap, fmt::Display};
 
 use anyhow::Context;
 pub use derivatives::ProductionDerivativeRisk;
-pub(crate) use derivatives::{DerivativeAdmission, DerivativeFunding};
+pub(crate) use derivatives::{DerivativeAdmission, DerivativeFunding, verify_option_charge};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::OrderSide,

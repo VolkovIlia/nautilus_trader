@@ -545,6 +545,95 @@ impl<'a> DerivativeBatch<'a> {
         })
     }
 
+    // Replay the final wallet in native command order. A closing leg cannot
+    // finance another leg with anticipated premium or released collateral.
+    pub(crate) fn verify_ioc_wallet(
+        &self,
+        account: &str,
+        holdings: &HashMap<InstrumentId, Decimal>,
+        listings: &[VerifiedInstrument],
+        orders: &[PreparedOrder],
+        quotes: &[DerivativeOrderPreview],
+        mut free: Money,
+    ) -> anyhow::Result<()> {
+        let account_id = crate::tbank::Environment::Production.account_id(account)?;
+        anyhow::ensure!(
+            self.instruction == OrderInstruction::LimitIoc
+                && self.commands.len() == orders.len()
+                && orders.len() == quotes.len()
+                && !orders.is_empty()
+                && free.currency == Currency::RUB(),
+            "incomplete native IOC funding"
+        );
+
+        for ((cmd, order), row) in self.commands.iter().zip(orders).zip(quotes) {
+            let init = &cmd.order_init;
+            let id = init.instrument_id;
+            let item = listings
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == id)
+                .context("missing IOC contract listing")?;
+            let held = row.position_units;
+            let units = order.native_units(order.lots())?;
+            let next = project(
+                held,
+                init.order_side,
+                units,
+                item.manifest.mapping.lot_size,
+                item.manifest.family == InstrumentFamily::Future,
+                item.source["instrument"]["shortEnabledFlag"].as_bool() == Some(true),
+            )?;
+            let reducing = next.unsigned_abs() < held.unsigned_abs();
+            anyhow::ensure!(
+                order.account() == account
+                    && order.is_derivative_ioc()
+                    && order.matches_listing(item)
+                    && order.terms_id() == item.terms_id
+                    && order.request_id() == cmd.command_id
+                    && order.client_order_id() == init.client_order_id
+                    && order.side() == init.order_side
+                    && order.native_price() == init.price.map(|price| price.as_decimal())
+                    && Decimal::from(units) == init.quantity.as_decimal()
+                    && (!init.reduce_only || reducing)
+                    && row.account_id == account_id
+                    && row.instrument_id == id
+                    && row.side == order.side()
+                    && row.lots == order.lots()
+                    && row.lots <= row.max_lots
+                    && holdings.get(&id).copied().unwrap_or_default() == Decimal::from(held)
+                    && row.projected_units == next,
+                "IOC quote differs from native command or reconciled holding"
+            );
+            anyhow::ensure!(
+                row.required_cash.currency == Currency::RUB()
+                    && row.commission.currency == Currency::RUB()
+                    && row.remaining_cash.currency == Currency::RUB()
+                    && row.commission.as_decimal() >= Decimal::ZERO
+                    && row.required_cash.as_decimal() >= row.commission.as_decimal()
+                    && (reducing == (row.required_cash == row.commission)),
+                "invalid IOC commission or reserve"
+            );
+
+            if !reducing && item.manifest.family == InstrumentFamily::Option {
+                crate::production_risk::verify_option_charge(
+                    order.native_price(),
+                    units,
+                    item.manifest
+                        .expected_underlying_units
+                        .context("missing option multiplier")?,
+                    row.required_cash.as_decimal(),
+                    row.commission.as_decimal(),
+                )?;
+            }
+            free = debit(free, row.required_cash)?;
+            anyhow::ensure!(
+                free == row.remaining_cash,
+                "IOC quote differs from final free cash"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn reduction_commands(&self) -> anyhow::Result<&[SubmitOrder]> {
         anyhow::ensure!(
             self.instruction == OrderInstruction::LimitIoc
@@ -1271,6 +1360,106 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn mixed_ioc_preview_never_reinvests_unsettled_sale_proceeds() {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            financial::QuoteConvention,
+            orders::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
+        let (mut future, mut points) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        points.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::ONE,
+        };
+        let (mut option, mut premium) = crate::orders::tests::fixture();
+        premium.instrument = InstrumentId::from("OPTION.MOEX");
+        option.manifest.mapping.instrument = premium.instrument;
+        option.manifest.mapping.uid = "option-uid".into();
+        option.manifest.position_uid = "option-position".into();
+        option.manifest.family = InstrumentFamily::Option;
+        option.manifest.expected_underlying_units = Some(Decimal::ONE);
+        let mut listings = [future, option];
+        let event = |instrument, side, id: &str| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument)
+                .client_order_id(ClientOrderId::from(id))
+                .side(side)
+                .quantity(Quantity::from(10))
+                .price(Price::from("1.25"))
+                .time_in_force(TimeInForce::Ioc)
+                .reduce_only(side == OrderSide::Sell)
+                .build()
+                .init_event()
+                .clone()
+        };
+        let events = [
+            event(points.instrument, OrderSide::Sell, "exit"),
+            event(premium.instrument, OrderSide::Buy, "enter"),
+        ];
+        let (_, batch) =
+            DerivativeBatch::native_limits(OrderInstruction::LimitIoc, &events, &listings).unwrap();
+        let at = get_atomic_clock_realtime().get_time_ns();
+        for listing in &mut listings {
+            listing.observed_at = at;
+        }
+        let orders = [
+            batch
+                .prepare(0, "account", &listings[0], &points, 10, (at, 1))
+                .unwrap(),
+            batch
+                .prepare(1, "account", &listings[1], &premium, 0, (at, 1))
+                .unwrap(),
+        ];
+        let holdings = HashMap::from([(points.instrument, Decimal::TEN)]);
+        let sale = DerivativeOrderPreview {
+            account_id: crate::tbank::Environment::Production
+                .account_id("account")
+                .unwrap(),
+            instrument_id: points.instrument,
+            side: OrderSide::Sell,
+            lots: 1,
+            max_lots: 1,
+            position_units: 10,
+            projected_units: 0,
+            commission: Money::from("0.01 RUB"),
+            required_cash: Money::from("0.01 RUB"),
+            remaining_cash: Money::from("12.51 RUB"),
+            exchange_limit_orders: true,
+            observed_at: at,
+        };
+        let purchase = DerivativeOrderPreview {
+            instrument_id: premium.instrument,
+            side: OrderSide::Buy,
+            position_units: 0,
+            projected_units: 10,
+            required_cash: Money::from("12.51 RUB"),
+            remaining_cash: Money::from("0 RUB"),
+            ..sale
+        };
+        let verify = |quotes: &[_], free| {
+            batch.verify_ioc_wallet("account", &holdings, &listings, &orders, quotes, free)
+        };
+        let free = Money::from("12.52 RUB");
+        verify(&[sale, purchase], free).unwrap();
+        assert!(verify(&[sale], free).is_err());
+        assert!(verify(&[purchase, sale], free).is_err());
+        assert!(verify(&[sale, purchase], Money::from("12.51 RUB")).is_err());
+        let understated = DerivativeOrderPreview {
+            required_cash: Money::from("12.50 RUB"),
+            remaining_cash: Money::from("0.01 RUB"),
+            ..purchase
+        };
+        assert!(verify(&[sale, understated], free).is_err());
+        let inflated = DerivativeOrderPreview {
+            remaining_cash: Money::from("25.01 RUB"),
+            ..sale
+        };
+        assert!(verify(&[inflated, purchase], free).is_err());
+    }
+
+    #[rstest::rstest]
     #[case(InstrumentFamily::Future, OrderSide::Sell, 1)]
     #[case(InstrumentFamily::Future, OrderSide::Buy, -1)]
     #[case(InstrumentFamily::Option, OrderSide::Sell, 1)]
@@ -1323,6 +1512,57 @@ mod tests {
             assert_eq!(order.lots(), 2);
             assert_eq!(order.side(), side);
             assert_eq!(order.instruction(), OrderInstruction::LimitIoc);
+            let holdings = HashMap::from([(terms.instrument, Decimal::from(sign * held))]);
+            let quote = DerivativeOrderPreview {
+                account_id: crate::tbank::Environment::Production
+                    .account_id("account")
+                    .unwrap(),
+                instrument_id: terms.instrument,
+                side,
+                lots: 2,
+                max_lots: 2,
+                position_units: sign * held,
+                projected_units: sign * (held - 20),
+                commission: Money::from("0.01 RUB"),
+                required_cash: Money::from("0.01 RUB"),
+                remaining_cash: Money::from("9.99 RUB"),
+                exchange_limit_orders: true,
+                observed_at: at,
+            };
+            let verify = |order, quote, free| {
+                batch.verify_ioc_wallet(
+                    "account",
+                    &holdings,
+                    std::slice::from_ref(&item),
+                    &[order],
+                    &[quote],
+                    free,
+                )
+            };
+            let free = Money::from("10 RUB");
+            verify(order.clone(), quote, free).unwrap();
+            assert!(verify(order.clone(), quote, Money::from("11 RUB")).is_err());
+            for case in 0..8 {
+                let mut changed = quote;
+                match case {
+                    0 => changed.position_units += sign * 10,
+                    1 => changed.projected_units += sign * 10,
+                    2 => changed.max_lots = 1,
+                    3 => changed.commission = Money::from("0 RUB"),
+                    4 => changed.remaining_cash = Money::from("10.99 RUB"),
+                    5 => changed.commission = Money::from("0.01 USD"),
+                    6 => {
+                        changed.account_id = crate::tbank::Environment::Production
+                            .account_id("other")
+                            .unwrap();
+                    }
+                    _ => changed.lots = 1,
+                }
+                assert!(
+                    verify(order.clone(), changed, free).is_err(),
+                    "accepted invalid IOC quote {case}"
+                );
+            }
             assert!(batch.commands[0].order_init.reduce_only);
             assert!(init.reduce_only);
             assert!(

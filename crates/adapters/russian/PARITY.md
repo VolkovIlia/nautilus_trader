@@ -6645,6 +6645,13 @@ observer opening the estimate cannot establish strategy ownership.
 Sandbox execution requires the strategy's native netting target and
 opening fills.
 
+Production IOC estimates recheck each command against the final free
+RUB balance, in submission order. A closing leg reserves its commission.
+Expected sale proceeds and released margin cannot fund a later purchase.
+Each remaining balance must match exactly, including intermediate legs.
+An option purchase also requires the full premium at the limit price
+and contract multiplier, plus commission.
+
 After a local production purchase, stop the node and use the same
 journal with the original trader and strategy. Once all orders are
 terminal, pass native reduce-only IOC sell events to

@@ -433,7 +433,7 @@ impl ProductionDerivativeRisk {
     }
 }
 
-fn verify_option_charge(
+pub(crate) fn verify_option_charge(
     price: Option<Decimal>,
     units: i64,
     multiplier: Decimal,
