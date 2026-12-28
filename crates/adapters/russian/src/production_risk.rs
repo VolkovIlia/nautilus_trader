@@ -298,6 +298,7 @@ pub fn validate_working_capacity(
 pub(crate) struct PurchaseBudget {
     pub proposed: PurchaseCost,
     pub peers: Vec<PurchaseCost>,
+    pub sale_fees: HashMap<nautilus_core::UUID4, i128>,
 }
 
 /// Bind the verified broker estimate to exactly one prepared request.
@@ -408,7 +409,18 @@ impl ProductionAdmissionRisk {
                 .context("working debit overflow")?;
         }
 
-        if !budget.peers.is_empty() {
+        // Outstanding sales consume commission without releasing any proceeds.
+        for &commission in budget.sale_fees.values() {
+            anyhow::ensure!(commission >= 0, "negative working sale commission");
+            fee = fee
+                .checked_add(commission)
+                .context("working commission overflow")?;
+            debit = debit
+                .checked_add(commission)
+                .context("working debit overflow")?;
+        }
+
+        if !budget.peers.is_empty() || !budget.sale_fees.is_empty() {
             let cash = snapshot
                 .money
                 .iter()
@@ -1279,6 +1291,7 @@ pub(crate) mod tests {
                 debit: 2_010_000_000_000,
                 fee: 4_000_000_000,
             },
+            sale_fees: HashMap::new(),
             peers: Vec::new(),
         };
         let check =
@@ -1344,6 +1357,7 @@ pub(crate) mod tests {
         };
         let mut budget = PurchaseBudget {
             proposed: cost(order.request_id()),
+            sale_fees: HashMap::new(),
             peers: vec![cost(peer)],
         };
         let owner = reopen_working(&path, true, strategy, 1);
@@ -1560,6 +1574,7 @@ pub(crate) mod tests {
         };
         let estimate = PurchaseBudget {
             proposed: PurchaseCost::new(&order, &preview).unwrap(),
+            sale_fees: HashMap::new(),
             peers: Vec::new(),
         };
         let mut risk = ProductionAdmissionRisk {

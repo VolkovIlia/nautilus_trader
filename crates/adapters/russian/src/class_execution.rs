@@ -4600,6 +4600,7 @@ async fn prepare(
         if order.is_production_delivery() && order.side() == OrderSide::Buy {
             purchase = Some(crate::production_risk::PurchaseBudget {
                 proposed: crate::production_risk::PurchaseCost::new(&order, &preview)?,
+                sale_fees: HashMap::new(),
                 peers: Vec::new(),
             });
         }

@@ -923,6 +923,14 @@ Orders must have the same side. Purchases count held units plus all working
 buys against the position cap. Sales in aggregate must be covered by holdings.
 A replacement counts the revised quantity once in place of its original.
 
+Before a new or revised purchase, the production client rechecks these
+quantities for every instrument with working orders, including after restart.
+Free rubles must cover the proposed debit and the estimated commissions of
+all other working orders. The daily loss check also includes those commissions.
+A pending sale contributes its fee without releasing proceeds or reducing
+gross exposure. The client refuses the purchase if it cannot refresh a
+working order's estimate.
+
 To enable `Strategy.submit_order_list` and multi-order amendments
 with `Strategy.modify_orders` for production shares and funds,
 call `with_cash_order_lists(profile, limits, total, per_instrument)` in
