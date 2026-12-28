@@ -47,6 +47,7 @@ use ustr::Ustr;
 use super::{
     AtmTracker, OptionChainAggregator, RebalanceAction,
     handlers::{OptionChainGreeksHandler, OptionChainQuoteHandler, OptionChainSlicePublisher},
+    local_delta::LocalDelta,
     trade_reference::TradeReference,
 };
 use crate::{
@@ -79,6 +80,7 @@ pub struct OptionChainManager {
     deferred_cmd_queue: DeferredCommandQueue,
     clock: Rc<RefCell<dyn Clock>>,
     client_id: Option<ClientId>,
+    local_delta: Option<LocalDelta>,
     subscribe_greeks: bool,
     quote_max_age: Option<DurationNanos>,
     params: Option<Params>,
@@ -106,6 +108,7 @@ impl OptionChainManager {
         greeks_convention: GreeksConvention,
         deferred_cmd_queue: DeferredCommandQueue,
         slot: usize,
+        local_delta: Option<LocalDelta>,
     ) -> Rc<RefCell<Self>> {
         let owner_id = cmd.owner_id();
         let client_id = client.as_ref().map(|client| client.client_id);
@@ -153,10 +156,12 @@ impl OptionChainManager {
             quote_max_age: client
                 .as_ref()
                 .and_then(|c| c.get_client().option_chain_quote_max_age()),
-            subscribe_greeks: client
-                .as_ref()
-                .is_none_or(|c| c.get_client().option_chain_subscribes_greeks()),
-            params: cmd.params.clone(),
+            subscribe_greeks: local_delta.is_none()
+                && client
+                    .as_ref()
+                    .is_none_or(|c| c.get_client().option_chain_subscribes_greeks()),
+            local_delta,
+            params: LocalDelta::feed_params(cmd),
             greeks_feed_params: cmd.greeks_feed_params(),
             greeks_convention,
             raw_mode,
@@ -518,7 +523,8 @@ impl OptionChainManager {
             return;
         }
 
-        if self.trade_reference.is_some()
+        if self.local_delta.is_some()
+            || self.trade_reference.is_some()
             || self.reference_timer.is_some()
             || greeks.convention != self.greeks_convention
         {
@@ -689,7 +695,8 @@ impl OptionChainManager {
         _clock: &Rc<RefCell<dyn Clock>>,
     ) -> bool {
         // Trade replay is restricted to the catalog verified at subscription.
-        if self.trade_reference.is_some()
+        if self.local_delta.is_some()
+            || self.trade_reference.is_some()
             || !self.aggregator.add_instrument(instrument_id, strike, kind)
         {
             return false;
@@ -884,13 +891,22 @@ impl OptionChainManager {
         self.maybe_rebalance(rebalance_time);
 
         let series_id = self.aggregator.series_id();
-        let mut slice = self.aggregator.snapshot(ts_init);
+        let mut slice = self
+            .aggregator
+            .build_snapshot(ts_init, self.local_delta.is_none());
 
         if self.quote_max_age.is_some() || self.trade_reference.is_some() {
             // A timer or a different leg can publish after a buffered quote ages out.
             for legs in [&mut slice.calls, &mut slice.puts] {
                 legs.retain(|_, data| self.accepts_quote(&data.quote, ts_init));
             }
+        }
+
+        if let Some(model) = &self.local_delta {
+            let Some(spot) = self.aggregator.atm_tracker().atm_price() else {
+                return;
+            };
+            model.select(&mut slice, spot);
         }
 
         if slice.is_empty() {
@@ -1000,6 +1016,7 @@ mod tests {
             deferred_cmd_queue: Rc::clone(&queue),
             clock,
             client_id: Some(ClientId::from("DERIBIT")),
+            local_delta: None,
             subscribe_greeks: true,
             quote_max_age: None,
             params: None,
@@ -1085,6 +1102,7 @@ mod tests {
             deferred_cmd_queue: Rc::clone(&queue),
             clock,
             client_id: Some(ClientId::from("DERIBIT")),
+            local_delta: None,
             subscribe_greeks: true,
             quote_max_age: None,
             params: None,
@@ -1402,6 +1420,7 @@ mod tests {
             deferred_cmd_queue: queue,
             clock,
             client_id: Some(ClientId::from("DERIBIT")),
+            local_delta: None,
             subscribe_greeks: true,
             quote_max_age: None,
             params: None,

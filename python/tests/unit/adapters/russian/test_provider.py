@@ -5345,6 +5345,127 @@ def _assert_timed_option_changes(
     assert changes == [(Decimal(270), low), (Decimal(280), high), (Decimal(270), low)]
 
 
+@pytest.mark.parametrize("interval", [None, 1000])
+@pytest.mark.parametrize("mode", ["match", "outside", "missing_rate", "missing_source", "adjusted"])
+def test_option_chain_local_delta(mode: str, interval: int | None) -> None:
+    """
+    Compare per-unit chain sensitivities with the native calculator during replay.
+    """
+    option = _premium_option_listing() | {
+        "uid": "option",
+        "positionUid": "option-position",
+        "basicAssetPositionUid": SHARE["positionUid"],
+        "lastTradeDate": "1970-01-01T00:01:00Z",
+    }
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["share", SHARE], ["option", option]]),
+        100,
+    )
+    spot, leg = (
+        provider.load_reference(
+            provider.id_by_uid(row["uid"]),
+            json.dumps({"instrument": row}),
+            101,
+        )
+        for row in [SHARE, option]
+    )
+    sources = provider.option_chain_trade_sources([leg.id])
+
+    config = DataEngineConfig(
+        option_chain_trade_sources={} if mode == "missing_source" else sources,
+    )
+
+    series = OptionSeriesId("MOEX", "SBER", "RUB", leg.expiration_ns)
+    seen: list[int] = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            params: dict[str, object] = {"moex_interest_rate": 0.01}
+            if mode != "missing_rate":
+                params["moex_dividend_yield"] = 0.01
+
+            if mode == "adjusted":
+                params["greeks_convention"] = "PRICE_ADJUSTED"
+            target = 0.1 if mode == "outside" else 0.5
+            self.subscribe_option_chain(
+                series,
+                StrikeRange.delta(target, 0.02),
+                interval,
+                params=params,
+            )
+
+        def on_option_chain(self, chain: OptionChainSlice) -> None:
+            strike = chain.atm_strike
+            assert strike is not None
+            data = chain.get_put(strike)
+            assert data is not None
+            greeks = data.greeks
+            assert greeks is not None
+            assert greeks.instrument_id == leg.id
+            assert greeks.underlying_price == 270.0
+            assert greeks.ts_init == greeks.ts_event == chain.ts_init
+            assert greeks.bid_iv is None
+            assert greeks.ask_iv is None
+
+            calculator = GreeksCalculator(
+                self.cache,
+                self.clock,
+                option_chain_trade_sources=sources,
+            )
+
+            expected = calculator.instrument_greeks(
+                leg.id,
+                flat_interest_rate=0.01,
+                flat_dividend_yield=0.01,
+            )
+            assert expected is not None
+            assert greeks.delta == pytest.approx(expected.delta)
+            assert greeks.gamma == pytest.approx(expected.gamma)
+            assert greeks.mark_iv == pytest.approx(expected.vol)
+            seen.append(chain.ts_init)
+
+    second = 1_000_000_000
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, data_engine=config))
+    try:
+        engine.add_venue(
+            venue=spot.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(spot)
+        engine.add_instrument(leg)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(
+            [
+                TradeTick(
+                    spot.id,
+                    Price.from_str("270.00"),
+                    Quantity.from_int(10),
+                    AggressorSide.BUY,
+                    TradeId("trade"),
+                    second,
+                    second,
+                ),
+            ],
+        )
+        size = Quantity.from_int(1)
+        engine.add_data(
+            [
+                QuoteTick(leg.id, Price.from_str("1.00"), Price.from_str("1.02"), size, size, t, t)
+                for t in (2 * second, 5 * second, 40 * second)
+            ],
+        )
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert bool(seen) == (mode == "match")
+    assert all(2 * second <= t <= 31 * second for t in seen)
+
+
 def test_option_chain_trade_replay_rejects_zero_sampling_interval() -> None:
     """
     Reject a zero interval before installing a virtual timer.

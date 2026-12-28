@@ -179,7 +179,7 @@ Only one reference request per owner and series can be outstanding.
 The interval controls polling, not the age of individual option quotes.
 Fixed strike subscriptions do not poll. The adapter does not publish Greeks.
 The manager subscribes to quotes and trading status for selected strikes.
-Delta selection requires a Greeks feed and is unavailable. If a valid
+For the optional local delta model see below. If a valid
 reference cannot be obtained, unsubscribe the series before retrying or
 switching to fixed strikes. Select one listing per underlying position,
 for example SBER on TQBR or CNYRUB_TOM on CETS. A slice requires a
@@ -187,6 +187,38 @@ two-sided quote from the feed. Currency and metal references require a
 price per single deliverable unit. The option contract size and spot lot
 do not scale that price. A multi-unit nominal requires separate evidence
 of the strike convention and is rejected.
+
+For European upfront-premium options with matching strike, premium and
+settlement currencies, both live and replay chains support an explicit
+local Black-Scholes delta filter. Pass both annual rates as fractions
+in the ordinary subscription parameters. In Rust, use the same keys in
+`Params` with `StrikeRange::delta`. The rates below are example inputs.
+
+```python
+self.subscribe_option_chain(
+    series,
+    StrikeRange.delta(0.5, 0.05),
+    snapshot_interval_ms=1_000,
+    params={"moex_interest_rate": 0.01, "moex_dividend_yield": 0.01},
+)
+```
+
+Replay requires the provider's underlying trade mappings. Live subscriptions
+use the T-Bank reference refresh. Both use a fixed verified catalog and
+the standard bounded delta discovery window of ten strikes per side.
+The manager reprices fresh two-sided premiums at their midpoint using
+the selected underlying reference and the remaining time at publication.
+Local per-unit sensitivities and implied volatility appear in the slice
+only. Bid and ask implied volatility remain absent. The calculation time
+is the local Greeks event time. The quote retains its market timestamp.
+These calculations use flat inputs even when the cache contains yield curves.
+
+At least one valid leg at a strike must match the absolute delta band.
+The slice may include its priced counterpart. Missing or invalid implied
+volatility excludes the affected leg. No matching strikes means no slice.
+The adapter supplies no Greeks feed when the model parameters are absent.
+The model does not support price-adjusted Greeks, American exercise or
+futures-style premiums.
 
 To replay the same ATM subscription in BacktestEngine or BacktestNode,
 load the option definitions, their quotes and the underlying TradeTicks.

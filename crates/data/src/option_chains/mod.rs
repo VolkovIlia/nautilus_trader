@@ -21,6 +21,7 @@ pub mod constants;
 pub mod handlers;
 pub mod manager;
 
+pub(crate) mod local_delta;
 pub(crate) mod trade_reference;
 
 pub use aggregator::{OptionChainAggregator, RebalanceAction};

@@ -450,6 +450,14 @@ impl OptionChainAggregator {
     ///
     /// Panics if strike prices cannot be compared (NaN values).
     pub fn snapshot(&self, ts_init: UnixNanos) -> OptionChainSlice {
+        self.build_snapshot(ts_init, true)
+    }
+
+    pub(super) fn build_snapshot(
+        &self,
+        ts_init: UnixNanos,
+        filter_delta: bool,
+    ) -> OptionChainSlice {
         let atm_price = self.atm_tracker.atm_price();
 
         // Use catalog strikes for ATM strike (most accurate closest-strike lookup)
@@ -457,7 +465,9 @@ impl OptionChainAggregator {
         let atm_strike = atm_price.and_then(|atm| Self::find_closest_strike(&catalog_strikes, atm));
 
         let active_strikes: HashSet<Price> = match self.strike_range {
-            StrikeRange::Delta { target, tolerance } if self.last_atm_strike.is_some() => {
+            StrikeRange::Delta { target, tolerance }
+                if filter_delta && self.last_atm_strike.is_some() =>
+            {
                 self.resolve_delta(target, tolerance, &catalog_strikes)
             }
             _ => self

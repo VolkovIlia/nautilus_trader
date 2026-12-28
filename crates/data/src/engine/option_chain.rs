@@ -27,7 +27,7 @@ use super::{
     UnsubscribeOptionGreeks, VecDeque, Venue, WeakCell, mem, msgbus, publish_external_data_command,
     switchboard,
 };
-use crate::option_chains::trade_reference::TradeReference;
+use crate::option_chains::{local_delta::LocalDelta, trade_reference::TradeReference};
 
 const OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT: DurationNanos = DurationNanos::from_secs(30);
 const OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT_TIMER: &str = "option-chain-reference-price-timeout";
@@ -402,7 +402,10 @@ impl DataEngine {
             return;
         }
 
-        if matches!(cmd.strike_range, StrikeRange::Delta { .. })
+        let local_delta = LocalDelta::requested(cmd);
+
+        if !local_delta
+            && matches!(cmd.strike_range, StrikeRange::Delta { .. })
             && self
                 .get_client(cmd.client_id.as_ref(), Some(&series_id.venue))
                 .is_some_and(|client| !client.get_client().option_chain_subscribes_greeks())
@@ -428,10 +431,11 @@ impl DataEngine {
         }
 
         if !self.config.option_chain_trade_sources.is_empty()
-            && matches!(
-                cmd.strike_range,
-                StrikeRange::AtmRelative { .. } | StrikeRange::AtmPercent { .. }
-            )
+            && (local_delta
+                || matches!(
+                    cmd.strike_range,
+                    StrikeRange::AtmRelative { .. } | StrikeRange::AtmPercent { .. }
+                ))
         {
             let instruments = OptionChainManager::resolve_instruments(
                 &self.cache,
@@ -485,6 +489,18 @@ impl DataEngine {
             }
         }
 
+        if local_delta
+            && !self
+                .get_client(cmd.client_id.as_ref(), Some(&series_id.venue))
+                .is_some_and(|client| {
+                    !client.get_client().option_chain_subscribes_greeks()
+                        && client.get_client().option_chain_quote_max_age().is_some()
+                })
+        {
+            log::error!("Local delta requires a verified trade or live reference for {series_id}");
+            return;
+        }
+
         // For dynamic strike ranges, request a reference price from the adapter
         // to enable instant bootstrap without waiting for the first WebSocket tick.
         if !matches!(cmd.strike_range, StrikeRange::Fixed(_))
@@ -534,7 +550,7 @@ impl DataEngine {
             Some(client_id),
             request_id,
             ts_init,
-            cmd.params.clone(),
+            LocalDelta::feed_params(cmd),
         );
         let deadline_ns = ts_init.saturating_add(OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT);
         self.pending_option_chain_requests.insert(
@@ -740,6 +756,17 @@ impl DataEngine {
             &series_id,
             &self.option_chain_instruments_expired,
         );
+        let local_delta = if LocalDelta::requested(cmd) {
+            match LocalDelta::resolve(cmd, &self.cache.borrow(), instruments.keys().copied()) {
+                Ok(model) => Some(model),
+                Err(e) => {
+                    log::error!("Invalid local delta subscription for {series_id}: {e}");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         let clock = Rc::clone(&self.clock);
         let priority = self.msgbus_priority;
         let deferred_cmd_queue = Rc::clone(&self.deferred_cmd_queue);
@@ -774,6 +801,7 @@ impl DataEngine {
                 greeks_convention,
                 deferred_cmd_queue,
                 slot,
+                local_delta,
             )
         };
 
