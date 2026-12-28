@@ -58,9 +58,9 @@ use crate::{
     command_outcomes::{CommandScope, Dispatch, Dispatches, Request},
     execution::SandboxOrderClient,
     execution_client::{
-        DerivativeMode, TBankSandboxExecutionConfig, cancel_all_targets, project_replacement,
-        retained_replacement_updates, submission_covers_query, submission_owns_order,
-        validate_cancel_batch, validate_cancel_targets,
+        ContractTriggers, DerivativeMode, TBankSandboxExecutionConfig, cancel_all_targets,
+        project_replacement, retained_replacement_updates, submission_covers_query,
+        submission_owns_order, validate_cancel_batch, validate_cancel_targets,
     },
     live_instruments,
     order_journal::{LocalContracts, QueueKind},
@@ -143,7 +143,7 @@ pub(crate) struct ClassExecutionClient {
     cancellations: ClassCancellations,
     connected: bool,
     derivative_mode: DerivativeMode,
-    contract_trigger_side: Option<OrderSide>,
+    contract_triggers: ContractTriggers,
     contract_reductions: bool,
     derivative_cancel_profile: Option<crate::production_risk::ProductionCashRisk>,
     derivative_recovery: bool,
@@ -672,7 +672,7 @@ impl ClassExecutionClient {
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_mode: DerivativeMode::Standard,
-            contract_trigger_side: None,
+            contract_triggers: ContractTriggers::None,
             contract_reductions: false,
             derivative_cancel_profile: None,
             derivative_recovery,
@@ -2674,9 +2674,8 @@ impl ExecutionClient for ClassExecutionClient {
         let client = self.id;
         let multiple = self.scope.multiple_contracts();
         let mode = self.derivative_mode;
-        let trigger_side = self.contract_trigger_side;
-        let production = trigger_side.is_some();
-        let closing = trigger_side == Some(OrderSide::Sell);
+        let triggers = self.contract_triggers;
+        let production = triggers != ContractTriggers::None;
         let anchor = self.scope.instrument();
         let enabled = (self.client.environment() == Environment::Sandbox || production)
             && !self.submission_disabled();
@@ -2720,11 +2719,13 @@ impl ExecutionClient for ClassExecutionClient {
             };
             let now = clock();
 
+            let closing = order.is_reduce_only();
+
             if !enabled
                 || production
                     && (order.instrument_id() != anchor
-                        || order.is_reduce_only() != closing
-                        || trigger_side != Some(order.order_side())
+                        || closing != (order.order_side() == OrderSide::Sell)
+                        || !triggers.requires(order.order_side())
                         || !submission::standalone_contract_trigger(cache, order, mode)
                         || !closing
                             && !cache
@@ -2783,7 +2784,7 @@ impl ExecutionClient for ClassExecutionClient {
             let journal = owner.journal();
 
             if production
-                && (owner.contract_trigger_side != trigger_side
+                && (owner.contract_triggers != triggers
                     || owner.derivative_risk.is_none()
                     || journal.requests().is_empty() == closing
                     || !journal.pending().is_empty()
@@ -9624,7 +9625,10 @@ pub(crate) mod tests {
             additional_instruments: vec![],
         };
         let cache = CacheView::new(Rc::new(RefCell::new(cache)));
-        let create = |protective| {
+        let paired = crate::order_journal::OrderJournal::reopen_scoped(&path, "account", Some(id))
+            .unwrap()
+            .has_protective_exit();
+        let create = |protective: bool| {
             let client = ClassExecutionClient::new(
                 client,
                 trader,
@@ -9633,7 +9637,13 @@ pub(crate) mod tests {
                 ClassMode::ProductionDerivative(&config),
             )
             .unwrap();
-            if protective {
+
+            if paired {
+                assert!(protective);
+                client
+                    .with_contract_trigger_long_only(risk.clone())
+                    .unwrap()
+            } else if protective {
                 client.with_contract_trigger_exit(risk.clone()).unwrap()
             } else if reentry.is_some() {
                 client.with_contract_cycles(risk.clone(), 2).unwrap()
@@ -9650,7 +9660,7 @@ pub(crate) mod tests {
             nautilus_common::live::runner::replace_exec_event_sender(tx);
             let before = std::fs::read(&path).unwrap();
 
-            if reentry.is_none() {
+            if reentry.is_none() && !paired {
                 let other = create(!triggered);
                 assert!(
                     other

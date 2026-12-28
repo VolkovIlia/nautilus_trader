@@ -1239,6 +1239,9 @@ class TBankProductionExecutionClientConfig:
     def with_derivative_cycles(
         self, risk_profile_json: str, max_entries: int
     ) -> TBankProductionExecutionClientConfig: ...
+    def with_derivative_trigger_long_only(
+        self, risk_profile_json: str
+    ) -> TBankProductionExecutionClientConfig: ...
     def with_derivative_trigger_exit(
         self, risk_profile_json: str
     ) -> TBankProductionExecutionClientConfig: ...

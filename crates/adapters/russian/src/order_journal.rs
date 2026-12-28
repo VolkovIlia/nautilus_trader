@@ -5653,6 +5653,28 @@ impl OrderJournal {
         self.verify_cycle_history(risk, trader, item, 1)
     }
 
+    pub(crate) fn has_protective_exit(&self) -> bool {
+        self.entries.values().any(|entry| {
+            entry
+                .admission
+                .as_deref()
+                .is_some_and(|proof| proof.protective_exit)
+        })
+    }
+
+    pub(crate) fn verify_trigger_history(
+        &self,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        trader: TraderId,
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            self.has_protective_exit(),
+            "missing original protective exit authority"
+        );
+        self.verify_entry_history(risk, trader, item, 1, true)
+    }
+
     pub(crate) fn purchase_count(&self) -> usize {
         self.entries
             .values()
@@ -5666,6 +5688,17 @@ impl OrderJournal {
         trader: TraderId,
         item: &VerifiedInstrument,
         max_entries: u32,
+    ) -> anyhow::Result<bool> {
+        self.verify_entry_history(risk, trader, item, max_entries, false)
+    }
+
+    fn verify_entry_history(
+        &self,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        trader: TraderId,
+        item: &VerifiedInstrument,
+        max_entries: u32,
+        paired: bool,
     ) -> anyhow::Result<bool> {
         anyhow::ensure!(
             self.day_group().is_none(),
@@ -5683,7 +5716,13 @@ impl OrderJournal {
             let order = &entry.order;
             let event = order
                 .contract_submission()
-                .filter(|_| order.side() == OrderSide::Sell || order.release_submission().is_none())
+                .filter(|_| {
+                    if paired {
+                        order.release_submission().is_some()
+                    } else {
+                        order.side() == OrderSide::Sell || order.release_submission().is_none()
+                    }
+                })
                 .context("missing native submission")?;
             anyhow::ensure!(
                 self.production_instrument == Some(order.instrument())
@@ -6058,6 +6097,10 @@ impl OrderJournal {
             .and_then(|receipt| receipt.option_multiplier);
 
         if let Some((prior, history)) = admission.reopening() {
+            anyhow::ensure!(
+                !self.has_protective_exit(),
+                "conditional purchase cannot be repeated"
+            );
             let event = order
                 .direct_submission()
                 .context("missing reopening submission")?;
@@ -6315,6 +6358,10 @@ impl OrderJournal {
 
     fn check_flat_purchase(&self, cmd: &SubmitOrder) -> anyhow::Result<()> {
         anyhow::ensure!(
+            !self.has_protective_exit(),
+            "conditional purchase cannot be repeated"
+        );
+        anyhow::ensure!(
             self.production_instrument == Some(cmd.instrument_id)
                 && cmd.order_init.order_side == OrderSide::Buy
                 && cmd.ts_init >= cmd.order_init.ts_init
@@ -6402,6 +6449,10 @@ impl OrderJournal {
                 .filter(|_| {
                     entry.order.side() == OrderSide::Sell
                         || entry.order.release_submission().is_none()
+                        || entry
+                            .admission
+                            .as_deref()
+                            .is_some_and(|proof| proof.protective_exit)
                 })
                 .context("missing contract owner")?;
             let state = entry.latest.as_ref().context("missing purchase state")?;
@@ -6431,6 +6482,10 @@ impl OrderJournal {
 
     fn reduction_sources(&self, row: &QueueReceipt, at: UnixNanos) -> anyhow::Result<Vec<UUID4>> {
         let requests = self.production_contract_requests()?;
+        anyhow::ensure!(
+            !self.has_protective_exit() || row.trigger.is_some(),
+            "direct exit after conditional purchase"
+        );
         // The netting ID can survive a round trip. A release must never
         // move a protective order onto a later position.
         let at = row.trigger.as_ref().map_or(at, |trigger| {
@@ -8956,7 +9011,7 @@ mod tests {
         #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
-        verify_contract_submission(family, tif, 10, None, false);
+        verify_contract_submission(family, tif, 10, None, false, false);
     }
 
     #[rstest::rstest]
@@ -8965,7 +9020,7 @@ mod tests {
         #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
-        verify_contract_submission(family, tif, lot_size, None, true);
+        verify_contract_submission(family, tif, lot_size, None, true, false);
     }
 
     #[rstest::rstest]
@@ -8973,7 +9028,7 @@ mod tests {
         #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
-        verify_contract_submission(family, tif, 5, None, false);
+        verify_contract_submission(family, tif, 5, None, false, false);
     }
 
     #[rstest::rstest]
@@ -9751,6 +9806,7 @@ mod tests {
                 crate::class_execution::postgres::restart_long_only,
             )),
             false,
+            false,
         );
     }
 
@@ -9773,6 +9829,7 @@ mod tests {
                 crate::class_execution::postgres::restart_long_only,
             )),
             true,
+            false,
         );
     }
 
@@ -9796,6 +9853,39 @@ mod tests {
                 crate::class_execution::postgres::restart_long_only,
             )),
             false,
+            false,
+        );
+    }
+
+    #[rstest::rstest]
+    fn production_derivative_paired_triggers(
+        #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
+        #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
+    ) {
+        verify_contract_submission(family, tif, 5, None, true, true);
+    }
+
+    #[cfg(feature = "production-node")]
+    #[rstest::rstest]
+    #[case::future(InstrumentFamily::Future, TimeInForce::Day, 1)]
+    #[case::option(InstrumentFamily::Option, TimeInForce::Ioc, 2)]
+    #[ignore = "each case requires an empty, isolated PostgreSQL database named nautilus_moex_test"]
+    fn production_derivative_paired_postgres_restart(
+        #[case] family: InstrumentFamily,
+        #[case] tif: TimeInForce,
+        #[case] filled: i64,
+    ) {
+        verify_contract_submission(
+            family,
+            tif,
+            5,
+            Some((
+                filled,
+                true,
+                crate::class_execution::postgres::restart_long_only,
+            )),
+            true,
+            true,
         );
     }
 
@@ -9805,6 +9895,7 @@ mod tests {
         lot_size: u32,
         snapshot: Option<crate::history_recovery::tests::LongSnapshot>,
         triggered: bool,
+        paired: bool,
     ) {
         use nautilus_model::{
             enums::OrderType,
@@ -9890,7 +9981,9 @@ mod tests {
             fees_nanos: 10_000_000,
         };
         let proof = |funding: DerivativeFunding, checked| {
-            DerivativeAdmission::new(&risk, &order, funding, checked).unwrap()
+            let mut proof = DerivativeAdmission::new(&risk, &order, funding, checked).unwrap();
+            proof.protective_exit = paired;
+            proof
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("contracts.jsonl");
@@ -10376,6 +10469,23 @@ mod tests {
                 Rc::new(RefCell::new(VirtualClock::new())),
             )
         };
+
+        let conditional = config
+            .clone()
+            .with_derivative_trigger_long_only(risk.clone())
+            .unwrap();
+        let paired = OrderJournal::reopen_scoped(path, "account", Some(config.instrument))
+            .unwrap()
+            .has_protective_exit();
+        let result = TBankProductionExecutionFactory.create(
+            trader,
+            "TBANK",
+            conditional.as_ref(),
+            CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+            Rc::new(RefCell::new(VirtualClock::new())),
+        );
+        assert_eq!(result.is_ok(), paired);
+        drop(result);
 
         if triggered {
             assert!(resume(risk.clone()).is_err());

@@ -31,7 +31,7 @@ use nautilus_model::{
 use serde::Deserialize;
 
 use crate::{
-    execution_client::DeliveryPolicy,
+    execution_client::{ContractTriggers, DeliveryPolicy},
     order_journal::{FinancialSource, OrderJournal},
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     production_bonds::{BondReferences, BondSaleQuote},
@@ -145,7 +145,7 @@ pub struct SandboxOrderClient {
     bonds: Option<BondReferences>,
     class_terms: Option<Arc<TermsBook>>,
     contract_cancellation: Option<ContractCancellation>,
-    pub(crate) contract_trigger_side: Option<OrderSide>,
+    pub(crate) contract_triggers: ContractTriggers,
     pub(crate) contract_reductions: bool,
     contract_entry_limit: u32,
     risk: Option<crate::production_risk::ProductionAdmissionRisk>,
@@ -580,7 +580,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
-            contract_trigger_side: None,
+            contract_triggers: ContractTriggers::None,
             contract_reductions: false,
             contract_entry_limit: 1,
         })
@@ -609,7 +609,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
-            contract_trigger_side: None,
+            contract_triggers: ContractTriggers::None,
             contract_reductions: false,
             contract_entry_limit: 1,
         })
@@ -649,7 +649,7 @@ impl SandboxOrderClient {
             max_reprice_book_age_ns: None,
             class_terms: None,
             contract_cancellation: None,
-            contract_trigger_side: None,
+            contract_triggers: ContractTriggers::None,
             contract_reductions: false,
             contract_entry_limit: 1,
         })
@@ -3332,7 +3332,7 @@ impl SandboxOrderClient {
         anyhow::ensure!(
             self.environment() == Environment::Production
                 && enabled
-                && (self.contract_trigger_side == Some(order.side()))
+                && (self.contract_triggers.requires(order.side()))
                     == order.release_submission().is_some()
                 && (order.release_submission().is_none()
                     || order
@@ -3376,6 +3376,18 @@ impl SandboxOrderClient {
             .as_ref()
             .context(AdmissionDenied::Risk)?;
         let mut proof = priced.recheck(profile, order, at, max_age_ns)?;
+
+        if self.contract_triggers == ContractTriggers::Both {
+            anyhow::ensure!(
+                self.contract_reductions
+                    && self.contract_entry_limit == 1
+                    && (order.side() == OrderSide::Buy && self.journal.requests().is_empty()
+                        || order.side() == OrderSide::Sell && self.journal.has_protective_exit()),
+                AdmissionDenied::Risk
+            );
+            proof.protective_exit = order.side() == OrderSide::Buy;
+        }
+
         if self.derivative_mode == DerivativeMode::Day
             && self.contract_entry_limit > 1
             && self.journal.requests().is_empty()
@@ -4230,7 +4242,11 @@ impl SandboxOrderClient {
                     && self.derivative_risk.is_none(),
                 "invalid production contract policy"
             );
-            let day = if max_entries == 1 {
+            let day = if self.contract_triggers == ContractTriggers::Both {
+                anyhow::ensure!(max_entries == 1, "conditional entry cannot be repeated");
+                self.journal
+                    .verify_trigger_history(&risk, trader, &scope.verified)?
+            } else if max_entries == 1 {
                 self.journal
                     .verify_long_only_history(&risk, trader, &scope.verified)?
             } else {
@@ -7887,7 +7903,12 @@ pub(crate) mod tests {
     #[rstest::rstest]
     #[tokio::test]
     async fn production_derivative_admission_precedes_publication(
-        #[values(false, true)] triggered: bool,
+        #[values(
+            ContractTriggers::None,
+            ContractTriggers::Purchase,
+            ContractTriggers::Both
+        )]
+        triggers: ContractTriggers,
         #[values(false, true)] future: bool,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
@@ -7904,6 +7925,7 @@ pub(crate) mod tests {
             provider::DerivativeOrderPreview,
         };
 
+        let triggered = triggers.requires(OrderSide::Buy);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("purchase.jsonl");
         let account = Environment::Production.account_id("account").unwrap();
@@ -8001,7 +8023,7 @@ pub(crate) mod tests {
         let cause = trigger.as_ref().map(|t| t.release.event_id);
         order.derivative_release = trigger;
         let event = order.initial_submission_event(&cmd, account, cause, at);
-        owner.contract_trigger_side = triggered.then_some(OrderSide::Buy);
+        owner.contract_reductions = triggers == ContractTriggers::Both;
         let (mut profile, _, _) = setup();
         profile.strategy_id = cmd.strategy_id;
         let seconds = at.as_u64() / 1_000_000_000;
@@ -8075,8 +8097,11 @@ pub(crate) mod tests {
             let mut submitted = order.clone();
             let mut estimate = quote;
             let mut command = Some((at, age));
-            owner.contract_trigger_side =
-                (triggered != (change == "policy")).then_some(OrderSide::Buy);
+            owner.contract_triggers = match change {
+                "policy" if triggered => ContractTriggers::None,
+                "policy" => ContractTriggers::Purchase,
+                _ => triggers,
+            };
             owner.derivative_mode = mode;
             owner.require_exchange_session = true;
 
@@ -8166,6 +8191,10 @@ pub(crate) mod tests {
             Some(event)
         );
         assert!(journal.local_contracts().active());
+        assert_eq!(
+            journal.has_protective_exit(),
+            triggers == ContractTriggers::Both
+        );
     }
 
     #[rstest::rstest]

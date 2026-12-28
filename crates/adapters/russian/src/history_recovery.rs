@@ -2896,6 +2896,7 @@ pub(crate) mod tests {
 
         use crate::{
             execution::SubmissionRisk,
+            execution_client::ContractTriggers,
             order_journal::OrderJournal,
             provider::{DerivativeBatch, DerivativeOrderPreview},
         };
@@ -2919,10 +2920,19 @@ pub(crate) mod tests {
         let entry = owner.journal().order(purchase).unwrap();
         let entry_id = entry.client_order_id();
         let native = original.try_order_owned(&entry_id).unwrap();
+        let paired = owner.journal().has_protective_exit();
+        let triggers = if paired {
+            assert!(triggered);
+            ContractTriggers::Both
+        } else if triggered {
+            ContractTriggers::Exit
+        } else {
+            ContractTriggers::None
+        };
+        owner.contract_triggers = triggers;
         owner
             .enable_contract_long_only(risk.clone(), native.trader_id(), class)
             .unwrap();
-        owner.contract_trigger_side = triggered.then_some(OrderSide::Sell);
         let journal = owner.journal();
         let target = netting_position_id(instrument, native.strategy_id());
         let client = ClientId::from("TBANK");
@@ -3103,13 +3113,17 @@ pub(crate) mod tests {
                 .is_err()
         );
         owner.contract_reductions = true;
-        owner.contract_trigger_side = (!triggered).then_some(OrderSide::Sell);
+        owner.contract_triggers = if triggered {
+            ContractTriggers::None
+        } else {
+            ContractTriggers::Exit
+        };
         assert!(
             owner
                 .recheck_priced_contract(*priced(), &sale, command, later, 1_000)
                 .is_err()
         );
-        owner.contract_trigger_side = triggered.then_some(OrderSide::Sell);
+        owner.contract_triggers = triggers;
         let admission = owner
             .recheck_priced_contract(*priced(), &sale, command, later, 1_000)
             .unwrap();
@@ -3312,7 +3326,7 @@ pub(crate) mod tests {
                 .unwrap();
                 let candidate = plan.standalone_command().unwrap();
                 let check = |command: &SubmitOrder| restored.check_flat_contract_preview(command);
-                if filled == 1 {
+                if filled == 1 || paired {
                     assert!(check(candidate).is_err());
                 } else {
                     check(candidate).unwrap();
@@ -3664,7 +3678,7 @@ pub(crate) mod tests {
                 && selected == filled
             {
                 restart(&path, class, &cache, state, status, risk);
-                if filled == 2 {
+                if filled == 2 && !paired {
                     let (path, orders, state, status) = reentry.unwrap();
                     restart(&path, class, &orders, state, status, risk);
                 }
@@ -4051,8 +4065,22 @@ pub(crate) mod tests {
                     false,
                 );
             } else {
-                if let Some((expected, _, restart)) = snapshot
+                if journal.has_protective_exit() && filled == 2 {
+                    if let Some((_, _, restart)) = snapshot {
+                        restart(path, &class, cache, state, status, risk);
+                    }
+                    verify_contract_exit(
+                        path,
+                        &class,
+                        &history,
+                        risk,
+                        cache,
+                        (&rows, &wire, true),
+                        snapshot,
+                    );
+                } else if let Some((expected, _, restart)) = snapshot
                     && filled == expected
+                    && !journal.has_protective_exit()
                 {
                     restart(path, &class, cache, state, status, risk);
                 }

@@ -617,13 +617,22 @@ impl ClassExecutionClient {
         Ok(self)
     }
 
+    pub(crate) fn with_contract_trigger_long_only(
+        mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Self> {
+        self.owner()?.try_lock()?.contract_triggers = ContractTriggers::Both;
+        self.contract_triggers = ContractTriggers::Both;
+        self.with_contract_long_only(risk)
+    }
+
     pub(crate) fn with_contract_trigger_exit(
         self,
         risk: crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Self> {
         let mut client = self.with_contract_long_only(risk)?;
-        client.owner()?.try_lock()?.contract_trigger_side = Some(OrderSide::Sell);
-        client.contract_trigger_side = Some(OrderSide::Sell);
+        client.owner()?.try_lock()?.contract_triggers = ContractTriggers::Exit;
+        client.contract_triggers = ContractTriggers::Exit;
         Ok(client)
     }
 
@@ -633,8 +642,8 @@ impl ClassExecutionClient {
     ) -> anyhow::Result<Self> {
         let mut client = self.with_contract_purchase(risk)?;
         if !client.local_contracts.active() {
-            client.owner()?.try_lock()?.contract_trigger_side = Some(OrderSide::Buy);
-            client.contract_trigger_side = Some(OrderSide::Buy);
+            client.owner()?.try_lock()?.contract_triggers = ContractTriggers::Purchase;
+            client.contract_triggers = ContractTriggers::Purchase;
         }
         Ok(client)
     }
@@ -2018,7 +2027,7 @@ pub(super) async fn price_contracts(
     anyhow::ensure!(
         trigger.is_none()
             || admitted.is_some()
-                && trigger.is_some_and(|t| owner.contract_trigger_side == Some(t.limit.order_side)
+                && trigger.is_some_and(|t| owner.contract_triggers.requires(t.limit.order_side)
                     && t.limit.reduce_only != owner.journal().requests().is_empty()),
         "unexpected contract trigger pricing"
     );

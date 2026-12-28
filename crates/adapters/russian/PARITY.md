@@ -5925,6 +5925,23 @@ a conditional opening, short sales and reentry are disabled. Keep the
 original journal and native cache on restart. Live broker execution of
 protective sales remains unverified.
 
+For a conditional entry followed by conditional exits, select
+`config.with_derivative_trigger_long_only(risk)?` in Rust or
+`config.with_derivative_trigger_long_only(risk_profile_json)` in Python.
+This policy can send real orders. Submit one local DAY or IOC buy on the
+anchor future or option. Once the opening order settles, the same strategy
+can submit a separate reduce-only IOC sell against the native netting
+position. Both sides require a standalone stop limit, limit if touched
+or trailing stop limit triggered on the same instrument.
+
+The strategy must place each protective order explicitly, including a
+fresh order after a partial exit settles. Keep the node and feed running.
+There is no automatic bracket or offline protection. Direct orders, short
+sales and reentry are disabled. The journal records exit authority with
+the opening purchase. Changing configuration cannot grant this authority
+to an earlier conditional purchase. Live broker execution of the paired
+orders remains unverified.
+
 To authorize multiple entries, use
 `config.with_derivative_cycles(risk, max_entries)?` in Rust or
 `config.with_derivative_cycles(risk_profile_json, max_entries)` in Python

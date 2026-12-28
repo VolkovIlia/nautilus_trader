@@ -6476,6 +6476,20 @@ pub(crate) fn check_cancellation_policy(
     assert!(policy.with_derivative_long_only(&profile).is_err());
     assert!(observer.with_derivative_long_only(&invalid).is_err());
     assert!(observer.with_derivative_long_only("{}").is_err());
+    let paired = observer
+        .with_derivative_trigger_long_only(&profile)
+        .unwrap();
+    assert_eq!(
+        paired.authorized_strategy_id(),
+        long.authorized_strategy_id()
+    );
+    assert!(paired.with_derivative_trigger_exit(&profile).is_err());
+    assert!(long.with_derivative_trigger_long_only(&profile).is_err());
+    assert!(
+        observer
+            .with_derivative_trigger_long_only(&invalid)
+            .is_err()
+    );
     let exit = observer.with_derivative_trigger_exit(&profile).unwrap();
     assert_eq!(exit.authorized_strategy_id(), long.authorized_strategy_id());
     assert!(exit.with_derivative_trigger_purchase(&profile).is_err());
@@ -6788,6 +6802,7 @@ impl PyTBankProductionExecutionClientConfig {
             Some((
                 ContractPolicy::OpeningPurchase
                 | ContractPolicy::TriggerPurchase
+                | ContractPolicy::TriggerLongOnly
                 | ContractPolicy::TriggerExit
                 | ContractPolicy::LongOnly
                 | ContractPolicy::Cycles(_)
@@ -7246,6 +7261,12 @@ impl PyTBankProductionExecutionClientConfig {
     /// reduce this strategy's settled long position using IOC.
     fn with_derivative_cycles(&self, risk_profile_json: &str, max_entries: u32) -> PyResult<Self> {
         self.with_contract_policy(ContractPolicy::Cycles(max_entries), risk_profile_json)
+    }
+
+    /// Permit one emulated DAY or IOC purchase followed by emulated reduce-only
+    /// IOC limit sales of the settled position. Both sides require local triggers.
+    fn with_derivative_trigger_long_only(&self, risk_profile_json: &str) -> PyResult<Self> {
+        self.with_contract_policy(ContractPolicy::TriggerLongOnly, risk_profile_json)
     }
 
     /// Permit one direct DAY or IOC purchase and protective IOC limit sales

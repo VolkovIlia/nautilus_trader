@@ -23,6 +23,7 @@ struct ReplayFactory {
     state: AccountState,
     status: ExecutionMassStatus,
     prior: Prior,
+    paired: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,7 @@ impl ExecutionClientFactory for ReplayFactory {
             adapter,
             cache,
             prior: self.prior,
+            paired: self.paired,
             state: self.state.clone(),
             status: self.status.clone(),
             connected: false,
@@ -80,6 +82,7 @@ struct ReplayClient {
     adapter: Box<dyn ExecutionClient>,
     cache: CacheView,
     prior: Prior,
+    paired: bool,
     state: AccountState,
     status: ExecutionMassStatus,
     connected: bool,
@@ -150,7 +153,10 @@ impl ExecutionClient for ReplayClient {
                 return Ok(());
             }
             Prior::TriggerReleased | Prior::TriggerSettled => {
-                assert!(!self.adapter.requires_netting_reduction_target());
+                assert_eq!(
+                    self.adapter.requires_netting_reduction_target(),
+                    self.paired
+                );
                 let reports = self.status.order_reports();
                 assert_eq!(reports.len(), 1);
                 let report = reports.values().next().unwrap();
@@ -490,14 +496,15 @@ fn restart_cuts(
             .map(|item| item.manifest.mapping.instrument)
             .collect(),
     };
-    let day_group = crate::order_journal::OrderJournal::reopen_scoped(
+    let retained = crate::order_journal::OrderJournal::reopen_scoped(
         &config.reconciliation.journal_path,
         "account",
         Some(config.instrument),
     )
-    .unwrap()
-    .day_group()
-    .cloned();
+    .unwrap();
+    let paired = retained.has_protective_exit();
+    let day_group = retained.day_group().cloned();
+    drop(retained);
     let mut orders: Vec<_> = status
         .order_reports()
         .values()
@@ -592,7 +599,12 @@ fn restart_cuts(
                 )
             } else {
                 risk.map(|risk| {
-                    if matches!(prior, Prior::TriggerReleased | Prior::TriggerSettled) {
+                    if paired {
+                        config
+                            .clone()
+                            .with_derivative_trigger_long_only(risk)
+                            .unwrap()
+                    } else if matches!(prior, Prior::TriggerReleased | Prior::TriggerSettled) {
                         config
                             .clone()
                             .with_derivative_trigger_purchase(risk)
@@ -610,7 +622,9 @@ fn restart_cuts(
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(run_node(config, orders, state, status, prior, policy));
+                .block_on(run_node(
+                    config, orders, state, status, prior, policy, paired,
+                ));
         })
         .join()
         .unwrap();
@@ -624,6 +638,7 @@ async fn run_node(
     status: ExecutionMassStatus,
     prior: Prior,
     policy: Option<Box<dyn ClientConfig>>,
+    paired: bool,
 ) {
     let trader = orders[0].trader_id();
     let db = PostgresCacheConfig::default();
@@ -679,6 +694,7 @@ async fn run_node(
                 state: state.clone(),
                 status: status.clone(),
                 prior,
+                paired,
             }),
             policy.unwrap_or_else(|| Box::new(config)),
         )

@@ -949,7 +949,10 @@ impl ClassExecutionClient {
             );
         }
         // Production reduction pricing needs the original target and reduce-only flag.
-        if release.is_some() && self.contract_trigger_side == Some(OrderSide::Sell) {
+        if release.is_some()
+            && cmd.order_init.reduce_only
+            && self.contract_triggers.requires(OrderSide::Sell)
+        {
             anyhow::ensure!(
                 snapshot.peers.is_empty()
                     && cmd.order_init.reduce_only
@@ -1097,17 +1100,15 @@ impl ClassExecutionClient {
                 "expected one production contract order"
             );
 
-            if self.contract_trigger_side == Some(OrderSide::Buy)
-                || closing && self.contract_trigger_side == Some(OrderSide::Sell)
-            {
+            if self.contract_triggers.requires(cmd.order_init.order_side) {
                 let order = cache.try_order_owned(&cmd.client_order_id)?;
                 let owner = self.owner()?.try_lock()?;
                 anyhow::ensure!(
-                    self.contract_trigger_side == Some(order.order_side())
+                    self.contract_triggers.requires(order.order_side())
                         && closing == order.is_reduce_only()
                         && closing == cmd.position_id.is_some()
                         && closing == self.local_contracts.active()
-                        && owner.contract_trigger_side == self.contract_trigger_side
+                        && owner.contract_triggers == self.contract_triggers
                         && owner.journal().requests().is_empty() != closing
                         && owner.journal().pending().is_empty()
                         && owner.journal().production_scope().len() == 1
@@ -1210,7 +1211,7 @@ impl ClassExecutionClient {
             self.resolve_standalone(&cache, cmd, mode, &mut snapshot)?
         };
 
-        if self.contract_trigger_side == Some(cmd.order_init.order_side) {
+        if self.contract_triggers.requires(cmd.order_init.order_side) {
             anyhow::ensure!(
                 release_id.is_some() && snapshot.trigger.is_some(),
                 "missing contract trigger"
@@ -1673,7 +1674,7 @@ impl Batch {
             };
             anyhow::ensure!(
                 !self.list
-                    && (owner.contract_trigger_side == Some(cmd.order_init.order_side))
+                    && (owner.contract_triggers.requires(cmd.order_init.order_side))
                         == release_id.is_some()
                     && release_id
                         == snapshot
@@ -2004,7 +2005,12 @@ mod tests {
     #[rstest::rstest]
     #[tokio::test]
     async fn production_derivative_purchase_denies_expired_command_before_rpc(
-        #[values(false, true)] triggered: bool,
+        #[values(
+            ContractTriggers::None,
+            ContractTriggers::Purchase,
+            ContractTriggers::Both
+        )]
+        triggers: ContractTriggers,
         #[values(false, true)] future: bool,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
@@ -2014,6 +2020,7 @@ mod tests {
             execution_client::{TBankProductionExecutionConfig, TBankProductionExecutionFactory},
             production_risk::{ProductionDerivativeRisk, tests::setup},
         };
+        let triggered = triggers.requires(OrderSide::Buy);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("purchase.jsonl");
         let account = Environment::Production.account_id("account").unwrap();
@@ -2116,7 +2123,11 @@ mod tests {
         cache.add_order(native, None, Some(client), false).unwrap();
         let cache = CacheView::new(Rc::new(RefCell::new(cache)));
         let node_clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let policy = if triggered {
+        let policy = if triggers == ContractTriggers::Both {
+            config
+                .clone()
+                .with_derivative_trigger_long_only(risk.clone())
+        } else if triggered {
             config
                 .clone()
                 .with_derivative_trigger_purchase(risk.clone())
@@ -2144,7 +2155,9 @@ mod tests {
             ClassMode::ProductionDerivative(&config),
         )
         .unwrap();
-        let mut adapter = if triggered {
+        let mut adapter = if triggers == ContractTriggers::Both {
+            adapter.with_contract_trigger_long_only(risk)
+        } else if triggered {
             adapter.with_contract_trigger_purchase(risk)
         } else {
             adapter.with_contract_purchase(risk)

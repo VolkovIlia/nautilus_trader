@@ -623,6 +623,8 @@ pub(crate) struct DerivativeAdmission {
     // The first admission pins the full group before any broker mutation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) day_group: Option<Box<DayGroup>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) protective_exit: bool,
     funding: DerivativeFunding,
 }
 
@@ -752,6 +754,7 @@ impl DerivativeAdmission {
             reduction: None,
             reopening: None,
             day_group: None,
+            protective_exit: false,
             funding,
         };
         admission.verify(order, replacement)?;
@@ -1013,6 +1016,7 @@ impl DerivativeAdmission {
         anyhow::ensure!(
             self.reduction.is_some()
                 && purchase.reduction.is_none()
+                && (!purchase.protective_exit || self.trigger.is_some())
                 && self.checked_at >= purchase.checked_at
                 && self.risk == purchase.risk,
             "contract sale differs from original purchase policy"
@@ -1236,6 +1240,21 @@ impl DerivativeAdmission {
         order: &PreparedOrder,
         replacement: Option<(UUID4, &PreparedOrder)>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.protective_exit
+                || (self.day_group.is_none()
+                    && self.reopening.is_none()
+                    && self.reduction.is_none()
+                    && replacement.is_none()
+                    && order.side() == OrderSide::Buy
+                    && order.release_submission().is_some()
+                    && order
+                        .contract_submission()
+                        .is_some_and(|event| Environment::Production
+                            .account_id(order.account())
+                            .is_ok_and(|id| id == event.account_id))),
+            "invalid protective exit authority"
+        );
         anyhow::ensure!(
             self.day_group.is_none()
                 || (replacement.is_none()

@@ -4067,11 +4067,31 @@ impl DeliveryPolicy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContractTriggers {
+    None,
+    Purchase,
+    Exit,
+    Both,
+}
+
+impl ContractTriggers {
+    pub(crate) fn requires(self, side: OrderSide) -> bool {
+        match self {
+            Self::None => false,
+            Self::Purchase => side == OrderSide::Buy,
+            Self::Exit => side == OrderSide::Sell,
+            Self::Both => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContractPolicy {
     CancelOnly,
     OpeningPurchase,
     TriggerPurchase,
     TriggerExit,
+    TriggerLongOnly,
     LongOnly,
     Cycles(u32),
     DayGroup(u32),
@@ -4420,6 +4440,18 @@ impl TBankProductionExecutionConfig {
         self.with_contract_policy(ContractPolicy::OpeningPurchase, risk)
     }
 
+    /// Permit one emulated DAY or IOC purchase followed by emulated reduce-only
+    /// IOC limit sales of the settled position. Both sides require local triggers.
+    ///
+    /// # Errors
+    /// Returns an error if inventory is invalid or contract limits are missing.
+    pub fn with_derivative_trigger_long_only(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_contract_policy(ContractPolicy::TriggerLongOnly, risk)
+    }
+
     /// Permit one direct DAY or IOC purchase and protective IOC limit sales
     /// released by `OrderEmulator` against the settled local long position.
     ///
@@ -4504,6 +4536,7 @@ impl TBankProductionExecutionConfig {
             policy,
             ContractPolicy::OpeningPurchase
                 | ContractPolicy::TriggerPurchase
+                | ContractPolicy::TriggerLongOnly
                 | ContractPolicy::TriggerExit
                 | ContractPolicy::LongOnly
                 | ContractPolicy::Cycles(_)
@@ -4799,6 +4832,9 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                     }
                     ContractPolicy::Cycles(limit) => {
                         client.with_contract_cycles(config.risk.clone(), limit)?
+                    }
+                    ContractPolicy::TriggerLongOnly => {
+                        client.with_contract_trigger_long_only(config.risk.clone())?
                     }
                     ContractPolicy::TriggerExit => {
                         client.with_contract_trigger_exit(config.risk.clone())?
