@@ -2220,7 +2220,7 @@ impl PyTBankHistoryClient {
                 .map_err(to_pyruntime_err)?;
             Ok((
                 PyTBankCashHistoryAudit::from(audit),
-                PyTBankCashOpening { inner },
+                PyTBankCashOpening::from(inner),
             ))
         })
     }
@@ -2255,7 +2255,7 @@ impl PyTBankHistoryClient {
             Ok((
                 PyTBankCashHistoryAudit::from(previous),
                 PyTBankCashHistoryAudit::from(current),
-                PyTBankCashOpening { inner },
+                PyTBankCashOpening::from(inner),
                 value,
             ))
         })
@@ -5102,6 +5102,12 @@ pub(crate) struct PyTBankCashOpening {
     inner: crate::history_recovery::ProductionCashOpening,
 }
 
+impl From<crate::history_recovery::ProductionCashOpening> for PyTBankCashOpening {
+    fn from(inner: crate::history_recovery::ProductionCashOpening) -> Self {
+        Self { inner }
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankCashOpening {
@@ -5243,6 +5249,25 @@ impl PyTBankCashHistoryAudit {
         self.inner
             .opening_equity_rub_nanos(&previous.inner, &opening.inner, max_span_ns)
             .map_err(to_pyvalue_err)
+    }
+
+    /// Return a private production profile for the specified account and Moscow day.
+    /// Operator limits must omit opening equity. No configuration is modified.
+    #[pyo3(signature = (previous, opening, limits_json, *, max_span_ns))]
+    fn prepare_cash_risk_json(
+        &self,
+        previous: &Self,
+        opening: &PyTBankCashOpening,
+        limits_json: &str,
+        max_span_ns: u64,
+    ) -> PyResult<String> {
+        let limits = serde_json::from_str(limits_json)
+            .map_err(|_| to_pyvalue_err("invalid production cash day limits"))?;
+        let risk = self
+            .inner
+            .prepare_cash_risk(&previous.inner, &opening.inner, limits, max_span_ns)
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&risk).map_err(to_pyvalue_err)
     }
 
     /// Evaluate the observed Moscow day including outstanding and proposed fees.

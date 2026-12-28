@@ -825,15 +825,43 @@ authorized identities and `day_start_secs` to the Unix timestamp of Moscow
 midnight. Refresh the profile for each day, retaining the original opening value
 across intraday restarts.
 
+To prepare the profile using [paired midnight audits](PARITY.md),
+supply a private JSON object with `broker_account`, `strategy_id`,
+`day_start_secs`, `max_daily_loss_rub_nanos` and `limits`. Omit
+`opening_equity_rub_nanos`. The client checks the intended account and
+day and derives the opening value from both observations.
+
+```python
+previous, audit, opening, _ = await client.audit_production_cash_rollover(
+    provider,
+    broker_account,
+    day_start_secs,
+)
+risk_profile_json = audit.prepare_cash_risk_json(
+    previous,
+    opening,
+    limits_json,
+    max_span_ns=120_000_000_000,
+)
+```
+
+In Rust, pass `ProductionCashDayLimits` to
+`ProductionCashHistoryAudit::prepare_cash_risk`. Store the returned
+`ProductionCashRisk` or Python JSON in private storage and reuse it for
+the same Moscow day. The method does not install a configuration or
+change exposure limits. The execution client checks instrument scope,
+access, strategy and the current day separately.
+
 Specify each instrument once per map. The Rust and Python configuration
 readers reject duplicate IDs in `limits` and derivative `max_short_units`,
 including equivalent JSON escapes. Pass the original JSON to the reader.
 Converting JSON to a dictionary first can silently discard an earlier cap.
 
 Use integer RUB nanounits for `opening_equity_rub_nanos` and
-`max_daily_loss_rub_nanos`. The drawdown check uses broker portfolio equity,
-including deposits and withdrawals. Use an account without intraday transfers
-for this check. It cannot provide cash-flow-adjusted PnL or guarantee a fill
+`max_daily_loss_rub_nanos`. The daily loss check subtracts confirmed net external transfers since
+Moscow midnight from reported equity. This keeps deposits and withdrawals
+out of the performance calculation. A missing transfer history prevents the
+adjustment. The check cannot detect unreported flows or guarantee a fill
 price. Map each permitted native instrument ID under `limits` to positive
 `max_order_units` and `max_position_units` in security units. Existing holdings
 count toward the position cap. The profile admits only covered sales at the

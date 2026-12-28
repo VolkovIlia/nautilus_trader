@@ -8722,6 +8722,16 @@ detection. No exact midnight tick is inferred. Two daytime observations
 cannot establish an earlier opening value. Neither comparison sets
 the trading profile.
 
+To bind explicit limits to these observations, use
+`audit.prepare_cash_risk_json(previous, opening, limits_json, max_span_ns=...)`
+in Python or `ProductionCashHistoryAudit::prepare_cash_risk` in Rust.
+The [day limits](README.md#production-cash-admission) must name the same
+broker account and Moscow day. They must specify a strategy, a positive
+daily loss allowance smaller than opening equity and positive per-instrument
+caps. The method rejects caller-supplied opening equity in the limits JSON.
+It returns a new profile for private storage. Intraday restarts reuse that
+profile so later losses cannot reset the original floor.
+
 To inspect a reconciled production cash observation, use
 `ProductionCashHistoryAudit::daily_equity(&profile, fees_rub_nanos)`
 in Rust or `audit.daily_equity(risk_profile_json, fees_rub_nanos)` in

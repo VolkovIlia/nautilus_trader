@@ -76,6 +76,22 @@ pub struct CashPositionLimits {
     pub max_position_units: i64,
 }
 
+/// Explicit operator limits for one account, strategy and Moscow day.
+/// The opening valuation comes exclusively from paired cash audits.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProductionCashDayLimits {
+    pub broker_account: String,
+    pub strategy_id: StrategyId,
+    pub day_start_secs: u64,
+    pub max_daily_loss_rub_nanos: i128,
+    #[serde(
+        serialize_with = "crate::history_recovery::serialize_sorted_map",
+        deserialize_with = "deserialize_limits"
+    )]
+    pub limits: HashMap<InstrumentId, CashPositionLimits>,
+}
+
 /// Operator-owned, single Moscow day limits. Opening equity precedes transfers at midnight.
 /// The cash route disables margin consent independently of this profile.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -113,6 +129,46 @@ impl DailyCashEquity {
 }
 
 impl crate::production_cash::ProductionCashHistoryAudit {
+    /// Bind one day's operator limits to the audited valuation across Moscow midnight.
+    /// The resulting profile can be retained unchanged for intraday restarts.
+    /// This does not install a profile or authorize any order.
+    ///
+    /// # Errors
+    /// Returns an error if observations conflict, the account or day differs,
+    /// limits are invalid or a transfer occurs at or after the opening boundary.
+    pub fn prepare_cash_risk(
+        &self,
+        previous: &Self,
+        opening: &crate::history_recovery::ProductionCashOpening,
+        limits: ProductionCashDayLimits,
+        max_span_ns: u64,
+    ) -> anyhow::Result<ProductionCashRisk> {
+        anyhow::ensure!(
+            limits.broker_account == self.account.access.account
+                && limits.day_start_secs == opening.day_start_secs,
+            "cash limits differ from opening account or day"
+        );
+        let value = self.opening_equity_rub_nanos(previous, opening, max_span_ns)?;
+        let profile = ProductionCashRisk {
+            broker_account: limits.broker_account,
+            day_start_secs: limits.day_start_secs,
+            strategy_id: limits.strategy_id,
+            opening_equity_rub_nanos: value,
+            max_daily_loss_rub_nanos: limits.max_daily_loss_rub_nanos,
+            limits: limits.limits,
+        };
+        let equity = self.daily_equity(&profile, 0)?;
+        anyhow::ensure!(
+            equity.adjusted_rub_nanos == value
+                && self
+                    .transfers
+                    .iter()
+                    .all(|transfer| transfer.at.as_u64() / 1_000_000_000 < opening.day_start_secs),
+            "cash transfer at or after audited opening"
+        );
+        Ok(profile)
+    }
+
     /// Apply a cash profile to this historical cut without granting trading permission.
     /// Include all outstanding and proposed fees in the estimate.
     ///
@@ -722,6 +778,146 @@ pub(crate) mod tests {
             });
         }
         audit
+    }
+
+    fn opening_limits() -> (
+        ProductionCashDayLimits,
+        crate::history_recovery::ProductionCashOpening,
+    ) {
+        let (profile, _, _) = setup();
+        let limits = ProductionCashDayLimits {
+            broker_account: profile.broker_account,
+            strategy_id: profile.strategy_id,
+            day_start_secs: profile.day_start_secs,
+            max_daily_loss_rub_nanos: profile.max_daily_loss_rub_nanos,
+            limits: profile.limits,
+        };
+        let opening = crate::history_recovery::ProductionCashOpening {
+            day_start_secs: limits.day_start_secs,
+            cash_rub_nanos: 0,
+            holdings: HashMap::from([(InstrumentId::from("TEST.MOEX"), 1)]),
+        };
+        (limits, opening)
+    }
+
+    #[rstest::rstest]
+    fn cash_opening_profile_survives_restart_without_resetting_the_daily_floor() {
+        let (limits, opening) = opening_limits();
+        let prior = boundary_audit(-1, true);
+        let current = boundary_audit(0, true);
+        let profile = current
+            .prepare_cash_risk(&prior, &opening, limits.clone(), 1)
+            .unwrap();
+        assert_eq!(profile.opening_equity_rub_nanos, 901);
+        assert_eq!(profile.limits, limits.limits);
+        assert_eq!(profile.strategy_id, limits.strategy_id);
+        let encoded = serde_json::to_string(&profile).unwrap();
+        let restored: ProductionCashRisk = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(profile, restored);
+        let mut later = boundary_audit(42, true);
+        later
+            .account
+            .inventory
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos = 805;
+        let equity = later.daily_equity(&restored, 4).unwrap();
+        assert_eq!(equity.floor_rub_nanos, 801);
+        assert!(!equity.above_floor());
+        assert!(later.daily_equity(&restored, 3).unwrap().above_floor());
+        assert!(
+            later
+                .prepare_cash_risk(&current, &opening, limits, 100)
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case("account")]
+    #[case("day")]
+    #[case("external")]
+    #[case("loss")]
+    #[case("units")]
+    #[case("empty")]
+    #[case("valuation")]
+    #[case("opening")]
+    #[case("transfer")]
+    fn cash_opening_profile_rejects_conflicting_evidence(#[case] change: &str) {
+        let (mut limits, mut opening) = opening_limits();
+        let mut prior = boundary_audit(-1, true);
+        let mut current = boundary_audit(0, true);
+
+        match change {
+            "account" => limits.broker_account = "other".into(),
+            "day" => limits.day_start_secs += 86_400,
+            "external" => limits.strategy_id = StrategyId::external(),
+            "loss" => limits.max_daily_loss_rub_nanos = 901,
+            "units" => limits.limits.values_mut().next().unwrap().max_order_units = 0,
+            "empty" => limits.limits.clear(),
+            "valuation" => current.account.inventory.reported_portfolio_value = None,
+            "opening" => opening.holdings.clear(),
+            "transfer" => {
+                current.transfers = daily_audit().1.transfers;
+                current.transfers[1].amount_nanos = -current.transfers[0].amount_nanos;
+                prior.transfers.clone_from(&current.transfers);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            current
+                .prepare_cash_risk(&prior, &opening, limits, 1)
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "python")]
+    #[rstest::rstest]
+    fn python_cash_opening_profile_round_trips_into_daily_equity() {
+        use pyo3::{prelude::*, types::PyDict};
+
+        use crate::python::{PyTBankCashHistoryAudit, PyTBankCashOpening};
+
+        let (limits, opening) = opening_limits();
+        let json = serde_json::to_string(&limits).unwrap();
+        let prior = boundary_audit(-1, true);
+        let current = boundary_audit(0, true);
+        let expected = current
+            .prepare_cash_risk(&prior, &opening, limits, 1)
+            .unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let previous = Py::new(py, PyTBankCashHistoryAudit::from(prior)).unwrap();
+            let audit = Py::new(py, PyTBankCashHistoryAudit::from(current)).unwrap();
+            let start = Py::new(py, PyTBankCashOpening::from(opening)).unwrap();
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("max_span_ns", 1).unwrap();
+            let prepare = |input: &str| {
+                audit.bind(py).call_method(
+                    "prepare_cash_risk_json",
+                    (&previous, &start, input),
+                    Some(&kwargs),
+                )
+            };
+            let encoded = prepare(&json).unwrap().extract::<String>().unwrap();
+            assert_eq!(
+                serde_json::from_str::<ProductionCashRisk>(&encoded).unwrap(),
+                expected
+            );
+            assert!(prepare(&encoded).is_err());
+            assert!(prepare("{}").is_err());
+            let equity = audit
+                .bind(py)
+                .call_method1("daily_equity", (&encoded, 100))
+                .unwrap();
+            assert!(
+                !equity
+                    .getattr("above_floor")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+        });
     }
 
     #[rstest::rstest]

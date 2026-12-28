@@ -384,6 +384,14 @@ class TBankCashHistoryAudit:
     def opening_equity_rub_nanos(
         self, previous: TBankCashHistoryAudit, opening: TBankCashOpening, *, max_span_ns: int
     ) -> int: ...
+    def prepare_cash_risk_json(
+        self,
+        previous: TBankCashHistoryAudit,
+        opening: TBankCashOpening,
+        limits_json: str,
+        *,
+        max_span_ns: int,
+    ) -> str: ...
     def daily_equity(self, risk_profile_json: str, fees_rub_nanos: int) -> TBankDailyCashEquity: ...
 
 @typing.final
