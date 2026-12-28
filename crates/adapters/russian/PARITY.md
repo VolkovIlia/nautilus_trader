@@ -4310,6 +4310,24 @@ identity must agree across both responses. Replacements retain their
 price check across all statuses. A fill can have a better execution
 price than the initial limit.
 
+## Price increments on MOEX
+
+The instrument's price increment is mandatory for MOEX orders. A price can
+have the correct decimal precision and still be off the exchange grid. For
+example, `81.9040` is not a multiple of `0.0025`. RiskEngine rejects such
+limit and trigger prices with `PRICE_NOT_MULTIPLE_OF_TICK`, including on
+amendment. A locally held order uses the trigger instrument's grid for its
+stop and the traded instrument's grid for its limit. Invalid modifications
+leave the previously held order unchanged.
+
+The simulator checks executable quote, trade, bar and book prices before
+using them. The emulator checks both cached and incoming trigger observations.
+Risk checks skip off-grid market observations and can fall back to another
+eligible price. Currency conversion skips an invalid quote pair and requires
+valid bid and ask bars for a bar-based rate. The raw market data remain
+available for diagnostics. These checks do not round prices or replace the
+age limits below.
+
 ## Market price age in RiskEngine
 
 Use the same age limit in live and backtest risk configurations to bound

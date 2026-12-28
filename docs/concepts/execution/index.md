@@ -478,6 +478,7 @@ cross or immediately match. Other venue rejections leave it `false`.
 | ------------------------------------------------ | ------------------------------------------------------------------------------------- |
 | `PRICE_PRECISION_EXCEEDS_MAXIMUM`                | The price precision exceeds the instrument maximum.                                   |
 | `PRICE_NOT_POSITIVE`                             | The price is not positive.                                                            |
+| `PRICE_NOT_MULTIPLE_OF_TICK`                     | The price is not a multiple of the mandatory exchange price increment.                |
 | `QUANTITY_PRECISION_EXCEEDS_MAXIMUM`             | The quantity precision exceeds the instrument maximum.                                |
 | `QUANTITY_CONVERSION_FAILED`                     | The order quantity could not be converted for risk checks.                            |
 | `QUANTITY_EXCEEDS_MAXIMUM`                       | The effective order quantity exceeds the instrument maximum.                          |

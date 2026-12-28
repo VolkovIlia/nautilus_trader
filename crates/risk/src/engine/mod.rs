@@ -3347,7 +3347,7 @@ impl RiskEngine {
         for order in orders {
             let price = match order {
                 OrderAny::Market(_) | OrderAny::MarketToLimit(_) => {
-                    self.market_order_price(instrument.id(), order.order_side())
+                    self.market_order_price(instrument, order.order_side())
                 }
                 _ => None,
             };
@@ -3649,9 +3649,10 @@ impl RiskEngine {
 
     fn market_order_price(
         &self,
-        instrument_id: InstrumentId,
+        instrument: &InstrumentAny,
         order_side: OrderSide,
     ) -> Option<Price> {
+        let instrument_id = instrument.id();
         let price_type = match order_side {
             OrderSide::Buy => PriceType::Ask,
             OrderSide::Sell => PriceType::Bid,
@@ -3661,6 +3662,8 @@ impl RiskEngine {
         let cache = self.cache.borrow();
         if let Some(quote) = cache.quote(&instrument_id)
             && usable(quote.ts_event)
+            && instrument.matches_required_price_increment(quote.bid_price)
+            && instrument.matches_required_price_increment(quote.ask_price)
         {
             return Some(match order_side {
                 OrderSide::Buy => quote.ask_price,
@@ -3670,6 +3673,7 @@ impl RiskEngine {
 
         if let Some(trade) = cache.trade(&instrument_id)
             && usable(trade.ts_event)
+            && instrument.matches_required_price_increment(trade.price)
         {
             return Some(trade.price);
         }
@@ -3685,7 +3689,10 @@ impl RiskEngine {
                 .filter_map(|bar_type| {
                     cache
                         .bar(bar_type)
-                        .filter(|bar| usable(bar.ts_event))
+                        .filter(|bar| {
+                            usable(bar.ts_event)
+                                && instrument.matches_required_price_increment(bar.close)
+                        })
                         .map(|bar| (bar.ts_init, *bar_type, bar.close))
                 })
                 .max_by_key(|(ts_init, bar_type, _)| (*ts_init, *bar_type))
@@ -3829,7 +3836,7 @@ impl RiskEngine {
             });
         }
 
-        None
+        instrument.order_tick_rejection(price_val, field)
     }
 
     fn check_quantity(
@@ -4590,6 +4597,9 @@ impl AccountRisk<'_> {
         if trigger_type != TriggerType::BidAsk
             && let Some(trade) = cache.trade(&self.instrument.id())
             && usable(trade.ts_event)
+            && self
+                .instrument
+                .matches_required_price_increment(trade.price)
         {
             return trailing_stop_calculate_with_last(
                 self.instrument.price_increment(),
@@ -4607,6 +4617,12 @@ impl AccountRisk<'_> {
             TriggerType::BidAsk | TriggerType::LastOrBidAsk
         ) && let Some(quote) = cache.quote(&self.instrument.id())
             && usable(quote.ts_event)
+            && self
+                .instrument
+                .matches_required_price_increment(quote.bid_price)
+            && self
+                .instrument
+                .matches_required_price_increment(quote.ask_price)
         {
             return trailing_stop_calculate_with_bid_ask(
                 self.instrument.price_increment(),

@@ -91,6 +91,17 @@ pub enum OrderDeniedReason {
         price: Price,
     },
 
+    /// The price is not a multiple of the mandatory exchange price increment.
+    #[error("PRICE_NOT_MULTIPLE_OF_TICK: field={field}, price={price}, tick={tick}")]
+    PriceNotMultipleOfTick {
+        /// The price field being validated.
+        field: OrderPriceField,
+        /// The submitted price.
+        price: Price,
+        /// The required price increment.
+        tick: Price,
+    },
+
     /// The quantity precision exceeds the instrument maximum.
     #[error(
         "QUANTITY_PRECISION_EXCEEDS_MAXIMUM: quantity={quantity}, precision={quantity_precision}, max_precision={max_precision}"
@@ -493,6 +504,7 @@ impl OrderDeniedCode {
         match self {
             Self::PricePrecisionExceedsMaximum => "The price precision exceeds the instrument maximum.",
             Self::PriceNotPositive => "The price is not positive.",
+            Self::PriceNotMultipleOfTick => "The price is not a multiple of the mandatory exchange price increment.",
             Self::QuantityPrecisionExceedsMaximum => "The quantity precision exceeds the instrument maximum.",
             Self::QuantityConversionFailed => "The order quantity could not be converted for risk checks.",
             Self::QuantityExceedsMaximum => "The effective order quantity exceeds the instrument maximum.",
@@ -937,6 +949,11 @@ mod tests {
             OrderDeniedReason::PriceNotPositive {
                 field: OrderPriceField::TriggerPrice,
                 price: Price::from("0.00"),
+            },
+            OrderDeniedReason::PriceNotMultipleOfTick {
+                field: OrderPriceField::TriggerPrice,
+                price: Price::from("81.9040"),
+                tick: Price::from("0.0025"),
             },
             OrderDeniedReason::QuantityPrecisionExceedsMaximum {
                 quantity: Quantity::from("1.00"),

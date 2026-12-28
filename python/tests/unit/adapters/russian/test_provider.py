@@ -3801,6 +3801,164 @@ def _run_lot_probe(equity: Equity, strategy: Strategy, bypass: bool) -> Quantity
         engine.dispose()
 
 
+@pytest.mark.parametrize("field", ["price", "trigger_price"])
+@pytest.mark.parametrize("route", ["submit", "amend", "held"])
+def test_native_moex_price_grid(field: str, route: str) -> None:
+    """
+    Reject a price with the right precision but the wrong tick before routing.
+    """
+    row = SHARE | {"minPriceIncrement": {"nano": 50_000_000}}
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([row]), 100)
+    invalid = Price.from_str("10.03")
+    denials = []
+
+    class PriceProbe(Strategy):
+        def on_start(self) -> None:
+            self.clock.set_time_alert_ns("buy", 103)
+
+        def on_time_event(self, event) -> None:
+            if event.name == "amend":
+                self.modify_order(self.order.client_order_id, **{field: invalid})
+                return
+
+            values = {"price": Price.from_str("10.10"), "trigger_price": Price.from_str("10.05")}
+            if route == "submit":
+                values[field] = invalid
+
+            self.order = self.order_factory.stop_limit(
+                equity.id,
+                OrderSide.BUY,
+                Quantity.from_int(10),
+                price=values["price"],
+                trigger_price=values["trigger_price"],
+                trigger_type=TriggerType.BID_ASK,
+                emulation_trigger=TriggerType.BID_ASK if route == "held" else None,
+            )
+            self.submit_order(self.order)
+
+            if route != "submit":
+                self.clock.set_time_alert_ns("amend", 105)
+
+        def on_order_denied(self, event) -> None:
+            denials.append(("submit", str(event.reason)))
+
+        def on_order_modify_denied(self, event) -> None:
+            order = self.cache.order(event.client_order_id)
+            assert order.price == Price.from_str("10.10")
+            assert order.trigger_price == Price.from_str("10.05")
+            denials.append(("amend", str(event.reason)))
+
+    strategy = PriceProbe(StrategyConfig(strategy_id=StrategyId("GRID-001")))
+    _run_lot_probe(equity, strategy, bypass=False)
+    reason = f"PRICE_NOT_MULTIPLE_OF_TICK: field={field.upper()}, price=10.03, tick=0.05"
+    assert denials == [("submit" if route == "submit" else "amend", reason)]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("trade", [False, True])
+@pytest.mark.parametrize("cross", [False, True])
+def test_native_moex_price_grid_local_trigger(cached: bool, trade: bool, cross: bool) -> None:
+    """
+    Ignore off-grid triggers both at local submission and on subsequent updates.
+    """
+    row = SHARE | {"minPriceIncrement": {"nano": 50_000_000}}
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([row]), 100)
+    source = equity
+
+    if cross:
+        other = row | {
+            "ticker": "OTHER",
+            "uid": "other",
+            "positionUid": "other-position",
+            "minPriceIncrement": {"nano": 20_000_000},
+        }
+        _, (source,) = TBankInstrumentProvider.from_shares(json.dumps([other]), 100)
+    releases = []
+    trigger = TriggerType.LAST_PRICE if trade else TriggerType.BID_ASK
+
+    class TriggerProbe(Strategy):
+        def on_start(self) -> None:
+            if trade:
+                self.subscribe_trades(source.id)
+            else:
+                self.subscribe_quotes(source.id)
+            self.clock.set_time_alert_ns("buy", 103)
+
+        def on_time_event(self, _event) -> None:
+            self.submit_order(
+                self.order_factory.stop_market(
+                    equity.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10),
+                    trigger_price=Price.from_str("10.02" if cross else "10.00"),
+                    trigger_instrument_id=source.id if cross else None,
+                    trigger_type=trigger,
+                    emulation_trigger=trigger,
+                ),
+            )
+
+        def on_order_released(self, event: OrderReleased) -> None:
+            releases.append(event.ts_event)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        if cross:
+            engine.add_instrument(source)
+        engine.add_strategy(TriggerProbe(StrategyConfig()))
+        size = Quantity.from_int(20)
+        ticks = []
+
+        # For a cross trigger the first observation fits the target grid only.
+        prices = ("10.05", "10.06") if cross else ("10.03", "10.05")
+        for at, ask in [(102 if cached else 104, prices[0]), (106, prices[1])]:
+            price = Price.from_str(ask)
+
+            if trade:
+                ticks.append(
+                    TradeTick(source.id, price, size, AggressorSide.BUY, TradeId(str(at)), at, at),
+                )
+            else:
+                ticks.append(
+                    QuoteTick(source.id, Price.from_str("9.90"), price, size, size, at, at),
+                )
+        engine.add_data(ticks)
+        engine.run(start=100, end=110)
+        assert releases == [106]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("bar", [False, True])
+def test_native_moex_price_grid_matching(bar: bool) -> None:
+    """
+    An off-grid observation cannot execute a resting order.
+    """
+    row = SHARE | {"minPriceIncrement": {"nano": 50_000_000}}
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([row]), 100)
+    size = Quantity.from_int(20)
+    data = []
+
+    for at, ask in [(104, "9.99"), (106, "10.00")]:
+        price = Price.from_str(ask)
+
+        if bar:
+            kind = BarType.from_str(f"{equity.id}-1-MINUTE-LAST-EXTERNAL")
+            data.append(Bar(kind, price, price, price, price, size, at, at))
+        else:
+            data.append(QuoteTick(equity.id, Price.from_str("9.95"), price, size, size, at, at))
+    # Flat bar execution distributes two whole lots across the OHLC legs.
+    expected = [(106, 10), (106, 10)] if bar else [(106, 20)]
+    assert _moex_fills(equity, data, consume=False) == expected
+
+
 @pytest.mark.parametrize("quantity", [1, 11, 20])
 def test_native_moex_held_order_lot(quantity: int) -> None:
     """
@@ -11076,6 +11234,58 @@ class _BuyBaseUnits(Strategy):
                     Quantity.from_int(10_000),
                 ),
             )
+
+
+@pytest.mark.parametrize("limit", [None, 500])
+@pytest.mark.parametrize("off_grid", ["bid", "ask"])
+def test_native_moex_price_grid_currency_risk(limit: int | None, off_grid: str) -> None:
+    """
+    Reject a fresh, off-grid FX quote for both risk and currency conversion.
+    """
+    from nautilus_trader.risk import RiskEngineConfig
+
+    row = currency_listing("kzt", 100)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    pair = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 100)
+    assert isinstance(pair, CurrencyPair)
+    rub = Currency.from_str("RUB")
+    kzt = Currency.from_str("KZT")
+    policy = RiskEngineConfig(max_market_price_age_ns=limit)
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(bypass_logging=True, risk_engine=policy, run_analysis=False),
+    )
+
+    try:
+        engine.add_venue(
+            venue=pair.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("2000 RUB"), Money.from_str("0 KZT")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(pair)
+        strategy = _BuyBaseUnits(StrategyConfig())
+        strategy.pair = pair
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(10_000)
+        bid = Price.from_str("18.4501" if off_grid == "bid" else "18.4500")
+        ask = Price.from_str("18.4526" if off_grid == "ask" else "18.4525")
+        engine.add_data([QuoteTick(pair.id, bid, ask, size, size, 500, 1000)])
+        engine.run()
+        (order,) = engine.cache.orders()
+        assert order.status == OrderStatus.DENIED
+        assert engine.cache.get_xrate(pair.id.venue, kzt, rub, PriceType.BID) is None
+        assert (
+            engine.cache.get_xrate_in_window(pair.id.venue, kzt, rub, PriceType.BID, 500, 1000)
+            is None
+        )
+        account = engine.cache.account_for_venue(pair.id.venue)
+        assert account is not None
+        assert account.balance_total(kzt).as_decimal() == 0
+        assert account.balance_total(rub).as_decimal() == 2000
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize(

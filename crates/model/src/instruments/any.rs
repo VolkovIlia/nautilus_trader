@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     enums::OptionPremiumStyle,
-    events::OrderDeniedReason,
+    events::{OrderDeniedReason, OrderPriceField},
     types::{Currency, Price, Quantity},
 };
 
@@ -59,6 +59,36 @@ pub enum InstrumentAny {
 }
 
 impl InstrumentAny {
+    /// Checks the venue's mandatory price increment without rounding the observation.
+    /// Venues with other tick rules retain their own validation.
+    #[must_use]
+    pub fn matches_required_price_increment(&self, price: Price) -> bool {
+        if self.id().venue.as_str() != "MOEX" {
+            return true;
+        }
+        let tick = self.price_increment();
+        tick.is_positive()
+            && !price.is_error()
+            && !price.is_undefined()
+            && price.raw().checked_rem(tick.raw()) == Some(0)
+    }
+
+    /// Returns the local denial for an order price outside the mandatory tick grid.
+    #[must_use]
+    pub fn order_tick_rejection(
+        &self,
+        price: Price,
+        field: OrderPriceField,
+    ) -> Option<OrderDeniedReason> {
+        (!self.matches_required_price_increment(price)).then(|| {
+            OrderDeniedReason::PriceNotMultipleOfTick {
+                field,
+                price,
+                tick: self.price_increment(),
+            }
+        })
+    }
+
     /// Returns the mandatory order lot in base units. On other venues the
     /// reported lot can be descriptive and odd lots may trade.
     #[must_use]

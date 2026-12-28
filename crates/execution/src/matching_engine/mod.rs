@@ -1611,12 +1611,21 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
-    fn check_price_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
+    fn check_execution_price(&self, price: Price, field: &str) -> anyhow::Result<()> {
+        let actual = price.precision;
         let expected = self.instrument.price_precision();
         if actual != expected {
             anyhow::bail!(
                 "Invalid {field} precision {actual}, expected {expected} for {}",
                 self.instrument.id()
+            );
+        }
+
+        if !self.instrument.matches_required_price_increment(price) {
+            anyhow::bail!(
+                "Invalid {field} {price} for {}, expected a multiple of {}",
+                self.instrument.id(),
+                self.instrument.price_increment()
             );
         }
 
@@ -1790,7 +1799,7 @@ impl OrderMatchingEngine {
 
         // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
         if matches!(delta.action, BookAction::Add | BookAction::Update) {
-            self.check_price_precision(delta.order.price.precision, "delta order price")?;
+            self.check_execution_price(delta.order.price, "delta order price")?;
             self.check_execution_size(delta.order.size, "delta order size")?;
         }
 
@@ -1857,7 +1866,7 @@ impl OrderMatchingEngine {
         // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
         for delta in &deltas.deltas {
             if matches!(delta.action, BookAction::Add | BookAction::Update) {
-                self.check_price_precision(delta.order.price.precision, "delta order price")?;
+                self.check_execution_price(delta.order.price, "delta order price")?;
                 self.check_execution_size(delta.order.size, "delta order size")?;
             }
         }
@@ -1935,7 +1944,7 @@ impl OrderMatchingEngine {
             };
 
             if matches!(delta.action, BookAction::Add | BookAction::Update) {
-                self.check_price_precision(delta.order.price.precision, "delta order price")?;
+                self.check_execution_price(delta.order.price, "delta order price")?;
                 self.check_execution_size(delta.order.size, "delta order size")?;
             }
             book.apply_delta(delta)?;
@@ -2066,7 +2075,7 @@ impl OrderMatchingEngine {
                 continue;
             }
 
-            self.check_price_precision(order.price.precision, "bid price")?;
+            self.check_execution_price(order.price, "bid price")?;
             self.check_execution_size(order.size, "bid size")?;
         }
 
@@ -2075,7 +2084,7 @@ impl OrderMatchingEngine {
                 continue;
             }
 
-            self.check_price_precision(order.price.precision, "ask price")?;
+            self.check_execution_price(order.price, "ask price")?;
             self.check_execution_size(order.size, "ask size")?;
         }
 
@@ -2181,12 +2190,12 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if let Err(e) = self.check_price_precision(quote.bid_price.precision, "bid_price") {
+        if let Err(e) = self.check_execution_price(quote.bid_price, "bid_price") {
             self.log_precision_mismatch("quote tick", quote.instrument_id, &e);
             return;
         }
 
-        if let Err(e) = self.check_price_precision(quote.ask_price.precision, "ask_price") {
+        if let Err(e) = self.check_execution_price(quote.ask_price, "ask_price") {
             self.log_precision_mismatch("quote tick", quote.instrument_id, &e);
             return;
         }
@@ -2276,22 +2285,22 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if let Err(e) = self.check_price_precision(bar.open.precision, "bar open") {
+        if let Err(e) = self.check_execution_price(bar.open, "bar open") {
             self.log_precision_mismatch("bar", bar.instrument_id(), &e);
             return;
         }
 
-        if let Err(e) = self.check_price_precision(bar.high.precision, "bar high") {
+        if let Err(e) = self.check_execution_price(bar.high, "bar high") {
             self.log_precision_mismatch("bar", bar.instrument_id(), &e);
             return;
         }
 
-        if let Err(e) = self.check_price_precision(bar.low.precision, "bar low") {
+        if let Err(e) = self.check_execution_price(bar.low, "bar low") {
             self.log_precision_mismatch("bar", bar.instrument_id(), &e);
             return;
         }
 
-        if let Err(e) = self.check_price_precision(bar.close.precision, "bar close") {
+        if let Err(e) = self.check_execution_price(bar.close, "bar close") {
             self.log_precision_mismatch("bar", bar.instrument_id(), &e);
             return;
         }
@@ -2743,7 +2752,7 @@ impl OrderMatchingEngine {
     }
 
     fn accept_trade_tick(&mut self, trade: &TradeTick) -> bool {
-        if let Err(e) = self.check_price_precision(trade.price.precision, "trade price") {
+        if let Err(e) = self.check_execution_price(trade.price, "trade price") {
             self.log_precision_mismatch("trade tick", trade.instrument_id, &e);
             return false;
         }

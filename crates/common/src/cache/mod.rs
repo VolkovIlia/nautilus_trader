@@ -9515,6 +9515,8 @@ impl Cache {
 
             let (bid_price, ask_price) = if let Some(tick) = self.quote(instrument_id)
                 && window.is_none_or(|(from, to)| (from..=to).contains(&tick.ts_event))
+                && instrument.matches_required_price_increment(tick.bid_price)
+                && instrument.matches_required_price_increment(tick.ask_price)
             {
                 (tick.bid_price, tick.ask_price)
             } else {
@@ -9621,6 +9623,11 @@ impl Cache {
             let Some(bar) = bars
                 .front()
                 .filter(|bar| window.is_none_or(|(from, to)| (from..=to).contains(&bar.ts_event)))
+                .filter(|bar| {
+                    self.instrument(&instrument_id).is_some_and(|instrument| {
+                        instrument.matches_required_price_increment(bar.close)
+                    })
+                })
             else {
                 continue;
             };

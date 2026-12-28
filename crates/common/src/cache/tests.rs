@@ -3499,6 +3499,91 @@ fn test_xrate_window_requires_every_leg(
 }
 
 #[rstest]
+#[case::moex("MOEX", None)]
+#[case::other_venue("SIM", Some(dec!(81.9040)))]
+fn test_xrate_rejects_prices_outside_mandatory_grid(
+    #[case] venue: &str,
+    #[case] expected: Option<Decimal>,
+) {
+    let venue = Venue::from(venue);
+    let mut pair = default_fx_ccy(Symbol::from("USD/RUB"), Some(venue));
+    pair.price_increment = Price::from("0.00250");
+    let id = pair.id;
+    let rub = pair.quote_currency;
+    let mut cache = Cache::default();
+    cache
+        .add_instrument(InstrumentAny::CurrencyPair(pair))
+        .unwrap();
+    let rate = |cache: &Cache| {
+        cache
+            .try_get_xrate_in_window(
+                venue,
+                Currency::USD(),
+                rub,
+                PriceType::Bid,
+                1.into(),
+                5.into(),
+            )
+            .unwrap()
+    };
+    cache
+        .add_quote(QuoteTick::new(
+            id,
+            Price::from("81.90400"),
+            Price::from("81.90500"),
+            Quantity::from(1),
+            Quantity::from(1),
+            1.into(),
+            1.into(),
+        ))
+        .unwrap();
+    assert_eq!(rate(&cache), expected);
+    let unbounded = cache.try_get_xrate(venue, Currency::USD(), rub, PriceType::Bid);
+    if expected.is_some() {
+        assert_eq!(unbounded.unwrap(), expected);
+    } else {
+        // The unbounded API reports an empty table as a calculation error.
+        assert_eq!(
+            unbounded.unwrap_err().to_string(),
+            "Quote maps must not be empty"
+        );
+    }
+
+    for (side, close) in [("BID", "81.90250"), ("ASK", "81.90400")] {
+        let bar_type = BarType::from(format!("{id}-1-MINUTE-{side}-EXTERNAL").as_str());
+        let price = Price::from(close);
+        cache
+            .add_bar(Bar::new(
+                bar_type,
+                price,
+                price,
+                price,
+                price,
+                Quantity::from(1),
+                2.into(),
+                2.into(),
+            ))
+            .unwrap();
+    }
+    assert_eq!(rate(&cache), expected);
+    let ask = Price::from("81.90500");
+    let bar_type = BarType::from(format!("{id}-1-MINUTE-ASK-EXTERNAL").as_str());
+    cache
+        .add_bar(Bar::new(
+            bar_type,
+            ask,
+            ask,
+            ask,
+            ask,
+            Quantity::from(1),
+            3.into(),
+            3.into(),
+        ))
+        .unwrap();
+    assert_eq!(rate(&cache), expected.or(Some(dec!(81.9025))));
+}
+
+#[rstest]
 fn test_xrate_window_requires_fresh_bars_for_both_sides(audusd_sim: CurrencyPair) {
     let mut cache = Cache::default();
     let id = audusd_sim.id;

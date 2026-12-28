@@ -37,6 +37,75 @@ fn engine() -> RiskEngine {
 }
 
 #[rstest]
+#[case::moex("MOEX", "81.9050")]
+#[case::other_venue("SIM", "81.9040")]
+fn test_market_order_skips_off_grid_quote_and_trade(
+    engine: RiskEngine,
+    #[case] venue: &str,
+    #[case] expected: &str,
+) {
+    use nautilus_model::{
+        data::{Bar, BarType, QuoteTick, TradeTick},
+        enums::AggressorSide,
+        identifiers::{Symbol, TradeId},
+        instruments::stubs::default_fx_ccy,
+    };
+
+    let mut pair = default_fx_ccy(Symbol::from("USD/RUB"), Some(Venue::from(venue)));
+    pair.price_increment = Price::from("0.00250");
+    let id = pair.id;
+    let instrument = InstrumentAny::CurrencyPair(pair);
+    let mut cache = engine.cache.borrow_mut();
+    cache.add_instrument(instrument.clone()).unwrap();
+    let invalid = Price::from("81.90400");
+    let valid = Price::from("81.90500");
+    let size = Quantity::from(1);
+    cache
+        .add_quote(QuoteTick::new(
+            id,
+            Price::from("81.90250"),
+            invalid,
+            size,
+            size,
+            1.into(),
+            1.into(),
+        ))
+        .unwrap();
+    cache
+        .add_trade(TradeTick::new(
+            id,
+            invalid,
+            size,
+            AggressorSide::Buy,
+            TradeId::from("T-GRID"),
+            2.into(),
+            2.into(),
+        ))
+        .unwrap();
+
+    for (side, price) in [("ASK", invalid), ("LAST", valid)] {
+        let bar_type = BarType::from(format!("{id}-1-MINUTE-{side}-EXTERNAL").as_str());
+        cache
+            .add_bar(Bar::new(
+                bar_type,
+                price,
+                price,
+                price,
+                price,
+                size,
+                3.into(),
+                3.into(),
+            ))
+            .unwrap();
+    }
+    drop(cache);
+    assert_eq!(
+        engine.market_order_price(&instrument, OrderSide::Buy),
+        Some(Price::from(expected))
+    );
+}
+
+#[rstest]
 #[case::increase("7 USD", "3 USD", "4 USD")]
 #[case::reduction("3 USD", "7 USD", "0 USD")]
 #[case::equal("7 USD", "7 USD", "0 USD")]
