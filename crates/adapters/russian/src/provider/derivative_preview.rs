@@ -376,11 +376,7 @@ pub(crate) struct DerivativeBatch<'a> {
 
 // Decimal conversion alone would accept surplus trailing zeroes that
 // the native RiskEngine rejects on the same OrderInitialized event.
-fn check_native_precision(
-    init: &OrderInitialized,
-    item: &VerifiedInstrument,
-) -> anyhow::Result<()> {
-    let mapping = &item.manifest.mapping;
+fn check_native_precision(init: &OrderInitialized, mapping: &MarketMapping) -> anyhow::Result<()> {
     anyhow::ensure!(
         init.quantity.precision <= mapping.size_precision,
         "derivative quantity precision exceeds instrument precision"
@@ -417,6 +413,21 @@ impl<'a> DerivativeBatch<'a> {
         listings: &[VerifiedInstrument],
         original: Option<&SubmitOrder>,
     ) -> anyhow::Result<(StrategyId, Self)> {
+        Self::from_manifests(instruction, orders, original, |id| {
+            listings
+                .iter()
+                .find(|row| row.manifest.mapping.instrument == id)
+                .map(|row| &row.manifest)
+                .context("order outside derivative inventory")
+        })
+    }
+
+    fn from_manifests<'b>(
+        instruction: OrderInstruction,
+        orders: &[OrderInitialized],
+        original: Option<&SubmitOrder>,
+        mut resolve: impl FnMut(InstrumentId) -> anyhow::Result<&'b super::InstrumentManifest>,
+    ) -> anyhow::Result<(StrategyId, Self)> {
         let tif = match instruction {
             OrderInstruction::LimitDay => "DAY",
             OrderInstruction::LimitIoc => "IOC",
@@ -443,10 +454,7 @@ impl<'a> DerivativeBatch<'a> {
                 "expected one derivative DAY purchase list on a single contract"
             );
             let id = init.instrument_id;
-            let item = listings
-                .iter()
-                .find(|row| row.manifest.mapping.instrument == id)
-                .context("order outside derivative inventory")?;
+            let manifest = resolve(id)?;
             anyhow::ensure!(
                 init.trader_id == first.trader_id
                     && init.strategy_id == first.strategy_id
@@ -487,7 +495,7 @@ impl<'a> DerivativeBatch<'a> {
                 anyhow::ensure!(
                     instruction == OrderInstruction::LimitIoc
                         && (init.order_side == OrderSide::Sell
-                            || item.manifest.family == InstrumentFamily::Future),
+                            || manifest.family == InstrumentFamily::Future),
                     "reduce-only preview requires an IOC sale or a futures cover"
                 );
                 // The broker prices an ordinary IOC. Keep the native intent in
@@ -501,9 +509,9 @@ impl<'a> DerivativeBatch<'a> {
             );
             command.order_init.reduce_only = init.reduce_only;
             command.position_id = original.and_then(|cmd| cmd.position_id);
-            check_native_precision(init, item)?;
+            check_native_precision(init, &manifest.mapping)?;
             let quantity = init.quantity.as_decimal();
-            let lot = Decimal::from(item.manifest.mapping.lot_size);
+            let lot = Decimal::from(manifest.mapping.lot_size);
             anyhow::ensure!(
                 quantity > Decimal::ZERO && quantity.checked_rem(lot) == Some(Decimal::ZERO),
                 "invalid native derivative quantity"
@@ -517,9 +525,9 @@ impl<'a> DerivativeBatch<'a> {
                         .context("invalid derivative lot size")?,
                 )?,
                 price: init.price.context("missing derivative limit")?.as_decimal(),
-                funding: item.manifest.family.derivative_funding()?,
+                funding: manifest.family.derivative_funding()?,
             };
-            item.manifest.derivative_request_units(&request)?;
+            manifest.derivative_request_units(&request)?;
             requests.push(request);
             commands.push(command);
         }
@@ -780,7 +788,7 @@ impl<'a> DerivativeBatch<'a> {
             .commands
             .get(index)
             .context("missing native derivative command")?;
-        check_native_precision(&command.order_init, item)?;
+        check_native_precision(&command.order_init, &item.manifest.mapping)?;
         let mut wire = Cow::Borrowed(command);
         if command.order_init.reduce_only {
             let next = project(
@@ -965,6 +973,38 @@ impl TBankClient {
                 &DerivativeBatch::limits(requests),
                 max_age_ns,
             )
+            .await?;
+        Ok(previews)
+    }
+
+    /// Estimate native DAY or IOC limits in order against one quiet derivative account.
+    /// Repeated DAY purchases share broker capacity and accumulate exposure. An IOC
+    /// reduction checks the broker holding only. This read does not check the local
+    /// journal or operator profile, reserve collateral or authorize execution.
+    ///
+    /// # Errors
+    /// Returns an error if identities, instructions, positions, available funds
+    /// or broker observations fail validation.
+    pub async fn preview_derivative_limits(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        orders: &[OrderInitialized],
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<DerivativeOrderPreview>> {
+        use nautilus_model::enums::TimeInForce;
+
+        let first = orders.first().context("empty native derivative preview")?;
+        let instruction = match first.time_in_force {
+            TimeInForce::Day => OrderInstruction::LimitDay,
+            TimeInForce::Ioc => OrderInstruction::LimitIoc,
+            _ => anyhow::bail!("expected DAY or IOC derivative limits"),
+        };
+        let (_, batch) = DerivativeBatch::from_manifests(instruction, orders, None, |id| {
+            provider.manifest(&id)
+        })?;
+        let (previews, _, _, _) = self
+            .derivative_preview_cut(account, provider, &batch, max_age_ns)
             .await?;
         Ok(previews)
     }

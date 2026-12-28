@@ -6599,6 +6599,24 @@ estimates = await client.preview_derivative_orders(
 remaining = estimates[-1].remaining_cash
 ```
 
+For native orders, use `TBankClient::preview_derivative_limits` in Rust
+or pass the same initialization events to the history client in Python.
+
+```python
+estimates = await client.preview_derivative_limits(
+    provider,
+    account,
+    [order.init_event for order in orders],
+)
+```
+
+Use one trader, strategy and time in force per batch. DAY purchases can
+repeat a contract with distinct client and event IDs. The client counts
+lots cumulatively and prices commissions separately. An IOC batch must
+use distinct contracts. An IOC reduction checks the broker holding only.
+These account estimates skip local journal and operator policy checks.
+Use the execution configuration below to check those before trading.
+
 The account must have no working orders or stops. The client checks
 inventory and collateral before and after pricing. Each result reports
 signed native units before and after the proposed trade, the independent

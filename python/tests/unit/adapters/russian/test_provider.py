@@ -4289,6 +4289,63 @@ async def test_derivative_preview_validates_batch_before_io(environment: str) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("environment", ["production", "sandbox"])
+async def test_native_derivative_preview_checks_identity_before_io(environment: str) -> None:
+    """
+    Accept independent DAY purchases and reject ambiguous batches before broker reads.
+    """
+    client = TBankHistoryClient(environment, "test-token")
+    future = _future_listing("TYPE_SECURITY", "SBER")
+    future.update(uid="future-uid", positionUid="future-position", figi="future-figi")
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["option", _premium_option_listing()], ["future", future]]),
+        100,
+    )
+    instrument = provider.mappings[0][0]
+    other = provider.mappings[1][0]
+
+    def limit(
+        name: str,
+        tif: TimeInForce = TimeInForce.DAY,
+        key: InstrumentId = instrument,
+    ) -> OrderInitialized:
+        return LimitOrder(
+            trader_id=TraderId("TESTER-042"),
+            strategy_id=StrategyId("TEST-001"),
+            instrument_id=key,
+            client_order_id=ClientOrderId(name),
+            order_side=OrderSide.BUY,
+            quantity=Quantity.from_int(1),
+            price=Price.from_str("1"),
+            time_in_force=tif,
+            post_only=False,
+            reduce_only=False,
+            quote_quantity=False,
+            init_id=UUID4(),
+            ts_init=1,
+        ).init_event
+
+    preview = client.preview_derivative_limits
+    first = limit("first")
+    second = limit("second")
+    ioc = limit("exit", TimeInForce.IOC)
+    with pytest.raises(RuntimeError, match="empty native derivative preview"):
+        await preview(provider, "account", [])
+    with pytest.raises(RuntimeError, match="expected DAY or IOC"):
+        await preview(provider, "account", [limit("gtc", TimeInForce.GTC)])
+    with pytest.raises(RuntimeError, match="duplicate"):
+        await preview(provider, "account", [first, limit("first")])
+    with pytest.raises(RuntimeError, match="duplicate"):
+        await preview(provider, "account", [ioc, limit("other", TimeInForce.IOC)])
+    with pytest.raises(RuntimeError, match="expected independent derivative DAY"):
+        await preview(provider, "account", [first, limit("mixed", TimeInForce.IOC, other)])
+
+    for orders in ([first, second], [ioc]):
+        with pytest.raises(RuntimeError, match="invalid derivative preview age"):
+            await preview(provider, "account", orders, max_age_ns=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["production", "sandbox"])
 async def test_active_derivative_order_reports_validate_budget_and_family(environment: str) -> None:
     """
     Reject unrelated listings and invalid observation budgets before broker I/O.

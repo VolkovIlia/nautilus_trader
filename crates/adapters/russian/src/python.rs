@@ -1875,6 +1875,31 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Estimate native DAY or IOC limits on a quiet account, including repeated DAY buys.
+    /// This read does not check local execution history or grant trading permission.
+    #[pyo3(signature = (provider, account, orders, *, max_age_ns=30_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
+    fn preview_derivative_limits<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        orders: Vec<OrderInitialized>,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let previews = client
+                .preview_derivative_limits(&account, &provider.get().universe, &orders, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankDerivativeOrderPreview { inner })
+                .collect::<Vec<_>>())
+        })
+    }
+
     /// Estimate distinct futures and option limits against one free RUB balance.
     /// Sale proceeds and collateral releases are excluded. This does not reserve funds.
     #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000))]
