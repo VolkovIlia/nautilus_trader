@@ -1408,6 +1408,20 @@ impl Display for CatalogTransportInterrupted {
 
 impl std::error::Error for CatalogTransportInterrupted {}
 
+async fn load_full_catalog<F>(mut fetch: impl FnMut() -> F) -> anyhow::Result<Value>
+where
+    F: Future<Output = anyhow::Result<Value>>,
+{
+    match Box::pin(fetch()).await {
+        Err(e) if e.is::<CatalogTransportInterrupted>() => {
+            // A partial universe cannot be recovered through individual ticker lookups.
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            Box::pin(fetch()).await
+        }
+        result => result,
+    }
+}
+
 #[derive(Debug)]
 struct CandleTransportInterrupted;
 
@@ -1989,6 +2003,10 @@ impl TBankClient {
     /// # Errors
     /// Returns an error if the request fails or the response exceeds the catalog budget.
     pub async fn instrument_catalog(&self, kind: InstrumentKind) -> anyhow::Result<Value> {
+        load_full_catalog(|| self.fetch_catalog(kind)).await
+    }
+
+    pub(crate) async fn fetch_catalog(&self, kind: InstrumentKind) -> anyhow::Result<Value> {
         let response = self
             .post_bytes_with_limit(
                 "InstrumentsService",
@@ -2584,6 +2602,17 @@ impl TBankClient {
 
             retrying_catalog = false;
             let status = response.status.as_u16();
+            if response.status.is_success() {
+                anyhow::ensure!(
+                    status == 200
+                        && !response
+                            .headers
+                            .keys()
+                            .any(|key| key.eq_ignore_ascii_case("content-range")),
+                    "incomplete T-Bank RPC response"
+                );
+                return Ok(response);
+            }
             // A gateway failure is local to this read. Keep cancellation
             // available and never replay a command with an unknown outcome.
             if retryable && retries == 0 && matches!(status, 500 | 502 | 504) {
@@ -3654,6 +3683,79 @@ mod tests {
             headers: HashMap::new(),
             body: "{}".into(),
         }
+    }
+
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn full_catalog_restarts_once_after_exhausted_transport(#[case] recover: bool) {
+        let start = tokio::time::Instant::now();
+        let mut reads = 0;
+        let catalog = json!({"instruments": [{"uid": "fixture"}]});
+        let result = load_full_catalog(|| {
+            reads += 1;
+            ready(if reads == 2 && recover {
+                Ok(catalog.clone())
+            } else {
+                Err(CatalogTransportInterrupted.into())
+            })
+        })
+        .await;
+        assert_eq!(reads, 2);
+        assert!(start.elapsed() >= Duration::from_secs(4));
+
+        if recover {
+            assert_eq!(result.unwrap(), catalog);
+        } else {
+            assert!(result.unwrap_err().is::<CatalogTransportInterrupted>());
+        }
+    }
+
+    #[tokio::test]
+    async fn full_catalog_propagates_untyped_errors_without_restart() {
+        let mut reads = 0;
+        let result = load_full_catalog(|| {
+            reads += 1;
+            ready(Err(anyhow::anyhow!("T-Bank transport failure")))
+        })
+        .await;
+        assert_eq!(reads, 1);
+        assert!(result.is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(206, None, false)]
+    #[case(204, None, false)]
+    #[case(200, Some("Content-Range"), false)]
+    #[case(200, Some("content-range"), true)]
+    #[tokio::test]
+    async fn reject_incomplete_rpc_success(
+        #[case] status: u16,
+        #[case] header: Option<&str>,
+        #[case] command: bool,
+    ) {
+        let client = TBankClient::new(Environment::Production, "fixture".into(), 1).unwrap();
+        let (service, method) = if command {
+            ("OrdersService", "PostOrder")
+        } else {
+            ("InstrumentsService", "Bonds")
+        };
+        let mut attempts = 0;
+        let error = client
+            .send_with_retry(service, method, &json!({}), command, || {
+                attempts += 1;
+                let mut reply = response(status);
+                if let Some(key) = header {
+                    reply.headers.insert(key.into(), "private".into());
+                }
+                ready(Ok(reply))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.to_string(), "incomplete T-Bank RPC response");
+        assert!(!error.is::<CatalogTransportInterrupted>());
     }
 
     #[rstest::rstest]

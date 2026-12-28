@@ -754,6 +754,10 @@ transport.
 
 ### T-Bank REST retries
 
+T-Bank JSON RPC decoding requires HTTP 200 without a Content-Range header.
+A partial success fails even when the body parses as valid JSON. It never
+triggers an automatic replay.
+
 An initial HTTP 500, 502 or 504 on a recognized read permits one retry.
 The default delay is two seconds. A longer broker delay applies up to
 60 seconds. Beyond that limit the read returns the error. This wait is
@@ -990,6 +994,12 @@ to explicit selections of up to 120 instruments in total, with every symbol
 in the affected family board-qualified. It uses the shared reference rate
 limiter. An HTTP error, malformed catalog, missing listing or identity
 conflict fails discovery. Full catalog calls never return partial results.
+
+When direct recovery is unavailable, two consecutive transport failures
+or timeouts on a catalog request permit one fresh download after four
+seconds. The new download uses the same rate limiter and HTTP retry policy.
+The caller's deadline still applies. HTTP errors and decoding failures
+do not trigger a fresh download.
 
 Larger groups share a catalog request. Bond FX discovery always uses direct
 bond lookups. A failed full catalog download cannot establish complete

@@ -905,7 +905,12 @@ impl TBankClient {
 
             let direct = require_direct(*family) || family.direct_lookup(&requested);
             if !direct {
-                let catalog = self.instrument_catalog(family.catalog()).await;
+                let catalog = if can_recover_directly(&requested, selections.len()) {
+                    self.fetch_catalog(family.catalog()).await
+                } else {
+                    self.instrument_catalog(family.catalog()).await
+                };
+
                 if let Some(selected) = catalog_selection(catalog, &requested, selections.len())? {
                     rows.extend(requested.into_iter().zip(selected));
                     continue;
@@ -1148,6 +1153,10 @@ fn moex_identities(
 
 // Bound automatic recovery to one minute of reference pacing (500 ms per read).
 // Larger portfolios can explicitly opt into direct lookups before discovery.
+fn can_recover_directly(requested: &[InstrumentId], total: usize) -> bool {
+    total <= 120 && requested.iter().all(|id| ticker_and_board(id).is_ok())
+}
+
 fn catalog_selection(
     catalog: anyhow::Result<Value>,
     requested: &[InstrumentId],
@@ -1156,8 +1165,7 @@ fn catalog_selection(
     let catalog = match catalog {
         Err(e)
             if e.is::<crate::tbank::CatalogTransportInterrupted>()
-                && total <= 120
-                && requested.iter().all(|id| ticker_and_board(id).is_ok()) =>
+                && can_recover_directly(requested, total) =>
         {
             log::warn!(
                 "T-Bank catalog interrupted, resolving {} listings by ticker and board",
