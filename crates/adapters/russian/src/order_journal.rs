@@ -5374,6 +5374,16 @@ impl OrderJournal {
         }))
     }
 
+    // A definite pre-dispatch failure has the same durable outcome as a
+    // restart before dispatch. The writer also rejects already submitted IDs.
+    pub(crate) fn deny_contract_purchase(&mut self, cmd: &SubmitOrder) -> anyhow::Result<()> {
+        self.commit(Record::InterruptedContract {
+            id: cmd.client_order_id,
+            command: cmd.command_id,
+            init: cmd.order_init.event_id,
+        })
+    }
+
     pub(crate) fn fence_interrupted_contract(&self) -> anyhow::Result<()> {
         let mut writer = self
             .writer
@@ -8488,7 +8498,14 @@ mod tests {
             Some(event)
         );
         let original = std::fs::read_to_string(&path).unwrap();
-        verify_contract_factory(&path, item.clone(), terms.clone(), native.trader_id());
+        verify_contract_factory(
+            &path,
+            item.clone(),
+            terms.clone(),
+            native.trader_id(),
+            &risk,
+        );
+
         if lot_size == 10 {
             let mut verified = item.clone();
             verified.manifest.expected_activation = Some(1.into());
@@ -8525,7 +8542,7 @@ mod tests {
                 &cache,
             );
         }
-        verify_contract_factory(&path, item, terms, native.trader_id());
+        verify_contract_factory(&path, item, terms, native.trader_id(), &risk);
         let without_receipt = original
             .lines()
             .filter(|row| !row.contains("DirectAdmission"))
@@ -8722,6 +8739,7 @@ mod tests {
         item: VerifiedInstrument,
         terms: DatedTerms,
         trader: TraderId,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
     ) {
         use std::{cell::RefCell, rc::Rc};
 
@@ -8763,6 +8781,22 @@ mod tests {
         assert!(!client.settles_contract_expirations());
         assert!(create(&config).is_err());
         drop(client);
+        let policy = config
+            .clone()
+            .with_derivative_purchase(risk.clone())
+            .unwrap();
+        let resumed = TBankProductionExecutionFactory
+            .create(
+                trader,
+                "TBANK",
+                policy.as_ref(),
+                CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .unwrap();
+        assert!(!resumed.requires_netting_reduction_target());
+        assert!(resumed.requires_durable_execution_facts());
+        drop(resumed);
         config.reconciliation.instruments[0].manifest.position_uid = "foreign".into();
         assert!(create(&config).is_err());
         assert_eq!(std::fs::read(path).unwrap(), before);

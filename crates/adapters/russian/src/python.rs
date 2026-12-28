@@ -51,10 +51,10 @@ use crate::{
         TBankProviderDataConfig,
     },
     execution_client::{
-        DerivativeMode, TBankProductionExecutionConfig, TBankProductionExecutionFactory,
-        TBankReconciliationConfig, TBankSandboxDerivativeRecoveryConfig,
-        TBankSandboxExecutionConfig, TBankSandboxExecutionFactory, TBankSandboxOrderConfig,
-        validate_production_scope,
+        ContractPolicy, DerivativeMode, TBankProductionExecutionConfig,
+        TBankProductionExecutionFactory, TBankReconciliationConfig,
+        TBankSandboxDerivativeRecoveryConfig, TBankSandboxExecutionConfig,
+        TBankSandboxExecutionFactory, TBankSandboxOrderConfig, validate_production_scope,
     },
     history_cache::HistoryCache,
     market::{MarketMapping, TradeHistory, TradingStatus},
@@ -5789,7 +5789,10 @@ struct PyTBankProductionExecutionClientConfig {
     max_reprice_book_age_ns: Option<u64>,
     execution: TBankProductionExecutionConfig,
     risk: Option<ProductionCashRisk>,
-    contract_cancellation: Option<crate::production_risk::ProductionDerivativeRisk>,
+    contract_policy: Option<(
+        ContractPolicy,
+        crate::production_risk::ProductionDerivativeRisk,
+    )>,
     exposure_limits: Option<CashExposureLimits>,
     max_working_orders: usize,
     max_working_orders_per_instrument: usize,
@@ -5809,7 +5812,7 @@ pub(crate) fn check_cancellation_policy(
         max_list_age_ns: None,
         max_reprice_book_age_ns: None,
         risk: None,
-        contract_cancellation: None,
+        contract_policy: None,
         exposure_limits: None,
         max_working_orders: 1,
         max_working_orders_per_instrument: 1,
@@ -5820,8 +5823,11 @@ pub(crate) fn check_cancellation_policy(
     };
     let profile = serde_json::to_string(risk).unwrap();
     let policy = observer.with_derivative_cancellation(&profile).unwrap();
-    assert!(observer.contract_cancellation.is_none());
-    assert_eq!(policy.contract_cancellation.as_ref(), Some(risk));
+    assert!(observer.contract_policy.is_none());
+    assert_eq!(
+        policy.contract_policy.as_ref(),
+        Some(&(ContractPolicy::CancelOnly, risk.clone()))
+    );
     assert!(policy.authorized_strategy_id().is_none());
     assert!(policy.with_derivative_cancellation(&profile).is_err());
     let mut foreign = risk.clone();
@@ -5829,9 +5835,40 @@ pub(crate) fn check_cancellation_policy(
     let invalid = serde_json::to_string(&foreign).unwrap();
     assert!(observer.with_derivative_cancellation(&invalid).is_err());
     assert!(observer.with_derivative_cancellation("{}").is_err());
+    let purchase = observer.with_derivative_purchase(&profile).unwrap();
+    assert_eq!(
+        purchase.authorized_strategy_id(),
+        Some(risk.profile.strategy_id)
+    );
+    assert!(purchase.with_derivative_cancellation(&profile).is_err());
+    assert!(purchase.with_derivative_purchase(&profile).is_err());
+    assert!(policy.with_derivative_purchase(&profile).is_err());
+    assert!(observer.with_derivative_purchase(&invalid).is_err());
+    assert!(observer.with_derivative_purchase("{}").is_err());
 }
 
 impl PyTBankProductionExecutionClientConfig {
+    fn with_contract_policy(
+        &self,
+        policy: ContractPolicy,
+        risk_profile_json: &str,
+    ) -> PyResult<Self> {
+        if self.risk.is_some() || self.contract_policy.is_some() {
+            return Err(to_pyvalue_err("production order policy already configured"));
+        }
+        let risk = serde_json::from_str::<crate::production_risk::ProductionDerivativeRisk>(
+            risk_profile_json,
+        )
+        .map_err(|_| to_pyvalue_err("invalid production derivative profile"))?;
+        self.execution
+            .clone()
+            .with_contract_policy(policy, risk.clone())
+            .map_err(to_pyvalue_err)?;
+        let mut config = self.clone();
+        config.contract_policy = Some((policy, risk));
+        Ok(config)
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn configure<'py>(
         py: Python<'py>,
@@ -5964,7 +6001,7 @@ impl PyTBankProductionExecutionClientConfig {
                 max_reprice_book_age_ns,
                 execution,
                 risk,
-                contract_cancellation: None,
+                contract_policy: None,
                 exposure_limits,
                 max_working_orders,
                 max_working_orders_per_instrument,
@@ -6093,7 +6130,10 @@ impl PyTBankProductionExecutionClientConfig {
     /// Strategy bound to the operator profile, if new production orders are enabled.
     #[getter]
     fn authorized_strategy_id(&self) -> Option<StrategyId> {
-        self.risk.as_ref().map(|profile| profile.strategy_id)
+        match &self.contract_policy {
+            Some((ContractPolicy::OpeningPurchase, risk)) => Some(risk.profile.strategy_id),
+            _ => self.risk.as_ref().map(|profile| profile.strategy_id),
+        }
     }
 
     /// Native account ID for strategy routing and Portfolio queries.
@@ -6517,20 +6557,14 @@ impl PyTBankProductionExecutionClientConfig {
     /// Permit cancellation of local futures and option DAY orders under their original limits.
     /// New orders and replacements remain disabled.
     fn with_derivative_cancellation(&self, risk_profile_json: &str) -> PyResult<Self> {
-        if self.risk.is_some() || self.contract_cancellation.is_some() {
-            return Err(to_pyvalue_err("production order policy already configured"));
-        }
-        let risk = serde_json::from_str::<crate::production_risk::ProductionDerivativeRisk>(
-            risk_profile_json,
-        )
-        .map_err(|_| to_pyvalue_err("invalid production derivative profile"))?;
-        self.execution
-            .clone()
-            .with_derivative_cancellation(risk.clone())
-            .map_err(to_pyvalue_err)?;
-        let mut config = self.clone();
-        config.contract_cancellation = Some(risk);
-        Ok(config)
+        self.with_contract_policy(ContractPolicy::CancelOnly, risk_profile_json)
+    }
+
+    /// Permit one opening DAY or IOC limit purchase of the anchor future or option.
+    /// Requires a reconciled flat account and the original journal. After submission
+    /// the configuration permits recovery and DAY cancellation only.
+    fn with_derivative_purchase(&self, risk_profile_json: &str) -> PyResult<Self> {
+        self.with_contract_policy(ContractPolicy::OpeningPurchase, risk_profile_json)
     }
 
     /// Estimate independent IOC limit orders from native initialization events in native units.
@@ -6830,10 +6864,10 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "TBankProductionExecutionClientConfig".to_owned(),
             |py, config| {
                 let config = config.extract::<PyTBankProductionExecutionClientConfig>(py)?;
-                if let Some(risk) = config.contract_cancellation {
+                if let Some((policy, risk)) = config.contract_policy {
                     return config
                         .execution
-                        .with_derivative_cancellation(risk)
+                        .with_contract_policy(policy, risk)
                         .map_err(to_pyvalue_err);
                 }
                 let execution: Box<dyn ClientConfig> =

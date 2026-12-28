@@ -1201,6 +1201,9 @@ class TBankProductionExecutionClientConfig:
     def with_derivative_cancellation(
         self, risk_profile_json: str
     ) -> TBankProductionExecutionClientConfig: ...
+    def with_derivative_purchase(
+        self, risk_profile_json: str
+    ) -> TBankProductionExecutionClientConfig: ...
     def preview_derivative_ioc(
         self, orders: typing.Sequence[model.OrderInitialized], risk_profile_json: str
     ) -> typing.Awaitable[list[TBankDerivativeOrderPreview]]: ...

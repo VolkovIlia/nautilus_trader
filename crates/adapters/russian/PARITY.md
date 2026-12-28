@@ -5642,6 +5642,32 @@ same netting ID cannot satisfy an earlier stop. Admission checks the
 opening again against broker evidence before dispatch. The journal binds
 the release event, target and signed exposure to the same risk decision.
 
+### Production opening purchase of a future or option
+
+The production execution factory defaults to observation and recovery.
+To authorize one real purchase, use an inventory of futures and options
+with the intended contract as the journal anchor. Establish the opening
+with `reconcile_opening_fills()` on the stopped node's production config.
+The account must be flat with verified RUB funds, transfers and contract
+history. Retain the journal and the native cache across restarts.
+
+Pass `config.with_derivative_purchase(risk)?` in Rust or
+`config.with_derivative_purchase(risk_profile_json)` in Python to the
+standard production execution factory. The explicit
+`ProductionDerivativeRisk` profile must cover the account, strategy,
+Moscow trading day and anchor contract. The usual strategy submission
+path accepts a standalone DAY or IOC limit buy. A successful dispatch
+can create real exposure. This policy has no sell, replacement, list
+or position closing capability. Live broker acceptance remains unverified.
+
+An expired command or a definite risk denial records the interruption
+before publishing `OrderDenied`. A journal failure halts the command lane.
+A fresh command with its own identifiers can follow a recorded denial.
+Once the journal records a submission intent the policy permits recovery
+and cancellation of the local DAY order under its original limits.
+Reopening the same journal cannot authorize another purchase, including
+after a rejection or cancellation.
+
 The production journal can retain a first standalone DAY or IOC purchase
 of its anchor future or option. Replay requires the original native
 receipt, matching listing and order terms, an explicit risk profile and
@@ -5675,7 +5701,7 @@ Futures consideration establishes the execution value without debiting
 principal. Option premiums use the admitted multiplier. Repeating recovery
 returns the original client order ID and timestamps without appending
 another fill. Further trades, changed evidence or missing terms prevent
-automatic reconciliation. New production contract submissions remain disabled.
+automatic reconciliation. A retained local intent blocks another purchase.
 The observer API still refuses a journal containing a local intent.
 
 The standard production execution factory recognizes the same journal on
@@ -5780,9 +5806,9 @@ The internal dispatch path binds the priced order and its event to the
 original risk decision. After rate limiting it checks the command clock,
 quote age, current terms, execution mode and applicable risk limits before
 committing the intent. Tests interrupt event publication before any broker
-call and recover the original intent from the journal. Production factories
-still disable new contract orders. Live submission and broker acknowledgement
-remain unverified.
+call and recover the original intent from the journal. Factory tests cover
+restart with the purchase policy and a pre-dispatch timeout on a running
+command worker.
 
 For a local production DAY purchase, pass the configuration returned by
 `config.with_derivative_cancellation(risk)?` in Rust or

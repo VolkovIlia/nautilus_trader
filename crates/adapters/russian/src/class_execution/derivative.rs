@@ -559,6 +559,45 @@ impl ClassScope {
 }
 
 impl ClassExecutionClient {
+    pub(crate) fn with_contract_purchase(
+        mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.observes_production_derivative() && self.submission_disabled(),
+            "expected production contract observer"
+        );
+
+        if self.local_contracts.active() {
+            // Restart with the same configuration must never grant a second opening.
+            let day = {
+                let owner = self.owner()?.try_lock()?;
+                let journal = owner.journal();
+                let request = journal.production_contract_request()?;
+                let order = journal
+                    .order(request)
+                    .context("missing contract purchase")?;
+                anyhow::ensure!(
+                    order.instrument() == self.scope.instrument(),
+                    "contract anchor changed"
+                );
+                order.instruction() == OrderInstruction::LimitDay
+            };
+            return if day {
+                self.with_contract_cancellation(risk)
+            } else {
+                Ok(self)
+            };
+        }
+        let profile = risk.profile.clone();
+        self.owner()?
+            .try_lock()?
+            .enable_contract_purchase(risk, Arc::clone(&self.scope.book))?;
+        self.derivative_cancel_profile = Some(profile);
+        self.derivative_mode = DerivativeMode::DayAndIoc;
+        Ok(self)
+    }
+
     pub(crate) fn with_contract_cancellation(
         mut self,
         risk: crate::production_risk::ProductionDerivativeRisk,

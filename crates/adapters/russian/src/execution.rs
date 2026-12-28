@@ -3297,6 +3297,20 @@ impl SandboxOrderClient {
         self.apply_short_consent(&order, &mut body)?;
         if let Some(proof) = derivative {
             self.journal.admit_derivative(order.clone(), proof)?;
+
+            if self.environment() == Environment::Production
+                && order.instruction() == crate::orders::OrderInstruction::LimitDay
+            {
+                self.enable_contract_cancellation(
+                    self.derivative_risk
+                        .clone()
+                        .context("missing DAY risk profile")?,
+                    self.class_terms
+                        .clone()
+                        .context("missing DAY contract terms")?,
+                    max_age_ns,
+                )?;
+            }
         } else if self.environment() == Environment::Production
             && self.journal.pending().iter().any(|id| {
                 self.journal
@@ -3982,6 +3996,42 @@ impl SandboxOrderClient {
             observations.push(self.recover(*last).await?);
         }
         Ok(observations)
+    }
+
+    pub(crate) fn enable_contract_purchase(
+        &mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+        book: Arc<TermsBook>,
+    ) -> anyhow::Result<()> {
+        let opening = self
+            .journal
+            .rest_spot_baseline()
+            .context("reconcile contract opening before trading")?;
+        anyhow::ensure!(
+            self.environment() == Environment::Production
+                && self.risk.is_none()
+                && self.contract_cancellation.is_none()
+                && self.derivative_risk.is_none()
+                && self.journal.requests().is_empty()
+                && opening.positions.is_empty()
+                && opening.contract_postings.is_some()
+                && opening.transfers.is_some()
+                && self
+                    .journal
+                    .production_instrument()
+                    .is_some_and(|id| risk.profile.limits.contains_key(&id))
+                && risk.profile.valid_scope(&opening.account),
+            "expected a flat reconciled contract account and explicit limits"
+        );
+        self.derivative_mode = crate::execution_client::DerivativeMode::DayAndIoc;
+        self.derivative_risk = Some(risk);
+        self.require_exchange_session = true;
+        self.class_terms = Some(book);
+        Ok(())
+    }
+
+    pub(crate) fn deny_contract_purchase(&mut self, cmd: &SubmitOrder) -> anyhow::Result<()> {
+        self.journal.deny_contract_purchase(cmd)
     }
 
     pub(crate) fn enable_contract_cancellation(
@@ -7466,28 +7516,22 @@ pub(crate) mod tests {
         }
     }
 
-    #[rstest::rstest]
-    #[tokio::test]
-    async fn production_derivative_admission_precedes_publication(
-        #[values(false, true)] future: bool,
-        #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
+    pub(crate) fn purchase_opening(
+        future: bool,
+        path: &Path,
+    ) -> (
+        crate::provider::VerifiedInstrument,
+        DatedTerms,
+        OrderJournal,
     ) {
-        use nautilus_model::{
-            financial::QuoteConvention,
-            identifiers::ClientId,
-            orders::{Order, OrderTestBuilder},
-            types::{Price, Quantity},
-        };
+        use nautilus_model::financial::QuoteConvention;
         use rust_decimal::Decimal;
 
         use crate::{
-            execution_client::DerivativeMode,
             history_recovery::{CashTransferPosting, ReconciledSpotHistory},
             orders::tests::fixture,
-            production_risk::{AdmissionDenied, ProductionDerivativeRisk, tests::setup},
-            provider::{DerivativeOrderPreview, InstrumentFamily},
+            provider::InstrumentFamily,
         };
-
         let (mut item, mut terms) = fixture();
         if future {
             item.manifest.family = InstrumentFamily::Future;
@@ -7498,11 +7542,8 @@ pub(crate) mod tests {
             item.manifest.family = InstrumentFamily::Option;
             item.manifest.expected_underlying_units = Some(Decimal::from(2));
         }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("purchase.jsonl");
-        let account = Environment::Production.account_id("account").unwrap();
-        let anchor = Some(terms.instrument);
-        let mut journal = OrderJournal::create_scoped(&path, "account", anchor).unwrap();
+        let mut journal =
+            OrderJournal::create_scoped(path, "account", Some(terms.instrument)).unwrap();
         journal
             .retain_rest_spot_baseline(ReconciledSpotHistory {
                 account: "account".into(),
@@ -7522,6 +7563,33 @@ pub(crate) mod tests {
                 }]),
             })
             .unwrap();
+        (item, terms, journal)
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn production_derivative_admission_precedes_publication(
+        #[values(false, true)] future: bool,
+        #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
+    ) {
+        use nautilus_model::{
+            identifiers::ClientId,
+            orders::{Order, OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use rust_decimal::Decimal;
+
+        use crate::{
+            execution_client::DerivativeMode,
+            production_risk::{AdmissionDenied, ProductionDerivativeRisk, tests::setup},
+            provider::DerivativeOrderPreview,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("purchase.jsonl");
+        let account = Environment::Production.account_id("account").unwrap();
+        let (mut item, terms, journal) = purchase_opening(future, &path);
+        let anchor = Some(terms.instrument);
         let client = ClientId::from("TBANK");
         let age = 30_000_000_000;
         let at = now();
@@ -7708,6 +7776,11 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "publication interrupted");
+        assert_eq!(
+            owner.verify_cancel_authority(cmd.command_id, now()).is_ok(),
+            tif == TimeInForce::Day
+        );
+        assert!(owner.deny_contract_purchase(&cmd).is_err());
         drop(owner);
         let journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
         assert!(journal.check_contract_command(client, &cmd, &item).is_err());

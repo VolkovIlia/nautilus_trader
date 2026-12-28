@@ -968,6 +968,10 @@ impl ClassExecutionClient {
         if production_purchase {
             anyhow::ensure!(
                 !list
+                    && self
+                        .derivative_cancel_profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.strategy_id == cmd.strategy_id)
                     && self.scope.instrument() == cmd.instrument_id
                     && cmd.order_init.order_side == OrderSide::Buy
                     && matches!(mode, DerivativeMode::Day | DerivativeMode::Ioc),
@@ -1175,10 +1179,33 @@ struct Batch {
 }
 
 impl Batch {
+    fn deny_before_dispatch(
+        &self,
+        owner: &mut SandboxOrderClient,
+        commands: &[Arc<SubmitOrder>],
+        reason: ListStop,
+    ) {
+        if owner.environment() == Environment::Production && self.scope.is_derivative() {
+            let [cmd] = commands else {
+                self.admission
+                    .transition(ClassAdmission::Ready, ClassAdmission::Halted);
+                return;
+            };
+
+            if let Err(e) = owner.deny_contract_purchase(cmd) {
+                self.admission
+                    .transition(ClassAdmission::Ready, ClassAdmission::Halted);
+                log::warn!("T-Bank contract recovery required before denial: {e:#}");
+                return;
+            }
+        }
+        self.deny(commands, reason);
+    }
+
     fn deny(&self, commands: &[Arc<SubmitOrder>], reason: ListStop) {
         for cmd in commands {
             let at = clock();
-            let event = if self.list || matches!(reason, ListStop::Interrupted) {
+            let mut event = if self.list || matches!(reason, ListStop::Interrupted) {
                 reason.denial(cmd, at)
             } else {
                 OrderDenied::new(
@@ -1192,6 +1219,10 @@ impl Batch {
                     at,
                 )
             };
+
+            if self.client.environment() == Environment::Production && self.scope.is_derivative() {
+                event.causation_id = Some(cmd.order_init.event_id);
+            }
 
             if let Err(e) = send(
                 &self.sender,
@@ -1273,7 +1304,7 @@ impl Batch {
         // Resolve the short limit after acquiring the same lock as admission.
         if self.scope.multiple_contracts() {
             let Some(risk) = &owner.derivative_risk else {
-                self.deny(&commands, ListStop::Admission);
+                self.deny_before_dispatch(owner, &commands, ListStop::Admission);
                 return false;
             };
             self.scope.max_short_lots = risk.short_lots(&self.scope.verified);
@@ -1292,7 +1323,11 @@ impl Batch {
                     Ok(next) => snapshot = next,
                     Err(e) => {
                         log::warn!("T-Bank list stopped before dispatch: {e:#}");
-                        self.deny(&commands[index..], ListStop::classify(&e, ListStop::Sync));
+                        self.deny_before_dispatch(
+                            owner,
+                            &commands[index..],
+                            ListStop::classify(&e, ListStop::Sync),
+                        );
                         return false;
                     }
                 }
@@ -1320,7 +1355,8 @@ impl Batch {
                 Ok(order) => order,
                 Err(e) => {
                     log::warn!("T-Bank class admission withheld: {e:#}");
-                    self.deny(
+                    self.deny_before_dispatch(
+                        owner,
                         &commands[index..],
                         ListStop::classify(&e, ListStop::Admission),
                     );
@@ -1358,7 +1394,8 @@ impl Batch {
                 .await
             {
                 if e.is::<crate::production_risk::AdmissionDenied>() {
-                    self.deny(
+                    self.deny_before_dispatch(
+                        owner,
                         &commands[index..],
                         ListStop::classify(&e, ListStop::Admission),
                     );
@@ -1704,6 +1741,157 @@ mod tests {
             .add_order(exit, Some(target), Some(client), false)
             .unwrap();
         Arc::new(cmd)
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn production_derivative_purchase_denies_expired_command_before_rpc(
+        #[values(false, true)] future: bool,
+        #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
+    ) {
+        use nautilus_common::factories::ExecutionClientFactory;
+
+        use crate::{
+            execution_client::{TBankProductionExecutionConfig, TBankProductionExecutionFactory},
+            production_risk::{ProductionDerivativeRisk, tests::setup},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("purchase.jsonl");
+        let account = Environment::Production.account_id("account").unwrap();
+        let (mut item, terms, journal) = crate::execution::tests::purchase_opening(future, &path);
+        let anchor = Some(terms.instrument);
+        drop(journal);
+        let at = clock();
+        item.observed_at = at;
+        let client = ClientId::from("TBANK");
+        let id = terms.instrument;
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "fixture".into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![item.clone()],
+            },
+            instrument: id,
+            terms: vec![terms],
+            max_age_ns: 30_000_000_000,
+            additional_instruments: vec![],
+        };
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .time_in_force(tif)
+            .quantity(Quantity::from(10))
+            .price(Price::from("1.25"))
+            .ts_init(12.into())
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            12.into(),
+        );
+        let (mut profile, _, _) = setup();
+        profile.strategy_id = cmd.strategy_id;
+        let seconds = at.as_u64() / 1_000_000_000;
+        profile.day_start_secs = seconds - (seconds + 10_800) % 86_400;
+        profile.opening_equity_rub_nanos = 100_000_000_000;
+        profile.max_daily_loss_rub_nanos = 1_000_000_000;
+        let risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 30_000_000_000,
+            min_free_rub_nanos: 50_000_000_000,
+        };
+
+        let mut cache = Cache::default();
+        let total = Money::from("100 RUB");
+        let state = AccountState::new(
+            account,
+            if future {
+                AccountType::Margin
+            } else {
+                AccountType::Cash
+            },
+            vec![AccountBalance::new_checked(total, Money::zero(Currency::RUB()), total).unwrap()],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(Currency::RUB()),
+        );
+        cache.add_account(AccountAny::from(state)).unwrap();
+        cache.add_order(native, None, Some(client), false).unwrap();
+        let cache = CacheView::new(Rc::new(RefCell::new(cache)));
+        let node_clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let policy = config
+            .clone()
+            .with_derivative_purchase(risk.clone())
+            .unwrap();
+        let create = || {
+            TBankProductionExecutionFactory.create(
+                cmd.trader_id,
+                "TBANK",
+                policy.as_ref(),
+                cache.clone(),
+                node_clock.clone(),
+            )
+        };
+        let configured = create().unwrap();
+        assert!(configured.requires_netting_reduction_target());
+        drop(configured);
+        let adapter = ClassExecutionClient::new(
+            client,
+            cmd.trader_id,
+            cache,
+            node_clock,
+            ClassMode::ProductionDerivative(&config),
+        )
+        .unwrap()
+        .with_contract_purchase(risk)
+        .unwrap();
+        assert!(
+            adapter
+                .admission
+                .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::set_exec_event_sender(tx);
+        let before = std::fs::read(&path).unwrap();
+        let mut wrong = cmd.clone();
+        wrong.strategy_id = StrategyId::from("OTHER-001");
+        wrong.order_init.strategy_id = wrong.strategy_id;
+        assert!(adapter.submit_order(wrong).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        adapter.submit_order(cmd.clone()).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+            panic!("expected native denial before dispatch");
+        };
+        assert_eq!(denied.causation_id, Some(cmd.order_init.event_id));
+        assert_eq!(denied.client_order_id, cmd.client_order_id);
+        {
+            let owner = adapter.owner().unwrap().lock().await;
+            assert!(owner.journal().contract_queue_resolved(false).unwrap());
+            assert!(owner.journal().requests().is_empty());
+        }
+        let fenced = std::fs::read(&path).unwrap();
+        assert!(fenced.starts_with(&before) && fenced.len() > before.len());
+        assert!(adapter.submit_order(cmd.clone()).is_err());
+        assert!(rx.try_recv().is_err());
+        drop(adapter);
+        let journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        assert!(journal.contract_queue_resolved(false).unwrap());
+        assert!(journal.check_contract_command(client, &cmd, &item).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), fenced);
     }
 
     #[rstest::rstest]

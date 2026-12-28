@@ -234,6 +234,7 @@ impl ClassExecutionClient {
             self.connected
                 && self.admission.state() == ClassAdmission::Ready
                 && !self.submission_disabled()
+                && !self.observes_production_derivative()
                 && (self.derivative_mode == DerivativeMode::Standard
                     || self.derivative_mode.allows_day())
                 && !self.delivery_enabled

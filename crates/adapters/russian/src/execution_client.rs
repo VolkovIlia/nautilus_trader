@@ -4064,13 +4064,20 @@ impl DeliveryPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContractPolicy {
+    CancelOnly,
+    OpeningPurchase,
+}
+
 #[derive(Debug)]
-struct ContractCancellationConfig {
+struct ContractOrderConfig {
+    policy: ContractPolicy,
     execution: TBankProductionExecutionConfig,
     risk: crate::production_risk::ProductionDerivativeRisk,
 }
 
-impl ClientConfig for ContractCancellationConfig {
+impl ClientConfig for ContractOrderConfig {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -4377,6 +4384,27 @@ impl TBankProductionExecutionConfig {
         self,
         risk: crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_contract_policy(ContractPolicy::CancelOnly, risk)
+    }
+
+    /// Permit one opening DAY or IOC limit purchase of the anchor future or option.
+    /// Requires a reconciled flat account and the original journal. Once a submission
+    /// is retained, the same configuration permits recovery and DAY cancellation only.
+    ///
+    /// # Errors
+    /// Returns an error if inventory or limits are invalid or the anchor has no limits.
+    pub fn with_derivative_purchase(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_contract_policy(ContractPolicy::OpeningPurchase, risk)
+    }
+
+    pub(crate) fn with_contract_policy(
+        self,
+        policy: ContractPolicy,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
         let scope = self.derivative_scope()?;
         risk.validate_scope(
             &self.reconciliation.broker_account,
@@ -4388,9 +4416,21 @@ impl TBankProductionExecutionConfig {
                 .limits
                 .keys()
                 .all(|id| *id == self.instrument || self.additional_instruments.contains(id)),
-            "cancellation profile outside production contract scope"
+            "profile outside production contract scope"
         );
-        Ok(Box::new(ContractCancellationConfig {
+
+        if policy == ContractPolicy::OpeningPurchase {
+            anyhow::ensure!(
+                risk.profile.limits.contains_key(&self.instrument)
+                    && scope.instruments().iter().all(|item| matches!(
+                        item.manifest.family,
+                        InstrumentFamily::Future | InstrumentFamily::Option
+                    )),
+                "opening purchase requires contract inventory and anchor limits"
+            );
+        }
+        Ok(Box::new(ContractOrderConfig {
+            policy,
             execution: self,
             risk,
         }))
@@ -4602,8 +4642,8 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
         let (config, list_age_ns) = list_age_config(config);
-        let cancellation = config.as_any().downcast_ref::<ContractCancellationConfig>();
-        let config: &dyn ClientConfig = match cancellation {
+        let contracts = config.as_any().downcast_ref::<ContractOrderConfig>();
+        let config: &dyn ClientConfig = match contracts {
             Some(policy) => &policy.execution,
             None => config,
         };
@@ -4643,7 +4683,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                     && reprice.is_none()
                     && !delivery.fok
                     && !delivery.ioc,
-                "production derivatives are observation only"
+                "cash controls cannot authorize production derivatives"
             );
             validate_production_scope(&inventory, &broker.broker_account, &scope, None)?;
             let client = crate::class_execution::ClassExecutionClient::new(
@@ -4654,16 +4694,21 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                 crate::class_execution::ClassMode::ProductionDerivative(config),
             )?;
 
-            if let Some(policy) = cancellation {
-                return Ok(Box::new(
-                    client.with_contract_cancellation(policy.risk.clone())?,
-                ));
+            if let Some(config) = contracts {
+                return Ok(Box::new(match config.policy {
+                    ContractPolicy::CancelOnly => {
+                        client.with_contract_cancellation(config.risk.clone())?
+                    }
+                    ContractPolicy::OpeningPurchase => {
+                        client.with_contract_purchase(config.risk.clone())?
+                    }
+                }));
             }
             return Ok(Box::new(client));
         }
 
         anyhow::ensure!(
-            cancellation.is_none(),
+            contracts.is_none(),
             "expected production derivative inventory"
         );
 

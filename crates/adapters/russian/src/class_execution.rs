@@ -661,6 +661,10 @@ impl ClassExecutionClient {
     }
 
     fn submission_disabled(&self) -> bool {
+        if self.observes_production_derivative() {
+            return self.derivative_mode != DerivativeMode::DayAndIoc
+                || self.local_contracts.active();
+        }
         self.derivative_recovery
             || self.scope.multiple_contracts()
                 && !matches!(
@@ -3834,7 +3838,10 @@ impl ClassExecutionClient {
         if self.local_contracts.active() {
             anyhow::ensure!(
                 self.admission.state() == ClassAdmission::Ready
-                    && self.derivative_mode == DerivativeMode::CancelOnly,
+                    && matches!(
+                        self.derivative_mode,
+                        DerivativeMode::CancelOnly | DerivativeMode::DayAndIoc
+                    ),
                 "production contract cancellation unavailable"
             );
         }
