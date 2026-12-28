@@ -6635,6 +6635,39 @@ async def test_instrument_capabilities_batch_validates_entire_group_before_io(
         await batch(provider, [instrument_id], "", 10_000_000_000)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["sandbox", "production"])
+async def test_batched_instrument_capabilities_validates_before_account_read(
+    environment: str,
+) -> None:
+    """
+    Reject late selection errors and invalid deadlines before reading any account.
+    """
+    rows = [
+        SHARE | {"ticker": f"TEST{i}", "uid": f"uid-{i}", "positionUid": f"position-{i}"}
+        for i in range(17)
+    ]
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["share", row] for row in rows]),
+        100,
+    )
+    ids = [provider.id_by_uid(row["uid"]) for row in rows]
+    read = TBankHistoryClient(environment, "test-token").batched_instrument_capabilities
+
+    with pytest.raises(RuntimeError, match="empty snapshot selection"):
+        await read(provider, [], "account", 10_000_000_000)
+    with pytest.raises(RuntimeError, match="duplicate snapshot instrument"):
+        await read(provider, [*ids, ids[0]], "account", 10_000_000_000)
+    with pytest.raises(RuntimeError, match="unconfigured T-Bank instrument"):
+        await read(provider, [*ids, InstrumentId.from_str("OTHER.MOEX")], "account", 10_000_000_000)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await read(provider, ids, "", 10_000_000_000)
+
+    for budget in (0, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="invalid capability age budget"):
+            await read(provider, ids, "account", budget)
+
+
 def test_initial_quotes_config_preserves_provider_and_book_limit(tmp_path: Path) -> None:
     """
     Enable an initial quote explicitly without relaxing the shared book limit.

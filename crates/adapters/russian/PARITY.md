@@ -3124,6 +3124,30 @@ reports = json.loads(
 )
 ```
 
+For larger selections use `TBankClient::batched_instrument_capabilities`
+in Rust or `TBankHistoryClient.batched_instrument_capabilities` in Python.
+Both accept the same arguments as the single-group method. The client
+validates all IDs and UIDs before reading the account, then refreshes each
+listing and its lot limits. It reads statuses in sequential groups of up
+to 16. The groups share one pair of account checks and a single time
+budget. The client verifies the entire selection before retaining any new
+listing details. A later group cannot extend the deadline for earlier rows.
+
+```python
+reports = json.loads(
+    await client.batched_instrument_capabilities(
+        provider,
+        instrument_ids,
+        account=broker_account_id,
+        max_age_ns=90_000_000_000,
+    ),
+)
+```
+
+The status receipt times can differ between groups. Check each observation
+before use. Independent lot limits cannot be added to compute a portfolio
+budget. A selection that takes too long fails as a whole.
+
 Each report covers one account, environment, UID, board and terms revision.
 The client refreshes the instrument, reads the broker's default lot limits
 without submitting a price, and obtains current trading status. Account
@@ -3236,7 +3260,7 @@ market permissions and account limits still apply at execution.
 
 ### Compare configured routes with current broker permissions
 
-Use the execution configuration to check one to sixteen distinct contracts
+Use the execution configuration to check distinct profiled contracts
 without opening the journal or submitting an order. The execution profile
 must cover the current Moscow day and every requested listing. The request
 uses the configured account, environment and freshness budget. A changed
@@ -3259,7 +3283,8 @@ for report in reports:
 
 Rust exposes `TBankSandboxOrderConfig::derivative_order_capabilities` and
 `TBankProductionExecutionFactory::derivative_order_capabilities`.
-Each report contains one `observation` from the account capability batch.
+The checks share one account interval even across several groups of 16
+statuses. Each report contains one `observation` from the account capability batch.
 Checks use the margin bucket for futures and the own-funds bucket for
 premium options. An absent or negative broker permission to open a short
 adds `short_permission` only to short entries. See `short_enabled` on

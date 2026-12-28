@@ -138,7 +138,7 @@ where
     let provider = scope.derivative_provider()?;
     let client = TBankClient::new(environment, config.token.clone(), config.timeout_secs)?;
     let reports = client
-        .instrument_capabilities_batch(&provider, ids, account, scope.max_age_ns)
+        .batched_instrument_capabilities(&provider, ids, account, scope.max_age_ns)
         .await?;
     reports
         .into_iter()
@@ -181,7 +181,7 @@ where
 }
 
 impl TBankSandboxOrderConfig {
-    /// Read current sandbox checks for one to sixteen distinct profiled contracts.
+    /// Read current sandbox checks for distinct profiled contracts under one deadline.
     ///
     /// # Errors
     /// Returns an error if routes are missing, the profile is stale, terms conflict or a broker read fails.
@@ -227,7 +227,7 @@ impl ContractPolicy {
 }
 
 impl TBankProductionExecutionFactory {
-    /// Read current production checks for one to sixteen distinct profiled contracts.
+    /// Read current production checks for distinct profiled contracts under one deadline.
     /// This only reads account access, instrument details, lot limits and trading status.
     ///
     /// # Errors

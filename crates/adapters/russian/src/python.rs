@@ -2497,6 +2497,33 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Read permissions and lot limits across status groups under one account deadline.
+    /// Returns a JSON array in request order. No partial result is returned.
+    /// Successful reads do not authorize orders or establish execution support.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
+    fn batched_instrument_capabilities<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        instrument_ids: Vec<InstrumentId>,
+        account: String,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let report = client
+                .batched_instrument_capabilities(
+                    &provider.get().universe,
+                    &instrument_ids,
+                    &account,
+                    max_age_ns,
+                )
+                .await
+                .map_err(to_pyruntime_err)?;
+            serde_json::to_string(&report).map_err(to_pyvalue_err)
+        })
+    }
+
     /// Return the latest dated session close, independently of order book availability.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.InstrumentClose]", imports = ("typing", "nautilus_trader.model")))]
     fn session_close<'py>(

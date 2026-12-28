@@ -604,17 +604,38 @@ impl TBankClient {
         max_age_ns: u64,
     ) -> anyhow::Result<Vec<InstrumentCapabilities>> {
         anyhow::ensure!(
+            (1..=crate::subscriptions::snapshot::MAX_SNAPSHOT_BATCH)
+                .contains(&instrument_ids.len()),
+            "expected 1 to 16 capability instruments"
+        );
+        self.batched_instrument_capabilities(provider, instrument_ids, account, max_age_ns)
+            .await
+    }
+
+    /// Reads one account's capabilities across sequential status groups of up to 16.
+    ///
+    /// The entire selection shares one deadline and one pair of account checks.
+    /// The observations are ordered by request and do not reserve funds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any listing is invalid, an observation fails
+    /// verification or the combined read times out.
+    /// No partial listing updates are retained.
+    pub async fn batched_instrument_capabilities(
+        &self,
+        provider: &TBankInstrumentUniverse,
+        instrument_ids: &[InstrumentId],
+        account: &str,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<InstrumentCapabilities>> {
+        anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns),
             "invalid capability age budget"
         );
         provider.check_fx_environment(self)?;
         let environment = self.environment();
         environment.account_id(account)?;
-        anyhow::ensure!(
-            (1..=crate::subscriptions::snapshot::MAX_SNAPSHOT_BATCH)
-                .contains(&instrument_ids.len()),
-            "expected 1 to 16 capability instruments"
-        );
         let manifests = instrument_ids
             .iter()
             .map(|id| provider.manifest(id))
@@ -623,7 +644,7 @@ impl TBankClient {
             .iter()
             .map(|item| item.mapping.clone())
             .collect::<Vec<_>>();
-        crate::market::validate_snapshot_batch(&mappings)?;
+        crate::market::validate_snapshot_selection(&mappings)?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
             let first = self.account_access(account).await?;
             let mut rows = Vec::with_capacity(manifests.len());
@@ -639,7 +660,7 @@ impl TBankClient {
                 previous = limits_at;
                 rows.push((reference, limits, limits_at));
             }
-            let statuses = self.trading_statuses(&mappings).await?;
+            let statuses = self.batched_trading_statuses(&mappings).await?;
             let last = self.account_access(account).await?;
             let observations = rows
                 .into_iter()
@@ -677,10 +698,20 @@ fn capability_reports(
         !instrument_ids.is_empty() && instrument_ids.len() == observations.len(),
         "incomplete capability group"
     );
+    // All lot limits are collected before the first status group.
+    let mut previous = observations
+        .last()
+        .context("missing capability row")?
+        .limits_at;
     let mut reports = Vec::with_capacity(instrument_ids.len());
     let mut references = Vec::with_capacity(instrument_ids.len());
 
     for (id, observation) in instrument_ids.iter().zip(observations) {
+        anyhow::ensure!(
+            previous <= observation.status.observed_at,
+            "capability status clock regressed"
+        );
+        previous = observation.status.observed_at;
         let (report, reference) =
             observation.checked(provider, environment, max_age_ns, "GetTradingStatuses")?;
         anyhow::ensure!(report.instrument_id == *id, "unexpected capability listing");
@@ -893,6 +924,59 @@ mod tests {
                 check.instruction == OrderInstruction::LimitFok
             );
         }
+    }
+
+    #[rstest::rstest]
+    fn capability_status_groups_share_one_verified_window_and_commit() {
+        let listings = (0..17)
+            .map(|index| {
+                let mut row = listing();
+                row["ticker"] = json!(format!("TEST{index}"));
+                row["uid"] = json!(format!("uid-{index}"));
+                row["positionUid"] = json!(format!("position-{index}"));
+                row
+            })
+            .collect::<Vec<_>>();
+        let (catalog, _) =
+            TBankInstrumentUniverse::from_shares(listings.clone(), 1.into()).unwrap();
+        let universe = TBankInstrumentUniverse::new(catalog.manifests, catalog.book).unwrap();
+        let group = || {
+            listings
+                .iter()
+                .map(|row| observed(InstrumentFamily::Share, row).1)
+                .collect::<Vec<_>>()
+        };
+        let ids = group()
+            .iter()
+            .map(|row| row.status.instrument)
+            .collect::<Vec<_>>();
+        let check = |rows| capability_reports(&universe, Environment::Sandbox, 6, &ids, rows);
+        let mut regressed = group();
+
+        for row in &mut regressed[..16] {
+            row.status.observed_at = 7.into();
+        }
+        let error = check(regressed).unwrap_err();
+        assert!(error.to_string().contains("status clock regressed"));
+
+        let mut changed = group();
+        changed[16].last.full_access = true;
+        assert!(check(changed).is_err());
+        let mut incomplete = group();
+        incomplete.pop();
+        assert!(check(incomplete).is_err());
+        let mut valid = group();
+        valid[0].reference.source["instrument"]["assetUid"] = json!("confirmed");
+        valid[16].status.observed_at = 7.into();
+        let reports = check(valid).unwrap();
+        assert_eq!(reports.len(), ids.len());
+
+        for (report, &id) in reports.iter().zip(&ids) {
+            assert_eq!(report.instrument_id, id);
+            assert_eq!(report.started_at, UnixNanos::from(2));
+            assert_eq!(report.received_at, UnixNanos::from(8));
+        }
+        assert!(check(group()).is_err());
     }
 
     #[rstest::rstest]
