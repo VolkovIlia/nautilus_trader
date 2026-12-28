@@ -51,6 +51,44 @@ from nautilus_trader.model import TimeInForce
 from nautilus_trader.trading import Strategy
 
 
+def _matches_entry(
+    order: Any,
+    instrument: Any,
+    lots: int,
+    cap: Price,
+    tif: TimeInForce,
+) -> bool:
+    # A partial fill changes the remaining quantity, not the original order size.
+    if (
+        not isinstance(instrument, (FuturesContract, OptionContract))
+        or order.order_type != OrderType.LIMIT
+    ):
+        return False
+
+    original = order.init_event
+    return (
+        order.instrument_id == instrument.id
+        and order.is_buy
+        and not order.is_reduce_only
+        and order.time_in_force == tif
+        and not order.is_post_only
+        and not order.is_quote_quantity
+        and original.quantity == order.quantity
+        and original.price == order.price
+        and original.order_type == OrderType.LIMIT
+        and original.emulation_trigger is None
+        and not original.reconciliation
+        and order.order_list_id is None
+        and order.contingency_type is None
+        and not order.linked_order_ids
+        and order.parent_order_id is None
+        and order.exec_algorithm_id is None
+        and order.emulation_trigger is None
+        and order.quantity.as_decimal() == instrument.lot_size.as_decimal() * lots
+        and (order.price == cap if tif == TimeInForce.DAY else order.price.raw <= cap.raw)
+    )
+
+
 class ContractWindowConfig(StrategyConfig):
     """
     Set the trading window in Unix nanoseconds and prices in native quote units.
@@ -317,6 +355,14 @@ class ContractWindow(Strategy):
 
         if any(
             order.status in (OrderStatus.DENIED, OrderStatus.REJECTED)
+            or order.trader_id != self.trader_id
+            or order.strategy_id != self.strategy_id
+            or order.instrument_id != cfg.instrument_id
+            or (
+                cfg.exec_client is not None
+                and order.is_closed
+                and self.cache.client_id(order.client_order_id) != cfg.exec_client
+            )
             or (
                 cfg.account_id is not None
                 and order.account_id != cfg.account_id
@@ -374,6 +420,15 @@ class ContractWindow(Strategy):
         units = lot * cfg.lots
         if closing:
             if len(positions) != 1 or quote.ts_event < cfg.exit_from:
+                return
+            entries = [o for o in orders if o.is_buy]
+            if len(entries) != 1 or not _matches_entry(
+                entries[0],
+                instrument,
+                cfg.lots,
+                cfg.entry_cap,
+                TimeInForce.IOC,
+            ):
                 return
             position = positions[0]
             target = netting_position_id(key, self.strategy_id)
@@ -822,22 +877,12 @@ class ContractGroupWindow(Strategy):
         return True
 
     def _can_extend_entry(self, order: Any) -> bool:
-        if (
-            order.status != OrderStatus.ACCEPTED
-            or order.filled_qty.raw
-            or not self._owns_entry(order)
-            or order.is_post_only
-            or order.is_quote_quantity
-            or order.order_list_id is not None
-            or self.cache.is_order_pending_cancel_local(order.client_order_id)
-        ):
-            return False
-
-        instrument = self.cache.instrument(order.instrument_id)
-        if not isinstance(instrument, (FuturesContract, OptionContract)):
-            return False
-        leg = self._legs[order.instrument_id]
-        return order.quantity.as_decimal() == instrument.lot_size.as_decimal() * leg.lots
+        return (
+            order.status == OrderStatus.ACCEPTED
+            and not order.filled_qty.raw
+            and self._owns_entry(order)
+            and not self.cache.is_order_pending_cancel_local(order.client_order_id)
+        )
 
     def _recover_cancels(self, order: Any) -> None:
         # The native cache can contain commands sent after the last save.
@@ -904,12 +949,14 @@ class ContractGroupWindow(Strategy):
                 cfg.exec_client is None
                 or self.cache.client_id(order.client_order_id) == cfg.exec_client
             )
-            and order.is_buy
-            and not order.is_reduce_only
-            and order.order_type == OrderType.LIMIT
-            and order.time_in_force == TimeInForce.DAY
-            and order.price == leg.entry_cap
             and cfg.first_trade <= order.ts_init < cfg.exit_from
+            and _matches_entry(
+                order,
+                self.cache.instrument(order.instrument_id),
+                leg.lots,
+                leg.entry_cap,
+                TimeInForce.DAY,
+            )
         )
 
     def _exit(self, quote: QuoteTick, now: int, orders: list[Any]) -> None:
@@ -919,7 +966,7 @@ class ContractGroupWindow(Strategy):
         local = [o for o in orders if o.instrument_id == key]
         buys = [o for o in local if o.is_buy]
         sales = [o for o in local if o.is_sell]
-        if len(buys) != 1 or len(sales) >= self.window.max_exits:
+        if len(buys) != 1 or not self._owns_entry(buys[0]) or len(sales) >= self.window.max_exits:
             return
 
         if sales and now - max(o.ts_last for o in sales) < self.window.retry_interval_ns:

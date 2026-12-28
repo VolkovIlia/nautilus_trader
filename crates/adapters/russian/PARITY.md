@@ -3169,6 +3169,15 @@ quantity inconsistent with fills block further submission. Keep closed
 orders for the whole window. Losing both state and order history can
 erase evidence of an earlier entry.
 
+Both contract strategies check the cached purchase before selling.
+The original direct limit order must still match its initial price and
+quantity, the configured lot count and the client route. IOC purchases
+can be below the cap. A DAY purchase must match the configured price
+exactly. These checks also apply before extending a DAY group or
+canceling a resting purchase. A partial fill preserves the order size.
+An incompatible purchase or missing instrument definition can leave
+an order working or a position open for operator reconciliation.
+
 Use the same parameter dictionary for replay and live registration.
 Prices are native quotes, times are Unix nanoseconds and size is in lots.
 Choose a window within the authorized Moscow day. The live configuration

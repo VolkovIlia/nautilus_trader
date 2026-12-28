@@ -2720,6 +2720,83 @@ def test_contract_window_declines_inconsistent_cached_entry(
         node.dispose()
 
 
+@pytest.mark.parametrize("wrong_size", [False, True])
+@pytest.mark.parametrize("option", [False, True])
+@pytest.mark.parametrize(("day", "resting"), [(True, True), (True, False), (False, False)])
+def test_contract_window_leaves_mismatched_entry_and_position_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wrong_size: bool,
+    option: bool,
+    day: bool,
+    resting: bool,
+) -> None:
+    """
+    Do not adopt a purchase with an incompatible quantity or limit price.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from contract_window import ContractGroupWindow
+    from contract_window import ContractWindow
+    from contract_window import ContractWindowConfig
+
+    run, group = _contract_group_run(tmp_path, 1, option, False, False, quiet=resting)
+    leg = group.contracts[0]
+    cap = leg.entry_cap if day else Price.from_str("1.05")
+    previous = cap if wrong_size else Price.from_str("1.02" if day else "1.06")
+
+    config = (
+        group
+        if day
+        else ContractWindowConfig(
+            instrument_id=leg.instrument_id,
+            strategy_id=group.strategy_id,
+            oms_type=OmsType.NETTING,
+            first_trade=group.first_trade,
+            exit_from=group.exit_from,
+            lots=leg.lots,
+            entry_cap=cap,
+            exit_floor=leg.exit_floor,
+            max_quote_age_ns=group.max_quote_age_ns,
+            retry_interval_ns=group.retry_interval_ns,
+            max_exits=group.max_exits,
+        )
+    )
+    strategy = ContractGroupWindow(config) if day else ContractWindow(config)
+
+    class PreviousEntry(Strategy):
+        def on_start(self) -> None:
+            self.clock.set_time_alert_ns("previous", 290)
+
+        def on_time_event(self, event: Any) -> None:
+            assert event.name == "previous"
+            assert self.clock.timestamp_ns() == 290
+            order = strategy.order_factory.limit(
+                leg.instrument_id,
+                OrderSide.BUY,
+                Quantity.from_int(1 if wrong_size else leg.lots),
+                previous,
+                time_in_force=TimeInForce.DAY if day else TimeInForce.IOC,
+                post_only=False,
+            )
+            strategy.submit_order(order)
+
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, strategy)
+        node.add_strategy(run.id, PreviousEntry(StrategyConfig()))
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(run.id)
+        (entry,) = cache.orders()
+        assert entry.status == (OrderStatus.ACCEPTED if resting else OrderStatus.FILLED)
+        assert len(cache.positions_open()) == int(not resting)
+
+        if day:
+            assert json.loads(strategy.save()["cancels"]) == {}
+    finally:
+        node.dispose()
+
+
 @pytest.mark.parametrize("dispatched", [False, True])
 def test_contract_window_bounds_rejected_cancels(
     dispatched: bool,
