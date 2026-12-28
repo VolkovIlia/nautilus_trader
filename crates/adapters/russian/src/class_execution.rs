@@ -3317,7 +3317,7 @@ impl ExecutionClient for ClassExecutionClient {
                     .map(Some);
             }
             let request = owner.retained_request(cmd.client_order_id, cmd.venue_order_id)?;
-            let report = local_contract_report(owner.journal(), request, cut.orders)?;
+            let report = local_contract_report(owner.journal(), request, &cut.orders)?;
             anyhow::ensure!(
                 cmd.instrument_id
                     .is_none_or(|id| id == report.instrument_id),
@@ -4054,6 +4054,18 @@ impl ClassExecutionClient {
                         publications
                     }
                 };
+
+                if requests
+                    .iter()
+                    .any(|row| owner.journal().is_production_contract(row.request()))
+                {
+                    // One account snapshot covers every cancellation in the
+                    // batch, including fills which raced the sends.
+                    let cut = scope
+                        .reconcile(&client, &mut owner, account, ClassRefresh::Full)
+                        .await?;
+                    return publish_contract_queries(owner.journal(), id, requests, &cut, &sender);
+                }
 
                 for publication in requests {
                     let request = publication.request();
@@ -5331,20 +5343,96 @@ impl ClassPublication {
 fn local_contract_report(
     journal: &crate::order_journal::OrderJournal,
     request: UUID4,
-    orders: Vec<OrderStatusReport>,
+    orders: &[OrderStatusReport],
 ) -> anyhow::Result<OrderStatusReport> {
     let order = journal
         .order(request)
         .context("missing local contract intent")?;
     let mut matching = orders
-        .into_iter()
+        .iter()
         .filter(|row| row.client_order_id == Some(order.client_order_id()));
     let report = matching.next().context("missing local contract report")?;
     anyhow::ensure!(
         matching.next().is_none() && report.instrument_id == order.instrument(),
         "ambiguous local contract report"
     );
-    Ok(report)
+    Ok(report.clone())
+}
+
+fn publish_contract_queries(
+    journal: &crate::order_journal::OrderJournal,
+    id: ClientId,
+    requests: Vec<ClassPublication>,
+    cut: &ClassCut,
+    sender: &EventSender<ExecutionEvent>,
+) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
+    let mut ready = Vec::with_capacity(requests.len());
+
+    // Validate the entire selection before publishing any member. The cut
+    // can also contain unrelated contracts and their executions.
+    for publication in requests {
+        let ClassPublication::Query(request, cached) = publication else {
+            anyhow::bail!("production contract recovery is read-only");
+        };
+        let report = local_contract_report(journal, request, &cut.orders)?;
+        anyhow::ensure!(
+            journal.is_production_contract(request) && seen.insert(report.venue_order_id),
+            "duplicate or foreign contract query"
+        );
+        crate::recovery::retained_submission(journal, &cached, &report)?
+            .context("missing local contract submission")?;
+        let batch = ExecutionFactBatch {
+            client_id: id,
+            facts: cut
+                .facts
+                .iter()
+                .filter(|fact| fact.venue_order_id == report.venue_order_id)
+                .cloned()
+                .collect(),
+        };
+
+        if !batch.facts.is_empty() {
+            batch.validate()?;
+        }
+        let facts = batch.facts;
+
+        if report.order_status.is_open() {
+            crate::recovery::verify_active_fact_prefix(
+                &cached,
+                cached.trader_id(),
+                &report,
+                &facts,
+            )?;
+        } else {
+            let fills = facts
+                .iter()
+                .cloned()
+                .map(ExecutionFillFact::into_final_report)
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            crate::recovery::verify_report_prefix_with(
+                &cached,
+                cached.trader_id(),
+                &report,
+                &fills,
+                |actual, expected| {
+                    // The original order event can precede fee settlement.
+                    // Only the engine can apply the final fee to the position.
+                    if actual.commission.is_none() {
+                        crate::recovery::match_fill_identity(actual, expected)
+                    } else {
+                        crate::recovery::match_fill(actual, expected)
+                    }
+                },
+            )?;
+        }
+        ready.push((cached, report, facts));
+    }
+
+    for (cached, report, facts) in ready {
+        publish_contract_progress(id, &cached, report, facts, sender)?;
+    }
+    Ok(())
 }
 
 async fn publish_order(
@@ -5357,23 +5445,10 @@ async fn publish_order(
     sender: &EventSender<ExecutionEvent>,
 ) -> anyhow::Result<()> {
     let request = publication.request();
-    if owner.journal().is_production_contract(request) {
-        let ClassPublication::Query(_, cached) = publication else {
-            anyhow::bail!("production contract recovery is read-only");
-        };
-        let cut = scope
-            .reconcile(client, owner, account, ClassRefresh::Full)
-            .await?;
-        let report = local_contract_report(owner.journal(), request, cut.orders)?;
-        crate::recovery::retained_submission(owner.journal(), &cached, &report)?
-            .context("missing local contract submission")?;
-        let facts = cut
-            .facts
-            .into_iter()
-            .filter(|fact| fact.venue_order_id == report.venue_order_id)
-            .collect();
-        return publish_contract_progress(id, &cached, report, facts, sender);
-    }
+    anyhow::ensure!(
+        !owner.journal().is_production_contract(request),
+        "production contract recovery requires a full account snapshot"
+    );
     let resting = owner
         .journal()
         .order(request)
@@ -9182,6 +9257,31 @@ pub(crate) mod tests {
             snapshots.insert(client, cache.try_order_owned(&client).unwrap());
         }
         assert_eq!(snapshots.len(), 2);
+
+        if let Some(request) = journal
+            .pending()
+            .into_iter()
+            .find(|id| journal.has_cancel_intent(*id))
+        {
+            // The new sibling still requires today's authority.
+            assert!(
+                scope
+                    .validate_derivative_cancels(owner, &snapshots, at)
+                    .is_err()
+            );
+            let retained = journal.order(request).unwrap().client_order_id();
+            snapshots.retain(|client, _| *client == retained);
+            scope
+                .validate_derivative_cancels(owner, &snapshots, at)
+                .unwrap();
+            let before = journal.cancel_intent_at(request).unwrap().as_u64() - 1;
+            assert!(
+                scope
+                    .validate_derivative_cancels(owner, &snapshots, before.into())
+                    .is_err()
+            );
+            return;
+        }
         scope
             .validate_derivative_cancels(owner, &snapshots, at)
             .unwrap();
@@ -9494,6 +9594,69 @@ pub(crate) mod tests {
         });
     }
 
+    fn check_group_queries(
+        journal: &crate::order_journal::OrderJournal,
+        client: ClientId,
+        cache: &Cache,
+        cut: &ClassCut,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        let query = |report: &OrderStatusReport| {
+            let id = report.client_order_id.unwrap();
+            let request = journal.request_for_client(id).unwrap();
+            ClassPublication::Query(request, Box::new(cache.try_order_owned(&id).unwrap()))
+        };
+        let publish = |requests| publish_contract_queries(journal, client, requests, cut, &sender);
+        let first = &cut.orders[0];
+        let last = cut.orders.last().unwrap();
+        assert_ne!(first.client_order_id, last.client_order_id);
+        assert!(publish(vec![query(first), query(first)]).is_err());
+        let wrong = ClassPublication::Query(
+            query(last).request(),
+            Box::new(
+                cache
+                    .try_order_owned(&first.client_order_id.unwrap())
+                    .unwrap(),
+            ),
+        );
+        assert!(publish(vec![query(first), wrong]).is_err());
+        assert!(rx.try_recv().is_err());
+
+        publish(cut.orders.iter().rev().map(query).collect()).unwrap();
+        for report in cut.orders.iter().rev() {
+            if !report.filled_qty.is_zero() {
+                let ExecutionEvent::Report(ExecutionReport::Facts(batch)) = rx.try_recv().unwrap()
+                else {
+                    panic!("expected executions for the selected contract");
+                };
+                assert_eq!(batch.client_id, client);
+                crate::recovery::broker_fact_prefix(report, &batch.facts).unwrap();
+            }
+
+            if report.order_status == OrderStatus::PartiallyFilled {
+                continue;
+            }
+            let ExecutionEvent::Report(event) = rx.try_recv().unwrap() else {
+                panic!("expected contract status");
+            };
+
+            match event {
+                ExecutionReport::Order(row) => assert_eq!(*row, *report),
+                ExecutionReport::OrderWithFills(row, fills) => {
+                    assert_eq!(*row, *report);
+                    assert!(
+                        fills
+                            .iter()
+                            .all(|fill| fill.venue_order_id == row.venue_order_id)
+                    );
+                }
+                _ => panic!("unexpected contract publication"),
+            }
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
     fn check_day_cancels(adapter: &ClassExecutionClient, cut: &ClassCut, last: UUID4) {
         use ClassAdmission::{Halted, Offline, Ready, Recovering};
 
@@ -9642,11 +9805,9 @@ pub(crate) mod tests {
         for row in &cut.orders[1..] {
             let other = row.client_order_id.unwrap();
             let request = journal.request_for_client(other).unwrap();
-            let selected = local_contract_report(journal, request, cut.orders.clone()).unwrap();
+            let selected = local_contract_report(journal, request, &cut.orders).unwrap();
             assert_eq!(selected, *row);
-            assert!(
-                local_contract_report(journal, request, vec![row.clone(), row.clone()]).is_err()
-            );
+            assert!(local_contract_report(journal, request, &[row.clone(), row.clone()]).is_err());
             let order = original.try_order_owned(&other).unwrap();
             let target = order.position_id();
             cache
@@ -9899,6 +10060,10 @@ pub(crate) mod tests {
                 );
                 assert_eq!(position.signed_qty, cut.units);
             }
+        }
+
+        if journal.day_group().is_some() && cut.orders.len() > 1 {
+            check_group_queries(journal, client, &cache.borrow(), cut);
         }
 
         if let Some(policy) = journal.day_group()

@@ -5024,6 +5024,17 @@ pub(crate) mod tests {
         owner.journal.admit_cancel(command, target, at).unwrap();
         drop(owner);
         let mut owner = open();
+        assert_eq!(owner.journal.cancel_intent_at(target), Some(at));
+        if let Some(cache) = cache {
+            owner
+                .enable_contract_cancellation(risk.clone(), scope.book.clone(), scope.max_age_ns)
+                .unwrap();
+            let tomorrow = (at.as_u64() + 86_400_000_000_000).into();
+            assert!(owner.verify_cancel_authority(target, tomorrow).is_err());
+            crate::class_execution::tests::check_production_cancel_targets(
+                &owner, scope, cache, tomorrow,
+            );
+        }
         assert!(owner.journal.has_cancel_intent(target));
         assert!(
             owner

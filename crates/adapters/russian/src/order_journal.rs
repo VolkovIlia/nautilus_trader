@@ -1487,7 +1487,7 @@ pub struct OrderJournal {
     opening_venues: HashMap<String, InstrumentId>,
     aliases: HashMap<String, UUID4>,
     cancellations: HashMap<UUID4, CancelEntry>,
-    cancelled_targets: HashSet<UUID4>,
+    cancelled_targets: HashMap<UUID4, UnixNanos>,
     private_sessions: HashMap<UUID4, (String, u64, UnixNanos)>,
     private_trades: HashMap<(String, String), RetainedTrade>,
     private_order_trades: HashMap<String, PrivateOrderTrades>,
@@ -1595,7 +1595,7 @@ impl OrderJournal {
             opening_venues: HashMap::new(),
             aliases: HashMap::new(),
             cancellations: HashMap::new(),
-            cancelled_targets: HashSet::new(),
+            cancelled_targets: HashMap::new(),
             private_sessions: HashMap::new(),
             private_trades: HashMap::new(),
             private_order_trades: HashMap::new(),
@@ -4474,7 +4474,11 @@ impl OrderJournal {
     }
 
     pub(crate) fn has_cancel_intent(&self, target: UUID4) -> bool {
-        self.cancelled_targets.contains(&target)
+        self.cancel_intent_at(target).is_some()
+    }
+
+    pub(crate) fn cancel_intent_at(&self, target: UUID4) -> Option<UnixNanos> {
+        self.cancelled_targets.get(&target).copied()
     }
 
     // Cancel-all can generate a per-order UUID different from the native
@@ -4487,7 +4491,7 @@ impl OrderJournal {
     ) -> bool {
         self.modify_undispatched(id, venue, command_id)
             && self.request_for_client(id).is_some_and(|target| {
-                !self.cancelled_targets.contains(&target)
+                !self.has_cancel_intent(target)
                     && self.latest(target).is_some_and(|obs| {
                         !obs.status.is_terminal() && obs.venue_order_id == venue.as_str()
                     })
@@ -5166,7 +5170,7 @@ impl OrderJournal {
                     && self
                         .private_state(&obs.venue_order_id)
                         .is_none_or(|state| state.status == obs.status && state.executed == 0)
-                    && !self.cancelled_targets.contains(&id)
+                    && !self.has_cancel_intent(id)
                     && intent.instruction() == crate::orders::OrderInstruction::LimitDay
                     && initial.release_submission().is_none()
                     && initial.bracket_submission.is_none(),
@@ -5343,7 +5347,7 @@ impl OrderJournal {
         anyhow::ensure!(
             self.production_instrument.is_none()
                 && self.unconfirmed_replacement.is_none()
-                && !self.cancelled_targets.contains(&id)
+                && !self.has_cancel_intent(id)
                 && intent.instruction() == crate::orders::OrderInstruction::LimitDay
                 && (intent.release_submission().is_none()
                     || self.pending() == [id] && self.is_profiled_contract_release(intent))
@@ -7240,7 +7244,7 @@ impl OrderJournal {
                         && pending.contains(target)
                         && !self.entries.contains_key(&order.request_id())
                         && !self.cancellations.contains_key(&order.request_id())
-                        && !self.cancelled_targets.contains(target),
+                        && !self.has_cancel_intent(*target),
                     "replacement is outside the current owned order scope"
                 );
                 let observed = original
@@ -7791,7 +7795,7 @@ impl OrderJournal {
                 anyhow::ensure!(
                     !self.entries.contains_key(request_id)
                         && !self.cancellations.contains_key(request_id)
-                        && !self.cancelled_targets.contains(target),
+                        && !self.has_cancel_intent(*target),
                     "cancel already retained; reconcile instead of retrying"
                 );
             }
@@ -8218,7 +8222,7 @@ impl OrderJournal {
                 target,
                 at,
             } => {
-                self.cancelled_targets.insert(target);
+                self.cancelled_targets.insert(target, at);
                 self.cancellations.insert(
                     request_id,
                     CancelEntry {

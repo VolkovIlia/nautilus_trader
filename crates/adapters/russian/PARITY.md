@@ -6055,8 +6055,17 @@ account access and a fresh broker response against the retained order,
 limit, remaining quantity and executions. It records the cancellation
 intent before sending it. A missing reply does not authorize another send.
 Full reconciliation determines the outcome and accounts for any fills
-that raced the cancellation. Tests use model histories for working and
-partially filled orders. Real contract cancellation remains unverified.
+that raced the cancellation. Grouped contract cancellations use one
+account reconciliation after dispatch. The client matches each selected
+order and its executions before publishing results in request order.
+
+A repeated request for a journaled cancellation can trigger read-only
+recovery on a later day under the original policy. The client checks
+the recorded intent time and never resends it. A new cancellation still
+requires current trading authority. A batch that includes a new request
+outside the authorized day fails validation before dispatch. Tests use
+model histories for working and partially filled orders. Real contract
+cancellation remains unverified.
 
 The production-node test `production_derivative_group_postgres_restart`
 runs six fresh LiveNode instances against the same isolated PostgreSQL

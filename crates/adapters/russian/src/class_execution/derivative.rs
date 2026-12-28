@@ -708,22 +708,35 @@ impl ClassScope {
                 .context("missing retained derivative order")?;
             let journal = owner.journal();
             if owner.environment() == Environment::Production {
-                owner.verify_cancel_authority(request, at)?;
+                // A retained cancellation is read-only, even across a day
+                // boundary. Verify its original authority, never renew it.
+                let retained = journal.cancel_intent_at(request);
+                owner.verify_cancel_authority(request, retained.unwrap_or(at))?;
                 let state = journal
                     .latest(request)
                     .context("missing working contract")?;
                 let report = reports::order_report(owner.account_id()?, order, state)?;
-                let facts = journal.contract_group_facts(request)?;
-                anyhow::ensure!(
-                    report.order_status.is_open()
-                        && crate::recovery::verify_unsettled_fact_prefix(
-                            cached,
-                            cached.trader_id(),
-                            &report,
-                            &facts
-                        )?,
-                    "production cancellation requires the confirmed working remainder"
-                );
+
+                if let Some(sent_at) = retained {
+                    anyhow::ensure!(sent_at <= at, "cancellation predates retained intent");
+                    crate::recovery::verify_order_report_identity(
+                        cached,
+                        cached.trader_id(),
+                        &report,
+                    )?;
+                } else {
+                    let facts = journal.contract_group_facts(request)?;
+                    anyhow::ensure!(
+                        report.order_status.is_open()
+                            && crate::recovery::verify_unsettled_fact_prefix(
+                                cached,
+                                cached.trader_id(),
+                                &report,
+                                &facts
+                            )?,
+                        "production cancellation requires the confirmed working remainder"
+                    );
+                }
             }
             let intent = journal.submission_intent(request)?;
             let authorized = if let Some(event) = intent.release_submission() {

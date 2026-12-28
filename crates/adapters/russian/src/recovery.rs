@@ -674,7 +674,10 @@ pub(crate) fn verify_native_cash_cut(
     Ok(())
 }
 
-fn match_fill_identity(actual: &OrderFilled, expected: &FillReport) -> anyhow::Result<()> {
+pub(crate) fn match_fill_identity(
+    actual: &OrderFilled,
+    expected: &FillReport,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         actual.account_id == expected.account_id
             && actual.instrument_id == expected.instrument_id
