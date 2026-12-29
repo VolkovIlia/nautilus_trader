@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     accounts::AccountObservation,
-    broker_report::ReportedBondQuotes,
+    broker_report::{BrokerReportCoverage, ReportedBondQuotes},
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::BondTradeCash,
     tbank::{Environment, Quotation, integer},
@@ -778,6 +778,15 @@ impl ReconciledSpotHistory {
         account_id: AccountId,
         precision: impl Fn(&HistoricalSpotExecution) -> anyhow::Result<OpeningPrecision>,
     ) -> anyhow::Result<Vec<(ExecutionFillFact, OrderType)>> {
+        self.opening_facts_with_reports(account_id, None, precision)
+    }
+
+    fn opening_facts_with_reports(
+        &self,
+        account_id: AccountId,
+        coverage: Option<&BrokerReportCoverage>,
+        precision: impl Fn(&HistoricalSpotExecution) -> anyhow::Result<OpeningPrecision>,
+    ) -> anyhow::Result<Vec<(ExecutionFillFact, OrderType)>> {
         anyhow::ensure!(
             account_id.get_issuers_id() == self.account,
             "opening account mismatch"
@@ -790,6 +799,27 @@ impl ReconciledSpotHistory {
                 .orders
                 .get(&execution.operation_id)
                 .context("missing historical order")?;
+
+            if let Some(coverage) = coverage {
+                let mut total = 0_i128;
+
+                for trade in &execution.trades {
+                    let fee = *coverage
+                        .trade_commissions_rub_nanos
+                        .get(&(execution.instrument_id, trade.id))
+                        .context("missing reported trade commission")?;
+                    anyhow::ensure!(fee >= 0, "negative reported trade commission");
+                    total = total
+                        .checked_add(fee)
+                        .context("reported commission overflow")?;
+                    ordered.push((trade, execution, order, Some(fee)));
+                }
+                anyhow::ensure!(
+                    total == execution.commission_nanos,
+                    "reported commission differs from order"
+                );
+                continue;
+            }
 
             if execution
                 .opening
@@ -824,6 +854,19 @@ impl ReconciledSpotHistory {
         ordered.sort_unstable_by_key(|(trade, execution, _, _)| {
             (trade.at, execution.instrument_id, trade.id)
         });
+
+        if coverage.is_some() {
+            anyhow::ensure!(
+                ordered.windows(2).all(|pair| {
+                    let (left, first, ..) = pair[0];
+                    let (right, second, ..) = pair[1];
+                    left.at != right.at
+                        || first.instrument_id != second.instrument_id
+                        || first.side == second.side
+                }),
+                "ambiguous simultaneous reported executions"
+            );
+        }
         let mut facts = Vec::with_capacity(ordered.len());
 
         for (trade, execution, order, fee_nanos) in ordered {
@@ -1115,7 +1158,7 @@ impl ReconciledSpotHistory {
         trader_id: TraderId,
         instruments: &HashMap<InstrumentId, InstrumentAny>,
     ) -> anyhow::Result<Vec<Position>> {
-        let facts = self.native_opening_facts(account_id, instruments)?;
+        let facts = self.native_opening_facts(account_id, instruments, None)?;
         self.materialize_positions(account_id, trader_id, instruments, facts)
     }
 
@@ -1124,9 +1167,18 @@ impl ReconciledSpotHistory {
         account_id: AccountId,
         trader_id: TraderId,
         instruments: &HashMap<InstrumentId, InstrumentAny>,
+        coverage: Option<&BrokerReportCoverage>,
     ) -> anyhow::Result<(Vec<FillReport>, Vec<Position>)> {
         anyhow::ensure!(self.contract_postings.is_none(), "expected spot history");
-        let facts = self.native_opening_facts(account_id, instruments)?;
+
+        if let Some(coverage) = coverage {
+            coverage.require_complete()?;
+            anyhow::ensure!(
+                Environment::Production.account_id(&self.account)? == account_id,
+                "reported execution account mismatch"
+            );
+        }
+        let facts = self.native_opening_facts(account_id, instruments, coverage)?;
         let fills = facts
             .iter()
             .map(|(fact, _)| fact.clone().into_final_report())
@@ -1139,13 +1191,14 @@ impl ReconciledSpotHistory {
         &self,
         account_id: AccountId,
         instruments: &HashMap<InstrumentId, InstrumentAny>,
+        coverage: Option<&BrokerReportCoverage>,
     ) -> anyhow::Result<Vec<(ExecutionFillFact, OrderType)>> {
         anyhow::ensure!(
             self.contract_postings.is_none()
                 || Environment::Production.account_id(&self.account)? == account_id,
             "contract opening account environment mismatch"
         );
-        let facts = self.opening_facts(account_id, |execution| {
+        let facts = self.opening_facts_with_reports(account_id, coverage, |execution| {
             let id = execution.instrument_id;
             let instrument = instruments
                 .get(&id)
@@ -1368,7 +1421,24 @@ pub(crate) fn verify_order(
     production: bool,
     retained_active: bool,
 ) -> anyhow::Result<HistoricalSpotOrder> {
-    verify_order_totals(execution, verified, raw, production, retained_active, None)
+    verify_order_totals(
+        execution,
+        verified,
+        raw,
+        production,
+        retained_active,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn verify_reported_order(
+    execution: &HistoricalSpotExecution,
+    verified: &VerifiedInstrument,
+    raw: Value,
+    quotes: ReportedBondQuotes<'_>,
+) -> anyhow::Result<HistoricalSpotOrder> {
+    verify_order_totals(execution, verified, raw, true, false, None, Some(quotes))
 }
 
 fn verify_order_totals(
@@ -1378,6 +1448,7 @@ fn verify_order_totals(
     production: bool,
     retained_active: bool,
     contracts: Option<&TermsBook>,
+    quotes: Option<ReportedBondQuotes<'_>>,
 ) -> anyhow::Result<HistoricalSpotOrder> {
     if production
         && verified.manifest.family == InstrumentFamily::Fund
@@ -1492,6 +1563,15 @@ fn verify_order_totals(
             } else if execution.bond_cash.is_some() {
                 if stage.price.currency.eq_ignore_ascii_case("pt.") {
                     stage.price.value.decimal()?.mantissa()
+                } else if verified.source["instrument"]["indexedNominalFlag"] == true {
+                    let amount = stage
+                        .price
+                        .rub_nanos(false)?
+                        .checked_mul(i128::from(trade.units))
+                        .context("indexed order stage amount overflow")?;
+                    quotes
+                        .context("missing indexed order stage reports")?
+                        .indexed_quote(verified, trade.id, trade.units, amount)?
                 } else {
                     clean_bond_quote(
                         stage.price.rub_nanos(false)?,
@@ -1937,7 +2017,7 @@ impl ContractHistory<'_> {
             .opening
             .clone()
             .context("missing contract terms")?;
-        terms.confirm_state(execution, &broker, item, raw, true)?;
+        terms.confirm_state(execution, &broker, item, raw, true, None)?;
         execution.opening = Some(terms);
         Ok(broker)
     }
@@ -1969,6 +2049,7 @@ impl ContractHistory<'_> {
             self.environment == Environment::Production,
             partial,
             contract.then_some(self.book),
+            None,
         )?;
         anyhow::ensure!(
             placed.placed_at >= self.opened,
@@ -8136,7 +8217,7 @@ pub(crate) mod tests {
         let id = AccountId::from("TBANK_SANDBOX-account");
         let trader = TraderId::from("TEST-001");
         let snapshot = |ledger: &ReconciledSpotHistory| {
-            ledger.spot_execution_snapshot(id, trader, &definitions)
+            ledger.spot_execution_snapshot(id, trader, &definitions, None)
         };
         assert!(snapshot(&history).is_err());
         let state = json!({

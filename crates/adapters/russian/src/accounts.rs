@@ -27,6 +27,7 @@ pub(crate) use self::{
     discovery::{ListingEvidence, account_family, income_instrument},
 };
 use crate::{
+    broker_report::{BrokerReportCoverage, BrokerReportTask, ExecutionReports, validate_tasks},
     class_recovery::{ClassReservation, WorkingReservations},
     common::segment,
     history_recovery,
@@ -1825,13 +1826,14 @@ pub(crate) fn unencumbered_cash_balance(
     )?)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HistoryScope {
+#[derive(Clone, Copy)]
+enum HistoryScope<'a> {
     Delivery,
-    Spot,
+    Spot(Option<&'a [BrokerReportTask]>),
 }
 
 pub(crate) struct QuietHistory {
+    coverage: Option<BrokerReportCoverage>,
     pub full_access: bool,
     pub account: AccountId,
     pub history: history_recovery::ReconciledSpotHistory,
@@ -2021,7 +2023,7 @@ impl TBankClient {
         universe: &TBankInstrumentUniverse,
         max_age_ns: u64,
         max_pages: usize,
-        scope: HistoryScope,
+        scope: HistoryScope<'_>,
     ) -> anyhow::Result<QuietHistory> {
         let id = self.scoped_account(account)?;
         universe.check_position_scope()?;
@@ -2030,15 +2032,25 @@ impl TBankClient {
             "invalid account history budget"
         );
 
-        if scope == HistoryScope::Spot {
+        if let HistoryScope::Spot(tasks) = scope {
+            if let Some(tasks) = tasks {
+                validate_tasks(self.environment(), account, tasks)?;
+            }
             universe.check_spot_inventory()?;
         }
         tokio::time::timeout(std::time::Duration::from_nanos(max_age_ns), async {
+            let reports = match scope {
+                HistoryScope::Spot(Some(tasks)) => {
+                    Some(self.execution_reports(account, tasks).await?)
+                }
+                _ => None,
+            };
+            let quotes = reports.as_ref().map(ExecutionReports::quotes);
             let access = self.account_access(account).await?;
             let opened = access.opened_at.context("missing account opening time")?;
             let verified = universe.verify_all(self).await?;
 
-            if scope == HistoryScope::Delivery {
+            if matches!(scope, HistoryScope::Delivery) {
                 anyhow::ensure!(
                     verified
                         .iter()
@@ -2048,13 +2060,13 @@ impl TBankClient {
             }
             self.require_quiet_account(account).await?;
             let before = self.account_observation(account, &verified).await?;
-            let left = if scope == HistoryScope::Spot {
+            let left = if matches!(scope, HistoryScope::Spot(_)) {
                 Some(self.account_withdrawal(account).await?)
             } else {
                 None
             };
             let replay = |at, rows| {
-                if scope == HistoryScope::Delivery {
+                if matches!(scope, HistoryScope::Delivery) {
                     return history_recovery::replay_delivery(
                         id,
                         self.environment(),
@@ -2063,6 +2075,12 @@ impl TBankClient {
                         rows,
                         &before,
                         &verified,
+                    );
+                }
+
+                if let Some(quotes) = quotes {
+                    return history_recovery::replay_reported_production(
+                        opened, at, rows, &before, &verified, quotes,
                     );
                 }
                 let replay = match self.environment() {
@@ -2087,21 +2105,19 @@ impl TBankClient {
                 let query = execution.order_query(account, self.environment())?;
                 let production = self.environment() == Environment::Production;
                 let raw = self.order_state(query).await?;
-                let order = history_recovery::verify_order(
-                    execution,
-                    item,
-                    raw.clone(),
-                    production,
-                    false,
-                )?;
-                execution.confirm_opening(&order, item, &raw)?;
+                let order = if let Some(quotes) = quotes {
+                    history_recovery::verify_reported_order(execution, item, raw.clone(), quotes)?
+                } else {
+                    history_recovery::verify_order(execution, item, raw.clone(), production, false)?
+                };
+                execution.confirm_opening_with_quotes(&order, item, &raw, quotes)?;
                 history.orders.insert(execution.operation_id.clone(), order);
             }
             let end = now();
             let rows =
                 reconciliation::account_operations(self, account, opened, end, max_pages).await?;
             history.verify_replay(&replay(end, rows)?)?;
-            let (after, withdrawal) = if scope == HistoryScope::Spot {
+            let (after, withdrawal) = if matches!(scope, HistoryScope::Spot(_)) {
                 let after = self.account_observation(account, &verified).await?;
                 (after, self.account_withdrawal(account).await?)
             } else {
@@ -2131,7 +2147,11 @@ impl TBankClient {
             } else {
                 withdrawal.verify_delivery_cash(&before, &after, as_of, max_age_ns)?;
             }
+            let coverage = reports
+                .map(|pages| pages.verify(&history, &verified))
+                .transpose()?;
             Ok(QuietHistory {
+                coverage,
                 full_access: access.full_access,
                 account: id,
                 history,

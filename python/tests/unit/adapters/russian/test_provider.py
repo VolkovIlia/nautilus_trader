@@ -6607,6 +6607,17 @@ async def test_spot_execution_snapshot_requires_bounded_security_inventory(
             )
     with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
         await client.spot_execution_snapshot("../other", provider, trader)
+    with pytest.raises(ValueError, match="invalid broker report task descriptor"):
+        await client.spot_execution_snapshot(
+            "account",
+            provider,
+            trader,
+            broker_report_tasks=["{}"],
+        )
+    reason = "production endpoint required" if environment == "sandbox" else "task count"
+    with pytest.raises(RuntimeError, match=reason):
+        await client.spot_execution_snapshot("account", provider, trader, broker_report_tasks=[])
+
     other = SHARE | {"uid": "other", "classCode": "TQTF"}
     ambiguous, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
     with pytest.raises(RuntimeError, match="ambiguous position UID"):

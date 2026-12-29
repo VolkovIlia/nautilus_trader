@@ -50,11 +50,21 @@ impl HistoricalSpotExecution {
         item: &VerifiedInstrument,
         state: &Value,
     ) -> anyhow::Result<()> {
+        self.confirm_opening_with_quotes(order, item, state, None)
+    }
+
+    pub(crate) fn confirm_opening_with_quotes(
+        &mut self,
+        order: &HistoricalSpotOrder,
+        item: &VerifiedInstrument,
+        state: &Value,
+        quotes: Option<ReportedBondQuotes<'_>>,
+    ) -> anyhow::Result<()> {
         let mut terms = self
             .opening
             .clone()
             .context("missing opening operation terms")?;
-        terms.confirm(self, order, item, state)?;
+        terms.confirm_state(self, order, item, state, false, quotes)?;
         self.opening = Some(terms);
         Ok(())
     }
@@ -133,7 +143,7 @@ impl OpeningTerms {
         verified: &VerifiedInstrument,
         state: &Value,
     ) -> anyhow::Result<()> {
-        self.confirm_state(execution, order, verified, state, false)
+        self.confirm_state(execution, order, verified, state, false, None)
     }
 
     pub(super) fn confirm_state(
@@ -143,6 +153,7 @@ impl OpeningTerms {
         verified: &VerifiedInstrument,
         state: &Value,
         partial: bool,
+        quotes: Option<ReportedBondQuotes<'_>>,
     ) -> anyhow::Result<()> {
         let mapping = &verified.manifest.mapping;
         let units = |field: &str| -> anyhow::Result<i64> {
@@ -193,25 +204,37 @@ impl OpeningTerms {
         let limit_nanos =
             if order.order_type == OrderType::Limit && !state["initialSecurityPrice"].is_null() {
                 let wire = Money::deserialize(&state["initialSecurityPrice"])?;
-                let nanos = if verified.manifest.family == InstrumentFamily::Future {
-                    anyhow::ensure!(
-                        wire.currency.eq_ignore_ascii_case("pt."),
-                        "missing futures point limit"
-                    );
-                    wire.value.decimal()?.mantissa()
-                } else if execution.bond_cash.is_some() {
-                    if wire.currency.eq_ignore_ascii_case("pt.") {
-                        wire.value.decimal()?.mantissa()
-                    } else {
-                        clean_bond_quote(
-                            wire.rub_nanos(false)?,
-                            verified.production_bond_history_nominal()?,
-                        )?
-                    }
+
+                if execution.bond_cash.is_some()
+                    && verified.source["instrument"]["indexedNominalFlag"] == true
+                    && wire.currency.eq_ignore_ascii_case("rub")
+                {
+                    // A cash bound can be verified without inventing a percentage limit.
+                    quotes
+                        .context("missing indexed limit reports")?
+                        .check_indexed_limit(verified, execution, wire.rub_nanos(false)?)?;
+                    None
                 } else {
-                    wire.rub_nanos(false)?
-                };
-                Some(nanos)
+                    let nanos = if verified.manifest.family == InstrumentFamily::Future {
+                        anyhow::ensure!(
+                            wire.currency.eq_ignore_ascii_case("pt."),
+                            "missing futures point limit"
+                        );
+                        wire.value.decimal()?.mantissa()
+                    } else if execution.bond_cash.is_some() {
+                        if wire.currency.eq_ignore_ascii_case("pt.") {
+                            wire.value.decimal()?.mantissa()
+                        } else {
+                            clean_bond_quote(
+                                wire.rub_nanos(false)?,
+                                verified.production_bond_history_nominal()?,
+                            )?
+                        }
+                    } else {
+                        wire.rub_nanos(false)?
+                    };
+                    Some(nanos)
+                }
             } else {
                 None
             };

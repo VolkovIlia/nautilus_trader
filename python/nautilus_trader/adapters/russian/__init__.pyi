@@ -892,6 +892,7 @@ class TBankHistoryClient:
         *,
         max_age_ns: int = ...,
         max_pages: int = 10,
+        broker_report_tasks: typing.Sequence[str] | None = None,
     ) -> typing.Awaitable[tuple[list[model.FillReport], list[model.Position]]]: ...
     def derivative_snapshot(
         self, account: str, provider: TBankInstrumentProvider, *, max_age_ns: int = ...

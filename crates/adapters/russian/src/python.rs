@@ -3192,7 +3192,12 @@ impl PyTBankHistoryClient {
 
     /// Read fills and closed and open position cycles for RUB shares, funds and bonds from one reconciled history.
     /// Include every traded listing and use a quiet account with no orders or stops.
-    #[pyo3(signature = (account, provider, trader_id, *, max_age_ns=30_000_000_000, max_pages=10))]
+    /// Complete production broker reports supply per-trade fees and indexed bond quotes.
+    #[pyo3(signature = (account, provider, trader_id, *, max_age_ns=30_000_000_000, max_pages=10, broker_report_tasks=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve snapshot arguments and accept optional broker reports by keyword"
+    )]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[list[nautilus_trader.model.FillReport], list[nautilus_trader.model.Position]]]", imports = ("typing", "nautilus_trader.model")))]
     fn spot_execution_snapshot<'py>(
         &self,
@@ -3202,19 +3207,34 @@ impl PyTBankHistoryClient {
         trader_id: TraderId,
         max_age_ns: u64,
         max_pages: usize,
+        broker_report_tasks: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let tasks = broker_report_tasks.map(parse_broker_tasks).transpose()?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            client
-                .spot_execution_snapshot(
-                    &account,
-                    &provider.universe,
-                    trader_id,
-                    max_age_ns,
-                    max_pages,
-                )
-                .await
-                .map_err(to_pyruntime_err)
+            if let Some(tasks) = tasks {
+                client
+                    .spot_execution_snapshot_with_reports(
+                        &account,
+                        &provider.universe,
+                        trader_id,
+                        max_age_ns,
+                        max_pages,
+                        &tasks,
+                    )
+                    .await
+            } else {
+                client
+                    .spot_execution_snapshot(
+                        &account,
+                        &provider.universe,
+                        trader_id,
+                        max_age_ns,
+                        max_pages,
+                    )
+                    .await
+            }
+            .map_err(to_pyruntime_err)
         })
     }
 

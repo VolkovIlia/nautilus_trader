@@ -26,12 +26,61 @@ impl TBankClient {
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<(Vec<FillReport>, Vec<Position>)> {
+        self.spot_executions(account, universe, trader_id, max_age_ns, max_pages, None)
+            .await
+    }
+
+    /// Reconstruct production fills and position cycles with exact per-trade
+    /// commissions and historical indexed bond quotes from broker reports.
+    ///
+    /// # Errors
+    /// Returns an error if reports, order stages, operations or custody disagree,
+    /// report coverage is incomplete or the observation budget expires.
+    pub async fn spot_execution_snapshot_with_reports(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        trader_id: TraderId,
+        max_age_ns: u64,
+        max_pages: usize,
+        tasks: &[BrokerReportTask],
+    ) -> anyhow::Result<(Vec<FillReport>, Vec<Position>)> {
+        self.spot_executions(
+            account,
+            universe,
+            trader_id,
+            max_age_ns,
+            max_pages,
+            Some(tasks),
+        )
+        .await
+    }
+
+    async fn spot_executions(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        trader_id: TraderId,
+        max_age_ns: u64,
+        max_pages: usize,
+        tasks: Option<&[BrokerReportTask]>,
+    ) -> anyhow::Result<(Vec<FillReport>, Vec<Position>)> {
         let cut = self
-            .quiet_history(account, universe, max_age_ns, max_pages, HistoryScope::Spot)
+            .quiet_history(
+                account,
+                universe,
+                max_age_ns,
+                max_pages,
+                HistoryScope::Spot(tasks),
+            )
             .await?;
         let definitions = universe.delivery_instruments(&cut.instruments)?;
-        cut.history
-            .spot_execution_snapshot(cut.account, trader_id, &definitions)
+        cut.history.spot_execution_snapshot(
+            cut.account,
+            trader_id,
+            &definitions,
+            cut.coverage.as_ref(),
+        )
     }
 
     /// Returns reported RUB balances and net security positions from one observation window.
@@ -81,7 +130,7 @@ impl TBankClient {
         universe: &TBankInstrumentUniverse,
         max_age_ns: u64,
         max_pages: usize,
-        tasks: &[crate::broker_report::BrokerReportTask],
+        tasks: &[BrokerReportTask],
     ) -> anyhow::Result<(AccountState, Vec<PositionStatusReport>)> {
         let id = self.scoped_account(account)?;
         crate::broker_report::validate_tasks(self.environment(), account, tasks)?;

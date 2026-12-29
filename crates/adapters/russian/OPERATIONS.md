@@ -180,6 +180,32 @@ Filter by `position.is_open` for current inventory. For supported RUB bonds,
 the fill price is a clean percentage of nominal and cash settlement includes
 accrued interest. The call neither submits orders nor restores strategy ownership.
 
+For production accounts with indexed bond fills or unequal commissions
+within an order, pass the saved, account-bound broker report descriptors.
+Use the same provider and tasks as for `spot_account_state`. Rust exposes
+this mode through `TBankClient::spot_execution_snapshot_with_reports`.
+
+```python
+fills, cycles = await client.spot_execution_snapshot(
+    account,
+    provider,
+    TraderId("AUDIT-001"),
+    max_pages=25,
+    max_age_ns=119_000_000_000,
+    broker_report_tasks=saved_tasks,
+)
+```
+
+This mode requires complete coverage of every trade, including closed
+positions. It verifies both reads of operations against the same report
+pages and checks each order with the broker. For indexed bonds, the report
+supplies the percentage quote. RUB execution prices and RUB limit bounds
+are checked against each fill's clean amount. The current nominal never
+enters that conversion. A missing fee, mismatched order, or opposite sides
+on the same listing at an indistinguishable timestamp invalidates the
+snapshot. Each native fill and position uses the exact trade commission,
+including an explicitly reported zero.
+
 ### Inspect archived closes after recovery
 
 Use a position obtained from the running node's cache with retained replay

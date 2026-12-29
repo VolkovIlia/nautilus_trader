@@ -40,7 +40,7 @@ use crate::{
     bond_valuation::BondSettlements,
     common::segment,
     execution_client::TBankProductionExecutionConfig,
-    history_recovery::{ProductionCashOpening, ReconciledSpotHistory},
+    history_recovery::{HistoricalSpotExecution, ProductionCashOpening, ReconciledSpotHistory},
     order_journal::OrderJournal,
     production_cash::{CashHistoryCut, ProductionCashHistoryAudit},
     provider::{InstrumentFamily, VerifiedInstrument},
@@ -421,6 +421,16 @@ impl TBankClient {
         Ok((audit, opening, coverage))
     }
 
+    pub(crate) async fn execution_reports(
+        &self,
+        account: &str,
+        tasks: &[BrokerReportTask],
+    ) -> anyhow::Result<ExecutionReports> {
+        let (coverage, rows) = self.load_broker_reports(account, tasks).await?;
+        coverage.require_complete()?;
+        Ok(ExecutionReports { coverage, rows })
+    }
+
     async fn load_broker_reports(
         &self,
         account: &str,
@@ -626,12 +636,84 @@ pub(crate) fn validate_tasks(
 type ReportKey = (TradeId, String);
 type ReportRows = HashMap<ReportKey, VerifiedReportTrade>;
 
+// Keep the same immutable pages through both operation cuts and the
+// intervening order checks. Publish fees only after matching every row.
+pub(crate) struct ExecutionReports {
+    coverage: BrokerReportCoverage,
+    rows: ReportRows,
+}
+
+impl ExecutionReports {
+    pub(crate) fn quotes(&self) -> ReportedBondQuotes<'_> {
+        ReportedBondQuotes(&self.rows)
+    }
+
+    pub(crate) fn verify(
+        mut self,
+        history: &ReconciledSpotHistory,
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<BrokerReportCoverage> {
+        history.validate_opening_orders()?;
+        verify_replayed_coverage(history, instruments, &mut self.rows, &mut self.coverage)?;
+        self.coverage.require_complete()?;
+        Ok(self.coverage)
+    }
+}
+
 // Borrow only the account-bound report pages used for the final coverage
 // check. A current nominal cannot convert an indexed historical execution.
 #[derive(Clone, Copy)]
 pub(crate) struct ReportedBondQuotes<'a>(&'a ReportRows);
 
 impl ReportedBondQuotes<'_> {
+    fn trade(
+        &self,
+        issue: &VerifiedInstrument,
+        id: TradeId,
+    ) -> anyhow::Result<&VerifiedReportTrade> {
+        let figi = issue.source["instrument"]["figi"]
+            .as_str()
+            .filter(|figi| !figi.is_empty())
+            .context("missing indexed bond FIGI")?;
+        self.0
+            .get(&(id, figi.to_owned()))
+            .context("missing indexed bond trade in broker reports")
+    }
+
+    pub(crate) fn check_indexed_limit(
+        self,
+        issue: &VerifiedInstrument,
+        execution: &HistoricalSpotExecution,
+        unit_limit: i128,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            unit_limit > 0 && !execution.trades.is_empty(),
+            "invalid indexed cash limit"
+        );
+
+        for trade in &execution.trades {
+            let row = self.trade(issue, trade.id)?;
+            let clean = row
+                .bond_cash
+                .context("missing indexed settlement")?
+                .clean_nanos;
+            let limit = unit_limit
+                .checked_mul(i128::from(trade.units))
+                .context("indexed limit overflow")?;
+            anyhow::ensure!(
+                row.units == trade.units
+                    && row.price_nanos == trade.price_nanos
+                    && row.side == execution.side
+                    && match execution.side {
+                        OrderSide::Buy => clean <= limit,
+                        OrderSide::Sell => clean >= limit,
+                    },
+                "indexed cash limit disagrees with reported trade"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn indexed_quote(
         self,
         issue: &VerifiedInstrument,
@@ -639,14 +721,7 @@ impl ReportedBondQuotes<'_> {
         units: i64,
         clean_nanos: i128,
     ) -> anyhow::Result<i128> {
-        let figi = issue.source["instrument"]["figi"]
-            .as_str()
-            .filter(|figi| !figi.is_empty())
-            .context("missing indexed bond FIGI")?;
-        let row = self
-            .0
-            .get(&(id, figi.to_owned()))
-            .context("missing indexed bond trade in broker reports")?;
+        let row = self.trade(issue, id)?;
         let cash = row
             .bond_cash
             .context("missing indexed bond percentage quote")?;
@@ -893,10 +968,7 @@ mod tests {
     use nautilus_model::enums::OrderType;
 
     use super::*;
-    use crate::{
-        history_recovery::{HistoricalSpotExecution, HistoricalSpotTrade},
-        provider::InstrumentManifest,
-    };
+    use crate::{history_recovery::HistoricalSpotTrade, provider::InstrumentManifest};
 
     fn report_trade() -> Value {
         json!({
@@ -1411,6 +1483,34 @@ mod tests {
             ReportedBondQuotes(&rows),
         )
         .and_then(|history| {
+            if change == "valid" {
+                let execution = &history.executions[0];
+                let date = "2026-01-02T10:00:00Z";
+                let mut state = json!({
+                    "orderId":execution.operation_id, "orderRequestId":"request",
+                    "instrumentUid":"share", "orderType":"ORDER_TYPE_MARKET",
+                    "direction":"ORDER_DIRECTION_BUY", "orderDate":date,
+                    "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+                    "lotsExecuted":"3","lotsRequested":"3",
+                    "executedOrderPrice":money(3603,0),"executedCommission":money(3,0),
+                    "stages":[
+                        {"tradeId":"trade-1","quantity":"1","price":money(1200,0),"executionTime":date},
+                        {"tradeId":"trade-2","quantity":"2","price":money(1201,500_000_000),"executionTime":date}
+                    ]
+                });
+                let check = |raw| crate::history_recovery::verify_reported_order(
+                    execution, &instruments[0], raw, ReportedBondQuotes(&rows));
+                state["orderType"] = json!("ORDER_TYPE_LIMIT");
+                state["initialSecurityPrice"] = money(1201,500_000_000);
+                let order = check(state.clone()).unwrap();
+                let confirm = |raw: &Value| execution.clone().confirm_opening_with_quotes(
+                    &order, &instruments[0], raw, Some(ReportedBondQuotes(&rows)));
+                confirm(&state).unwrap();
+                state["initialSecurityPrice"] = money(1201,499_999_999);
+                assert!(confirm(&state).is_err());
+                state["stages"][1]["price"] = money(1201,500_000_001);
+                assert!(check(state).is_err());
+            }
             let settlements =
                 verify_replayed_coverage(&history, &instruments, &mut rows, &mut coverage)?;
             Ok((history, settlements))
@@ -1594,6 +1694,90 @@ mod tests {
                 .unwrap()
                 .contains("trade-1")
         );
+    }
+
+    #[rstest::rstest]
+    fn reported_snapshot_uses_broker_fees_for_fills_and_native_positions() {
+        use nautilus_model::{
+            identifiers::{Symbol, TraderId},
+            instruments::{Equity, InstrumentAny},
+            types::Price,
+        };
+
+        use crate::history_recovery::HistoricalSpotOrder;
+
+        let (mut history, instrument) = report_history();
+        history.account = "account".into();
+        let id = instrument.manifest.mapping.instrument;
+        let mut second = history.executions[0].trades[0].clone();
+        second.id = TradeId::new("trade-2");
+        history.executions[0].trades.push(second);
+        history.positions.insert(id, Decimal::from(20));
+        history.orders.insert(
+            "operation-1".into(),
+            HistoricalSpotOrder {
+                venue_order_id: VenueOrderId::new("order-1"),
+                request_id: "request".into(),
+                order_type: OrderType::Market,
+                placed_at: history.opened_at,
+            },
+        );
+        let mut first = report_trade();
+        first["brokerCommission"] = json!({"currency":"rub","units":"0"});
+        let mut last = report_trade();
+        last["tradeId"] = json!("trade-2");
+        let verify = |data: &[Value]| {
+            let mut rows = ReportRows::new();
+            add_page(
+                &task(),
+                1,
+                report_page(data),
+                &mut HashSet::new(),
+                &mut rows,
+            )
+            .unwrap();
+            let coverage = BrokerReportCoverage {
+                ready_reports: 1,
+                matched_evidence_sha256: report_digest(&history.account, &rows).unwrap(),
+                ..Default::default()
+            };
+            ExecutionReports { coverage, rows }.verify(&history, std::slice::from_ref(&instrument))
+        };
+        assert!(verify(std::slice::from_ref(&first)).is_err());
+        let coverage = verify(&[last, first]).unwrap();
+        let equity = Equity::builder()
+            .instrument_id(id)
+            .raw_symbol(Symbol::from("SBER"))
+            .currency(Currency::RUB())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .ts_event(history.as_of)
+            .ts_init(history.as_of)
+            .build()
+            .unwrap();
+        let definitions = HashMap::from([(id, InstrumentAny::Equity(equity))]);
+        let snapshot = |ledger: &ReconciledSpotHistory, coverage: &BrokerReportCoverage| {
+            ledger.spot_execution_snapshot(
+                Environment::Production.account_id("account").unwrap(),
+                TraderId::from("TEST-001"),
+                &definitions,
+                Some(coverage),
+            )
+        };
+        let (fills, positions) = snapshot(&history, &coverage).unwrap();
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].commission.as_decimal(), Decimal::ZERO);
+        assert_eq!(fills[1].commission.as_decimal(), Decimal::new(25, 1));
+        assert_eq!(positions[0].commissions(), vec![fills[1].commission]);
+        assert_eq!(positions[0].signed_qty, Decimal::from(20));
+        let mut changed = history.clone();
+        changed.executions[0].commission_nanos += 1;
+        assert!(snapshot(&changed, &coverage).is_err());
+        let mut missing = coverage;
+        missing
+            .trade_commissions_rub_nanos
+            .remove(&(id, fills[0].trade_id));
+        assert!(snapshot(&history, &missing).is_err());
     }
 
     #[rstest::rstest]
