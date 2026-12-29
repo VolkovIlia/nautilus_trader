@@ -36,7 +36,7 @@ from pydantic import ConfigDict
 from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.server import Catalog
-from nautilus_mcp.server import SandboxReads
+from nautilus_mcp.server import ServerSources
 from nautilus_mcp.server import register
 from nautilus_mcp.snapshots import sandbox_data
 
@@ -56,6 +56,7 @@ class Settings(BaseModel):
     parquet: Path | None = None
     sandbox_data_token_file: Path | None = None
     sandbox_accounts: Path | None = None
+    archives: Path | None = None
     bind: str = "127.0.0.1"
     readers: set[str]
     researchers: set[str] = set()
@@ -108,6 +109,9 @@ class Verifier:
             scopes = ["read"]
             if claims["sub"] in self.settings.researchers and "research" in claims["scope"].split():
                 scopes.append("research")
+
+            if self.settings.archives and "archive" in claims["scope"].split():
+                scopes.append("archive")
 
             if self.settings.sandbox_accounts and "accounts" in claims["scope"].split():
                 scopes.append("accounts")
@@ -191,10 +195,11 @@ def build_server(settings: Settings) -> FastMCP:
         Catalog(settings.catalog),
         settings.parquet,
         queue=queue,
-        sandbox=SandboxReads(
+        sandbox=ServerSources(
             sandbox_data(settings.sandbox_data_token_file),
             settings.sandbox_accounts,
             settings.paper_control,
+            settings.archives,
         ),
     )
     return server

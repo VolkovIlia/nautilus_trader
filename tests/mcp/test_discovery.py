@@ -37,10 +37,16 @@ from mcp.types import TextResourceContents
 from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.discovery import Guide
 from nautilus_mcp.discovery import register_discovery
+from nautilus_mcp.jobs import Queue
 from nautilus_mcp.remote import Settings
 from nautilus_mcp.remote import build_server
 from nautilus_mcp.server import MATRIX
+from nautilus_mcp.server import Catalog
+from nautilus_mcp.server import ServerSources
+from nautilus_mcp.server import register
 from pydantic import AnyUrl
+
+from nautilus_trader.adapters.russian import TBankHistoryClient
 
 
 @pytest.mark.asyncio
@@ -288,3 +294,159 @@ async def test_http_guidance_uses_current_oauth_grants(
 
     assert settings.paper_control is not None
     assert not settings.paper_control.exists()
+
+
+@pytest.mark.asyncio
+async def test_http_archives_require_scope_and_per_alias_access(
+    discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
+    tmp_path: Path,
+) -> None:
+    """
+    Distinguish archive scope from broker access and filter each alias per request.
+    """
+    settings, key = discovery_settings
+    path = tmp_path / "offline.jsonl"
+    header = {"version": 2, "environment": "sandbox", "account": "private-account"}
+    path.write_text(json.dumps({"Header": header}, separators=(",", ":")) + "\n", encoding="utf-8")
+    initial = path.read_bytes()
+    config = tmp_path / "archives.toml"
+    config.write_text(
+        f'alias_key = "{bytes(range(32)).hex()}"\n'
+        "[archives.offline]\n"
+        f"path = {json.dumps(str(path))}\n"
+        'broker_account = "private-account"\n'
+        'environment = "sandbox"\n'
+        'readers = ["operator"]\n'
+        "[archives.settled]\n"
+        f"path = {json.dumps(str(tmp_path / 'missing.jsonl'))}\n"
+        'broker_account = "other-account"\n'
+        'environment = "production"\n'
+        'production_instrument = "SBER-TQBR.MOEX"\n'
+        'readers = ["reader"]\n',
+        encoding="utf-8",
+    )
+    settings.archives = config
+    app = build_server(settings).streamable_http_app()
+    now = int(time.time())
+
+    claims = {
+        "iss": settings.issuer,
+        "aud": settings.resource,
+        "exp": now + 120,
+        "iat": now,
+        "client_id": "test",
+    }
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+        for subject, scope, visible in [
+            ("operator", "read archive", "offline"),
+            ("operator", "read strategy paper accounts", None),
+            ("reader", "read archive", "settled"),
+        ]:
+            token = jwt.encode(
+                claims | {"sub": subject, "scope": scope},
+                key,
+                algorithm="RS256",
+                headers={"typ": "at+jwt"},
+            )
+
+            for name, args in [
+                ("archives.list", {}),
+                ("system.capabilities", {}),
+                ("orders.list", {"account": "offline"}),
+                ("corporate_actions.coupon", {"account": "settled"}),
+            ]:
+                payload = {"name": name, "arguments": args}
+                response = await client.post(
+                    settings.resource,
+                    json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": payload},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert response.status_code == 200
+                assert "private-account" not in response.text
+                assert "offline.jsonl" not in response.text
+                assert "missing.jsonl" not in response.text
+                result = response.json()["result"]
+                if name == "archives.list":
+                    aliases = result["structuredContent"]["result"]
+                    assert [row["alias"] for row in aliases] == ([visible] if visible else [])
+                elif name == "system.capabilities":
+                    granted = result["structuredContent"]["read"]
+                    assert ("orders.list" in granted) is bool(visible)
+                    assert ("corporate_actions.coupon" in granted) is (visible == "settled")
+                elif name == "orders.list":
+                    assert result["isError"] is (visible != "offline")
+                else:
+                    assert result["isError"]
+    assert initial == path.read_bytes()
+    assert not (tmp_path / "missing.jsonl").exists()
+
+
+@pytest.mark.asyncio
+async def test_all_configured_tools_match_workflow(
+    discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
+    tmp_path: Path,
+) -> None:
+    """
+    Check every registered tool against the workflow in one server.
+    """
+    settings, _ = discovery_settings
+    account_config = tmp_path / "accounts.toml"
+    (tmp_path / "secret").write_text("test-only", encoding="utf-8")
+    data = tmp_path / "parquet"
+    data.mkdir()
+    with account_config.open("a", encoding="utf-8") as stream:
+        stream.write("\n[accounts.monitor]\nlocal=true\n")
+        stream.write('broker_account="test"\nreaders=[]\ninstruments=[]\n')
+        stream.write(f"token_file={json.dumps(str(tmp_path / 'secret'))}\n")
+        stream.write(f"soak_log={json.dumps(str(tmp_path / 'node.log'))}\n")
+    archive = tmp_path / "archives.toml"
+    archive.write_text(
+        f'alias_key="{bytes(range(32)).hex()}"\n'
+        '[archives.history]\nenvironment="production"\nlocal=true\n'
+        'broker_account="test"\nproduction_instrument="ABC-A.MOEX"\n'
+        f"path={json.dumps(str(tmp_path / 'closed.jsonl'))}\n",
+        encoding="utf-8",
+    )
+    server = FastMCP("configured")
+    register(
+        server,
+        Catalog(settings.catalog),
+        data,
+        queue=Queue(tmp_path / "local.db", "weekly"),
+        sandbox=ServerSources(
+            market=TBankHistoryClient("sandbox", "test-only", 12),
+            accounts=account_config,
+            archives=archive,
+            paper_control=tmp_path / "paper.db",
+        ),
+    )
+    async with create_connected_server_and_client_session(server) as client:
+        tools = (await client.list_tools()).tools
+        expected = [name for group in MATRIX["mcp"].values() for name in group]
+        assert sorted(tool.name for tool in tools) == sorted(expected)
+        assert len(set(expected)) == len(expected)
+
+        for tool in tools:
+            assert tool.inputSchema, tool.name
+            assert tool.outputSchema, tool.name
+            assert tool.annotations is not None, tool.name
+        capabilities = await client.call_tool("system.capabilities", {})
+        result = capabilities.structuredContent
+        assert result is not None
+        enabled = set(result["read"] + result["research"] + result["paper"])
+        assert enabled == set(expected)
+        targets = {
+            f"{group}.{action}"
+            for group, actions in MATRIX["workflow"].items()
+            for action in actions
+        }
+        assert set(result["missing"]) == targets - enabled
+        assert not (tmp_path / "paper.db").exists()
+        assert not (tmp_path / "closed.jsonl").exists()

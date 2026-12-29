@@ -37,6 +37,7 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from nautilus_mcp.accounts import register_accounts
+from nautilus_mcp.archives import register_archives
 from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.discovery import register_discovery
 from nautilus_mcp.history import register_history
@@ -242,6 +243,15 @@ class SandboxReads:
     paper_control: Path | None = None
 
 
+@dataclass(frozen=True)
+class ServerSources(SandboxReads):
+    """
+    Add independent offline archive access to the configured sandbox services.
+    """
+
+    archives: Path | None = None
+
+
 def _register_sandbox(
     server: FastMCP,
     catalog: Catalog,
@@ -265,6 +275,29 @@ def _register_sandbox(
 
         if sandbox.market is not None:
             enabled.extend(MATRIX["mcp"]["snapshots"])
+        return enabled
+
+    return visible
+
+
+def _register_sources(
+    server: FastMCP,
+    catalog: Catalog,
+    sources: SandboxReads,
+) -> Callable[[], list[str]]:
+    sandbox = _register_sandbox(server, catalog, sources)
+    if not isinstance(sources, ServerSources) or sources.archives is None:
+        return sandbox
+    authorized = register_archives(server, sources.archives)
+
+    def visible() -> list[str]:
+        enabled = sandbox()
+        archives, postings = authorized()
+        if archives:
+            enabled.extend(MATRIX["mcp"]["archives"])
+
+        if postings:
+            enabled.extend(MATRIX["mcp"]["postings"])
         return enabled
 
     return visible
@@ -304,7 +337,7 @@ def register(
         )
         available.extend(MATRIX["mcp"]["parquet"])
 
-    visible = _register_sandbox(server, catalog, sandbox)
+    visible = _register_sources(server, catalog, sandbox)
     research = []
 
     if queue is not None:
@@ -484,6 +517,7 @@ def main() -> None:
     parser.add_argument("--parquet", type=Path)
     parser.add_argument("--jobs", type=Path)
     parser.add_argument("--paper-control", type=Path)
+    parser.add_argument("--archives", type=Path)
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
     parser.add_argument("--sandbox-accounts", type=Path)
@@ -497,10 +531,11 @@ def main() -> None:
         Catalog(args.catalog),
         args.parquet,
         queue=queue,
-        sandbox=SandboxReads(
+        sandbox=ServerSources(
             sandbox_data(args.sandbox_data_token_file),
             args.sandbox_accounts,
             args.paper_control,
+            args.archives,
         ),
     )
     server.run(transport="stdio")

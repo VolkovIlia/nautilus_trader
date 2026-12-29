@@ -343,3 +343,53 @@ The worker polls every 250 ms. A pre-start halt prevents startup. There is
 no resume command. After a crash, inspect the last observation and reconcile
 the run before provisioning a fresh deployment. An old request cannot start
 a different deployment. Never restore a control database over a running one.
+
+## Offline order and income archives
+
+Set `--archives /private/archives.toml` for stdio or the `archives` path
+in the HTTP settings. Use a private file and a dedicated 32-byte random key
+encoded as 64 hexadecimal characters. Generate the key locally, for example
+with `python -c "import secrets; print(secrets.token_hex(32))"`. Never use
+a broker credential as the key. Each alias selects an absolute path and an
+account. A production archive also requires the exact original header
+instrument. The following example uses placeholders.
+
+```toml
+alias_key = "<private 64-character hexadecimal key>"
+
+[archives.demo]
+environment = "sandbox"
+path = "/private/closed-demo.jsonl"
+broker_account = "<sandbox account>"
+local = true
+
+[archives.settled]
+environment = "production"
+path = "/private/closed-production.jsonl"
+broker_account = "<production account>"
+production_instrument = "SBER-TQBR.MOEX"
+readers = ["analyst"]
+```
+
+Local access is opt-in per alias. HTTP requires `read` and `archive` scopes,
+server reader membership and permission on the individual alias. No archive
+tool accepts a path, account identifier or credential from a client.
+The native reader checks the header and acquires the normal journal lock.
+Use an unchanged, stopped journal throughout pagination. An error on a
+locked or inconsistent file requires operator investigation.
+
+Select an alias with `archives.list` and pass it as `account`. Use
+`orders.list` and `orders.status` for retained local observations.
+Use the opaque `order_alias` to filter `orders.fills` and
+`reports.commissions`. Commission totals cover one page, separately per
+currency. Rotating the key changes the aliases. Recorded status cannot
+confirm a current order, and local history excludes opening orders.
+
+Production journals can also expose `accounts.transfers`,
+`corporate_actions.coupon`, `corporate_actions.dividend`,
+`corporate_actions.tax` (dividend withholding only) and
+`derivatives.variation_margin`. Times use UTC nanosecond strings in
+`[start_ns, end_ns)`. Totals are signed RUB nanounits over the entire
+selected interval, including records beyond the current page. Results
+cover retained postings only. Missing verification may produce an error,
+and old archives can lack postings present at the broker.

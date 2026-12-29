@@ -73,6 +73,7 @@ python_exports = [
 
 # Each operation is a separate acceptance target. Absence of evidence leaves a gap.
 [workflow]
+archives = ["list"]
 system = ["guide", "version", "capabilities", "configuration"]
 instruments = ["search", "resolve", "specification", "schedule", "accrual"]
 market = [
@@ -97,7 +98,7 @@ backtest = ["batch_result", "create", "run", "stop", "result", "compare"]
 optimization = ["grid", "sensitivity", "stability"]
 strategy = ["register", "configure", "start", "pause", "stop"]
 node = ["status", "start", "stop", "diagnostics", "recovery"]
-accounts = ["list", "balance", "margin", "limits"]
+accounts = ["transfers", "list", "balance", "margin", "limits"]
 orders = [
   "preview",
   "market",
@@ -276,6 +277,20 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.delivery" = "Real delivery settlement"
 
 [mcp]
+archives = [
+  "archives.list",
+  "orders.list",
+  "orders.status",
+  "orders.fills",
+  "reports.commissions",
+]
+postings = [
+  "accounts.transfers",
+  "corporate_actions.coupon",
+  "corporate_actions.dividend",
+  "corporate_actions.tax",
+  "derivatives.variation_margin",
+]
 paper = ["node.status", "strategy.start", "risk.halt", "node.stop"]
 monitoring = [
   "node.diagnostics",
