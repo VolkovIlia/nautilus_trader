@@ -868,6 +868,15 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[list[model.Position]]: ...
+    def spot_execution_snapshot(
+        self,
+        account: str,
+        provider: TBankInstrumentProvider,
+        trader_id: model.TraderId,
+        *,
+        max_age_ns: int = ...,
+        max_pages: int = 10,
+    ) -> typing.Awaitable[tuple[list[model.FillReport], list[model.Position]]]: ...
     def derivative_snapshot(
         self, account: str, provider: TBankInstrumentProvider, *, max_age_ns: int = ...
     ) -> typing.Awaitable[tuple[model.AccountBalance, list[model.PositionStatusReport]]]: ...

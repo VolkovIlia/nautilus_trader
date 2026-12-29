@@ -1866,7 +1866,7 @@ impl SandboxOrderClient {
         book: Arc<TermsBook>,
         max_age_ns: u64,
         max_pages: usize,
-    ) -> anyhow::Result<crate::accounts::DeliveryHistory> {
+    ) -> anyhow::Result<crate::accounts::QuietHistory> {
         let universe = crate::provider::TBankInstrumentUniverse::new(
             instruments
                 .iter()
@@ -1902,7 +1902,7 @@ impl SandboxOrderClient {
         book: Arc<TermsBook>,
         max_age_ns: u64,
         max_pages: usize,
-    ) -> anyhow::Result<(crate::accounts::DeliveryHistory, Vec<ExecutionFillFact>)> {
+    ) -> anyhow::Result<(crate::accounts::QuietHistory, Vec<ExecutionFillFact>)> {
         let local = !self.journal.requests().is_empty();
         anyhow::ensure!(
             !instruments.is_empty()

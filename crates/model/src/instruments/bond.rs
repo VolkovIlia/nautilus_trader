@@ -875,6 +875,64 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn reported_bond_replay_archives_closed_cycles_without_settlement_pnl() {
+        use crate::{
+            enums::OrderSide,
+            events::order::spec::OrderFilledSpec,
+            identifiers::{PositionId, TradeId},
+            instruments::InstrumentAny,
+            position::Position,
+            types::{Money, Price, Quantity},
+        };
+
+        let row = terms();
+        let book = TermsBook::new(vec![row.clone()]).unwrap();
+        let bond = InstrumentAny::Bond(
+            Bond::new(
+                row.instrument,
+                Symbol::from("OFZ"),
+                1_u64.into(),
+                100_u64.into(),
+                2_u64.into(),
+                2_u64.into(),
+                2,
+                &book,
+            )
+            .unwrap(),
+        );
+        let fill = |trade: &str, side| {
+            OrderFilledSpec::builder()
+                .instrument_id(row.instrument)
+                .position_id(PositionId::from("P-BOND"))
+                .trade_id(TradeId::from(trade))
+                .order_side(side)
+                .last_qty(Quantity::from(10))
+                .last_px(Price::from("99.50"))
+                .currency(Currency::RUB())
+                .commission(Money::from("0.25 RUB"))
+                .build()
+        };
+        let mut position =
+            Position::from_reported_bond_fill(&bond, fill("T-1", OrderSide::Buy)).unwrap();
+        position.try_apply(&fill("T-2", OrderSide::Sell)).unwrap();
+        assert!(position.replay_closed_cycles().unwrap().is_empty());
+        position.try_apply(&fill("T-3", OrderSide::Buy)).unwrap();
+        position.try_apply(&fill("T-4", OrderSide::Sell)).unwrap();
+        position.try_apply(&fill("T-5", OrderSide::Buy)).unwrap();
+        let cycles = position.replay_closed_cycles().unwrap();
+        assert_eq!(cycles.len(), 2);
+        for (cycle, trade) in cycles.iter().zip(["T-1", "T-3"]) {
+            assert!(cycle.is_closed());
+            assert_eq!(cycle.realized_pnl, None);
+            assert_eq!(cycle.events.len(), 2);
+            assert_eq!(cycle.events[0].trade_id, TradeId::from(trade));
+            assert_eq!(cycle.commissions(), vec![Money::from("0.50 RUB")]);
+        }
+        assert_eq!(position.events.len(), 1);
+        assert_eq!(position.events[0].trade_id, TradeId::from("T-5"));
+    }
+
+    #[rstest::rstest]
     fn foreign_nominal_reprices_only_with_visible_settlement_terms() {
         let mut original = terms();
         original.money.quotation = QuoteConvention::CleanPercent {

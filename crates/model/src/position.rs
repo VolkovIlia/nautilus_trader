@@ -2449,6 +2449,13 @@ impl Position {
                 *closed_cycles_pnl,
                 realized_pnl,
             )?);
+        } else if self.side == PositionSide::Flat
+            && self.instrument_class == InstrumentClass::Bond
+            && !self.events.is_empty()
+        {
+            // Reported bond positions track quantities and fees. The dated
+            // settlement ledger owns their PnL, so a closed cycle can lack it.
+            archive_close(self);
         }
 
         let mut effective = fill.clone();

@@ -133,3 +133,61 @@ inventory and funding checks. The remaining production checks and all eight
 sandbox checks used `cash_order_price`. Fees depend on the account and
 environment. The checks did not submit orders or establish fill, settlement
 or restart behavior.
+
+## Reconcile a quiet RUB spot account
+
+Use `TBankClient::spot_execution_snapshot` in Rust or the asynchronous
+`TBankHistoryClient` method in Python. With an authenticated history client
+and an account in the same environment, run the following in an async function.
+
+```python
+from nautilus_trader.model import TraderId
+
+provider = await client.moex_account_instruments(
+    account,
+    history_max_pages=25,
+    max_age_ns=119_000_000_000,
+)
+fills, cycles = await client.spot_execution_snapshot(
+    account,
+    provider,
+    TraderId("AUDIT-001"),
+    max_pages=25,
+    max_age_ns=119_000_000_000,
+)
+```
+
+Pause submissions and ensure there are no working orders or stops. Include
+listings for closed positions. Each call checks two reads of operations since
+account opening, individual order reports, custody and available cash. A timeout,
+incomplete history or balance mismatch invalidates the snapshot. Investigate
+any discrepancy before resuming trading.
+
+The returned fill reports and netting position cycles share the same executions.
+Filter by `position.is_open` for current inventory. For supported RUB bonds,
+the fill price is a clean percentage of nominal and cash settlement includes
+accrued interest. The call neither submits orders nor restores strategy ownership.
+
+### Account history checks on 2026-12-29
+
+The CPython 3.14 debug build of Python 2.0.0 used these Git source trees.
+
+| Source path                   | Git tree                                   |
+| ----------------------------- | ------------------------------------------ |
+| `crates/adapters/russian/src` | `32f96e2ff69456ee9c185f4c489d2638898e9d54` |
+| `crates/model/src`            | `4ae27e9b255f89548fd29f157e0f399dcde50cc6` |
+
+| Environment | Executed orders | Fills | Closed cycles | Open cycles |
+| ----------- | --------------- | ----- | ------------- | ----------- |
+| Production  | 19              | 20    | 4             | 7           |
+| Sandbox     | 8               | 8     | 4             | 0           |
+
+Two reads per account matched by instrument, order, trade, side, quantity,
+price, commission and time. Every fill appeared in exactly one cycle.
+The production cash audit covered 41 operations. The sandbox bond history
+included repeated buys and sells with accrued interest.
+
+A separate sandbox account failed reconciliation. Its operation total
+differed from available cash by 0.000001 RUB. Keep this discrepancy open.
+These checks read existing activity. New submissions, restart with live
+orders and coupon receipt require separate evidence.

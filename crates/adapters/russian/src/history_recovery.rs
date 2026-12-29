@@ -913,6 +913,10 @@ impl ReconciledSpotHistory {
         instruments: &HashMap<InstrumentId, InstrumentAny>,
     ) -> anyhow::Result<Vec<Position>> {
         let positions = self.delivery_net_positions(account, trader, verified, instruments)?;
+        Self::position_cycles(positions)
+    }
+
+    fn position_cycles(positions: Vec<Position>) -> anyhow::Result<Vec<Position>> {
         let mut cycles = Vec::new();
         for position in positions {
             cycles.extend(position.replay_closed_cycles()?);
@@ -1110,6 +1114,31 @@ impl ReconciledSpotHistory {
         trader_id: TraderId,
         instruments: &HashMap<InstrumentId, InstrumentAny>,
     ) -> anyhow::Result<Vec<Position>> {
+        let facts = self.native_opening_facts(account_id, instruments)?;
+        self.materialize_positions(account_id, trader_id, instruments, facts)
+    }
+
+    pub(crate) fn spot_execution_snapshot(
+        &self,
+        account_id: AccountId,
+        trader_id: TraderId,
+        instruments: &HashMap<InstrumentId, InstrumentAny>,
+    ) -> anyhow::Result<(Vec<FillReport>, Vec<Position>)> {
+        anyhow::ensure!(self.contract_postings.is_none(), "expected spot history");
+        let facts = self.native_opening_facts(account_id, instruments)?;
+        let fills = facts
+            .iter()
+            .map(|(fact, _)| fact.clone().into_final_report())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let positions = self.materialize_positions(account_id, trader_id, instruments, facts)?;
+        Ok((fills, Self::position_cycles(positions)?))
+    }
+
+    fn native_opening_facts(
+        &self,
+        account_id: AccountId,
+        instruments: &HashMap<InstrumentId, InstrumentAny>,
+    ) -> anyhow::Result<Vec<(ExecutionFillFact, OrderType)>> {
         anyhow::ensure!(
             self.contract_postings.is_none()
                 || Environment::Production.account_id(&self.account)? == account_id,
@@ -1159,7 +1188,7 @@ impl ReconciledSpotHistory {
                 contract.verify_native(&instruments[&execution.instrument_id])?;
             }
         }
-        self.materialize_positions(account_id, trader_id, instruments, facts)
+        Ok(facts)
     }
 
     fn materialize_positions(
@@ -2201,7 +2230,9 @@ fn spot_ledger(
             )
         });
         traded_contract |= contract.is_some();
-        let bond_nominal = if production && verified.manifest.family == InstrumentFamily::Bond {
+        let bond_nominal = if verified.manifest.family == InstrumentFamily::Bond
+            && (production || matches!(scope, ReplayScope::Spot))
+        {
             Some(verified.production_bond_history_nominal()?)
         } else {
             None
@@ -6619,6 +6650,57 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    fn sandbox_bond_reconciles_dirty_cash_and_preserves_clean_quote() {
+        let (start, end, mut verified, mut inventory, mut rows) = spot_fixture();
+        let money = |units: &str, nano: i32| json!({"currency":"rub","units":units,"nano":nano});
+        verified.manifest.family = InstrumentFamily::Bond;
+        verified.manifest.mapping.lot_size = 1;
+        verified.manifest.mapping.price_precision = 3;
+        verified.min_price_increment = Decimal::new(1, 3);
+        verified.source = json!({"instrument": {
+            "nominal": money("1000", 0), "initialNominal": money("1000", 0),
+            "floatingCouponFlag": false, "amortizationFlag": false, "perpetualFlag": false,
+            "indexedNominalFlag": false
+        }});
+        inventory.holdings[0].quantity = 1;
+        inventory.holdings[0].unblocked = 1;
+        inventory.money[0].amount_nanos = 497_920_445_000;
+        rows[1]["quantity"] = json!("1");
+        rows[1]["quantityDone"] = json!("1");
+        rows[1]["payment"] = money("-501", -830_000_000);
+        rows[1]["commission"] = money("0", -249_555_000);
+        rows[1]["accruedInt"] = money("2", 720_000_000);
+        rows[1]["tradesInfo"]["trades"][0]["quantity"] = json!("1");
+        rows[1]["tradesInfo"]["trades"][0]["price"] = money("499", 110_000_000);
+        rows[2]["payment"] = rows[1]["commission"].clone();
+        let read = |rows, instrument: &VerifiedInstrument| {
+            replay(
+                "account",
+                start,
+                end,
+                rows,
+                &inventory,
+                std::slice::from_ref(instrument),
+            )
+        };
+        let history = read(rows.clone(), &verified).unwrap();
+        let execution = &history.executions[0];
+        assert_eq!(execution.trades[0].price_nanos, 49_911_000_000);
+        assert_eq!(
+            execution.bond_cash.unwrap().dirty().unwrap(),
+            501_830_000_000
+        );
+        let mut wrong = rows.clone();
+        wrong[1]["accruedInt"] = money("2", 720_000_001);
+        assert!(read(wrong, &verified).is_err());
+        let mut missing = rows.clone();
+        missing[1].as_object_mut().unwrap().remove("accruedInt");
+        assert!(read(missing, &verified).is_err());
+        verified.source["instrument"]["initialNominal"] = money("1100", 0);
+        assert!(read(rows, &verified).is_err());
+    }
+
+    #[rstest::rstest]
     fn production_cash_opening_excludes_midnight_and_preserves_carried_units() {
         let (start, end, verified, inventory, mut rows) = spot_fixture();
         let instruments = [verified];
@@ -7926,6 +8008,65 @@ pub(crate) mod tests {
         assert!(verify_order(&other, &item, order.clone(), true, false).is_err());
         order[field] = json!("foreign");
         assert!(verify_order(execution, &item, order, true, false).is_err());
+    }
+
+    #[rstest::rstest]
+    fn spot_execution_snapshot_requires_confirmed_orders_and_matching_custody() {
+        let (start, end, verified, inventory, operations) = spot_fixture();
+        let instrument = verified.manifest.mapping.instrument;
+        let mut history = replay(
+            "account",
+            start,
+            end,
+            operations,
+            &inventory,
+            std::slice::from_ref(&verified),
+        )
+        .unwrap();
+        let equity = Equity::builder()
+            .instrument_id(instrument)
+            .raw_symbol(Symbol::from("SBER"))
+            .currency(Currency::RUB())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .ts_event(end)
+            .ts_init(end)
+            .build()
+            .unwrap();
+        let definitions = HashMap::from([(instrument, InstrumentAny::Equity(equity))]);
+        let id = AccountId::from("TBANK_SANDBOX-account");
+        let trader = TraderId::from("TEST-001");
+        let snapshot = |ledger: &ReconciledSpotHistory| {
+            ledger.spot_execution_snapshot(id, trader, &definitions)
+        };
+        assert!(snapshot(&history).is_err());
+        let state = json!({
+            "orderId": "buy", "orderRequestId": "request", "orderType": "ORDER_TYPE_MARKET",
+            "instrumentUid": "share", "direction": "ORDER_DIRECTION_BUY",
+            "executionReportStatus": "EXECUTION_REPORT_STATUS_FILL", "lotsExecuted": "1",
+            "lotsRequested": "1", "orderDate": "2026-01-02T10:00:00Z",
+            "executedOrderPrice": {"currency": "rub", "units": "100"},
+            "executedCommission": {"currency": "rub", "units": "3"}
+        });
+        let execution = &mut history.executions[0];
+        let order = verify_order(execution, &verified, state.clone(), false, false).unwrap();
+        execution
+            .confirm_opening(&order, &verified, &state)
+            .unwrap();
+        history.orders.insert("buy".into(), order);
+        let (fills, positions) = snapshot(&history).unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(fills[0].account_id, id);
+        assert_eq!(fills[0].trade_id, TradeId::from("trade"));
+        assert_eq!(fills[0].last_qty.as_decimal(), Decimal::from(10));
+        assert_eq!(fills[0].last_px, Price::from("10.00"));
+        assert_eq!(fills[0].commission.as_decimal(), Decimal::from(3));
+        assert_eq!(positions[0].commissions(), vec![fills[0].commission]);
+        assert_eq!(positions[0].signed_qty, fills[0].last_qty.as_decimal());
+        assert_eq!(snapshot(&history).unwrap().0[0].trade_id, fills[0].trade_id);
+        history.positions.clear();
+        assert!(snapshot(&history).is_err());
     }
 
     #[rstest::rstest]

@@ -5568,6 +5568,16 @@ audit = await client.audit_production_cash_history(
 )
 ```
 
+For a quiet RUB securities account in either environment, use
+[`spot_execution_snapshot`](OPERATIONS.md#reconcile-a-quiet-rub-spot-account)
+on the Rust or Python client to check each historical order and obtain
+native fills and external positions together. A position ID can span
+several cycles. Use the fills in each cycle to distinguish repeated
+opens and closes. A reported bond position carries quantities, clean quotes
+and fees. Its realized PnL can be absent even after closing because dated
+settlement terms are required for monetary valuation. A missing PnL does
+not remove the cycle from the replay archive.
+
 Rust's `TBankClient::derivative_snapshot` and the Python method above
 return one native RUB balance and a signed position report per listing.
 The account may hold shares, funds, bonds, futures and options. Include

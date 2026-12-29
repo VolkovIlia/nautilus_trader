@@ -6555,6 +6555,41 @@ async def test_derivative_snapshot_rejects_incomplete_scope_before_io() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["production", "sandbox"])
+async def test_spot_execution_snapshot_requires_bounded_security_inventory(
+    environment: str,
+) -> None:
+    """
+    Reject invalid spot history requests before broker access.
+    """
+    client = TBankHistoryClient(environment, "test-token")
+    trader = TraderId("RECOVERY-001")
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+
+    for age, pages in [(0, 1), (120_000_000_001, 1), (1, 0), (1, 101)]:
+        with pytest.raises(RuntimeError, match="history budget"):
+            await client.spot_execution_snapshot(
+                "account",
+                provider,
+                trader,
+                max_age_ns=age,
+                max_pages=pages,
+            )
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.spot_execution_snapshot("../other", provider, trader)
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    ambiguous, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
+    with pytest.raises(RuntimeError, match="ambiguous position UID"):
+        await client.spot_execution_snapshot("account", ambiguous, trader)
+    currency = TBankInstrumentProvider.from_listings(
+        json.dumps([["currency", currency_listing("cny", 1)]]),
+        100,
+    )
+    with pytest.raises(RuntimeError, match="expected shares, funds or bonds"):
+        await client.spot_execution_snapshot("account", currency, trader)
+
+
+@pytest.mark.asyncio
 async def test_delivery_fill_reports_require_bounded_complete_scope() -> None:
     """
     Reject malformed history requests before opening any broker connection.

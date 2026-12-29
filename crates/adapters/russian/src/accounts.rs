@@ -1825,7 +1825,13 @@ pub(crate) fn unencumbered_cash_balance(
     )?)
 }
 
-pub(crate) struct DeliveryHistory {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryScope {
+    Delivery,
+    Spot,
+}
+
+pub(crate) struct QuietHistory {
     pub full_access: bool,
     pub account: AccountId,
     pub history: history_recovery::ReconciledSpotHistory,
@@ -1998,37 +2004,72 @@ impl TBankClient {
         universe: &TBankInstrumentUniverse,
         max_age_ns: u64,
         max_pages: usize,
-    ) -> anyhow::Result<DeliveryHistory> {
+    ) -> anyhow::Result<QuietHistory> {
+        self.quiet_history(
+            account,
+            universe,
+            max_age_ns,
+            max_pages,
+            HistoryScope::Delivery,
+        )
+        .await
+    }
+
+    async fn quiet_history(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        max_pages: usize,
+        scope: HistoryScope,
+    ) -> anyhow::Result<QuietHistory> {
         let id = self.scoped_account(account)?;
         universe.check_position_scope()?;
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns) && (1..=100).contains(&max_pages),
-            "invalid delivery history budget"
+            "invalid account history budget"
         );
+
+        if scope == HistoryScope::Spot {
+            universe.check_spot_inventory()?;
+        }
         tokio::time::timeout(std::time::Duration::from_nanos(max_age_ns), async {
             let access = self.account_access(account).await?;
-            let opened = access
-                .opened_at
-                .context("missing delivery account opening time")?;
+            let opened = access.opened_at.context("missing account opening time")?;
             let verified = universe.verify_all(self).await?;
-            anyhow::ensure!(
-                verified
-                    .iter()
-                    .any(|item| item.manifest.family == InstrumentFamily::Currency),
-                "missing delivery listing"
-            );
+
+            if scope == HistoryScope::Delivery {
+                anyhow::ensure!(
+                    verified
+                        .iter()
+                        .any(|item| item.manifest.family == InstrumentFamily::Currency),
+                    "missing delivery listing"
+                );
+            }
             self.require_quiet_account(account).await?;
             let before = self.account_observation(account, &verified).await?;
+            let left = if scope == HistoryScope::Spot {
+                Some(self.account_withdrawal(account).await?)
+            } else {
+                None
+            };
             let replay = |at, rows| {
-                history_recovery::replay_delivery(
-                    id,
-                    self.environment(),
-                    opened,
-                    at,
-                    rows,
-                    &before,
-                    &verified,
-                )
+                if scope == HistoryScope::Delivery {
+                    return history_recovery::replay_delivery(
+                        id,
+                        self.environment(),
+                        opened,
+                        at,
+                        rows,
+                        &before,
+                        &verified,
+                    );
+                }
+                let replay = match self.environment() {
+                    Environment::Sandbox => history_recovery::replay,
+                    Environment::Production => history_recovery::replay_production,
+                };
+                replay(account, opened, at, rows, &before, &verified)
             };
             let at = now();
             let rows =
@@ -2042,7 +2083,7 @@ impl TBankClient {
             for execution in &mut history.executions {
                 let item = by_id
                     .get(&execution.instrument_id)
-                    .context("missing delivery history instrument")?;
+                    .context("missing account history instrument")?;
                 let query = execution.order_query(account, self.environment())?;
                 let production = self.environment() == Environment::Production;
                 let raw = self.order_state(query).await?;
@@ -2060,8 +2101,16 @@ impl TBankClient {
             let rows =
                 reconciliation::account_operations(self, account, opened, end, max_pages).await?;
             history.verify_replay(&replay(end, rows)?)?;
-            let withdrawal = self.account_withdrawal(account).await?;
-            let after = self.account_observation(account, &verified).await?;
+            let (after, withdrawal) = if scope == HistoryScope::Spot {
+                let after = self.account_observation(account, &verified).await?;
+                (after, self.account_withdrawal(account).await?)
+            } else {
+                let withdrawal = self.account_withdrawal(account).await?;
+                (
+                    self.account_observation(account, &verified).await?,
+                    withdrawal,
+                )
+            };
             self.require_quiet_account(account).await?;
             let last = self.account_access(account).await?;
             let as_of = now();
@@ -2074,11 +2123,15 @@ impl TBankClient {
                     && before.portfolio_window.received_at <= at
                     && end <= after.positions_window.started_at
                     && after.portfolio_window.received_at <= last.window.started_at,
-                "delivery account access or chronology changed"
+                "account access or chronology changed"
             );
             universe.check_inventory_terms(&verified, as_of)?;
-            withdrawal.verify_delivery_cash(&before, &after, as_of, max_age_ns)?;
-            Ok(DeliveryHistory {
+            if let Some(left) = left {
+                unencumbered_cash_balance(&before, &left, &after, &withdrawal, as_of, max_age_ns)?;
+            } else {
+                withdrawal.verify_delivery_cash(&before, &after, as_of, max_age_ns)?;
+            }
+            Ok(QuietHistory {
                 full_access: access.full_access,
                 account: id,
                 history,
@@ -2088,7 +2141,7 @@ impl TBankClient {
             })
         })
         .await
-        .context("delivery fill history timed out")?
+        .context("account fill history timed out")?
     }
 
     /// Return RUB and delivery balances alongside the positions from the same

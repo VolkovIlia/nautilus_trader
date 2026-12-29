@@ -3071,6 +3071,34 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Read fills and closed and open position cycles for RUB shares, funds and bonds from one reconciled history.
+    /// Include every traded listing and use a quiet account with no orders or stops.
+    #[pyo3(signature = (account, provider, trader_id, *, max_age_ns=30_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[list[nautilus_trader.model.FillReport], list[nautilus_trader.model.Position]]]", imports = ("typing", "nautilus_trader.model")))]
+    fn spot_execution_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        provider: PyTBankInstrumentProvider,
+        trader_id: TraderId,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .spot_execution_snapshot(
+                    &account,
+                    &provider.universe,
+                    trader_id,
+                    max_age_ns,
+                    max_pages,
+                )
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Verify a quiet derivative account and return its RUB balance and signed positions.
     #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountBalance, list[nautilus_trader.model.PositionStatusReport]]]", imports = ("typing", "nautilus_trader.model")))]

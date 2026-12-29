@@ -8,6 +8,32 @@ use nautilus_model::{enums::AccountType, events::AccountState};
 use super::*;
 
 impl TBankClient {
+    /// Reconstruct native fills and external netting cycles for RUB shares, funds and bonds.
+    ///
+    /// Include every traded listing, even for closed positions. This reads a quiet
+    /// account twice and confirms the orders between the two operations reads.
+    /// No execution journal or trading permission is required.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the account has orders or stops, the history cannot
+    /// be reconciled, a native conversion fails or the observation budget expires.
+    pub async fn spot_execution_snapshot(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        trader_id: TraderId,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<(Vec<FillReport>, Vec<Position>)> {
+        let cut = self
+            .quiet_history(account, universe, max_age_ns, max_pages, HistoryScope::Spot)
+            .await?;
+        let definitions = universe.delivery_instruments(&cut.instruments)?;
+        cut.history
+            .spot_execution_snapshot(cut.account, trader_id, &definitions)
+    }
+
     /// Returns reported RUB balances and net security positions from one observation window.
     /// Two independent withdrawal reads must confirm both free and locked money.
     /// This does not attribute blocks to orders or grant trading permission.
