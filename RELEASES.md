@@ -66,6 +66,7 @@ Released on TBD (UTC).
 - Fixed Hyperliquid weekly and monthly bar requests looking back only 1,000 minutes by default
 - Fixed Interactive Brokers sending a display size when `display_qty` is not below the order quantity
 - Fixed Kraken Spot sending `displayvol` when `display_qty` is not below the order quantity
+- Fixed Lighter sending duplicate WebSocket subscribe requests on reconnect
 - Fixed OKX clients accepting blank credentials before authentication
 - Fixed OKX data and execution clients accepting `ANY` in `instrument_types` for discovery
 - Fixed OKX single instrument requests bypassing family and event series filters
@@ -74,6 +75,7 @@ Released on TBD (UTC).
 ### Internal Improvements
 
 - Replaced Taplo with Tombi v1.12.2 for TOML formatting
+- Optimized memory use when encoding small batches of records from JSON to Arrow
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Standardized the location of OKX algo order acknowledgment models
 - Optimized queue position updates in L1 backtests with queue tracking enabled

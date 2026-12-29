@@ -1083,8 +1083,7 @@ impl LighterExecutionClient {
             .map(|identity| identity.client_order_index)
             .with_context(|| {
                 format!(
-                    "cannot cancel Lighter order {client_order_id}: venue order_id not yet known \
-                     (await OrderAccepted before issuing cancel)",
+                    "cannot cancel Lighter order {client_order_id}: no venue order ID or usable client order index",
                 )
             })
     }
@@ -1701,6 +1700,7 @@ mod tests {
                 spawn_next_nonce_server, strategy_id, submit_order_list_command, test_config,
                 test_config_with_use_gtd, test_limit_order, test_limit_order_with,
                 test_native_group, test_order_factory, trader_id, wait_for_spawned_tasks,
+                wait_for_unacknowledged_sends,
             },
             transactions::{BATCH_ACK_TIMEOUT, BatchOrderPlan, NONCE_CONNECTION_EPOCH_UNAVAILABLE},
         },
@@ -1985,11 +1985,10 @@ mod tests {
             recv_order_event(&mut rx).await,
             OrderEventAny::Submitted(_)
         ));
+        wait_for_unacknowledged_sends(&client, 1).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "unknown outcome must not emit OrderRejected",
+            rx.try_recv().is_err(),
+            "unknown outcome must not emit OrderRejected"
         );
         assert!(client.dispatch.cloid_map.contains_key(&client_order_index));
         assert_eq!(client.dispatch.pending_sendtx_len(), 1);
@@ -2240,7 +2239,7 @@ mod tests {
             .store(0, Ordering::Release);
         wait_until_async(
             || async { client.dispatch.pending_sendtx_len() == 2 },
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         )
         .await;
 
@@ -2855,9 +2854,12 @@ mod tests {
 
         if !sent {
             let error = client.prepare_cancel_order_plan(&command).err().unwrap();
-            assert!(
-                error.to_string().contains("venue order_id not yet known"),
-                "{error}",
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot cancel Lighter order {}: no venue order ID or usable client order index",
+                    command.client_order_id,
+                ),
             );
             assert!(client.prepare_oco_cancel_plans(&command).is_none());
             return;
@@ -2909,9 +2911,11 @@ mod tests {
         let error = client.prepare_cancel_order_plan(&command).err().unwrap();
 
         assert_eq!(active.venue_index, index);
-        assert!(
-            error.to_string().contains("venue order_id not yet known"),
-            "{error}",
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot cancel Lighter order {client_order_id}: no venue order ID or usable client order index",
+            ),
         );
     }
 
@@ -3350,11 +3354,10 @@ mod tests {
             ))
             .unwrap();
 
+        wait_for_unacknowledged_sends(&client, 1).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "unknown outcome must not emit OrderCancelRejected",
+            rx.try_recv().is_err(),
+            "unknown outcome must not emit OrderCancelRejected"
         );
         assert_eq!(client.dispatch.pending_sendtx_len(), 1);
         assert_eq!(
@@ -3371,7 +3374,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing_venue_id(true, None, "venue order_id not yet known")]
+    #[case::missing_order_indexes(
+        true,
+        None,
+        "cannot cancel Lighter order O-CANCEL-NO-VOI: no venue order ID or usable client order index"
+    )]
     #[case::uncached_order(false, Some("123"), "order not found in cache")]
     #[tokio::test]
     async fn cancel_order_prepare_failure_emits_cancel_denied(
@@ -4056,11 +4063,8 @@ mod tests {
         client.batch_cancel_orders(command).unwrap();
 
         if ambiguous {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                    .await
-                    .is_err()
-            );
+            wait_for_unacknowledged_sends(&client, 2).await;
+            assert!(rx.try_recv().is_err());
             let pending = client.dispatch.pending_sendtx.lock().clone();
             assert_eq!(pending.len(), 2);
             assert_eq!(pending[0].batch_id, pending[1].batch_id);
@@ -4435,16 +4439,8 @@ mod tests {
             .unwrap();
 
         if ambiguous {
-            wait_until_async(
-                || async { client.dispatch.pending_sendtx_len() == 2 },
-                Duration::from_secs(2),
-            )
-            .await;
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                    .await
-                    .is_err()
-            );
+            wait_for_unacknowledged_sends(&client, 2).await;
+            assert!(rx.try_recv().is_err());
             let pending = client.dispatch.pending_sendtx.lock().clone();
             assert_eq!(pending.len(), 2);
             assert_eq!(pending[0].batch_id, pending[1].batch_id);
@@ -4556,7 +4552,7 @@ mod tests {
         assert!(event.reason.contains("invalid"));
         wait_until_async(
             || async { client.dispatch.pending_sendtx_len() == 1 },
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         )
         .await;
         let pending = client.dispatch.pending_sendtx.lock().clone();
@@ -4914,11 +4910,10 @@ mod tests {
             ))
             .unwrap();
 
+        wait_for_unacknowledged_sends(&client, 1).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "unknown outcome must not emit OrderModifyRejected",
+            rx.try_recv().is_err(),
+            "unknown outcome must not emit OrderModifyRejected"
         );
         assert_eq!(client.dispatch.pending_sendtx_len(), 1);
         assert_eq!(

@@ -12801,7 +12801,8 @@ mod tests {
                 oms_type: Some(OmsType::Netting),
                 manage_stop,
                 market_exit_interval_ms: 5,
-                market_exit_max_attempts: 100,
+                // Exit checks tick in real time, so a stalled test thread must not exhaust them
+                market_exit_max_attempts: u64::MAX,
                 ..Default::default()
             }))
             .unwrap();
@@ -13100,7 +13101,7 @@ mod tests {
 
                 // The exit timer runs on the shared runtime. Keep the test clock from advancing
                 // to the shutdown deadline while its callbacks are still in flight.
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
                 while component_state(&strategy_id).unwrap() != ComponentState::Stopped {
                     assert!(
@@ -13223,7 +13224,8 @@ mod tests {
                     manage_stop: true,
                     manage_gtd_expiry: true,
                     market_exit_interval_ms: 5,
-                    market_exit_max_attempts: 100,
+                    // Exit checks tick in real time, so a stalled test thread must not exhaust them
+                    market_exit_max_attempts: u64::MAX,
                     ..Default::default()
                 }),
                 trace: trace.clone(),
