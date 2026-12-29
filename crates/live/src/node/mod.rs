@@ -8492,13 +8492,13 @@ mod tests {
         })
         .unwrap();
 
-        let start = async {
+        let start = Box::pin(async {
             if hosted {
                 node.run_with_mode(NodeRunMode::Hosted).await
             } else {
                 node.start().await
             }
-        };
+        });
         let reject = async {
             ready.await.unwrap();
             reply.send(Err(anyhow::anyhow!("write rejected"))).unwrap();
@@ -12747,14 +12747,14 @@ mod tests {
             node.set_cache_database(Box::new(database)).unwrap();
             let cache = node.kernel.cache();
             let handle = node.handle();
-            let stop = async {
+            let stop = Box::pin(async {
                 if hosted {
                     node.run_with_mode(NodeRunMode::Hosted).await
                 } else {
                     node.start().await.unwrap();
                     node.stop().await
                 }
-            };
+            });
             let acknowledge = async {
                 if hosted {
                     while !handle.is_running() {

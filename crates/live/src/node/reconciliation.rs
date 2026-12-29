@@ -3219,6 +3219,123 @@ mod tests {
     }
 
     #[rstest]
+    #[case::matching("matching")]
+    #[case::wrong_side("wrong_side")]
+    #[case::conflicting_ids("conflicting_ids")]
+    #[case::wrong_fill_side("wrong_fill_side")]
+    #[case::wrong_fact_side("wrong_fact_side")]
+    fn test_durable_mass_status_restores_only_matching_initialized_order(#[case] case: &str) {
+        let (mut node, mut position, mut fill) =
+            position_fill_test_fixture("RestoredIdentity", Quantity::from("1.0"));
+        // The fixture only applies the opening fill. The new limit is still unfilled.
+        position.quantity = Quantity::from("1.0");
+        position.signed_decimal_qty = Decimal::ONE;
+        let account = position.account_id;
+        let instrument = position.instrument_id;
+        let client_id = ClientId::from("POSITION-FILLS");
+        let client =
+            StubExecutionClient::new(client_id, account, instrument.venue, OmsType::Netting, None)
+                .with_durable_execution_facts();
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let id = ClientOrderId::from("O-RESTORED");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .price(Price::from("100.0"))
+            .quantity(Quantity::from("2.0"))
+            .build();
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_order(order, None, Some(client_id), false)
+            .unwrap();
+        let venue_id = if case == "conflicting_ids" {
+            fill.venue_order_id
+        } else {
+            VenueOrderId::from("V-RESTORED")
+        };
+        let side = if case == "wrong_side" {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        let report = OrderStatusReport::new(
+            account,
+            instrument,
+            Some(id),
+            venue_id,
+            Some(side),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("2.0"),
+            Quantity::from("0.0"),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        )
+        .with_price(Price::from("100.0"));
+        let mut status =
+            ExecutionMassStatus::new(client_id, account, instrument.venue, position.ts_init, None);
+        status.add_order_reports(vec![report]);
+        status.add_position_reports(vec![position]);
+
+        if case == "wrong_fill_side" {
+            fill.client_order_id = Some(id);
+            fill.venue_order_id = venue_id;
+            fill.order_side = OrderSide::Sell;
+            status.add_fill_reports(vec![fill]);
+        } else if case == "wrong_fact_side" {
+            use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+            status.set_execution_facts(vec![ExecutionFillFact {
+                account_id: account,
+                instrument_id: instrument,
+                venue_order_id: venue_id,
+                trade_id: fill.trade_id,
+                order_side: OrderSide::Sell,
+                last_qty: fill.last_qty,
+                last_px: fill.last_px,
+                commission: FillCommission::Unknown,
+                liquidity_side: fill.liquidity_side,
+                client_order_id: Some(id),
+                venue_position_id: None,
+                ts_event: fill.ts_event,
+                ts_init: fill.ts_init,
+            }]);
+        }
+
+        let result = node.reconcile_startup_mass_status(client_id, &status);
+        let cache = node.kernel.cache.borrow();
+        let restored = cache.order(&id).unwrap();
+
+        if case == "matching" {
+            result.unwrap();
+            assert_eq!(restored.status(), OrderStatus::Accepted);
+            assert_eq!(restored.account_id(), Some(account));
+            assert_eq!(restored.venue_order_id(), Some(venue_id));
+            assert_eq!(cache.client_order_id(&venue_id), Some(&id));
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("outside execution source scope")
+            );
+            assert_eq!(restored.status(), OrderStatus::Initialized);
+            assert_eq!(restored.account_id(), None);
+            assert_eq!(restored.venue_order_id(), None);
+            assert_ne!(cache.client_order_id(&venue_id), Some(&id));
+        }
+    }
+
+    #[rstest]
     fn test_durable_mass_status_rejects_settlement_without_execution_evidence() {
         let (mut node, position, mut fill) =
             position_fill_test_fixture("DurableSettlement", Quantity::from("1.0"));

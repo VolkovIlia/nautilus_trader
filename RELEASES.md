@@ -25,6 +25,8 @@ Released on TBD (UTC).
 - Changed order, fill, and mass-status Arrow columns; migrate catalogs before filtering on new columns
 - Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
 - Changed exhaustive `RiskEngineConfig`/`LiveRiskEngineConfig` literals to require `initial_trading_state` (`Active`)
+- Changed Python `FillReport` and `OrderStatusReport` `to_dict()["avg_px"]` to `str | None`. Parse `str` with `Decimal`
+- Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
 
 ### Security
 
@@ -35,6 +37,7 @@ Released on TBD (UTC).
 - Fixed emulated orders failing to release as `LIMIT` orders after their quantity falls below `display_qty`
 - Fixed orders dropping a trigger received while a cancel is pending, thanks for reporting @oxarbitrage
 - Fixed restarts losing closed NETTING cycles and their PnL (#5989, #5990), thanks for reporting @Tickwhiz and @For-JHao
+- Fixed reconciliation skipping restored `INITIALIZED` orders (#6035), thanks for reporting @joaomiguelcaldeira
 - Fixed `next_bid_prices` and `next_ask_prices` stopping at the first tick the price precision cannot represent
 - Fixed Arrow encoding dropping `causation_id` for most order events and `OrderSnapshot`
 - Fixed Arrow encoding dropping `OrderCanceled.reason`, `FillReport.avg_px`, and `FillReport.is_settlement`
@@ -83,8 +86,11 @@ Released on TBD (UTC).
 - Replaced `ArrayDeque` with `VecDeque` in indicators and removed the `arraydeque` dependency
 - Optimized memory use when encoding small batches of records from JSON to Arrow
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
+- Added deterministic simulation tests for Lighter market data and order execution
 - Standardized the location of OKX algo order acknowledgment models
 - Optimized queue position updates in L1 backtests with queue tracking enabled
+- Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled
+- Upgraded Rust (MSRV) to 1.101.0
 - Upgraded `cargo-binstall` tool to v1.31.0
 - Upgraded `cargo-codspeed` tool to v6.2.0
 - Upgraded `cargo-nextest` tool to v0.9.154
