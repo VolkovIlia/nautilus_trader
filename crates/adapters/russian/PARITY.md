@@ -4535,8 +4535,15 @@ orders and balances untouched. A missing, cyclic or quarantined link before
 that anchor stops replay. A crash between sealing a predecessor and opening
 its child leaves the recovered predecessor available for the next boot.
 
-Older recordings
-without status events or checkpoints cannot establish these permissions.
+Loading archived position cycles from Redis or PostgreSQL restores financial
+history. Only the frame selected by the journal restores its trading status
+checkpoint. Reusing an archived close leaves the journal anchor in place so
+that newer status events remain in the replay tail. Missing archive frames
+can leave historical realized PnL incomplete. Reconcile reported gaps with
+the broker before relying on the totals.
+
+Older recordings without status events or checkpoints cannot establish
+these permissions.
 Reconfirm the current broker status after startup. When the kernel cannot
 restore the configured parent cache or open the journal, normal LiveNode
 startup stops before connecting to the broker. BacktestEngine rejects

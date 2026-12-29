@@ -44,7 +44,7 @@ use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Bar, InstrumentClose, MarkPriceUpdate, QuoteTick},
     enums::{
-        InstrumentClass, InstrumentCloseType, OmsType, OptionPremiumStyle, OrderType,
+        InstrumentClass, InstrumentCloseType, OptionPremiumStyle, OrderType,
         PositionAdjustmentType, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
@@ -5023,11 +5023,6 @@ impl Portfolio {
             })?;
         let currency = conversion_currency.unwrap_or(currency);
 
-        // Check if we need to use NETTING OMS logic
-        let is_netting = positions
-            .iter()
-            .any(|p| cache.oms_type(&p.id) == Some(OmsType::Netting));
-
         let mut total_pnl = Decimal::ZERO;
 
         for position_id in &snapshot_position_ids {
@@ -5045,29 +5040,27 @@ impl Portfolio {
             // its last frame and in its own realized PnL, which the loop below adds; drop
             // the frame here so the cycle lands once, matching fills as well as PnL since an
             // earlier cycle can realize the same amount.
-            if is_netting {
-                let position = positions.iter().find(|p| p.id == *position_id);
+            let position = positions.iter().find(|p| p.id == *position_id);
 
-                let last_pnl = position.and_then(|position| {
-                    self.inner
-                        .borrow()
-                        .snapshot_last_per_position
-                        .get(position_id)
-                        .filter(|last| last.duplicates_closed_cycle(position))
-                        .map(|last| last.realized_pnl)
-                });
+            let last_pnl = position.and_then(|position| {
+                self.inner
+                    .borrow()
+                    .snapshot_last_per_position
+                    .get(position_id)
+                    .filter(|last| last.duplicates_closed_cycle(position))
+                    .map(|last| last.realized_pnl)
+            });
 
-                if let Some(last_pnl) = last_pnl {
-                    sum_pnl = match sum_pnl.checked_sub(last_pnl) {
-                        Some(remaining) => remaining,
-                        None => {
-                            log::error!(
-                                "Cannot calculate realized PnL: snapshot adjustment exceeds Money bounds"
-                            );
-                            return None;
-                        }
-                    };
-                }
+            if let Some(last_pnl) = last_pnl {
+                sum_pnl = match sum_pnl.checked_sub(last_pnl) {
+                    Some(remaining) => remaining,
+                    None => {
+                        log::error!(
+                            "Cannot calculate realized PnL: snapshot adjustment exceeds Money bounds"
+                        );
+                        return None;
+                    }
+                };
             }
 
             if !pnl_currency_is_compatible(conversion_currency, currency, sum_pnl.currency) {
@@ -7206,7 +7199,7 @@ mod tests {
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
         accounts::MarginAccount,
-        enums::{AccountType, OrderSide},
+        enums::{AccountType, OmsType, OrderSide},
         events::{OrderFilled, order::spec::OrderFilledSpec},
         identifiers::{AccountId, Symbol, TradeId},
         instruments::stubs::option_contract_appl,

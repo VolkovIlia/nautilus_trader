@@ -27,7 +27,7 @@ use std::{
 
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::{
-    cache::{Cache, CacheSnapshotRef},
+    cache::Cache,
     messages::{
         data::{
             BarsResponse, FundingRatesResponse, InstrumentResponse, InstrumentsResponse,
@@ -836,17 +836,15 @@ impl CacheReplayContext<'_> {
 
 impl<'a> ReplayAnchor<'a> {
     fn for_position(
+        cache: &Cache,
         anchor: &SnapshotAnchor,
         read_entry: &'a dyn Fn(u64) -> Result<Option<EventStoreEntry>, EventStoreError>,
     ) -> Option<Self> {
-        let reference = anchor
-            .blob_ref
-            .strip_prefix(CacheSnapshotRef::POSITION_PREFIX)?;
-        let (position_id, index) = reference.rsplit_once('/')?;
+        let (position_id, snapshot_index) = cache.position_snapshot_location(&anchor.blob_ref)?;
         Some(Self {
             seq: anchor.high_watermark,
-            position_id: PositionId::new_checked(position_id).ok()?,
-            snapshot_index: index.parse().ok()?,
+            position_id,
+            snapshot_index,
             read_entry,
         })
     }
@@ -991,7 +989,7 @@ where
         anchor: plan
             .anchor
             .as_ref()
-            .and_then(|anchor| ReplayAnchor::for_position(anchor, &read_entry)),
+            .and_then(|anchor| ReplayAnchor::for_position(cache, anchor, &read_entry)),
         ..CacheReplayContext::default()
     };
 

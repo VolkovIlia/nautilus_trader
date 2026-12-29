@@ -8136,7 +8136,13 @@ impl ExecutionEngine {
             return cache.snapshot_position(position);
         };
 
+        let previous_count = cache.position_snapshot_count(&position.id);
         let snapshot_ref = cache.snapshot_position_encoded(position)?;
+        // A reloaded closed cycle retains its original bytes and status clocks.
+        // Re-anchoring it here would skip newer status events in the journal.
+        if cache.position_snapshot_count(&position.id) == previous_count {
+            return Ok(());
+        }
         drop(cache);
 
         if let Err(e) = anchorer(snapshot_ref) {
@@ -10610,6 +10616,24 @@ mod tests {
     }
 
     #[rstest]
+    fn replaying_same_closed_cycle_does_not_move_the_journal_anchor() {
+        let (mut engine, _, _) = nack_engine();
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let captured = Rc::clone(&calls);
+        engine.set_snapshot_anchorer(Some(Rc::new(move |_| {
+            captured.set(captured.get() + 1);
+            Ok(())
+        })));
+        let position = reopened_position(PositionId::from("P-CYCLE"), 7);
+        let cycles = position.replay_closed_cycles().unwrap();
+        engine.snapshot_position(&cycles[0]).unwrap();
+        engine.snapshot_position(&cycles[0]).unwrap();
+        assert_eq!(calls.get(), 1);
+        engine.snapshot_position(&cycles[1]).unwrap();
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[rstest]
     fn recovered_financial_archive_preserves_anchored_closes() {
         let (mut engine, _, _) = nack_engine();
         engine.config.carry_replay_events_on_reopen = true;
@@ -10663,8 +10687,16 @@ mod tests {
                 .add_position(&reopened_position(first, 7), OmsType::Netting)
                 .unwrap();
             cache.add_position(&position, OmsType::Netting).unwrap();
-            for &i in retained {
-                cache.snapshot_position(&cycles[i]).unwrap();
+            // Simulate distinct persisted records. Normal writes now deduplicate
+            // consecutive snapshots of the same closed cycle.
+            for (offset, &i) in retained.iter().enumerate() {
+                let frame = Cache::default()
+                    .snapshot_position_encoded(&cycles[i])
+                    .unwrap();
+                let prefix = nautilus_common::cache::CacheSnapshotRef::POSITION_PREFIX;
+                cache
+                    .restore_snapshot_blob(&format!("{prefix}{second}/{offset}"), frame.blob)
+                    .unwrap();
             }
         }
 
