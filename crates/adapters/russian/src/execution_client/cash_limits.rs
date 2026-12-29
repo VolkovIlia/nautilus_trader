@@ -670,23 +670,30 @@ mod tests {
         stale.reconciliation.instruments[0].observed_at = 1.into();
         assert!(check(policy(stale, value, value).as_ref(), buy.init_event(), None).is_err());
 
-        if family == InstrumentFamily::Bond {
-            let mut indexed = config.clone();
-            indexed.reconciliation.instruments[0].source["instrument"]["indexedNominalFlag"] =
-                json!(true);
-            assert!(
-                check(
-                    policy(indexed, value, value).as_ref(),
+        match family {
+            InstrumentFamily::Bond => {
+                let mut indexed = config;
+                indexed.reconciliation.instruments[0].source["instrument"]["indexedNominalFlag"] =
+                    json!(true);
+                assert!(
+                    check(
+                        policy(indexed, value, value).as_ref(),
+                        buy.init_event(),
+                        None
+                    )
+                    .is_err()
+                );
+            }
+            #[cfg(feature = "python")]
+            InstrumentFamily::Share => {
+                crate::python::check_cash_order_binding(
+                    config,
+                    profile,
                     buy.init_event(),
-                    None
-                )
-                .is_err()
-            );
-        }
-
-        #[cfg(feature = "python")]
-        if family == InstrumentFamily::Share {
-            crate::python::check_cash_order_binding(config, profile, buy.init_event(), &checked);
+                    &checked,
+                );
+            }
+            _ => {}
         }
         assert!(!path.exists());
     }

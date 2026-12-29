@@ -3119,6 +3119,7 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn stop(&mut self) -> anyhow::Result<()> {
         self.connected = false;
+        self.startup = None;
         self.admission.close();
         self.node_clock
             .try_borrow_mut()?
@@ -3290,7 +3291,7 @@ impl ExecutionClient for ClassExecutionClient {
                 self.scope.listing(id).is_ok()
             });
 
-        if cache.account(&self.account).is_none() {
+        let startup = if cache.account(&self.account).is_none() {
             anyhow::ensure!(
                 cut.orders.is_empty(),
                 "retained class orders require the original native cache"
@@ -3318,11 +3319,11 @@ impl ExecutionClient for ClassExecutionClient {
                     )?
                 }
             };
-            self.startup = Some(ExecutionStartupAccount {
+            Some(ExecutionStartupAccount {
                 account,
                 instruments: native,
                 positions,
-            });
+            })
         } else {
             anyhow::ensure!(
                 native
@@ -3330,15 +3331,18 @@ impl ExecutionClient for ClassExecutionClient {
                     .all(|item| cache.instrument(&item.id()).is_some()),
                 "retained native instrument missing"
             );
-        }
+            None
+        };
         drop(cache);
         drop(owner);
         self.install_lifecycle_poll()?;
+        self.startup = startup;
         self.connected = true;
         Ok(())
     }
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.connected = false;
+        self.startup = None;
         self.admission.close();
         self.node_clock
             .try_borrow_mut()?

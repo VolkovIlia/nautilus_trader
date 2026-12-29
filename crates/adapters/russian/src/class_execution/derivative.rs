@@ -4342,13 +4342,30 @@ mod tests {
             )
         };
         let mut client = open().unwrap();
+        let opening = |account_id| {
+            let mut state = nautilus_model::events::account::stubs::margin_account_state();
+            state.account_id = account_id;
+            ExecutionStartupAccount {
+                account: AccountAny::Margin(MarginAccount::new(state, false)),
+                instruments: Vec::new(),
+                positions: Vec::new(),
+            }
+        };
+        client.connected = true;
+        client.startup = Some(opening(client.account));
+        assert!(client.startup_account().is_some());
         client.stop().unwrap();
+        assert!(client.startup_account().is_none());
         assert!(open().is_err());
         let worker = Arc::clone(client.owner().unwrap());
         client.dispose().unwrap();
         assert!(open().is_err());
         drop(worker);
         let mut next = open().unwrap();
+        next.connected = true;
+        next.startup = Some(opening(next.account));
+        next.disconnect().await.unwrap();
+        assert!(next.startup_account().is_none());
         assert!(client.start().is_err());
         assert!(client.connect().await.is_err());
         client.dispose().unwrap();
