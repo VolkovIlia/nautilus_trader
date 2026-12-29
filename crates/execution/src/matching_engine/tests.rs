@@ -6131,6 +6131,198 @@ fn test_market_status_l1_reopen_boundaries(#[case] trading: Option<bool>, #[case
     assert_eq!(engine.core.bid, Some(Price::from("1499.00")));
 }
 
+fn entry_status(id: InstrumentId, market: bool, at: u64) -> InstrumentStatus {
+    InstrumentStatus::new(
+        id,
+        MarketStatusAction::Trading,
+        at.into(),
+        (at + 1).into(),
+        None,
+        Some(
+            OrderEntryPermissions {
+                limit: true,
+                market,
+            }
+            .trading_event(),
+        ),
+        Some(true),
+        None,
+        None,
+    )
+}
+
+#[rstest]
+fn test_order_entry_trailing_activation_needs_fresh_ask_after_trade() {
+    let (mut engine, _) = custom_book_engine(BookType::L2_MBP, false, false);
+    let id = engine.instrument.id();
+    let size = Quantity::from("10.000");
+    let ask = |at: u64| {
+        OrderBookDeltas::new(
+            id,
+            vec![
+                OrderBookDelta::clear(id, at, at.into(), at.into()),
+                OrderBookDelta::new(
+                    id,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Sell, Price::from("1500.00"), size, 0),
+                    RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+                    at,
+                    at.into(),
+                    at.into(),
+                ),
+            ],
+        )
+    };
+    engine.process_instrument_status(&entry_status(id, false, 1));
+    engine.process_order_book_deltas(&ask(3)).unwrap();
+    engine.process_instrument_status(&entry_status(id, true, 4));
+    engine.process_trade_tick(&TradeTick::new(
+        id,
+        Price::from("1499.00"),
+        size,
+        AggressorSide::Sell,
+        TradeId::from("ENTRY"),
+        6.into(),
+        6.into(),
+    ));
+    let order = OrderTestBuilder::new(OrderType::TrailingStopMarket)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .trigger_type(TriggerType::LastPrice)
+        .activation_price(Price::from("1501.00"))
+        .trailing_offset(dec!(5))
+        .trailing_offset_type(TrailingOffsetType::Price)
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+    assert!(!engine.trailing_stop_activates_now(&order));
+    engine.process_order_book_deltas(&ask(7)).unwrap();
+    assert!(engine.trailing_stop_activates_now(&order));
+}
+
+#[rstest]
+fn test_order_entry_resumption_waits_for_current_trigger_price(
+    #[values(BookType::L1_MBP, BookType::L2_MBP)] book_type: BookType,
+    #[values(TriggerType::BidAsk, TriggerType::LastPrice, TriggerType::MarkPrice)]
+    trigger: TriggerType,
+    #[values(false, true)] submit_after: bool,
+    #[values(OrderType::StopMarket, OrderType::MarketIfTouched)] kind: OrderType,
+) {
+    let (mut engine, events) = custom_book_engine(book_type, false, false);
+    engine.config.trade_execution = true;
+    let id = engine.instrument.id();
+    let side = if kind == OrderType::StopMarket {
+        OrderSide::Buy
+    } else {
+        OrderSide::Sell
+    };
+    let price = |engine: &mut OrderMatchingEngine, at: u64, received: u64| {
+        let px = Price::from("1510.00");
+        let size = Quantity::from("10.000");
+
+        match trigger {
+            TriggerType::LastPrice => engine.process_trade_tick(&TradeTick::new(
+                id,
+                px,
+                size,
+                AggressorSide::Buy,
+                TradeId::from("ENTRY"),
+                at.into(),
+                received.into(),
+            )),
+            TriggerType::MarkPrice => {
+                engine.process_mark_price(&MarkPriceUpdate::new(
+                    id,
+                    px,
+                    at.into(),
+                    received.into(),
+                ));
+            }
+            _ if book_type == BookType::L1_MBP => engine.process_quote_tick(&QuoteTick::new(
+                id,
+                px,
+                px,
+                size,
+                size,
+                at.into(),
+                received.into(),
+            )),
+            _ => engine
+                .process_order_book_deltas(&OrderBookDeltas::new(
+                    id,
+                    vec![
+                        OrderBookDelta::clear(id, received, at.into(), received.into()),
+                        OrderBookDelta::new(
+                            id,
+                            BookAction::Add,
+                            BookOrder::new(side.opposite(), px, size, 0),
+                            RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+                            received,
+                            at.into(),
+                            received.into(),
+                        ),
+                    ],
+                ))
+                .unwrap(),
+        }
+    };
+    let mut order = OrderTestBuilder::new(kind)
+        .instrument_id(id)
+        .side(side)
+        .quantity(Quantity::from("1.000"))
+        .trigger_price(Price::from("1505.00"))
+        .trigger_type(trigger)
+        .submit(true)
+        .build();
+    let account = AccountId::from("SIM-001");
+    engine.process_quote_tick(&QuoteTick::new(
+        id,
+        Price::from("1499.00"),
+        Price::from("1501.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        2.into(),
+        2.into(),
+    ));
+
+    if !submit_after {
+        process_cached_order(&mut engine, &mut order, account);
+    }
+    engine.process_instrument_status(&entry_status(id, false, 3));
+    price(&mut engine, 5, 5);
+    assert!(
+        !events
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, OrderEventAny::Filled(_)))
+    );
+    engine.process_instrument_status(&entry_status(id, true, 10));
+
+    if submit_after {
+        process_cached_order(&mut engine, &mut order, account);
+    }
+    assert_eq!(
+        engine
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status(),
+        OrderStatus::Accepted
+    );
+    events.borrow_mut().clear();
+    engine.iterate(11.into(), AggressorSide::NoAggressor);
+    for (event, received) in [(9, 12), (10, 10), (15, 13)] {
+        price(&mut engine, event, received);
+        assert!(events.borrow().is_empty());
+    }
+    price(&mut engine, 14, 14);
+    assert!(matches!(
+        events.borrow().as_slice(),
+        [OrderEventAny::Filled(_)]
+    ));
+}
+
 #[rstest]
 fn test_order_entry_permissions_at_arrival_and_reset() {
     let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);

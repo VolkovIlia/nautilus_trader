@@ -118,6 +118,12 @@ behavior. A strategy can inspect the effective flags with
 `cache.order_entry_permissions(instrument_id)`. The cache retains these flags independently of
 status history capacity. A pending status gap takes precedence over any retained flags.
 
+When an explicit trading status restores limit or market entry without a session break, L1
+and L2 simulation retain resting liquidity. A conditional order waits for a new price from
+its trigger source before activation. Price observations must be at least as recent as the
+status on both event and receipt clocks, with event time no later than receipt time. The
+same check applies to immediate trigger evaluation on submission and amendment.
+
 For MOEX and TBANK_DFA, loss of a subscribed trading status can block submissions and amendments.
 The risk and execution engines check the cache independently. A decision queued before recovery
 remains ineligible if its command timestamp precedes either the event or receipt time of the

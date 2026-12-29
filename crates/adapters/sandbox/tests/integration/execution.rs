@@ -74,7 +74,7 @@ use nautilus_model::{
     },
     data::{
         Bar, BarType, BookOrder, Data, InstrumentClose, InstrumentStatus, OrderBookDepth,
-        QuoteTick, TradeTick,
+        QuoteTick, TradeTick, status::OrderEntryPermissions,
     },
     enums::{
         AccountType, AggressorSide, BookType, ContingencyType, InstrumentCloseType, LiquiditySide,
@@ -12438,6 +12438,65 @@ fn test_book_depth_handler_lifecycle(
     );
     context.client.stop().unwrap();
     assert_eq!(msgbus::subscriber_count_depth(topic), 0);
+}
+
+#[rstest]
+fn test_order_entry_resumption_uses_fresh_sandbox_depth(
+    trader_id: TraderId,
+    instrument: InstrumentAny,
+    #[values(BookType::L1_MBP, BookType::L2_MBP)] book_type: BookType,
+) {
+    let mut harness = setup_engine_harness_with_config(trader_id, &instrument, None, |config| {
+        config.book_type = book_type;
+    });
+    let mut data_engine = DataEngine::new(harness.test_clock.clone(), harness.cache.clone(), None);
+    let id = instrument.id();
+    let status = |at: u64, market| {
+        let flags = OrderEntryPermissions {
+            limit: true,
+            market,
+        };
+        Data::InstrumentStatus(InstrumentStatus::new(
+            id,
+            MarketStatusAction::Trading,
+            at.into(),
+            at.into(),
+            None,
+            Some(flags.trading_event()),
+            Some(true),
+            None,
+            None,
+        ))
+    };
+    let depth = |price, event: u64, received: u64| {
+        let mut depth = create_depth(id, &[(price, "1.000")]);
+        depth.ts_event = event.into();
+        depth.ts_init = received.into();
+        Data::BookDepth(Box::new(depth))
+    };
+    data_engine.process_data(depth("999.00", 1, 1));
+    let order = OrderTestBuilder::new(OrderType::StopMarket)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .trigger_type(TriggerType::BidAsk)
+        .trigger_price(Price::from("1000.00"))
+        .quantity(Quantity::from("1.000"))
+        .client_order_id("RESUME-STOP".into())
+        .build();
+    let order = send_through_engine(&harness, trader_id, order);
+    harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Accepted);
+    data_engine.process_data(status(2, false));
+    data_engine.process_data(depth("1001.00", 3, 3));
+    harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Accepted);
+    data_engine.process_data(status(5, true));
+    data_engine.process_data(depth("1001.00", 4, 6));
+    harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Accepted);
+    data_engine.process_data(depth("1001.00", 7, 7));
+    harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Filled);
 }
 
 #[rstest]

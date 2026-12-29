@@ -12126,6 +12126,7 @@ def test_equity_order_entry_permissions_change_during_trading(
                 == {
                     1000: (True, False),
                     2000: (False, True),
+                    2400: (True, True),
                     3000: (True, True),
                 }[quote.ts_event]
             )
@@ -12187,6 +12188,9 @@ def test_equity_order_entry_permissions_change_during_trading(
         else:
             engine.add_strategy(EntryProbe(StrategyConfig()))
         engine.add_data(_order_entry_updates(equity.id, evict))
+        # A price from the restricted interval arrives after entry resumes.
+        late = [(2400, 2700)] if mode in ("stop", "emulated") else []
+        times = [(1000, 1000), (2000, 2000), *late, (3000, 3000)]
         first_ask = {"resting": "100.01", "stop": "99.99", "emulated": "99.99"}.get(mode, "100.00")
         engine.add_data(
             [
@@ -12197,9 +12201,9 @@ def test_equity_order_entry_permissions_change_during_trading(
                     Quantity.from_int(100),
                     Quantity.from_int(100),
                     ts,
-                    ts,
+                    received,
                 )
-                for ts in (1000, 2000, 3000)
+                for ts, received in times
             ],
         )
         engine.run()

@@ -1478,8 +1478,12 @@ impl OrderMatchingEngine {
 
     /// Processes a mark price update for order triggering without changing executable liquidity.
     ///
-    /// The latest mark remains valid until replaced or the engine is reset.
+    /// After an explicit L1 or L2 reopening, stop triggers require a fresh mark.
     pub fn process_mark_price(&mut self, mark: &MarkPriceUpdate) {
+        if self.precedes_book_reopen(mark.ts_event, mark.ts_init) {
+            return;
+        }
+
         self.core.mark = Some(mark.value);
         self.trailing_reopen_prices
             .mark
@@ -2118,7 +2122,8 @@ impl OrderMatchingEngine {
             return;
         }
         self.trading_status_gap.observe(status);
-        self.order_entry = status.updated_order_entry_permissions(self.order_entry);
+        let previous = self.order_entry;
+        self.order_entry = status.updated_order_entry_permissions(previous);
         let action = ContinuousTradingSession::action(status);
         let was_open = self.market_status == MarketStatus::Open;
         self.process_status(action);
@@ -2127,14 +2132,26 @@ impl OrderMatchingEngine {
         // L3 order identities and action-only feeds retain their continuity
         // rules. Keep working orders and their queue tracking intact.
         if matches!(self.book_type, BookType::L1_MBP | BookType::L2_MBP)
-            && !was_open
             && self.market_status == MarketStatus::Open
             && action == MarketStatusAction::Trading
             && status.is_trading == Some(true)
         {
-            self.clear_market_prices();
-            self.last_trade_size = None;
-            self.last_bar_trade = None;
+            if !was_open {
+                self.clear_market_prices();
+                self.last_trade_size = None;
+                self.last_bar_trade = None;
+            } else if previous
+                .zip(self.order_entry)
+                .is_some_and(|(old, new)| (!old.limit && new.limit) || (!old.market && new.market))
+            {
+                // A permission change retains resting liquidity. Prices seen while
+                // entry was restricted cannot activate a newly eligible stop.
+                self.record_trailing_reopen_prices();
+                self.pending_l2_snapshot = None;
+            } else {
+                return;
+            }
+
             self.book_reopen = Some((status.ts_event, status.ts_init));
         }
     }
@@ -2167,7 +2184,7 @@ impl OrderMatchingEngine {
 
     fn precedes_book_reopen(&self, event: UnixNanos, received: UnixNanos) -> bool {
         self.book_reopen
-            .is_some_and(|(opened, known)| event < opened || received < known)
+            .is_some_and(|(opened, known)| event < opened || received < known || event > received)
     }
 
     /// Processes a market status action to update the market state.
@@ -3890,16 +3907,48 @@ impl OrderMatchingEngine {
         self.fill_market_order_with_acknowledgement(order.client_order_id(), acknowledgement)
     }
 
+    // Use the same price source as the matching core. A new quote cannot
+    // refresh the last trade or mark, even if it causes another iteration.
+    fn trigger_price_is_current(&self, order: &OrderAny) -> bool {
+        if self.book_reopen.is_none() {
+            return true;
+        }
+
+        let (bid, ask, last, mark) = self.trailing_market_prices(order.order_side());
+        match order.trigger_type().unwrap_or(TriggerType::Default) {
+            TriggerType::MarkPrice => mark.is_some(),
+            TriggerType::LastPrice => last.is_some(),
+            TriggerType::LastOrBidAsk if self.core.last.is_some() => last.is_some(),
+            _ => match order.order_side() {
+                OrderSide::Buy => ask.is_some(),
+                OrderSide::Sell => bid.is_some(),
+            },
+        }
+    }
+
+    fn trigger_in_market(&self, order: &OrderAny, price: Price) -> bool {
+        if !self.trigger_price_is_current(order) {
+            return false;
+        }
+        let side = order.order_side();
+        let trigger = order.trigger_type().unwrap_or(TriggerType::Default);
+
+        match order.order_type() {
+            OrderType::MarketIfTouched | OrderType::LimitIfTouched => self
+                .core
+                .is_touch_triggered_with_trigger_type(side, price, trigger),
+            _ => self
+                .core
+                .is_stop_matched_with_trigger_type(side, price, trigger),
+        }
+    }
+
     fn process_stop_market_order(&mut self, order: &mut OrderAny) {
         let stop_px = order
             .trigger_price()
             .expect("Stop order must have a trigger price");
 
-        if self.core.is_stop_matched_with_trigger_type(
-            order.order_side(),
-            stop_px,
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        if self.trigger_in_market(order, stop_px) {
             if self.config.reject_stop_orders {
                 self.generate_order_rejected(order, self.in_market_rejection(order, "stop"));
                 return;
@@ -3918,11 +3967,7 @@ impl OrderMatchingEngine {
             .trigger_price()
             .expect("Stop order must have a trigger price");
 
-        if self.core.is_stop_matched_with_trigger_type(
-            order.order_side(),
-            stop_px,
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        if self.trigger_in_market(order, stop_px) {
             if self.config.reject_stop_orders {
                 self.generate_order_rejected(order, self.in_market_rejection(order, "stop"));
                 return;
@@ -3936,11 +3981,7 @@ impl OrderMatchingEngine {
     }
 
     fn process_market_if_touched_order(&mut self, order: &mut OrderAny) {
-        if self.core.is_touch_triggered_with_trigger_type(
-            order.order_side(),
-            order.trigger_price().unwrap(),
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        if self.trigger_in_market(order, order.trigger_price().unwrap()) {
             if self.config.reject_stop_orders {
                 self.generate_order_rejected(order, self.in_market_rejection(order, "trigger"));
                 return;
@@ -3955,11 +3996,7 @@ impl OrderMatchingEngine {
     }
 
     fn process_limit_if_touched_order(&mut self, order: &mut OrderAny) {
-        if self.core.is_touch_triggered_with_trigger_type(
-            order.order_side(),
-            order.trigger_price().unwrap(),
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        if self.trigger_in_market(order, order.trigger_price().unwrap()) {
             if self.config.reject_stop_orders {
                 self.generate_order_rejected(order, self.in_market_rejection(order, "trigger"));
                 return;
@@ -4056,14 +4093,18 @@ impl OrderMatchingEngine {
     /// Returns whether a trailing stop activates at the current market: its activation price is
     /// touched, or it has none and a market price to activate at is available.
     fn trailing_stop_activates_now(&self, order: &OrderAny) -> bool {
-        Self::trailing_stop_activation_price(
-            order,
-            self.core.bid,
-            self.core.ask,
-            self.core.last,
-            self.core.mark,
-        )
-        .is_some()
+        if !self.trigger_price_is_current(order) {
+            return false;
+        }
+
+        // Action-only feeds retain their submission policy. After an explicit
+        // reopening, even a last-trade trigger can require a fresh activation quote.
+        let (bid, ask, last, mark) = if self.book_reopen.is_some() {
+            self.trailing_market_prices(order.order_side())
+        } else {
+            (self.core.bid, self.core.ask, self.core.last, self.core.mark)
+        };
+        Self::trailing_stop_activation_price(order, bid, ask, last, mark).is_some()
     }
 
     /// Iterate the matching engine by processing the bid and ask order sides
@@ -6817,11 +6858,7 @@ impl OrderMatchingEngine {
         trigger_price: Price,
         causation_id: Option<UUID4>,
     ) -> ModifyOutcome {
-        if self.core.is_stop_matched_with_trigger_type(
-            order.order_side(),
-            trigger_price,
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        if self.trigger_in_market(order, trigger_price) {
             return self.reject_trigger_update(order, "stop", trigger_price, causation_id);
         }
 
@@ -6848,11 +6885,7 @@ impl OrderMatchingEngine {
             if self.core.is_limit_matched(order.order_side(), price) {
                 return self.update_limit_order(order, quantity, price, causation_id);
             }
-        } else if self.core.is_stop_matched_with_trigger_type(
-            order.order_side(),
-            trigger_price,
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        } else if self.trigger_in_market(order, trigger_price) {
             return self.reject_trigger_update(order, "stop", trigger_price, causation_id);
         }
 
@@ -6874,11 +6907,7 @@ impl OrderMatchingEngine {
         trigger_price: Price,
         causation_id: Option<UUID4>,
     ) -> ModifyOutcome {
-        if self.core.is_touch_triggered_with_trigger_type(
-            order.order_side(),
-            trigger_price,
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        if self.trigger_in_market(order, trigger_price) {
             return self.reject_trigger_update(order, "trigger", trigger_price, causation_id);
         }
 
@@ -6905,11 +6934,7 @@ impl OrderMatchingEngine {
             if self.core.is_limit_matched(order.order_side(), price) {
                 return self.update_limit_order(order, quantity, price, causation_id);
             }
-        } else if self.core.is_touch_triggered_with_trigger_type(
-            order.order_side(),
-            trigger_price,
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        } else if self.trigger_in_market(order, trigger_price) {
             return self.reject_trigger_update(order, "trigger", trigger_price, causation_id);
         }
 
@@ -7436,9 +7461,10 @@ impl OrderMatchingEngine {
         // A working stop may have been accepted in an earlier phase.
         // Already triggered limit orders retain their place in the book.
         if order.is_triggered() != Some(true)
-            && self
-                .order_entry
-                .is_some_and(|flags| !flags.allows(order.order_type()))
+            && (!self.trigger_price_is_current(&order)
+                || self
+                    .order_entry
+                    .is_some_and(|flags| !flags.allows(order.order_type())))
         {
             return;
         }

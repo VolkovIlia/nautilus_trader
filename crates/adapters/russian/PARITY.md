@@ -4611,6 +4611,14 @@ in Rust. The existing Parquet field preserves the flags and leaves the
 source status in `reason`. These permissions do not simulate auction price
 formation or allocation.
 
+During L1 and L2 replay, a change from prohibited to permitted entry
+during continuous trading retains the book and resting orders. Stops
+and touched orders require a fresh price after the change. The simulator
+checks the observation and receipt times against the corresponding
+status timestamps. A delayed quote from the restricted interval cannot
+trigger an order or cause an immediate rejection of a newly submitted
+stop. A last-trade or mark trigger must wait for its own price channel.
+
 For MOEX and TBANK_DFA, an explicit `STATUS_UNAVAILABLE` or unrecognized
 `SECURITY_TRADING_STATUS_*` with no action or permission opens a status gap.
 Rust and Python strategies can inspect `cache.has_trading_status_gap(instrument_id)`.
