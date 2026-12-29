@@ -1830,7 +1830,10 @@ pub(crate) fn unencumbered_cash_balance(
 #[derive(Clone, Copy)]
 enum HistoryScope<'a> {
     Delivery,
-    Spot(Option<&'a [BrokerReportTask]>),
+    Spot {
+        tasks: Option<&'a [BrokerReportTask]>,
+        legacy: Option<&'a history_recovery::ReconciledSpotHistory>,
+    },
 }
 
 pub(crate) struct QuietHistory {
@@ -2034,7 +2037,7 @@ impl TBankClient {
             "invalid account history budget"
         );
 
-        if let HistoryScope::Spot(tasks) = scope {
+        if let HistoryScope::Spot { tasks, .. } = scope {
             if let Some(tasks) = tasks {
                 validate_tasks(self.environment(), account, tasks)?;
             }
@@ -2042,9 +2045,9 @@ impl TBankClient {
         }
         tokio::time::timeout(std::time::Duration::from_nanos(max_age_ns), async {
             let reports = match scope {
-                HistoryScope::Spot(Some(tasks)) => {
-                    Some(self.execution_reports(account, tasks).await?)
-                }
+                HistoryScope::Spot {
+                    tasks: Some(tasks), ..
+                } => Some(self.execution_reports(account, tasks).await?),
                 _ => None,
             };
             let quotes = reports.as_ref().map(ExecutionReports::quotes);
@@ -2062,12 +2065,12 @@ impl TBankClient {
             }
             self.require_quiet_account(account).await?;
             let before = self.account_observation(account, &verified).await?;
-            let left = if matches!(scope, HistoryScope::Spot(_)) {
+            let left = if matches!(scope, HistoryScope::Spot { .. }) {
                 Some(self.account_withdrawal(account).await?)
             } else {
                 None
             };
-            let replay = |at, rows| {
+            let replay = |at, rows: Vec<Value>| {
                 if matches!(scope, HistoryScope::Delivery) {
                     return history_recovery::replay_delivery(
                         id,
@@ -2081,6 +2084,14 @@ impl TBankClient {
                 }
 
                 if let Some(quotes) = quotes {
+                    if let HistoryScope::Spot {
+                        legacy: Some(opening),
+                        ..
+                    } = scope
+                    {
+                        opening
+                            .verify_legacy_spot_cut(account, opened, &rows, &verified, quotes)?;
+                    }
                     return history_recovery::replay_reported_production(
                         opened, at, rows, &before, &verified, quotes,
                     );
@@ -2100,6 +2111,20 @@ impl TBankClient {
                 .map(|item| (item.manifest.mapping.instrument, item))
                 .collect();
 
+            let mut retained = HashMap::new();
+
+            if let HistoryScope::Spot {
+                legacy: Some(opening),
+                ..
+            } = scope
+            {
+                opening.validate_opening_orders()?;
+
+                for execution in &opening.executions {
+                    retained.insert(&execution.operation_id, execution);
+                }
+            }
+
             for execution in &mut history.executions {
                 let item = by_id
                     .get(&execution.instrument_id)
@@ -2112,14 +2137,28 @@ impl TBankClient {
                 } else {
                     history_recovery::verify_order(execution, item, raw.clone(), production, false)?
                 };
+
+                if let Some(saved) = retained.remove(&execution.operation_id) {
+                    let confirmed = history_recovery::verify_reported_order(
+                        saved,
+                        item,
+                        raw.clone(),
+                        quotes.context("missing legacy broker reports")?,
+                    )?;
+                    anyhow::ensure!(
+                        confirmed == order,
+                        "legacy order stages disagree with reported operation"
+                    );
+                }
                 execution.confirm_opening_with_quotes(&order, item, &raw, quotes)?;
                 history.orders.insert(execution.operation_id.clone(), order);
             }
+            anyhow::ensure!(retained.is_empty(), "missing legacy broker order");
             let end = now();
             let rows =
                 reconciliation::account_operations(self, account, opened, end, max_pages).await?;
             history.verify_replay(&replay(end, rows)?)?;
-            let (after, withdrawal) = if matches!(scope, HistoryScope::Spot(_)) {
+            let (after, withdrawal) = if matches!(scope, HistoryScope::Spot { .. }) {
                 let after = self.account_observation(account, &verified).await?;
                 (after, self.account_withdrawal(account).await?)
             } else {

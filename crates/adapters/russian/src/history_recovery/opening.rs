@@ -24,6 +24,33 @@ struct ConfirmedOrder {
 }
 
 impl ReconciledSpotHistory {
+    pub(crate) fn verify_legacy_order_identities(&self, current: &Self) -> anyhow::Result<()> {
+        let mut changed = 0;
+
+        for (operation, saved) in &self.orders {
+            let fresh = current
+                .orders
+                .get(operation)
+                .context("missing legacy broker order")?;
+            anyhow::ensure!(
+                fresh.venue_order_id == saved.venue_order_id
+                    && fresh.order_type == saved.order_type
+                    && fresh.placed_at == saved.placed_at,
+                "legacy exchange order identity, type or placement changed"
+            );
+
+            if fresh.request_id != saved.request_id {
+                changed += 1;
+            }
+        }
+        anyhow::ensure!(
+            changed == 0,
+            "broker request IDs changed for {changed} of {} legacy orders",
+            self.orders.len()
+        );
+        Ok(())
+    }
+
     // Restore only terms that the broker previously confirmed for this
     // exact order. The current cash, trades and quantities stay authoritative.
     // Consume the fresh cut so a conflict cannot expose a partial merge.

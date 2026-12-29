@@ -384,6 +384,50 @@ pub(crate) fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::S
 }
 
 impl ReconciledSpotHistory {
+    // Reconstruct the original cut from each independent full broker read.
+    // Only the read-only reported snapshot may use this evidence. Never
+    // promote it to a new journal baseline or relax live income checks.
+    pub(crate) fn verify_legacy_spot_cut(
+        &self,
+        account: &str,
+        opened_at: UnixNanos,
+        operations: &[Value],
+        instruments: &[VerifiedInstrument],
+        quotes: ReportedBondQuotes<'_>,
+    ) -> anyhow::Result<()> {
+        let mut prior = spot_ledger(
+            account,
+            opened_at,
+            self.as_of,
+            operations_through(operations, self.as_of)?,
+            instruments,
+            ReplayScope::Reported(quotes),
+        )?;
+        // Compare a temporary projection only. The caller verifies the
+        // original timestamps against the independently fetched order stages.
+        for (saved, observed) in self.executions.iter().zip(&mut prior.executions) {
+            for (original, trade) in saved.trades.iter().zip(&mut observed.trades) {
+                anyhow::ensure!(
+                    crate::orders::operation_trade_time_matches(trade.at, original.at, true),
+                    "legacy trade time disagrees with reported operation"
+                );
+                trade.at = original.at;
+            }
+        }
+        anyhow::ensure!(
+            self.income().len() == 0
+                && self.account == prior.account
+                && self.opened_at == prior.opened_at
+                && self.cash_nanos == prior.cash_nanos
+                && self.positions == prior.positions
+                && self.same_executions(&prior)
+                && prior.bond_coupons.is_empty()
+                && prior.contract_postings.is_none(),
+            "reported history does not reproduce the legacy spot opening"
+        );
+        prior.verify_opening_income()
+    }
+
     pub(crate) fn verify_opening_income(&self) -> anyhow::Result<()> {
         let income = IncomeCut {
             at: self.opened_at,
@@ -1683,6 +1727,29 @@ pub(crate) fn cash_opening(
     cash_opening_with_quotes(opened_at, cut, operations, inventory, instruments, None)
 }
 
+fn operations_through(operations: &[Value], through: UnixNanos) -> anyhow::Result<Vec<Value>> {
+    let mut prefix = Vec::new();
+
+    for raw in operations {
+        let operation = Operation::deserialize(raw)?;
+        let prior = try_datetime_to_unix_nanos(operation.date)? <= through;
+
+        if let Some(rows) = operation.trades_info {
+            for trade in rows.trades {
+                anyhow::ensure!(
+                    (try_datetime_to_unix_nanos(trade.date)? <= through) == prior,
+                    "historical trade and operation straddle the history cutoff"
+                );
+            }
+        }
+
+        if prior {
+            prefix.push(raw.clone());
+        }
+    }
+    Ok(prefix)
+}
+
 pub(crate) fn cash_opening_with_quotes(
     opened_at: UnixNanos,
     cut: UnixNanos,
@@ -1709,29 +1776,12 @@ pub(crate) fn cash_opening_with_quotes(
             "cash history observation crosses Moscow midnight"
         );
     }
-    let mut prefix = Vec::new();
-
-    for raw in operations {
-        let operation = Operation::deserialize(raw)?;
-        let prior = try_datetime_to_unix_nanos(operation.date)? < midnight;
-
-        if let Some(rows) = operation.trades_info {
-            for trade in rows.trades {
-                anyhow::ensure!(
-                    (try_datetime_to_unix_nanos(trade.date)? < midnight) == prior,
-                    "historical trade and operation straddle Moscow midnight"
-                );
-            }
-        }
-
-        if prior {
-            prefix.push(raw.clone());
-        }
-    }
+    let through = UnixNanos::from(midnight.as_u64() - 1);
+    let prefix = operations_through(operations, through)?;
     let opening = spot_ledger(
         &inventory.account,
         opened_at,
-        (midnight.as_u64() - 1).into(),
+        through,
         prefix,
         instruments,
         quotes.map_or(ReplayScope::Production, ReplayScope::Reported),

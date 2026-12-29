@@ -78,7 +78,10 @@ impl TBankClient {
                 universe,
                 max_age_ns,
                 max_pages,
-                HistoryScope::Spot(tasks),
+                HistoryScope::Spot {
+                    tasks,
+                    legacy: None,
+                },
             )
             .await?;
         let definitions = universe.delivery_instruments(&cut.instruments)?;
@@ -203,17 +206,20 @@ impl TBankClient {
                 "unresolved spot recovery journal orders"
             );
         }
+        let legacy = tasks.and_then(|_| journal?.legacy_spot_opening());
         let mut cut = self
             .quiet_history(
                 account,
                 universe,
                 max_age_ns,
                 max_pages,
-                HistoryScope::Spot(tasks),
+                HistoryScope::Spot { tasks, legacy },
             )
             .await?;
 
-        if let Some(journal) = journal {
+        // The legacy cut has no saved terms to merge. Its original trades
+        // and orders were checked against both operations and order stages.
+        if let Some(journal) = journal.filter(|_| legacy.is_none()) {
             journal.verify_spot_income(&cut.history)?;
 
             if let Some(baseline) = journal.rest_spot_baseline() {
@@ -415,6 +421,11 @@ impl QuietHistory {
             };
             orders.record(order.venue_order_id, evidence);
         }
+        // Check the entire retained scope, including local settlements, before
+        // diagnosing external identity changes. Never publish a partial join.
+        if let Some(opening) = journal.and_then(OrderJournal::legacy_spot_opening) {
+            opening.verify_legacy_order_identities(history)?;
+        }
         orders.sort();
         let mut status = ExecutionMassStatus::new(client, account, venue, self.started_at, None);
         status.set_report_window(Some(history.opened_at), orders.is_complete());
@@ -586,8 +597,21 @@ mod tests {
         let mut changed = missing.clone();
         changed.executions[0].commission_nanos += 1;
         assert!(changed.with_retained_spot_terms(&prior).is_err());
+        prior.verify_legacy_order_identities(&missing).unwrap();
+        let mut shifted = missing.clone();
+        shifted.orders.get_mut("buy").unwrap().placed_at = end;
+        assert!(prior.verify_legacy_order_identities(&shifted).is_err());
+        shifted.orders.clear();
+        assert!(prior.verify_legacy_order_identities(&shifted).is_err());
         let mut changed = missing.clone();
         changed.orders.get_mut("buy").unwrap().request_id = "another".into();
+        assert_eq!(
+            prior
+                .verify_legacy_order_identities(&changed)
+                .unwrap_err()
+                .to_string(),
+            "broker request IDs changed for 1 of 1 legacy orders",
+        );
         assert!(changed.with_retained_spot_terms(&prior).is_err());
         let mut changed = missing.clone();
         changed.account = "other".into();

@@ -2009,6 +2009,19 @@ impl OrderJournal {
         self.rest_spot_baseline.as_deref()
     }
 
+    // Early production journals retained the opening balance and trades but
+    // no posting identities. Never replace a subsequently confirmed income cut.
+    pub(crate) fn legacy_spot_opening(&self) -> Option<&ReconciledSpotHistory> {
+        let baseline = self.rest_spot_baseline()?;
+        (self.production_instrument.is_some()
+            && self.retained_coupons.is_none()
+            && baseline.income().len() == 0
+            && baseline.contract_postings.is_none()
+            && !baseline.executions.is_empty()
+            && baseline.executions.iter().all(|row| row.opening.is_none()))
+        .then_some(baseline)
+    }
+
     pub(crate) fn preserve_opening_time(&self, facts: &mut [ExecutionFillFact]) {
         if let Some(at) = self.opening_observed_at {
             for fact in facts {

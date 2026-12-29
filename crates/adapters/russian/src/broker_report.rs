@@ -1759,6 +1759,90 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn legacy_snapshot_requires_exact_cash_inventory_and_trades_at_original_cut() {
+        use crate::history_recovery::{replay_production, tests::spot_fixture};
+
+        let (start, end, issue, mut inventory, mut rows) = spot_fixture();
+        let instruments = [issue];
+        inventory.money[0].amount_nanos += 1_000_000_000;
+        rows.push(json!({
+            "id":"credit","brokerAccountId":"account","date":"2026-01-03T00:00:00Z",
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_DIVIDEND",
+            "positionUid":"position","ticker":"SBER","classCode":"TQBR",
+            "payment":{"currency":"rub","units":"1"}
+        }));
+        let original = replay_production(
+            "account",
+            start,
+            end,
+            rows.clone(),
+            &inventory,
+            &instruments,
+        )
+        .unwrap();
+        let mut legacy = original.clone();
+        legacy.transfers = None;
+        legacy.dividends.clear();
+        legacy.executions[0].opening = None;
+        let reports = ReportRows::new();
+        let check = |opening: &ReconciledSpotHistory, operations: &[Value]| {
+            opening.verify_legacy_spot_cut(
+                "account",
+                start,
+                operations,
+                &instruments,
+                ReportedBondQuotes(&reports),
+            )
+        };
+        rows.push(json!({
+            "id":"later","brokerAccountId":"account","date":"2026-01-03T00:00:00.000000001Z",
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_INPUT",
+            "payment":{"currency":"rub","units":"2"}
+        }));
+        check(&legacy, &rows).unwrap();
+        let mut precise = legacy.clone();
+        let at = precise.executions[0].trades[0].at.as_u64();
+        precise.executions[0].trades[0].at = (at + 216_000).into();
+        check(&precise, &rows).unwrap();
+        let mut state = json!({
+            "orderId":"buy", "orderRequestId":"request", "orderType":"ORDER_TYPE_LIMIT",
+            "instrumentUid":"share", "direction":"ORDER_DIRECTION_BUY",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL", "lotsExecuted":"1",
+            "lotsRequested":"1", "orderDate":"2026-01-02T10:00:00Z",
+            "executedOrderPrice":{"currency":"rub","units":"100"},
+            "executedCommission":{"currency":"rub","units":"3"},
+            "stages":[{"tradeId":"trade","executionTime":"2026-01-02T10:00:00.000216Z",
+                       "quantity":"1","price":{"currency":"rub","units":"10"}}]
+        });
+        let confirm = |raw| {
+            crate::history_recovery::verify_reported_order(
+                &precise.executions[0],
+                &instruments[0],
+                raw,
+                ReportedBondQuotes(&reports),
+            )
+        };
+        confirm(state.clone()).unwrap();
+        state["stages"][0]["executionTime"] = json!("2026-01-02T10:00:00.000216001Z");
+        assert!(confirm(state).is_err());
+        precise.executions[0].trades[0].at = (at + 1_000_000).into();
+        assert!(check(&precise, &rows).is_err());
+        assert!(check(&original, &rows).is_err());
+        assert!(check(&legacy, &rows[..3]).is_err());
+        let mut altered = legacy.clone();
+        altered.cash_nanos += 1;
+        assert!(check(&altered, &rows).is_err());
+        let mut altered = legacy.clone();
+        altered.positions.clear();
+        assert!(check(&altered, &rows).is_err());
+        let mut altered = rows.clone();
+        altered[1]["tradesInfo"]["trades"][0]["num"] = json!("changed");
+        assert!(check(&legacy, &altered).is_err());
+        rows[1]["tradesInfo"]["trades"][0]["date"] = json!("2026-01-03T00:00:01Z");
+        assert!(check(&legacy, &rows).is_err());
+    }
+
+    #[rstest::rstest]
     fn reported_snapshot_uses_broker_fees_for_fills_and_native_positions() {
         use nautilus_model::{
             identifiers::{Symbol, TraderId},

@@ -259,6 +259,24 @@ even if the total commission on the order agrees. Preserve both records
 for investigation. Conflicting terms or unconfirmed submissions also
 prevent recovery. Terms missing from both sources remain incomplete.
 
+Early production journals can contain a reconciled opening balance and trades
+without the original dividend, tax or transfer IDs. For these journals, pass
+both `journal` and `broker_report_tasks`. The client replays operations through
+the original observation time on both broker reads. Each replay must reproduce
+the account opening date, RUB balance, holdings and individual executions.
+When operations truncate timestamps to milliseconds, the order stages
+must still confirm the original finer timestamps. The snapshot keeps the
+operation timestamps. An operation spanning the cutoff or a previously
+unrecorded opening coupon blocks recovery. Previously confirmed income remains
+subject to the normal identity checks. If the broker returns different
+request IDs for older orders, the snapshot fails with a count of the
+conflicts. Matching venue IDs and cash amounts cannot establish that the
+client request identities are interchangeable.
+
+This comparison establishes consistency with the old balance. The journal
+cannot independently confirm the identities of postings it never recorded.
+The read leaves the journal unchanged and does not change live startup checks.
+
 The positions retain closed cycles for `position.replay_closed_cycles()`.
 This read does not install state into a running node, change strategy
 ownership or permit trading. Keep the node's journal and normal startup
