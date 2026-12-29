@@ -3473,6 +3473,16 @@ order flags determine `exchange_permission`. A `missing_lot_limit` means
 the broker omitted the side. A `zero_lot_limit` means no lots were
 available in that bucket.
 
+For bonds, `contract_lifetime` requires a dated issue with placement at
+or before the first account request and maturity strictly after the last
+account response. A missing or unverified window also fails this check.
+`bond_terms` indicates that the cash route could not verify the RUB nominal,
+clean percentage quotation or nonnegative accrued interest. Production
+also requires one security per lot, fixed coupons and an unchanged,
+explicitly non-indexed, non-amortizing principal. These checks use the
+same listing rules as `check_cash_order`. They preserve the original
+capacity and exchange flags even when several constraints apply.
+
 An empty array does not authorize submission. Check the execution policy,
 strategy risk, current holdings, price and funding at dispatch. In
 particular, reported margin capacity cannot authorize a short sale.

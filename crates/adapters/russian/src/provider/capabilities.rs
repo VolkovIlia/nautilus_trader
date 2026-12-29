@@ -43,6 +43,8 @@ pub enum OrderConstraint {
     InstrumentApi,
     Direction,
     ContractLifetime,
+    /// The listing cannot establish the nominal or accrued interest for this cash route.
+    BondTerms,
     OrderFamily,
     SubmissionDay,
     ExchangePermission,
@@ -115,7 +117,7 @@ fn order_checks(
     item: &VerifiedInstrument,
     status: &TradingStatus,
     full_access: bool,
-    within_lifetime: Option<bool>,
+    contract_constraints: &[OrderConstraint],
     received_at: UnixNanos,
     own_funds: LotLimits,
     margin: LotLimits,
@@ -138,9 +140,7 @@ fn order_checks(
             common.push(OrderConstraint::InstrumentApi);
         }
 
-        if within_lifetime == Some(false) {
-            common.push(OrderConstraint::ContractLifetime);
-        }
+        common.extend_from_slice(contract_constraints);
 
         if instruction.check_family(item.manifest.family).is_err() {
             common.push(OrderConstraint::OrderFamily);
@@ -283,11 +283,25 @@ impl Observation {
             ),
             _ => None,
         };
+        let mut contract_constraints = Vec::new();
+        if within_derivative_lifetime == Some(false) {
+            contract_constraints.push(OrderConstraint::ContractLifetime);
+        }
+
+        if manifest.family == InstrumentFamily::Bond {
+            if item.require_bond_window(started_at, received_at).is_err() {
+                contract_constraints.push(OrderConstraint::ContractLifetime);
+            }
+
+            if item.cash_bond_order_nominal(terms, environment).is_err() {
+                contract_constraints.push(OrderConstraint::BondTerms);
+            }
+        }
         let order_checks = order_checks(
             &item,
             &self.status,
             self.first.full_access,
-            within_derivative_lifetime,
+            &contract_constraints,
             received_at,
             own_funds,
             margin,
@@ -777,6 +791,82 @@ mod tests {
         )
     }
 
+    fn bond_listing(placement: u64, maturity: u64, indexed: bool) -> Value {
+        let mut row = listing();
+        row.as_object_mut().unwrap().remove("shareType");
+        row["bondType"] = json!("BOND_TYPE_UNSPECIFIED");
+        row["nominal"] = json!({"currency":"rub","units":"1000"});
+        row["initialNominal"] = row["nominal"].clone();
+        row["aciValue"] = json!({"currency":"rub","units":"1"});
+        row["lot"] = json!(1);
+        row["perpetualFlag"] = json!(false);
+        row["floatingCouponFlag"] = json!(false);
+        row["amortizationFlag"] = json!(false);
+        row["indexedNominalFlag"] = json!(indexed);
+        row["placementDate"] = json!(format!("1970-01-01T00:00:00.{placement:09}Z"));
+        row["maturityDate"] = json!(format!("1970-01-01T00:00:00.{maturity:09}Z"));
+        row
+    }
+
+    #[rstest::rstest]
+    #[case::missing_amount(Value::Null)]
+    #[case::negative(json!({"currency":"rub","units":"-1"}))]
+    #[case::wrong_currency(json!({"currency":"usd","units":"1"}))]
+    fn bond_capabilities_preserve_lots_with_unusable_accrual(
+        #[case] accrual: Value,
+        #[values(Environment::Production, Environment::Sandbox)] environment: Environment,
+    ) {
+        let mut row = bond_listing(1, 9, false);
+        row["aciValue"] = accrual;
+        let (catalog, observation) = observed(InstrumentFamily::Bond, &row);
+        let report = observation.report(&catalog, environment, 6).unwrap();
+        assert_eq!(report.order_checks.len(), 16);
+        for check in report.order_checks {
+            assert!(check.constraints.contains(&OrderConstraint::BondTerms));
+            assert!(
+                !check
+                    .constraints
+                    .contains(&OrderConstraint::ContractLifetime)
+            );
+
+            if check.side == OrderSide::Sell && check.funding == OrderFunding::Margin {
+                assert_eq!(check.reported_lots, Some(3));
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::placed_at_start(2, 9, false, false)]
+    #[case::placed_during_read(3, 9, false, true)]
+    #[case::matured_at_receipt(1, 8, false, true)]
+    #[case::indexed(1, 9, true, false)]
+    #[case::both(1, 8, true, true)]
+    fn bond_capabilities_check_the_full_window_and_route_terms(
+        #[case] placement: u64,
+        #[case] maturity: u64,
+        #[case] indexed: bool,
+        #[case] outside: bool,
+        #[values(Environment::Production, Environment::Sandbox)] environment: Environment,
+    ) {
+        let row = bond_listing(placement, maturity, indexed);
+        let (catalog, observation) = observed(InstrumentFamily::Bond, &row);
+        let report = observation.report(&catalog, environment, 6).unwrap();
+        assert!(report.exchange_limit_orders);
+        assert_eq!(report.margin.buy, Some(7));
+        assert_eq!(report.order_checks.len(), 16);
+        let value = serde_json::to_value(report).unwrap();
+        assert!(value.get("within_derivative_lifetime").is_none());
+
+        for check in value["order_checks"].as_array().unwrap() {
+            let constraints = check["constraints"].as_array().unwrap();
+            assert_eq!(constraints.contains(&json!("contract_lifetime")), outside);
+            assert_eq!(
+                constraints.contains(&json!("bond_terms")),
+                indexed && environment == Environment::Production
+            );
+        }
+    }
+
     #[rstest::rstest]
     fn derivative_capabilities_separate_lifetime_from_exchange_and_api_flags() {
         let mut row = listing();
@@ -906,7 +996,7 @@ mod tests {
             &observation.reference,
             &observation.status,
             true,
-            None,
+            &[],
             saturday,
             limits,
             limits,

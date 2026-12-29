@@ -9,7 +9,7 @@ use nautilus_model::{
 use serde::Serialize;
 
 use super::*;
-use crate::{orders::PreparedOrder, production_risk::ProductionAdmissionRisk};
+use crate::{orders::PreparedOrder, production_risk::ProductionAdmissionRisk, tbank::Environment};
 
 /// Configured limits for direct, fully funded production limit orders.
 /// The account, session, holdings, daily loss and working orders are checked at dispatch.
@@ -203,16 +203,7 @@ impl TBankSandboxExecutionFactory {
             InstrumentFamily::Bond => {
                 item.require_bond_window(init.ts_init.min(init.ts_event), at)?;
                 order.class_unit_limit(terms)?;
-                let nominal = crate::live_instruments::money(
-                    &item.source["instrument"]["nominal"],
-                    Currency::RUB(),
-                )?;
-                anyhow::ensure!(
-                    matches!(terms.money.quotation, QuoteConvention::CleanPercent {
-                        nominal: expected, nominal_currency, nominal_fx: None
-                    } if nominal == expected && nominal_currency == Currency::RUB()),
-                    "inconsistent sandbox bond terms"
-                );
+                item.cash_bond_order_nominal(terms, Environment::Sandbox)?;
                 crate::class_execution::bond_economics(
                     item,
                     terms,
@@ -294,14 +285,7 @@ impl TBankProductionExecutionFactory {
         match item.manifest.family {
             InstrumentFamily::Bond => {
                 item.require_bond_window(init.ts_init.min(init.ts_event), at)?;
-                let expected = item.production_bond_order_nominal()?;
-                anyhow::ensure!(
-                    matches!(terms.money.quotation, QuoteConvention::CleanPercent {
-                        nominal, nominal_currency, nominal_fx: None
-                    } if nominal == expected && nominal_currency == Currency::RUB())
-                        && item.bond_accrued()? >= Decimal::ZERO,
-                    "inconsistent cash bond terms"
-                );
+                let expected = item.cash_bond_order_nominal(terms, Environment::Production)?;
                 order = order.with_production_bond_nominal(expected)?;
             }
             InstrumentFamily::Currency => order.bind_production_delivery(item, terms)?,

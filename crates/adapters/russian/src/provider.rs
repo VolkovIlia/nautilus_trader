@@ -637,6 +637,34 @@ impl VerifiedInstrument {
         Ok(nominal)
     }
 
+    // Price-independent requirements shared by the account report and the
+    // standalone cash limit check. Recovery can still use historical terms.
+    pub(crate) fn cash_bond_order_nominal(
+        &self,
+        terms: &DatedTerms,
+        environment: Environment,
+    ) -> anyhow::Result<Decimal> {
+        let rub = Currency::RUB();
+        let nominal = match environment {
+            Environment::Production => self.production_bond_order_nominal()?,
+            Environment::Sandbox => {
+                live_instruments::money(&self.source["instrument"]["nominal"], rub)?
+            }
+        };
+        anyhow::ensure!(
+            terms.money.currency == rub
+                && terms.money.quotation
+                    == (QuoteConvention::CleanPercent {
+                        nominal,
+                        nominal_currency: rub,
+                        nominal_fx: None,
+                    })
+                && self.bond_accrued()? >= Decimal::ZERO,
+            "inconsistent cash bond terms"
+        );
+        Ok(nominal)
+    }
+
     pub(crate) fn bond_accrued(&self) -> anyhow::Result<Decimal> {
         crate::live_instruments::money(&self.source["instrument"]["aciValue"], Currency::RUB())
     }
