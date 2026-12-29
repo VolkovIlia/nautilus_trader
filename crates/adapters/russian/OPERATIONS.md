@@ -61,10 +61,16 @@ halting because the risk engine also denies newly released emulated stops.
 See [trading state](../../../docs/concepts/execution/index.md#trading-state).
 
 Before allowing new orders, check the exact board, current API availability,
-own-funds lot limit and broker quote for the target account. For example, a
-one-lot SBMX limit of 15.991 RUB can return a principal of 15.99 RUB from
-`GetOrderPrice`. An exact principal mismatch blocks the preview. Keep the
-strategy's limit intact and investigate the estimate before retrying.
+own-funds lot limit and broker quote for the target account. For RUB shares
+and funds the client accepts either the exact principal or the full order
+principal rounded to kopecks, with half a kopeck rounded up. It verifies
+the broker's total against the reported principal and commission.
+
+For example, one SBMX unit at 15.994 RUB with a 0.05 RUB commission can
+produce a broker estimate of 16.04 RUB. The purchase budget reserves
+16.044 RUB. It uses the higher of the exact and quoted costs, including
+commission, for each purchase. The limit price stays unchanged. Settlement
+and reconciliation still require independent execution evidence.
 
 ## Upgrade
 
@@ -104,3 +110,26 @@ until a compatible migration or forward fix is verified.
 Restoring a pre-upgrade snapshot can lose order identities and executions that
 the broker has already accepted. Never roll back broker history by replacing
 current state with a stale backup or creating a fresh execution journal.
+
+## Broker estimate checks on 2026-12-29
+
+The Python 2.0.0 debug build for CPython 3.14 used the Rust adapter source
+tree `2d62ad9fca86b770e9014e1d73caa7d97163a833` under
+`crates/adapters/russian/src`. The inputs below identify read-only checks
+on TQBR. All prices and amounts are in RUB.
+
+| Environment | Symbol | Limit  | Lots tested on each side | One-lot principal | One-lot commission |
+| ----------- | ------ | ------ | ------------------------ | ----------------- | ------------------ |
+| Production  | SBMX   | 15.994 | 1, 2, 3, 7               | 15.99             | 0.05               |
+| Production  | VTBR   | 52.735 | 1, 2, 3, 7               | 52.74             | 0.16               |
+| Sandbox     | SBMX   | 15.994 | 1, 3                     | 15.994            | 0.007997           |
+| Sandbox     | VTBR   | 52.735 | 1, 3                     | 52.735            | 0.0263675          |
+
+All 16 production estimates matched separate
+[GetOrderPrice](https://developer.tbank.ru/invest/services/orders/methods)
+responses for lot count, principal, commission and net amount.
+The one-lot production buys used `preview_cash_order` with the account
+inventory and funding checks. The remaining production checks and all eight
+sandbox checks used `cash_order_price`. Fees depend on the account and
+environment. The checks did not submit orders or establish fill, settlement
+or restart behavior.

@@ -322,7 +322,7 @@ impl PurchaseCost {
             "invalid production purchase estimate"
         );
         let fee = crate::execution::money_nanos(estimate.commission)?;
-        let debit = crate::execution::money_nanos(estimate.estimated_cash_movement)?;
+        let debit = crate::execution::money_nanos(estimate.required_buy_cash(order)?)?;
         anyhow::ensure!(fee >= 0 && debit > fee, "invalid production purchase debit");
         Ok(Self {
             request: order.request_id(),

@@ -433,7 +433,7 @@ impl CashListBudget {
             budget.record_estimate(order, estimate)?;
 
             match order.side() {
-                OrderSide::Buy => budget.include(estimate.estimated_cash_movement, 0)?,
+                OrderSide::Buy => budget.include(estimate.required_buy_cash(order)?, 0)?,
                 // The individual sale preview already verifies net proceeds.
                 OrderSide::Sell if estimates.len() > 1 => budget.include(estimate.commission, 0)?,
                 OrderSide::Sell => {}
@@ -551,7 +551,7 @@ impl CashListBudget {
     ) -> anyhow::Result<()> {
         self.record_estimate(order, estimate)?;
         if proposed && order.side() == OrderSide::Buy {
-            self.include(estimate.estimated_cash_movement, 0)
+            self.include(estimate.required_buy_cash(order)?, 0)
         } else {
             self.include(estimate.commission, 0)
         }
@@ -2647,7 +2647,7 @@ impl SandboxOrderClient {
             }
 
             match order.side() {
-                OrderSide::Buy => budget.include(estimate.estimated_cash_movement, 0)?,
+                OrderSide::Buy => budget.include(estimate.required_buy_cash(&order)?, 0)?,
                 OrderSide::Sell => {
                     // A distinct sale is checked against its own holding in verify_inventory.
                     let units = if order.instrument() == first.instrument_id {
@@ -3414,7 +3414,7 @@ impl SandboxOrderClient {
                 .cash_order_estimate(order, crate::risk::OrderFunding::OwnFunds, order.lots())
                 .await?;
             anyhow::ensure!(
-                estimate.estimated_cash_movement <= available,
+                estimate.required_buy_cash(order)? <= available,
                 "purchase including commission exceeds own cash"
             );
             return Ok(Some(estimate));

@@ -23,7 +23,7 @@ use nautilus_model::{
     identifiers::{ClientOrderId, InstrumentId},
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -297,6 +297,28 @@ pub struct ProductionOrderPreview {
 }
 
 impl ProductionOrderPreview {
+    // A downward rounding in GetOrderPrice must never release the difference
+    // for a second order or understate the account's exposure.
+    pub(crate) fn required_buy_cash(&self, order: &PreparedOrder) -> anyhow::Result<Money> {
+        if !matches!(
+            order.family(),
+            Some(InstrumentFamily::Share | InstrumentFamily::Fund)
+        ) {
+            return Ok(self.estimated_cash_movement);
+        }
+
+        let rub = Currency::RUB();
+        anyhow::ensure!(
+            self.commission.currency == rub && self.estimated_cash_movement.currency == rub,
+            "expected RUB purchase amounts"
+        );
+        let principal = Decimal::try_from_i128_with_scale(cash_principal_nanos(order)?, 9)?;
+        let exact = Money::from_decimal_exact(principal, rub)?
+            .checked_add(self.commission)
+            .context("purchase reservation overflow")?;
+        Ok(self.estimated_cash_movement.max(exact))
+    }
+
     pub(crate) fn verify_delivery_coverage(
         &self,
         order: &PreparedOrder,
@@ -1216,22 +1238,25 @@ impl CashOrderPrice {
     }
 }
 
+fn cash_principal_nanos(order: &PreparedOrder) -> anyhow::Result<i128> {
+    let units = order.native_units(order.lots())?;
+    // The broker quotes cash per native unit, including FX contracts
+    // whose exchange price is quoted for a multiple of the base asset.
+    order
+        .cash_price_nanos()?
+        .context("limit price required")?
+        .checked_mul(i128::from(units))
+        .context("production order notional overflow")
+}
+
 pub(crate) fn verify_cash_price(
     order: &PreparedOrder,
     response: Value,
 ) -> anyhow::Result<CashOrderPrice> {
-    let units = order.native_units(order.lots())?;
-    // The broker quotes cash per native unit, including FX contracts
-    // whose exchange price is quoted for a multiple of the base asset.
-    let principal_nanos = order
-        .cash_price_nanos()?
-        .context("limit price required")?
-        .checked_mul(i128::from(units))
-        .context("production order notional overflow")?;
     verify_cash_amounts(
         order,
         response,
-        principal_nanos,
+        cash_principal_nanos(order)?,
         order.production_bond_nominal().is_some(),
     )
 }
@@ -1253,7 +1278,18 @@ pub(crate) fn verify_cash_amounts(
             .all(|amount| amount.currency == rub && amount.amount_nanos >= 0),
         "production price estimate requires nonnegative RUB amounts"
     );
-    let principal_amount = Decimal::try_from_i128_with_scale(principal_nanos, 9)?;
+    let exact = Decimal::try_from_i128_with_scale(principal_nanos, 9)?;
+    let principal_amount = Decimal::try_from_i128_with_scale(principal.amount_nanos, 9)?;
+    // GetOrderPrice can settle the aggregate share or fund estimate to
+    // kopecks. Keep the submitted limit and the execution ledger exact.
+    let rounded_equity = !bond
+        && matches!(
+            order.family(),
+            Some(InstrumentFamily::Share | InstrumentFamily::Fund)
+        )
+        && principal_amount > Decimal::ZERO
+        && principal_amount
+            == exact.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
     let mut accrued = Decimal::ZERO;
 
     if bond {
@@ -1272,7 +1308,7 @@ pub(crate) fn verify_cash_amounts(
     }
     anyhow::ensure!(
         integer(&estimate.lots_requested)? == order.lots()
-            && Decimal::try_from_i128_with_scale(principal.amount_nanos, 9)? == principal_amount,
+            && (principal_amount == exact || rounded_equity),
         "broker order estimate disagrees with requested price or lots"
     );
     let amount = |value| Decimal::try_from_i128_with_scale(value, 9);
@@ -1307,7 +1343,7 @@ pub(crate) fn verify_cash_coverage(
 ) -> anyhow::Result<()> {
     match order.side() {
         OrderSide::Buy => anyhow::ensure!(
-            preview.estimated_cash_movement <= cut.balance.free,
+            preview.required_buy_cash(order)? <= cut.balance.free,
             "purchase including commission exceeds own cash"
         ),
         OrderSide::Sell => {
@@ -1329,6 +1365,133 @@ mod tests {
 
     use super::*;
     use crate::orders::tests::prepared;
+
+    #[rstest]
+    #[case(InstrumentFamily::Fund, 15_994, 1, 1_599, 5)]
+    #[case(InstrumentFamily::Fund, 15_994, 2, 3_199, 10)]
+    #[case(InstrumentFamily::Fund, 15_994, 3, 4_798, 15)]
+    #[case(InstrumentFamily::Fund, 15_994, 7, 11_196, 34)]
+    #[case(InstrumentFamily::Share, 52_735, 1, 5_274, 16)]
+    #[case(InstrumentFamily::Share, 52_735, 2, 10_547, 32)]
+    #[case(InstrumentFamily::Share, 52_735, 3, 15_821, 48)]
+    #[case(InstrumentFamily::Share, 52_735, 7, 36_915, 111)]
+    fn equity_estimate_rounds_aggregate_but_reserves_at_least_the_exact_limit(
+        #[case] family: InstrumentFamily,
+        #[case] millis: i64,
+        #[case] lots: i64,
+        #[case] principal: i64,
+        #[case] fee: i64,
+    ) {
+        let (mut verified, mut terms) = crate::orders::tests::fixture();
+        verified.manifest.family = family;
+        verified.manifest.mapping.lot_size = 1;
+        verified.manifest.mapping.price_precision = 3;
+        verified.min_price_increment = Decimal::new(1, 3);
+        terms.money.price_increment = verified.min_price_increment;
+        terms.money.lot_size = Decimal::ONE;
+        let price = Decimal::new(millis, 3);
+        let wire = |n: i64| json!({"currency":"rub","units":(n / 100).to_string(),"nano":(n % 100) * 10_000_000});
+
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            let order = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("EQUITY"),
+                &verified,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                Decimal::from(lots),
+                Some(price),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            let delta = if side == OrderSide::Buy { fee } else { -fee };
+            let response = |amount| {
+                json!({
+                    "lotsRequested": lots.to_string(), "initialOrderAmount": wire(amount),
+                    "executedCommission": wire(fee), "totalOrderAmount": wire(amount + delta),
+                })
+            };
+            let check = |value| verify_estimate(&order, value, OrderFunding::OwnFunds, lots);
+            let preview = check(response(principal)).unwrap();
+            assert_eq!(preview.principal.as_decimal(), Decimal::new(principal, 2));
+            assert_eq!(
+                preview.estimated_cash_movement.as_decimal(),
+                Decimal::new(principal + delta, 2)
+            );
+            assert_eq!(order.native_price(), Some(price));
+
+            // Even a self-consistent estimate one kopeck away must fail.
+            assert!(check(response(principal + 1)).is_err());
+            assert!(check(response(principal - 1)).is_err());
+            let mut wrong = response(principal);
+            wrong["lotsRequested"] = json!((lots + 1).to_string());
+            assert!(check(wrong).is_err());
+            let mut wrong = response(principal);
+            wrong["totalOrderAmount"] = wire(principal + delta + 1);
+            assert!(check(wrong).is_err());
+
+            if side == OrderSide::Buy {
+                let exact = price * Decimal::from(lots);
+                let reserve = exact.max(Decimal::new(principal, 2)) + Decimal::new(fee, 2);
+                assert_eq!(
+                    preview.required_buy_cash(&order).unwrap().as_decimal(),
+                    reserve
+                );
+                check_equity_reservation(order, preview, reserve);
+            }
+        }
+    }
+
+    fn check_equity_reservation(
+        order: PreparedOrder,
+        preview: ProductionOrderPreview,
+        reserve: Decimal,
+    ) {
+        use crate::{
+            execution::{CashListBudget, money_nanos},
+            production_risk::{CashExposureLimits, tests::setup},
+        };
+
+        let (_, mut inventory, _) = setup();
+        inventory.reported_cash_exposure_rub_nanos = Some(0);
+        let access = AccountAccess {
+            account: order.account().to_owned(),
+            full_access: true,
+            opened_at: None,
+            window: inventory.positions_window,
+        };
+        let balance = |amount| {
+            let rub = Currency::RUB();
+            let free = Money::from_decimal_exact(amount, rub).unwrap();
+            AccountBalance::new_checked(free, Money::zero(rub), free).unwrap()
+        };
+        let mut cut = ProductionCashAudit {
+            access,
+            inventory,
+            balance: balance(reserve),
+        };
+        let debit = money_nanos(cut.balance.free).unwrap();
+        let limits = CashExposureLimits {
+            max_purchase_rub_nanos: debit,
+            max_gross_exposure_rub_nanos: debit - money_nanos(preview.commission).unwrap(),
+        };
+        let estimates = [(order, preview)];
+        let check = |audit: &ProductionCashAudit, limits| {
+            CashListBudget::verify_previews(&audit.inventory, audit, &estimates, Some(limits))
+        };
+        check(&cut, limits).unwrap();
+        let mut tight = limits;
+        tight.max_purchase_rub_nanos -= 1;
+        assert!(check(&cut, tight).is_err());
+        tight = limits;
+        tight.max_gross_exposure_rub_nanos -= 1;
+        assert!(check(&cut, tight).is_err());
+        cut.balance = balance(reserve - Decimal::new(1, 9));
+        assert!(check(&cut, limits).is_err());
+    }
 
     #[rstest]
     #[case(1000, 1, 123_755, 1, 12_375_500_000_000, 6_187_750_000)]
