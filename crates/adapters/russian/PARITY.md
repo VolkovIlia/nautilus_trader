@@ -5818,6 +5818,27 @@ This observation does not identify which orders own a block, restore
 historical cost or authorize submission. Sandbox execution still requires
 separate scopes for equities and bonds.
 
+For a quiet production account, supply the saved broker report descriptors
+and a provider covering closed as well as open positions. Rust exposes
+this mode through `TBankClient::spot_account_state_with_reports`.
+
+```python
+state, reports = await client.spot_account_state(
+    account,
+    provider,
+    broker_report_tasks=saved_tasks,
+    max_pages=25,
+)
+```
+
+All reports must be ready and cover every execution. Missing trades,
+unmatched payments and unresolved charges prevent publication. The event
+includes cash postings and reconciled bond valuations. Each fill uses its
+reported clean amount, accrued interest and commission. This preserves
+historical costs across nominal changes. The portfolio matches the last
+trade, timestamp and quantity to an existing native position. This read
+does not create positions or supply broker average prices in the reports.
+
 Use `TBankClient::derivative_account_state` or the corresponding Python
 method when you need the native account event alongside the positions.
 

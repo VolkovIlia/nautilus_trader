@@ -22,7 +22,7 @@ use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
 use super::{
-    ExactMoney, MoneyTerms, QuantityUnit, QuoteConvention, VariationFormula,
+    BondConsideration, ExactMoney, MoneyTerms, QuantityUnit, QuoteConvention, VariationFormula,
     arithmetic::{allocate, allocate_ratio, quantity_add, rescale, scaled, split_unit_parts},
 };
 use crate::{identifiers::InstrumentId, types::Currency};
@@ -315,22 +315,6 @@ impl FinancialPosition {
         commission: ExactMoney,
     ) -> anyhow::Result<(Self, PositionEffects)> {
         self.admit(terms, at)?;
-        anyhow::ensure!(
-            !trade.is_empty() && !delta.is_zero(),
-            "empty trade identity or quantity"
-        );
-        anyhow::ensure!(
-            self.quantity != Decimal::ZERO || !self.has_origin(),
-            "closed cycle must not reopen"
-        );
-        let quantity = quantity_add(self.quantity, delta)?;
-        anyhow::ensure!(
-            self.quantity.is_zero()
-                || quantity.is_zero()
-                || self.quantity.is_sign_negative() == quantity.is_sign_negative(),
-            "position flip requires explicit split targets"
-        );
-        let mut next = self.clone();
         let (clean, accrued) = match self.treatment {
             PositionTreatment::Bond => {
                 anyhow::ensure!(price >= Decimal::ZERO, "negative bond price");
@@ -358,6 +342,65 @@ impl FinancialPosition {
                 )
             }
         };
+        self.apply_fill(Some(terms), trade, at, delta, (clean, accrued), commission)
+    }
+
+    /// Apply a settled bond fill using the signed clean and accrued totals
+    /// confirmed for this trade. The caller verifies the instrument, quote
+    /// grid and settlement evidence before replay. Both components are
+    /// positive for purchases and negative for sales, allowing zero accrual.
+    ///
+    /// # Errors
+    /// Returns an error if the position is not a bond, components disagree
+    /// with the currency or side, or ordinary fill invariants fail.
+    pub fn prepare_settled_bond_fill(
+        &self,
+        trade: &str,
+        at: UnixNanos,
+        delta: Decimal,
+        amounts: BondConsideration,
+        commission: ExactMoney,
+    ) -> anyhow::Result<(Self, PositionEffects)> {
+        let clean = amounts.clean.amount_nanos;
+        let accrued = amounts.accrued.amount_nanos;
+        anyhow::ensure!(
+            self.treatment == PositionTreatment::Bond
+                && at >= self.last_at
+                && amounts.clean.currency == self.currency
+                && amounts.accrued.currency == self.currency
+                && clean != 0
+                && (clean < 0) == delta.is_sign_negative()
+                && (accrued == 0 || (accrued < 0) == delta.is_sign_negative()),
+            "invalid settled bond consideration or chronology"
+        );
+        self.apply_fill(None, trade, at, delta, (clean, accrued), commission)
+    }
+
+    fn apply_fill(
+        &self,
+        terms: Option<MoneyTerms>,
+        trade: &str,
+        at: UnixNanos,
+        delta: Decimal,
+        (clean, accrued): (i128, i128),
+        commission: ExactMoney,
+    ) -> anyhow::Result<(Self, PositionEffects)> {
+        anyhow::ensure!(
+            !trade.is_empty() && !delta.is_zero(),
+            "empty trade identity or quantity"
+        );
+        anyhow::ensure!(
+            self.quantity != Decimal::ZERO || !self.has_origin(),
+            "closed cycle must not reopen"
+        );
+        let quantity = quantity_add(self.quantity, delta)?;
+        anyhow::ensure!(
+            self.quantity.is_zero()
+                || quantity.is_zero()
+                || self.quantity.is_sign_negative() == quantity.is_sign_negative(),
+            "position flip requires explicit split targets"
+        );
+        let mut next = self.clone();
         let (clean_basis, clean_gain) =
             change_basis(self.quantity, delta, self.clean_basis, clean)?;
         let (accrued_basis, accrued_gain) =
@@ -366,6 +409,7 @@ impl FinancialPosition {
         next.accrued_basis = accrued_basis;
         let (gain, cash) = match self.treatment {
             PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_) => {
+                let terms = terms.context("missing clearing terms")?;
                 let clearing = self.current_clearing_basis(terms)?;
                 let (basis, gain) = change_basis(self.quantity, delta, clearing, clean)?;
                 next.clearing_basis = basis;
@@ -981,6 +1025,54 @@ mod tests {
             quotation,
             margin: MarginRates::default(),
         }
+    }
+
+    #[rstest::rstest]
+    fn settled_bond_closes_release_the_exact_residual_and_keep_fees_separate() {
+        let amounts = |clean, accrued| BondConsideration {
+            clean: cash(rub(), clean),
+            accrued: cash(rub(), accrued),
+        };
+        let empty = FinancialPosition::empty(instrument(), PositionTreatment::Bond, rub());
+        let (open, effects) = empty
+            .prepare_settled_bond_fill("buy", at(1), d("3"), amounts(3001, 31), cash(rub(), 7))
+            .unwrap();
+        assert_eq!(effects.consideration, cash(rub(), -3032));
+        assert_eq!(effects.commission, Some(cash(rub(), -7)));
+        let (partial, _) = open
+            .prepare_settled_bond_fill(
+                "partial",
+                at(2),
+                d("-1"),
+                amounts(-1020, -12),
+                cash(rub(), 2),
+            )
+            .unwrap();
+        assert_eq!(partial.quantity(), d("2"));
+        assert_eq!(
+            partial.clean_basis() + partial.accrued_basis() - partial.realized(rub()),
+            2009
+        );
+        let (flat, _) = partial
+            .prepare_settled_bond_fill("close", at(3), d("-2"), amounts(-2040, -26), cash(rub(), 3))
+            .unwrap();
+        assert!(flat.quantity().is_zero());
+        assert_eq!(flat.realized(rub()), 54);
+        assert_eq!((flat.clean_basis(), flat.accrued_basis()), (0, 0));
+        let check = |position: &FinancialPosition, ts, quantity, amounts| {
+            position.prepare_settled_bond_fill("bad", at(ts), quantity, amounts, cash(rub(), 0))
+        };
+        assert!(check(&flat, 4, d("1"), amounts(1, 0)).is_err());
+        assert!(check(&open, 0, d("-1"), amounts(-1, 0)).is_err());
+        assert!(check(&open, 2, d("-4"), amounts(-4, 0)).is_err());
+        assert!(check(&open, 2, d("-1"), amounts(1, 0)).is_err());
+        assert!(check(&open, 2, d("-1"), amounts(-1, 1)).is_err());
+        assert!(check(&open, 2, d("1"), amounts(i128::MAX, 1)).is_err());
+        let mut foreign = amounts(1, 0);
+        foreign.accrued.currency = usd();
+        assert!(check(&open, 2, d("1"), foreign).is_err());
+        let spot = FinancialPosition::empty(instrument(), PositionTreatment::Spot, rub());
+        assert!(check(&spot, 2, d("1"), amounts(1, 0)).is_err());
     }
 
     #[rstest::rstest]

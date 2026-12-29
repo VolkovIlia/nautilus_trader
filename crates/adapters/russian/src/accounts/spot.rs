@@ -68,6 +68,49 @@ impl TBankClient {
         .await
         .context("spot account observation timed out")?
     }
+
+    /// Return a quiet production account with cash postings and exact bond cost basis.
+    /// Include every traded security and report task needed to cover the full history.
+    ///
+    /// # Errors
+    /// Returns an error if report coverage is incomplete, settlement or custody
+    /// disagrees with operations, or the observation budget expires.
+    pub async fn spot_account_state_with_reports(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        max_pages: usize,
+        tasks: &[crate::broker_report::BrokerReportTask],
+    ) -> anyhow::Result<(AccountState, Vec<PositionStatusReport>)> {
+        let id = self.scoped_account(account)?;
+        crate::broker_report::validate_tasks(self.environment(), account, tasks)?;
+        universe.check_spot_inventory()?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let cut = universe
+                .checked_cash_history(self, account, max_age_ns, max_pages)
+                .await?;
+            let (audit, history, verified, settlements) =
+                self.reconcile_reported_spot(tasks, cut).await?;
+            let at = now();
+            audit.window.validate(at, max_age_ns, max_age_ns)?;
+            universe.check_inventory_terms(&verified, at)?;
+            let inventory = &audit.account.inventory;
+            let reports = inventory.security_position_reports(id, &verified, None)?;
+            let mut state = inventory.spot_state(id, audit.account.balance, audit.window, at)?;
+            history.attach_cash_postings(&mut state)?;
+            history.attach_reported_bond_values(
+                &mut state,
+                &verified,
+                inventory,
+                max_age_ns,
+                settlements,
+            )?;
+            Ok((state, reports))
+        })
+        .await
+        .context("reported spot account observation timed out")?
+    }
 }
 
 impl AccountObservation {
@@ -88,6 +131,20 @@ impl AccountObservation {
         let balance = self.recovery_cash_balance(total.amount_nanos)?;
         let mut reports = self.security_position_reports(account, instruments, None)?;
         self.attach_reported_averages(before, &mut reports);
+        let window = ObservationWindow {
+            started_at: before.positions_window.started_at,
+            received_at: right.window.received_at,
+        };
+        Ok((self.spot_state(account, balance, window, at)?, reports))
+    }
+
+    pub(crate) fn spot_state(
+        &self,
+        account: AccountId,
+        balance: AccountBalance,
+        window: ObservationWindow,
+        at: UnixNanos,
+    ) -> anyhow::Result<AccountState> {
         let mut positions = BTreeMap::new();
 
         for holding in &self.holdings {
@@ -108,8 +165,8 @@ impl AccountObservation {
         }
         let info = json!({
             "positions": positions,
-            "started_at_ns": before.positions_window.started_at.as_u64(),
-            "confirmed_at_ns": right.window.received_at.as_u64(),
+            "started_at_ns": window.started_at.as_u64(),
+            "confirmed_at_ns": window.received_at.as_u64(),
         });
         let state = AccountState::new(
             account,
@@ -125,7 +182,7 @@ impl AccountObservation {
         .with_info(Some(Params::new(
             [("tbank.spot.v1".to_owned(), info)].into_iter().collect(),
         )));
-        Ok((state, reports))
+        Ok(state)
     }
 }
 

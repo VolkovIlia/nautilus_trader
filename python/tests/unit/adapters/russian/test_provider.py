@@ -6517,6 +6517,12 @@ async def test_spot_account_state_rejects_invalid_scope_before_io(environment: s
     with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
         await client.spot_account_state("../other", shares)
 
+    with pytest.raises(ValueError, match="invalid broker report task descriptor"):
+        await client.spot_account_state("account", shares, broker_report_tasks=["{}"])
+    reason = "production endpoint required" if environment == "sandbox" else "task count"
+    with pytest.raises(RuntimeError, match=reason):
+        await client.spot_account_state("account", shares, broker_report_tasks=[])
+
     other = SHARE | {"uid": "other", "classCode": "TQTF"}
     ambiguous, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
     with pytest.raises(RuntimeError, match="ambiguous position UID"):

@@ -2152,7 +2152,7 @@ impl TBankInstrumentUniverse {
         client.reconcile_reported_cash(tasks, cut).await
     }
 
-    async fn checked_cash_history(
+    pub(crate) async fn checked_cash_history(
         &self,
         client: &TBankClient,
         account: &str,

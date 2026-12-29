@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 
 use crate::{
     accounts::WireMoney,
+    bond_valuation::BondSettlements,
     common::segment,
     execution_client::TBankProductionExecutionConfig,
     history_recovery::{ProductionCashOpening, ReconciledSpotHistory},
@@ -380,6 +381,24 @@ impl TBankClient {
             cut.reconcile_with_quotes(Some(ReportedBondQuotes(&rows)))?;
         verify_replayed_coverage(&history, &verified, &mut rows, &mut coverage)?;
         Ok((audit, coverage))
+    }
+
+    pub(crate) async fn reconcile_reported_spot(
+        &self,
+        tasks: &[BrokerReportTask],
+        cut: CashHistoryCut,
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        ReconciledSpotHistory,
+        Vec<VerifiedInstrument>,
+        BondSettlements,
+    )> {
+        let (mut coverage, mut rows) = self.load_broker_reports(cut.account(), tasks).await?;
+        let (audit, history, verified) =
+            cut.reconcile_with_quotes(Some(ReportedBondQuotes(&rows)))?;
+        let settlements = verify_replayed_coverage(&history, &verified, &mut rows, &mut coverage)?;
+        coverage.require_complete()?;
+        Ok((audit, history, verified, settlements))
     }
 
     pub(crate) async fn reconcile_reported_day(
@@ -757,7 +776,7 @@ fn verify_coverage(
             item.production_bond_history_nominal()?;
         }
     }
-    verify_replayed_coverage(history, instruments, rows, coverage)
+    verify_replayed_coverage(history, instruments, rows, coverage).map(|_| ())
 }
 
 fn verify_replayed_coverage(
@@ -765,7 +784,8 @@ fn verify_replayed_coverage(
     instruments: &[VerifiedInstrument],
     rows: &mut ReportRows,
     coverage: &mut BrokerReportCoverage,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<BondSettlements> {
+    let mut settlements = BondSettlements::new();
     let instruments: HashMap<_, _> = instruments
         .iter()
         .map(|instrument| (instrument.manifest.mapping.instrument, instrument))
@@ -813,6 +833,12 @@ fn verify_replayed_coverage(
                 "broker report order differs from reconciled order"
             );
             reconcile_bond_trade(instrument, &row, &mut remaining)?;
+            if let Some(cash) = row.bond_cash {
+                settlements.insert(
+                    (execution.instrument_id, trade.id),
+                    (cash, row.commission_nanos),
+                );
+            }
             let scope = (execution.instrument_id, execution.side);
             anyhow::ensure!(
                 *order_scopes.entry(row.order_id).or_insert(scope) == scope,
@@ -858,7 +884,7 @@ fn verify_replayed_coverage(
     );
     coverage.trade_commissions_rub_nanos = commissions;
     coverage.matched_orders = matched_orders.len();
-    Ok(())
+    Ok(settlements)
 }
 
 #[cfg(test)]
@@ -1243,6 +1269,8 @@ mod tests {
         #[case] change: &str,
         #[case] valid: bool,
     ) {
+        use nautilus_model::financial::ReportedBondValuation;
+
         use crate::history_recovery::{replay_reported_production, tests::spot_fixture};
 
         let (start, end, mut issue, mut inventory, mut operations) = spot_fixture();
@@ -1383,18 +1411,42 @@ mod tests {
             ReportedBondQuotes(&rows),
         )
         .and_then(|history| {
-            verify_replayed_coverage(&history, &instruments, &mut rows, &mut coverage)?;
-            Ok(history)
+            let settlements =
+                verify_replayed_coverage(&history, &instruments, &mut rows, &mut coverage)?;
+            Ok((history, settlements))
         });
         assert_eq!(result.is_ok(), valid, "{result:?}");
 
         if valid {
-            let history = result.unwrap();
+            let (history, settlements) = result.unwrap();
+            let mut state = inventory
+                .spot_state(
+                    Environment::Production
+                        .account_id(&inventory.account)
+                        .unwrap(),
+                    inventory.recovery_cash_balance(history.cash_nanos).unwrap(),
+                    inventory.portfolio_window,
+                    end,
+                )
+                .unwrap();
+            history.attach_cash_postings(&mut state).unwrap();
+            history
+                .attach_reported_bond_values(&mut state, &instruments, &inventory, 10, settlements)
+                .unwrap();
+            let info = state.info.unwrap();
+            assert!(info.get("tbank.spot.v1").is_some());
+            let data = info.get(ReportedBondValuation::KEY).unwrap();
+            let valuation = &data["instruments"][id.to_string()];
+
             if matches!(change, "closed" | "close at midnight") {
+                assert_eq!(valuation["remaining_dirty_basis"], "0");
+                assert_eq!(valuation["realized_net"], "81000000000");
                 assert_eq!(history.cash_nanos, 10_081_000_000_000);
                 assert!(history.positions.is_empty());
                 assert_eq!(history.executions[1].trades[0].price_nanos, 82_000_000_000);
             } else {
+                assert_eq!(valuation["remaining_dirty_basis"], "3609000000000");
+                assert_eq!(valuation["realized_net"], "-3000000000");
                 assert_eq!(history.cash_nanos, 6_388_000_000_000);
                 assert_eq!(history.positions[&id], Decimal::from(3));
             }

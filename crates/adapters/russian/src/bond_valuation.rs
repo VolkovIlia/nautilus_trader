@@ -9,10 +9,11 @@ use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
     financial::{
-        ExactMoney, FinancialPosition, MarginRates, MoneyTerms, PositionTreatment, QuantityUnit,
-        QuoteConvention, ReportedBondHistory, ReportedBondIncome, ReportedBondValuation,
-        ReportedDividendIncome,
+        BondConsideration, ExactMoney, FinancialPosition, MarginRates, MoneyTerms,
+        PositionTreatment, QuantityUnit, QuoteConvention, ReportedBondHistory, ReportedBondIncome,
+        ReportedBondValuation, ReportedDividendIncome,
     },
+    identifiers::{InstrumentId, TradeId},
     reports::{ExecutionFillFact, FillCommission, FillReport},
     types::{AccountBalance, Currency},
 };
@@ -85,6 +86,48 @@ pub(crate) fn settled_basis<'a>(
         );
     }
     trades.sort_unstable_by_key(|(fill, ..)| (fill.ts_event, fill.trade_id));
+    replay_basis(
+        trades,
+        posted_income,
+        |position, (fill, money, delta, accrued)| {
+            let prior = position.unwrap_or_else(|| {
+                FinancialPosition::empty(
+                    fill.instrument_id,
+                    PositionTreatment::Bond,
+                    money.currency,
+                )
+            });
+            let mut fee = fill.commission.as_decimal();
+            fee.rescale(9);
+            anyhow::ensure!(
+                fee.scale() == 9 && fee == fill.commission.as_decimal(),
+                "inexact bond fee"
+            );
+            let (next, _) = prior.prepare_fill(
+                money,
+                fill.trade_id.as_str(),
+                fill.ts_event,
+                delta,
+                fill.last_px.as_decimal(),
+                Some(accrued),
+                ExactMoney {
+                    currency: money.currency,
+                    amount_nanos: fee.mantissa(),
+                },
+            )?;
+            Ok((next, fill.trade_id, fill.ts_event))
+        },
+    )
+}
+
+fn replay_basis<T>(
+    trades: Vec<T>,
+    posted_income: i128,
+    apply: impl Fn(
+        Option<FinancialPosition>,
+        T,
+    ) -> anyhow::Result<(FinancialPosition, TradeId, UnixNanos)>,
+) -> anyhow::Result<BondBasis> {
     let mut history = ReportedBondHistory {
         income: posted_income,
         ..Default::default()
@@ -92,38 +135,17 @@ pub(crate) fn settled_basis<'a>(
     let mut ids = Vec::new();
     let mut realized = posted_income;
     let mut position = None;
-    for (fill, money, delta, accrued) in trades {
-        let prior = position.take().unwrap_or_else(|| {
-            FinancialPosition::empty(fill.instrument_id, PositionTreatment::Bond, money.currency)
-        });
-        let mut fee = fill.commission.as_decimal();
-        fee.rescale(9);
-        anyhow::ensure!(
-            fee.scale() == 9 && fee == fill.commission.as_decimal(),
-            "inexact bond fee"
-        );
-        let (next, _) = prior.prepare_fill(
-            money,
-            fill.trade_id.as_str(),
-            fill.ts_event,
-            delta,
-            fill.last_px.as_decimal(),
-            Some(accrued),
-            ExactMoney {
-                currency: money.currency,
-                amount_nanos: fee.mantissa(),
-            },
-        )?;
+    for trade in trades {
+        let (next, id, at) = apply(position.take(), trade)?;
         anyhow::ensure!(next.quantity() >= Decimal::ZERO, "short bond inventory");
-        ids.push(fill.trade_id);
+        ids.push(id);
+
         if next.quantity().is_zero() {
-            history.closed.push((
-                std::mem::take(&mut ids),
-                fill.ts_event,
-                next.realized(money.currency),
-            ));
+            history
+                .closed
+                .push((std::mem::take(&mut ids), at, next.realized(next.currency())));
             realized = realized
-                .checked_add(next.realized(money.currency))
+                .checked_add(next.realized(next.currency()))
                 .context("bond realized overflow")?;
         } else {
             position = Some(next);
@@ -256,45 +278,24 @@ pub(crate) fn renew_marks(
     .with_info(Some(Params::from_shared(info))))
 }
 
+type BondFills = HashMap<(InstrumentId, TradeId), FillReport>;
+pub(crate) type BondSettlements =
+    HashMap<(InstrumentId, TradeId), (crate::reports::BondTradeCash, i128)>;
+
+enum BondSource<'a> {
+    Journal(&'a [ExecutionFillFact]),
+    Reports(BondSettlements),
+}
+
 // The account cash total includes all instruments and external transfers.
 // Attribute each issue only from its own confirmed operations and coupons.
 impl ReconciledSpotHistory {
-    pub(crate) fn attach_bond_values(
+    fn journal_bond_fills(
         &self,
-        event: &mut AccountState,
+        event: &AccountState,
         verified: &[VerifiedInstrument],
-        inventory: &AccountObservation,
-        max_age_ns: u64,
         retained: &[ExecutionFillFact],
-    ) -> anyhow::Result<()> {
-        if !self
-            .executions
-            .iter()
-            .any(|execution| execution.bond_cash.is_some())
-        {
-            return Ok(());
-        }
-        let currency = Currency::RUB();
-        let observed_at = event.ts_event;
-        let window = inventory.portfolio_window;
-        anyhow::ensure!(
-            self.account == event.account_id.get_issuers_id()
-                && inventory.account == self.account
-                && event.is_reported
-                && event.base_currency == Some(currency)
-                && self.as_of <= observed_at
-                && window.started_at <= window.received_at
-                && window.received_at <= observed_at
-                && matches!(event.balances.as_slice(), [wallet] if wallet.currency == currency
-                    && wallet.total.as_decimal() == Decimal::try_from_i128_with_scale(self.cash_nanos, 9)?),
-            "bond valuation account or observation mismatch"
-        );
-        inventory.verify_positions(&self.positions)?;
-        let deadline = window
-            .started_at
-            .as_u64()
-            .checked_add(max_age_ns)
-            .context("bond mark expiry overflow")?;
+    ) -> anyhow::Result<(BondFills, HashSet<InstrumentId>)> {
         let mut fills = HashMap::new();
         let mut pending = HashSet::new();
         let mut retained_bonds = HashMap::new();
@@ -361,6 +362,83 @@ impl ReconciledSpotHistory {
             retained_bonds.is_empty(),
             "retained bond executions missing from history"
         );
+        Ok((fills, pending))
+    }
+
+    pub(crate) fn attach_bond_values(
+        &self,
+        event: &mut AccountState,
+        verified: &[VerifiedInstrument],
+        inventory: &AccountObservation,
+        max_age_ns: u64,
+        retained: &[ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        self.attach_values(
+            event,
+            verified,
+            inventory,
+            max_age_ns,
+            BondSource::Journal(retained),
+        )
+    }
+
+    pub(crate) fn attach_reported_bond_values(
+        &self,
+        event: &mut AccountState,
+        verified: &[VerifiedInstrument],
+        inventory: &AccountObservation,
+        max_age_ns: u64,
+        settlements: BondSettlements,
+    ) -> anyhow::Result<()> {
+        self.attach_values(
+            event,
+            verified,
+            inventory,
+            max_age_ns,
+            BondSource::Reports(settlements),
+        )
+    }
+
+    fn attach_values(
+        &self,
+        event: &mut AccountState,
+        verified: &[VerifiedInstrument],
+        inventory: &AccountObservation,
+        max_age_ns: u64,
+        mut source: BondSource<'_>,
+    ) -> anyhow::Result<()> {
+        if !self
+            .executions
+            .iter()
+            .any(|execution| execution.bond_cash.is_some())
+        {
+            return Ok(());
+        }
+        let currency = Currency::RUB();
+        let observed_at = event.ts_event;
+        let window = inventory.portfolio_window;
+        anyhow::ensure!(
+            self.account == event.account_id.get_issuers_id()
+                && inventory.account == self.account
+                && event.is_reported
+                && event.base_currency == Some(currency)
+                && self.as_of <= observed_at
+                && window.started_at <= window.received_at
+                && window.received_at <= observed_at
+                && matches!(event.balances.as_slice(), [wallet] if wallet.currency == currency
+                    && wallet.total.as_decimal() == Decimal::try_from_i128_with_scale(self.cash_nanos, 9)?),
+            "bond valuation account or observation mismatch"
+        );
+        inventory.verify_positions(&self.positions)?;
+        let deadline = window
+            .started_at
+            .as_u64()
+            .checked_add(max_age_ns)
+            .context("bond mark expiry overflow")?;
+        let (mut fills, pending) = match source {
+            BondSource::Journal(retained) => self.journal_bond_fills(event, verified, retained)?,
+            BondSource::Reports(_) => (HashMap::new(), HashSet::new()),
+        };
         let mut rows = BTreeMap::new();
 
         for issue in verified
@@ -369,6 +447,7 @@ impl ReconciledSpotHistory {
         {
             let instrument = issue.manifest.mapping.instrument;
             let mut executions = Vec::new();
+            let mut confirmed = Vec::new();
             let mut net = self.bond_income(instrument)?;
             let income = net;
             let mut quantity = Decimal::ZERO;
@@ -394,6 +473,39 @@ impl ReconciledSpotHistory {
                 let mut legs = Vec::new();
 
                 for trade in &execution.trades {
+                    if let BondSource::Reports(rows) = &mut source {
+                        let (cash, fee) = rows
+                            .remove(&(instrument, trade.id))
+                            .context("missing reported bond settlement")?;
+                        let sign = if execution.side == OrderSide::Buy {
+                            1_i128
+                        } else {
+                            -1
+                        };
+                        let delta = Decimal::from(trade.units) * Decimal::from(sign);
+                        quantity = quantity
+                            .checked_add(delta)
+                            .context("bond position overflow")?;
+                        let signed = |amount: i128| ExactMoney {
+                            currency,
+                            amount_nanos: sign * amount,
+                        };
+                        cash.dirty()?;
+                        confirmed.push((
+                            trade.at,
+                            trade.id,
+                            delta,
+                            BondConsideration {
+                                clean: signed(cash.clean_nanos),
+                                accrued: signed(cash.accrued_nanos),
+                            },
+                            ExactMoney {
+                                currency,
+                                amount_nanos: fee,
+                            },
+                        ));
+                        continue;
+                    }
                     let fill = fills
                         .remove(&(instrument, trade.id))
                         .context("missing settled bond trade")?;
@@ -407,6 +519,10 @@ impl ReconciledSpotHistory {
                         .context("bond position overflow")?;
                     legs.push(fill);
                 }
+
+                if legs.is_empty() {
+                    continue;
+                }
                 executions.push((
                     legs,
                     ExactMoney {
@@ -419,48 +535,79 @@ impl ReconciledSpotHistory {
                     },
                 ));
             }
-            let Some(last) = executions
-                .iter()
-                .flat_map(|(legs, ..)| legs)
-                .max_by_key(|fill| (fill.ts_event, fill.trade_id))
-            else {
-                continue;
-            };
-            // An aggregate debit cannot finalize an active order's pending
-            // commissions. Other fully settled issues remain independently valued.
-            if pending.contains(&instrument) {
-                continue;
-            }
-            // Only unchanged fixed RUB nominal and one security per lot are
-            // admitted here. Broker executions provide the historical clean
-            // price and accrual. Never substitute today's reference interest.
-            let money = MoneyTerms {
-                currency,
-                lot_size: Decimal::ONE,
-                quantity_increment: Decimal::ONE,
-                price_increment: Decimal::try_new(
-                    1,
-                    u32::from(issue.manifest.mapping.price_precision),
-                )?,
-                margin: MarginRates::default(),
-                quotation: QuoteConvention::CleanPercent {
-                    nominal: issue.production_bond_history_nominal()?,
-                    nominal_currency: currency,
-                    nominal_fx: None,
-                },
+            let (last_fill_at, last_trade, basis) = if confirmed.is_empty() {
+                let Some(last) = executions
+                    .iter()
+                    .flat_map(|(legs, ..)| legs)
+                    .max_by_key(|fill| (fill.ts_event, fill.trade_id))
+                else {
+                    continue;
+                };
+                // An aggregate debit cannot finalize an active order's pending
+                // commissions. Other fully settled issues remain independently valued.
+                if pending.contains(&instrument) {
+                    continue;
+                }
+                // Only unchanged fixed RUB nominal and one security per lot are
+                // admitted here. Broker executions provide the historical clean
+                // price and accrual. Never substitute today's reference interest.
+                let money = MoneyTerms {
+                    currency,
+                    lot_size: Decimal::ONE,
+                    quantity_increment: Decimal::ONE,
+                    price_increment: Decimal::try_new(
+                        1,
+                        u32::from(issue.manifest.mapping.price_precision),
+                    )?,
+                    margin: MarginRates::default(),
+                    quotation: QuoteConvention::CleanPercent {
+                        nominal: issue.production_bond_history_nominal()?,
+                        nominal_currency: currency,
+                        nominal_fx: None,
+                    },
+                };
+                let basis = settled_basis(
+                    executions.iter().map(|(legs, payment, interest)| {
+                        (legs.as_slice(), *payment, Some(*interest))
+                    }),
+                    |_| Ok(money),
+                    income,
+                )?;
+                (last.ts_event, last.trade_id, basis)
+            } else {
+                confirmed.sort_unstable_by_key(|(at, id, ..)| (*at, *id));
+                // Trade IDs identify fills but cannot order opposite sides within a timestamp.
+                anyhow::ensure!(
+                    confirmed.windows(2).all(|pair| pair[0].0 != pair[1].0
+                        || pair[0].2.is_sign_negative() == pair[1].2.is_sign_negative()),
+                    "ambiguous simultaneous bond settlements"
+                );
+                let &(at, id, ..) = confirmed.last().context("missing bond settlement")?;
+                let basis = replay_basis(
+                    confirmed,
+                    income,
+                    |position, (at, id, delta, amounts, fee)| {
+                        let prior = position.unwrap_or_else(|| {
+                            FinancialPosition::empty(instrument, PositionTreatment::Bond, currency)
+                        });
+                        let (next, _) = prior.prepare_settled_bond_fill(
+                            id.as_str(),
+                            at,
+                            delta,
+                            amounts,
+                            fee,
+                        )?;
+                        Ok((next, id, at))
+                    },
+                )?;
+                (at, id, basis)
             };
             let BondBasis {
                 totals: (remaining_dirty_basis, realized_net),
                 history,
-            } = settled_basis(
-                executions
-                    .iter()
-                    .map(|(legs, payment, interest)| (legs.as_slice(), *payment, Some(*interest))),
-                |_| Ok(money),
-                income,
-            )?;
+            } = basis;
             anyhow::ensure!(
-                last.ts_event <= self.as_of
+                last_fill_at <= self.as_of
                     && quantity == self.positions.get(&instrument).copied().unwrap_or_default()
                     && net.checked_add(remaining_dirty_basis) == Some(realized_net),
                 "bond basis differs from confirmed operations"
@@ -474,8 +621,8 @@ impl ReconciledSpotHistory {
                 instrument,
                 currency,
                 quantity,
-                last_trade: last.trade_id,
-                last_fill_at: last.ts_event,
+                last_trade,
+                last_fill_at,
                 observed_at,
                 valid_until: UnixNanos::from(deadline).max(observed_at),
                 remaining_dirty_basis,
@@ -496,6 +643,10 @@ impl ReconciledSpotHistory {
                     .is_none(),
                 "duplicate reported bond"
             );
+        }
+
+        if let BondSource::Reports(rows) = source {
+            anyhow::ensure!(rows.is_empty(), "unattributed bond settlements");
         }
         anyhow::ensure!(fills.is_empty(), "unattributed bond executions");
         let mut info = event.info.as_ref().map_or_default(Params::to_shared_map);
@@ -712,10 +863,44 @@ mod tests {
             22.into(),
             Some(Currency::RUB()),
         );
+        let mut reported = event.clone();
+        let settlements: BondSettlements = history
+            .executions
+            .iter()
+            .map(|execution| {
+                assert_eq!(execution.trades.len(), 1);
+                (
+                    (id, execution.trades[0].id),
+                    (execution.bond_cash.unwrap(), execution.commission_nanos),
+                )
+            })
+            .collect();
+        let mut ambiguous = history.clone();
+        let sale = ambiguous
+            .executions
+            .iter_mut()
+            .find(|row| row.side == OrderSide::Sell)
+            .unwrap();
+        sale.trades[0].at = 11.into();
+        let err = ambiguous
+            .attach_reported_bond_values(
+                &mut reported,
+                &verified,
+                &inventory,
+                10,
+                settlements.clone(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("ambiguous simultaneous"));
+        assert_eq!(reported.info, event.info);
+        history
+            .attach_reported_bond_values(&mut reported, &verified, &inventory, 10, settlements)
+            .unwrap();
         let facts = history.opening_execution_facts(account, &verified).unwrap();
         history
             .attach_bond_values(&mut event, &verified, &inventory, 10, &facts)
             .unwrap();
+        assert_eq!(event.info, reported.info);
         let instruments = HashMap::from([(id, InstrumentAny::Bond(bond.clone()))]);
         let positions = history
             .native_positions_for_account(account, TraderId::from("TEST-001"), &instruments)

@@ -487,7 +487,11 @@ methods recheck the settlement date, principal and accrued interest against
 a second ISS snapshot. The same provider can include indexed listings
 in cash history audits and profiled previews before their first trade.
 For historical indexed fills, supply the saved broker report tasks
-described below. Indexed order submission remains unavailable.
+described below. For a quiet production account, pass the complete set
+to `client.spot_account_state(account, provider, broker_report_tasks=tasks)`
+to include transfers, income and bond cost basis in the native account
+event. Rust callers use `TBankClient::spot_account_state_with_reports`.
+Indexed order submission remains unavailable.
 
 A history audit proves the recorded RUB movements and instrument quantities against
 current broker balances and custody. Production operations include dividends

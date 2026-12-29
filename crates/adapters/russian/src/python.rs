@@ -3239,7 +3239,8 @@ impl PyTBankHistoryClient {
 
     /// Return verified RUB balances and positions for shares, funds and bonds.
     /// Locked securities and available bond marks are recorded in account info.
-    #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000))]
+    /// Supply complete production broker reports to include cash postings and bond basis.
+    #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000, broker_report_tasks=None, max_pages=10))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, list[nautilus_trader.model.PositionStatusReport]]]", imports = ("typing", "nautilus_trader.model")))]
     fn spot_account_state<'py>(
         &self,
@@ -3247,13 +3248,28 @@ impl PyTBankHistoryClient {
         account: String,
         provider: PyTBankInstrumentProvider,
         max_age_ns: u64,
+        broker_report_tasks: Option<Vec<String>>,
+        max_pages: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let tasks = broker_report_tasks.map(parse_broker_tasks).transpose()?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            client
-                .spot_account_state(&account, &provider.universe, max_age_ns)
-                .await
-                .map_err(to_pyruntime_err)
+            if let Some(tasks) = tasks {
+                client
+                    .spot_account_state_with_reports(
+                        &account,
+                        &provider.universe,
+                        max_age_ns,
+                        max_pages,
+                        &tasks,
+                    )
+                    .await
+            } else {
+                client
+                    .spot_account_state(&account, &provider.universe, max_age_ns)
+                    .await
+            }
+            .map_err(to_pyruntime_err)
         })
     }
 
