@@ -835,7 +835,8 @@ impl SandboxOrderClient {
         let reference =
             self.bond_reference(verified.manifest.mapping.instrument, at, Some(command_at))?;
         anyhow::ensure!(
-            verified.bond_accrued()? == reference.bond_accrued()?
+            verified.floating_bond_contract()? == reference.floating_bond_contract()?
+                && verified.bond_accrued()? == reference.bond_accrued()?
                 && verified.production_bond_order_nominal()?
                     == reference.production_bond_order_nominal()?
                 && verified.terms_id == reference.terms_id,
@@ -9164,12 +9165,17 @@ pub(crate) mod tests {
     fn production_bond_state_checks_identity_and_working_limit_before_journaling(
         #[values(false, true)] partial: bool,
         #[values(false, true)] points: bool,
+        #[values(false, true)] floating: bool,
     ) {
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bond.journal");
-        let (verified, terms) = crate::orders::tests::bond_fixture();
+        let (verified, terms) = if floating {
+            crate::orders::tests::floating_bond_fixture()
+        } else {
+            crate::orders::tests::bond_fixture()
+        };
         let request = UUID4::new();
         let order = PreparedOrder::prepare(
             "account",

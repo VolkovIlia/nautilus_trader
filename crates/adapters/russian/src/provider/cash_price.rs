@@ -479,7 +479,10 @@ mod tests {
             bond_nominal(&issue, &terms, 10.into()).unwrap(),
             Decimal::from(1000)
         );
-        assert_eq!(issue.production_bond_order_nominal().is_ok(), !floating);
+        assert_eq!(
+            issue.production_bond_order_nominal().unwrap(),
+            Decimal::from(1000)
+        );
         assert!(bond_nominal(&issue, &terms, 4.into()).is_err());
         assert!(bond_nominal(&issue, &terms, 20.into()).is_err());
         let mut quote = CashOrderPrice {

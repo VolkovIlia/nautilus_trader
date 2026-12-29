@@ -743,6 +743,8 @@ pub struct PreparedOrder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     production_bond_nominal: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    floating_bond_contract: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     production_delivery_nominal: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     futures_tick: Option<Box<FuturesTick>>,
@@ -951,6 +953,7 @@ impl PreparedOrder {
                 effective_to: terms.effective_to,
             })),
             production_bond_nominal: None,
+            floating_bond_contract: verified.floating_bond_contract()?,
             production_delivery_nominal: None,
             futures_tick: (family == InstrumentFamily::Future)
                 .then(|| FuturesTick::from_terms(terms).map(Box::new))
@@ -1100,6 +1103,10 @@ impl PreparedOrder {
         let mapping = &item.manifest.mapping;
         self.instrument == mapping.instrument
             && self.uid == mapping.uid
+            && ((self.production_bond_nominal.is_none() && self.floating_bond_contract.is_none())
+                || item
+                    .floating_bond_contract()
+                    .is_ok_and(|contract| contract == self.floating_bond_contract))
             && self.matches_contract(&item.manifest.position_uid, item.min_price_increment)
             && self.listing.as_ref().is_none_or(|_| {
                 self.lot_size == mapping.lot_size
@@ -1113,6 +1120,15 @@ impl PreparedOrder {
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         segment(&self.account)?;
+
+        if let Some(contract) = &self.floating_bond_contract {
+            anyhow::ensure!(
+                self.family == Some(InstrumentFamily::Bond)
+                    && contract.len() == 64
+                    && contract.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "invalid retained floating bond contract"
+            );
+        }
 
         if let Some(details) = &self.listing {
             details.validate()?;
@@ -2337,6 +2353,9 @@ impl PreparedOrder {
                 && self.client_order_id == original.client_order_id
                 && self.instrument == original.instrument
                 && self.uid == original.uid
+                && ((original.production_bond_nominal.is_none()
+                    && original.floating_bond_contract.is_none())
+                    || self.floating_bond_contract == original.floating_bond_contract)
                 && original
                     .listing
                     .as_ref()
@@ -7268,6 +7287,59 @@ pub(crate) mod tests {
             nominal_fx: None,
         };
         (verified, terms)
+    }
+
+    pub(crate) fn floating_bond_fixture() -> (VerifiedInstrument, DatedTerms) {
+        let (mut issue, terms) = bond_fixture();
+        let row = &mut issue.source["instrument"];
+        row["floatingCouponFlag"] = json!(true);
+        row["indexedNominalFlag"] = json!(false);
+        row["couponQuantityPerYear"] = json!(2);
+        row["placementDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["maturityDate"] = json!("1970-01-01T00:00:00.000000100Z");
+        (issue, terms)
+    }
+
+    #[rstest::rstest]
+    fn floating_bond_replacement_preserves_contract_across_coupon_reset() {
+        let (issue, terms) = floating_bond_fixture();
+        let prepare = |item: &VerifiedInstrument, price: i64| {
+            PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("COUPON"),
+                item,
+                &terms,
+                OrderSide::Sell,
+                OrderInstruction::LimitDay,
+                Decimal::ONE,
+                Some(price.into()),
+                12.into(),
+                5,
+            )
+            .unwrap()
+            .with_production_bond_nominal(item.production_bond_order_nominal().unwrap())
+            .unwrap()
+        };
+        let original = prepare(&issue, 90);
+        let mut current = issue.clone();
+        current.source["instrument"]["aciValue"]["units"] = json!("0");
+        prepare(&current, 91)
+            .validate_replacement(&original)
+            .unwrap();
+        current.source["instrument"]["couponQuantityPerYear"] = json!(4);
+        assert!(
+            prepare(&current, 91)
+                .validate_replacement(&original)
+                .is_err()
+        );
+        let mut corrupted = original.clone();
+        corrupted.floating_bond_contract = Some("invalid".into());
+        assert!(corrupted.validate().is_err());
+        let mut legacy = original;
+        legacy.floating_bond_contract = None;
+        assert!(!legacy.matches_listing(&issue));
+        assert!(prepare(&issue, 91).validate_replacement(&legacy).is_err());
     }
 
     #[rstest::rstest]

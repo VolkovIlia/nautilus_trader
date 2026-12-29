@@ -599,11 +599,33 @@ impl VerifiedInstrument {
     }
 
     pub(crate) fn production_bond_nominal(&self) -> anyhow::Result<Decimal> {
-        anyhow::ensure!(
-            self.source["instrument"]["floatingCouponFlag"] == false,
-            "production bond requires fixed coupons"
-        );
-        self.production_bond_history_nominal()
+        let nominal = self.production_bond_history_nominal()?;
+        let row = &self.source["instrument"];
+
+        // Undated floating issues can still be reconciled from historical
+        // cash flows. A trading route needs a verifiable accrual window.
+        if row["floatingCouponFlag"] == true {
+            anyhow::ensure!(
+                crate::lifecycle::timestamp(&row["placementDate"])?
+                    < crate::lifecycle::timestamp(&row["maturityDate"])?,
+                "invalid floating bond lifetime"
+            );
+        }
+        Ok(nominal)
+    }
+
+    // Pin the same contract fields as a live refresh, excluding mutable ACI.
+    // The broker UID and terms ID alone do not identify a coupon revision.
+    pub(crate) fn floating_bond_contract(&self) -> anyhow::Result<Option<Box<str>>> {
+        if self.manifest.family != InstrumentFamily::Bond
+            || self.source["instrument"]["floatingCouponFlag"] != true
+        {
+            return Ok(None);
+        }
+        let details = listing_details(InstrumentFamily::Bond, &self.source["instrument"])?;
+        Ok(Some(
+            evidence_digest(&serde_json::to_vec(&details)?).into_boxed_str(),
+        ))
     }
 
     // Historical accrual and coupon credits come from executed operations.
@@ -3564,7 +3586,7 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
-    fn floating_coupon_requires_unchanged_non_indexed_principal_for_history_only() {
+    fn undated_floating_coupon_requires_unchanged_non_indexed_principal_for_history_only() {
         let (mut reference, _) = crate::orders::tests::bond_fixture();
         reference.source["instrument"]["floatingCouponFlag"] = json!(true);
         assert!(reference.production_bond_history_nominal().is_err());

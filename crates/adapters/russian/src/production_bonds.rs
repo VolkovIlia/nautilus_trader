@@ -119,6 +119,7 @@ impl BondReferences {
         original: &VerifiedInstrument,
         next: VerifiedInstrument,
     ) -> anyhow::Result<()> {
+        original.check_execution_refresh(&next)?;
         let id = original.manifest.mapping.instrument;
         let accrued = next.bond_accrued()?;
         anyhow::ensure!(
@@ -308,14 +309,20 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
-    fn bond_sale_quote_is_bound_to_revision_and_live_interest() {
+    fn bond_sale_quote_is_bound_to_revision_and_live_interest(
+        #[values(false, true)] floating: bool,
+    ) {
         use nautilus_model::identifiers::ClientOrderId;
 
         let references = BondReferences {
             rows: Arc::default(),
             max_age_ns: 10,
         };
-        let (mut issue, terms) = crate::orders::tests::bond_fixture();
+        let (mut issue, terms) = if floating {
+            crate::orders::tests::floating_bond_fixture()
+        } else {
+            crate::orders::tests::bond_fixture()
+        };
         let row = &mut issue.source["instrument"];
         row["indexedNominalFlag"] = json!(false);
         row["placementDate"] = json!("1970-01-01T00:00:00.000000001Z");
@@ -392,6 +399,45 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn floating_bond_rejects_contract_changes_and_stale_coupon_releases() {
+        let references = BondReferences {
+            rows: Arc::default(),
+            max_age_ns: 10,
+        };
+        let (issue, _) = crate::orders::tests::floating_bond_fixture();
+        let id = issue.manifest.mapping.instrument;
+        references.update(&issue, issue.clone()).unwrap();
+        references
+            .for_order(id, 12.into(), Some(11.into()))
+            .unwrap();
+        let mut reset = issue.clone();
+        reset.observed_at = 15.into();
+        reset.source["instrument"]["aciValue"]["units"] = json!("0");
+        references.update(&issue, reset.clone()).unwrap();
+        assert!(
+            references
+                .for_order(id, 16.into(), Some(14.into()))
+                .is_err()
+        );
+        references
+            .for_order(id, 16.into(), Some(15.into()))
+            .unwrap();
+
+        for (field, value) in [
+            ("floatingCouponFlag", json!(false)),
+            ("couponQuantityPerYear", json!(4)),
+            ("indexedNominalFlag", json!(true)),
+            ("amortizationFlag", json!(true)),
+            ("maturityDate", serde_json::Value::Null),
+        ] {
+            let mut changed = reset.clone();
+            changed.observed_at = 17.into();
+            changed.source["instrument"][field] = value;
+            assert!(references.update(&issue, changed).is_err(), "{field}");
+        }
+    }
+
+    #[rstest::rstest]
     fn bond_admission_requires_a_continuous_reference_and_live_issue() {
         let references = BondReferences {
             rows: Arc::default(),
@@ -440,7 +486,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn partial_bond_buy_reservation_requires_stable_accrual_through_wallet_replay() {
+    fn partial_bond_buy_reservation_requires_stable_accrual_through_wallet_replay(
+        #[values(false, true)] floating: bool,
+    ) {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::OrderSide, identifiers::ClientOrderId};
 
@@ -448,7 +496,11 @@ mod tests {
             rows: Arc::default(),
             max_age_ns: 10,
         };
-        let (issue, terms) = crate::orders::tests::bond_fixture();
+        let (issue, terms) = if floating {
+            crate::orders::tests::floating_bond_fixture()
+        } else {
+            crate::orders::tests::bond_fixture()
+        };
         references.update(&issue, issue.clone()).unwrap();
         let order = PreparedOrder::prepare(
             "account",

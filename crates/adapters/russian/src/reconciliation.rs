@@ -1542,6 +1542,7 @@ mod tests {
     #[rstest::rstest]
     fn active_cash_list_checks_production_bond_limits_in_points_and_clean_rubles(
         #[values(false, true)] partial: bool,
+        #[values(false, true)] floating: bool,
     ) {
         use nautilus_model::enums::OrderSide;
 
@@ -1551,7 +1552,11 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bond.journal");
-        let (verified, terms) = bond_fixture();
+        let (verified, terms) = if floating {
+            crate::orders::tests::floating_bond_fixture()
+        } else {
+            bond_fixture()
+        };
         let id = UUID4::new();
         let order = PreparedOrder::prepare(
             "account",
@@ -1591,6 +1596,26 @@ mod tests {
         drop(journal);
         let journal =
             OrderJournal::reopen_scoped(&path, "account", Some(order.instrument())).unwrap();
+        let retained = journal.order(id).unwrap();
+        assert_eq!(retained, &order);
+        let mut changed = verified.clone();
+        changed.source["instrument"]["aciValue"]["units"] = json!("0");
+        assert!(retained.matches_listing(&changed));
+        changed.source["instrument"]["floatingCouponFlag"] = json!(!floating);
+        assert!(!retained.matches_listing(&changed));
+
+        if floating {
+            for (field, value) in [
+                ("couponQuantityPerYear", json!(4)),
+                ("indexedNominalFlag", json!(true)),
+                ("maturityDate", json!("1971-01-01T00:00:00Z")),
+                ("rateSpreadPct", json!({"units":"1"})),
+            ] {
+                let mut revised = verified.clone();
+                revised.source["instrument"][field] = value;
+                assert!(!retained.matches_listing(&revised), "{field}");
+            }
+        }
         let before = std::fs::read(&path).unwrap();
         let check = |value: &Value| {
             decode_active_requests(&json!({"orders":[value]}), Some(&journal), 15.into())

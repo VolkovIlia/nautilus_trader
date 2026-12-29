@@ -6229,6 +6229,12 @@ mod tests {
         client.instruments[1].source["instrument"]["indexedNominalFlag"] = serde_json::json!(false);
         assert_eq!(client.reported_bond_instruments(), vec![first]);
         assert!(client.reports_bond_settlement(second));
+        let row = &mut client.instruments[1].source["instrument"];
+        row["placementDate"] = serde_json::json!("2000-01-01T00:00:00Z");
+        row["maturityDate"] = serde_json::json!("2100-01-01T00:00:00Z");
+        assert_eq!(client.reported_bond_instruments(), vec![first, second]);
+        client.instruments[1].source["instrument"]["indexedNominalFlag"] = serde_json::json!(true);
+        assert_eq!(client.reported_bond_instruments(), vec![first]);
         assert!(!client.reports_bond_settlement(InstrumentId::from("UNKNOWN.MOEX")));
     }
 

@@ -652,16 +652,21 @@ Include each tradable issue in Rust's `additional_instruments` after the
 journal anchor or in Python's `order_scope`. Keep historical issues in
 the reconciliation inventory even after removing them from the order scope.
 Each order may contain multiple whole securities, subject to the issue's
-order and position limits. Each lot must contain one security. The selected
-bonds require fixed coupons, a fixed RUB nominal and no amortization.
+order and position limits. The selected bonds can pay fixed or floating
+coupons. Both require a fixed RUB nominal,
+one security per lot, explicit placement and maturity dates and no amortization.
 Order previews, submissions and replacements require an explicit
 `indexedNominalFlag=false` even if current and initial nominal values
 agree. Fixed-coupon history can still replay legacy references without this flag.
 
-For reconciliation only, the inventory can also include floating-coupon bonds
-with an explicit `indexedNominalFlag=false`, unchanged RUB principal, one security
-per lot, no amortization and a finite term. Keep these issues outside the
-trading scope. The client takes accrued interest from each executed operation,
+The journal binds a floating-coupon order to its verified contract, including
+the coupon frequency, reference rate and spread when supplied. A change to
+these fields blocks replacement and recovery against the revised listing.
+Accrued interest can change independently. A change invalidates pending
+admission and the client requires fresh price evidence. Keep historical
+positions with incomplete dates outside the order scope.
+
+The client takes accrued interest from each executed operation,
 coupon credits from separate payments and current accrued interest from the
 portfolio observation. It never projects coupon rates or uses today's reference
 accrual to reconstruct an earlier payment.

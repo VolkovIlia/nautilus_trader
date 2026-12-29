@@ -656,6 +656,29 @@ mod tests {
 
         match family {
             InstrumentFamily::Bond => {
+                let mut floating = config.clone();
+                floating.reconciliation.instruments[0].source["instrument"]["floatingCouponFlag"] =
+                    json!(true);
+                let enabled = policy(floating.clone(), value, value);
+                assert_eq!(
+                    check(enabled.as_ref(), buy.init_event(), None).unwrap(),
+                    checked
+                );
+                assert_eq!(
+                    check(enabled.as_ref(), sell.init_event(), Some(target)).unwrap(),
+                    checked
+                );
+                floating.reconciliation.instruments[0].source["instrument"]["indexedNominalFlag"] =
+                    json!(true);
+                assert!(
+                    check(
+                        policy(floating, value, value).as_ref(),
+                        buy.init_event(),
+                        None
+                    )
+                    .is_err()
+                );
+
                 let mut indexed = config;
                 indexed.reconciliation.instruments[0].source["instrument"]["indexedNominalFlag"] =
                     json!(true);

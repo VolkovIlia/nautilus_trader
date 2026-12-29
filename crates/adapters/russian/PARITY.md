@@ -3478,7 +3478,7 @@ or before the first account request and maturity strictly after the last
 account response. A missing or unverified window also fails this check.
 `bond_terms` indicates that the cash route could not verify the RUB nominal,
 clean percentage quotation or nonnegative accrued interest. Production
-also requires one security per lot, fixed coupons and an unchanged,
+also requires one security per lot, a known coupon type and an unchanged,
 explicitly non-indexed, non-amortizing principal. These checks use the
 same listing rules as `check_cash_order`. They preserve the original
 capacity and exchange flags even when several constraints apply.
@@ -5410,9 +5410,18 @@ price increment and the submitted limit. The signed RUB payment must equal
 the sum of price times native quantity, including accrued interest for
 production bonds. Fees are reconciled separately.
 
-For floating-coupon issues with a verified unchanged, non-indexed RUB nominal,
-the cash client can recover holdings and value them in Portfolio from confirmed
-operations. Order admission still requires a fixed coupon. A synthetic replay
+A dated floating-coupon issue with verified unchanged, non-indexed RUB
+principal uses the same cash DAY limits as a fixed-coupon issue. The
+journal retains a digest of the verified contract independently of accrued
+interest. An older production order without this evidence cannot be
+reclassified as a floating-coupon order. Pending commands and wallet
+observations spanning an accrual reset require a fresh check. Offline
+tests cover the reference reset, remaining purchase reserve, sale quote,
+replacement and restart after a partial fill. Broker execution and actual
+coupon posting on these issues remain unconfirmed.
+
+The cash client can recover holdings and value them in Portfolio from
+confirmed operations even outside the trading scope. A synthetic replay
 covers two purchases, a partial sale, three fees and a coupon credit. Each
 retained final fee must match the commission allocated to that trade. A pending
 fee defers valuation of the affected issue.
@@ -6526,7 +6535,7 @@ it exits. Disposal is final for that client. Keep its original journal
 and cache when restarting.
 
 During active cash recovery, purchases and sales must match the retained
-terms and lot size. For fixed coupon bonds the nominal must also match.
+terms and lot size. For both fixed and floating coupons the nominal must also match.
 The client converts only the remaining lots to security units. It compares
 the aggregate sale quantity per instrument with the broker's blocked
 securities. A sale contributes no cash to the purchase reserve.
