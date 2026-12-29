@@ -90,6 +90,7 @@ use nautilus_portfolio::portfolio::is_snapshot_timer;
 use nautilus_risk::engine::{MixedSubmissionsRoute, RiskEngine};
 use nautilus_system::{
     config::NautilusKernelConfig,
+    event_store::EventStoreFactory,
     kernel::NautilusKernel,
     trader::{BacktestOrderCounts, Trader},
 };
@@ -916,6 +917,7 @@ pub struct BacktestEngine {
     accumulator: TimeEventAccumulator,
     run_config_id: Option<String>,
     run_id: Option<UUID4>,
+    event_store_run_id: Option<String>,
     #[cfg(feature = "streaming")]
     replay_mode: ReplayMode,
     venues: IndexMap<Venue, Rc<RefCell<SimulatedExchange>>>,
@@ -971,7 +973,33 @@ impl BacktestEngine {
         cache_config.drop_instruments_on_reset = false;
         config.cache = Some(cache_config);
 
-        let kernel = NautilusKernel::new("BacktestEngine".to_string(), config.clone())?;
+        let factory: Option<EventStoreFactory> = if let Some(store) = config.event_store.clone() {
+            anyhow::ensure!(
+                config.instance_id.is_some(),
+                "event_store requires a stable instance_id"
+            );
+            anyhow::ensure!(
+                !store.base_dir.as_os_str().is_empty(),
+                "event_store requires a base_dir"
+            );
+            anyhow::ensure!(
+                store.replay_from_run_id.is_none() || config.load_state,
+                "Event-store replay requires load_state=true"
+            );
+            Some(Box::new(move |instance_id, clock| {
+                Ok(Box::new(
+                    nautilus_event_store::EventStoreLifecycle::boot_for_backtest(
+                        store,
+                        instance_id,
+                        clock,
+                    )?,
+                ))
+            }))
+        } else {
+            None
+        };
+        let kernel =
+            NautilusKernel::new_with("BacktestEngine".to_string(), config.clone(), None, factory)?;
         let instance_id = kernel.instance_id;
 
         #[cfg(feature = "python")]
@@ -993,6 +1021,7 @@ impl BacktestEngine {
             accumulator: TimeEventAccumulator::new(),
             run_config_id: None,
             run_id: None,
+            event_store_run_id: None,
             #[cfg(feature = "streaming")]
             replay_mode: ReplayMode::OneShot,
             venues: IndexMap::new(),
@@ -1071,6 +1100,12 @@ impl BacktestEngine {
     #[must_use]
     pub const fn run_id(&self) -> Option<UUID4> {
         self.run_id
+    }
+
+    /// Returns the current or most recently sealed journal run ID.
+    #[must_use]
+    pub fn event_store_run_id(&self) -> Option<&str> {
+        self.event_store_run_id.as_deref()
     }
 
     /// Returns when the last run started, if any.
@@ -3253,6 +3288,21 @@ impl BacktestEngine {
         run_config_id: Option<String>,
         streaming: bool,
     ) -> anyhow::Result<()> {
+        if self.kernel.is_event_store_replay_configured() {
+            anyhow::ensure!(
+                self.run_id.is_none(),
+                "reset the engine before another event-store replay"
+            );
+            anyhow::ensure!(
+                self.venues.is_empty() && self.replay_metadata.ts_first.is_none(),
+                "event-store replay cannot include simulated venues or market data"
+            );
+            let at = start.unwrap_or_default();
+            let clocks = self.collect_all_clocks();
+            self.initialize_run_owners(at, run_config_id, &clocks)?;
+            return Ok(());
+        }
+
         self.validate_run_data(streaming)?;
         // The capture batch already contributed its unconsumed suffix. Append
         // later timestamp-aligned chunks before their cursors start moving.
@@ -3317,12 +3367,6 @@ impl BacktestEngine {
                 }
             }
             self.initialize_run(start_ns, run_config_id, &clocks)?;
-
-            if self.kernel.is_event_store_replay() {
-                self.log_pre_run();
-                Self::drain_callbacks()?;
-                return Ok(());
-            }
 
             {
                 let portfolio = self.kernel.portfolio.borrow().clone_shallow();
@@ -3446,6 +3490,11 @@ impl BacktestEngine {
             });
         }
         // Only a successfully started kernel can accept subsequent streaming chunks.
+        self.event_store_run_id = self
+            .kernel
+            .event_store()
+            .and_then(|store| store.run_id())
+            .map(str::to_owned);
         self.run_id = Some(UUID4::new());
         Ok(())
     }
@@ -3848,6 +3897,14 @@ impl BacktestEngine {
     }
 
     fn finish_run(&mut self) -> anyhow::Result<()> {
+        if self.kernel.is_event_store_replay() {
+            logging_clock_set_realtime_mode();
+            self.kernel.seal_event_store()?;
+            self.run_finished = Some(UnixNanos::from(nanos_since_unix_epoch()));
+            self.backtest_end = Some(self.kernel.clock.borrow().timestamp_ns());
+            return Ok(());
+        }
+
         if let Some(error) = &self.terminal_error {
             anyhow::bail!("{error}");
         }
@@ -3871,6 +3928,8 @@ impl BacktestEngine {
                 self.settle_error_callbacks(e)
             }
         })?;
+
+        self.kernel.seal_event_store()?;
 
         for id in &self.pending_depth {
             anyhow::ensure!(
@@ -4210,6 +4269,7 @@ impl BacktestEngine {
         }
 
         let mut result = self.stop_for_reset();
+        result = result.and(self.kernel.seal_event_store());
         #[cfg(feature = "streaming")]
         self.cancel_catalog_reads();
 
@@ -4252,6 +4312,7 @@ impl BacktestEngine {
         self.mixed_pending_checkpoint = None;
         self.run_config_id = None;
         self.run_id = None;
+        self.event_store_run_id = None;
         self.run_started = None;
         self.run_finished = None;
         self.backtest_start = None;
@@ -14899,6 +14960,81 @@ mod tests {
         engine.drain_command_queues().unwrap();
         assert_eq!(trace.borrow().as_slice(), ["startup callback", "command"]);
         engine.end().unwrap();
+    }
+
+    #[rstest]
+    fn test_event_store_backtest_seals_status_and_replays_without_strategy(
+        #[values(false, true)] streaming: bool,
+    ) {
+        use nautilus_event_store::{RunStatus, validate_event_store_replay_source};
+        use nautilus_system::event_store::EventStoreConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let instance = UUID4::new();
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let loss = InstrumentStatus::new(
+            id,
+            MarketStatusAction::None,
+            20.into(),
+            25.into(),
+            Some("STATUS_UNAVAILABLE".into()),
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut config = BacktestEngineConfig {
+            instance_id: Some(instance),
+            event_store: Some(EventStoreConfig {
+                base_dir: dir.path().into(),
+                ..Default::default()
+            }),
+            run_analysis: false,
+            ..Default::default()
+        };
+        let mut engine = BacktestEngine::new(config.clone()).unwrap();
+        engine
+            .add_data(vec![Data::InstrumentStatus(loss)], None, false, true)
+            .unwrap();
+        engine.run(None, None, None, streaming).unwrap();
+        let run = engine.event_store_run_id().unwrap().to_string();
+
+        if streaming {
+            assert_eq!(
+                engine.kernel().event_store().unwrap().run_id(),
+                Some(run.as_str())
+            );
+            engine.end().unwrap();
+        }
+        let manifest =
+            validate_event_store_replay_source(dir.path(), &instance.to_string(), &run).unwrap();
+        assert_eq!(manifest.status, RunStatus::Ended);
+        assert!(
+            manifest
+                .feature_flags
+                .iter()
+                .any(|flag| flag == "event_store.backtest")
+        );
+        engine.reset().unwrap();
+        assert!(engine.event_store_run_id().is_none());
+        engine.run(None, None, None, false).unwrap();
+        assert_ne!(engine.event_store_run_id(), Some(run.as_str()));
+        engine.dispose();
+        drop(engine);
+
+        config.load_state = true;
+        config.event_store.as_mut().unwrap().replay_from_run_id = Some(run);
+        let mut replay = BacktestEngine::new(config).unwrap();
+        replay.run(None, None, None, false).unwrap();
+        assert!(replay.kernel().is_event_store_replay());
+        assert!(!replay.kernel().trader.borrow().is_running());
+        assert!(replay.kernel().cache.borrow().has_trading_status_gap(&id));
+        assert_eq!(
+            replay.kernel().cache.borrow().instrument_status_count(&id),
+            1
+        );
+        assert!(replay.run(None, None, None, true).is_err());
+        replay.dispose();
     }
 
     #[rstest]

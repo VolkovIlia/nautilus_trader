@@ -74,6 +74,7 @@ const RUN_STARTED_TOPIC: &str = "run.lifecycle.RunStarted";
 const RUN_STARTED_PAYLOAD_TYPE: &str = "RunStarted";
 const RUN_ENDED_TOPIC: &str = "run.lifecycle.RunEnded";
 const RUN_ENDED_PAYLOAD_TYPE: &str = "RunEnded";
+const BACKTEST_FLAG: &str = "event_store.backtest";
 const REPLAY_ONLY_FLAG: &str = "event_store.replay_only";
 
 fn is_replay_only(manifest: &RunManifest) -> bool {
@@ -119,6 +120,7 @@ type SharedMarkerCapture = Rc<RefCell<Option<DataMarkerCapture>>>;
 /// opens a run.
 #[derive(Clone)]
 pub struct EventStoreLifecycleOptions {
+    backtest: bool,
     registry_factory: Arc<RegistryFactory>,
     backend_opener: Arc<BackendOpener>,
     marker_registry_factory: Arc<MarkerRegistryFactory>,
@@ -134,6 +136,7 @@ impl Debug for EventStoreLifecycleOptions {
 impl Default for EventStoreLifecycleOptions {
     fn default() -> Self {
         Self {
+            backtest: false,
             registry_factory: Arc::new(default_registry),
             backend_opener: Arc::new(default_backend_opener),
             marker_registry_factory: Arc::new(DataMarkerExtractorRegistry::default_registry),
@@ -497,6 +500,28 @@ impl EventStoreLifecycle {
         )
     }
 
+    /// Boots an isolated simulation journal. A backtest always starts fresh
+    /// unless it explicitly requests a sealed run for offline inspection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if interrupted simulation runs cannot be enumerated.
+    pub fn boot_for_backtest(
+        config: EventStoreConfig,
+        instance_id: UUID4,
+        clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Self> {
+        Self::boot_with_options(
+            Some(config),
+            instance_id,
+            clock,
+            EventStoreLifecycleOptions {
+                backtest: true,
+                ..EventStoreLifecycleOptions::default()
+            },
+        )
+    }
+
     /// Boots the wrapper at kernel construction time with process-local lifecycle options.
     ///
     /// `EventStoreConfig` remains serializable. `options` carries runtime-only construction
@@ -513,7 +538,7 @@ impl EventStoreLifecycle {
         options: EventStoreLifecycleOptions,
     ) -> anyhow::Result<Self> {
         let (recovered, parent_run_id) = if let Some(cfg) = config.as_ref() {
-            let outcome = recover_predecessors(&cfg.base_dir, &instance_id.to_string())?;
+            let outcome = recover_runs(&cfg.base_dir, &instance_id.to_string(), options.backtest)?;
             if !outcome.recovered.is_empty() {
                 log::info!(
                     "Sealed {} crashed event-store predecessor(s); parent_run_id={:?}",
@@ -678,6 +703,7 @@ impl EventStoreLifecycle {
         }
         let run_id = session.run_id().to_string();
         if let Err(e) = session.close(ts_init) {
+            self.halt.callback()(HaltReason::BackendError(e.to_string()));
             log::error!(
                 "Failed to seal event-store run {run_id} on graceful stop: {e}; run will be sealed as CrashedRecovered on next boot",
             );
@@ -718,6 +744,11 @@ impl EventStoreLifecycle {
     /// Returns a snapshot anchorer for the open run, when capture is active.
     #[must_use]
     pub fn snapshot_anchorer(&self) -> Option<SnapshotAnchorer> {
+        // A simulation has no durable cache backing. Replay the entire journal
+        // instead of referring to a frame that disappears on reset or disposal.
+        if self.options.backtest {
+            return None;
+        }
         self.session
             .as_ref()
             .and_then(EventStoreSession::snapshot_anchorer)
@@ -795,12 +826,21 @@ pub fn recover_predecessors(
     base_dir: &Path,
     instance_id: &str,
 ) -> Result<RecoveryOutcome, EventStoreError> {
-    let manifests = RedbBackend::list_runs(base_dir, instance_id)?;
+    recover_runs(base_dir, instance_id, false)
+}
+
+fn recover_runs(
+    base_dir: &Path,
+    instance_id: &str,
+    backtest: bool,
+) -> Result<RecoveryOutcome, EventStoreError> {
+    let mut manifests = RedbBackend::list_runs(base_dir, instance_id)?;
+    manifests.retain(|run| run.feature_flags.iter().any(|flag| flag == BACKTEST_FLAG) == backtest);
     let mut outcome = RecoveryOutcome::default();
 
     let operational = manifests.iter().filter(|m| !is_replay_only(m));
 
-    if !operational.clone().any(|m| m.status == RunStatus::Running) {
+    if !backtest && !operational.clone().any(|m| m.status == RunStatus::Running) {
         // A linked child supersedes its parent even if the clock moved backwards.
         // Inspecting a predecessor does not acknowledge live recovery.
         let parents: indexmap::IndexSet<_> = operational
@@ -886,7 +926,7 @@ pub fn recover_predecessors(
             status: final_status,
         });
 
-        if !replay_only && matches!(final_status, RunStatus::CrashedRecovered) {
+        if !backtest && !replay_only && matches!(final_status, RunStatus::CrashedRecovered) {
             outcome.parent_run_id = Some(run_id);
         }
     }
@@ -974,7 +1014,7 @@ pub fn open_run_with_options(
     clock: &'static AtomicTime,
     options: &EventStoreLifecycleOptions,
 ) -> Result<EventStoreSession, BootError> {
-    let manifest = build_manifest(
+    let mut manifest = build_manifest(
         config,
         instance_id,
         run_id,
@@ -982,6 +1022,10 @@ pub fn open_run_with_options(
         start_ts_init,
         components.clone(),
     );
+
+    if options.backtest {
+        manifest.feature_flags.push(BACKTEST_FLAG.to_string());
+    }
 
     let backend = options.open_backend(config, &manifest)?;
 
@@ -1133,7 +1177,7 @@ fn build_manifest(
 ) -> RunManifest {
     let mut feature_flags = config.identity.feature_flags.clone();
     // Only the kernel's replay configuration can identify a non-trading run.
-    feature_flags.retain(|flag| flag != REPLAY_ONLY_FLAG);
+    feature_flags.retain(|flag| flag != REPLAY_ONLY_FLAG && flag != BACKTEST_FLAG);
     if config.replay_from_run_id.is_some() {
         feature_flags.push(REPLAY_ONLY_FLAG.to_string());
     }
@@ -2792,6 +2836,40 @@ mod tests {
         fn high_watermark(&self) -> Result<u64, EventStoreError> {
             Ok(0)
         }
+    }
+
+    #[rstest]
+    fn backtest_and_live_recovery_are_isolated_in_the_same_directory() {
+        let tmp = TempDir::new().unwrap();
+        let config = make_config(tmp.path().to_path_buf());
+        seed_crashed_predecessor(&config, "trading", CrashPoint::AfterCommitBeforeSnapshot);
+        let options = EventStoreLifecycleOptions {
+            backtest: true,
+            ..Default::default()
+        };
+        let session = open_run_with_options(
+            &config,
+            INSTANCE_ID,
+            "simulation".into(),
+            None,
+            UnixNanos::from(2_000),
+            &RegisteredComponents::default(),
+            HaltSignal::new(),
+            get_atomic_clock_static(),
+            &options,
+        )
+        .unwrap();
+        drop(session);
+
+        let live = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        assert_eq!(live.recovered.len(), 1);
+        assert_eq!(live.parent_run_id.as_deref(), Some("trading"));
+        let simulated = recover_runs(tmp.path(), INSTANCE_ID, true).unwrap();
+        assert_eq!(simulated.recovered.len(), 1);
+        assert_eq!(simulated.recovered[0].run_id, "simulation");
+        assert!(simulated.parent_run_id.is_none());
+        let next = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        assert_eq!(next.parent_run_id, live.parent_run_id);
     }
 
     #[rstest]

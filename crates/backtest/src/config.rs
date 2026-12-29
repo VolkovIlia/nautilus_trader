@@ -49,9 +49,9 @@ use nautilus_model::{
 use nautilus_persistence::config::DataCatalogConfig;
 use nautilus_portfolio::config::PortfolioConfig;
 use nautilus_risk::engine::config::RiskEngineConfig;
-use nautilus_system::config::NautilusKernelConfig;
 #[cfg(feature = "streaming")]
 use nautilus_system::config::StreamingConfig;
+use nautilus_system::{config::NautilusKernelConfig, event_store::EventStoreConfig};
 use nautilus_trading::ImportableControllerConfig;
 use rust_decimal::Decimal;
 use ustr::Ustr;
@@ -101,6 +101,8 @@ pub struct BacktestEngineConfig {
     pub logging: LoggerConfig,
     /// The unique instance identifier for the kernel.
     pub instance_id: Option<UUID4>,
+    /// Native simulation journal or explicit offline replay source.
+    pub event_store: Option<EventStoreConfig>,
     /// The timeout for all clients to connect and initialize.
     #[builder(default = Duration::from_mins(1))]
     pub timeout_connection: Duration,
@@ -1344,6 +1346,25 @@ impl BacktestRunConfig {
             ConfigError::invalid_value("replay", "only one scheduled replay may own a run"),
         );
 
+        let inspection = self
+            .engine
+            .event_store
+            .as_ref()
+            .is_some_and(|store| store.replay_from_run_id.is_some());
+
+        if inspection {
+            errors.check(
+                owners == 0
+                    && self.data.is_empty()
+                    && self.venues.is_empty()
+                    && self.chunk_size.is_none(),
+                ConfigError::invalid_value(
+                    "event_store",
+                    "offline inspection cannot include simulated venues, data or scheduled replay",
+                ),
+            );
+        }
+
         if self.historical_mixed.is_some() || self.historical_futures.is_some() {
             errors.check(
                 self.data.is_empty() && self.chunk_size.is_none(),
@@ -1462,7 +1483,7 @@ impl BacktestRunConfig {
                 );
                 errors.check(matches!((self.start,self.end), (Some(start),Some(end)) if !start.is_zero() && start < end),
                     ConfigError::invalid_value("replay", "explicit positive start and later end required"));
-            } else if self.venues.is_empty() {
+            } else if !inspection && self.venues.is_empty() {
                 errors.push(ConfigError::empty_field("venues"));
             }
             errors.check(

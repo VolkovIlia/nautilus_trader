@@ -5556,6 +5556,7 @@ dependencies = [
  "nautilus-common",
  "nautilus-core",
  "nautilus-data",
+ "nautilus-event-store",
  "nautilus-execution",
  "nautilus-indicators",
  "nautilus-model",

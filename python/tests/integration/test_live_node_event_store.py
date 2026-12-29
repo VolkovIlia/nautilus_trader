@@ -22,6 +22,10 @@ from textwrap import dedent
 
 import pytest
 
+from nautilus_trader.backtest import BacktestEngine
+from nautilus_trader.backtest import BacktestEngineConfig
+from nautilus_trader.backtest import BacktestNode
+from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.common import Environment
 from nautilus_trader.core import UUID4
 from nautilus_trader.live import DataClientConfig
@@ -324,3 +328,172 @@ async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: 
     finally:
         replay.dispose()
     assert connections == ["connect", "disconnect"]
+    if not missing:
+        _check_backtest_node_status(instance, journal, instrument)
+
+
+def _check_backtest_node_status(
+    instance: UUID4,
+    journal: Path,
+    instrument: InstrumentId,
+) -> None:
+    config = BacktestRunConfig(
+        id="MOEX",
+        venues=[],
+        data=[],
+        engine=BacktestEngineConfig(
+            instance_id=instance,
+            event_store=EventStoreConfig(
+                str(journal.parent.parent), replay_from_run_id=journal.stem
+            ),
+            run_analysis=False,
+        ),
+        dispose_on_completion=False,
+        raise_exception=True,
+    )
+    node = BacktestNode([config])
+    try:
+        assert len(node.run()) == 1
+        assert node.get_engine_cache("MOEX").has_trading_status_gap(instrument)
+        assert node.get_engine_cache("MOEX").instrument_status_count(instrument) == 1
+        child = node.get_event_store_run_id("MOEX")
+        assert child
+        assert child != journal.stem
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_backtest_journal_restart_and_node_replay(tmp_path: Path, streaming: bool) -> None:
+    """A closed simulation is readable before disposal and keeps its identity across reset."""
+    instance = UUID4()
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    loss = InstrumentStatus(
+        instrument, MarketStatusAction.NONE, 20, 25, reason="STATUS_UNAVAILABLE"
+    )
+    config = BacktestEngineConfig(
+        instance_id=instance,
+        event_store=EventStoreConfig(str(tmp_path)),
+        run_analysis=False,
+    )
+    assert config.event_store.base_dir == str(tmp_path)
+    engine = BacktestEngine(config)
+    try:
+        engine.add_data([loss], validate=False)
+        engine.run(streaming=streaming)
+        journal_id = engine.event_store_run_id
+        assert journal_id
+        if streaming:
+            engine.end()
+        assert engine.event_store_run_id == journal_id
+        assert engine.cache.has_trading_status_gap(instrument)
+        engine.reset()
+        assert engine.event_store_run_id is None
+        engine.run()
+        assert engine.event_store_run_id != journal_id
+    finally:
+        engine.dispose()
+
+    _check_backtest_node_status(
+        instance, tmp_path / str(instance) / f"{journal_id}.redb", instrument
+    )
+
+
+def test_backtest_journal_rejects_missing_source_and_mixed_data(tmp_path: Path) -> None:
+    """Explicit inspection must never silently start a simulation."""
+    with pytest.raises(ValueError, match="instance_id"):
+        BacktestEngineConfig(event_store=EventStoreConfig(str(tmp_path)))
+    with pytest.raises(ValueError, match="load_state"):
+        BacktestEngineConfig(
+            event_store=EventStoreConfig(str(tmp_path), replay_from_run_id="missing"),
+            instance_id=UUID4(),
+            load_state=False,
+        )
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            instance_id=UUID4(),
+            event_store=EventStoreConfig(str(tmp_path), replay_from_run_id="missing"),
+            run_analysis=False,
+        ),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="event-store replay did not start"):
+            engine.run()
+        assert engine.run_id is None
+        assert engine.event_store_run_id is None
+        status = InstrumentStatus(
+            InstrumentId.from_str("SBER-TQBR.MOEX"), MarketStatusAction.TRADING, 1, 1
+        )
+        engine.add_data([status], validate=False)
+        with pytest.raises(RuntimeError, match="cannot include"):
+            engine.run()
+        assert not engine.is_event_store_replay
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_backtest_cannot_acknowledge_a_live_crash(tmp_path: Path) -> None:
+    """A simulation sharing the directory is inspectable but never a trading parent."""
+    instance = UUID4()
+    source = await asyncio.to_thread(_crash_after_run_started, tmp_path, instance)
+    store = EventStoreConfig(str(tmp_path))
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    loss = InstrumentStatus(
+        instrument, MarketStatusAction.NONE, 20, 25, reason="STATUS_UNAVAILABLE"
+    )
+    engine = BacktestEngine(
+        BacktestEngineConfig(instance_id=instance, event_store=store, run_analysis=False),
+    )
+    try:
+        engine.add_data([loss], validate=False)
+        engine.run()
+        simulation = engine.event_store_run_id
+        assert simulation is not None
+    finally:
+        engine.dispose()
+
+    replay = LiveNode.build(
+        "INSPECT",
+        LiveNodeConfig(
+            environment=Environment.SANDBOX,
+            instance_id=instance,
+            event_store=EventStoreConfig(str(tmp_path), replay_from_run_id=simulation),
+        ),
+    )
+    try:
+        async with asyncio.timeout(10):
+            await replay.run_async()
+        assert replay.is_event_store_replay
+        assert replay.cache.has_trading_status_gap(instrument)
+    finally:
+        replay.dispose()
+    del replay
+
+    trading = LiveNode.build(
+        "TRADING",
+        LiveNodeConfig(
+            environment=Environment.SANDBOX,
+            instance_id=instance,
+            event_store=store,
+            exec_engine=LiveExecutionEngineConfig(reconciliation=False),
+            delay_post_stop_secs=0,
+        ),
+    )
+    try:
+        assert trading.event_store_parent_run_id == source.stem
+        handle = trading.handle()
+        cache = trading.cache
+        task = asyncio.create_task(trading.run_async())
+        try:
+            await eventually(lambda: handle.is_running or task.done(), timeout_secs=10)
+            assert handle.is_running
+            assert not cache.has_trading_status_gap(instrument)
+            assert cache.instrument_status_count(instrument) == 0
+        finally:
+            handle.stop()
+            async with asyncio.timeout(10):
+                await task
+    finally:
+        trading.dispose()

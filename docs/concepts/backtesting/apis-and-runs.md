@@ -256,6 +256,54 @@ data = BacktestDataConfig(
 )
 ```
 
+## Native event journals
+
+Pass `event_store` and a stable `instance_id` in `BacktestEngineConfig` to
+record a run. In Rust, use `nautilus_system::event_store::EventStoreConfig`.
+In Python, both backtest APIs accept the same `EventStoreConfig` as
+[LiveNode](../../how_to/configure_live_trading.md#record-and-recover-a-python-live-node).
+
+A simulation starts with its configured inputs. Its journal has the
+`event_store.backtest` flag. Automatic recovery keeps simulated runs separate
+from trading runs even when they share the same directory and instance ID.
+The simulation retains the event history because its in-memory position
+snapshots disappear on reset. Use `engine.event_store_run_id` to identify
+the journal until reset. With a node, use `node.get_event_store_run_id(config.id)`.
+The journal closes at the end of a one-shot run or when you call `end()`
+after the last streaming chunk.
+
+To inspect a sealed journal, select its run ID explicitly. For example, this
+function reads the trading status of a MOEX instrument from a recorded run.
+
+```python
+from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.config import EventStoreConfig
+from nautilus_trader.core import UUID4
+from nautilus_trader.model import InstrumentId
+
+
+def status_gap(directory: str, instance_id: UUID4, journal_id: str) -> bool:
+    config = BacktestEngineConfig(
+        instance_id=instance_id,
+        load_state=True,
+        event_store=EventStoreConfig(directory, replay_from_run_id=journal_id),
+    )
+    engine = BacktestEngine(config)
+    try:
+        engine.run()
+        return engine.cache.has_trading_status_gap(InstrumentId.from_str("SBER-TQBR.MOEX"))
+    finally:
+        engine.dispose()
+```
+
+With `BacktestNode`, set `venues=[]`, `data=[]`, `raise_exception=True` and
+`dispose_on_completion=False` in the run configuration. Read the cache with
+`node.get_engine_cache(config.id)` before disposal. Offline inspection restores
+recorded cache events and skips strategy startup, market data and simulated
+settlement. It cannot reconstruct unrecorded events. A live journal that
+references a position anchor requires its original cache blob. Restoration
+fails if the blob is unavailable.
+
 ## Shutdown on error
 
 Set `BacktestEngineConfig.shutdown_on_error=True` to request a normal shutdown when the Rust logger

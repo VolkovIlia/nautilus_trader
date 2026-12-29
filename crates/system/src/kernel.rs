@@ -1109,6 +1109,24 @@ impl NautilusKernel {
         Trader::save_state(&self.trader)
     }
 
+    /// Seals a completed run without disposing a reusable kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal halted before or during close.
+    pub fn seal_event_store(&mut self) -> anyhow::Result<()> {
+        if let Some(event_store) = self.event_store.as_deref_mut() {
+            self.exec_engine.borrow_mut().set_snapshot_anchorer(None);
+            let now = self.clock.borrow().timestamp_ns();
+            event_store.seal(now);
+            anyhow::ensure!(
+                !event_store.is_halted(),
+                "event store halted before completing the journal"
+            );
+        }
+        Ok(())
+    }
+
     /// Returns the kernel-managed event-store integration, when one was injected.
     ///
     /// Callers wire an implementation through
@@ -1224,14 +1242,9 @@ impl NautilusKernel {
         self.portfolio.borrow_mut().reset();
         self.cancel_timers();
 
-        // BacktestEngine::end() does not call finalize_stop, so dispose() seals the
-        // run for non-streaming backtests. finalize_stop (live) consumes the session
-        // first; this call is then a no-op. Callers that skip dispose entirely fall
-        // back to the event-store implementation's Drop.
-        if let Some(event_store) = self.event_store.as_deref_mut() {
-            self.exec_engine.borrow_mut().set_snapshot_anchorer(None);
-            let ts_dispose = self.clock.borrow().timestamp_ns();
-            event_store.seal(ts_dispose);
+        // A run interrupted before normal finalization can still own the journal.
+        if let Err(e) = self.seal_event_store() {
+            errors.push(e.to_string());
         }
 
         let close_result = self.close_streaming_writer();

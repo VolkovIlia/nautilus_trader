@@ -51,6 +51,7 @@ use nautilus_model::{
 use nautilus_persistence::config::{DataCatalogConfig, StreamingConfig};
 use nautilus_portfolio::config::PortfolioConfig;
 use nautilus_risk::engine::config::RiskEngineConfig;
+use nautilus_system::python::config::PyEventStoreConfig;
 use nautilus_trading::ImportableControllerConfig;
 use pyo3::{
     Bound, Py, PyAny, PyResult, Python,
@@ -94,6 +95,8 @@ impl BacktestEngineConfig {
         streaming = None,
         catalogs = None,
         emulator = None,
+        *,
+        event_store = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -120,12 +123,20 @@ impl BacktestEngineConfig {
         streaming: Option<StreamingConfig>,
         catalogs: Option<Vec<DataCatalogConfig>>,
         emulator: Option<OrderEmulatorConfig>,
-    ) -> Self {
+        event_store: Option<PyEventStoreConfig>,
+    ) -> PyResult<Self> {
         let defaults = Self::default();
-        Self {
+        let load_state = PyEventStoreConfig::resolve_load_state(
+            event_store.as_ref(),
+            instance_id,
+            load_state,
+            defaults.load_state,
+        )?;
+        Ok(Self {
             environment: Environment::Backtest,
             trader_id: trader_id.unwrap_or_default(),
-            load_state: load_state.unwrap_or(defaults.load_state),
+            load_state,
+            event_store: event_store.map(|store| store.0),
             save_state: save_state.unwrap_or(defaults.save_state),
             shutdown_on_error: shutdown_on_error.unwrap_or(defaults.shutdown_on_error),
             bypass_logging: bypass_logging.unwrap_or(defaults.bypass_logging),
@@ -147,7 +158,12 @@ impl BacktestEngineConfig {
             controller,
             streaming,
             catalogs: catalogs.unwrap_or_default(),
-        }
+        })
+    }
+
+    #[getter]
+    fn event_store(&self) -> Option<PyEventStoreConfig> {
+        self.event_store.clone().map(PyEventStoreConfig)
     }
 
     #[getter]

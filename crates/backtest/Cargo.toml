@@ -27,6 +27,7 @@ mimalloc = []
 defi = [
   "nautilus-common/defi",
   "nautilus-data/defi",
+  "nautilus-event-store/defi",
   "nautilus-model/defi",
   "nautilus-persistence?/defi",
 ]
@@ -67,6 +68,7 @@ nautilus-analysis = { workspace = true }
 nautilus-common = { workspace = true }
 nautilus-core = { workspace = true }
 nautilus-data = { workspace = true }
+nautilus-event-store = { workspace = true }
 nautilus-execution = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-persistence = { workspace = true, optional = true }

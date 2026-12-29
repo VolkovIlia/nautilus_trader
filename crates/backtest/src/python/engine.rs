@@ -818,6 +818,18 @@ impl PyBacktestEngine {
         self.0.run_config_id().map(str::to_string)
     }
 
+    /// Returns the journal run ID, retained until reset.
+    #[getter]
+    fn event_store_run_id(&self) -> Option<String> {
+        self.0.event_store_run_id().map(str::to_owned)
+    }
+
+    /// Whether this run loaded an offline journal without starting the trader.
+    #[getter]
+    fn is_event_store_replay(&self) -> bool {
+        self.0.kernel().is_event_store_replay()
+    }
+
     /// Returns the last run ID, if any.
     #[getter]
     #[pyo3(name = "run_id")]

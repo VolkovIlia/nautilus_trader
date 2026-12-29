@@ -120,6 +120,15 @@ impl BacktestNode {
         self.dispose();
     }
 
+    /// Returns the journal run ID for a built backtest.
+    #[pyo3(name = "get_event_store_run_id")]
+    fn py_get_event_store_run_id(&self, run_config_id: &str) -> PyResult<Option<String>> {
+        Ok(self
+            .require_engine(run_config_id)?
+            .event_store_run_id()
+            .map(str::to_owned))
+    }
+
     /// Returns the cache for the given run config engine.
     ///
     /// # Errors
