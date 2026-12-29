@@ -2168,6 +2168,18 @@ impl TBankInstrumentUniverse {
         client: &TBankClient,
         manifests: impl ExactSizeIterator<Item = &'a InstrumentManifest>,
     ) -> anyhow::Result<Vec<VerifiedInstrument>> {
+        let (verified, _) = self.verify_with_boards(client, manifests).await?;
+        Ok(verified)
+    }
+
+    async fn verify_with_boards<'a>(
+        &self,
+        client: &TBankClient,
+        manifests: impl ExactSizeIterator<Item = &'a InstrumentManifest>,
+    ) -> anyhow::Result<(
+        Vec<VerifiedInstrument>,
+        HashMap<String, crate::moex::IssBondBoard>,
+    )> {
         self.check_fx_environment(client)?;
         let manifests = manifests.collect::<Vec<_>>();
         let boards = self.refresh_boards(client, &manifests).await?;
@@ -2189,7 +2201,7 @@ impl TBankInstrumentUniverse {
         }
         self.check_inventory_terms(&verified, now)?;
         self.retain_live_details(&verified)?;
-        Ok(verified)
+        Ok((verified, boards))
     }
 
     pub(crate) fn check_inventory_terms(

@@ -481,6 +481,12 @@ broker estimate must agree with accrued interest before and after the
 request. The estimate does not check the session, available funds or
 holdings and cannot authorize an order.
 
+Use `preview_cash_order` or `preview_cash_orders` with the complete account
+inventory to check available cash and securities. For indexed bonds, these
+methods recheck the settlement date, principal and accrued interest against
+a second ISS snapshot. A successful preview does not enable indexed order
+submission or historical risk profiles.
+
 A history audit proves the recorded RUB movements and instrument quantities against
 current broker balances and custody. Production operations include dividends
 and dividend tax alongside deposits, spot executions, their broker fees,

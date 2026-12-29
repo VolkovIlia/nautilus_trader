@@ -302,7 +302,7 @@ impl ProductionOrderPreview {
     pub(crate) fn required_buy_cash(&self, order: &PreparedOrder) -> anyhow::Result<Money> {
         if !matches!(
             order.family(),
-            Some(InstrumentFamily::Share | InstrumentFamily::Fund)
+            Some(InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond)
         ) {
             return Ok(self.estimated_cash_movement);
         }
@@ -313,8 +313,19 @@ impl ProductionOrderPreview {
             "expected RUB purchase amounts"
         );
         let principal = Decimal::try_from_i128_with_scale(cash_principal_nanos(order)?, 9)?;
+        let interest = if order.family() == Some(InstrumentFamily::Bond) {
+            let interest = self.accrued_interest.context("missing purchase interest")?;
+            anyhow::ensure!(
+                interest.currency == rub && interest >= Money::zero(rub),
+                "invalid purchase interest"
+            );
+            interest
+        } else {
+            Money::zero(rub)
+        };
         let exact = Money::from_decimal_exact(principal, rub)?
-            .checked_add(self.commission)
+            .checked_add(interest)
+            .and_then(|amount| amount.checked_add(self.commission))
             .context("purchase reservation overflow")?;
         Ok(self.estimated_cash_movement.max(exact))
     }
@@ -1434,6 +1445,35 @@ mod tests {
     }
 
     #[rstest]
+    fn indexed_preview_checks_exact_purchase_and_gross_limits_after_rounding_down() {
+        use crate::production_risk::{CashExposureLimits, PurchaseCost, tests::setup};
+
+        let order = indexed_order(OrderSide::Buy, 1, Decimal::new(81_999, 3));
+        let preview = ProductionOrderPreview {
+            lots: 1,
+            max_lots: 1,
+            funding: OrderFunding::OwnFunds,
+            principal: Money::from("1252.31 RUB"),
+            accrued_interest: Some(Money::from("10.25 RUB")),
+            commission: Money::from("3.76 RUB"),
+            estimated_cash_movement: Money::from("1266.32 RUB"),
+        };
+        let cost = PurchaseCost::new(&order, &preview).unwrap();
+        let (_, mut inventory, _) = setup();
+        inventory.reported_cash_exposure_rub_nanos = Some(0);
+        let mut caps = CashExposureLimits {
+            max_purchase_rub_nanos: 1_266_323_327_700,
+            max_gross_exposure_rub_nanos: 1_262_563_327_700,
+        };
+        caps.check_purchases(&inventory, [&cost]).unwrap();
+        caps.max_purchase_rub_nanos -= 1;
+        assert!(caps.check_purchases(&inventory, [&cost]).is_err());
+        caps.max_purchase_rub_nanos += 1;
+        caps.max_gross_exposure_rub_nanos -= 1;
+        assert!(caps.check_purchases(&inventory, [&cost]).is_err());
+    }
+
+    #[rstest]
     fn sandbox_indexed_sale_checks_independently_truncated_fee_and_proceeds() {
         let order = indexed_order(OrderSide::Sell, 2, Decimal::new(97_531, 3));
         let rub =
@@ -1496,6 +1536,17 @@ mod tests {
             Decimal::new(principal + interest + fee, 2)
         );
         assert_eq!(order.native_price(), Some(price));
+
+        if side == OrderSide::Buy {
+            let preview = quote.into_preview(OrderFunding::OwnFunds, lots);
+            let exact = price * Decimal::new(152_723, 4) * Decimal::from(lots)
+                + Decimal::new(interest + fee, 2);
+            let debit = preview.required_buy_cash(&order).unwrap();
+            assert_eq!(
+                debit.as_decimal(),
+                exact.max(preview.estimated_cash_movement.as_decimal())
+            );
+        }
         assert!(check(principal - 1).is_err());
         assert!(check(principal + 1).is_err());
         assert!(verify_cash_price(&order, response(principal), Environment::Production).is_err());

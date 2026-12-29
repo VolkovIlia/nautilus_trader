@@ -2889,8 +2889,15 @@ price = await client.cash_order_price(
 )
 ```
 
-This indexed calculation is limited to `cash_order_price`. Funded previews
-and production execution still require an explicitly non-indexed nominal.
+Funded previews for these issues also require a fresh ISS board after
+the last quote. A change in the settlement date invalidates the batch even
+if the nominal and accrued interest stay the same. Include the provider
+from `moex_board_bonds` in `TBankInstrumentProvider.from_catalogs` alongside
+the remaining account listings, selecting each position once. The cash
+balance and purchase limits must cover the greater of the broker debit
+and the exact clean value plus accrued interest and commission. Historical
+risk profiles and production execution still require an explicitly
+non-indexed nominal.
 
 For a funded estimate use Rust `TBankClient::preview_cash_order` with
 `OrderFunding::OwnFunds` or the matching Python method in either environment.

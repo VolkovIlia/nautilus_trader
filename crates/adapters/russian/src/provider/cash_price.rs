@@ -1,6 +1,6 @@
 //! Indicative and funded RUB estimates without order admission or submission.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -27,10 +27,26 @@ use crate::{
     tbank::{Environment, TBankClient},
 };
 
-// A funded preview never inherits the indicative indexed principal.
 struct CashPriceTerms<'a> {
     terms: &'a DatedTerms,
     indexed_board: Option<&'a IssBondBoard>,
+}
+
+impl TBankInstrumentUniverse {
+    fn indexed_price_board<'a>(
+        &self,
+        boards: &'a HashMap<String, IssBondBoard>,
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<Option<&'a IssBondBoard>> {
+        let id = item.manifest.mapping.instrument;
+        if self.iss_rub_bonds.get(&id) != Some(&RubPrincipal::Indexed) {
+            return Ok(None);
+        }
+        boards
+            .get(ticker_and_board(&id)?.1)
+            .map(Some)
+            .context("missing indexed bond board")
+    }
 }
 
 impl TBankClient {
@@ -56,19 +72,12 @@ impl TBankClient {
             let item = self.verify_instrument(manifest, &book).await?;
             provider.check_listing(&item)?;
             let observed_at = item.observed_at;
-            let id = request.instrument_id;
-            let indexed_board = if provider.iss_rub_bonds.get(&id) == Some(&RubPrincipal::Indexed) {
+            let indexed_board = provider.indexed_price_board(&boards, &item)?;
+            if indexed_board.is_some() {
                 provider
                     .check_publication_accrual(self, &boards, &item, &book)
                     .await?;
-                Some(
-                    boards
-                        .get(ticker_and_board(&id)?.1)
-                        .context("missing indexed bond board")?,
-                )
-            } else {
-                None
-            };
+            }
             let at = get_atomic_clock_realtime().get_time_ns();
             let terms = book.resolve(request.instrument_id, at, at)?;
             let (quote, order) = self
@@ -277,7 +286,9 @@ impl TBankClient {
                 None
             };
             let access = self.account_access(account).await?;
-            let verified = provider.verify_all(self).await?;
+            let (verified, boards) = provider
+                .verify_with_boards(self, provider.manifests.iter())
+                .await?;
             self.require_quiet_account(account).await?;
             let before = self.account_observation(account, &verified).await?;
             let left = self.account_withdrawal(account).await?;
@@ -289,6 +300,12 @@ impl TBankClient {
                     .iter()
                     .find(|row| row.manifest.mapping.instrument == request.instrument_id)
                     .context("cash preview instrument missing")?;
+                let indexed_board = provider.indexed_price_board(&boards, item)?;
+                if indexed_board.is_some() {
+                    provider
+                        .check_publication_accrual(self, &boards, item, &book)
+                        .await?;
+                }
                 let at = get_atomic_clock_realtime().get_time_ns();
                 let terms = book.resolve(request.instrument_id, at, at)?;
                 let (price, order) = self
@@ -299,7 +316,7 @@ impl TBankClient {
                         item,
                         CashPriceTerms {
                             terms,
-                            indexed_board: None,
+                            indexed_board,
                         },
                         max_age_ns,
                     )
@@ -308,8 +325,8 @@ impl TBankClient {
                 quotes.push((item, order, price, max_lots));
             }
             // Recheck the first issue after the last quote, including coupon changes.
-            let refreshed = provider
-                .verify_manifests(self, manifests.into_iter())
+            let (refreshed, current_boards) = provider
+                .verify_with_boards(self, manifests.into_iter())
                 .await?;
             let inventory = self.account_observation(account, &verified).await?;
             let right = self.account_withdrawal(account).await?;
@@ -360,8 +377,19 @@ impl TBankClient {
                 if item.manifest.family == InstrumentFamily::Bond {
                     let terms = book.resolve(order.instrument(), end, end)?;
                     item.require_bond_window(access.window.started_at, end)?;
+                    let original = provider.indexed_price_board(&boards, item)?;
+                    let latest = provider.indexed_price_board(&current_boards, &current)?;
+
+                    if let Some(board) = original {
+                        verify_settlement(
+                            board,
+                            latest.context("missing refreshed indexed board")?,
+                            item,
+                            end,
+                        )?;
+                    }
                     anyhow::ensure!(
-                        Some(bond_nominal(&current, terms, end, None)?)
+                        Some(bond_nominal(&current, terms, end, latest)?)
                             == order.production_bond_nominal(),
                         "bond nominal changed during cash preview"
                     );
@@ -467,6 +495,23 @@ impl TBankClient {
     }
 }
 
+fn verify_settlement(
+    first: &IssBondBoard,
+    last: &IssBondBoard,
+    item: &VerifiedInstrument,
+    end: UnixNanos,
+) -> anyhow::Result<()> {
+    let id = item.manifest.mapping.instrument;
+    first.check_refresh_time(end)?;
+    last.check_refresh_time(end)?;
+    anyhow::ensure!(
+        first.received_at() <= last.received_at()
+            && first.listing(id)?.settlement == last.listing(id)?.settlement,
+        "indexed bond settlement changed during cash preview"
+    );
+    Ok(())
+}
+
 fn bond_nominal(
     item: &VerifiedInstrument,
     terms: &DatedTerms,
@@ -555,6 +600,18 @@ mod tests {
             bond_nominal(item, terms, at.into(), Some(&board))
         };
         assert_eq!(check(&issue, &terms, 10).unwrap(), nominal);
+        let refresh = |date: &str| {
+            let mut next = data.clone();
+            next["securities"]["data"][0][10] = json!(date);
+            IssBondBoard::from_response(&serde_json::to_vec(&next).unwrap(), 11.into(), "TQOB")
+                .unwrap()
+        };
+        let same = refresh("1970-01-02");
+        verify_settlement(&board, &same, &issue, 12.into()).unwrap();
+        assert!(verify_settlement(&same, &board, &issue, 12.into()).is_err());
+        assert!(verify_settlement(&board, &same, &issue, 120_000_000_010.into()).is_err());
+        let rolled = refresh("1970-01-03");
+        assert!(verify_settlement(&board, &rolled, &issue, 12.into()).is_err());
         assert!(bond_nominal(&issue, &terms, 10.into(), None).is_err());
         assert!(issue.production_bond_order_nominal().is_err());
         assert!(check(&issue, &terms, 8).is_err());
