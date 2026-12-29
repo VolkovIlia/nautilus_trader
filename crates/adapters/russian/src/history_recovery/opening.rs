@@ -9,7 +9,7 @@ pub(crate) struct OpeningTerms {
     pub(super) uid: String,
     pub(super) position_uid: String,
     pub(super) lot_size: u32,
-    pub(super) requested_units: i64,
+    pub(crate) requested_units: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmed: Option<ConfirmedOrder>,
 }
@@ -21,6 +21,81 @@ struct ConfirmedOrder {
     partial: bool,
     time_in_force: Option<TimeInForce>,
     limit_nanos: Option<i128>,
+}
+
+impl ReconciledSpotHistory {
+    // Restore only terms that the broker previously confirmed for this
+    // exact order. The current cash, trades and quantities stay authoritative.
+    // Consume the fresh cut so a conflict cannot expose a partial merge.
+    pub(crate) fn with_retained_spot_terms(mut self, baseline: &Self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            baseline.account == self.account
+                && baseline.opened_at == self.opened_at
+                && baseline.as_of <= self.as_of
+                && baseline.contract_postings.is_none()
+                && self.contract_postings.is_none(),
+            "opening account or history scope changed"
+        );
+        baseline.validate_opening_orders()?;
+        let count = self.executions.len();
+        let mut current: HashMap<_, _> = self
+            .executions
+            .iter_mut()
+            .map(|row| (row.operation_id.clone(), row))
+            .collect();
+        anyhow::ensure!(current.len() == count, "duplicate opening operation");
+
+        for prior in &baseline.executions {
+            let id = &prior.operation_id;
+            let fresh = current
+                .remove(id)
+                .context("missing retained opening execution")?;
+            let order = self
+                .orders
+                .get(id)
+                .context("missing refreshed opening order")?;
+            anyhow::ensure!(
+                baseline.orders.get(id) == Some(order) && prior.matches_opening(fresh, false),
+                "retained opening execution or order changed"
+            );
+            let Some(saved) = prior
+                .opening
+                .as_ref()
+                .and_then(|terms| terms.confirmed.as_ref())
+            else {
+                continue;
+            };
+            let observed = fresh
+                .opening
+                .as_mut()
+                .and_then(|terms| terms.confirmed.as_mut())
+                .context("missing terminal opening observation")?;
+            anyhow::ensure!(
+                !saved.partial && !observed.partial,
+                "active order in opening history"
+            );
+            observed.merge_terms(saved.time_in_force, saved.limit_nanos)?;
+        }
+        self.validate_opening_orders()?;
+        Ok(self)
+    }
+}
+
+impl ConfirmedOrder {
+    fn merge_terms(
+        &mut self,
+        duration: Option<TimeInForce>,
+        limit: Option<i128>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.time_in_force.zip(duration).is_none_or(|(a, b)| a == b)
+                && self.limit_nanos.zip(limit).is_none_or(|(a, b)| a == b),
+            "retained price or duration disagrees with opening order"
+        );
+        self.time_in_force = self.time_in_force.or(duration);
+        self.limit_nanos = self.limit_nanos.or(limit);
+        Ok(())
+    }
 }
 
 impl HistoricalSpotExecution {
@@ -285,6 +360,135 @@ impl OpeningTerms {
             } => anyhow::bail!("opening order time in force unavailable or inconsistent"),
             OpeningOrderEvidence::Incomplete { .. } => anyhow::bail!("opening limit unavailable"),
         }
+    }
+
+    // A verified terminal submission can fill an omitted limit or duration.
+    // Keep the broker request ID on the external report and leave both
+    // the journal and the original broker observations unchanged.
+    pub(crate) fn report_with_journal(
+        &self,
+        account: AccountId,
+        execution: &HistoricalSpotExecution,
+        order: &HistoricalSpotOrder,
+        verified: &VerifiedInstrument,
+        observed_at: UnixNanos,
+        journal: &crate::order_journal::OrderJournal,
+    ) -> anyhow::Result<OpeningOrderEvidence> {
+        let request = order.request_id.parse::<UUID4>().ok();
+        let Some(id) = journal.request_for_venue(order.venue_order_id.as_str()) else {
+            anyhow::ensure!(
+                request.is_none_or(|id| journal.order(id).is_none()),
+                "retained request disagrees with opening venue"
+            );
+            return self.report_evidence(account, execution, order, verified, observed_at);
+        };
+        let intent = journal.order(id).context("missing retained submission")?;
+        let latest = journal.latest(id).context("missing retained observation")?;
+        let report = crate::reports::order_report(account, intent, latest)?;
+        let filled = Self::filled(execution)?;
+        let status = if filled == self.requested_units {
+            OrderStatus::Filled
+        } else {
+            OrderStatus::Canceled
+        };
+        let production = journal.production_instrument().is_some();
+        let environment = if production {
+            Environment::Production
+        } else {
+            Environment::Sandbox
+        };
+        anyhow::ensure!(
+            request == Some(id)
+                && environment.account_id(journal.account())? == account
+                && intent.account() == journal.account()
+                && intent.matches_listing(verified)
+                && report.venue_order_id == order.venue_order_id
+                && report.venue_order_id.as_str() == execution.operation_id
+                && report.instrument_id == execution.instrument_id
+                && report.order_side == Some(execution.side)
+                && report.order_type == order.order_type
+                && report.ts_accepted == order.placed_at
+                && report.ts_last <= observed_at
+                && report.order_status == status
+                && report.quantity.as_decimal() == Decimal::from(self.requested_units)
+                && report.filled_qty.as_decimal() == Decimal::from(filled),
+            "retained submission disagrees with opening order"
+        );
+        let mut trades: HashMap<_, _> = execution
+            .trades
+            .iter()
+            .map(|trade| (trade.id, trade))
+            .collect();
+        anyhow::ensure!(
+            trades.len() == execution.trades.len(),
+            "duplicate opening trade"
+        );
+        let facts = journal.spot_execution_facts(account, id, verified)?;
+
+        for fact in facts {
+            let trade = trades
+                .remove(&fact.trade_id)
+                .context("retained trade absent from opening order")?;
+            anyhow::ensure!(
+                fact.venue_order_id == order.venue_order_id
+                    && fact.order_side == execution.side
+                    && fact.last_qty.as_decimal() == Decimal::from(trade.units)
+                    && fact.last_px.as_decimal()
+                        == Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?
+                    && crate::orders::operation_trade_time_matches(
+                        trade.at,
+                        fact.ts_event,
+                        production
+                    ),
+                "retained execution disagrees with opening trade"
+            );
+        }
+        anyhow::ensure!(
+            trades.is_empty(),
+            "opening trades missing from retained submission"
+        );
+
+        if let Some(fee) = latest.actual_commission {
+            anyhow::ensure!(
+                fee.currency == Currency::RUB() && fee.amount_nanos == execution.commission_nanos,
+                "retained commission disagrees with opening order"
+            );
+        }
+
+        if let Some(costs) = journal.matched_costs(id) {
+            let total = costs.costs.iter().try_fold(0_i128, |sum, cost| {
+                anyhow::ensure!(
+                    cost.commission.currency == Currency::RUB(),
+                    "unexpected retained commission currency"
+                );
+                sum.checked_add(cost.commission.amount_nanos)
+                    .context("retained commission overflow")
+            })?;
+            anyhow::ensure!(
+                costs.operation_id == execution.operation_id
+                    && costs.bond_cash == execution.bond_cash
+                    && total == execution.commission_nanos,
+                "retained settlement disagrees with opening order"
+            );
+        }
+        let mut terms = self.clone();
+        let confirmed = terms
+            .confirmed
+            .as_mut()
+            .context("missing opening confirmation")?;
+        let limit = if let Some(price) = report.price {
+            let mut scaled = price.as_decimal();
+            scaled.rescale(9);
+            anyhow::ensure!(
+                scaled.scale() == 9 && scaled == price.as_decimal(),
+                "inexact retained price"
+            );
+            Some(scaled.mantissa())
+        } else {
+            None
+        };
+        confirmed.merge_terms(Some(report.time_in_force), limit)?;
+        terms.report_evidence(account, execution, order, verified, observed_at)
     }
 
     pub(crate) fn report_evidence(

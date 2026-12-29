@@ -6585,6 +6585,35 @@ async def test_derivative_snapshot_rejects_incomplete_scope_before_io() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("environment", "account"),
+    [("production", "demo"), ("sandbox", "foreign")],
+)
+async def test_spot_recovery_rejects_foreign_journal_before_io(
+    tmp_path: Path,
+    environment: str,
+    account: str,
+) -> None:
+    """
+    Reject a different account or environment without modifying its journal.
+    """
+    path = tmp_path / "scope.jsonl"
+    TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]").create_journal()
+    before = path.read_bytes()
+    client = TBankHistoryClient(environment, "test-token")
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    with pytest.raises(RuntimeError, match="journal account or environment mismatch"):
+        await client.spot_recovery_snapshot(
+            account,
+            provider,
+            ClientId("TBANK"),
+            TraderId("RECOVERY-001"),
+            journal=TBankOrderJournal(path, "demo"),
+        )
+    assert path.read_bytes() == before
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("environment", ["production", "sandbox"])
 async def test_spot_execution_snapshot_requires_bounded_security_inventory(
     environment: str,

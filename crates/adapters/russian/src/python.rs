@@ -3193,7 +3193,8 @@ impl PyTBankHistoryClient {
     /// Return a quiet RUB account, mass status and external positions with replay history.
     /// Check `status.reports_complete` before relying on terminal order coverage.
     /// The fourth result identifies orders with missing terms.
-    #[pyo3(signature = (account, provider, client_id, trader_id, *, max_age_ns=30_000_000_000, max_pages=10, broker_report_tasks=None))]
+    /// An optional stopped node journal can confirm missing terms for its own orders.
+    #[pyo3(signature = (account, provider, client_id, trader_id, *, max_age_ns=30_000_000_000, max_pages=10, broker_report_tasks=None, journal=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit client and trader scope, history bounds and optional reports"
@@ -3209,12 +3210,14 @@ impl PyTBankHistoryClient {
         max_age_ns: u64,
         max_pages: usize,
         broker_report_tasks: Option<Vec<String>>,
+        journal: Option<Py<PyTBankOrderJournal>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let tasks = broker_report_tasks.map(parse_broker_tasks).transpose()?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let retained = PyTBankOrderJournal::read_optional(journal.as_ref())?;
             client
-                .spot_recovery_snapshot(
+                .reconcile_spot_snapshot(
                     &account,
                     &provider.universe,
                     client_id,
@@ -3222,6 +3225,7 @@ impl PyTBankHistoryClient {
                     max_age_ns,
                     max_pages,
                     tasks.as_deref(),
+                    retained.as_ref(),
                 )
                 .await
                 .map(|(state, status, positions, inner)| {

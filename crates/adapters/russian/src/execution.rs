@@ -1694,19 +1694,6 @@ impl SandboxOrderClient {
                 execution.confirm_opening(&order, instrument, &raw)?;
             }
 
-            if selected.contains(execution.operation_id.as_str()) {
-                reports.push(crate::history_recovery::opening_order_report(
-                    self.account_id()?,
-                    execution,
-                    &order,
-                    instrument,
-                    &raw,
-                    *requested
-                        .get(&execution.operation_id)
-                        .context("missing requested units")?,
-                    now(),
-                )?);
-            }
             history.orders.insert(execution.operation_id.clone(), order);
         }
         let next_cut = now();
@@ -1731,6 +1718,33 @@ impl SandboxOrderClient {
         if delivery {
             self.verify_no_stops().await?;
             self.verify_delivery_ledger(&history, verified)?;
+        }
+
+        if !delivery && let Some(baseline) = self.journal.rest_spot_baseline() {
+            history = history.with_retained_spot_terms(baseline)?;
+        }
+
+        for execution in history
+            .executions
+            .iter()
+            .filter(|row| selected.contains(row.operation_id.as_str()))
+        {
+            let instrument = by_id
+                .get(&execution.instrument_id)
+                .context("history instrument missing")?;
+            let order = history
+                .orders
+                .get(&execution.operation_id)
+                .context("missing opening order")?;
+            let terms = execution
+                .opening
+                .as_ref()
+                .context("missing opening terms")?;
+            anyhow::ensure!(
+                requested.get(&execution.operation_id) == Some(&terms.requested_units),
+                "opening order requested quantity mismatch"
+            );
+            reports.push(terms.report(self.account_id()?, execution, order, instrument, now())?);
         }
         self.journal.verify_spot_income(&history)?;
         Ok((history, final_inventory, reports))

@@ -240,6 +240,16 @@ the snapshot keeps the executions, omits the incomplete order report
 and sets `reports_complete` to false. A discrepancy in confirmed quantities,
 payments, commissions or custody fails the entire request.
 
+A stopped node's journal may contain the missing duration or limit.
+Pass `journal=journal` in Python with a scoped `TBankOrderJournal`. Rust
+callers can pass the path and original production header instrument to
+`spot_recovery_snapshot_with_journal`. Use `None` for the sandbox header.
+The client locks the journal and checks environment, account and listing,
+then compares the original request, venue order, quantity and individual
+trades. It also checks previously confirmed opening orders against the
+current history. Conflicting terms or unconfirmed submissions prevent
+recovery. Terms missing from both sources remain incomplete.
+
 The positions retain closed cycles for `position.replay_closed_cycles()`.
 This read does not install state into a running node, change strategy
 ownership or permit trading. Keep the node's journal and normal startup

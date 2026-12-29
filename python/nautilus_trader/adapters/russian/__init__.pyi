@@ -894,6 +894,7 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
         broker_report_tasks: typing.Sequence[str] | None = None,
+        journal: TBankOrderJournal | None = None,
     ) -> typing.Awaitable[
         tuple[
             model.AccountState,

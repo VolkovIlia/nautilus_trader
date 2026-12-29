@@ -11657,6 +11657,154 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn opening_terms_require_matching_terminal_journal_evidence(
+        #[values(false, true)] production: bool,
+        #[values(1, 2, 3)] tif: i32,
+    ) {
+        use nautilus_model::{enums::OrderType, financial::ExactMoney};
+        use serde_json::json;
+
+        use crate::{
+            history_recovery::{replay, tests::spot_fixture},
+            orders::BrokerOrderStatus,
+            reports::AllocatedTradeCost,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opening-limit.jsonl");
+        let intent = limit_order(OrderSide::Buy, tif, "101.00", production, 10);
+        let scope = production.then_some(intent.instrument());
+        let request = intent.request_id();
+        let account = crate::recovery::tests::working_account(production);
+        let (issue, _) = crate::orders::tests::fixture();
+        let cash = |amount_nanos| ExactMoney {
+            currency: "RUB".parse().unwrap(),
+            amount_nanos,
+        };
+        let (start, end, _, mut inventory, mut rows) = spot_fixture();
+        inventory.holdings[0].instrument = issue.manifest.mapping.instrument;
+        inventory.holdings[0]
+            .uid
+            .clone_from(&issue.manifest.mapping.uid);
+        inventory.holdings[0]
+            .position_uid
+            .clone_from(&issue.manifest.position_uid);
+        rows[1]["instrumentUid"] = json!(issue.manifest.mapping.uid);
+        rows[1]["positionUid"] = json!(issue.manifest.position_uid);
+        let mut history = replay(
+            "account",
+            start,
+            end,
+            rows,
+            &inventory,
+            std::slice::from_ref(&issue),
+        )
+        .unwrap();
+        let execution = &mut history.executions[0];
+        let filled_at = execution.trades[0].at;
+        let placed_at = UnixNanos::from(filled_at.as_u64() - 1);
+        let stage = BrokerFillStage {
+            trade_id: "trade".into(),
+            lots: 1,
+            price: cash(10_000_000_000),
+            execution_at: filled_at,
+        };
+        let observed = BrokerOrderObservation {
+            request_id: request,
+            venue_order_id: "buy".into(),
+            status: BrokerOrderStatus::Filled,
+            lots_requested: 1,
+            lots_executed: 1,
+            actual_commission: Some(cash(3_000_000_000)),
+            stages: vec![stage.clone()],
+            observed_at: end,
+            order_date: Some(placed_at),
+        };
+        let mut writer = crate::recovery::tests::working_journal(&path, production);
+        writer.admit_submit(intent).unwrap();
+        writer.observe(observed).unwrap();
+        writer
+            .retain_costs(
+                request,
+                MatchedCosts {
+                    bond_cash: None,
+                    operation_id: "buy".into(),
+                    costs: vec![AllocatedTradeCost {
+                        stage,
+                        commission: cash(3_000_000_000),
+                    }],
+                },
+            )
+            .unwrap();
+        drop(writer);
+        let journal = OrderJournal::read_scoped(&path, "account", scope).unwrap();
+        let order = HistoricalSpotOrder {
+            venue_order_id: VenueOrderId::from("buy"),
+            request_id: request.to_string(),
+            order_type: OrderType::Limit,
+            placed_at,
+        };
+        let mut state = json!({"lotsRequested":"1","lotsExecuted":"1",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL"});
+        execution.confirm_opening(&order, &issue, &state).unwrap();
+        let read = |row: &HistoricalSpotExecution, placed: &HistoricalSpotOrder| {
+            row.opening
+                .as_ref()
+                .unwrap()
+                .report_with_journal(account, row, placed, &issue, end, &journal)
+        };
+        let OpeningOrderEvidence::Complete(report) = read(execution, &order).unwrap() else {
+            panic!("retained terms missing");
+        };
+        assert_eq!(
+            report.price.unwrap().as_decimal(),
+            rust_decimal::Decimal::from(101)
+        );
+        assert_eq!(
+            report.time_in_force,
+            journal
+                .order(request)
+                .unwrap()
+                .instruction()
+                .native_type()
+                .1
+        );
+        assert_eq!(report.client_order_id.unwrap().as_str(), request.as_str());
+        assert!(matches!(
+            execution
+                .opening
+                .as_ref()
+                .unwrap()
+                .report_evidence(account, execution, &order, &issue, end)
+                .unwrap(),
+            OpeningOrderEvidence::Incomplete {
+                missing_time_in_force: true,
+                missing_limit_price: true
+            }
+        ));
+        let mut wrong = order.clone();
+        wrong.request_id = UUID4::new().to_string();
+        assert!(read(execution, &wrong).is_err());
+        let mut changed = execution.clone();
+        changed.trades[0].price_nanos += 1;
+        assert!(read(&changed, &order).is_err());
+        let mut changed = execution.clone();
+        changed.commission_nanos += 1;
+        assert!(read(&changed, &order).is_err());
+        state["initialSecurityPrice"] = json!({"currency":"rub","units":"102"});
+        execution.confirm_opening(&order, &issue, &state).unwrap();
+        assert!(read(execution, &order).is_err());
+        state["initialSecurityPrice"] = serde_json::Value::Null;
+        state["timeInForce"] = json!(if tif == 1 {
+            "TIME_IN_FORCE_FILL_AND_KILL"
+        } else {
+            "TIME_IN_FORCE_DAY"
+        });
+        execution.confirm_opening(&order, &issue, &state).unwrap();
+        assert!(read(execution, &order).is_err());
+    }
+
+    #[rstest::rstest]
     fn rechecked_limit_preserves_trade_identity_and_stream_progress(
         #[values(false, true)] production: bool,
         #[values(1, 2, 3)] tif: i32,
