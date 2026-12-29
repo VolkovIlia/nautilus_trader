@@ -2773,6 +2773,26 @@ def submit_cash_limit(self, instrument_id, quantity, price, closing):
     self.submit_order(order)
 ```
 
+The same order in a Rust strategy uses the standard order and submission
+builders. Each builder needs its own `.call()`. The second call invokes the
+strategy's existing `submit_order` hook, including any override.
+
+```rust
+let side = if closing { OrderSide::Sell } else { OrderSide::Buy };
+let order = self
+    .order()
+    .limit()
+    .instrument_id(instrument_id)
+    .order_side(side)
+    .quantity(quantity)
+    .price(price)
+    .time_in_force(TimeInForce::Day)
+    .post_only(false)
+    .reduce_only(closing)
+    .call();
+self.submit_order_with(order).call()?;
+```
+
 For mixed replay, supply a `day_session` action for each instrument and
 trading day in `historical.actions`. Its fields are `instrument`, `opens_at`,
 `closes_at`, `available_at` and `source_sha256`. Use Unix nanoseconds and the

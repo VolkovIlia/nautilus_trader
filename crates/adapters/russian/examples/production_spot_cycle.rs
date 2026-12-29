@@ -174,30 +174,21 @@ impl Cycle {
             _ => return Ok(()),
         };
         self.attempted = true;
-        let order = self.order().limit(
-            self.instrument,
-            side,
-            self.quantity,
-            price,
-            Some(TimeInForce::Day),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(self.order_id),
-        );
-        self.submit_order(
-            order,
-            self.position_id,
-            Some(ClientId::from(EXEC_CLIENT)),
-            None,
-        )
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(self.instrument)
+            .order_side(side)
+            .quantity(self.quantity)
+            .price(price)
+            .time_in_force(TimeInForce::Day)
+            .client_order_id(self.order_id)
+            .call();
+        let position_id = self.position_id;
+        self.submit_order_with(order)
+            .maybe_position_id(position_id)
+            .client_id(ClientId::from(EXEC_CLIENT))
+            .call()
     }
 
     fn closing_position(&self) -> anyhow::Result<PositionId> {
