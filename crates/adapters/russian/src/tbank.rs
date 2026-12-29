@@ -510,7 +510,7 @@ impl CandleHistory {
 
 #[derive(Clone, Debug)]
 pub struct TBankClient {
-    pub(crate) book_terms: Option<std::sync::Arc<TermsBook>>,
+    pub(crate) snapshot_terms: Option<std::sync::Arc<TermsBook>>,
     pub(crate) max_book_age_ns: Option<NonZeroU64>,
     pub(crate) initial_quote_max_age_ns: Option<NonZeroU64>,
     pub(crate) direct_lookups: bool,
@@ -1802,7 +1802,7 @@ impl TBankClient {
             iss: Arc::default(),
             max_book_age_ns: None,
             initial_quote_max_age_ns: None,
-            book_terms: None,
+            snapshot_terms: None,
             environment,
             token,
             timeout_secs,
@@ -1823,6 +1823,15 @@ impl TBankClient {
     #[must_use]
     pub const fn with_direct_lookups(mut self) -> Self {
         self.direct_lookups = true;
+        self
+    }
+
+    /// Resolve REST and streaming books, REST last prices and session closes
+    /// using the terms published at each exchange event. Use a dated archive
+    /// covering the requested instruments, including prior session closes.
+    #[must_use]
+    pub fn with_snapshot_terms(mut self, terms: std::sync::Arc<TermsBook>) -> Self {
+        self.snapshot_terms = Some(terms);
         self
     }
 
@@ -1852,7 +1861,7 @@ impl TBankClient {
         )
         .await?;
         stream.set_max_book_age_ns(self.max_book_age_ns);
-        stream.set_terms(self.book_terms.clone());
+        stream.set_terms(self.snapshot_terms.clone());
         Ok(stream)
     }
 

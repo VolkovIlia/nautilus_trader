@@ -136,6 +136,21 @@ impl MarketMapping {
         self.price_decimal(value.decimal()?)
     }
 
+    fn snapshot_price(
+        &self,
+        value: &Quotation,
+        event: UnixNanos,
+        terms: Option<&TermsBook>,
+    ) -> anyhow::Result<Price> {
+        let units = self.units_at(event, terms)?;
+        let price = value.decimal()?;
+        anyhow::ensure!(
+            units.on_grid(price),
+            "snapshot price is off published tick grid"
+        );
+        Self::checked_price(price, units.price_precision)
+    }
+
     pub(crate) fn price_decimal(&self, decimal: Decimal) -> anyhow::Result<Price> {
         Self::checked_price(decimal, self.price_precision)
     }
@@ -765,8 +780,12 @@ struct SessionPrice {
     time: Timestamp,
 }
 
-async fn decode_close(value: Value, mapping: &MarketMapping) -> anyhow::Result<InstrumentClose> {
-    decode_closes(value, std::slice::from_ref(mapping))
+async fn decode_close(
+    value: Value,
+    mapping: &MarketMapping,
+    terms: Option<&TermsBook>,
+) -> anyhow::Result<InstrumentClose> {
+    decode_closes(value, std::slice::from_ref(mapping), terms)
         .await?
         .pop()
         .context("missing session close")
@@ -775,8 +794,9 @@ async fn decode_close(value: Value, mapping: &MarketMapping) -> anyhow::Result<I
 async fn decode_closes(
     value: Value,
     mappings: &[MarketMapping],
+    terms: Option<&TermsBook>,
 ) -> anyhow::Result<Vec<InstrumentClose>> {
-    let closes = decode_close_snapshot(value, mappings).await?;
+    let closes = decode_close_snapshot(value, mappings, terms).await?;
     let missing = mappings
         .iter()
         .zip(&closes)
@@ -794,6 +814,7 @@ async fn decode_closes(
 async fn decode_close_snapshot(
     value: Value,
     mappings: &[MarketMapping],
+    terms: Option<&TermsBook>,
 ) -> anyhow::Result<Vec<Option<InstrumentClose>>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -809,10 +830,10 @@ async fn decode_close_snapshot(
         }
         let close: SessionPrice = serde_json::from_value(row)?;
         mapping.identity(&close.instrument_uid)?;
-        let price = mapping.price(&close.price)?;
-        anyhow::ensure!(!price.is_zero(), "missing session close price");
         let event = try_datetime_to_unix_nanos(close.time)?;
         anyhow::ensure!(event.as_u64() > 0, "invalid session close timestamp");
+        let price = mapping.snapshot_price(&close.price, event, terms)?;
+        anyhow::ensure!(!price.is_zero(), "missing session close price");
         Ok(Some((mapping.instrument, price, event)))
     })?;
     let Some(latest) = prices.iter().flatten().map(|(_, _, at)| *at).max() else {
@@ -835,8 +856,12 @@ async fn decode_close_snapshot(
         .collect())
 }
 
-async fn decode_last(value: Value, mapping: &MarketMapping) -> anyhow::Result<MarketLastPrice> {
-    decode_last_prices(value, std::slice::from_ref(mapping))
+async fn decode_last(
+    value: Value,
+    mapping: &MarketMapping,
+    terms: Option<&TermsBook>,
+) -> anyhow::Result<MarketLastPrice> {
+    decode_last_prices(value, std::slice::from_ref(mapping), terms)
         .await?
         .pop()
         .context("last price unavailable")
@@ -845,8 +870,9 @@ async fn decode_last(value: Value, mapping: &MarketMapping) -> anyhow::Result<Ma
 async fn decode_last_prices(
     value: Value,
     mappings: &[MarketMapping],
+    terms: Option<&TermsBook>,
 ) -> anyhow::Result<Vec<MarketLastPrice>> {
-    decode_last_snapshot(value, mappings, false)
+    decode_last_snapshot(value, mappings, false, terms)
         .await?
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -857,6 +883,7 @@ async fn decode_last_snapshot(
     value: Value,
     mappings: &[MarketMapping],
     allow_unpriced: bool,
+    terms: Option<&TermsBook>,
 ) -> anyhow::Result<Vec<Option<MarketLastPrice>>> {
     let wire: LastPrices = serde_json::from_value(value)?;
     let prices = decode_snapshot_rows(mappings, wire.last_prices, |mapping, row| {
@@ -875,10 +902,10 @@ async fn decode_last_snapshot(
             row.last_price_type == "LAST_PRICE_EXCHANGE",
             "last price source is not exchange"
         );
-        let price = mapping.price(&row.price)?;
-        anyhow::ensure!(!price.is_zero(), "zero exchange last price");
         let ts_event = try_datetime_to_unix_nanos(row.time)?;
         anyhow::ensure!(ts_event.as_u64() > 0, "invalid exchange timestamp");
+        let price = mapping.snapshot_price(&row.price, ts_event, terms)?;
+        anyhow::ensure!(!price.is_zero(), "zero exchange last price");
         Ok(Some((mapping.instrument, price, ts_event)))
     })?;
     let Some(latest) = prices.iter().flatten().map(|(_, _, at)| *at).max() else {
@@ -1033,7 +1060,7 @@ impl TBankClient {
                 json!({"instruments": [{"instrumentId": mapping.uid}]}),
             )
             .await?;
-        decode_close(value, mapping).await
+        decode_close(value, mapping, self.snapshot_terms.as_deref()).await
     }
 
     /// Reads a group of session closes in request order with one receipt timestamp.
@@ -1045,7 +1072,12 @@ impl TBankClient {
         &self,
         mappings: &[MarketMapping],
     ) -> anyhow::Result<Vec<InstrumentClose>> {
-        decode_closes(self.close_response(mappings).await?, mappings).await
+        decode_closes(
+            self.close_response(mappings).await?,
+            mappings,
+            self.snapshot_terms.as_deref(),
+        )
+        .await
     }
 
     /// Reads session closes in request order across sequential groups of up to 16.
@@ -1073,7 +1105,12 @@ impl TBankClient {
         &self,
         mappings: &[MarketMapping],
     ) -> anyhow::Result<Vec<Option<InstrumentClose>>> {
-        decode_close_snapshot(self.close_response(mappings).await?, mappings).await
+        decode_close_snapshot(
+            self.close_response(mappings).await?,
+            mappings,
+            self.snapshot_terms.as_deref(),
+        )
+        .await
     }
 
     async fn close_response(&self, mappings: &[MarketMapping]) -> anyhow::Result<Value> {
@@ -1134,7 +1171,13 @@ impl TBankClient {
     ) -> anyhow::Result<MarketSnapshot> {
         let value = self.book_response(mapping, depth).await?;
         let received = book_receipt_time(&value).await?;
-        decode_book_at(value, mapping, depth, received, self.book_terms.as_deref())
+        decode_book_at(
+            value,
+            mapping,
+            depth,
+            received,
+            self.snapshot_terms.as_deref(),
+        )
     }
 
     pub(crate) async fn futures_mark(
@@ -1174,7 +1217,7 @@ impl TBankClient {
                 json!({"instrumentId": [mapping.uid], "lastPriceType": "LAST_PRICE_EXCHANGE"}),
             )
             .await?;
-        decode_last(value, mapping).await
+        decode_last(value, mapping, self.snapshot_terms.as_deref()).await
     }
 
     /// Read exchange last prices for up to 16 instruments in request order.
@@ -1187,7 +1230,12 @@ impl TBankClient {
         &self,
         mappings: &[MarketMapping],
     ) -> anyhow::Result<Vec<MarketLastPrice>> {
-        decode_last_prices(self.last_price_response(mappings).await?, mappings).await
+        decode_last_prices(
+            self.last_price_response(mappings).await?,
+            mappings,
+            self.snapshot_terms.as_deref(),
+        )
+        .await
     }
 
     /// Reads exchange last prices in request order across sequential groups of up to 16.
@@ -1215,7 +1263,13 @@ impl TBankClient {
         &self,
         mappings: &[MarketMapping],
     ) -> anyhow::Result<Vec<Option<MarketLastPrice>>> {
-        decode_last_snapshot(self.last_price_response(mappings).await?, mappings, true).await
+        decode_last_snapshot(
+            self.last_price_response(mappings).await?,
+            mappings,
+            true,
+            self.snapshot_terms.as_deref(),
+        )
+        .await
     }
 
     async fn last_price_response(&self, mappings: &[MarketMapping]) -> anyhow::Result<Value> {
@@ -1568,7 +1622,7 @@ pub(crate) mod tests {
                         json!({"instrumentUid":m.uid,"lastPriceType":"LAST_PRICE_EXCHANGE","price":{"units":"100"},"time":"2025-02-03T07:00:00Z"})
                     }
                 }).collect::<Vec<_>>();
-                decode_last_snapshot(json!({"lastPrices":rows}), batch, true).await
+                decode_last_snapshot(json!({"lastPrices":rows}), batch, true, None).await
             }
         }).await.unwrap();
         assert_eq!(sizes, [16, 16, 3]);
@@ -1617,7 +1671,7 @@ pub(crate) mod tests {
                 if number == 2 {
                     reply["closePrices"][0]["instrumentUid"] = json!("uid-0");
                 }
-                decode_close_snapshot(reply, batch).await
+                decode_close_snapshot(reply, batch, None).await
             }
         })
         .await;
@@ -1779,6 +1833,121 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_prices_resolve_the_tick_at_each_exchange_event() {
+        let terms = share_terms(10, 12);
+        let mapping = mapping();
+        let selection = std::slice::from_ref(&mapping);
+
+        for (second, nano, expected) in [
+            (9, 250_000_000, Some("100.25")),
+            (9, 255_000_000, None),
+            (10, 250_000_000, None),
+            (11, 250_000_000, None),
+            (12, 255_000_000, Some("100.255")),
+            (13, 251_000_000, None),
+        ] {
+            let row = json!({
+                "instrumentUid":"verified-uid",
+                "price":{"units":"100","nano":nano},
+                "time":format!("1970-01-01T00:00:{second:02}Z"),
+                "lastPriceType":"LAST_PRICE_EXCHANGE",
+            });
+            let last = json!({"lastPrices":[row]});
+            let close = json!({"closePrices":[row]});
+            let trade = decode_last(last.clone(), &mapping, Some(&terms)).await;
+            let session = decode_close(close.clone(), &mapping, Some(&terms)).await;
+            let prices = decode_last_snapshot(last, selection, true, Some(&terms)).await;
+            let closes = decode_close_snapshot(close, selection, Some(&terms)).await;
+
+            if let Some(value) = expected {
+                let trade = trade.unwrap();
+                let session = session.unwrap();
+                assert_eq!(trade.price.to_string(), value);
+                assert_eq!(session.close_price.to_string(), value);
+                assert_eq!(
+                    prices.unwrap()[0].as_ref().unwrap().price.to_string(),
+                    value
+                );
+                assert_eq!(
+                    closes.unwrap()[0].as_ref().unwrap().close_price.to_string(),
+                    value
+                );
+            } else {
+                assert!(trade.is_err());
+                assert!(session.is_err());
+                assert!(prices.is_err());
+                assert!(closes.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dated_snapshots_distinguish_an_unpriced_slot_from_missing_terms() {
+        let terms = share_terms(10, 10);
+        let other = MarketMapping {
+            instrument: InstrumentId::from("GAZP.MOEX"),
+            uid: "other".into(),
+            ..mapping()
+        };
+        let mappings = [mapping(), other];
+        let first = json!({
+            "instrumentUid":"verified-uid",
+            "price":{"units":"100","nano":255_000_000},
+            "time":"2025-02-03T07:00:00Z",
+            "lastPriceType":"LAST_PRICE_EXCHANGE",
+        });
+        let absent = json!({"instrumentUid":"other","lastPriceType":"LAST_PRICE_UNSPECIFIED"});
+        let rows = decode_last_snapshot(
+            json!({"lastPrices":[absent,first]}),
+            &mappings,
+            true,
+            Some(&terms),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0].as_ref().unwrap().price.to_string(), "100.255");
+        assert!(rows[1].is_none());
+        let closes = decode_close_snapshot(
+            json!({"closePrices":[{"instrumentUid":"other"},first]}),
+            &mappings,
+            Some(&terms),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            closes[0].as_ref().unwrap().close_price.to_string(),
+            "100.255"
+        );
+        assert!(closes[1].is_none());
+        let mut second = first.clone();
+        second["instrumentUid"] = json!("other");
+        let last = decode_last_snapshot(
+            json!({"lastPrices":[first,second]}),
+            &mappings,
+            true,
+            Some(&terms),
+        )
+        .await
+        .unwrap_err();
+        let close = decode_close_snapshot(
+            json!({"closePrices":[first,second]}),
+            &mappings,
+            Some(&terms),
+        )
+        .await
+        .unwrap_err();
+
+        for error in [last, close] {
+            assert!(error.to_string().contains("GAZP.MOEX"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("missing published terms coverage")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn batch_last_prices_preserve_event_times_and_validate_all_rows() {
         let mappings = [
             mapping(),
@@ -1793,7 +1962,9 @@ pub(crate) mod tests {
             {"instrumentUid":"currency","price":{"units":"12","nano":345_600_000},"time":"2025-02-03T07:00:01Z","lastPriceType":"LAST_PRICE_EXCHANGE"},
             {"instrumentUid":"verified-uid","price":{"units":"100","nano":250_000_000},"time":"2025-02-03T07:00:00Z","lastPriceType":"LAST_PRICE_EXCHANGE"}
         ]});
-        let prices = decode_last_prices(raw.clone(), &mappings).await.unwrap();
+        let prices = decode_last_prices(raw.clone(), &mappings, None)
+            .await
+            .unwrap();
         assert_eq!(prices.len(), 2);
         assert_eq!(prices[0].instrument, mappings[0].instrument);
         assert_eq!(prices[1].instrument, mappings[1].instrument);
@@ -1813,7 +1984,7 @@ pub(crate) mod tests {
         ] {
             let mut bad = raw.clone();
             *bad.pointer_mut(path).unwrap() = value;
-            assert!(decode_last_prices(bad, &mappings).await.is_err());
+            assert!(decode_last_prices(bad, &mappings, None).await.is_err());
         }
     }
 
@@ -1836,7 +2007,7 @@ pub(crate) mod tests {
         let first = json!({"instrumentUid":"verified-uid","price":{"units":"100","nano":250_000_000},"time":"2025-02-03T07:00:00Z","lastPriceType":"LAST_PRICE_EXCHANGE"});
         let last = json!({"instrumentUid":"future","price":{"units":"200"},"time":"2025-02-03T07:00:01Z","lastPriceType":"LAST_PRICE_EXCHANGE"});
         let raw = json!({"lastPrices":[last,first,missing]});
-        let rows = decode_last_snapshot(raw.clone(), &mappings, true)
+        let rows = decode_last_snapshot(raw.clone(), &mappings, true, None)
             .await
             .unwrap();
         let [Some(a), None, Some(b)] = rows.as_slice() else {
@@ -1848,19 +2019,19 @@ pub(crate) mod tests {
         assert_eq!(b.price, Price::from("200.00"));
         assert!(a.ts_event < b.ts_event && b.ts_event <= b.ts_init);
         assert_eq!(a.ts_init, b.ts_init);
-        let error = decode_last_prices(raw, &mappings).await.unwrap_err();
+        let error = decode_last_prices(raw, &mappings, None).await.unwrap_err();
         assert_eq!(
             error.to_string(),
             "invalid snapshot for SR220CM7-SPBOPT.MOEX: missing exchange price"
         );
         let empty = json!({"lastPrices":[missing]});
         assert_eq!(
-            decode_last_snapshot(empty.clone(), &mappings[1..2], true)
+            decode_last_snapshot(empty.clone(), &mappings[1..2], true, None)
                 .await
                 .unwrap(),
             vec![None]
         );
-        assert!(decode_last(empty, &mappings[1]).await.is_err());
+        assert!(decode_last(empty, &mappings[1], None).await.is_err());
 
         for bad in [
             json!({"instrumentUid":"option"}),
@@ -1874,7 +2045,9 @@ pub(crate) mod tests {
         ] {
             let raw = json!({"lastPrices":[first,bad,last]});
             assert!(
-                decode_last_snapshot(raw, &mappings, true).await.is_err(),
+                decode_last_snapshot(raw, &mappings, true, None)
+                    .await
+                    .is_err(),
                 "{bad}"
             );
         }
@@ -1885,7 +2058,7 @@ pub(crate) mod tests {
             json!([first,missing,last,{"instrumentUid":"unknown"}]),
         ] {
             assert!(
-                decode_last_snapshot(json!({"lastPrices":rows}), &mappings, true)
+                decode_last_snapshot(json!({"lastPrices":rows}), &mappings, true, None)
                     .await
                     .is_err(),
                 "{rows}"
@@ -1912,7 +2085,9 @@ pub(crate) mod tests {
             {"instrumentUid":"future"},
             {"instrumentUid":"option","price":{"units":"1"},"time":"2025-02-03T07:00:00Z","lastPriceType":"LAST_PRICE_EXCHANGE"},
         ]});
-        let error = decode_last_prices(prices, &mappings).await.unwrap_err();
+        let error = decode_last_prices(prices, &mappings, None)
+            .await
+            .unwrap_err();
         assert_eq!(
             error.to_string(),
             "invalid snapshot for SBER.MOEX: missing snapshot row, SRH7-SPBFUT.MOEX: missing exchange price"
@@ -1930,7 +2105,9 @@ pub(crate) mod tests {
 
         let duplicate =
             json!({"lastPrices":[{"instrumentUid":"future"},{"instrumentUid":"future"}]});
-        let error = decode_last_prices(duplicate, &mappings).await.unwrap_err();
+        let error = decode_last_prices(duplicate, &mappings, None)
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1951,20 +2128,20 @@ pub(crate) mod tests {
             "lastPriceType": "LAST_PRICE_EXCHANGE",
             "time": at.to_datetime_utc().to_string(),
         }]});
-        let price = decode_last(row.clone(), &mapping()).await.unwrap();
+        let price = decode_last(row.clone(), &mapping(), None).await.unwrap();
         assert_eq!(price.ts_event, at);
         assert!(price.ts_init >= at);
         let invalid = UnixNanos::from(now.as_u64() + 60_000_000_000);
         row["lastPrices"][0]["time"] = json!(invalid.to_datetime_utc().to_string());
-        assert!(decode_last(row.clone(), &mapping()).await.is_err());
+        assert!(decode_last(row.clone(), &mapping(), None).await.is_err());
         row["lastPrices"][0]["time"] = json!("1970-01-01T00:00:00Z");
-        assert!(decode_last(row.clone(), &mapping()).await.is_err());
+        assert!(decode_last(row.clone(), &mapping(), None).await.is_err());
         row["lastPrices"][0]["time"] = json!(now.to_datetime_utc().to_string());
         row["lastPrices"][0]["instrumentUid"] = json!("other");
-        assert!(decode_last(row.clone(), &mapping()).await.is_err());
+        assert!(decode_last(row.clone(), &mapping(), None).await.is_err());
         row["lastPrices"][0]["instrumentUid"] = json!("verified-uid");
         row["lastPrices"][0]["lastPriceType"] = json!("LAST_PRICE_DEALER");
-        assert!(decode_last(row, &mapping()).await.is_err());
+        assert!(decode_last(row, &mapping(), None).await.is_err());
     }
 
     #[tokio::test]
@@ -1985,7 +2162,7 @@ pub(crate) mod tests {
             json!({"instrumentUid":"other","price":{"units":"101"},"time":"2025-02-01T07:00:01Z"});
         let absent = json!({"instrumentUid":"unpriced","eveningSessionPrice":{"units":"102"},"eveningSessionPriceTime":"2025-02-03T08:00:00Z"});
         let reply = json!({"closePrices":[second,first,absent]});
-        let rows = decode_close_snapshot(reply.clone(), &mappings)
+        let rows = decode_close_snapshot(reply.clone(), &mappings, None)
             .await
             .unwrap();
         let [Some(a), None, Some(b)] = rows.as_slice() else {
@@ -1997,11 +2174,11 @@ pub(crate) mod tests {
         assert_eq!(b.close_price, Price::from("101.00"));
         assert_eq!(a.ts_init, b.ts_init);
         assert!(a.ts_init >= a.ts_event && a.ts_event > b.ts_event);
-        let error = decode_closes(reply, &mappings).await.unwrap_err();
+        let error = decode_closes(reply, &mappings, None).await.unwrap_err();
         assert!(error.to_string().contains("SU52006RMFS2-TQOB.MOEX"));
         let none = json!({"closePrices":[absent,{"instrumentUid":"other"},{"instrumentUid":"verified-uid"}]});
         assert_eq!(
-            decode_close_snapshot(none, &mappings).await.unwrap(),
+            decode_close_snapshot(none, &mappings, None).await.unwrap(),
             vec![None; 3]
         );
     }
@@ -2033,7 +2210,7 @@ pub(crate) mod tests {
             json!([empty,{"instrumentUid":"other","price":{"units":"101"},"time":"2100-01-01T00:00:00Z"}]),
         ] {
             assert!(
-                decode_close_snapshot(json!({"closePrices":rows}), &mappings)
+                decode_close_snapshot(json!({"closePrices":rows}), &mappings, None)
                     .await
                     .is_err(),
                 "{rows}"
@@ -2052,7 +2229,7 @@ pub(crate) mod tests {
         let first = json!({"instrumentUid":"verified-uid","price":{"units":"100","nano":250_000_000},"time":"2025-02-03T07:00:01Z"});
         let second =
             json!({"instrumentUid":"other","price":{"units":"101"},"time":"2025-02-01T07:00:01Z"});
-        let closes = decode_closes(json!({"closePrices":[second,first]}), &mappings)
+        let closes = decode_closes(json!({"closePrices":[second,first]}), &mappings, None)
             .await
             .unwrap();
         assert_eq!(closes.len(), 2);
@@ -2073,7 +2250,7 @@ pub(crate) mod tests {
             json!([first,second,{"instrumentUid":"foreign"}]),
         ] {
             assert!(
-                decode_closes(json!({"closePrices":rows}), &mappings)
+                decode_closes(json!({"closePrices":rows}), &mappings, None)
                     .await
                     .is_err()
             );
@@ -2090,7 +2267,7 @@ pub(crate) mod tests {
             "eveningSessionPriceTime":"2025-02-03T08:00:00Z"
         });
         let value = json!({"closePrices":[row]});
-        let close = decode_close(value.clone(), &mapping()).await.unwrap();
+        let close = decode_close(value.clone(), &mapping(), None).await.unwrap();
         assert_eq!(close.instrument_id, mapping().instrument);
         assert_eq!(close.close_price, Price::from("100.25"));
         assert_eq!(close.close_type, InstrumentCloseType::EndOfSession);
@@ -2099,7 +2276,7 @@ pub(crate) mod tests {
 
         for prices in [json!([]), json!([row, row]), Value::Null] {
             assert!(
-                decode_close(json!({"closePrices":prices}), &mapping())
+                decode_close(json!({"closePrices":prices}), &mapping(), None)
                     .await
                     .is_err()
             );
@@ -2116,7 +2293,10 @@ pub(crate) mod tests {
         ] {
             let mut invalid = value.clone();
             invalid["closePrices"][0][key] = bad;
-            assert!(decode_close(invalid, &mapping()).await.is_err(), "{key}");
+            assert!(
+                decode_close(invalid, &mapping(), None).await.is_err(),
+                "{key}"
+            );
         }
     }
 

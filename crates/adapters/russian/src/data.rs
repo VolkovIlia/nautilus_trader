@@ -1839,7 +1839,7 @@ impl DataClientFactory for TBankDataClientFactory {
             .and_then(TBankInstrumentUniverse::historical_terms)
             .or(terms);
         let instruments = universe.map(|u| TBankInstrumentProvider::new(client.clone(), u));
-        client.book_terms = terms.clone();
+        client.snapshot_terms = terms.clone();
         let provider = Provider::TBank(client);
         let selections = config
             .instruments

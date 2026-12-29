@@ -1505,6 +1505,12 @@ impl PyTBankTradingStatus {
     }
 }
 
+fn snapshot_client(client: &TBankClient, provider: &PyTBankInstrumentProvider) -> TBankClient {
+    let mut scoped = client.clone();
+    scoped.snapshot_terms = provider.universe.historical_terms();
+    scoped
+}
+
 fn provider_snapshot_mappings(
     provider: &PyTBankInstrumentProvider,
     instrument_ids: Vec<InstrumentId>,
@@ -2865,7 +2871,7 @@ impl PyTBankHistoryClient {
             .mapping(instrument_id)
             .cloned()
             .ok_or_else(|| to_pyvalue_err("unmapped T-Bank instrument"))?;
-        let client = self.inner.clone();
+        let client = snapshot_client(&self.inner, provider);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .session_close(&mapping)
@@ -2887,7 +2893,7 @@ impl PyTBankHistoryClient {
             instrument_ids,
             crate::market::validate_snapshot_batch,
         )?;
-        let client = self.inner.clone();
+        let client = snapshot_client(&self.inner, provider);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .session_closes(&mappings)
@@ -2910,7 +2916,7 @@ impl PyTBankHistoryClient {
             instrument_ids,
             crate::market::validate_snapshot_batch,
         )?;
-        let client = self.inner.clone();
+        let client = snapshot_client(&self.inner, provider);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .session_close_snapshot(&mappings)
@@ -2933,7 +2939,7 @@ impl PyTBankHistoryClient {
             instrument_ids,
             crate::market::validate_snapshot_selection,
         )?;
-        let client = self.inner.clone();
+        let client = snapshot_client(&self.inner, provider);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .batched_session_close_snapshot(&mappings)
@@ -2962,9 +2968,10 @@ impl PyTBankHistoryClient {
             .mapping(instrument_id)
             .cloned()
             .ok_or_else(|| to_pyvalue_err("unmapped T-Bank instrument"))?;
+        let client = snapshot_client(&self.inner, provider);
         let client = match checked_book_age(max_book_age_ns)? {
-            Some(age) => self.inner.clone().with_max_book_age_ns(age),
-            None => self.inner.clone(),
+            Some(age) => client.with_max_book_age_ns(age),
+            None => client,
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let snapshot = client
@@ -3632,7 +3639,7 @@ impl PyTBankHistoryClient {
             instrument_ids,
             crate::market::validate_snapshot_batch,
         )?;
-        let client = self.inner.clone();
+        let client = snapshot_client(&self.inner, provider);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let quotes = client
                 .last_price_snapshot(&mappings)
@@ -3661,7 +3668,7 @@ impl PyTBankHistoryClient {
             instrument_ids,
             crate::market::validate_snapshot_selection,
         )?;
-        let client = self.inner.clone();
+        let client = snapshot_client(&self.inner, provider);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let quotes = client
                 .batched_last_price_snapshot(&mappings)

@@ -1263,6 +1263,17 @@ The result preserves selection order and any unavailable price slots. An
 invalid response or transport error fails the read without returning a prefix.
 Each group retains its receipt time. Check event and receipt ages after the
 last group arrives, especially when using the results for risk decisions.
+For explicit dated manifests the native data client and Python provider
+methods resolve last prices, session closes and book images at the exchange
+event time. In Rust, use `TBankClient::with_snapshot_terms` with the same
+shared `TermsBook`. Each priced row must fall on its published tick grid.
+A missing publication, a gap or an off-grid price fails the entire request.
+An unpriced slot has no exchange timestamp and stays unavailable. Books
+also use the lot in force at the event. Index subscriptions retain their
+independent point precision during streaming and REST recovery.
+
+A catalog discovered from current broker listings alone cannot establish
+past terms. For these catalogs the mapping supplies decimal precision.
 Last prices retain their original exchange values. An older observation may
 fit the configured decimal precision while falling outside the current tick
 grid. Verify both age and tick alignment before using it as a reference.

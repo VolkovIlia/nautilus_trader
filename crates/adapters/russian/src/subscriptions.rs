@@ -427,7 +427,7 @@ impl Subscriptions {
 
     pub(crate) fn subscribe_snapshot_group(
         &mut self,
-        client: TBankClient,
+        mut client: TBankClient,
         mappings: Vec<MarketMapping>,
         kind: Kind,
         sender: EventSender<DataEvent>,
@@ -443,6 +443,12 @@ impl Subscriptions {
             Kind::Index => "index",
             Kind::Status => "status",
         };
+
+        // An index subscription has its own verified point mapping and no
+        // tradable instrument terms. Keep REST recovery aligned with gRPC.
+        if kind == Kind::Index {
+            client.snapshot_terms = None;
+        }
         let mut members = Vec::new();
         let mut publications = Vec::new();
 
