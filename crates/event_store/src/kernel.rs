@@ -3281,7 +3281,7 @@ mod tests {
         #[values(false, true)] confirm: bool,
     ) {
         use nautilus_model::{
-            data::InstrumentStatus,
+            data::{InstrumentStatus, status::OrderEntryPermissions},
             enums::MarketStatusAction,
             identifiers::PositionId,
             instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
@@ -3291,11 +3291,27 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let config = make_config(tmp.path().to_path_buf());
         let id = InstrumentId::from("SBER-TQBR.MOEX");
-        let topic = msgbus::switchboard::get_instrument_status_topic(id);
+        let other_id = InstrumentId::from("SBMX-TQBR.MOEX");
+        let flags = OrderEntryPermissions {
+            limit: true,
+            market: false,
+        };
+        let restricted = InstrumentStatus::new(
+            other_id,
+            MarketStatusAction::Trading,
+            18.into(),
+            19.into(),
+            None,
+            Some(flags.trading_event()),
+            Some(true),
+            None,
+            None,
+        );
         let registry = crate::capture::builtins::default_registry();
-        let entry = |status: InstrumentStatus| {
+        let entry = |seq, status: InstrumentStatus| {
+            let topic = msgbus::switchboard::get_instrument_status_topic(status.instrument_id);
             let (tag, encoded) = registry.encode(&status).unwrap().unwrap();
-            append_entry(2, topic.as_ref(), tag.as_str(), encoded.payload)
+            append_entry(seq, topic.as_ref(), tag.as_str(), encoded.payload)
         };
         let open = |name: &str, parent| {
             let mut backend = RedbBackend::new(config.base_dir.clone());
@@ -3324,13 +3340,14 @@ mod tests {
         );
         let mut backend = open("first", None);
         backend
-            .append_batch(&[append_run_started(1), entry(loss)])
+            .append_batch(&[append_run_started(1), entry(2, restricted), entry(3, loss)])
             .unwrap();
         let mut restored = Cache::default();
         let position_id = PositionId::from("P-STATUS-ANCESTOR");
 
         if anchor {
             let mut source = Cache::default();
+            source.add_instrument_status(restricted).unwrap();
             source.add_instrument_status(loss).unwrap();
             let other = InstrumentAny::CurrencyPair(audusd_sim());
             let fill = OrderFilledSpec::builder()
@@ -3343,7 +3360,7 @@ mod tests {
             restored.add(&frame.blob_ref, frame.blob.clone()).unwrap();
             backend
                 .record_snapshot_anchor(SnapshotAnchor::new(
-                    2,
+                    3,
                     frame.blob_ref,
                     crate::compute_snapshot_content_hash(&frame.blob),
                 ))
@@ -3364,7 +3381,7 @@ mod tests {
             None,
         );
         child
-            .append_batch(&[append_run_started(1), entry(trading)])
+            .append_batch(&[append_run_started(1), entry(2, trading)])
             .unwrap();
         drop(child);
         let second = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
@@ -3380,6 +3397,7 @@ mod tests {
         }
         restore_cache_from_sealed_run(&mut restored, tmp.path(), INSTANCE_ID, &run).unwrap();
         assert_eq!(restored.position_snapshot_count(&position_id), 0);
+        assert_eq!(restored.order_entry_permissions(&other_id), Some(flags));
         assert_eq!(restored.has_trading_status_gap(&id), !confirm);
         assert_eq!(
             restored.trading_status_recovery(&id),

@@ -35,6 +35,7 @@ use nautilus_model::{
         InstrumentClose, InstrumentStatus, MarkPriceUpdate, NautilusDataType, QuoteTick, TradeTick,
         greeks::{GreeksData, OptionGreekValues, YieldCurve},
         option_chain::OptionGreeks,
+        status::OrderEntryPermissions,
         stubs::stub_custom_data,
     },
     enums::{
@@ -13769,13 +13770,17 @@ fn test_purge_instrument_removes_market_data_and_preserves_history() {
 
     cache.add_funding_rate(funding_rate).unwrap();
 
+    let flags = OrderEntryPermissions {
+        limit: true,
+        market: false,
+    };
     let status = InstrumentStatus::new(
         instrument_id,
         MarketStatusAction::Trading,
         UnixNanos::from(5),
         UnixNanos::from(10),
         None,
-        None,
+        Some(flags.trading_event()),
         Some(true),
         Some(true),
         None,
@@ -13863,6 +13868,7 @@ fn test_purge_instrument_removes_market_data_and_preserves_history() {
     assert!(cache.index_price(&instrument_id).is_some());
     assert!(cache.funding_rate(&instrument_id).is_some());
     assert!(cache.instrument_status(&instrument_id).is_some());
+    assert_eq!(cache.order_entry_permissions(&instrument_id), Some(flags));
     assert_eq!(cache.instrument_close(&instrument_id), Some(&close));
 
     cache.purge_instrument(instrument_id);
@@ -13876,6 +13882,7 @@ fn test_purge_instrument_removes_market_data_and_preserves_history() {
     assert!(cache.index_price(&instrument_id).is_none());
     assert!(cache.funding_rate(&instrument_id).is_none());
     assert!(cache.instrument_status(&instrument_id).is_none());
+    assert_eq!(cache.order_entry_permissions(&instrument_id), None);
     assert!(cache.instrument_close(&instrument_id).is_none());
 
     {
@@ -18150,9 +18157,107 @@ fn test_update_position_from_fill_commits_canonical_state_when_database_update_f
 }
 
 #[rstest]
+fn test_order_entry_permissions_survive_eviction_and_position_anchor(
+    #[values(false, true)] limit: bool,
+    #[values(false, true)] market: bool,
+) {
+    let mut source = cache_with_data_capacity(1, 10);
+    let id = InstrumentId::from("SBER-TQBR.MOEX");
+    let flags = OrderEntryPermissions { limit, market };
+    let mut status = instrument_status_with_ts(id, 20);
+    status.trading_event = Some(flags.trading_event());
+    source.add_instrument_status(status).unwrap();
+    let mut indication = instrument_status_with_ts(id, 21);
+    indication.action = MarketStatusAction::NewPriceIndication;
+    indication.is_trading = None;
+    source.add_instrument_status(indication).unwrap();
+    assert_eq!(source.instrument_status(&id), Some(&indication));
+    assert_eq!(source.order_entry_permissions(&id), Some(flags));
+
+    let frame = source
+        .snapshot_position_encoded(&snapshot_test_position())
+        .unwrap();
+    let mut restored = Cache::default();
+    restored
+        .restore_snapshot_blob(&frame.blob_ref, frame.blob.clone())
+        .unwrap();
+    assert_eq!(restored.order_entry_permissions(&id), Some(flags));
+    assert_eq!(restored.instrument_status_count(&id), 0);
+    restored.add_instrument_status(indication).unwrap();
+    assert_eq!(restored.order_entry_permissions(&id), Some(flags));
+
+    restored
+        .add_instrument_status(instrument_status_with_ts(id, 30))
+        .unwrap();
+    restored
+        .restore_snapshot_blob(&frame.blob_ref, frame.blob)
+        .unwrap();
+    assert_eq!(restored.order_entry_permissions(&id), None);
+    source.reset();
+    assert_eq!(source.order_entry_permissions(&id), None);
+}
+
+#[rstest]
+fn test_order_entry_checkpoint_rejects_ambiguous_permissions_atomically(
+    #[values(false, true)] duplicate: bool,
+) {
+    let mut source = Cache::default();
+    let id = InstrumentId::from("SBER-TQBR.MOEX");
+    let mut status = instrument_status_with_ts(id, 20);
+    let flags = OrderEntryPermissions {
+        limit: true,
+        market: false,
+    };
+    status.trading_event = Some(flags.trading_event());
+    source.add_instrument_status(status).unwrap();
+    let mut loss = instrument_status_with_ts(id, 21);
+    loss.action = MarketStatusAction::None;
+    loss.is_trading = None;
+    loss.reason = Some("STATUS_UNAVAILABLE".into());
+    source.add_instrument_status(loss).unwrap();
+    let position = snapshot_test_position();
+    let frame = source.snapshot_position_encoded(&position).unwrap();
+    let mut restored = Cache::default();
+    let blob = if duplicate {
+        let mut value: serde_json::Value = serde_json::from_slice(&frame.blob).unwrap();
+        let rows = value["order_entry_permissions"].as_array_mut().unwrap();
+        rows.push(rows[0].clone());
+        Bytes::from(serde_json::to_vec(&value).unwrap())
+    } else {
+        status.trading_event = Some(
+            OrderEntryPermissions {
+                limit: false,
+                market: true,
+            }
+            .trading_event(),
+        );
+        restored.add_instrument_status(status).unwrap();
+        frame.blob
+    };
+    let before = restored.order_entry_permissions(&id);
+    let error = restored
+        .restore_snapshot_blob(&frame.blob_ref, blob)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("order entry checkpoint"),
+        "{error}"
+    );
+    assert_eq!(restored.order_entry_permissions(&id), before);
+    assert!(!restored.has_trading_status_gap(&id));
+    assert_eq!(restored.position_snapshot_count(&position.id), 0);
+}
+
+#[rstest]
 fn test_position_anchor_after_database_reload_applies_status_only_once() {
     let mut source = Cache::default();
     let id = InstrumentId::from("SBER-TQBR.MOEX");
+    let flags = OrderEntryPermissions {
+        limit: true,
+        market: false,
+    };
+    let mut restricted = instrument_status_with_ts(id, 15);
+    restricted.trading_event = Some(flags.trading_event());
+    source.add_instrument_status(restricted).unwrap();
     let mut loss = instrument_status_with_ts(id, 20);
     loss.action = MarketStatusAction::None;
     loss.is_trading = None;
@@ -18168,10 +18273,12 @@ fn test_position_anchor_after_database_reload_applies_status_only_once() {
     let mut cache = Cache::new(None, Some(Box::new(database)));
     futures::executor::block_on(cache.reload()).unwrap();
     assert!(!cache.has_trading_status_gap(&id));
+    assert_eq!(cache.order_entry_permissions(&id), None);
     cache
         .restore_snapshot_blob(&frame.blob_ref, frame.blob.clone())
         .unwrap();
     assert!(cache.has_trading_status_gap(&id));
+    assert_eq!(cache.order_entry_permissions(&id), Some(flags));
     cache
         .add_instrument_status(instrument_status_with_ts(id, 30))
         .unwrap();
@@ -18179,6 +18286,7 @@ fn test_position_anchor_after_database_reload_applies_status_only_once() {
         .restore_snapshot_blob(&frame.blob_ref, frame.blob)
         .unwrap();
     assert!(!cache.has_trading_status_gap(&id));
+    assert_eq!(cache.order_entry_permissions(&id), None);
     assert_eq!(cache.position_snapshot_count(&position.id), 1);
 }
 

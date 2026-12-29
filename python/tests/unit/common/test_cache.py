@@ -96,6 +96,7 @@ CACHE_NONE_CASES = [
     ("mark_prices", (INSTRUMENT_ID,)),
     ("order", (CLIENT_ORDER_ID,)),
     ("order_book", (INSTRUMENT_ID,)),
+    ("order_entry_permissions", (INSTRUMENT_ID,)),
     ("order_list", (ORDER_LIST_ID,)),
     ("own_order_book", (INSTRUMENT_ID,)),
     ("pool", (INSTRUMENT_ID,)),

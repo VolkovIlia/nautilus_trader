@@ -295,6 +295,19 @@ async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: 
     instance = UUID4()
     instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
 
+    restricted = InstrumentId.from_str("SBMX-TQBR.MOEX")
+
+    limit_only = InstrumentStatus(
+        restricted,
+        MarketStatusAction.TRADING,
+        15,
+        15,
+        is_trading=True,
+        trading_event=InstrumentStatus.order_entry_event(limit=True, market=False),
+    )
+
+    indication = InstrumentStatus(restricted, MarketStatusAction.NEW_PRICE_INDICATION, 16, 16)
+
     loss = InstrumentStatus(
         instrument,
         MarketStatusAction.NONE,
@@ -308,6 +321,8 @@ async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: 
     class StatusClient(MarketDataClient):
         async def _connect(self):
             connections.append("connect")
+            self._handle_data(limit_only)
+            self._handle_data(indication)
             self._handle_data(loss)
 
         async def _disconnect(self):
@@ -340,6 +355,7 @@ async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: 
         task = asyncio.create_task(node.run_async())
         try:
             await eventually(lambda: cache.has_trading_status_gap(instrument), timeout_secs=5)
+            assert cache.order_entry_permissions(restricted) == (True, False)
         finally:
             handle.stop()
             async with asyncio.timeout(10):
@@ -355,18 +371,22 @@ async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: 
         assert replay.is_event_store_replay is not missing
         assert replay.cache.has_trading_status_gap(instrument) is not missing
         assert replay.cache.instrument_status_count(instrument) == (0 if missing else 1)
+        assert replay.cache.order_entry_permissions(restricted) == (
+            None if missing else (True, False)
+        )
     finally:
         replay.dispose()
     assert connections == ["connect", "disconnect"]
 
     if not missing:
-        _check_backtest_node_status(instance, journal, instrument)
+        _check_backtest_node_status(instance, journal, instrument, restricted)
 
 
 def _check_backtest_node_status(
     instance: UUID4,
     journal: Path,
     instrument: InstrumentId,
+    restricted: InstrumentId | None = None,
 ) -> None:
     config = BacktestRunConfig(
         id="MOEX",
@@ -389,6 +409,13 @@ def _check_backtest_node_status(
         assert len(node.run()) == 1
         assert node.get_engine_cache("MOEX").has_trading_status_gap(instrument)
         assert node.get_engine_cache("MOEX").instrument_status_count(instrument) == 1
+        if restricted is not None:
+            cache = node.get_engine_cache("MOEX")
+            assert (
+                cache.instrument_status(restricted).action
+                == MarketStatusAction.NEW_PRICE_INDICATION
+            )
+            assert cache.order_entry_permissions(restricted) == (True, False)
         child = node.get_event_store_run_id("MOEX")
         assert child
         assert child != journal.stem

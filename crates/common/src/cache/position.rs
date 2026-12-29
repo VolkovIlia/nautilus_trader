@@ -31,6 +31,7 @@ use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
+    data::status::OrderEntryPermissions,
     enums::InstrumentClass,
     identifiers::{AccountId, InstrumentId, PositionId, StrategyId, Venue},
     position::{Position, PositionReplayEvent},
@@ -93,12 +94,16 @@ struct AnchoredPosition<'a> {
     #[serde(flatten)]
     position: &'a Position,
     trading_status_gaps: Vec<(InstrumentId, StatusCheckpoint)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    order_entry_permissions: Vec<(InstrumentId, OrderEntryPermissions)>,
 }
 
 #[derive(serde::Deserialize)]
 struct AnchorStatuses {
     #[serde(default)]
     trading_status_gaps: Vec<(InstrumentId, StatusCheckpoint)>,
+    #[serde(default)]
+    order_entry_permissions: Vec<(InstrumentId, OrderEntryPermissions)>,
 }
 
 /// One frame in a position's NETTING snapshot history.
@@ -284,7 +289,7 @@ impl Cache {
     ///
     /// Behaves as [`Self::snapshot_position`] but encodes the frame eagerly, for callers that
     /// record the bytes or their content hash against a durable anchor. The frame also
-    /// preserves trading status gaps and confirmed recovery times across the replay boundary.
+    /// preserves entry flags, trading status gaps and recovery times across the replay boundary.
     ///
     /// Returning the reference does not confirm that its blob has been persisted. A durable
     /// recovery anchor requires separate confirmation of blob storage.
@@ -308,7 +313,9 @@ impl Cache {
 
         let (index, snapshot) = self.build_position_snapshot(position);
         let blob_ref = position_snapshot_blob_ref(position.id, index);
-        let encoded = if self.trading_status_gaps.is_empty() {
+        let encoded = if self.trading_status_gaps.is_empty()
+            && self.order_entry_permissions.is_empty()
+        {
             self.persist_position_snapshot(&blob_ref, &snapshot)?
         } else {
             let mut trading_status_gaps = Vec::with_capacity(self.trading_status_gaps.len());
@@ -322,9 +329,16 @@ impl Cache {
                 trading_status_gaps.push((id, state));
             }
             trading_status_gaps.sort_unstable_by_key(|(id, _)| *id);
+            let mut order_entry_permissions: Vec<_> = self
+                .order_entry_permissions
+                .iter()
+                .map(|(&id, &flags)| (id, flags))
+                .collect();
+            order_entry_permissions.sort_unstable_by_key(|(id, _)| *id);
             let frame = AnchoredPosition {
                 position: &snapshot,
                 trading_status_gaps,
+                order_entry_permissions,
             };
             let encoded = Bytes::from(serde_json::to_vec(&frame)?);
             self.add(&blob_ref, encoded.clone())?;
@@ -672,7 +686,11 @@ impl Cache {
         match held {
             Some(offset) if frames[offset].encoded()? == blob => {
                 if frames[offset].status_pending {
-                    Self::restore_anchor_statuses(&mut self.trading_status_gaps, &blob)?;
+                    Self::restore_anchor_statuses(
+                        &mut self.trading_status_gaps,
+                        &mut self.order_entry_permissions,
+                        &blob,
+                    )?;
                     frames[offset].status_pending = false;
                 }
             }
@@ -682,7 +700,11 @@ impl Cache {
                 );
             }
             None if next_index == snapshot_index => {
-                Self::restore_anchor_statuses(&mut self.trading_status_gaps, &blob)?;
+                Self::restore_anchor_statuses(
+                    &mut self.trading_status_gaps,
+                    &mut self.order_entry_permissions,
+                    &blob,
+                )?;
                 self.invalidate_position_pnl_bound(&position_id);
                 self.position_snapshots
                     .entry(position_id)
@@ -720,15 +742,39 @@ impl Cache {
     ) -> anyhow::Result<()> {
         let (position_id, _) = parse_position_snapshot_blob_ref(blob_ref)?;
         decode_position_snapshot_blob(&position_id, blob)?;
-        Self::restore_anchor_statuses(&mut self.trading_status_gaps, blob)
+        Self::restore_anchor_statuses(
+            &mut self.trading_status_gaps,
+            &mut self.order_entry_permissions,
+            blob,
+        )
     }
 
     fn restore_anchor_statuses(
         gaps: &mut AHashMap<InstrumentId, TradingStatusGap>,
+        permissions: &mut AHashMap<InstrumentId, OrderEntryPermissions>,
         blob: &[u8],
     ) -> anyhow::Result<()> {
-        let statuses = serde_json::from_slice::<AnchorStatuses>(blob)?.trading_status_gaps;
+        let AnchorStatuses {
+            trading_status_gaps: statuses,
+            order_entry_permissions,
+        } = serde_json::from_slice(blob)?;
         let mut seen = AHashSet::new();
+
+        // Validate both collections before applying either to the live cache.
+        for (id, flags) in &order_entry_permissions {
+            anyhow::ensure!(
+                seen.insert(*id),
+                "duplicate order entry checkpoint for {id}"
+            );
+
+            if let Some(current) = permissions.get(id) {
+                anyhow::ensure!(
+                    current == flags,
+                    "conflicting order entry checkpoint for {id}"
+                );
+            }
+        }
+        seen.clear();
 
         for (id, _) in &statuses {
             anyhow::ensure!(
@@ -750,6 +796,8 @@ impl Cache {
                 anyhow::ensure!(same, "conflicting trading status checkpoint for {id}");
             }
         }
+
+        permissions.extend(order_entry_permissions);
 
         for (id, state) in statuses {
             let gap = match state {

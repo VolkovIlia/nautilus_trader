@@ -191,29 +191,6 @@ impl Debug for OrderMatchingEngine {
     }
 }
 
-// A price indication or short sale update alone does not reopen order entry.
-fn neutral_entry_update(status: &InstrumentStatus) -> bool {
-    matches!(
-        status.action,
-        MarketStatusAction::None
-            | MarketStatusAction::ShortSellRestrictionChange
-            | MarketStatusAction::NewPriceIndication
-    ) && status.order_entry_permissions().is_none()
-}
-
-pub(crate) fn cached_order_entry(
-    cache: &Cache,
-    id: &InstrumentId,
-) -> Option<OrderEntryPermissions> {
-    for index in 0.. {
-        let status = cache.instrument_status_at_index(id, index)?;
-        if !neutral_entry_update(status) {
-            return status.order_entry_permissions();
-        }
-    }
-    None
-}
-
 pub(crate) fn continuous_action(status: &InstrumentStatus) -> MarketStatusAction {
     match status.action {
         MarketStatusAction::Close | MarketStatusAction::Halt | MarketStatusAction::Suspend => {
@@ -2155,9 +2132,7 @@ impl OrderMatchingEngine {
             return;
         }
         self.trading_status_gap.observe(status);
-        if !neutral_entry_update(status) {
-            self.order_entry = status.order_entry_permissions();
-        }
+        self.order_entry = status.updated_order_entry_permissions(self.order_entry);
         let action = continuous_action(status);
         let was_open = self.market_status == MarketStatus::Open;
         self.process_status(action);

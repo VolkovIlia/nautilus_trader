@@ -58,7 +58,7 @@ use ustr::Ustr;
 use super::{PendingMessage, config::OrderEmulatorConfig, handlers::OrderEmulatorOnEventHandler};
 use crate::{
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
-    matching_engine::{cached_order_entry, continuous_action},
+    matching_engine::continuous_action,
     order_manager::{OrderManagerAction, manager::OrderManager},
     trailing::trailing_stop_calculate,
 };
@@ -1833,7 +1833,10 @@ impl OrderEmulator {
             ReleaseType::Market => OrderType::Market,
         };
 
-        if cached_order_entry(&self.cache.borrow(), &order.instrument_id())
+        if self
+            .cache
+            .borrow()
+            .order_entry_permissions(&order.instrument_id())
             .is_some_and(|permissions| !permissions.allows(released_type))
         {
             return;

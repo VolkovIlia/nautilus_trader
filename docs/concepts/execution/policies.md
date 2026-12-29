@@ -114,7 +114,9 @@ A market-to-limit order needs both permissions. A locally emulated stop waits un
 allows the released order type. The simulated exchange checks permissions again on arrival and
 before triggering a working stop. A change in permissions alone leaves resting limit orders
 in the book. Cancellations remain available. Feeds without these flags retain their existing
-behavior.
+behavior. A strategy can inspect the effective flags with
+`cache.order_entry_permissions(instrument_id)`. The cache retains these flags independently of
+status history capacity. A pending status gap takes precedence over any retained flags.
 
 For MOEX and TBANK_DFA, loss of a subscribed trading status can block submissions and amendments.
 The risk and execution engines check the cache independently. A decision queued before recovery

@@ -66,6 +66,7 @@ from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.backtest import DatedCashModule
 from nautilus_trader.backtest import DatedDividendModule
 from nautilus_trader.common import Cache
+from nautilus_trader.common import CacheConfig
 from nautilus_trader.common import Environment
 from nautilus_trader.common import GreeksCalculator
 from nautilus_trader.common import netting_position_id
@@ -12046,6 +12047,32 @@ def test_provider_equity_emulated_stop_respects_session(
         engine.dispose()
 
 
+def _order_entry_updates(instrument_id: InstrumentId, evict: bool) -> list[InstrumentStatus]:
+    updates = []
+    for ts, limit, market in [(500, True, False), (1500, False, True), (2500, True, True)]:
+        updates.append(
+            InstrumentStatus(
+                instrument_id,
+                MarketStatusAction.TRADING,
+                ts,
+                ts,
+                is_trading=True,
+                trading_event=InstrumentStatus.order_entry_event(limit=limit, market=market),
+            ),
+        )
+
+        if evict:
+            updates.append(
+                InstrumentStatus(
+                    instrument_id,
+                    MarketStatusAction.NEW_PRICE_INDICATION,
+                    ts + 100,
+                    ts + 100,
+                ),
+            )
+    return updates
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_fills", "expected_denials"),
     [
@@ -12056,7 +12083,9 @@ def test_provider_equity_emulated_stop_respects_session(
         ("stop", [3000], []),
     ],
 )
+@pytest.mark.parametrize("evict", [False, True])
 def test_equity_order_entry_permissions_change_during_trading(
+    evict: bool,
     mode: str,
     expected_fills: list[int],
     expected_denials: list[int],
@@ -12074,6 +12103,15 @@ def test_equity_order_entry_permissions_change_during_trading(
             self.subscribe_quotes(equity.id)
 
         def on_quote(self, quote: QuoteTick) -> None:
+            assert (
+                self.cache.order_entry_permissions(equity.id)
+                == {
+                    1000: (True, False),
+                    2000: (False, True),
+                    3000: (True, True),
+                }[quote.ts_event]
+            )
+
             if mode in ("resting", "stop") and quote.ts_event != 1000:
                 return
 
@@ -12106,7 +12144,14 @@ def test_equity_order_entry_permissions_change_during_trading(
         def on_order_filled(self, event: OrderFilled) -> None:
             filled.append(event.ts_event)
 
-    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            cache=CacheConfig(data_capacity=1) if evict else None,
+        ),
+    )
+
     try:
         engine.add_venue(
             venue=equity.id.venue,
@@ -12123,23 +12168,7 @@ def test_equity_order_entry_permissions_change_during_trading(
             engine.add_strategy(strategy)
         else:
             engine.add_strategy(EntryProbe(StrategyConfig()))
-        engine.add_data(
-            [
-                InstrumentStatus(
-                    equity.id,
-                    MarketStatusAction.TRADING,
-                    ts,
-                    ts,
-                    is_trading=True,
-                    trading_event=InstrumentStatus.order_entry_event(limit=limit, market=market),
-                )
-                for ts, limit, market in [
-                    (500, True, False),
-                    (1500, False, True),
-                    (2500, True, True),
-                ]
-            ],
-        )
+        engine.add_data(_order_entry_updates(equity.id, evict))
         first_ask = {"resting": "100.01", "stop": "99.99", "emulated": "99.99"}.get(mode, "100.00")
         engine.add_data(
             [

@@ -605,6 +605,15 @@ impl PyCache {
         self.0.borrow().has_instrument_statuses(&instrument_id)
     }
 
+    /// Returns effective limit and market flags, independent of status history capacity.
+    #[pyo3(name = "order_entry_permissions")]
+    fn py_order_entry_permissions(&self, instrument_id: InstrumentId) -> Option<(bool, bool)> {
+        self.0
+            .borrow()
+            .order_entry_permissions(&instrument_id)
+            .map(|flags| (flags.limit, flags.market))
+    }
+
     /// Returns whether the instrument lost its trading status and awaits confirmation.
     #[pyo3(name = "has_trading_status_gap")]
     fn py_has_trading_status_gap(&self, instrument_id: InstrumentId) -> bool {
@@ -2728,6 +2737,14 @@ impl Cache {
     #[pyo3(name = "has_instrument_statuses")]
     fn py_has_instrument_statuses(&self, instrument_id: InstrumentId) -> bool {
         self.has_instrument_statuses(&instrument_id)
+    }
+
+    /// Returns effective order type flags independently of bounded status history.
+    /// A pending status gap still blocks entry regardless of these flags.
+    #[pyo3(name = "order_entry_permissions")]
+    fn py_order_entry_permissions(&self, instrument_id: InstrumentId) -> Option<(bool, bool)> {
+        self.order_entry_permissions(&instrument_id)
+            .map(|flags| (flags.limit, flags.market))
     }
 
     /// Returns whether the instrument lost its trading status and awaits confirmation.

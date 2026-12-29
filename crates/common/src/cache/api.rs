@@ -30,7 +30,7 @@ use nautilus_model::{
     data::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
         InstrumentClose, InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick,
-        option_chain::OptionGreeks,
+        option_chain::OptionGreeks, status::OrderEntryPermissions,
     },
     enums::{AggregationSource, InstrumentClass, OmsType, OrderSide, PositionSide, PriceType},
     identifiers::{
@@ -1583,6 +1583,19 @@ impl<'a> CacheApi<'a> {
     #[must_use]
     pub fn instrument_status(&self, instrument_id: &InstrumentId) -> Option<InstrumentStatus> {
         self.cache().instrument_status(instrument_id).copied()
+    }
+
+    /// Returns effective order type flags independently of bounded status history.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache is already mutably borrowed.
+    #[must_use]
+    pub fn order_entry_permissions(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Option<OrderEntryPermissions> {
+        self.cache().order_entry_permissions(instrument_id)
     }
 
     /// Returns the cached close for the `instrument_id` (if found).

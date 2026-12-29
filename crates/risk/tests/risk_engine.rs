@@ -19598,20 +19598,23 @@ fn test_order_entry_permissions_block_limit_list_and_amendments_before_bypass(
         ))
         .unwrap();
 
-    risk.cache()
-        .borrow_mut()
-        .add_instrument_status(InstrumentStatus::new(
-            id,
-            MarketStatusAction::NewPriceIndication,
-            25.into(),
-            25.into(),
-            None,
-            None,
-            None,
-            None,
-            None,
-        ))
-        .unwrap();
+    let capacity = risk.cache().borrow().config().data_capacity;
+    for _ in 0..capacity {
+        risk.cache()
+            .borrow_mut()
+            .add_instrument_status(InstrumentStatus::new(
+                id,
+                MarketStatusAction::NewPriceIndication,
+                25.into(),
+                25.into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+    }
 
     let changes: Vec<_> = orders
         .iter()

@@ -4585,6 +4585,13 @@ returns `(limit, market)` or `None` if the event has no flags. In Rust,
 These flags describe order types. Check API access and account eligibility
 separately before routing.
 
+Use `cache.order_entry_permissions(instrument_id)` to read the effective
+flags from a strategy. Price indications and short sale updates without
+flags leave the previous flags in effect even if the bounded status history
+evicts the original event. A replacement phase without flags clears them.
+The cache can retain the preceding flags during a status gap. Always check
+the gap separately before interpreting the flags.
+
 For example, a closing price session can allow limit orders while blocking
 market orders. To replay this combination, pass
 `trading_event=InstrumentStatus.order_entry_event(limit=True, market=False)`
@@ -4611,8 +4618,12 @@ Absence of a status subscription alone does not open a gap.
 
 With the default EventStore registry, live instrument statuses replay in
 durable sequence order. Pipeline messages cannot confirm a live recovery.
-An encoded position anchor carries pending gaps and recovery clocks for
-all affected instruments, including those outside the archived position.
+An encoded position anchor carries effective order entry flags, pending
+gaps and recovery clocks for all affected instruments, including those
+outside the archived position. Restoring it does not invent a status
+callback. Duplicate or conflicting permissions stop restoration. Older
+anchors contain no entry flags, so a new status observation is needed
+to establish them.
 Restoring the anchor requires the original cache blob. After repeated crashes,
 keep the linked run files back to the nearest anchor. Recovery reads only
 instrument statuses from those earlier runs, leaving their position frames,

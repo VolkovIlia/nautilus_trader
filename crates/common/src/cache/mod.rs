@@ -92,7 +92,7 @@ use nautilus_model::{
     data::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
         InstrumentClose, InstrumentStatus, MarkPriceUpdate, NautilusDataType, QuoteTick, TradeTick,
-        YieldCurve, option_chain::OptionGreeks,
+        YieldCurve, option_chain::OptionGreeks, status::OrderEntryPermissions,
     },
     enums::{
         AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType,
@@ -278,6 +278,7 @@ pub struct Cache {
     funding_rates: AHashMap<InstrumentId, BoundedVecDeque<FundingRateUpdate>>,
     instrument_statuses: AHashMap<InstrumentId, BoundedVecDeque<InstrumentStatus>>,
     trading_status_gaps: AHashMap<InstrumentId, TradingStatusGap>,
+    order_entry_permissions: AHashMap<InstrumentId, OrderEntryPermissions>,
     bars: AHashMap<BarType, BoundedVecDeque<Bar>>,
     custom_data: AHashMap<DataType, BoundedVecDeque<CustomData>>,
     greeks: AHashMap<InstrumentId, GreeksData>,
@@ -410,6 +411,7 @@ impl Cache {
             funding_rates: AHashMap::new(),
             instrument_statuses: AHashMap::new(),
             trading_status_gaps: AHashMap::new(),
+            order_entry_permissions: AHashMap::new(),
             bars: AHashMap::new(),
             custom_data: AHashMap::new(),
             greeks: AHashMap::new(),
@@ -2312,6 +2314,7 @@ impl Cache {
         self.funding_rates.clear();
         self.instrument_statuses.clear();
         self.trading_status_gaps.clear();
+        self.order_entry_permissions.clear();
         self.instrument_closes.clear();
         self.bars.clear();
         self.accounts.clear();
@@ -2696,12 +2699,33 @@ impl Cache {
             self.trading_status_gaps.insert(id, gap);
         }
 
+        let previous = self.order_entry_permissions(&id);
+        let updated = status.updated_order_entry_permissions(previous);
+
+        if updated != previous {
+            if let Some(flags) = updated {
+                self.order_entry_permissions.insert(id, flags);
+            } else {
+                self.order_entry_permissions.remove(&id);
+            }
+        }
+
         let statuses_deque = self
             .instrument_statuses
             .entry(status.instrument_id)
             .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
         statuses_deque.push_front(status);
         Ok(())
+    }
+
+    /// Returns effective order type flags independently of bounded status history.
+    /// A pending status gap still blocks entry regardless of these flags.
+    #[must_use]
+    pub fn order_entry_permissions(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Option<OrderEntryPermissions> {
+        self.order_entry_permissions.get(instrument_id).copied()
     }
 
     /// Returns whether the instrument lost its trading status and awaits confirmation.

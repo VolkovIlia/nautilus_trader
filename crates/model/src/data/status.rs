@@ -30,7 +30,8 @@ use crate::{
 
 /// Order entry flags published independently of the exchange phase.
 /// These flags do not establish account access or available funds.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrderEntryPermissions {
     pub limit: bool,
     pub market: bool,
@@ -124,6 +125,27 @@ impl InstrumentStatus {
             is_trading,
             is_quoting,
             is_short_sell_restricted,
+        }
+    }
+
+    /// Returns the effective entry flags after applying this status to the previous flags.
+    ///
+    /// An indication or short sale update alone does not reopen order entry.
+    #[must_use]
+    pub fn updated_order_entry_permissions(
+        &self,
+        previous: Option<OrderEntryPermissions>,
+    ) -> Option<OrderEntryPermissions> {
+        let flags = self.order_entry_permissions();
+        if matches!(
+            self.action,
+            MarketStatusAction::None
+                | MarketStatusAction::ShortSellRestrictionChange
+                | MarketStatusAction::NewPriceIndication
+        ) {
+            flags.or(previous)
+        } else {
+            flags
         }
     }
 
