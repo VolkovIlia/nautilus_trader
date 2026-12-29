@@ -2759,6 +2759,108 @@ mod tests {
         }
     }
 
+    #[rstest]
+    fn status_gap_survives_sealed_run_and_position_anchor(
+        #[values(false, true)] anchor: bool,
+        #[values(false, true)] confirm: bool,
+    ) {
+        use nautilus_model::{
+            data::InstrumentStatus,
+            enums::MarketStatusAction,
+            identifiers::PositionId,
+            instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
+            position::Position,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let instance_id = UUID4::new();
+        let mut store = EventStoreLifecycle::boot(
+            Some(make_config(tmp.path().to_path_buf())),
+            instance_id,
+            clock,
+        )
+        .unwrap();
+        store
+            .open(
+                instance_id,
+                &RegisteredComponents::default(),
+                Environment::Backtest,
+            )
+            .unwrap();
+        let run_id = store.run_id().unwrap().to_string();
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let topic = msgbus::switchboard::get_instrument_status_topic(id);
+        let loss = InstrumentStatus::new(
+            id,
+            MarketStatusAction::None,
+            20.into(),
+            25.into(),
+            Some("STATUS_UNAVAILABLE".into()),
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut source = Cache::default();
+        source.add_instrument_status(loss).unwrap();
+        msgbus::publish_any(topic, &loss);
+        let mut restored = Cache::default();
+
+        if anchor {
+            let other = InstrumentAny::CurrencyPair(audusd_sim());
+            let fill = OrderFilledSpec::builder()
+                .instrument_id(other.id())
+                .position_id(PositionId::from("P-STATUS-ANCHOR"))
+                .build();
+            let frame = source
+                .snapshot_position_encoded(&Position::new(&other, fill))
+                .unwrap();
+            restored.add(&frame.blob_ref, frame.blob.clone()).unwrap();
+            store.snapshot_anchorer().unwrap()(frame).unwrap();
+        }
+        let mut trading = InstrumentStatus::new(
+            id,
+            MarketStatusAction::Trading,
+            28.into(),
+            24.into(),
+            None,
+            None,
+            Some(true),
+            Some(true),
+            None,
+        );
+        msgbus::publish_any(topic, &trading);
+        trading.ts_init = 30.into();
+        msgbus::publish_any(
+            msgbus::switchboard::get_pipeline_instrument_status_topic(id),
+            &trading,
+        );
+
+        if confirm {
+            msgbus::publish_any(topic, &trading);
+        }
+        store.seal(40.into());
+
+        let report = restore_cache_from_sealed_run(
+            &mut restored,
+            tmp.path(),
+            &instance_id.to_string(),
+            &run_id,
+        )
+        .unwrap();
+        assert_eq!(report.cache.plan.anchor.is_some(), anchor);
+        assert_eq!(restored.has_trading_status_gap(&id), !confirm);
+        assert_eq!(
+            restored.trading_status_recovery(&id),
+            confirm.then_some((28.into(), 30.into()))
+        );
+        assert_eq!(
+            restored.instrument_status_count(&id),
+            1 + usize::from(!anchor) + usize::from(confirm)
+        );
+    }
+
     /// Integration: the kernel-installed bus tap forwards a `SubmitOrder` dispatched
     /// through the typed-send path into the event store before any subscriber observes
     /// it. The captured entry carries the dispatching endpoint as the topic and the

@@ -1709,7 +1709,7 @@ impl BacktestEngine {
                     .portfolio
                     .borrow()
                     .register_mixed_snapshot_account(runtime.module.account_id())?;
-                engine.initialize_run_owners(at, run_config_id, &clocks);
+                engine.initialize_run_owners(at, run_config_id, &clocks)?;
                 anyhow::ensure!(
                     !engine.kernel.is_event_store_replay(),
                     "event-store recovery is not supported by mixed runtime"
@@ -3398,7 +3398,7 @@ impl BacktestEngine {
     ) -> anyhow::Result<()> {
         self.set_instrument_expiration_timers()?;
         self.set_scheduled_module_timers(start_ns)?;
-        self.initialize_run_owners(start_ns, run_config_id, clocks);
+        self.initialize_run_owners(start_ns, run_config_id, clocks)?;
         self.schedule_gtd_expirations(start_ns)
     }
 
@@ -3407,13 +3407,12 @@ impl BacktestEngine {
         start_ns: UnixNanos,
         run_config_id: Option<String>,
         clocks: &ClockSnapshot,
-    ) {
+    ) -> anyhow::Result<()> {
         if self.initial_instruments.is_none() {
             self.initial_instruments = Some(self.snapshot_instruments());
         }
 
         self.run_config_id = run_config_id;
-        self.run_id = Some(UUID4::new());
         self.run_started = Some(UnixNanos::from(nanos_since_unix_epoch()));
         self.backtest_start = Some(start_ns);
 
@@ -3438,7 +3437,17 @@ impl BacktestEngine {
         logging_clock_set_static_time(start_ns.as_u64());
 
         // Start kernel, then stop before trader startup for event-store replay
-        self.kernel.start();
+        if let Err(e) = self.kernel.try_start() {
+            logging_clock_set_realtime_mode();
+            return Err(if self.kernel.is_event_store_replay_configured() {
+                e.context("event-store replay did not start")
+            } else {
+                e
+            });
+        }
+        // Only a successfully started kernel can accept subsequent streaming chunks.
+        self.run_id = Some(UUID4::new());
+        Ok(())
     }
 
     fn snapshot_instruments(&self) -> AHashMap<InstrumentId, InitialInstrument> {
@@ -6424,6 +6433,7 @@ mod tests {
     #[derive(Debug)]
     struct BacktestReplayKernelEventStore {
         fail_restore: bool,
+        replay: bool,
     }
 
     impl KernelEventStore for BacktestReplayKernelEventStore {
@@ -6445,6 +6455,7 @@ mod tests {
             _components: &RegisteredComponents,
             _environment: Environment,
         ) -> anyhow::Result<()> {
+            anyhow::ensure!(self.replay, "live store open failed");
             Ok(())
         }
 
@@ -6463,7 +6474,7 @@ mod tests {
         }
 
         fn is_event_store_replay_configured(&self) -> bool {
-            true
+            self.replay
         }
 
         fn is_halted(&self) -> bool {
@@ -14802,6 +14813,10 @@ mod tests {
     }
 
     fn create_engine_with_replay_store(fail_restore: bool) -> BacktestEngine {
+        create_engine_with_store(fail_restore, true)
+    }
+
+    fn create_engine_with_store(fail_restore: bool, replay: bool) -> BacktestEngine {
         let config = BacktestEngineConfig {
             load_state: true,
             run_analysis: false,
@@ -14809,8 +14824,10 @@ mod tests {
         };
         let mut engine = BacktestEngine::new(config.clone()).unwrap();
         let event_store_factory = move |_instance_id: UUID4, _clock: Rc<RefCell<dyn Clock>>| {
-            Ok::<_, anyhow::Error>(Box::new(BacktestReplayKernelEventStore { fail_restore })
-                as Box<dyn KernelEventStore>)
+            Ok::<_, anyhow::Error>(Box::new(BacktestReplayKernelEventStore {
+                fail_restore,
+                replay,
+            }) as Box<dyn KernelEventStore>)
         };
 
         engine.kernel = NautilusKernel::new_with(
@@ -15329,6 +15346,27 @@ mod tests {
             ComponentState::Running
         );
         assert!(engine.running_strategy_ids().is_empty());
+    }
+
+    #[rstest]
+    fn test_event_store_failure_never_admits_streaming_chunks(
+        #[values(false, true)] fail_restore: bool,
+    ) {
+        let mut engine = create_engine_with_store(fail_restore, false);
+        let expected = if fail_restore {
+            "replay restore failed"
+        } else {
+            "live store open failed"
+        };
+
+        for _ in 0..2 {
+            let err = engine
+                .run_impl(Some(0.into()), Some(1.into()), None, true)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+            assert!(engine.run_id.is_none());
+            assert!(!engine.kernel.trader.borrow().is_running());
+        }
     }
 
     #[rstest]

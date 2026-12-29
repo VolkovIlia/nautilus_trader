@@ -18150,6 +18150,89 @@ fn test_update_position_from_fill_commits_canonical_state_when_database_update_f
 }
 
 #[rstest]
+fn test_position_anchor_preserves_status_gap_and_recovery_after_eviction() {
+    let mut source = cache_with_data_capacity(1, 10);
+    let pending = InstrumentId::from("SBER-TQBR.MOEX");
+    let recovered = InstrumentId::from("TEST-DFA.TBANK_DFA");
+    for id in [pending, recovered] {
+        let mut status = instrument_status_with_ts(id, 20);
+        status.action = MarketStatusAction::None;
+        status.is_trading = None;
+        status.reason = Some("STATUS_UNAVAILABLE".into());
+        source.add_instrument_status(status).unwrap();
+    }
+    let mut stale = instrument_status_with_ts(pending, 19);
+    stale.ts_init = 25.into();
+    source.add_instrument_status(stale).unwrap();
+    source
+        .add_instrument_status(instrument_status_with_ts(recovered, 30))
+        .unwrap();
+    let position = snapshot_test_position();
+    let frame = source.snapshot_position_encoded(&position).unwrap();
+    let mut restored = Cache::default();
+    restored
+        .restore_snapshot_blob(&frame.blob_ref, frame.blob.clone())
+        .unwrap();
+    assert_eq!(
+        restored.trading_status_recovery(&recovered),
+        Some((30.into(), 30.into()))
+    );
+    restored
+        .add_instrument_status(instrument_status_with_ts(pending, 24))
+        .unwrap();
+    assert!(restored.has_trading_status_gap(&pending));
+    restored
+        .add_instrument_status(instrument_status_with_ts(pending, 26))
+        .unwrap();
+    restored
+        .restore_snapshot_blob(&frame.blob_ref, frame.blob)
+        .unwrap();
+    assert!(!restored.has_trading_status_gap(&pending));
+    assert_eq!(
+        restored.trading_status_recovery(&pending),
+        Some((26.into(), 26.into()))
+    );
+}
+
+#[rstest]
+#[case::duplicate(true)]
+#[case::conflict(false)]
+fn test_position_anchor_rejects_ambiguous_status_before_restoring_frame(#[case] duplicate: bool) {
+    let mut source = Cache::default();
+    let id = InstrumentId::from("SBER-TQBR.MOEX");
+    let mut loss = instrument_status_with_ts(id, 20);
+    loss.action = MarketStatusAction::None;
+    loss.is_trading = None;
+    loss.reason = Some("STATUS_UNAVAILABLE".into());
+    source.add_instrument_status(loss).unwrap();
+    source
+        .add_instrument_status(instrument_status_with_ts(id, 30))
+        .unwrap();
+    let position = snapshot_test_position();
+    let frame = source.snapshot_position_encoded(&position).unwrap();
+    let mut restored = Cache::default();
+    let blob = if duplicate {
+        let mut value: serde_json::Value = serde_json::from_slice(&frame.blob).unwrap();
+        let statuses = value["trading_status_gaps"].as_array_mut().unwrap();
+        statuses.push(statuses[0].clone());
+        Bytes::from(serde_json::to_vec(&value).unwrap())
+    } else {
+        restored.add_instrument_status(loss).unwrap();
+        frame.blob
+    };
+    let error = restored
+        .restore_snapshot_blob(&frame.blob_ref, blob)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("trading status checkpoint"),
+        "{error}"
+    );
+    assert_eq!(restored.position_snapshot_count(&position.id), 0);
+    assert_eq!(restored.has_trading_status_gap(&id), !duplicate);
+    assert!(restored.trading_status_recovery(&id).is_none());
+}
+
+#[rstest]
 fn test_restore_position_snapshot_blob(mut cache: Cache) {
     let position = snapshot_test_position();
     let snapshot_ref = cache.snapshot_position_encoded(&position).unwrap();

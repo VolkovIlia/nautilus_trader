@@ -23,6 +23,7 @@ use crate::dispatch_fixtures::stub_exec_event;
 #[derive(Debug)]
 struct ReplayKernelEventStore {
     fail_restore: bool,
+    replay: bool,
 }
 
 impl KernelEventStore for ReplayKernelEventStore {
@@ -44,6 +45,7 @@ impl KernelEventStore for ReplayKernelEventStore {
         _components: &RegisteredComponents,
         _environment: Environment,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.replay, "live store open failed");
         Ok(())
     }
 
@@ -62,7 +64,7 @@ impl KernelEventStore for ReplayKernelEventStore {
     }
 
     fn is_event_store_replay_configured(&self) -> bool {
-        true
+        self.replay
     }
 
     fn is_halted(&self) -> bool {
@@ -71,6 +73,10 @@ impl KernelEventStore for ReplayKernelEventStore {
 }
 
 fn live_node_with_replay_store(fail_restore: bool) -> LiveNode {
+    live_node_with_store(fail_restore, true)
+}
+
+fn live_node_with_store(fail_restore: bool, replay: bool) -> LiveNode {
     // load_state must be true: the kernel rejects event-store replay otherwise,
     // and LiveNodeConfig defaults it to false.
     let builder = LiveNodeBuilder::new(TraderId::default(), Environment::Live)
@@ -82,10 +88,37 @@ fn live_node_with_replay_store(fail_restore: bool) -> LiveNode {
         .with_load_state(true)
         .with_name("TestKernel")
         .with_event_store(move |_instance_id: UUID4, _clock: Rc<RefCell<dyn Clock>>| {
-            Ok(Box::new(ReplayKernelEventStore { fail_restore }) as Box<dyn KernelEventStore>)
+            Ok(Box::new(ReplayKernelEventStore {
+                fail_restore,
+                replay,
+            }) as Box<dyn KernelEventStore>)
         });
 
     builder.build().unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_event_store_failure_stops_live_startup(
+    #[values(false, true)] integrated: bool,
+    #[values(false, true)] fail_restore: bool,
+) {
+    let mut node = live_node_with_store(fail_restore, false);
+    let result = if integrated {
+        node.run().await
+    } else {
+        node.start().await
+    };
+    let err = result.unwrap_err();
+    let expected = if fail_restore {
+        "replay restore failed"
+    } else {
+        "live store open failed"
+    };
+    assert!(format!("{err:#}").contains(expected), "{err:#}");
+    assert_eq!(node.state(), NodeState::Stopped);
+    assert!(node.kernel().ts_started().is_none());
+    assert!(!node.kernel().trader.borrow().is_running());
 }
 
 #[rstest]

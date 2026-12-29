@@ -1442,7 +1442,15 @@ impl LiveNode {
         runner.bind_senders_for_node(self.handle.clone());
         self.handle.set_starting();
         self.kernel.reset_shutdown_flag();
-        self.kernel.start_async().await;
+        if let Err(e) = self.kernel.try_start() {
+            if self.kernel.is_event_store_replay_configured() {
+                log::error!("Event-store replay did not start: {e:#}");
+                return self
+                    .abort_startup("Event-store replay did not start", Ok(()))
+                    .await;
+            }
+            return self.abort_startup("Kernel startup failed", Err(e)).await;
+        }
 
         if self.kernel.is_event_store_replay() {
             log::info!(

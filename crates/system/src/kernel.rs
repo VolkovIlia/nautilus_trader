@@ -791,6 +791,18 @@ impl NautilusKernel {
 
     /// Starts the Nautilus system kernel synchronously (for backtest use).
     pub fn start(&mut self) {
+        if let Err(e) = self.try_start() {
+            log::error!("Failed to start kernel: {e:#}");
+        }
+    }
+
+    /// Starts the kernel and propagates startup failures to the owning node or engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if replay is misconfigured, restoring or opening the event
+    /// store fails, or the trader cannot initialize.
+    pub fn try_start(&mut self) -> anyhow::Result<()> {
         arm_shutdown_on_error(self.config.shutdown_on_error());
         log::info!("Starting");
 
@@ -804,21 +816,18 @@ impl NautilusKernel {
             let event_store_replay_configured = event_store.is_event_store_replay_configured();
 
             if event_store_replay_configured && !self.config.load_state() {
-                log::error!("Event-store replay requires load_state=true");
-                return;
+                anyhow::bail!("Event-store replay requires load_state=true");
             }
 
             if self.config.load_state()
                 && let Err(e) =
                     event_store.restore_parent_cache(self.instance_id, &mut self.cache.borrow_mut())
             {
-                log::error!("Failed to restore cache from event-store replay source: {e}");
-                return;
+                return Err(e.context("Failed to restore cache from event-store replay source"));
             }
 
             if let Err(e) = event_store.open(self.instance_id, &components, environment) {
-                log::error!("Failed to open event-store run: {e}");
-                return;
+                return Err(e.context("Failed to open event-store run"));
             }
 
             let anchorer = event_store.snapshot_anchorer();
@@ -834,7 +843,7 @@ impl NautilusKernel {
             );
             self.ts_started = Some(self.clock.borrow().timestamp_ns());
             log::info!("Started");
-            return;
+            return Ok(());
         }
 
         self.start_engines();
@@ -845,8 +854,7 @@ impl NautilusKernel {
             log::info!("Initializing trader");
 
             if let Err(e) = self.trader.borrow_mut().initialize() {
-                log::error!("Error initializing trader: {e:?}");
-                return;
+                anyhow::bail!("Error initializing trader: {e:?}");
             }
         }
 
@@ -854,6 +862,7 @@ impl NautilusKernel {
 
         self.ts_started = Some(self.clock.borrow().timestamp_ns());
         log::info!("Started");
+        Ok(())
     }
 
     fn collect_registered_components(trader: &Rc<RefCell<Trader>>) -> RegisteredComponents {

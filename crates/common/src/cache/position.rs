@@ -36,7 +36,7 @@ use nautilus_model::{
     types::{Currency, Money},
 };
 
-use super::{Cache, handle_persistence_result, index::PositionPnlBound};
+use super::{Cache, TradingStatusGap, handle_persistence_result, index::PositionPnlBound};
 
 /// Cache-owned reference to a snapshot blob.
 ///
@@ -77,6 +77,27 @@ impl CacheSnapshotRef {
 
         Ok(serde_json::from_slice::<Identity>(blob)?.instrument_id)
     }
+}
+
+// A position anchor advances the replay watermark for the whole cache. Keep the
+// two clocks even when the observation which started a gap has been evicted.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum StatusCheckpoint {
+    Pending(UnixNanos, UnixNanos),
+    Recovered(UnixNanos, UnixNanos),
+}
+
+#[derive(serde::Serialize)]
+struct AnchoredPosition<'a> {
+    #[serde(flatten)]
+    position: &'a Position,
+    trading_status_gaps: Vec<(InstrumentId, StatusCheckpoint)>,
+}
+
+#[derive(serde::Deserialize)]
+struct AnchorStatuses {
+    #[serde(default)]
+    trading_status_gaps: Vec<(InstrumentId, StatusCheckpoint)>,
 }
 
 /// One frame in a position's NETTING snapshot history.
@@ -221,7 +242,8 @@ impl Cache {
     /// Creates a snapshot of the `position` and returns its encoded cache-owned reference.
     ///
     /// Behaves as [`Self::snapshot_position`] but encodes the frame eagerly, for callers that
-    /// record the bytes or their content hash against a durable anchor.
+    /// record the bytes or their content hash against a durable anchor. The frame also
+    /// preserves trading status gaps and confirmed recovery times across the replay boundary.
     ///
     /// Returning the reference does not confirm that its blob has been persisted. A durable
     /// recovery anchor requires separate confirmation of blob storage.
@@ -237,7 +259,28 @@ impl Cache {
         position: &Position,
     ) -> anyhow::Result<CacheSnapshotRef> {
         let (blob_ref, snapshot) = self.build_position_snapshot(position);
-        let encoded = self.persist_position_snapshot(&blob_ref, &snapshot)?;
+        let encoded = if self.trading_status_gaps.is_empty() {
+            self.persist_position_snapshot(&blob_ref, &snapshot)?
+        } else {
+            let mut trading_status_gaps = Vec::with_capacity(self.trading_status_gaps.len());
+
+            for (&id, gap) in &self.trading_status_gaps {
+                let state = match (gap.since, gap.recovery) {
+                    (Some((event, received)), None) => StatusCheckpoint::Pending(event, received),
+                    (None, Some((event, received))) => StatusCheckpoint::Recovered(event, received),
+                    _ => anyhow::bail!("invalid trading status checkpoint for {id}"),
+                };
+                trading_status_gaps.push((id, state));
+            }
+            trading_status_gaps.sort_unstable_by_key(|(id, _)| *id);
+            let frame = AnchoredPosition {
+                position: &snapshot,
+                trading_status_gaps,
+            };
+            let encoded = Bytes::from(serde_json::to_vec(&frame)?);
+            self.add(&blob_ref, encoded.clone())?;
+            encoded
+        };
 
         self.store_position_snapshot(position.id, snapshot, Some(encoded.clone()));
 
@@ -403,6 +446,15 @@ impl Cache {
     pub fn restore_snapshot_blob(&mut self, blob_ref: &str, blob: Bytes) -> anyhow::Result<()> {
         let (position_id, snapshot_index) = parse_position_snapshot_blob_ref(blob_ref)?;
         let restored = decode_position_snapshot_blob(&position_id, blob.as_ref())?;
+        let statuses = serde_json::from_slice::<AnchorStatuses>(&blob)?.trading_status_gaps;
+        let mut seen = AHashSet::new();
+
+        for (id, _) in &statuses {
+            anyhow::ensure!(
+                seen.insert(*id),
+                "duplicate trading status checkpoint for {id}"
+            );
+        }
 
         self.invalidate_position_pnl_bound(&position_id);
         let frames = self.position_snapshots.entry(position_id).or_default();
@@ -414,7 +466,34 @@ impl Cache {
                 );
             }
             None if frames.len() == snapshot_index => {
+                for (id, state) in &statuses {
+                    if let Some(current) = self.trading_status_gaps.get(id) {
+                        let same = match *state {
+                            StatusCheckpoint::Pending(event, received) => {
+                                current.since == Some((event, received))
+                            }
+                            StatusCheckpoint::Recovered(event, received) => {
+                                current.recovery == Some((event, received))
+                            }
+                        };
+                        anyhow::ensure!(same, "conflicting trading status checkpoint for {id}");
+                    }
+                }
                 frames.push(PositionSnapshotFrame::new(restored, Some(blob.clone())));
+
+                for (id, state) in statuses {
+                    let gap = match state {
+                        StatusCheckpoint::Pending(event, received) => TradingStatusGap {
+                            since: Some((event, received)),
+                            recovery: None,
+                        },
+                        StatusCheckpoint::Recovered(event, received) => TradingStatusGap {
+                            recovery: Some((event, received)),
+                            since: None,
+                        },
+                    };
+                    self.trading_status_gaps.entry(id).or_insert(gap);
+                }
             }
             None => {
                 anyhow::bail!(

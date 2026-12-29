@@ -4524,6 +4524,18 @@ and receipt clocks. Emulated orders and L1/L2 replay require fresh market
 data after recovery. Existing live orders remain at the broker and can fill.
 Absence of a status subscription alone does not open a gap.
 
+With the default EventStore registry, live instrument statuses replay in
+durable sequence order. Pipeline messages cannot confirm a live recovery.
+An encoded position anchor carries pending gaps and recovery clocks for
+all affected instruments, including those outside the archived position.
+Restoring the anchor requires the original cache blob. Older recordings
+without status events or checkpoints cannot establish these permissions.
+Reconfirm the current broker status after startup. When the kernel cannot
+restore the configured parent cache or open the journal, normal LiveNode
+startup stops before connecting to the broker. BacktestEngine rejects
+the failed start and requires successful initialization before accepting
+another streaming chunk.
+
 Dealer liquidity does not count as exchange trading. After an acknowledged
 exchange book times out, a confirmed break, closure or dealer session pauses
 retries until the status changes. Resumption requires a fresh acknowledgement

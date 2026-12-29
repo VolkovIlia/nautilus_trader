@@ -52,7 +52,7 @@ use nautilus_common::{
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
-    data::{DataType, InstrumentClose},
+    data::{DataType, InstrumentClose, InstrumentStatus},
     events::{
         AccountState, OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled,
         OrderDenied, OrderEmulated, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled,
@@ -159,6 +159,8 @@ pub const PAYLOAD_TYPE_POSITION_ADJUSTED: &str = "PositionAdjusted";
 pub const PAYLOAD_TYPE_ACCOUNT_STATE: &str = "AccountState";
 /// The canonical `payload_type` tag for [`InstrumentClose`].
 pub const PAYLOAD_TYPE_INSTRUMENT_CLOSE: &str = "InstrumentClose";
+/// The canonical `payload_type` tag for [`InstrumentStatus`].
+pub const PAYLOAD_TYPE_INSTRUMENT_STATUS: &str = "InstrumentStatus";
 /// The canonical `payload_type` tag for [`TimeEvent`].
 pub const PAYLOAD_TYPE_TIME_EVENT: &str = "TimeEvent";
 
@@ -262,6 +264,7 @@ pub(crate) const DEFAULT_CAPTURE_PAYLOAD_TYPES: &[&str] = &[
     PAYLOAD_TYPE_POSITION_ADJUSTED,
     PAYLOAD_TYPE_ACCOUNT_STATE,
     PAYLOAD_TYPE_INSTRUMENT_CLOSE,
+    PAYLOAD_TYPE_INSTRUMENT_STATUS,
     PAYLOAD_TYPE_TIME_EVENT,
     PAYLOAD_TYPE_REQUEST_COMMAND,
     PAYLOAD_TYPE_SUBSCRIBE_COMMAND,
@@ -355,6 +358,10 @@ pub fn register_default(registry: &mut EncoderRegistry) {
         payload_type(PAYLOAD_TYPE_INSTRUMENT_CLOSE),
         encode_instrument_close,
     );
+    registry
+        .register::<InstrumentStatus, _>(payload_type(PAYLOAD_TYPE_INSTRUMENT_STATUS), |status| {
+            Ok(EncodedPayload::new(encode_serde(status)?, Vec::new()))
+        });
     registry.register::<TimeEvent, _>(payload_type(PAYLOAD_TYPE_TIME_EVENT), encode_time_event);
     registry
         .register::<DataCommand, _>(payload_type(PAYLOAD_TYPE_DATA_COMMAND), encode_data_command);
@@ -1829,6 +1836,10 @@ mod tests {
             (
                 "publish_account_state and send_account_state / AccountState",
                 registry.contains::<AccountState>(),
+            ),
+            (
+                "data.status.* publish_any / InstrumentStatus",
+                registry.contains::<InstrumentStatus>(),
             ),
             (
                 "data.close.* publish_any / InstrumentClose",

@@ -40,7 +40,7 @@ use nautilus_execution::engine::settlement::{
     settlement_close,
 };
 use nautilus_model::{
-    data::{Bar, BatchView, InstrumentClose, QuoteTick, TradeTick},
+    data::{Bar, BatchView, InstrumentClose, InstrumentStatus, QuoteTick, TradeTick},
     enums::{InstrumentCloseType, OmsType, OrderSide},
     events::{
         AccountState, OrderEventAny, OrderFillVoided, OrderFilled, OrderInitialized,
@@ -81,17 +81,18 @@ use crate::{
     capture::builtins::{
         PAYLOAD_TYPE_ACCOUNT_STATE, PAYLOAD_TYPE_BARS_RESPONSE, PAYLOAD_TYPE_FILL_REPORT,
         PAYLOAD_TYPE_FUNDING_RATES_RESPONSE, PAYLOAD_TYPE_INSTRUMENT_CLOSE,
-        PAYLOAD_TYPE_INSTRUMENT_RESPONSE, PAYLOAD_TYPE_INSTRUMENTS_RESPONSE,
-        PAYLOAD_TYPE_ORDER_ACCEPTED, PAYLOAD_TYPE_ORDER_CANCEL_DENIED,
-        PAYLOAD_TYPE_ORDER_CANCEL_REJECTED, PAYLOAD_TYPE_ORDER_CANCELED, PAYLOAD_TYPE_ORDER_DENIED,
-        PAYLOAD_TYPE_ORDER_EMULATED, PAYLOAD_TYPE_ORDER_EXPIRED, PAYLOAD_TYPE_ORDER_FILL_VOIDED,
-        PAYLOAD_TYPE_ORDER_FILLED, PAYLOAD_TYPE_ORDER_INITIALIZED,
-        PAYLOAD_TYPE_ORDER_MODIFY_DENIED, PAYLOAD_TYPE_ORDER_MODIFY_REJECTED,
-        PAYLOAD_TYPE_ORDER_PENDING_CANCEL, PAYLOAD_TYPE_ORDER_PENDING_UPDATE,
-        PAYLOAD_TYPE_ORDER_REJECTED, PAYLOAD_TYPE_ORDER_RELEASED, PAYLOAD_TYPE_ORDER_SUBMITTED,
-        PAYLOAD_TYPE_ORDER_TRIGGERED, PAYLOAD_TYPE_ORDER_UPDATED, PAYLOAD_TYPE_POSITION_ADJUSTED,
-        PAYLOAD_TYPE_POSITION_CHANGED, PAYLOAD_TYPE_POSITION_CLOSED, PAYLOAD_TYPE_POSITION_OPENED,
-        PAYLOAD_TYPE_QUOTES_RESPONSE, PAYLOAD_TYPE_SUBMIT_ORDER_LIST, PAYLOAD_TYPE_TRADES_RESPONSE,
+        PAYLOAD_TYPE_INSTRUMENT_RESPONSE, PAYLOAD_TYPE_INSTRUMENT_STATUS,
+        PAYLOAD_TYPE_INSTRUMENTS_RESPONSE, PAYLOAD_TYPE_ORDER_ACCEPTED,
+        PAYLOAD_TYPE_ORDER_CANCEL_DENIED, PAYLOAD_TYPE_ORDER_CANCEL_REJECTED,
+        PAYLOAD_TYPE_ORDER_CANCELED, PAYLOAD_TYPE_ORDER_DENIED, PAYLOAD_TYPE_ORDER_EMULATED,
+        PAYLOAD_TYPE_ORDER_EXPIRED, PAYLOAD_TYPE_ORDER_FILL_VOIDED, PAYLOAD_TYPE_ORDER_FILLED,
+        PAYLOAD_TYPE_ORDER_INITIALIZED, PAYLOAD_TYPE_ORDER_MODIFY_DENIED,
+        PAYLOAD_TYPE_ORDER_MODIFY_REJECTED, PAYLOAD_TYPE_ORDER_PENDING_CANCEL,
+        PAYLOAD_TYPE_ORDER_PENDING_UPDATE, PAYLOAD_TYPE_ORDER_REJECTED,
+        PAYLOAD_TYPE_ORDER_RELEASED, PAYLOAD_TYPE_ORDER_SUBMITTED, PAYLOAD_TYPE_ORDER_TRIGGERED,
+        PAYLOAD_TYPE_ORDER_UPDATED, PAYLOAD_TYPE_POSITION_ADJUSTED, PAYLOAD_TYPE_POSITION_CHANGED,
+        PAYLOAD_TYPE_POSITION_CLOSED, PAYLOAD_TYPE_POSITION_OPENED, PAYLOAD_TYPE_QUOTES_RESPONSE,
+        PAYLOAD_TYPE_SUBMIT_ORDER_LIST, PAYLOAD_TYPE_TRADES_RESPONSE,
     },
     entry::EventStoreEntry,
     error::EventStoreError,
@@ -132,6 +133,7 @@ pub(crate) const CACHE_REPLAY_CAPTURE_PAYLOAD_TYPES: &[&str] = &[
     PAYLOAD_TYPE_SUBMIT_ORDER_LIST,
     PAYLOAD_TYPE_ACCOUNT_STATE,
     PAYLOAD_TYPE_INSTRUMENT_CLOSE,
+    PAYLOAD_TYPE_INSTRUMENT_STATUS,
     PAYLOAD_TYPE_INSTRUMENT_RESPONSE,
     PAYLOAD_TYPE_INSTRUMENTS_RESPONSE,
     PAYLOAD_TYPE_QUOTES_RESPONSE,
@@ -634,6 +636,7 @@ impl CacheReplayError {
 
 #[derive(Default)]
 struct CacheReplayContext<'a> {
+    status_topics: Option<Box<MessagingSwitchboard>>,
     allow_deferred_flips: bool,
     anchor: Option<ReplayAnchor<'a>>,
     pending_flips: Vec<PendingFlip>,
@@ -1473,6 +1476,30 @@ pub fn apply_cache_replay_entry(
     Ok(applied)
 }
 
+fn apply_instrument_status(
+    cache: &mut Cache,
+    entry: &EventStoreEntry,
+    context: &mut CacheReplayContext,
+) -> Result<bool, CacheReplayError> {
+    let status = decode_payload::<InstrumentStatus>(entry)?;
+
+    // Pipeline observations can be published even when cache writes are disabled.
+    // Only the live dispatch is evidence of a change in trading permission.
+    if !entry.topic.starts_with("data.status.") {
+        return Ok(false);
+    }
+    let topics = context.status_topics.get_or_insert_default();
+
+    if entry.topic != topics.get_instrument_status_topic(status.instrument_id) {
+        return Err(apply_error(
+            entry,
+            "instrument status topic does not match payload",
+        ));
+    }
+    apply_result(entry, cache.add_instrument_status(status))?;
+    Ok(true)
+}
+
 fn apply_cache_replay_entry_with_context(
     cache: &mut Cache,
     entry: &EventStoreEntry,
@@ -1487,6 +1514,7 @@ fn apply_cache_replay_entry_with_context(
             let state = decode_payload::<AccountState>(entry)?;
             apply_result(entry, cache.update_account_state(&state))?;
         }
+        PAYLOAD_TYPE_INSTRUMENT_STATUS => return apply_instrument_status(cache, entry, context),
         PAYLOAD_TYPE_INSTRUMENT_CLOSE => {
             let close = decode_payload::<InstrumentClose>(entry)?;
             apply_result(entry, settle_instrument_close(cache, close))?;
@@ -2768,7 +2796,22 @@ mod tests {
         payload_type: &str,
         payload: Bytes,
     ) -> AppendEntry {
-        let topic = EntryTopic::from("events.account.SIM");
+        append_on_topic(
+            seq,
+            ts_init,
+            payload_type,
+            payload,
+            EntryTopic::from("events.account.SIM"),
+        )
+    }
+
+    fn append_on_topic(
+        seq: u64,
+        ts_init: u64,
+        payload_type: &str,
+        payload: Bytes,
+        topic: EntryTopic,
+    ) -> AppendEntry {
         let ts = UnixNanos::from(ts_init);
         let headers = Headers::empty();
         let hash = compute_entry_hash(
@@ -3199,15 +3242,14 @@ mod tests {
             &[PAYLOAD_TYPE_FUNDING_RATES_RESPONSE],
         ),
         cache_mutation(
-            // TradingStatusGap derives its state from instrument statuses, which are not replayed.
             "observe",
-            CacheMutationRecoveryClass::MissingLiveRecovery,
-            &[],
+            CacheMutationRecoveryClass::EventStoreCapturedAndReplayed,
+            &[PAYLOAD_TYPE_INSTRUMENT_STATUS],
         ),
         cache_mutation(
             "add_instrument_status",
-            CacheMutationRecoveryClass::MissingLiveRecovery,
-            &[],
+            CacheMutationRecoveryClass::EventStoreCapturedAndReplayed,
+            &[PAYLOAD_TYPE_INSTRUMENT_STATUS],
         ),
         cache_mutation(
             "add_instrument_close",
@@ -6313,6 +6355,77 @@ mod tests {
             .build();
 
         filled_order_events(&filled)
+    }
+
+    #[rstest]
+    #[case("SBER-TQBR.MOEX", true)]
+    #[case("TEST-DFA.TBANK_DFA", true)]
+    #[case("AUDUSD.SIM", false)]
+    fn instrument_status_replay_requires_live_confirmation(
+        #[case] symbol: &str,
+        #[case] blocked: bool,
+    ) {
+        use nautilus_model::enums::MarketStatusAction;
+
+        let id = InstrumentId::from(symbol);
+        let mut topics = MessagingSwitchboard::default();
+        let topic = topics.get_instrument_status_topic(id);
+        let pipeline = topics.get_pipeline_instrument_status_topic(id);
+        let registry = crate::capture::builtins::default_registry();
+        let append = |seq, topic, status: InstrumentStatus| {
+            let (tag, encoded) = registry.encode(&status).unwrap().unwrap();
+            assert_eq!(tag.as_str(), PAYLOAD_TYPE_INSTRUMENT_STATUS);
+            append_on_topic(seq, seq, tag.as_str(), encoded.payload, topic)
+        };
+        let loss = InstrumentStatus::new(
+            id,
+            MarketStatusAction::None,
+            20.into(),
+            21.into(),
+            Some("STATUS_UNAVAILABLE".into()),
+            None,
+            None,
+            None,
+            None,
+        );
+        let trading = |event: u64, received: u64| {
+            InstrumentStatus::new(
+                id,
+                MarketStatusAction::Trading,
+                event.into(),
+                received.into(),
+                None,
+                None,
+                Some(true),
+                Some(true),
+                None,
+            )
+        };
+        let entries = [
+            append(1, topic, loss),
+            append(2, pipeline, trading(50, 50)),
+            append(3, topic, trading(19, 25)),
+            append(4, topic, trading(24, 22)),
+        ];
+        let reader = reader_with_entries("run-status-gap", &entries);
+        let mut cache = Cache::default();
+        let report = replay_cache_snapshot_tail(&mut cache, &reader).unwrap();
+        assert_eq!((report.applied_entries, report.ignored_entries), (3, 1));
+        assert_eq!(cache.has_trading_status_gap(&id), blocked);
+        assert_eq!(cache.instrument_status_count(&id), 3);
+        let wrong = topics.get_instrument_status_topic(InstrumentId::from("OTHER.MOEX"));
+        assert!(
+            apply_cache_replay_entry(&mut cache, &append(5, wrong, trading(26, 26)).entry).is_err()
+        );
+        assert_eq!(cache.has_trading_status_gap(&id), blocked);
+        let confirmed = trading(26, 27);
+        assert!(apply_cache_replay_entry(&mut cache, &append(6, topic, confirmed).entry).unwrap());
+        assert!(!cache.has_trading_status_gap(&id));
+        assert_eq!(cache.instrument_status(&id), Some(&confirmed));
+        assert_eq!(
+            cache.trading_status_recovery(&id),
+            blocked.then_some((26.into(), 27.into()))
+        );
     }
 
     #[rstest]
