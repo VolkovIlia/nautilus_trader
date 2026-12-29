@@ -252,8 +252,12 @@ callers can pass the path and original production header instrument to
 The client locks the journal and checks environment, account and listing,
 then compares the original request, venue order, quantity and individual
 trades. It also checks previously confirmed opening orders against the
-current history. Conflicting terms or unconfirmed submissions prevent
-recovery. Terms missing from both sources remain incomplete.
+current history. When you supply both a journal and broker reports, each
+retained final commission must match the reported RUB amount for that
+instrument and trade ID. A different split across fills prevents recovery
+even if the total commission on the order agrees. Preserve both records
+for investigation. Conflicting terms or unconfirmed submissions also
+prevent recovery. Terms missing from both sources remain incomplete.
 
 The positions retain closed cycles for `position.replay_closed_cycles()`.
 This read does not install state into a running node, change strategy

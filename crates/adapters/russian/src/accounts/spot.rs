@@ -348,18 +348,15 @@ impl QuietHistory {
                 .all(|item| item.manifest.mapping.instrument.venue == venue),
             "spot recovery requires a single venue"
         );
-        let (facts, positions) = history.spot_recovery_facts(
-            account,
-            trader,
-            definitions,
-            self.coverage.as_ref().map(|(fees, _)| fees),
-        )?;
+        let (fees, settlements) = self.coverage.unzip();
+        let (facts, positions) =
+            history.spot_recovery_facts(account, trader, definitions, fees.as_ref())?;
         inventory.verify_positions(&history.positions)?;
         let balance = inventory.recovery_cash_balance(history.cash_nanos)?;
         let mut state = inventory.spot_state(account, balance, window, at)?;
         history.attach_cash_postings(&mut state)?;
 
-        if let Some((_, settlements)) = self.coverage {
+        if let Some(settlements) = settlements {
             history.attach_reported_bond_values(
                 &mut state,
                 &self.instruments,
@@ -385,6 +382,11 @@ impl QuietHistory {
                         || history.orders.contains_key(&latest.venue_order_id),
                     "executed journal order missing from broker history"
                 );
+
+                if let (Some(coverage), Some(costs)) = (&fees, journal.matched_costs(id)) {
+                    let intent = journal.order(id).context("missing retained submission")?;
+                    coverage.verify_retained_costs(intent.instrument(), costs)?;
+                }
             }
             journal.report_inventory(&self.instruments, None)?
         } else {

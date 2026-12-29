@@ -44,7 +44,7 @@ use crate::{
     order_journal::OrderJournal,
     production_cash::{CashHistoryCut, ProductionCashHistoryAudit},
     provider::{InstrumentFamily, VerifiedInstrument},
-    reports::BondTradeCash,
+    reports::{BondTradeCash, MatchedCosts},
     tbank::{
         BusinessError, Environment, Quotation, TBankClient, TBankHttpStatus, evidence_digest,
         integer,
@@ -120,6 +120,29 @@ impl BrokerReportCoverage {
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.ready_reports > 0 && self.pending_reports == 0 && self.missing_trades == 0
+    }
+
+    // An order total cannot establish how a fee was split across partial
+    // fills. A different final allocation requires explicit reconciliation.
+    pub(crate) fn verify_retained_costs(
+        &self,
+        instrument: InstrumentId,
+        costs: &MatchedCosts,
+    ) -> anyhow::Result<()> {
+        for cost in &costs.costs {
+            let trade_id = TradeId::new_checked(&cost.stage.trade_id)?;
+            let reported = self
+                .trade_commissions_rub_nanos
+                .get(&(instrument, trade_id))
+                .context("missing reported commission for retained trade")?;
+            anyhow::ensure!(
+                cost.commission.currency == Currency::RUB()
+                    && *reported >= 0
+                    && cost.commission.amount_nanos == *reported,
+                "retained trade commission disagrees with broker report"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn require_complete(&self) -> anyhow::Result<()> {
@@ -1695,6 +1718,44 @@ mod tests {
                 .unwrap()
                 .contains("trade-1")
         );
+    }
+
+    #[rstest::rstest]
+    fn retained_commissions_require_the_same_split_even_when_order_totals_match() {
+        use nautilus_model::financial::ExactMoney;
+
+        use crate::{orders::BrokerFillStage, reports::AllocatedTradeCost};
+
+        let instrument = InstrumentId::from("SBER.MOEX");
+        let other = InstrumentId::from("VTBR.MOEX");
+        let mut coverage = BrokerReportCoverage::default();
+        let amounts = &mut coverage.trade_commissions_rub_nanos;
+        amounts.insert((instrument, TradeId::new("trade-1")), 0);
+        amounts.insert((instrument, TradeId::new("trade-2")), 2_500_000_000);
+        amounts.insert((other, TradeId::new("trade-1")), 1);
+        let cash = |amount_nanos| ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos,
+        };
+        let cost = |id: &str, fee| AllocatedTradeCost {
+            stage: BrokerFillStage {
+                trade_id: id.to_owned(),
+                lots: 1,
+                price: cash(300_000_000_000),
+                execution_at: UnixNanos::from(1_u64),
+            },
+            commission: cash(fee),
+        };
+        let mut costs = MatchedCosts {
+            operation_id: "order-1".to_owned(),
+            costs: vec![cost("trade-2", 2_500_000_000), cost("trade-1", 0)],
+            bond_cash: None,
+        };
+        coverage.verify_retained_costs(instrument, &costs).unwrap();
+        assert!(coverage.verify_retained_costs(other, &costs).is_err());
+        costs.costs[0].commission.amount_nanos -= 1;
+        costs.costs[1].commission.amount_nanos += 1;
+        assert!(coverage.verify_retained_costs(instrument, &costs).is_err());
     }
 
     #[rstest::rstest]
