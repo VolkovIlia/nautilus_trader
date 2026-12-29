@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     accounts::AccountObservation,
+    broker_report::ReportedBondQuotes,
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::BondTradeCash,
     tbank::{Environment, Quotation, integer},
@@ -1665,11 +1666,31 @@ pub(crate) fn replay_production(
     )
 }
 
-#[derive(Clone, Copy, Debug)]
+pub(crate) fn replay_reported_production(
+    opened_at: UnixNanos,
+    as_of: UnixNanos,
+    operations: Vec<Value>,
+    inventory: &AccountObservation,
+    instruments: &[VerifiedInstrument],
+    quotes: ReportedBondQuotes<'_>,
+) -> anyhow::Result<ReconciledSpotHistory> {
+    replay_spot_history(
+        &inventory.account,
+        opened_at,
+        as_of,
+        operations,
+        inventory,
+        instruments,
+        ReplayScope::Reported(quotes),
+    )
+}
+
+#[derive(Clone, Copy)]
 enum ReplayScope<'a> {
     Derivatives(&'a TermsBook, Environment),
     Spot,
     Production,
+    Reported(ReportedBondQuotes<'a>),
     Delivery(AccountId, Environment),
 }
 
@@ -2067,6 +2088,7 @@ fn spot_ledger(
     let production = matches!(
         scope,
         ReplayScope::Production
+            | ReplayScope::Reported(_)
             | ReplayScope::Delivery(_, Environment::Production)
             | ReplayScope::Derivatives(_, Environment::Production)
     );
@@ -2230,9 +2252,17 @@ fn spot_ledger(
             )
         });
         traded_contract |= contract.is_some();
-        let bond_nominal = if verified.manifest.family == InstrumentFamily::Bond
-            && (production || matches!(scope, ReplayScope::Spot))
-        {
+        let bond = verified.manifest.family == InstrumentFamily::Bond
+            && (production || matches!(scope, ReplayScope::Spot));
+        let indexed = match scope {
+            ReplayScope::Reported(quotes)
+                if bond && verified.source["instrument"]["indexedNominalFlag"] == true =>
+            {
+                Some(quotes)
+            }
+            _ => None,
+        };
+        let bond_nominal = if bond && indexed.is_none() {
             Some(verified.production_bond_history_nominal()?)
         } else {
             None
@@ -2241,7 +2271,7 @@ fn spot_ledger(
             matches!(
                 verified.manifest.family,
                 InstrumentFamily::Share | InstrumentFamily::Fund
-            ) || bond_nominal.is_some()
+            ) || bond
                 || delivery && verified.manifest.family == InstrumentFamily::Currency
                 || contract.is_some(),
             "unsupported historical cash instrument"
@@ -2295,7 +2325,10 @@ fn spot_ledger(
                 id,
                 at,
                 units: qty,
-                price_nanos: if let Some(nominal) = bond_nominal {
+                price_nanos: if let Some(quotes) = indexed {
+                    verified.require_bond_window(at, at)?;
+                    quotes.indexed_quote(verified, id, qty, amount)?
+                } else if let Some(nominal) = bond_nominal {
                     clean_bond_quote(price, nominal)?
                 } else {
                     price
@@ -2321,7 +2354,7 @@ fn spot_ledger(
             .transpose()?
             .unwrap_or_default();
         let sell = side == OrderSide::Sell;
-        let bond_cash = if bond_nominal.is_some() {
+        let bond_cash = if bond {
             Some(BondTradeCash {
                 clean_nanos: gross,
                 accrued_nanos: operation
@@ -6576,7 +6609,7 @@ pub(crate) mod tests {
         assert!(invalid.verify_transfer_opening().is_err());
     }
 
-    fn spot_fixture() -> (
+    pub(crate) fn spot_fixture() -> (
         UnixNanos,
         UnixNanos,
         VerifiedInstrument,

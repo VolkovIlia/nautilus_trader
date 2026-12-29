@@ -215,6 +215,21 @@ impl CashHistoryCut {
         history_recovery::ReconciledSpotHistory,
         Vec<VerifiedInstrument>,
     )> {
+        self.reconcile_with_quotes(None)
+    }
+
+    pub(crate) fn account(&self) -> &str {
+        &self.after.inventory.account
+    }
+
+    pub(crate) fn reconcile_with_quotes(
+        self,
+        quotes: Option<crate::broker_report::ReportedBondQuotes<'_>>,
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        history_recovery::ReconciledSpotHistory,
+        Vec<VerifiedInstrument>,
+    )> {
         let Self {
             window,
             after,
@@ -224,14 +239,25 @@ impl CashHistoryCut {
             verified,
         } = self;
         let operations_count = operations.len();
-        let history = history_recovery::replay_production(
-            &after.inventory.account,
-            opened_at,
-            cut,
-            operations,
-            &after.inventory,
-            &verified,
-        )?;
+        let history = if let Some(quotes) = quotes {
+            history_recovery::replay_reported_production(
+                opened_at,
+                cut,
+                operations,
+                &after.inventory,
+                &verified,
+                quotes,
+            )?
+        } else {
+            history_recovery::replay_production(
+                &after.inventory.account,
+                opened_at,
+                cut,
+                operations,
+                &after.inventory,
+                &verified,
+            )?
+        };
         let audit = ProductionCashHistoryAudit {
             window,
             executions: history.executions.clone(),

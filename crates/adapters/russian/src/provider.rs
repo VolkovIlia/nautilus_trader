@@ -2100,6 +2100,8 @@ impl TBankInstrumentUniverse {
     }
 
     /// Compare production cash operations with saved report tasks for this inventory.
+    /// Indexed RUB bond fills require a matching percentage quote and clean
+    /// amount for every trade. The current face only verifies the listing.
     ///
     /// # Errors
     /// Returns an error if task scope, listing identity, holdings or trade evidence conflict.
@@ -2112,14 +2114,10 @@ impl TBankInstrumentUniverse {
         tasks: &[BrokerReportTask],
     ) -> anyhow::Result<(ProductionCashHistoryAudit, BrokerReportCoverage)> {
         crate::broker_report::validate_tasks(client.environment(), account, tasks)?;
-        let (audit, history, verified) = self
+        let cut = self
             .checked_cash_history(client, account, max_age_ns, max_pages)
-            .await?
-            .reconcile()?;
-        let coverage = client
-            .verify_broker_reports(tasks, &history, &verified)
             .await?;
-        Ok((audit, coverage))
+        client.reconcile_reported_cash(tasks, cut).await
     }
 
     async fn checked_cash_history(

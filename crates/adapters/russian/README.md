@@ -486,8 +486,8 @@ inventory to check available cash and securities. For indexed bonds, these
 methods recheck the settlement date, principal and accrued interest against
 a second ISS snapshot. The same provider can include indexed listings
 in cash history audits and profiled previews before their first trade.
-The adapter rejects historical fills without a verified nominal for each
-execution. Indexed order submission remains unavailable.
+For historical indexed fills, use the provider-based broker report audit
+below. Indexed order submission remains unavailable.
 
 A history audit proves the recorded RUB movements and instrument quantities against
 current broker balances and custody. Production operations include dividends
@@ -528,6 +528,30 @@ audit, coverage = await client.audit_production_broker_reports(
 if not coverage.is_complete:
     print(coverage.pending_reports, coverage.missing_trades)
 ```
+
+For non-amortizing indexed RUB bonds, replace the relevant listings
+with board-verified instruments before the audit. Include the full
+history of closed positions in `inventory`.
+
+```python
+inventory = await client.moex_account_instruments(account, history_max_pages=25)
+indexed = await client.moex_board_bonds(board, indexed_ids)
+other = [row[0] for row in inventory.mappings if row[0] not in indexed_ids]
+provider = (
+    TBankInstrumentProvider.from_catalogs([(inventory, other), (indexed, None)])
+    if other
+    else indexed
+)
+audit, coverage = await client.audit_production_broker_reports(
+    provider, account, saved_tasks, max_pages=25
+)
+```
+
+Every indexed fill needs a broker report row with its percentage price,
+clean RUB amount and accrued interest. Missing indexed trades fail the
+audit even after the position closes. Check `coverage.is_complete` for
+pending reports or gaps in other instruments. The audit is read-only and
+does not install a cost basis or authorize orders.
 
 Both Rust and Python expose `coverage.trade_commissions_rub_nanos`.
 The key is a pair of native `InstrumentId` and `TradeId` values because

@@ -34,7 +34,7 @@ struct CashPriceTerms<'a> {
 
 impl TBankInstrumentUniverse {
     // Current settlement evidence admits an indexed listing to a read-only
-    // audit. Replay still needs the historical face for every executed trade.
+    // audit. Indexed fills require independent broker report quotes during replay.
     pub(super) async fn check_history_bond(
         &self,
         client: &TBankClient,

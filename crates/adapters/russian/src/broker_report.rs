@@ -41,6 +41,7 @@ use crate::{
     execution_client::TBankProductionExecutionConfig,
     history_recovery::ReconciledSpotHistory,
     order_journal::OrderJournal,
+    production_cash::{CashHistoryCut, ProductionCashHistoryAudit},
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::BondTradeCash,
     tbank::{
@@ -361,6 +362,18 @@ impl TBankClient {
         Ok(coverage)
     }
 
+    pub(crate) async fn reconcile_reported_cash(
+        &self,
+        tasks: &[BrokerReportTask],
+        cut: CashHistoryCut,
+    ) -> anyhow::Result<(ProductionCashHistoryAudit, BrokerReportCoverage)> {
+        let (mut coverage, mut rows) = self.load_broker_reports(cut.account(), tasks).await?;
+        let (audit, history, verified) =
+            cut.reconcile_with_quotes(Some(ReportedBondQuotes(&rows)))?;
+        verify_replayed_coverage(&history, &verified, &mut rows, &mut coverage)?;
+        Ok((audit, coverage))
+    }
+
     async fn load_broker_reports(
         &self,
         account: &str,
@@ -566,6 +579,43 @@ pub(crate) fn validate_tasks(
 type ReportKey = (TradeId, String);
 type ReportRows = HashMap<ReportKey, VerifiedReportTrade>;
 
+// Borrow only the account-bound report pages used for the final coverage
+// check. A current nominal cannot convert an indexed historical execution.
+#[derive(Clone, Copy)]
+pub(crate) struct ReportedBondQuotes<'a>(&'a ReportRows);
+
+impl ReportedBondQuotes<'_> {
+    pub(crate) fn indexed_quote(
+        self,
+        issue: &VerifiedInstrument,
+        id: TradeId,
+        units: i64,
+        clean_nanos: i128,
+    ) -> anyhow::Result<i128> {
+        let figi = issue.source["instrument"]["figi"]
+            .as_str()
+            .filter(|figi| !figi.is_empty())
+            .context("missing indexed bond FIGI")?;
+        let row = self
+            .0
+            .get(&(id, figi.to_owned()))
+            .context("missing indexed bond trade in broker reports")?;
+        let cash = row
+            .bond_cash
+            .context("missing indexed bond percentage quote")?;
+        let price = Decimal::try_from_i128_with_scale(row.price_nanos, 9)?;
+        anyhow::ensure!(
+            issue.manifest.mapping.lot_size == 1
+                && row.units == units
+                && cash.clean_nanos == clean_nanos
+                && issue.min_price_increment > Decimal::ZERO
+                && price.checked_rem(issue.min_price_increment) == Some(Decimal::ZERO),
+            "indexed report quantity, clean amount or quote grid mismatch"
+        );
+        Ok(row.price_nanos)
+    }
+}
+
 fn report_digest(account: &str, rows: &ReportRows) -> anyhow::Result<String> {
     let ordered: BTreeMap<_, _> = rows.iter().map(|((id, _), row)| (id, row)).collect();
     // Preserve stored digests for every previously representable report.
@@ -638,16 +688,20 @@ fn reconcile_bond_trade(
 ) -> anyhow::Result<()> {
     match (instrument.manifest.family, row.bond_cash, remaining) {
         (InstrumentFamily::Bond, Some(cash), Some(balance)) => {
-            let units = i128::from(row.units);
-            let nominal = instrument.production_bond_history_nominal()?;
-            anyhow::ensure!(
-                cash.clean_nanos % units == 0
-                    && crate::history_recovery::clean_bond_quote(
-                        cash.clean_nanos / units,
-                        nominal
-                    )? == row.price_nanos,
-                "broker report clean amount disagrees with bond quote"
-            );
+            // Indexed amounts were matched per fill to the independent
+            // operation price during replay. Fixed faces also allow inversion.
+            if instrument.source["instrument"]["indexedNominalFlag"] != true {
+                let units = i128::from(row.units);
+                let nominal = instrument.production_bond_history_nominal()?;
+                anyhow::ensure!(
+                    cash.clean_nanos % units == 0
+                        && crate::history_recovery::clean_bond_quote(
+                            cash.clean_nanos / units,
+                            nominal
+                        )? == row.price_nanos,
+                    "broker report clean amount disagrees with bond quote"
+                );
+            }
             anyhow::ensure!(
                 cash.clean_nanos <= balance.clean_nanos
                     && cash.accrued_nanos <= balance.accrued_nanos,
@@ -663,6 +717,22 @@ fn reconcile_bond_trade(
 }
 
 fn verify_coverage(
+    history: &ReconciledSpotHistory,
+    instruments: &[VerifiedInstrument],
+    rows: &mut ReportRows,
+    coverage: &mut BrokerReportCoverage,
+) -> anyhow::Result<()> {
+    // Retained journals and manifest-only audits have no per-trade
+    // comparison of indexed clean cash against the report during replay.
+    for item in instruments {
+        if item.manifest.family == InstrumentFamily::Bond {
+            item.production_bond_history_nominal()?;
+        }
+    }
+    verify_replayed_coverage(history, instruments, rows, coverage)
+}
+
+fn verify_replayed_coverage(
     history: &ReconciledSpotHistory,
     instruments: &[VerifiedInstrument],
     rows: &mut ReportRows,
@@ -732,6 +802,12 @@ fn verify_coverage(
             matched += 1;
         }
         let missing = execution.trades.len() - matched;
+        anyhow::ensure!(
+            missing == 0
+                || instrument.manifest.family != InstrumentFamily::Bond
+                || instrument.source["instrument"]["indexedNominalFlag"] != true,
+            "incomplete indexed bond report coverage"
+        );
         anyhow::ensure!(
             fee_nanos <= execution.commission_nanos
                 && (missing > 0 || fee_nanos == execution.commission_nanos),
@@ -1117,6 +1193,167 @@ mod tests {
             )
         });
         assert_eq!(result.is_ok(), valid, "{result:?}");
+    }
+
+    #[rstest::rstest]
+    #[case("valid", true)]
+    #[case("closed", true)]
+    #[case("unreported close", false)]
+    #[case("wrong direction", false)]
+    #[case("missing leg", false)]
+    #[case("redistributed cash", false)]
+    #[case("wrong fee", false)]
+    #[case("wrong accrued", false)]
+    #[case("off grid", false)]
+    #[case("wrong time", false)]
+    #[case("wrong board", false)]
+    #[case("wrong FIGI", false)]
+    #[case("different order", false)]
+    #[case("before placement", false)]
+    fn indexed_history_uses_report_quotes_and_independent_operation_cash(
+        #[case] change: &str,
+        #[case] valid: bool,
+    ) {
+        use crate::history_recovery::{replay_reported_production, tests::spot_fixture};
+
+        let (start, end, mut issue, mut inventory, mut operations) = spot_fixture();
+        let money =
+            |units: i64, nano: i32| json!({"currency":"rub","units":units.to_string(),"nano":nano});
+        let id = InstrumentId::from("SU52004RMFS7-TQOB.MOEX");
+        issue.manifest.family = InstrumentFamily::Bond;
+        issue.manifest.mapping.instrument = id;
+        issue.manifest.mapping.lot_size = 1;
+        issue.manifest.class_code = "TQOB".into();
+        issue.manifest.ticker = "SU52004RMFS7".into();
+        issue.source = json!({"instrument":{
+            "figi":"BBG000000000","indexedNominalFlag":true,"perpetualFlag":false,
+            "amortizationFlag":false,"floatingCouponFlag":false,
+            "placementDate":"2021-01-01T00:00:00Z","maturityDate":"2032-01-01T00:00:00Z",
+            "initialNominal":money(1000,0),"nominal":money(1527,230_000_000)
+        }});
+        inventory.holdings[0].instrument = id;
+        inventory.holdings[0].quantity = 3;
+        inventory.holdings[0].unblocked = 3;
+        inventory.money[0].amount_nanos = 6_388_000_000_000;
+        operations[0]["payment"] = money(10000, 0);
+        let buy = &mut operations[1];
+        buy["quantity"] = json!("3");
+        buy["quantityDone"] = json!("3");
+        buy["payment"] = money(-3609, 0);
+        buy["accruedInt"] = money(6, 0);
+        buy["tradesInfo"]["trades"] = json!([
+            {"num":"trade-1","date":"2026-01-02T10:00:00Z","quantity":"1","price":money(1200,0)},
+            {"num":"trade-2","date":"2026-01-02T10:00:00Z","quantity":"2","price":money(1201,500_000_000)}
+        ]);
+        let leg = |n: i64, clean: i64, nano: i32| {
+            let mut row = report_trade();
+            row["ticker"] = json!("SU52004RMFS7");
+            row["classCode"] = json!("TQOB");
+            row["tradeId"] = json!(format!("trade-{n}"));
+            row["quantity"] = json!(n.to_string());
+            row["price"] = json!({"currency":"%","units":"80","nano":nano});
+            row["orderAmount"] = money(clean, 0);
+            row["aciValue"] = json!({"units":(2*n).to_string()});
+            row["totalOrderAmount"] = money(clean + 2 * n, 0);
+            row["brokerCommission"] = money(n, 0);
+            row
+        };
+        let mut reports = vec![leg(1, 1200, 0), leg(2, 2403, 100_000_000)];
+
+        match change {
+            "valid" => {}
+            "closed" | "unreported close" => {
+                let at = "2026-01-02T11:00:00Z";
+                let mut sell = operations[1].clone();
+                sell["id"] = json!("sell");
+                sell["date"] = json!(at);
+                sell["type"] = json!("OPERATION_TYPE_SELL");
+                sell["payment"] = money(3696, 0);
+                sell["tradesInfo"]["trades"] = json!([
+                    {"num":"trade-3","date":at,"quantity":"3","price":money(1230,0)}
+                ]);
+                let mut fee = operations[2].clone();
+                fee["date"] = json!(at);
+                fee["id"] = json!("sell-fee");
+                fee["parentOperationId"] = json!("sell");
+                operations.extend([sell, fee]);
+                inventory.holdings.clear();
+                inventory.money[0].amount_nanos = 10_081_000_000_000;
+
+                if change == "closed" {
+                    let mut close = leg(3, 3690, 0);
+                    close["tradeDatetime"] = json!(at);
+                    close["direction"] = json!(SELL_DIRECTION);
+                    close["orderId"] = json!("order-2");
+                    close["price"]["units"] = json!("82");
+                    reports.push(close);
+                }
+            }
+            "wrong direction" => reports[1]["direction"] = json!(SELL_DIRECTION),
+            "missing leg" => reports.truncate(1),
+            "redistributed cash" => {
+                reports[0] = leg(1, 1201, 0);
+                reports[1] = leg(2, 2402, 100_000_000);
+            }
+            "wrong fee" => reports[1]["brokerCommission"] = money(2, 1),
+            "wrong accrued" => {
+                reports[1]["aciValue"]["nano"] = json!(1);
+                reports[1]["totalOrderAmount"] = money(2407, 1);
+            }
+            "off grid" => reports[1]["price"]["nano"] = json!(100_000_001),
+            "wrong time" => reports[1]["tradeDatetime"] = json!("2026-01-02T10:00:01Z"),
+            "wrong board" => reports[1]["classCode"] = json!("TQCB"),
+            "wrong FIGI" => reports[1]["figi"] = json!("other"),
+            "different order" => reports[1]["orderId"] = json!("other"),
+            "before placement" => {
+                issue.source["instrument"]["placementDate"] = json!("2026-01-03T00:00:00Z");
+            }
+            _ => unreachable!(),
+        }
+        let mut rows = ReportRows::new();
+        add_page(
+            &task(),
+            1,
+            report_page(&reports),
+            &mut HashSet::new(),
+            &mut rows,
+        )
+        .unwrap();
+        let mut coverage = BrokerReportCoverage::default();
+        let instruments = [issue];
+        let result = replay_reported_production(
+            start,
+            end,
+            operations,
+            &inventory,
+            &instruments,
+            ReportedBondQuotes(&rows),
+        )
+        .and_then(|history| {
+            verify_replayed_coverage(&history, &instruments, &mut rows, &mut coverage)?;
+            Ok(history)
+        });
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+
+        if valid {
+            let history = result.unwrap();
+            if change == "closed" {
+                assert_eq!(history.cash_nanos, 10_081_000_000_000);
+                assert!(history.positions.is_empty());
+                assert_eq!(history.executions[1].trades[0].price_nanos, 82_000_000_000);
+            } else {
+                assert_eq!(history.cash_nanos, 6_388_000_000_000);
+                assert_eq!(history.positions[&id], Decimal::from(3));
+            }
+            let trades = &history.executions[0].trades;
+            assert_eq!(trades[0].price_nanos, 80_000_000_000);
+            assert_eq!(trades[1].price_nanos, 80_100_000_000);
+            assert_eq!(coverage.matched_trades, reports.len());
+            assert_eq!(
+                coverage.trade_commissions_rub_nanos[&(id, trades[1].id)],
+                2_000_000_000
+            );
+        }
     }
 
     #[rstest::rstest]

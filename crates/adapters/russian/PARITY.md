@@ -6437,10 +6437,22 @@ Both history and opening inventory audits accept non-amortizing indexed
 RUB listings supplied by `moex_board_bonds` before their first trade.
 The provider verifies the current settlement face, accrual and calendar.
 All holdings and operations remain in scope. A position without supporting
-trades fails reconciliation. An indexed fill requires historical principal
-evidence that the current board cannot supply, even if the current face
-equals the original face or the position has since closed. The lower-level
-manifest-only audit lacks board evidence and rejects indexed listings.
+trades fails reconciliation. The lower-level manifest-only audit lacks
+board evidence and rejects indexed listings.
+
+For executed indexed trades, use Rust
+`TBankInstrumentUniverse::audit_production_broker_reports` or Python
+`TBankHistoryClient.audit_production_broker_reports` with that provider.
+Each trade number and FIGI must identify a report row. The row supplies
+the historical clean percentage on the verified quotation grid. Its clean
+RUB amount must equal the operation's unit price times its quantity for
+that individual trade. The complete operation must also agree on accrued
+interest, dirty cash and commissions. Report coverage checks the listing,
+side, timestamp to the second and order identity. This works for closed
+positions and avoids deriving a price from today's face. It does not
+reconstruct historical face values. Ordinary cash history, opening
+inventory and journal recovery still reject indexed trades without
+report evidence.
 
 With the production node stopped, use the account and original header
 instrument to read the last confirmed postings without a token.
