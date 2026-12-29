@@ -168,6 +168,37 @@ Filter by `position.is_open` for current inventory. For supported RUB bonds,
 the fill price is a clean percentage of nominal and cash settlement includes
 accrued interest. The call neither submits orders nor restores strategy ownership.
 
+### Inspect archived closes after recovery
+
+Use a position obtained from the running node's cache with retained replay
+events. The separate cycles returned by `spot_execution_snapshot` are already
+split for inspection and do not contain the parent position's replay log.
+
+```python
+position = cache.position(position_id)
+if position is None:
+    raise RuntimeError("Missing recovered position")
+
+prior = position.replay_closed_cycles()
+if cache.position_archive_needs_recovery(position):
+    raise RuntimeError("Incomplete position archive")
+
+archived = cache.position_trade_snapshots(position_id)
+```
+
+These methods are also available on Rust `Position` and `Cache`. Replay
+excludes the current cycle even when it is closed. An empty replay history
+cannot verify earlier snapshots. Compare broker executions separately.
+Conflicting snapshots raise an error. Preserve the journal and snapshot
+blobs for investigation. Never fill gaps by appending copies out of order.
+
+For reported bonds, `Position.from_reported_bond_fill(bond, fill)` starts
+a quantity and fee record from a confirmed purchase. Apply subsequent fills
+in execution order. Use the dated cash ledger for interest and settlement.
+The engine can reconstruct missing unanchored closes from retained fills.
+It refuses to replace an incomplete archive protected by journal anchors.
+A corrected in-memory archive leaves historical snapshot blobs unchanged.
+
 ### Account history checks on 2026-12-29
 
 The CPython 3.14 debug build of Python 2.0.0 used these Git source trees.
@@ -191,3 +222,19 @@ A separate sandbox account failed reconciliation. Its operation total
 differed from available cash by 0.000001 RUB. Keep this discrepancy open.
 These checks read existing activity. New submissions, restart with live
 orders and coupon receipt require separate evidence.
+
+### Native archive replay checks on 2026-12-29
+
+The follow-up Python debug build used the same adapter sources with
+`crates/model/src` at `605b363dc6a52eeaadc644409208f8061505c1d9`,
+`crates/common/src` at `5dbafd5c11c901f14ee722d5e0ac869cd2d1256d`
+and `crates/execution/src` at `fdb5833b6e23838b80469d2c706b3c044e915bc0`.
+A later documentation change in the Python cache binding affected no logic.
+
+Two reads of the sandbox bond account reconstructed eight fills. The cache
+held three prior closes and the position held the final closed cycle. All
+four commissions by cycle matched across reads. Two production reads
+reconstructed 20 fills on 11 distinct instruments, with one cycle each.
+Only sandbox supplied evidence of repeated closes on the same listing.
+Both checks used in-memory caches and existing broker activity. Neither
+exercised a production process restart.

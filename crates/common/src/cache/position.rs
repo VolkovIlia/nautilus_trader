@@ -31,6 +31,7 @@ use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
+    enums::InstrumentClass,
     identifiers::{AccountId, InstrumentId, PositionId, StrategyId, Venue},
     position::{Position, PositionReplayEvent},
     types::{Currency, Money},
@@ -171,6 +172,16 @@ impl Cache {
         Ok(false)
     }
 
+    /// Checks whether an archive lacks closes covered by the retained replay log.
+    /// A replay log with no prior cycles cannot establish gaps in older snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if replay fails or archived closes conflict with the log.
+    pub fn position_archive_needs_recovery(&self, position: &Position) -> anyhow::Result<bool> {
+        archive_needs_recovery(self, position, &position.replay_closed_cycles()?)
+    }
+
     /// Rebuild absent archives for account-scoped external opening positions
     /// after broker reconciliation. These fills predate the native order journal.
     /// The position replay log is durable, so restoring its derived frames must
@@ -178,7 +189,8 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// Returns an error if replay fails or a closed cycle crosses account scope.
+    /// Returns an error if replay fails, a closed cycle crosses account scope,
+    /// or a retained bond archive disagrees with the broker replay.
     pub fn restore_external_position_snapshots(
         &mut self,
         account_id: AccountId,
@@ -192,14 +204,28 @@ impl Cache {
         {
             if position.id
                 != super::external_netting_position_id(position.instrument_id, account_id)
-                || self.position_snapshot_count(&position.id) != 0
                 || position.events.is_empty()
                 || !position.events.iter().all(|fill| fill.reconciliation)
             {
                 continue;
             }
 
-            for cycle in position.replay_closed_cycles()? {
+            let retained = self.position_snapshot_count(&position.id) != 0;
+            if retained && position.instrument_class != InstrumentClass::Bond {
+                continue;
+            }
+
+            let cycles = position.replay_closed_cycles()?;
+
+            if retained {
+                anyhow::ensure!(
+                    !archive_needs_recovery(self, &position, &cycles)?,
+                    "incomplete external bond archive for {}",
+                    position.id,
+                );
+            }
+
+            for cycle in cycles {
                 anyhow::ensure!(
                     cycle.account_id == account_id
                         && cycle.instrument_id == position.instrument_id
@@ -209,7 +235,10 @@ impl Cache {
                         && cycle.events.iter().all(|fill| fill.reconciliation),
                     "invalid external opening position archive"
                 );
-                archived.push(cycle);
+
+                if !retained {
+                    archived.push(cycle);
+                }
             }
         }
 
@@ -311,8 +340,9 @@ impl Cache {
     /// a correction rebuilt from it, worth `closed_cycles_pnl`.
     ///
     /// A correction that reaches an earlier cycle moves the boundaries those frames describe, so
-    /// they cannot be reconciled and are settled into one frame instead. Pass `None` when no closed
-    /// cycle in the log precedes the current one, which leaves no frame for the log.
+    /// they cannot be reconciled and are settled into one frame instead. Pass `None` when no
+    /// realized total is available. Reported bonds retain their individual closed cycles even
+    /// without a monetary valuation. An empty replay archive leaves no frame for the log.
     /// As with [`Self::purge_position`], the durable `cache://position-snapshots/...` entries
     /// stay in general cache state.
     ///
@@ -332,6 +362,21 @@ impl Cache {
         position: &Position,
         closed_cycles_pnl: Option<Money>,
     ) {
+        let bond_cycles =
+            if position.instrument_class == InstrumentClass::Bond && closed_cycles_pnl.is_none() {
+                match position.replay_closed_cycles() {
+                    Ok(cycles) => cycles,
+                    Err(e) => {
+                        log::error!(
+                            "Cannot rebuild archived bond cycles for {}: {e}",
+                            position.id
+                        );
+                        return;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
         let mut frames = self
             .position_snapshots
             .remove(&position.id)
@@ -391,6 +436,11 @@ impl Cache {
 
         if !frames.is_empty() {
             self.position_snapshots.insert(position.id, frames);
+        }
+
+        for cycle in bond_cycles {
+            let (index, snapshot) = self.build_position_snapshot(&cycle);
+            self.store_position_snapshot(position.id, index, snapshot, None);
         }
     }
 
@@ -974,6 +1024,67 @@ impl Cache {
             .filter(|(_, frames)| !frames.is_empty())
             .map(|(position_id, _)| position_id)
     }
+}
+
+// A settled frame can represent multiple closes. Compare the expanded trades
+// in order, ignoring the random IDs assigned to snapshot copies.
+fn archive_needs_recovery(
+    cache: &Cache,
+    position: &Position,
+    cycles: &[Position],
+) -> anyhow::Result<bool> {
+    if cycles.is_empty() {
+        return Ok(false);
+    }
+    let retained = cache.position_trade_snapshots(&position.id);
+    let mut expected = cycles.iter();
+    let mut matched = 0;
+    let mut current = position.is_closed().then_some(position);
+
+    for snapshot in &retained {
+        if expected.any(|cycle| same_close(snapshot, cycle)) {
+            matched += 1;
+            continue;
+        }
+
+        // A final snapshot may duplicate the closed position still in cache.
+        anyhow::ensure!(
+            current
+                .take()
+                .is_some_and(|cycle| same_close(snapshot, cycle)),
+            "retained NETTING archive conflicts with replay for {}",
+            position.id
+        );
+    }
+
+    Ok(matched < cycles.len())
+}
+
+fn same_close(snapshot: &Position, cycle: &Position) -> bool {
+    snapshot.is_closed()
+        && snapshot.account_id == cycle.account_id
+        && snapshot.instrument_id == cycle.instrument_id
+        && snapshot.strategy_id == cycle.strategy_id
+        && snapshot.ts_opened == cycle.ts_opened
+        && snapshot.ts_closed == cycle.ts_closed
+        && snapshot.ts_last == cycle.ts_last
+        && snapshot.realized_pnl == cycle.realized_pnl
+        && snapshot.commissions == cycle.commissions
+        && snapshot.fee_only_fill_id() == cycle.fee_only_fill_id()
+        && snapshot.events.len() == cycle.events.len()
+        && snapshot.events.iter().zip(&cycle.events).all(|(a, b)| {
+            a.event_id == b.event_id
+                && a.trade_id == b.trade_id
+                && a.venue_order_id == b.venue_order_id
+                && a.account_id == b.account_id
+                && a.instrument_id == b.instrument_id
+                && a.ts_event == b.ts_event
+                && a.client_order_id == b.client_order_id
+                && a.order_side == b.order_side
+                && a.last_qty == b.last_qty
+                && a.last_px == b.last_px
+                && a.commission == b.commission
+        })
 }
 
 fn snapshot_position_id(position_id: PositionId) -> PositionId {

@@ -1535,6 +1535,21 @@ impl PyCache {
             .copied()
     }
 
+    /// Return the archived trade cycles, expanding settled frames when available.
+    #[pyo3(name = "position_trade_snapshots")]
+    fn py_position_trade_snapshots(&self, position_id: PositionId) -> Vec<Position> {
+        self.0.borrow().position_trade_snapshots(&position_id)
+    }
+
+    /// Check for missing cycles and raise `ValueError` on conflicting replay evidence.
+    #[pyo3(name = "position_archive_needs_recovery")]
+    fn py_position_archive_needs_recovery(&self, position: &Position) -> PyResult<bool> {
+        self.0
+            .borrow()
+            .position_archive_needs_recovery(position)
+            .map_err(to_pyvalue_err)
+    }
+
     #[pyo3(name = "position_snapshot_bytes")]
     fn py_position_snapshot_bytes(&self, position_id: PositionId) -> Option<Vec<Vec<u8>>> {
         self.0.borrow().position_snapshot_bytes(&position_id)
@@ -3466,6 +3481,27 @@ impl Cache {
     #[pyo3(name = "strategy_id_for_position")]
     fn py_strategy_id_for_position(&self, position_id: PositionId) -> Option<StrategyId> {
         self.strategy_id_for_position(&position_id).copied()
+    }
+
+    /// Returns position snapshots for `position_id` for trade analysis. Expands frames from
+    /// `Self.settle_position_snapshots` into their replayed closes when available.
+    ///
+    /// A settled frame without replayed closes contributes one snapshot holding the settled total.
+    #[pyo3(name = "position_trade_snapshots")]
+    fn py_position_trade_snapshots(&self, position_id: PositionId) -> Vec<Position> {
+        self.position_trade_snapshots(&position_id)
+    }
+
+    /// Checks whether an archive lacks closes covered by the retained replay log.
+    /// A replay log with no prior cycles cannot establish gaps in older snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if replay fails or archived closes conflict with the log.
+    #[pyo3(name = "position_archive_needs_recovery")]
+    fn py_position_archive_needs_recovery(&self, position: &Position) -> PyResult<bool> {
+        self.position_archive_needs_recovery(position)
+            .map_err(to_pyvalue_err)
     }
 
     /// Gets the serialized position snapshot frames for the `position_id`.

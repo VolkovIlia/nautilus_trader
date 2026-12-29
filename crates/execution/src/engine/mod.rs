@@ -199,61 +199,6 @@ pub(crate) fn position_id_for_order(cache: &Cache, order: &OrderAny) -> Option<P
         })
 }
 
-// A settled frame can represent multiple closes. Compare the expanded trades
-// in order, ignoring the random IDs assigned to snapshot copies.
-fn archive_needs_recovery(cache: &Cache, position: &Position) -> anyhow::Result<bool> {
-    let retained = cache.position_trade_snapshots(&position.id);
-    if retained.is_empty() {
-        return Ok(true);
-    }
-
-    let cycles = position.replay_closed_cycles()?;
-    let mut expected = cycles.iter();
-    let mut matched = 0;
-    let mut current = position.is_closed().then_some(position);
-
-    for snapshot in &retained {
-        if expected.any(|cycle| same_close(snapshot, cycle)) {
-            matched += 1;
-            continue;
-        }
-
-        // A final snapshot may duplicate the closed position still in cache.
-        anyhow::ensure!(
-            current
-                .take()
-                .is_some_and(|cycle| same_close(snapshot, cycle)),
-            "retained NETTING archive conflicts with replay for {}",
-            position.id
-        );
-    }
-
-    Ok(matched < cycles.len())
-}
-
-fn same_close(snapshot: &Position, cycle: &Position) -> bool {
-    snapshot.is_closed()
-        && snapshot.account_id == cycle.account_id
-        && snapshot.instrument_id == cycle.instrument_id
-        && snapshot.strategy_id == cycle.strategy_id
-        && snapshot.ts_opened == cycle.ts_opened
-        && snapshot.ts_closed == cycle.ts_closed
-        && snapshot.ts_last == cycle.ts_last
-        && snapshot.realized_pnl == cycle.realized_pnl
-        && snapshot.commissions == cycle.commissions
-        && snapshot.fee_only_fill_id() == cycle.fee_only_fill_id()
-        && snapshot.events.len() == cycle.events.len()
-        && snapshot.events.iter().zip(&cycle.events).all(|(a, b)| {
-            a.event_id == b.event_id
-                && a.trade_id == b.trade_id
-                && a.client_order_id == b.client_order_id
-                && a.order_side == b.order_side
-                && a.last_qty == b.last_qty
-                && a.last_px == b.last_px
-                && a.commission == b.commission
-        })
-}
-
 // Verify every link on a copy. No update reaches the cache until all
 // reports and execution quantities in this recovery pass agree.
 fn project_retained_updates(
@@ -2871,22 +2816,31 @@ impl ExecutionEngine {
                     .ok_or_else(|| anyhow::anyhow!("recovery position {id} disappeared"))?
                     .cloned();
                 let (changed, prior) = position.repair_financial_projection()?;
-                if changed {
-                    anyhow::ensure!(
-                        prior.is_none() || self.config.carry_replay_events_on_reopen,
-                        "financial repair requires retained archived cycles"
-                    );
-                    repaired.push((position, prior));
-                } else if let Some(total) = prior
-                    && self.config.carry_replay_events_on_reopen
-                    && archive_needs_recovery(&cache, &position)?
-                {
+                let bond = position.instrument_class == InstrumentClass::Bond;
+                let recover = self.config.carry_replay_events_on_reopen
+                    && (bond && prior.is_none() || !changed && prior.is_some())
+                    && cache.position_archive_needs_recovery(&position)?;
+
+                if recover {
                     // Replacing an anchored prefix could reuse a durable blob index.
                     anyhow::ensure!(
                         self.snapshot_anchorer.is_none() || cache.position_snapshot_count(&id) == 0,
                         "incomplete anchored NETTING archive for {id}"
                     );
-                    archives.push((position, total));
+                }
+
+                if changed {
+                    anyhow::ensure!(
+                        prior.is_none() || self.config.carry_replay_events_on_reopen,
+                        "financial repair requires retained archived cycles"
+                    );
+
+                    if recover {
+                        archives.push((position.clone(), prior));
+                    }
+                    repaired.push((position, prior));
+                } else if recover {
+                    archives.push((position, prior));
                 }
             }
         }
@@ -2901,7 +2855,7 @@ impl ExecutionEngine {
         for (position, total) in archives {
             self.cache
                 .borrow_mut()
-                .settle_position_snapshots(&position, Some(total));
+                .settle_position_snapshots(&position, total);
         }
 
         for (position, prior) in repaired {
@@ -3688,6 +3642,18 @@ impl ExecutionEngine {
         prior_cycles: Option<Money>,
         report: &FillReport,
     ) {
+        if position.instrument_class == InstrumentClass::Bond
+            && prior_cycles.is_none()
+            && self.config.carry_replay_events_on_reopen
+            && !position
+                .events
+                .iter()
+                .any(|fill| fill.trade_id == report.trade_id)
+        {
+            self.cache
+                .borrow_mut()
+                .settle_position_snapshots(position, None);
+        }
         self.publish_financial_projection_update(
             position,
             prior_cycles,
@@ -10380,6 +10346,221 @@ mod tests {
             position.apply(&fill(n));
         }
         position
+    }
+
+    fn reopened_bond(id: PositionId, deferred: bool) -> Position {
+        use nautilus_model::{
+            financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
+            identifiers::Symbol,
+            instruments::Bond,
+        };
+        use rust_decimal::Decimal;
+
+        let currency = "RUB".parse().unwrap();
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let terms = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800),
+                    nominal_currency: currency,
+                    nominal_fx: None,
+                },
+            },
+        }])
+        .unwrap();
+        let bond = Bond::new(
+            instrument,
+            Symbol::from("OFZ"),
+            1_u64.into(),
+            100_u64.into(),
+            1_u64.into(),
+            1_u64.into(),
+            2,
+            &terms,
+        )
+        .unwrap();
+        let fill = |n: u64| {
+            OrderFilledSpec::builder()
+                .instrument_id(instrument)
+                .position_id(id)
+                .account_id(AccountId::from("TBANK_SANDBOX-001"))
+                .strategy_id(StrategyId::from("EXTERNAL"))
+                .reconciliation(true)
+                .trade_id(TradeId::new(format!("T-{n}")))
+                .client_order_id(ClientOrderId::new(format!("O-{n}")))
+                .order_side(if n.is_multiple_of(2) {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                })
+                .last_qty(Quantity::from(1))
+                .last_px(Price::from("99.50"))
+                .currency(currency)
+                .commission(Money::from("0.25 RUB"))
+                .ts_event(n.into())
+                .build()
+        };
+        let mut first = fill(1);
+        if deferred {
+            first.commission = None;
+        }
+        let mut position =
+            Position::from_reported_bond_fill(&InstrumentAny::Bond(bond), first).unwrap();
+        for n in 2..=7 {
+            position.try_apply(&fill(n)).unwrap();
+        }
+        position
+    }
+
+    #[rstest]
+    #[case::empty(&[], false, false)]
+    #[case::gap(&[0, 2], false, false)]
+    #[case::complete(&[0, 1, 2], true, false)]
+    #[case::anchored_gap(&[0, 2], true, true)]
+    #[case::reordered(&[1, 0], false, true)]
+    fn recovered_bond_archive_preserves_unpriced_cycles(
+        #[case] retained: &[usize],
+        #[case] anchored: bool,
+        #[case] reject: bool,
+    ) {
+        let (mut engine, _, _) = nack_engine();
+        engine.config.carry_replay_events_on_reopen = true;
+        if anchored {
+            engine.set_snapshot_anchorer(Some(Rc::new(|_| Ok(()))));
+        }
+        let id = PositionId::from("P-BOND");
+        let position = reopened_bond(id, false);
+        let cycles = position.replay_closed_cycles().unwrap();
+        let mut source = Cache::default();
+        let mut blobs = Vec::new();
+        {
+            let mut cache = engine.cache.borrow_mut();
+            cache.add_position(&position, OmsType::Netting).unwrap();
+            for &i in retained {
+                let snapshot = source.snapshot_position_encoded(&cycles[i]).unwrap();
+                cache
+                    .restore_snapshot_blob(&snapshot.blob_ref, snapshot.blob.clone())
+                    .unwrap();
+                blobs.push(snapshot);
+            }
+        }
+
+        for _ in 0..2 {
+            assert_eq!(engine.repair_verified_positions([id]).is_err(), reject);
+            let mut cache = engine.cache.borrow_mut();
+            let actual = cache.position_trade_snapshots(&id);
+            let expected = if reject { retained } else { &[0, 1, 2] };
+            assert_eq!(actual.len(), expected.len());
+            for (snapshot, &i) in actual.iter().zip(expected) {
+                assert_eq!(snapshot.events, cycles[i].events);
+                assert_eq!(snapshot.realized_pnl, None);
+                assert_eq!(snapshot.commissions(), vec![Money::from("0.50 RUB")]);
+            }
+            assert_eq!(cache.position(&id).unwrap().events, position.events);
+            for anchor in &blobs {
+                assert_eq!(
+                    cache.load_snapshot_blob(&anchor.blob_ref).unwrap().as_ref(),
+                    Some(&anchor.blob)
+                );
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::absent(0)]
+    #[case::partial(1)]
+    #[case::complete(3)]
+    fn external_bond_archive_requires_complete_retained_history(#[case] retained: usize) {
+        let account = AccountId::from("TBANK_SANDBOX-001");
+        let instrument = InstrumentId::from("OFZ.MOEX");
+        let id = nautilus_common::cache::external_netting_position_id(instrument, account);
+        let position = reopened_bond(id, false);
+        let mut cache = Cache::default();
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+        for cycle in position
+            .replay_closed_cycles()
+            .unwrap()
+            .iter()
+            .take(retained)
+        {
+            cache.snapshot_position_encoded(cycle).unwrap();
+        }
+
+        for _ in 0..2 {
+            let result = cache.restore_external_position_snapshots(account, instrument.venue);
+            assert_eq!(result.is_err(), retained == 1);
+            assert_eq!(
+                cache.position_snapshot_count(&id),
+                if retained == 1 { 1 } else { 3 }
+            );
+        }
+    }
+
+    #[rstest]
+    fn archived_bond_fee_finalization_updates_the_original_cycle_only() {
+        let (mut engine, _, _) = nack_engine();
+        engine.config.carry_replay_events_on_reopen = true;
+        let id = PositionId::from("P-FEE");
+        let mut position = reopened_bond(id, true);
+        let cycles = position.replay_closed_cycles().unwrap();
+        let first = &cycles[0].events[0];
+        let report = FillReport::new(
+            first.account_id,
+            first.instrument_id,
+            first.venue_order_id,
+            first.trade_id,
+            first.order_side,
+            first.last_qty,
+            first.last_px,
+            Money::from("0.15 RUB"),
+            first.liquidity_side,
+            Some(first.client_order_id),
+            None,
+            first.ts_event,
+            first.ts_init,
+            None,
+        );
+        {
+            let mut cache = engine.cache.borrow_mut();
+            cache.add_position(&position, OmsType::Netting).unwrap();
+            for cycle in &cycles {
+                cache.snapshot_position(cycle).unwrap();
+            }
+        }
+        let prior = position
+            .finalize_execution_commission(first.client_order_id, first.trade_id, report.commission)
+            .unwrap();
+        assert_eq!(prior, None);
+        engine
+            .cache
+            .borrow_mut()
+            .update_position(&position)
+            .unwrap();
+        engine.publish_observed_fee_position(&position, prior, &report);
+        let cache = engine.cache.borrow();
+        let actual = cache.position_trade_snapshots(&id);
+        assert_eq!(actual.len(), 3);
+        assert_eq!(actual[0].commissions(), vec![Money::from("0.40 RUB")]);
+        assert_eq!(actual[0].events[0].commission, Some(report.commission));
+        for (i, cycle) in actual.iter().enumerate().skip(1) {
+            assert_eq!(cycle.events, cycles[i].events);
+            assert_eq!(cycle.commissions(), cycles[i].commissions());
+        }
+        assert!(actual.iter().all(|cycle| cycle.realized_pnl.is_none()));
     }
 
     #[rstest]

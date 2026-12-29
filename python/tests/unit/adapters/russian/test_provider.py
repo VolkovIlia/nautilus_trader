@@ -65,6 +65,7 @@ from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.backtest import DatedCashModule
 from nautilus_trader.backtest import DatedDividendModule
+from nautilus_trader.common import Cache
 from nautilus_trader.common import Environment
 from nautilus_trader.common import GreeksCalculator
 from nautilus_trader.common import netting_position_id
@@ -100,6 +101,7 @@ from nautilus_trader.model import InstrumentCloseType
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import LimitOrder
+from nautilus_trader.model import LiquiditySide
 from nautilus_trader.model import MarginAccount
 from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import Money
@@ -130,6 +132,8 @@ from nautilus_trader.model import OrderSubmitted
 from nautilus_trader.model import OrderType
 from nautilus_trader.model import OrderUpdated
 from nautilus_trader.model import PortfolioSnapshot
+from nautilus_trader.model import Position
+from nautilus_trader.model import PositionId
 from nautilus_trader.model import PositionOpened
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
@@ -146,6 +150,7 @@ from nautilus_trader.model import TradeTick
 from nautilus_trader.model import TradingState
 from nautilus_trader.model import TrailingOffsetType
 from nautilus_trader.model import TriggerType
+from nautilus_trader.model import VenueOrderId
 from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.trading import Strategy
@@ -7405,6 +7410,67 @@ def _bond_with_terms() -> tuple[Bond, list[dict]]:
 
 def _observation_bond() -> Bond:
     return _bond_with_terms()[0]
+
+
+def test_reported_bond_replay_checks_each_cached_cycle() -> None:
+    """
+    Recover bond closes and detect incomplete or conflicting archives.
+    """
+    bond = _observation_bond()
+    cache = Cache()
+    position_id = PositionId("P-OFZ")
+
+    def fill(index: int) -> OrderFilled:
+        return OrderFilled(
+            trader_id=TraderId("TESTER-001"),
+            strategy_id=StrategyId("EXTERNAL"),
+            instrument_id=bond.id,
+            client_order_id=ClientOrderId(f"O-{index}"),
+            venue_order_id=VenueOrderId(f"V-{index}"),
+            account_id=AccountId("TBANK_SANDBOX-001"),
+            trade_id=TradeId(f"T-{index}"),
+            order_side=OrderSide.BUY if index % 2 else OrderSide.SELL,
+            order_type=OrderType.LIMIT,
+            last_qty=Quantity.from_int(10),
+            last_px=Price.from_str("65.00"),
+            currency=bond.quote_currency,
+            liquidity_side=LiquiditySide.TAKER,
+            event_id=UUID4(),
+            ts_event=101 + index,
+            ts_init=101 + index,
+            reconciliation=True,
+            position_id=position_id,
+            commission=Money.from_str("0.25 RUB"),
+        )
+
+    with pytest.raises(ValueError, match="must open long"):
+        Position.from_reported_bond_fill(bond, fill(2))
+
+    position = Position.from_reported_bond_fill(bond, fill(1))
+    for index in range(2, 6):
+        position.apply(fill(index))
+
+    first, second = position.replay_closed_cycles()
+    assert first.is_closed
+    assert second.is_closed
+    assert position.is_open
+    assert first.realized_pnl is None
+    assert second.realized_pnl is None
+    assert cache.position_archive_needs_recovery(position)
+    cache.snapshot_position(first)
+    assert cache.position_archive_needs_recovery(position)
+    cache.snapshot_position(second)
+    assert not cache.position_archive_needs_recovery(position)
+    snapshots = cache.position_trade_snapshots(position_id)
+    assert [[event.trade_id for event in cycle.events()] for cycle in snapshots] == [
+        [TradeId("T-1"), TradeId("T-2")],
+        [TradeId("T-3"), TradeId("T-4")],
+    ]
+    assert [event.trade_id for event in position.events()] == [TradeId("T-5")]
+    cache.snapshot_position(first)
+
+    with pytest.raises(ValueError, match="archive conflicts"):
+        cache.position_archive_needs_recovery(position)
 
 
 def _capture_bond_valuation(

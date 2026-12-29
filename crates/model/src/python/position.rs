@@ -32,6 +32,7 @@ use crate::{
         AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, Symbol, TradeId, TraderId,
         Venue, VenueOrderId,
     },
+    instruments::{Bond, InstrumentAny},
     position::{self, Position},
     python::{common::commissions_from_vec, instruments::pyobject_to_instrument_any},
     types::{Currency, Money, Price, Quantity},
@@ -66,6 +67,32 @@ impl Position {
     fn py_new(py: Python, instrument: Py<PyAny>, fill: OrderFilled) -> PyResult<Self> {
         let instrument_any = pyobject_to_instrument_any(py, instrument)?;
         Self::new_checked(&instrument_any, fill).map_err(correctness_error_to_pyvalue_err)
+    }
+
+    /// Create a bond quantity and fee mirror for an independently settled broker fill.
+    /// Monetary valuation remains with the reported cash and dated bond ledger.
+    ///
+    /// # Errors
+    /// Returns an error if it encounters a non-bond, a short opening or invalid fill identity.
+    #[staticmethod]
+    #[pyo3(name = "from_reported_bond_fill")]
+    fn py_from_reported_bond_fill(instrument: Bond, fill: OrderFilled) -> PyResult<Self> {
+        Self::from_reported_bond_fill(&InstrumentAny::Bond(instrument), fill)
+            .map_err(correctness_error_to_pyvalue_err)
+    }
+
+    /// Returns copies of cycles closed before the current one, in replay order.
+    /// The copies keep this position's ID.
+    ///
+    /// Applies the same fill voids as the current position, using only its retained replay history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the retained replay history cannot be applied.
+    #[pyo3(name = "replay_closed_cycles")]
+    fn py_replay_closed_cycles(&self) -> PyResult<Vec<Self>> {
+        self.replay_closed_cycles()
+            .map_err(correctness_error_to_pyvalue_err)
     }
 
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
