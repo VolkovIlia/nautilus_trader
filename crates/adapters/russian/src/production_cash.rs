@@ -1216,7 +1216,7 @@ fn verify_estimate(
     funding: OrderFunding,
     max_lots: i64,
 ) -> anyhow::Result<ProductionOrderPreview> {
-    let price = verify_cash_price(order, response)?;
+    let price = verify_cash_price(order, response, Environment::Production)?;
     Ok(price.into_preview(funding, max_lots))
 }
 
@@ -1252,21 +1252,43 @@ fn cash_principal_nanos(order: &PreparedOrder) -> anyhow::Result<i128> {
 pub(crate) fn verify_cash_price(
     order: &PreparedOrder,
     response: Value,
+    environment: Environment,
 ) -> anyhow::Result<CashOrderPrice> {
     verify_cash_amounts(
         order,
         response,
         cash_principal_nanos(order)?,
-        order.production_bond_nominal().is_some(),
+        order.production_bond_nominal().map(|_| environment),
     )
+}
+
+// Production GetOrderPrice rounds the total clean value of an indexed
+// issue to kopecks, including half-kopeck ties. Keep the wire price exact.
+pub(crate) fn verify_indexed_cash_price(
+    order: &PreparedOrder,
+    response: Value,
+) -> anyhow::Result<CashOrderPrice> {
+    const KOPECK: i128 = 10_000_000;
+    let nanos = cash_principal_nanos(order)?;
+    let principal = nanos
+        .checked_add(KOPECK / 2)
+        .context("indexed principal rounding overflow")?
+        / KOPECK
+        * KOPECK;
+    anyhow::ensure!(
+        order.production_bond_nominal().is_some() && principal > 0,
+        "expected a positive indexed bond price"
+    );
+    verify_cash_amounts(order, response, principal, Some(Environment::Production))
 }
 
 pub(crate) fn verify_cash_amounts(
     order: &PreparedOrder,
     response: Value,
     principal_nanos: i128,
-    bond: bool,
+    bond_environment: Option<Environment>,
 ) -> anyhow::Result<CashOrderPrice> {
+    let bond = bond_environment.is_some();
     let estimate: Estimate = serde_json::from_value(response)?;
     let principal = estimate.initial_order_amount.exact()?;
     let commission = estimate.executed_commission.exact()?;
@@ -1317,8 +1339,23 @@ pub(crate) fn verify_cash_amounts(
     let dirty = principal_amount
         .checked_add(accrued)
         .context("production dirty notional overflow")?;
+    // Sandbox truncates the 0.05% commission and the net sale amount
+    // independently to nanorubles. The fractional fee reduces proceeds by
+    // exactly one more nanoruble than the displayed fee.
+    let fractional_fee =
+        bond_environment == Some(Environment::Sandbox) && principal.amount_nanos % 2_000 != 0;
+
+    if fractional_fee {
+        anyhow::ensure!(
+            commission.amount_nanos == principal.amount_nanos / 2_000,
+            "sandbox bond fractional commission mismatch"
+        );
+    }
     let calculated_total = match order.side() {
         OrderSide::Buy => dirty.checked_add(fee),
+        OrderSide::Sell if fractional_fee => dirty
+            .checked_sub(fee)
+            .and_then(|amount| amount.checked_sub(Decimal::new(1, 9))),
         OrderSide::Sell => dirty.checked_sub(fee),
     };
     anyhow::ensure!(
@@ -1365,6 +1402,104 @@ mod tests {
 
     use super::*;
     use crate::orders::tests::prepared;
+
+    fn indexed_order(side: OrderSide, lots: i64, price: Decimal) -> PreparedOrder {
+        let (mut issue, mut terms) = crate::orders::tests::bond_fixture();
+        issue.source["instrument"]["indexedNominalFlag"] = json!(true);
+        issue.manifest.mapping.price_precision = 3;
+        issue.min_price_increment = Decimal::new(1, 3);
+        terms.money.price_increment = issue.min_price_increment;
+        let nominal = Decimal::new(152_723, 2);
+        terms.money.quotation = QuoteConvention::CleanPercent {
+            nominal,
+            nominal_currency: Currency::RUB(),
+            nominal_fx: None,
+        };
+        PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("INDEXED"),
+            &issue,
+            &terms,
+            side,
+            OrderInstruction::LimitDay,
+            Decimal::from(lots),
+            Some(price),
+            11.into(),
+            5,
+        )
+        .unwrap()
+        .with_production_bond_nominal(nominal)
+        .unwrap()
+    }
+
+    #[rstest]
+    fn sandbox_indexed_sale_checks_independently_truncated_fee_and_proceeds() {
+        let order = indexed_order(OrderSide::Sell, 2, Decimal::new(97_531, 3));
+        let rub =
+            |units: i64, nano: i32| json!({"currency":"rub","units":units.to_string(),"nano":nano});
+        let response = |nano| {
+            json!({
+                "lotsRequested":"2","initialOrderAmount":rub(2979,45_382_600),
+                "executedCommission":rub(1,489_522_691),"totalOrderAmount":rub(2998,nano),
+                "extraBond":{"aciValue":rub(20,500_000_000)}
+            })
+        };
+        let total = 55_859_908;
+        let check = |value| verify_cash_price(&order, value, Environment::Sandbox);
+        let price = check(response(total)).unwrap();
+        assert_eq!(
+            price.commission.as_decimal(),
+            Decimal::new(1_489_522_691, 9)
+        );
+        assert_eq!(
+            price.estimated_cash_movement.as_decimal(),
+            Decimal::new(2_998_055_859_908, 9)
+        );
+        let mut wrong_fee = response(total);
+        wrong_fee["executedCommission"] = rub(1, 489_522_692);
+        assert!(check(wrong_fee).is_err());
+        assert!(check(response(total + 1)).is_err());
+        assert!(check(response(total - 1)).is_err());
+        assert!(verify_cash_price(&order, response(total), Environment::Production).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(97_531, 1, 148_952)]
+    #[case(97_531, 2, 297_905)]
+    #[case(97_531, 3, 446_857)]
+    #[case(50_000, 1, 76_362)]
+    #[case(50_000, 3, 229_085)]
+    fn indexed_estimate_rounds_aggregate_only(
+        #[case] millis: i64,
+        #[case] lots: i64,
+        #[case] principal: i64,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        let price = Decimal::new(millis, 3);
+        let order = indexed_order(side, lots, price);
+        let wire = |n: i64| json!({"currency":"rub","units":(n / 100).to_string(),"nano":(n % 100) * 10_000_000});
+        let interest = lots * 1025;
+        let fee = if side == OrderSide::Buy { 10 } else { -10 };
+        let response = |amount| {
+            json!({
+                "lotsRequested":lots.to_string(), "initialOrderAmount":wire(amount),
+                "executedCommission":wire(10), "totalOrderAmount":wire(amount + interest + fee),
+                "extraBond":{"aciValue":wire(interest)}
+            })
+        };
+        let check = |amount| verify_indexed_cash_price(&order, response(amount));
+        let quote = check(principal).unwrap();
+        assert_eq!(quote.principal.as_decimal(), Decimal::new(principal, 2));
+        assert_eq!(
+            quote.estimated_cash_movement.as_decimal(),
+            Decimal::new(principal + interest + fee, 2)
+        );
+        assert_eq!(order.native_price(), Some(price));
+        assert!(check(principal - 1).is_err());
+        assert!(check(principal + 1).is_err());
+        assert!(verify_cash_price(&order, response(principal), Environment::Production).is_err());
+    }
 
     #[rstest]
     #[case(InstrumentFamily::Fund, 15_994, 1, 1_599, 5)]
@@ -1741,7 +1876,7 @@ mod tests {
             "executedCommission":rub(1,0), "totalOrderAmount":rub(total,nano),
             "extraBond":{"aciValue":rub(interest,nano)}
         });
-        let price = verify_cash_price(&order, response.clone()).unwrap();
+        let price = verify_cash_price(&order, response.clone(), Environment::Production).unwrap();
         assert_eq!(
             price.accrued_interest.unwrap().as_decimal(),
             Decimal::new(2374, 2) * Decimal::from(lots)
@@ -1751,7 +1886,7 @@ mod tests {
             Decimal::from(total) + Decimal::new(i64::from(nano), 9)
         );
         response["extraBond"]["aciValue"] = rub(23, 740_000_000);
-        assert!(verify_cash_price(&order, response).is_err());
+        assert!(verify_cash_price(&order, response, Environment::Production).is_err());
     }
 
     #[rstest::rstest]

@@ -11,17 +11,27 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use super::{InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument};
+use super::{
+    InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument, accrual::RubPrincipal,
+    ticker_and_board,
+};
 use crate::{
     execution::CashListBudget,
+    moex::IssBondBoard,
     orders::{OrderInstruction, PreparedOrder},
     production_cash::{
         CashOrderPrice, OrderFunding, ProductionCashAudit, ProductionOrderPreview,
-        ProductionOrderPreviewRequest, verify_cash_price,
+        ProductionOrderPreviewRequest, verify_cash_price, verify_indexed_cash_price,
     },
     production_risk::{CashExposureLimits, ProductionCashRisk},
     tbank::{Environment, TBankClient},
 };
+
+// A funded preview never inherits the indicative indexed principal.
+struct CashPriceTerms<'a> {
+    terms: &'a DatedTerms,
+    indexed_board: Option<&'a IssBondBoard>,
+}
 
 impl TBankClient {
     /// Estimate a whole-lot share, fund or bond limit without submitting an order.
@@ -46,10 +56,33 @@ impl TBankClient {
             let item = self.verify_instrument(manifest, &book).await?;
             provider.check_listing(&item)?;
             let observed_at = item.observed_at;
+            let id = request.instrument_id;
+            let indexed_board = if provider.iss_rub_bonds.get(&id) == Some(&RubPrincipal::Indexed) {
+                provider
+                    .check_publication_accrual(self, &boards, &item, &book)
+                    .await?;
+                Some(
+                    boards
+                        .get(ticker_and_board(&id)?.1)
+                        .context("missing indexed bond board")?,
+                )
+            } else {
+                None
+            };
             let at = get_atomic_clock_realtime().get_time_ns();
             let terms = book.resolve(request.instrument_id, at, at)?;
             let (quote, order) = self
-                .quote_cash_order(account, request, units, &item, terms, max_age_ns)
+                .quote_cash_order(
+                    account,
+                    request,
+                    units,
+                    &item,
+                    CashPriceTerms {
+                        terms,
+                        indexed_board,
+                    },
+                    max_age_ns,
+                )
                 .await?;
             let bond = manifest.family == InstrumentFamily::Bond;
             // A coupon reset during the request invalidates even a consistent
@@ -76,7 +109,7 @@ impl TBankClient {
                     && current.observed_at <= last.window.started_at
                     && book.resolve(request.instrument_id, end, end)?.id == terms.id
                     && (!bond
-                        || Some(bond_nominal(&current, terms, end)?)
+                        || Some(bond_nominal(&current, terms, end, indexed_board)?)
                             == order.production_bond_nominal()),
                 "account or terms changed during cash estimate"
             );
@@ -259,7 +292,17 @@ impl TBankClient {
                 let at = get_atomic_clock_realtime().get_time_ns();
                 let terms = book.resolve(request.instrument_id, at, at)?;
                 let (price, order) = self
-                    .quote_cash_order(account, request, units, item, terms, max_age_ns)
+                    .quote_cash_order(
+                        account,
+                        request,
+                        units,
+                        item,
+                        CashPriceTerms {
+                            terms,
+                            indexed_board: None,
+                        },
+                        max_age_ns,
+                    )
                     .await?;
                 let max_lots = crate::risk::check_own_lots(self, &order, Currency::RUB()).await?;
                 quotes.push((item, order, price, max_lots));
@@ -318,7 +361,7 @@ impl TBankClient {
                     let terms = book.resolve(order.instrument(), end, end)?;
                     item.require_bond_window(access.window.started_at, end)?;
                     anyhow::ensure!(
-                        Some(bond_nominal(&current, terms, end)?)
+                        Some(bond_nominal(&current, terms, end, None)?)
                             == order.production_bond_nominal(),
                         "bond nominal changed during cash preview"
                     );
@@ -378,9 +421,10 @@ impl TBankClient {
         request: &ProductionOrderPreviewRequest,
         units: i64,
         item: &VerifiedInstrument,
-        terms: &DatedTerms,
+        pricing: CashPriceTerms<'_>,
         max_age_ns: u64,
     ) -> anyhow::Result<(CashOrderPrice, PreparedOrder)> {
+        let terms = pricing.terms;
         let at = get_atomic_clock_realtime().get_time_ns();
         anyhow::ensure!(
             terms.money.currency == Currency::RUB(),
@@ -401,14 +445,24 @@ impl TBankClient {
         )?;
         let bond = item.manifest.family == InstrumentFamily::Bond;
         if bond {
-            order = order.with_production_bond_nominal(bond_nominal(item, terms, at)?)?;
+            order = order.with_production_bond_nominal(bond_nominal(
+                item,
+                terms,
+                at,
+                pricing.indexed_board,
+            )?)?;
         }
         let response = if bond && self.environment() == Environment::Sandbox {
             self.sandbox_bond_price_response(&order, terms).await?
         } else {
             self.cash_price_response(&order).await?
         };
-        let quote = verify_cash_price(&order, response)?;
+        let quote =
+            if pricing.indexed_board.is_some() && self.environment() == Environment::Production {
+                verify_indexed_cash_price(&order, response)?
+            } else {
+                verify_cash_price(&order, response, self.environment())?
+            };
         Ok((quote, order))
     }
 }
@@ -417,13 +471,17 @@ fn bond_nominal(
     item: &VerifiedInstrument,
     terms: &DatedTerms,
     at: UnixNanos,
+    indexed_board: Option<&IssBondBoard>,
 ) -> anyhow::Result<Decimal> {
-    let row = &item.source["instrument"];
-    anyhow::ensure!(
-        row["indexedNominalFlag"] == false,
-        "cash price requires an explicitly non-indexed nominal"
-    );
-    let face = item.production_bond_history_nominal()?;
+    let face = if let Some(board) = indexed_board {
+        board.indexed_cash_nominal(item, at)?
+    } else {
+        anyhow::ensure!(
+            item.source["instrument"]["indexedNominalFlag"] == false,
+            "cash price requires a verified ISS board for indexed nominal"
+        );
+        item.production_bond_history_nominal()?
+    };
     item.require_bond_window(at, at)?;
     anyhow::ensure!(
         terms.id == item.terms_id
@@ -465,6 +523,65 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
+    fn indexed_price_requires_verified_settlement_face_and_accrual() {
+        let data = json!({"securities":{
+            "columns":["SECID","BOARDID","ISIN","SECTYPE","LOTSIZE","MINSTEP","STATUS",
+                "FACEVALUE","FACEUNIT","ACCRUEDINT","SETTLEDATE","CURRENCYID",
+                "FACEVALUEONSETTLEDATE","FACEVALUE_TYPE"],
+            "data":[["SU52004RMFS7","TQOB","RU000A103MX5","3",1,0.001,"A",1527.05,"SUR",
+                10.25,"1970-01-02","SUR",1527.23,
+                "\u{418}\u{43d}\u{434}\u{435}\u{43a}\u{441}\u{438}\u{440}\u{43e}\u{432}\u{430}\u{43d}\u{43d}\u{44b}\u{439}"]]
+        }});
+        let board =
+            IssBondBoard::from_response(&serde_json::to_vec(&data).unwrap(), 9.into(), "TQOB")
+                .unwrap();
+        let (mut issue, mut terms) = crate::orders::tests::bond_fixture();
+        terms.instrument = "SU52004RMFS7-TQOB.MOEX".parse().unwrap();
+        issue.manifest.mapping.instrument = terms.instrument;
+        let row = &mut issue.source["instrument"];
+        row["placementDate"] = json!("1970-01-01T00:00:00Z");
+        row["maturityDate"] = json!("1971-01-01T00:00:00Z");
+        row["indexedNominalFlag"] = json!(true);
+        row["nominal"] = json!({"currency":"rub","units":"1527","nano":230_000_000});
+        row["aciValue"] = json!({"currency":"rub","units":"10","nano":250_000_000});
+        let nominal = Decimal::new(152_723, 2);
+        let quotation = |nominal| QuoteConvention::CleanPercent {
+            nominal,
+            nominal_currency: Currency::RUB(),
+            nominal_fx: None,
+        };
+        terms.money.quotation = quotation(nominal);
+        let check = |item: &VerifiedInstrument, terms: &DatedTerms, at: u64| {
+            bond_nominal(item, terms, at.into(), Some(&board))
+        };
+        assert_eq!(check(&issue, &terms, 10).unwrap(), nominal);
+        assert!(bond_nominal(&issue, &terms, 10.into(), None).is_err());
+        assert!(issue.production_bond_order_nominal().is_err());
+        assert!(check(&issue, &terms, 8).is_err());
+        assert!(check(&issue, &terms, 120_000_000_010).is_err());
+
+        for (field, value) in [
+            ("indexedNominalFlag", json!(false)),
+            ("amortizationFlag", json!(true)),
+            ("maturityDate", json!("1970-01-02T00:00:00Z")),
+            (
+                "aciValue",
+                json!({"currency":"rub","units":"10","nano":250_000_001}),
+            ),
+            (
+                "nominal",
+                json!({"currency":"rub","units":"1527","nano":50_000_000}),
+            ),
+        ] {
+            let mut changed = issue.clone();
+            changed.source["instrument"][field] = value;
+            assert!(check(&changed, &terms, 10).is_err(), "{field}");
+        }
+        terms.money.quotation = quotation(Decimal::new(152_705, 2));
+        assert!(check(&issue, &terms, 10).is_err());
+    }
+
+    #[rstest::rstest]
     #[case::fixed(false)]
     #[case::floating(true)]
     fn cash_price_checks_bond_terms_and_interest_across_quote(#[case] floating: bool) {
@@ -473,18 +590,18 @@ mod tests {
         row["placementDate"] = json!("1970-01-01T00:00:00.000000005Z");
         row["maturityDate"] = json!("1970-01-01T00:00:00.000000020Z");
         row["floatingCouponFlag"] = json!(floating);
-        assert!(bond_nominal(&issue, &terms, 10.into()).is_err());
+        assert!(bond_nominal(&issue, &terms, 10.into(), None).is_err());
         issue.source["instrument"]["indexedNominalFlag"] = json!(false);
         assert_eq!(
-            bond_nominal(&issue, &terms, 10.into()).unwrap(),
+            bond_nominal(&issue, &terms, 10.into(), None).unwrap(),
             Decimal::from(1000)
         );
         assert_eq!(
             issue.production_bond_order_nominal().unwrap(),
             Decimal::from(1000)
         );
-        assert!(bond_nominal(&issue, &terms, 4.into()).is_err());
-        assert!(bond_nominal(&issue, &terms, 20.into()).is_err());
+        assert!(bond_nominal(&issue, &terms, 4.into(), None).is_err());
+        assert!(bond_nominal(&issue, &terms, 20.into(), None).is_err());
         let mut quote = CashOrderPrice {
             lots: 3,
             principal: Money::from("3000 RUB"),
@@ -499,6 +616,6 @@ mod tests {
         quote.accrued_interest = Some(Money::from_str_exact("6.000000001 RUB").unwrap());
         assert!(verify_interest(&issue, &issue, &quote).is_err());
         issue.source["instrument"]["indexedNominalFlag"] = json!(true);
-        assert!(bond_nominal(&issue, &terms, 10.into()).is_err());
+        assert!(bond_nominal(&issue, &terms, 10.into(), None).is_err());
     }
 }

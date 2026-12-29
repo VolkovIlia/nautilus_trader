@@ -2868,6 +2868,30 @@ amounts for OFZ 29024. The reference amount per security is multiplied by
 quantity once and compared with the quoted total. The same calculation
 applies to the funded preview and execution checks for eligible bonds.
 
+For an indicative quote on a non-amortizing indexed RUB bond, pass the
+provider returned by `moex_board_bonds`. The client refreshes the ISS
+board for the requested ID, checks the broker accrual calendar for the
+settlement date and converts the clean percentage using the settlement
+principal. For indexed quotes, production rounds the aggregate clean
+value to kopecks, with half a kopeck rounded up. Sandbox quotes retain
+the exact aggregate. On sandbox sales the broker truncates the 0.05%
+fee and net proceeds independently to nanorubles. The adapter verifies
+both fields independently when the fee has a fractional nanoruble.
+The requested price stays exact in both environments.
+The client rejects settlement on or after maturity. A missing board,
+changed principal or inconsistent accrual invalidates the quote.
+
+```python
+board = await MoexHistoryClient().bond_board("TQOB", instrument_ids=[instrument_id])
+provider = await client.moex_board_bonds(board, [instrument_id])
+price = await client.cash_order_price(
+    provider, account, instrument_id, OrderSide.BUY, 2, Price.from_str("100.00")
+)
+```
+
+This indexed calculation is limited to `cash_order_price`. Funded previews
+and production execution still require an explicitly non-indexed nominal.
+
 For a funded estimate use Rust `TBankClient::preview_cash_order` with
 `OrderFunding::OwnFunds` or the matching Python method in either environment.
 Supply the complete RUB account inventory of shares, funds and bonds.

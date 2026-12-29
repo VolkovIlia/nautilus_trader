@@ -725,6 +725,36 @@ impl IssBondBoard {
         self.amortization_terms(listing.id).is_some() || needs_zero_calendar(listing, source)
     }
 
+    pub(super) fn indexed_cash_nominal(
+        &self,
+        item: &VerifiedInstrument,
+        at: UnixNanos,
+    ) -> anyhow::Result<Decimal> {
+        let id = item.manifest.mapping.instrument;
+        let source = &item.source["instrument"];
+        self.check_refresh_time(at)?;
+        self.check_date(id, at)?;
+        let listing = self.listing(id)?;
+        let rub = Currency::RUB();
+        let face = live_instruments::money(&source["nominal"], rub)?;
+        anyhow::ensure!(
+            listing.indexed == Some(true)
+                && listing.nominal_currency == rub
+                && listing.currency == rub
+                && listing.lot == 1
+                && item.manifest.mapping.lot_size == 1
+                && source["indexedNominalFlag"] == true
+                && source["amortizationFlag"] == false
+                && source["floatingCouponFlag"].is_boolean()
+                && listing.settlement < broker_date(&source["maturityDate"])?
+                && face > Decimal::ZERO
+                && listing.settlement_nominal == Some(face)
+                && listing.accrued == item.bond_accrued()?,
+            "unverified indexed bond settlement terms"
+        );
+        Ok(face)
+    }
+
     pub(super) fn check_refresh_time(&self, now: UnixNanos) -> anyhow::Result<()> {
         let at = self.received_at();
         anyhow::ensure!(

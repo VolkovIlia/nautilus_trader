@@ -471,11 +471,15 @@ print(quote.estimated_cash_movement)
 
 All amounts cover the requested lots. Cash movement is an unsigned debit
 for buys or credit for sells. Accrued interest is absent for shares and
-funds. A bond must have unchanged, explicitly non-indexed RUB principal,
-a finite maturity, no amortization and one security per lot. The broker
-estimate must agree with accrued interest before and after the price request.
-This includes floating coupons. The estimate does not check the session,
-available funds or holdings and cannot authorize an order.
+funds. Bond estimates require a finite maturity, RUB principal, no
+amortization and one security per lot. With an ordinary provider, principal
+must be unchanged and explicitly non-indexed. This includes floating
+coupons. For indexed bonds, build the provider with `moex_board_bonds`.
+The adapter checks the settlement nominal and accrued interest against a
+fresh ISS board, the broker reference and the settlement calendar. The
+broker estimate must agree with accrued interest before and after the
+request. The estimate does not check the session, available funds or
+holdings and cannot authorize an order.
 
 A history audit proves the recorded RUB movements and instrument quantities against
 current broker balances and custody. Production operations include dividends

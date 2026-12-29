@@ -36,7 +36,7 @@ use crate::{
     orders::{BrokerOrderObservation, PreparedOrder},
     production_cash::{ProductionOrderPreview, verify_cash_price},
     provider::{InstrumentFamily, VerifiedInstrument},
-    tbank::TBankClient,
+    tbank::{Environment, TBankClient},
 };
 
 #[derive(Debug)]
@@ -236,7 +236,7 @@ impl BondSaleQuote {
             order.side() == OrderSide::Sell && order.production_bond_nominal().is_some(),
             "expected a production bond sale"
         );
-        let price = verify_cash_price(order, response)?;
+        let price = verify_cash_price(order, response, Environment::Production)?;
         Ok(Self {
             request: order.request_id(),
             instrument: order.instrument(),

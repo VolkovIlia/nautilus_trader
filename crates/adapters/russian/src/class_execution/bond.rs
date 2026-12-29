@@ -66,7 +66,7 @@ fn verify_price(
         order,
         response,
         amounts.clean.amount_nanos,
-        true,
+        Some(Environment::Sandbox),
     )?;
     let fee_bound = match order.side() {
         OrderSide::Buy => economics.cash_required.checked_sub(amounts.dirty()?)?,
