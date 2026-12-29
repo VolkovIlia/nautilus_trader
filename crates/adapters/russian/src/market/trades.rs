@@ -89,6 +89,21 @@ pub(super) struct Budget {
     bytes: usize,
 }
 
+pub(crate) fn validate_window(count: usize, from: Timestamp, to: Timestamp) -> anyhow::Result<()> {
+    try_datetime_to_unix_nanos(from)?;
+    let end = try_datetime_to_unix_nanos(to)?;
+    anyhow::ensure!(
+        from <= to && end <= get_atomic_clock_realtime().get_time_ns(),
+        "invalid trade range"
+    );
+    let minutes = bucket(to) - bucket(from) + 1;
+    anyhow::ensure!(
+        count > 0 && i64::try_from(count)? <= MAX_MINUTES / minutes,
+        "empty selection or trade minute budget exhausted"
+    );
+    Ok(())
+}
+
 impl Budget {
     pub(super) fn new(
         mappings: &[MarketMapping],
@@ -96,10 +111,7 @@ impl Budget {
         to: Timestamp,
         limit: Option<usize>,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            (1..=16).contains(&mappings.len()),
-            "trade request expects 1..=16 instruments"
-        );
+        validate_window(mappings.len(), from, to)?;
         anyhow::ensure!(
             limit.is_none() || (mappings.len() == 1 && limit != Some(0)),
             "invalid trade limit"
@@ -114,16 +126,6 @@ impl Budget {
                 "duplicate trade mapping"
             );
         }
-        try_datetime_to_unix_nanos(from)?;
-        let end = try_datetime_to_unix_nanos(to)?;
-        anyhow::ensure!(
-            from <= to && end <= get_atomic_clock_realtime().get_time_ns(),
-            "invalid trade range"
-        );
-        anyhow::ensure!(
-            (bucket(to) - bucket(from) + 1) * i64::try_from(mappings.len())? <= MAX_MINUTES,
-            "trade minute budget exhausted"
-        );
         Ok(Self {
             rows: MAX_ROWS,
             #[cfg(unix)]
@@ -405,6 +407,19 @@ mod tests {
         }
         budget.bytes = 0;
         assert!(budget.load(&cache, &digest, &expected, first + 1).is_err());
+    }
+
+    #[rstest::rstest]
+    fn trade_windows_share_one_inclusive_minute_budget_across_all_instruments() {
+        let start = page().start;
+        let end = Timestamp::from_second(start.as_second() + 59 * 60).unwrap();
+        assert!(validate_window(24, start, end).is_ok());
+        assert!(validate_window(25, start, end).is_err());
+        assert!(validate_window(1440, start, start).is_ok());
+        assert!(validate_window(1441, start, start).is_err());
+        assert!(validate_window(0, start, start).is_err());
+        assert!(validate_window(usize::MAX, start, start).is_err());
+        assert!(validate_window(1, end, start).is_err());
     }
 
     #[rstest::rstest]

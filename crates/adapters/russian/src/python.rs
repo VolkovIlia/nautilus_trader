@@ -2948,6 +2948,35 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Return native two-sided quotes in request order at one final receipt time.
+    /// Each quote retains its own exchange time. An incomplete or stale batch fails.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.QuoteTick]]", imports = ("typing", "nautilus_trader.model")))]
+    #[pyo3(signature = (provider, instrument_ids, *, max_book_age_ns=None))]
+    fn current_quotes<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_ids: Vec<InstrumentId>,
+        max_book_age_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = provider_snapshot_mappings(
+            provider,
+            instrument_ids,
+            crate::market::validate_snapshot_selection,
+        )?;
+        let mut client = snapshot_client(&self.inner, provider);
+        if let Some(age) = checked_book_age(max_book_age_ns)? {
+            client = client.with_max_book_age_ns(age);
+        }
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (_, quotes) = client
+                .current_quotes(&mappings)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Python::attach(|py| quotes.into_py_any(py))
+        })
+    }
+
     /// Read a current exchange L2 snapshot. Depth is per side, from 1 to 50.
     /// Counts and sequence are zero because the broker does not supply them.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.OrderBookDepth]", imports = ("typing", "nautilus_trader.model")))]

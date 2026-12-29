@@ -32,6 +32,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
+pub(crate) use trades::validate_window as validate_trade_window;
 
 use crate::{
     BarMapping,
@@ -683,31 +684,65 @@ fn decode_book_at(
 
 // A sequential REST batch becomes available only after its last read. A
 // previously fresh first book may have aged out while reading the others.
-fn quote_batch(
-    snapshots: Vec<MarketSnapshot>,
-    now: UnixNanos,
-    limit: Option<NonZeroU64>,
-) -> anyhow::Result<Vec<QuoteTick>> {
-    snapshots
-        .into_iter()
-        .map(|snapshot| {
-            let mut quote = snapshot.quote.context("missing two-sided book")?;
-            anyhow::ensure!(
-                quote.ts_event <= quote.ts_init && quote.ts_init <= now,
-                "clock moved backwards during quote request"
-            );
+#[derive(Default)]
+struct QuoteBatch {
+    quotes: Vec<QuoteTick>,
+    oldest: Option<(UnixNanos, InstrumentId)>,
+}
 
-            if let Some(limit) = limit {
-                anyhow::ensure!(
-                    now.as_u64() - quote.ts_event.as_u64() <= limit.get(),
-                    "stale T-Bank quote for {} at batch completion",
-                    quote.instrument_id
-                );
-            }
+impl QuoteBatch {
+    fn push(&mut self, snapshot: &MarketSnapshot, limit: Option<NonZeroU64>) -> anyhow::Result<()> {
+        let quote = snapshot.quote.with_context(|| {
+            format!(
+                "missing two-sided book for {}",
+                snapshot.depth.instrument_id
+            )
+        })?;
+        anyhow::ensure!(
+            quote.ts_event <= quote.ts_init
+                && self
+                    .quotes
+                    .last()
+                    .is_none_or(|last| last.ts_init <= quote.ts_init),
+            "clock moved backwards during quote request"
+        );
+
+        if self.oldest.is_none_or(|(at, _)| quote.ts_event < at) {
+            self.oldest = Some((quote.ts_event, quote.instrument_id));
+        }
+        self.check_age(quote.ts_init, limit)?;
+        self.quotes.push(quote);
+        Ok(())
+    }
+
+    fn check_age(&self, now: UnixNanos, limit: Option<NonZeroU64>) -> anyhow::Result<()> {
+        if let (Some((at, id)), Some(limit)) = (self.oldest, limit) {
+            anyhow::ensure!(
+                now.as_u64()
+                    .checked_sub(at.as_u64())
+                    .is_some_and(|age| age <= limit.get()),
+                "stale T-Bank quote for {id} during batch"
+            );
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        now: UnixNanos,
+        limit: Option<NonZeroU64>,
+    ) -> anyhow::Result<Vec<QuoteTick>> {
+        anyhow::ensure!(
+            self.quotes.last().is_some_and(|last| last.ts_init <= now),
+            "empty batch or clock moved backwards during quote request"
+        );
+        self.check_age(now, limit)?;
+
+        for quote in &mut self.quotes {
             quote.ts_init = now;
-            Ok(quote)
-        })
-        .collect()
+        }
+        Ok(self.quotes)
+    }
 }
 
 #[derive(Debug)]
@@ -1143,23 +1178,25 @@ impl TBankClient {
         Ok(snapshot)
     }
 
-    pub(crate) async fn current_quotes(
+    /// Read level one in selection order with a shared final receipt time.
+    /// Books are sampled sequentially. The optional book age limit applies
+    /// at each receipt and again when the last book is available.
+    ///
+    /// # Errors
+    /// Returns an error if the selection is invalid, an observation is missing
+    /// or stale, or the receipt clock regresses during the request.
+    pub async fn current_quotes(
         &self,
         mappings: &[MarketMapping],
     ) -> anyhow::Result<(UnixNanos, Vec<QuoteTick>)> {
-        validate_snapshot_batch(mappings)?;
-        let mut snapshots = Vec::with_capacity(mappings.len());
+        validate_snapshot_selection(mappings)?;
+        let mut batch = QuoteBatch::default();
+
         for mapping in mappings {
-            let snapshot = self.order_book(mapping, 1).await?;
-            anyhow::ensure!(
-                snapshot.quote.is_some(),
-                "missing two-sided book for {}",
-                mapping.instrument
-            );
-            snapshots.push(snapshot);
+            batch.push(&self.order_book(mapping, 1).await?, self.max_book_age_ns)?;
         }
         let now = get_atomic_clock_realtime().get_time_ns();
-        Ok((now, quote_batch(snapshots, now, self.max_book_age_ns)?))
+        Ok((now, batch.finish(now, self.max_book_age_ns)?))
     }
 
     // Idle comparison checks identity, levels and timestamps even if no price
@@ -2442,6 +2479,14 @@ pub(crate) mod tests {
                 decode_book(other.clone(), &second, 2, now).unwrap(),
             ]
         };
+        let quote_batch = |images: Vec<MarketSnapshot>, at, limit| {
+            let mut pending = QuoteBatch::default();
+
+            for image in images {
+                pending.push(&image, limit)?;
+            }
+            pending.finish(at, limit)
+        };
         let quotes = quote_batch(batch(), now, NonZeroU64::new(2_000_000_000)).unwrap();
         assert_eq!(quotes.len(), 2);
         assert_eq!(quotes[0].instrument_id, mapping().instrument);
@@ -2455,9 +2500,43 @@ pub(crate) mod tests {
         assert!(quotes.iter().all(|q| q.ts_init == now));
         assert!(quote_batch(batch(), now, NonZeroU64::new(1_999_999_999)).is_err());
         assert!(quote_batch(batch(), received(), None).is_err());
+        let mut regressed = batch();
+        regressed.reverse();
+        assert!(quote_batch(regressed, now, None).is_err());
+        let mut pending = QuoteBatch::default();
+        let limit = NonZeroU64::new(1_999_999_999);
+        let [first, second]: [MarketSnapshot; 2] = batch().try_into().unwrap();
+        pending.push(&first, limit).unwrap();
+        assert!(pending.push(&second, limit).is_err());
         let mut incomplete = batch();
         incomplete[1].quote = None;
         assert!(quote_batch(incomplete, now, None).is_err());
+    }
+
+    #[rstest::rstest]
+    fn quote_batch_checks_the_oldest_event_across_a_large_selection() {
+        let mappings = snapshot_selection();
+        let limit = NonZeroU64::new(1_000_000_000);
+        let mut batch = QuoteBatch::default();
+
+        for (i, mapping) in mappings.iter().enumerate() {
+            let mut row = book();
+            row["instrumentUid"] = json!(mapping.uid);
+            if i != 16 {
+                row["orderbookTs"] = json!("2025-02-03T07:00:01Z");
+            }
+            batch
+                .push(&decode_book(row, mapping, 2, received()).unwrap(), limit)
+                .unwrap();
+        }
+        let later = UnixNanos::from(received().as_u64() + 1);
+        assert!(
+            batch
+                .finish(later, limit)
+                .unwrap_err()
+                .to_string()
+                .contains("S16.MOEX")
+        );
     }
 
     #[rstest::rstest]

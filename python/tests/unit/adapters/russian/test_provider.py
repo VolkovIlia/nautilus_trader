@@ -7149,9 +7149,17 @@ def _dated_share_provider(change: int, tick: str = "0.01") -> TBankInstrumentPro
     return TBankInstrumentProvider([json.dumps(manifest)], json.dumps(terms))
 
 
-def _trade_minute(directory, start, rows, *, received=None):
+def _trade_minute(
+    directory,
+    start,
+    rows,
+    *,
+    received=None,
+    instrument="SBER-TQBR.MOEX",
+    uid="share-uid",
+):
     minute = int(start.timestamp()) // 60
-    identity = ["Sandbox", "SBER-TQBR.MOEX", "share-uid", minute]
+    identity = ["Sandbox", instrument, uid, minute]
     key = hashlib.sha256(
         json.dumps(
             ["russian-history/v1", "tbank-exchange-trades", identity],
@@ -8411,6 +8419,23 @@ def test_order_book_depth_rejects_bad_requests_before_network_access() -> None:
         client.order_book_depth(provider, InstrumentId.from_str("OTHER.MOEX"))
 
 
+def test_current_quotes_validate_the_whole_selection_before_io() -> None:
+    """
+    Reject malformed selections and invalid freshness bounds before opening a book.
+    """
+    provider = _dated_share_provider(1_800_000_000_000_000_000)
+    client = TBankHistoryClient("sandbox", "test-token")
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    with pytest.raises(ValueError, match="empty snapshot"):
+        client.current_quotes(provider, [])
+    with pytest.raises(ValueError, match="duplicate snapshot"):
+        client.current_quotes(provider, [instrument, instrument])
+    with pytest.raises(ValueError, match="unmapped"):
+        client.current_quotes(provider, [instrument, InstrumentId.from_str("OTHER.MOEX")])
+    with pytest.raises(ValueError, match="max_book_age_ns"):
+        client.current_quotes(provider, [instrument], max_book_age_ns=0)
+
+
 class _BookReplay(Strategy):
     instrument_id: InstrumentId
     seen: list[tuple[int, int, Price | None, Price | None]]
@@ -8897,6 +8922,118 @@ async def test_live_node_offline_trade_receipt_and_complete_batch(
             assert [tick.size.as_decimal() for tick in received] == [30, 3]
         else:
             assert "receipt mismatch" in result[2]
+            assert received == []
+    finally:
+        timeout.cancel()
+        node.dispose()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [True, False])
+async def test_large_selection_trade_history_through_live_node(
+    tmp_path: Path,
+    complete: bool,
+) -> None:
+    """
+    A missing final minute must withhold every earlier instrument from the strategy.
+    """
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    end = start + timedelta(seconds=30)
+    instruments = []
+    bars = []
+    listings = []
+
+    for index in range(17):
+        ticker = f"TEST{index}"
+        item = InstrumentId.from_str(f"{ticker}-TQBR.MOEX")
+        uid = f"share-{index}"
+        instruments.append(item)
+        bar_type = BarType.from_str(f"{item}-1-MINUTE-LAST-EXTERNAL")
+        bars.append((RussianBarMapping(bar_type, 2, 0, "10"), uid))
+        listing = SHARE | {
+            "ticker": ticker,
+            "uid": uid,
+            "positionUid": f"pos-{index}",
+            "isin": f"RU{index:010d}",
+        }
+        listings.append(["share", listing])
+
+        if complete or index < 16:
+            row = _trade_row(start) | {"instrumentUid": uid}
+            _trade_minute(tmp_path, start, [row], instrument=str(item), uid=uid)
+
+    provider = TBankInstrumentProvider.from_listings(json.dumps(listings), 100)
+    history = TBankHistoryClient("sandbox", "test-token")
+    options = {"cache_directory": tmp_path, "offline": True}
+    with pytest.raises(RuntimeError, match="trade minute budget"):
+        await history.trade_history(
+            provider,
+            instruments,
+            start,
+            start + timedelta(minutes=84),
+            **options,
+        )
+    with pytest.raises(RuntimeError, match="duplicate trade mapping"):
+        await history.trade_history(provider, [*instruments, instruments[0]], start, end, **options)
+
+    if complete:
+        replay = await history.trade_history(provider, instruments, start, end, **options)
+        assert [tick.instrument_id for tick in replay.replay()] == instruments
+    else:
+        with pytest.raises(RuntimeError, match="cache miss"):
+            await history.trade_history(provider, instruments, start, end, **options)
+
+    config = TBankDataClientConfig(
+        bars,
+        "sandbox",
+        "test-token",
+        cache_directory=tmp_path,
+        offline=True,
+    )
+
+    received = []
+    completed = []
+
+    class Reader(Strategy):
+        def on_start(self):
+            self.request_id = self.request_trades(
+                instruments,
+                start=start,
+                end=end,
+                client_id=TBANK_CLIENT_ID,
+            )
+
+        def on_historical_trades(self, trades):
+            received.extend(trades)
+
+        def on_data_response(self, response):
+            completed.append((response.correlation_id, response.completed, response.failure_reason))
+            handle.stop()
+
+    node = (
+        LiveNode.builder("TBANK-LARGE", TraderId("CACHE-003"), Environment.SANDBOX)
+        .with_reconciliation(False)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(None, TBankDataClientFactory(), config)
+        .build()
+    )
+    handle = node.handle()
+    reader = Reader(StrategyConfig())
+    node.add_strategy(reader)
+    timeout = asyncio.get_running_loop().call_later(5, handle.stop)
+    try:
+        await node.run_async()
+        (result,) = completed
+        assert result[:2] == (reader.request_id, True)
+        if complete:
+            assert result[2] is None
+            assert [tick.instrument_id for tick in received] == instruments
+            assert len({tick.trade_id for tick in received}) == len(instruments)
+            assert all(tick.size.as_decimal() == 30 for tick in received)
+            assert len({tick.ts_init for tick in received}) == 1
+        else:
+            assert "cache miss" in result[2]
             assert received == []
     finally:
         timeout.cancel()

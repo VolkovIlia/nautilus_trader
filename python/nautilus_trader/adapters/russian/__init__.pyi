@@ -808,6 +808,13 @@ class TBankHistoryClient:
     def batched_session_close_snapshot(
         self, provider: TBankInstrumentProvider, instrument_ids: typing.Sequence[model.InstrumentId]
     ) -> typing.Awaitable[list[model.InstrumentClose | None]]: ...
+    def current_quotes(
+        self,
+        provider: TBankInstrumentProvider,
+        instrument_ids: typing.Sequence[model.InstrumentId],
+        *,
+        max_book_age_ns: int | None = None,
+    ) -> typing.Awaitable[list[model.QuoteTick]]: ...
     def order_book_depth(
         self,
         provider: TBankInstrumentProvider,

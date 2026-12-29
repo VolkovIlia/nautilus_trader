@@ -1204,7 +1204,7 @@ impl DataClient for RussianHistoryDataClient {
             .iter()
             .map(|&id| self.market_mapping(id))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        crate::market::validate_snapshot_batch(&mappings)?;
+        crate::market::validate_snapshot_selection(&mappings)?;
         let client = client.clone();
         let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
@@ -1254,10 +1254,6 @@ impl DataClient for RussianHistoryDataClient {
             "historical request admission exhausted"
         );
         anyhow::ensure!(
-            !request.instrument_ids.is_empty() && request.instrument_ids.len() <= 16,
-            "trade request expects 1..=16 instruments"
-        );
-        anyhow::ensure!(
             request.limit.is_none() || request.instrument_ids.len() == 1,
             "a trade limit requires one instrument"
         );
@@ -1277,6 +1273,7 @@ impl DataClient for RussianHistoryDataClient {
             None,
             request.limit.is_some(),
         )?;
+        crate::market::validate_trade_window(request.instrument_ids.len(), from, to)?;
         let mappings = request
             .instrument_ids
             .iter()

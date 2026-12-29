@@ -4056,12 +4056,28 @@ self.request_quotes(
 )
 ```
 
-The client reads level one in request order for up to 16 instruments.
+The client validates all instrument IDs and UIDs before reading level one
+in request order. This sequential request can cover more than 16 instruments.
 Each quote retains its exchange timestamp and native quantities. The
 batch shares one availability time after the last read. The books are
 observed sequentially. If configured, `max_book_age_ns` applies both
-at receipt and at batch completion. A missing side, invalid book or
-stale member fails the entire request without a partial response.
+at each receipt and at batch completion. The client stops as soon as the
+oldest exchange price exceeds the limit. A missing side, invalid book,
+regressed receipt clock or stale member fails the entire request without
+a partial response.
+
+For direct reads, `TBankClient::current_quotes` in Rust returns the common
+receipt timestamp and native quotes. Python returns a list of `QuoteTick`
+objects with the same `ts_init`. For example, to require all observations
+within five seconds of completion, use
+
+```python
+quotes = await history_client.current_quotes(
+    provider, instrument_ids, max_book_age_ns=5_000_000_000
+)
+```
+
+Without a freshness bound the broker can return a previous session's book.
 
 Leave both time bounds unset. Only a single instrument accepts a limit
 of one. The response follows the standard request callbacks, including
@@ -4538,8 +4554,10 @@ Use `request_trades` with an explicit UTC start and an optional end. The
 client requests whole minutes, then keeps only trades in the inclusive
 interval. The exchange feed covers the current minute and the preceding
 59 minutes. A missing minute outside that range fails the request.
-The client accepts up to 16 configured instruments. A single instrument
-may specify a limit to keep the most recent observations. Verified rows
+The client validates the full selection against one instrument-minute budget
+before fetching data. For example, 24 instruments can span 60 inclusive
+minute buckets. A single instrument may specify a limit to keep the most
+recent observations. Verified rows
 arrive in event order through `on_historical_trades` with one batch
 availability timestamp. A failed member fails the request before any
 trades are delivered. The cache keeps newer live trades ahead of older history.
