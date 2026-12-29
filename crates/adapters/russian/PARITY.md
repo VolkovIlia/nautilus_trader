@@ -4550,6 +4550,20 @@ startup stops before connecting to the broker. BacktestEngine rejects
 the failed start and requires successful initialization before accepting
 another streaming chunk.
 
+When the native journal writer signals a halt, ExecutionEngine denies
+submissions and amendments at dispatch, including commands already queued
+by RiskEngine. Cancels and queries remain available during shutdown.
+LiveNode reports a failure even if the writer halts during the final flush.
+Orders already handed to a client may still execute. After restoring storage,
+reconcile open orders, fills, fees and balances against the broker before
+resuming. A clean replay of the durable prefix cannot establish what happened
+after the last successful commit.
+
+BacktestEngine and BacktestNode can inspect a sealed live run with the same
+instance ID and an explicit replay source. Simulations retain their own
+history and never acknowledge a pending live recovery. Keep the live cache
+available when inspecting runs that reference archived snapshots.
+
 Dealer liquidity does not count as exchange trading. After an acknowledged
 exchange book times out, a confirmed break, closure or dealer session pauses
 retries until the status changes. Resumption requires a fresh acknowledgement

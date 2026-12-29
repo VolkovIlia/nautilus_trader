@@ -116,6 +116,12 @@ the selected crashed predecessor before connecting clients. Check
 `node.event_store_parent_run_id` after construction. A clean shutdown seals
 the current run and ends automatic recovery for that chain.
 
+If the journal writer halts, the native execution engine denies new submissions
+and amendments, including those waiting in a queue. The integrated node starts
+shutdown at its next stop check and reports the failure to its caller. Orders
+already sent to the broker can still fill. Check the broker's open orders and
+executions before restarting. See [event sourcing](../concepts/event_sourcing.md).
+
 For offline inspection, pass the sealed run's filename stem as
 `replay_from_run_id` to `EventStoreConfig`. Use the same instance ID and directory.
 The kernel opens a child journal and skips live connections, reconciliation and

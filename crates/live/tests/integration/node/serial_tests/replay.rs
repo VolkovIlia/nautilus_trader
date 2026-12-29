@@ -24,6 +24,7 @@ use crate::dispatch_fixtures::stub_exec_event;
 struct ReplayKernelEventStore {
     fail_restore: bool,
     replay: bool,
+    halt: Option<Rc<Cell<bool>>>,
 }
 
 impl KernelEventStore for ReplayKernelEventStore {
@@ -45,7 +46,7 @@ impl KernelEventStore for ReplayKernelEventStore {
         _components: &RegisteredComponents,
         _environment: Environment,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.replay, "live store open failed");
+        anyhow::ensure!(self.replay || self.halt.is_some(), "live store open failed");
         Ok(())
     }
 
@@ -67,8 +68,13 @@ impl KernelEventStore for ReplayKernelEventStore {
         self.replay
     }
 
+    fn halt_probe(&self) -> Option<Rc<dyn Fn() -> bool>> {
+        let signal = self.halt.clone()?;
+        Some(Rc::new(move || signal.get()))
+    }
+
     fn is_halted(&self) -> bool {
-        false
+        self.halt.as_ref().is_some_and(|signal| signal.get())
     }
 }
 
@@ -77,6 +83,10 @@ fn live_node_with_replay_store(fail_restore: bool) -> LiveNode {
 }
 
 fn live_node_with_store(fail_restore: bool, replay: bool) -> LiveNode {
+    build_store_node(fail_restore, replay, None)
+}
+
+fn build_store_node(fail_restore: bool, replay: bool, halt: Option<Rc<Cell<bool>>>) -> LiveNode {
     // load_state must be true: the kernel rejects event-store replay otherwise,
     // and LiveNodeConfig defaults it to false.
     let builder = LiveNodeBuilder::new(TraderId::default(), Environment::Live)
@@ -86,15 +96,100 @@ fn live_node_with_store(fail_restore: bool, replay: bool) -> LiveNode {
             ..Default::default()
         })
         .with_load_state(true)
-        .with_name("TestKernel")
-        .with_event_store(move |_instance_id: UUID4, _clock: Rc<RefCell<dyn Clock>>| {
+        .with_name("TestKernel");
+    let builder = if halt.is_some() {
+        builder.with_delay_post_stop_secs(0)
+    } else {
+        builder
+    };
+    let builder =
+        builder.with_event_store(move |_instance_id: UUID4, _clock: Rc<RefCell<dyn Clock>>| {
             Ok(Box::new(ReplayKernelEventStore {
                 fail_restore,
                 replay,
+                halt,
             }) as Box<dyn KernelEventStore>)
         });
 
     builder.build().unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_journal_halt_denies_dispatch_before_first_supervisor_poll() {
+    use nautilus_common::messages::execution::SubmitOrder;
+
+    let signal = Rc::new(Cell::new(false));
+    let mut node = build_store_node(false, false, Some(signal.clone()));
+    node.start().await.unwrap();
+    let instrument = crypto_perpetual_ethusdt();
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .quantity(Quantity::from(1))
+        .build();
+    let submit = SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    );
+    let kernel = node.kernel();
+    kernel
+        .cache()
+        .borrow_mut()
+        .add_instrument(instrument.into())
+        .unwrap();
+    signal.set(true);
+    kernel
+        .exec_engine()
+        .borrow()
+        .execute(TradingCommand::SubmitOrder(submit));
+    let denied = kernel
+        .cache()
+        .borrow()
+        .order_owned(&order.client_order_id())
+        .unwrap();
+    assert!(
+        matches!(denied.last_event(), OrderEventAny::Denied(event) if event.reason == "Event store halted")
+    );
+    assert!(kernel.shutdown_reason().is_none());
+    let error = node.stop().await.unwrap_err();
+    assert!(format!("{error:#}").contains("event store halted"));
+    assert_eq!(node.state(), NodeState::Stopped);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_journal_halt_stops_live_node(#[values(false, true)] during_startup: bool) {
+    let signal = Rc::new(Cell::new(during_startup));
+    let mut node = build_store_node(false, false, Some(signal.clone()));
+    let handle = node.handle();
+    let fail = async {
+        if !during_startup {
+            while !handle.is_running() {
+                tokio::task::yield_now().await;
+            }
+
+            signal.set(true);
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(node.run_with_mode(NodeRunMode::Hosted), fail)
+    })
+    .await
+    .expect("journal failure should stop an idle node");
+    assert!(format!("{:#}", result.unwrap_err()).contains("event store halted"));
+    assert_eq!(handle.state(), NodeState::Stopped);
+    assert!(node.kernel().ts_shutdown().is_some());
+
+    if !during_startup {
+        assert_eq!(
+            node.kernel().shutdown_reason().as_deref(),
+            Some("Event store halted")
+        );
+    }
 }
 
 #[rstest]

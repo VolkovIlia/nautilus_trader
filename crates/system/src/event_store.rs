@@ -119,6 +119,14 @@ pub trait KernelEventStore: Debug {
         false
     }
 
+    /// Returns a read-only probe for the current run's fail-stop signal.
+    ///
+    /// Stores with asynchronous writers should share their signal with execution
+    /// so queued submissions can be denied before the next supervisor poll.
+    fn halt_probe(&self) -> Option<Rc<dyn Fn() -> bool>> {
+        None
+    }
+
     /// Returns whether the implementation has signaled a fail-stop condition.
     fn is_halted(&self) -> bool;
 }

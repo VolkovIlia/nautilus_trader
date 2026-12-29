@@ -20,8 +20,8 @@
 //! survivor, opens the new run, blocks `start()` until the writer acknowledges the
 //! `RunStarted` entry, and seals the manifest with a final `RunEnded` entry on graceful
 //! stop. The writer's halt callback is wrapped in a typed [`HaltSignal`] that records
-//! the first fail-stop reason for supervision; no runtime component polls it to stop
-//! the trader.
+//! the first fail-stop reason. The kernel polls this signal for shutdown and shares it
+//! with execution to gate submissions and amendments.
 
 use std::{
     any::Any,
@@ -235,7 +235,7 @@ pub enum BootError {
 /// Each fail-stop source fires the shared callback at most once: the submitting
 /// thread on a backpressure stall, the writer thread on a backend failure, and the
 /// capture adapter on a rejected submit. The signal records the first reason for
-/// supervision; no runtime component polls it to stop the trader.
+/// supervision and exposes the same run-scoped flag to execution.
 #[derive(Clone, Debug)]
 pub struct HaltSignal {
     halted: Arc<AtomicBool>,
@@ -1447,6 +1447,11 @@ impl KernelEventStoreTrait for EventStoreLifecycle {
         EventStoreLifecycle::is_event_store_replay_configured(self)
     }
 
+    fn halt_probe(&self) -> Option<Rc<dyn Fn() -> bool>> {
+        let signal = self.halt.clone();
+        Some(Rc::new(move || signal.is_halted()))
+    }
+
     fn is_halted(&self) -> bool {
         EventStoreLifecycle::is_halted(self)
     }
@@ -2574,7 +2579,10 @@ mod tests {
             .expect("open first run");
         let run_one = store.run_id().expect("run one open").to_string();
 
+        let first = store.halt_probe().unwrap();
+        assert!(!first());
         store.halt.callback()(HaltReason::BackendDisk("ENOSPC".to_string()));
+        assert!(first());
         assert!(store.halt.is_halted());
 
         store
@@ -2587,6 +2595,8 @@ mod tests {
         let run_two = store.run_id().expect("run two open").to_string();
 
         assert_ne!(run_one, run_two);
+        assert!(first(), "reopening must not clear the prior run's signal");
+        assert!(!store.halt_probe().unwrap()());
         assert!(!store.halt.is_halted(), "open must re-arm the halt signal");
         assert!(store.halt.reason().is_none());
 

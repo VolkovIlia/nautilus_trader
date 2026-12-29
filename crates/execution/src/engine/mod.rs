@@ -169,6 +169,7 @@ pub struct ExecutionEngine {
     report_count: u64,
     filtered_unclaimed_external_order_count: u64,
     snapshot_anchorer: Option<SnapshotAnchorer>,
+    journal_halt_probe: Option<Rc<dyn Fn() -> bool>>,
     execution_facts: execution_facts::ExecutionFactIndex,
 }
 
@@ -409,6 +410,7 @@ impl ExecutionEngine {
             report_count: 0,
             filtered_unclaimed_external_order_count: 0,
             snapshot_anchorer: None,
+            journal_halt_probe: None,
             execution_facts: execution_facts::ExecutionFactIndex::default(),
         }
     }
@@ -529,6 +531,11 @@ impl ExecutionEngine {
     /// Returns a reference to the configuration.
     pub const fn config(&self) -> &ExecutionEngineConfig {
         &self.config
+    }
+
+    /// Installs the current journal's fail-stop check at command dispatch.
+    pub fn set_journal_halt_probe(&mut self, probe: Option<Rc<dyn Fn() -> bool>>) {
+        self.journal_halt_probe = probe;
     }
 
     /// Sets the cache snapshot anchorer.
@@ -4902,8 +4909,28 @@ impl ExecutionEngine {
                 return;
             }
             SubmissionValidationResult::Deny(reason) => {
-                self.deny_submission(&command, &reason);
+                self.deny_submission(&command, &reason.to_string());
                 return;
+            }
+        }
+
+        // Commands may have passed risk before capture failed. Keep cancellation
+        // and reconciliation available while the node drains pending events.
+        if self
+            .journal_halt_probe
+            .as_ref()
+            .is_some_and(|halted| halted())
+        {
+            match &command {
+                TradingCommand::SubmitOrder(_) | TradingCommand::SubmitOrderList(_) => {
+                    self.deny_submission(&command, "Event store halted");
+                    return;
+                }
+                TradingCommand::ModifyOrder(_) | TradingCommand::ModifyOrders(_) => {
+                    self.deny_routed_command(command, "Event store halted");
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -5082,7 +5109,18 @@ impl ExecutionEngine {
         Self::has_submittable_status(order) && !self.is_dispatched(order.client_order_id())
     }
 
-    fn deny_submission(&self, command: &TradingCommand, reason: &OrderDeniedReason) {
+    fn deny_submission(&self, command: &TradingCommand, reason: &str) {
+        if let TradingCommand::SubmitOrder(cmd) = command {
+            let cached = self.cache.borrow().order_owned(&cmd.client_order_id);
+
+            if let Some(order) =
+                cached.or_else(|| self.add_order_from_init(&cmd.order_init, cmd.position_id, cmd))
+            {
+                self.deny_order(&order, reason);
+            }
+            return;
+        }
+
         let TradingCommand::SubmitOrderList(cmd) = command else {
             return;
         };
@@ -5139,9 +5177,8 @@ impl ExecutionEngine {
             return;
         }
 
-        let reason = reason.to_string();
         for order in eligible_orders {
-            self.deny_order(order, &reason);
+            self.deny_order(order, reason);
         }
     }
 

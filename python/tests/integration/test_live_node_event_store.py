@@ -497,3 +497,89 @@ async def test_backtest_cannot_acknowledge_a_live_crash(tmp_path: Path) -> None:
                 await task
     finally:
         trading.dispose()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Uses Linux file size limits for journal writes"
+)
+def test_live_journal_write_failure_stops_and_disconnects(tmp_path: Path) -> None:
+    """Fail real journal I/O after startup without changing the test runner's file limits."""
+    script = dedent("""
+        import asyncio
+        import resource
+        import signal
+        import sys
+
+        from nautilus_trader.common import Environment
+        from nautilus_trader.core import UUID4
+        from nautilus_trader.live import (
+            DataClientConfig, EventStoreConfig, LiveExecutionEngineConfig, LiveNodeBuilder,
+            LiveNodeConfig,
+        )
+        from nautilus_trader.live.clients import DataClientFactory, MarketDataClient
+        from nautilus_trader.model import InstrumentId, InstrumentStatus, MarketStatusAction, Venue
+
+        connected = []
+
+        class StatusClient(MarketDataClient):
+            async def _connect(self):
+                connected.append(self)
+
+            async def _disconnect(self):
+                connected.remove(self)
+
+        class StatusFactory(DataClientFactory):
+            @staticmethod
+            def create(**kwargs):
+                return StatusClient(**kwargs, venue=Venue("MOEX"))
+
+        async def main():
+            config = LiveNodeConfig(
+                environment=Environment.SANDBOX,
+                instance_id=UUID4(),
+                event_store=EventStoreConfig(sys.argv[1]),
+                exec_engine=LiveExecutionEngineConfig(reconciliation=False),
+                delay_post_stop_secs=0,
+            )
+            node = (
+                LiveNodeBuilder.from_config("MOEX", config)
+                .add_data_client("MOEX", StatusFactory, DataClientConfig())
+                .build()
+            )
+            handle = node.handle()
+            task = asyncio.create_task(node.run_async())
+            async with asyncio.timeout(10):
+                while not handle.is_running and not task.done():
+                    await asyncio.sleep(0.01)
+            assert handle.is_running
+            status = InstrumentStatus(
+                InstrumentId.from_str("SBER-TQBR.MOEX"), MarketStatusAction.NONE, 20, 25,
+                reason="STATUS_UNAVAILABLE",
+            )
+            limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1, limit[1]))
+            try:
+                connected[0]._handle_data(status)
+                async with asyncio.timeout(10):
+                    await task
+            except RuntimeError as err:
+                assert "event store halted" in str(err), err
+            else:
+                raise AssertionError("LiveNode completed successfully after journal failure")
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, limit)
+
+            assert not handle.is_running
+            assert not connected
+            node.dispose()
+
+        asyncio.run(main())
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

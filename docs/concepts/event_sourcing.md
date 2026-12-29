@@ -113,11 +113,15 @@ The writer takes entries over a bounded channel, with two distinct failure paths
   ends its loop. Those entries never become durable.
 
 :::warning
-**Fail-stop does not interrupt the run**. The tap logs the failure, and the message still reaches
-its handlers. Once halted, the tap stops recording, so the rest of that session runs uncaptured.
+**A failed journal can leave an uncaptured tail.** The message that triggered the failure
+still reaches its handlers. Once the native writer signals a halt, the execution engine denies
+new submissions and amendments at dispatch, including queued commands. Cancellation and
+status queries remain available. Orders already sent to a client may still execute.
 
-No runtime component polls the halt signal to stop the trader. The recovery sweep on the next boot
-seals the run, using `CrashedRecovered` when its tail is clean.
+The integrated live loop initiates shutdown on its next stop check. A host driving the kernel
+itself must poll `is_shutdown_requested()` and complete shutdown. Finalization reports the
+journal failure. The next boot seals a clean interrupted tail as `CrashedRecovered`.
+Reconcile outstanding orders and fills with the broker before resuming trading.
 :::
 
 Some messages are expected to cross more than one tap-visible boundary:

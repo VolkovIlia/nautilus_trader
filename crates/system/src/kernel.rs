@@ -685,10 +685,20 @@ impl NautilusKernel {
 
     /// Returns `true` if shutdown has been requested.
     ///
-    /// Drains pending shutdown-on-error logs before checking the kernel flag.
+    /// Drains pending shutdown-on-error logs and latches event-store failures.
     #[must_use]
     pub fn is_shutdown_requested(&self) -> bool {
         self.drain_shutdown_on_error_trigger();
+
+        if !self.shutdown_requested.get()
+            && self.event_store().is_some_and(KernelEventStore::is_halted)
+        {
+            log::error!("Event store halted, requesting shutdown");
+            self.shutdown_reason
+                .replace(Some("Event store halted".to_string()));
+            self.shutdown_requested.set(true);
+        }
+
         self.shutdown_requested.get()
     }
 
@@ -830,10 +840,13 @@ impl NautilusKernel {
                 return Err(e.context("Failed to open event-store run"));
             }
 
-            let anchorer = event_store.snapshot_anchorer();
-            self.exec_engine
-                .borrow_mut()
-                .set_snapshot_anchorer(anchorer);
+            let mut execution = self.exec_engine.borrow_mut();
+            execution.set_journal_halt_probe(event_store.halt_probe());
+            anyhow::ensure!(
+                !event_store.is_halted(),
+                "Event store halted during startup"
+            );
+            execution.set_snapshot_anchorer(event_store.snapshot_anchorer());
             self.event_store_replay = event_store_replay_configured;
         }
 
@@ -1053,7 +1066,7 @@ impl NautilusKernel {
     ///
     /// Returns an error if a managed stop misses the deadline, a component fails to stop,
     /// state collection fails, the backing reports a DeFi currency integrity error, or the
-    /// streaming writer fails to flush.
+    /// streaming writer or event store fails to flush.
     #[allow(unknown_lints)]
     #[expect(
         clippy::unused_async,
@@ -1077,14 +1090,15 @@ impl NautilusKernel {
         self.cancel_timers();
 
         let ts_shutdown = self.clock.borrow().timestamp_ns();
-
-        if let Some(event_store) = self.event_store.as_deref_mut() {
-            self.exec_engine.borrow_mut().set_snapshot_anchorer(None);
-            event_store.seal(ts_shutdown);
-        }
+        let journal_result = self.seal_event_store_at(ts_shutdown);
         self.ts_shutdown = Some(ts_shutdown);
         log::info!("Stopped");
         let result = save_result.and_then(|()| self.flush_streaming_writer());
+        let result = match (result, journal_result) {
+            (Err(e), Err(journal)) => Err(e.context(format!("{journal:#}"))),
+            (result, journal) => result.and(journal),
+        };
+
         match (result, stop_result) {
             (Err(e), Err(stop)) => {
                 let message = format!("{e:#}; {stop:#}");
@@ -1115,9 +1129,13 @@ impl NautilusKernel {
     ///
     /// Returns an error if the journal halted before or during close.
     pub fn seal_event_store(&mut self) -> anyhow::Result<()> {
+        let now = self.clock.borrow().timestamp_ns();
+        self.seal_event_store_at(now)
+    }
+
+    fn seal_event_store_at(&mut self, now: UnixNanos) -> anyhow::Result<()> {
         if let Some(event_store) = self.event_store.as_deref_mut() {
             self.exec_engine.borrow_mut().set_snapshot_anchorer(None);
-            let now = self.clock.borrow().timestamp_ns();
             event_store.seal(now);
             anyhow::ensure!(
                 !event_store.is_halted(),
@@ -1242,8 +1260,15 @@ impl NautilusKernel {
         self.portfolio.borrow_mut().reset();
         self.cancel_timers();
 
-        // A run interrupted before normal finalization can still own the journal.
-        if let Err(e) = self.seal_event_store() {
+        // Finalization already reported any failure from a closed journal. Avoid
+        // masking it during disposal, but still seal an interrupted or reopened run.
+        let open_run = self
+            .event_store()
+            .is_some_and(|store| store.run_id().is_some());
+
+        if (self.ts_shutdown.is_none() || open_run)
+            && let Err(e) = self.seal_event_store()
+        {
             errors.push(e.to_string());
         }
 

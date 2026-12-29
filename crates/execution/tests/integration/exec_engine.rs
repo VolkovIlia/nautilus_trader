@@ -6867,6 +6867,201 @@ fn test_submit_bracket_order_list_with_all_duplicate_client_order_id_logs_does_n
 }
 
 #[rstest]
+fn test_journal_halt_denies_each_amendment_with_original_cause(
+    mut execution_engine: ExecutionEngine,
+    #[values(false, true)] batch: bool,
+) {
+    let instrument = audusd_sim().id();
+    let client_id = ClientId::from("STUB");
+    let client = StubExecutionClient::new(
+        client_id,
+        AccountId::from("SIM-001"),
+        instrument.venue,
+        OmsType::Netting,
+        None,
+    );
+    let modified = client.modified_order_ids();
+    execution_engine.register_client(Box::new(client)).unwrap();
+    let trader = TraderId::test_default();
+    let strategy = StrategyId::test_default();
+    let amend = |id: &str| {
+        ModifyOrder::new(
+            trader,
+            Some(client_id),
+            strategy,
+            instrument,
+            ClientOrderId::from(id),
+            None,
+            Some(Quantity::from(20)),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    };
+    let first = amend("O-ONE");
+    let mut expected = vec![(first.client_order_id, first.command_id)];
+    let command = if batch {
+        let second = amend("O-TWO");
+        expected.push((second.client_order_id, second.command_id));
+        TradingCommand::ModifyOrders(BatchModifyOrders::new(
+            trader,
+            Some(client_id),
+            strategy,
+            instrument,
+            vec![first, second],
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+    } else {
+        TradingCommand::ModifyOrder(first)
+    };
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let handler = TypedHandler::from({
+        let received = received.clone();
+        move |event: &OrderEventAny| {
+            if let OrderEventAny::ModifyDenied(denied) = event {
+                received
+                    .borrow_mut()
+                    .push((denied.client_order_id, denied.causation_id.unwrap()));
+            }
+        }
+    });
+    let topic = switchboard::get_event_order_topic(strategy);
+    msgbus::subscribe_order_events(topic.into(), handler.clone(), None);
+    execution_engine.set_journal_halt_probe(Some(Rc::new(|| true)));
+    execution_engine.execute(command);
+    msgbus::unsubscribe_order_events(topic.into(), &handler);
+    assert_eq!(*received.borrow(), expected);
+    assert!(modified.borrow().is_empty());
+}
+
+#[rstest]
+fn test_journal_halt_denies_uncached_submissions(
+    mut execution_engine: ExecutionEngine,
+    #[values(false, true)] list: bool,
+) {
+    let instrument = audusd_sim();
+    let id = instrument.id;
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_instrument(instrument.into())
+        .unwrap();
+    let build = |name: &str| {
+        OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from(name))
+            .quantity(Quantity::from(100_000))
+            .build()
+    };
+    let orders = [build("O-FIRST"), build("O-SECOND")];
+    let trader_id = orders[0].trader_id();
+    let strategy_id = orders[0].strategy_id();
+    let command = if list {
+        TradingCommand::SubmitOrderList(SubmitOrderList {
+            trader_id,
+            client_id: None,
+            strategy_id,
+            instrument_id: id,
+            order_list: OrderList::new(
+                OrderListId::from("L-HALT"),
+                id,
+                strategy_id,
+                orders.iter().map(Order::client_order_id).collect(),
+                UnixNanos::default(),
+            ),
+            order_inits: orders
+                .iter()
+                .map(|order| order.init_event().clone())
+                .collect(),
+            exec_algorithm_id: None,
+            position_id: None,
+            params: None,
+            command_id: UUID4::new(),
+            ts_init: UnixNanos::default(),
+            correlation_id: None,
+            causation_id: None,
+        })
+    } else {
+        TradingCommand::SubmitOrder(SubmitOrder::from_order(
+            &orders[0],
+            trader_id,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        ))
+    };
+    execution_engine.set_journal_halt_probe(Some(Rc::new(|| true)));
+    execution_engine.execute(command);
+
+    for order in orders.iter().take(if list { 2 } else { 1 }) {
+        let cached = cached_order_or(&execution_engine, order);
+        assert!(
+            matches!(cached.last_event(), OrderEventAny::Denied(event) if event.reason == "Event store halted")
+        );
+    }
+}
+
+#[rstest]
+fn test_journal_halt_denies_queued_submit_but_allows_cancel_all(
+    mut execution_engine: ExecutionEngine,
+) {
+    let client_id = ClientId::from("STUB");
+    let client = StubExecutionClient::new(
+        client_id,
+        AccountId::from("SIM-001"),
+        Venue::from("SIM"),
+        OmsType::Netting,
+        None,
+    );
+    let submitted = client.submitted_order_ids();
+    let canceled = client.cancel_all_commands();
+    execution_engine.register_client(Box::new(client)).unwrap();
+    let (instrument, order) = prepare_initialized_market_order_with_account(
+        &execution_engine,
+        CashAccount::default().into(),
+    );
+    let signal = Rc::new(std::cell::Cell::new(false));
+    let probe = signal.clone();
+    execution_engine.set_journal_halt_probe(Some(Rc::new(move || probe.get())));
+    let submit = SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        Some(client_id),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    );
+    signal.set(true);
+    execution_engine.execute(TradingCommand::SubmitOrder(submit));
+    assert!(submitted.borrow().is_empty());
+    let denied = cached_order_or(&execution_engine, &order);
+    assert_eq!(denied.status(), OrderStatus::Denied);
+    assert!(
+        matches!(denied.last_event(), OrderEventAny::Denied(event) if event.reason == "Event store halted")
+    );
+
+    execution_engine.execute(TradingCommand::CancelAllOrders(CancelAllOrders::new(
+        order.trader_id(),
+        Some(client_id),
+        order.strategy_id(),
+        instrument.id(),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )));
+    assert_eq!(canceled.borrow().len(), 1);
+}
+
+#[rstest]
 fn test_submit_order_successfully_processes_and_caches_order(
     mut execution_engine: ExecutionEngine,
 ) {
