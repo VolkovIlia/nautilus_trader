@@ -2099,6 +2099,38 @@ impl TBankInstrumentUniverse {
         Ok((audit, opening))
     }
 
+    /// Reconstruct the Moscow opening and current portfolio from a single
+    /// set of operations and complete account-bound broker reports.
+    ///
+    /// # Errors
+    /// Returns an error if coverage is incomplete, settlement or custody
+    /// conflicts with the reports, or the read crosses Moscow midnight.
+    pub async fn audit_production_cash_day_with_reports(
+        &self,
+        client: &TBankClient,
+        account: &str,
+        max_age_ns: u64,
+        max_pages: usize,
+        tasks: &[BrokerReportTask],
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        crate::history_recovery::ProductionCashOpening,
+        BrokerReportCoverage,
+    )> {
+        crate::broker_report::validate_tasks(client.environment(), account, tasks)?;
+        let cut = self
+            .checked_cash_history(client, account, max_age_ns, max_pages)
+            .await?;
+        let (audit, opening, coverage) = client.reconcile_reported_day(tasks, cut).await?;
+        let end = get_atomic_clock_realtime().get_time_ns();
+        audit.window.validate(end, max_age_ns, max_age_ns)?;
+        anyhow::ensure!(
+            end.as_u64() / 1_000_000_000 < opening.day_start_secs + 86_400,
+            "broker report read crosses Moscow midnight"
+        );
+        Ok((audit, opening, coverage))
+    }
+
     /// Compare production cash operations with saved report tasks for this inventory.
     /// Indexed RUB bond fills require a matching percentage quote and clean
     /// amount for every trade. The current face only verifies the listing.

@@ -199,13 +199,37 @@ impl CashHistoryCut {
             &self.after.inventory,
             &self.verified,
         )?;
+        self.check_opening_window(&opening)?;
+        Ok(opening)
+    }
+
+    pub(crate) fn reported_opening(
+        &self,
+        quotes: crate::broker_report::ReportedBondQuotes<'_>,
+    ) -> anyhow::Result<history_recovery::ProductionCashOpening> {
+        let opening = history_recovery::cash_opening_with_quotes(
+            self.opened_at,
+            self.cut,
+            &self.operations,
+            &self.after.inventory,
+            &self.verified,
+            Some(quotes),
+        )?;
+        self.check_opening_window(&opening)?;
+        Ok(opening)
+    }
+
+    fn check_opening_window(
+        &self,
+        opening: &history_recovery::ProductionCashOpening,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.window.started_at.as_u64() / 1_000_000_000 >= opening.day_start_secs
                 && self.window.received_at.as_u64() / 1_000_000_000
                     < opening.day_start_secs + 86_400,
             "cash history observation crosses Moscow midnight"
         );
-        Ok(opening)
+        Ok(())
     }
 
     pub(crate) fn reconcile(

@@ -486,8 +486,8 @@ inventory to check available cash and securities. For indexed bonds, these
 methods recheck the settlement date, principal and accrued interest against
 a second ISS snapshot. The same provider can include indexed listings
 in cash history audits and profiled previews before their first trade.
-For historical indexed fills, use the provider-based broker report audit
-below. Indexed order submission remains unavailable.
+For historical indexed fills, supply the saved broker report tasks
+described below. Indexed order submission remains unavailable.
 
 A history audit proves the recorded RUB movements and instrument quantities against
 current broker balances and custody. Production operations include dividends
@@ -552,6 +552,14 @@ clean RUB amount and accrued interest. Missing indexed trades fail the
 audit even after the position closes. Check `coverage.is_complete` for
 pending reports or gaps in other instruments. The audit is read-only and
 does not install a cost basis or authorize orders.
+
+For the opening inventory, use `audit_production_cash_day_with_reports`.
+It returns the audit, Moscow opening and complete report coverage. Pass
+`broker_report_tasks=saved_tasks` to Python `audit_production_cash_rollover`
+for a paired midnight valuation or to `preview_cash_orders` with a daily
+profile and exposure limits. These checks require coverage of all trades
+on the account. In Rust use `audit_production_cash_rollover_with_reports`
+and `preview_cash_orders_with_reports`, respectively.
 
 Both Rust and Python expose `coverage.trade_commissions_rub_nanos`.
 The key is a pair of native `InstrumentId` and `TradeId` values because

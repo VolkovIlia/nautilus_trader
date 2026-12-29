@@ -2278,9 +2278,45 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Reconstruct the current and opening inventories with complete broker reports.
+    #[pyo3(signature = (provider, account, tasks, *, max_age_ns=30_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankCashHistoryAudit, TBankCashOpening, TBankBrokerReportCoverage]]", imports = ("typing",)))]
+    fn audit_production_cash_day_with_reports<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        tasks: Vec<String>,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let tasks = parse_broker_tasks(tasks)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (audit, opening, coverage) = provider
+                .get()
+                .universe
+                .audit_production_cash_day_with_reports(
+                    &client, &account, max_age_ns, max_pages, &tasks,
+                )
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok((
+                PyTBankCashHistoryAudit::from(audit),
+                PyTBankCashOpening::from(opening),
+                PyTBankBrokerReportCoverage { inner: coverage },
+            ))
+        })
+    }
+
     /// Await two production cash audits around the next Moscow midnight.
     /// Return the prior audit, current audit, opening inventory and equity in RUB nanounits.
-    #[pyo3(signature = (provider, account, day_start_secs, *, max_span_ns=120_000_000_000, max_pages=10))]
+    /// Optional report tasks require complete, unchanged evidence on both sides.
+    #[pyo3(signature = (provider, account, day_start_secs, *, max_span_ns=120_000_000_000, max_pages=10, broker_report_tasks=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit rollover window and optional broker reports"
+    )]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankCashHistoryAudit, TBankCashHistoryAudit, TBankCashOpening, int]]", imports = ("typing",)))]
     fn audit_production_cash_rollover<'py>(
         &self,
@@ -2290,21 +2326,35 @@ impl PyTBankHistoryClient {
         day_start_secs: u64,
         max_span_ns: u64,
         max_pages: usize,
+        broker_report_tasks: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let tasks = broker_report_tasks.map(parse_broker_tasks).transpose()?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (previous, current, inner, value) = provider
-                .get()
-                .universe
-                .audit_production_cash_rollover(
-                    &client,
-                    &account,
-                    day_start_secs,
-                    max_span_ns,
-                    max_pages,
-                )
-                .await
-                .map_err(to_pyruntime_err)?;
+            let universe = &provider.get().universe;
+            let (previous, current, inner, value) = if let Some(tasks) = tasks {
+                universe
+                    .audit_production_cash_rollover_with_reports(
+                        &client,
+                        &account,
+                        day_start_secs,
+                        max_span_ns,
+                        max_pages,
+                        &tasks,
+                    )
+                    .await
+            } else {
+                universe
+                    .audit_production_cash_rollover(
+                        &client,
+                        &account,
+                        day_start_secs,
+                        max_span_ns,
+                        max_pages,
+                    )
+                    .await
+            }
+            .map_err(to_pyruntime_err)?;
             Ok((
                 PyTBankCashHistoryAudit::from(previous),
                 PyTBankCashHistoryAudit::from(current),
@@ -2617,7 +2667,7 @@ impl PyTBankHistoryClient {
     /// A daily production profile requires explicit exposure limits and verified history.
     /// Without a profile the optional exposure limits cover each debit and aggregate purchases.
     /// Returns estimates in input order without submitting or reserving any orders.
-    #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000, exposure_limits_json=None, risk_profile_json=None, max_pages=10))]
+    #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000, exposure_limits_json=None, risk_profile_json=None, max_pages=10, broker_report_tasks=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit profile and history bounds"
@@ -2633,6 +2683,7 @@ impl PyTBankHistoryClient {
         exposure_limits_json: Option<&str>,
         risk_profile_json: Option<&str>,
         max_pages: usize,
+        broker_report_tasks: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let limits = parse_exposure_limits(exposure_limits_json)?;
         let risk = risk_profile_json
@@ -2646,16 +2697,32 @@ impl PyTBankHistoryClient {
             }
             (None, _) => None,
         };
+        let tasks = broker_report_tasks.map(parse_broker_tasks).transpose()?;
+
+        if tasks.is_some() && profiled.is_none() {
+            return Err(to_pyvalue_err(
+                "broker reports require a daily profile and exposure limits",
+            ));
+        }
         let requests = own_funds_requests(requests);
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let universe = &provider.get().universe;
             let previews = if let Some((profile, caps)) = profiled {
-                client
-                    .preview_cash_orders_with_profile(
-                        &account, universe, &requests, max_age_ns, caps, &profile, max_pages,
-                    )
-                    .await
+                if let Some(tasks) = tasks {
+                    client
+                        .preview_cash_orders_with_reports(
+                            &account, universe, &requests, max_age_ns, caps, &profile, max_pages,
+                            &tasks,
+                        )
+                        .await
+                } else {
+                    client
+                        .preview_cash_orders_with_profile(
+                            &account, universe, &requests, max_age_ns, caps, &profile, max_pages,
+                        )
+                        .await
+                }
             } else {
                 client
                     .preview_cash_orders_with_limits(

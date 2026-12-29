@@ -2960,6 +2960,13 @@ support for submitting the same instruments together as a native order list.
 For a production preview under the operator's daily limits, supply
 `risk_profile_json` together with `exposure_limits_json` in the same call.
 Rust callers use `TBankClient::preview_cash_orders_with_profile`.
+For a portfolio with indexed trades, also supply
+`broker_report_tasks=saved_tasks` in Python or call
+`TBankClient::preview_cash_orders_with_reports` in Rust. This requires
+complete coverage of every account trade before checking the requests.
+An empty task list is invalid. The report check uses the same deadline
+as the remaining portfolio and order checks.
+
 The client first reconciles the complete cash history. Set `max_pages`
 to bound the operations query. The history and all estimates must fit
 the same `max_age_ns` budget. Each request must fit the instrument's
@@ -6450,9 +6457,9 @@ that individual trade. The complete operation must also agree on accrued
 interest, dirty cash and commissions. Report coverage checks the listing,
 side, timestamp to the second and order identity. This works for closed
 positions and avoids deriving a price from today's face. It does not
-reconstruct historical face values. Ordinary cash history, opening
-inventory and journal recovery still reject indexed trades without
-report evidence.
+reconstruct historical face values. Use `audit_production_cash_day_with_reports` for opening inventory.
+Ordinary cash history and journal recovery still reject indexed trades
+without report evidence.
 
 With the production node stopped, use the account and original header
 instrument to read the last confirmed postings without a token.
@@ -9042,6 +9049,20 @@ units_by_instrument = opening.holdings
 opening_equity = opening.equity_rub_nanos
 ```
 
+If the account has traded indexed RUB bonds, use the board-verified
+provider and saved report tasks. Rust and Python expose the same method.
+
+```python
+audit, opening, coverage = await history_client.audit_production_cash_day_with_reports(
+    provider, broker_account, saved_tasks, max_age_ns=90_000_000_000, max_pages=25
+)
+```
+
+This method requires complete coverage across the entire account. A pending
+report or an unmatched trade prevents publication of the opening. The
+client uses the same report rows for the opening and the full ledger.
+The freshness budget includes report retrieval after the account read.
+
 The two reports share one set of broker operations. The client reconciles
 the complete history with current custody and replays the operations dated
 strictly before midnight. A transfer at midnight belongs to the new day.
@@ -9070,6 +9091,13 @@ previous, audit, opening, observed_equity = await history_client.audit_productio
 ```
 
 Rust exposes `TBankInstrumentUniverse::audit_production_cash_rollover`.
+For an account with indexed fills, pass `broker_report_tasks=saved_tasks`
+in Python or use `audit_production_cash_rollover_with_reports` in Rust.
+The client loads the same tasks on both sides of midnight and requires
+complete coverage and identical trade evidence, including individual fees.
+A revision that preserves the account total still invalidates the opening.
+Both reads must also satisfy the provider's current settlement checks.
+
 By default the first audit starts 60 seconds before midnight, or immediately
 if called later. It must finish before midnight. The second audit starts
 at midnight and must finish within the next 60 seconds. Each half includes

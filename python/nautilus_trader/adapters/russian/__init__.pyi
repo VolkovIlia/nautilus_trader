@@ -644,6 +644,17 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[tuple[TBankCashHistoryAudit, TBankCashOpening]]: ...
+    def audit_production_cash_day_with_reports(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        tasks: typing.Sequence[str],
+        *,
+        max_age_ns: int = ...,
+        max_pages: int = 10,
+    ) -> typing.Awaitable[
+        tuple[TBankCashHistoryAudit, TBankCashOpening, TBankBrokerReportCoverage]
+    ]: ...
     def audit_production_cash_rollover(
         self,
         provider: TBankInstrumentProvider,
@@ -652,6 +663,7 @@ class TBankHistoryClient:
         *,
         max_span_ns: int = ...,
         max_pages: int = 10,
+        broker_report_tasks: typing.Sequence[str] | None = None,
     ) -> typing.Awaitable[
         tuple[TBankCashHistoryAudit, TBankCashHistoryAudit, TBankCashOpening, int]
     ]: ...
@@ -752,6 +764,7 @@ class TBankHistoryClient:
         exposure_limits_json: str | None = None,
         risk_profile_json: str | None = None,
         max_pages: int = 10,
+        broker_report_tasks: typing.Sequence[str] | None = None,
     ) -> typing.Awaitable[list[TBankOrderPreview]]: ...
     def preview_delivery_orders(
         self,

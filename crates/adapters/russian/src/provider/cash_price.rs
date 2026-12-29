@@ -16,6 +16,7 @@ use super::{
     ticker_and_board,
 };
 use crate::{
+    broker_report::{BrokerReportTask, validate_tasks},
     execution::CashListBudget,
     moex::IssBondBoard,
     orders::{OrderInstruction, PreparedOrder},
@@ -30,6 +31,13 @@ use crate::{
 struct CashPriceTerms<'a> {
     terms: &'a DatedTerms,
     indexed_board: Option<&'a IssBondBoard>,
+}
+
+#[derive(Clone, Copy)]
+struct CashPreviewRisk<'a> {
+    profile: &'a ProductionCashRisk,
+    max_pages: usize,
+    tasks: Option<&'a [BrokerReportTask]>,
 }
 
 impl TBankInstrumentUniverse {
@@ -227,32 +235,54 @@ impl TBankClient {
         profile: &ProductionCashRisk,
         max_pages: usize,
     ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
-        anyhow::ensure!(
-            self.environment() == Environment::Production,
-            "production endpoint required"
-        );
-        let scope = profile.limits.keys().copied().collect::<Vec<_>>();
-        crate::execution_client::validate_production_scope(
-            &provider.manifests,
-            account,
-            &scope,
-            Some(profile),
-        )?;
-        profile.check_day(get_atomic_clock_realtime().get_time_ns())?;
-        anyhow::ensure!(
-            (1..=100).contains(&max_pages)
-                && requests
-                    .iter()
-                    .all(|request| profile.limits.contains_key(&request.instrument_id)),
-            "cash preview outside profile or invalid history page limit"
-        );
         self.checked_cash_previews(
             account,
             provider,
             requests,
             max_age_ns,
             Some(limits),
-            Some((profile, max_pages)),
+            Some(CashPreviewRisk {
+                profile,
+                max_pages,
+                tasks: None,
+            }),
+        )
+        .await
+    }
+
+    /// Reconcile complete broker reports before checking a profiled cash
+    /// preview. Indexed fills require independent execution quotes.
+    ///
+    /// # Errors
+    /// Returns an error if reports are incomplete, observations are stale
+    /// or the account, funding or daily profile checks fail.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit profile, broker evidence and audit bounds"
+    )]
+    pub async fn preview_cash_orders_with_reports(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        requests: &[ProductionOrderPreviewRequest],
+        max_age_ns: u64,
+        limits: CashExposureLimits,
+        profile: &ProductionCashRisk,
+        max_pages: usize,
+        tasks: &[BrokerReportTask],
+    ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
+        validate_tasks(self.environment(), account, tasks)?;
+        self.checked_cash_previews(
+            account,
+            provider,
+            requests,
+            max_age_ns,
+            Some(limits),
+            Some(CashPreviewRisk {
+                profile,
+                max_pages,
+                tasks: Some(tasks),
+            }),
         )
         .await
     }
@@ -264,8 +294,33 @@ impl TBankClient {
         requests: &[ProductionOrderPreviewRequest],
         max_age_ns: u64,
         limits: Option<CashExposureLimits>,
-        risk: Option<(&ProductionCashRisk, usize)>,
+        risk: Option<CashPreviewRisk<'_>>,
     ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
+        if let Some(CashPreviewRisk {
+            profile, max_pages, ..
+        }) = risk
+        {
+            anyhow::ensure!(
+                self.environment() == Environment::Production,
+                "production endpoint required"
+            );
+            let scope = profile.limits.keys().copied().collect::<Vec<_>>();
+            crate::execution_client::validate_production_scope(
+                &provider.manifests,
+                account,
+                &scope,
+                Some(profile),
+            )?;
+            profile.check_day(get_atomic_clock_realtime().get_time_ns())?;
+            anyhow::ensure!(
+                (1..=100).contains(&max_pages)
+                    && requests
+                        .iter()
+                        .all(|request| profile.limits.contains_key(&request.instrument_id)),
+                "cash preview outside profile or invalid history page limit"
+            );
+        }
+
         if let Some(limits) = limits {
             limits.validate()?;
         }
@@ -280,7 +335,7 @@ impl TBankClient {
         for request in requests {
             let units = self.cash_request_units(account, provider, request, max_age_ns)?;
 
-            if let Some((profile, _)) = risk {
+            if let Some(CashPreviewRisk { profile, .. }) = risk {
                 anyhow::ensure!(
                     profile
                         .limits
@@ -298,11 +353,25 @@ impl TBankClient {
         provider.check_position_scope()?;
         provider.check_spot_inventory()?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
-            let history = if let Some((profile, pages)) = risk {
-                let audit = provider
-                    .audit_production_cash_history(self, account, max_age_ns, pages)
-                    .await?;
-                Some((audit, profile))
+            let history = if let Some(risk) = risk {
+                let audit = if let Some(tasks) = risk.tasks {
+                    let (audit, coverage) = provider
+                        .audit_production_broker_reports(
+                            self,
+                            account,
+                            max_age_ns,
+                            risk.max_pages,
+                            tasks,
+                        )
+                        .await?;
+                    coverage.require_complete()?;
+                    audit
+                } else {
+                    provider
+                        .audit_production_cash_history(self, account, max_age_ns, risk.max_pages)
+                        .await?
+                };
+                Some((audit, risk.profile))
             } else {
                 None
             };

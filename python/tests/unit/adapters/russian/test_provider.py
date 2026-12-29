@@ -6321,6 +6321,24 @@ async def test_preview_cash_orders_requires_matching_daily_profile_before_io() -
     with pytest.raises(ValueError, match="profile preview requires exposure limits"):
         await client.preview_cash_orders(provider, "test", requests, risk_profile_json=profile)
     params = {"risk_profile_json": profile, "exposure_limits_json": limits}
+    with pytest.raises(ValueError, match="broker reports require a daily profile"):
+        await client.preview_cash_orders(provider, "test", requests, broker_report_tasks=[])
+    with pytest.raises(RuntimeError, match="invalid broker report task count"):
+        await client.preview_cash_orders(
+            provider,
+            "test",
+            requests,
+            broker_report_tasks=[],
+            **params,
+        )
+    with pytest.raises(ValueError, match="invalid broker report task descriptor"):
+        await client.preview_cash_orders(
+            provider,
+            "test",
+            requests,
+            broker_report_tasks=["{}"],
+            **params,
+        )
     with pytest.raises(RuntimeError, match="production endpoint required"):
         await sandbox.preview_cash_orders(provider, "test", requests, **params)
     with pytest.raises(RuntimeError, match="invalid production cash risk scope"):
@@ -7172,6 +7190,48 @@ async def test_broker_report_tasks_require_valid_production_scope_before_io() ->
 
     with pytest.raises(RuntimeError, match="invalid cash audit limits"):
         await client.audit_production_broker_reports(provider, "account", [saved], max_pages=0)
+
+
+@pytest.mark.asyncio
+async def test_cash_day_and_rollover_validate_reports_before_wait_or_io() -> None:
+    """
+    Reject malformed or unrelated reports before reading the account or waiting.
+    """
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    client = TBankHistoryClient("production", "test-token")
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+    task = json.dumps(
+        {
+            "account": "other",
+            "period": {"from": "2026-01-01T00:00:00Z", "to": "2026-01-02T00:00:00Z"},
+            "task_id": "report-1",
+        },
+    )
+
+    for tasks, exception, message in [
+        (["{}"], ValueError, "invalid broker report task descriptor"),
+        ([], RuntimeError, "task count"),
+        ([task], RuntimeError, "task scope"),
+    ]:
+        with pytest.raises(exception, match=message):
+            await client.audit_production_cash_day_with_reports(provider, "account", tasks)
+        with pytest.raises(exception, match=message):
+            await client.audit_production_cash_rollover(
+                provider,
+                "account",
+                0,
+                broker_report_tasks=tasks,
+            )
+
+    with pytest.raises(RuntimeError, match="production endpoint required"):
+        await sandbox.audit_production_cash_day_with_reports(provider, "other", [task])
+    with pytest.raises(RuntimeError, match="production endpoint required"):
+        await sandbox.audit_production_cash_rollover(
+            provider,
+            "other",
+            0,
+            broker_report_tasks=[task],
+        )
 
 
 @pytest.mark.asyncio

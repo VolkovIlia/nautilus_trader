@@ -39,7 +39,7 @@ use crate::{
     accounts::WireMoney,
     common::segment,
     execution_client::TBankProductionExecutionConfig,
-    history_recovery::ReconciledSpotHistory,
+    history_recovery::{ProductionCashOpening, ReconciledSpotHistory},
     order_journal::OrderJournal,
     production_cash::{CashHistoryCut, ProductionCashHistoryAudit},
     provider::{InstrumentFamily, VerifiedInstrument},
@@ -119,6 +119,14 @@ impl BrokerReportCoverage {
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.ready_reports > 0 && self.pending_reports == 0 && self.missing_trades == 0
+    }
+
+    pub(crate) fn require_complete(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.is_complete() && !self.matched_evidence_sha256.is_empty(),
+            "incomplete broker reports for cash audit"
+        );
+        Ok(())
     }
 }
 
@@ -372,6 +380,26 @@ impl TBankClient {
             cut.reconcile_with_quotes(Some(ReportedBondQuotes(&rows)))?;
         verify_replayed_coverage(&history, &verified, &mut rows, &mut coverage)?;
         Ok((audit, coverage))
+    }
+
+    pub(crate) async fn reconcile_reported_day(
+        &self,
+        tasks: &[BrokerReportTask],
+        cut: CashHistoryCut,
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        ProductionCashOpening,
+        BrokerReportCoverage,
+    )> {
+        let (mut coverage, mut rows) = self.load_broker_reports(cut.account(), tasks).await?;
+        // Never publish the prefix until the entire ledger agrees with the
+        // same report pages, custody and current RUB balance.
+        let quotes = ReportedBondQuotes(&rows);
+        let opening = cut.reported_opening(quotes)?;
+        let (audit, history, verified) = cut.reconcile_with_quotes(Some(quotes))?;
+        verify_replayed_coverage(&history, &verified, &mut rows, &mut coverage)?;
+        coverage.require_complete()?;
+        Ok((audit, opening, coverage))
     }
 
     async fn load_broker_reports(
@@ -1199,6 +1227,7 @@ mod tests {
     #[case("valid", true)]
     #[case("closed", true)]
     #[case("unreported close", false)]
+    #[case("close at midnight", true)]
     #[case("wrong direction", false)]
     #[case("missing leg", false)]
     #[case("redistributed cash", false)]
@@ -1262,8 +1291,12 @@ mod tests {
 
         match change {
             "valid" => {}
-            "closed" | "unreported close" => {
-                let at = "2026-01-02T11:00:00Z";
+            "closed" | "unreported close" | "close at midnight" => {
+                let at = if change == "close at midnight" {
+                    "2026-01-02T21:00:00Z"
+                } else {
+                    "2026-01-02T11:00:00Z"
+                };
                 let mut sell = operations[1].clone();
                 sell["id"] = json!("sell");
                 sell["date"] = json!(at);
@@ -1280,7 +1313,7 @@ mod tests {
                 inventory.holdings.clear();
                 inventory.money[0].amount_nanos = 10_081_000_000_000;
 
-                if change == "closed" {
+                if change != "unreported close" {
                     let mut close = leg(3, 3690, 0);
                     close["tradeDatetime"] = json!(at);
                     close["direction"] = json!(SELL_DIRECTION);
@@ -1321,6 +1354,26 @@ mod tests {
         .unwrap();
         let mut coverage = BrokerReportCoverage::default();
         let instruments = [issue];
+        let opening = crate::history_recovery::cash_opening_with_quotes(
+            start,
+            end,
+            &operations,
+            &inventory,
+            &instruments,
+            Some(ReportedBondQuotes(&rows)),
+        );
+
+        if valid {
+            let opening = opening.unwrap();
+
+            if change == "closed" {
+                assert_eq!(opening.equity_rub_nanos(), Some(10_081_000_000_000));
+            } else {
+                assert_eq!(opening.cash_rub_nanos, 6_388_000_000_000);
+                assert_eq!(opening.holdings[&id], 3);
+                assert_eq!(opening.equity_rub_nanos(), None);
+            }
+        }
         let result = replay_reported_production(
             start,
             end,
@@ -1337,7 +1390,7 @@ mod tests {
 
         if valid {
             let history = result.unwrap();
-            if change == "closed" {
+            if matches!(change, "closed" | "close at midnight") {
                 assert_eq!(history.cash_nanos, 10_081_000_000_000);
                 assert!(history.positions.is_empty());
                 assert_eq!(history.executions[1].trades[0].price_nanos, 82_000_000_000);

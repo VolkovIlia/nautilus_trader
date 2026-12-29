@@ -7,6 +7,7 @@ use nautilus_core::time::get_atomic_clock_realtime;
 
 use super::TBankInstrumentUniverse;
 use crate::{
+    broker_report::{BrokerReportCoverage, BrokerReportTask, validate_tasks},
     history_recovery::ProductionCashOpening,
     production_cash::ProductionCashHistoryAudit,
     tbank::{Environment, TBankClient},
@@ -59,6 +60,23 @@ impl CashRollover {
     }
 }
 
+fn check_reports(
+    before: &BrokerReportCoverage,
+    after: &BrokerReportCoverage,
+) -> anyhow::Result<()> {
+    before.require_complete()?;
+    after.require_complete()?;
+    anyhow::ensure!(
+        before.matched_evidence_sha256 == after.matched_evidence_sha256
+            && before.ready_reports == after.ready_reports
+            && before.matched_trades == after.matched_trades
+            && before.matched_orders == after.matched_orders
+            && before.trade_commissions_rub_nanos == after.trade_commissions_rub_nanos,
+        "broker reports changed across Moscow midnight"
+    );
+    Ok(())
+}
+
 impl TBankInstrumentUniverse {
     /// Wait for the next Moscow midnight and reconcile a quiet production account on both sides.
     /// The caller specifies UTC Unix seconds for that midnight and a span of at most 120 seconds.
@@ -75,6 +93,63 @@ impl TBankInstrumentUniverse {
         day_start_secs: u64,
         max_span_ns: u64,
         max_pages: usize,
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        ProductionCashHistoryAudit,
+        ProductionCashOpening,
+        i128,
+    )> {
+        self.cash_rollover(
+            client,
+            account,
+            day_start_secs,
+            max_span_ns,
+            max_pages,
+            None,
+        )
+        .await
+    }
+
+    /// Audit both sides of Moscow midnight with the same broker report tasks.
+    /// Requires complete unchanged execution evidence across both reads.
+    ///
+    /// # Errors
+    /// Returns an error if either audit fails, reports change or the opening
+    /// valuation cannot be reconciled before the deadline.
+    pub async fn audit_production_cash_rollover_with_reports(
+        &self,
+        client: &TBankClient,
+        account: &str,
+        day_start_secs: u64,
+        max_span_ns: u64,
+        max_pages: usize,
+        tasks: &[BrokerReportTask],
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        ProductionCashHistoryAudit,
+        ProductionCashOpening,
+        i128,
+    )> {
+        validate_tasks(client.environment(), account, tasks)?;
+        self.cash_rollover(
+            client,
+            account,
+            day_start_secs,
+            max_span_ns,
+            max_pages,
+            Some(tasks),
+        )
+        .await
+    }
+
+    async fn cash_rollover(
+        &self,
+        client: &TBankClient,
+        account: &str,
+        day_start_secs: u64,
+        max_span_ns: u64,
+        max_pages: usize,
+        tasks: Option<&[BrokerReportTask]>,
     ) -> anyhow::Result<(
         ProductionCashHistoryAudit,
         ProductionCashHistoryAudit,
@@ -99,19 +174,42 @@ impl TBankInstrumentUniverse {
             tokio::time::sleep(Duration::from_nanos(wait)).await;
         }
         let remaining = window.remaining(now(), true)?;
-        let previous = tokio::time::timeout(
-            Duration::from_nanos(remaining),
-            self.audit_production_cash_history(client, account, remaining, max_pages),
-        )
+        let (previous, evidence) = tokio::time::timeout(Duration::from_nanos(remaining), async {
+            if let Some(tasks) = tasks {
+                let (audit, coverage) = self
+                    .audit_production_broker_reports(client, account, remaining, max_pages, tasks)
+                    .await?;
+                coverage.require_complete()?;
+                Ok::<_, anyhow::Error>((audit, Some(coverage)))
+            } else {
+                let audit = self
+                    .audit_production_cash_history(client, account, remaining, max_pages)
+                    .await?;
+                Ok((audit, None))
+            }
+        })
         .await
         .context("cash audit missed Moscow midnight")??;
         let wait = window.remaining(now(), true)?;
         tokio::time::sleep(Duration::from_nanos(wait)).await;
         let remaining = window.remaining(now(), false)?;
-        let (current, opening) = tokio::time::timeout(
-            Duration::from_nanos(remaining),
-            self.audit_production_cash_day(client, account, remaining, max_pages),
-        )
+        let (current, opening) = tokio::time::timeout(Duration::from_nanos(remaining), async {
+            if let Some(tasks) = tasks {
+                let (current, opening, coverage) = self
+                    .audit_production_cash_day_with_reports(
+                        client, account, remaining, max_pages, tasks,
+                    )
+                    .await?;
+                check_reports(
+                    evidence.as_ref().context("missing prior report evidence")?,
+                    &coverage,
+                )?;
+                Ok((current, opening))
+            } else {
+                self.audit_production_cash_day(client, account, remaining, max_pages)
+                    .await
+            }
+        })
         .await
         .context("cash audit missed opening deadline")??;
         window.remaining(now(), false)?;
@@ -129,6 +227,27 @@ impl TBankInstrumentUniverse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn cash_rollover_requires_complete_unchanged_trade_evidence() {
+        let complete = || BrokerReportCoverage {
+            ready_reports: 1,
+            matched_evidence_sha256: "first".to_owned(),
+            ..Default::default()
+        };
+        let mut current = complete();
+        check_reports(&complete(), &current).unwrap();
+        current.pending_reports = 1;
+        assert!(check_reports(&complete(), &current).is_err());
+        current.pending_reports = 0;
+        current.missing_trades = 1;
+        assert!(check_reports(&current, &complete()).is_err());
+        current.missing_trades = 0;
+        current.matched_evidence_sha256 = "revised".to_owned();
+        assert!(check_reports(&complete(), &current).is_err());
+        current.matched_evidence_sha256.clear();
+        assert!(check_reports(&current, &current).is_err());
+    }
 
     #[rstest::rstest]
     fn cash_rollover_bounds_each_read_at_nanosecond_precision() {

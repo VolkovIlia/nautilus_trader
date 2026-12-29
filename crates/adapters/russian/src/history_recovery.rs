@@ -1587,6 +1587,17 @@ pub(crate) fn cash_opening(
     inventory: &AccountObservation,
     instruments: &[VerifiedInstrument],
 ) -> anyhow::Result<ProductionCashOpening> {
+    cash_opening_with_quotes(opened_at, cut, operations, inventory, instruments, None)
+}
+
+pub(crate) fn cash_opening_with_quotes(
+    opened_at: UnixNanos,
+    cut: UnixNanos,
+    operations: &[Value],
+    inventory: &AccountObservation,
+    instruments: &[VerifiedInstrument],
+    quotes: Option<ReportedBondQuotes<'_>>,
+) -> anyhow::Result<ProductionCashOpening> {
     let seconds = cut.as_u64() / 1_000_000_000;
     let day_start_secs = seconds
         .checked_sub((seconds + 3 * 3600) % 86_400)
@@ -1630,7 +1641,7 @@ pub(crate) fn cash_opening(
         (midnight.as_u64() - 1).into(),
         prefix,
         instruments,
-        ReplayScope::Production,
+        quotes.map_or(ReplayScope::Production, ReplayScope::Reported),
     )?;
     let holdings = opening
         .positions
