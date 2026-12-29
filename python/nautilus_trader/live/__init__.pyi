@@ -1034,8 +1034,11 @@ class LiveNodeHandle:
     @property
     def is_running(self) -> bool: ...
     @property
+    def trading_state(self) -> model.TradingState: ...
+    @property
     def state(self) -> NodeState: ...
     def stop(self) -> None: ...
+    def set_trading_state(self, state: model.TradingState) -> None: ...
 
 @typing.final
 class LiveRiskEngineConfig:
@@ -1055,6 +1058,8 @@ class LiveRiskEngineConfig:
     def full_position_exit_venues(self) -> list[model.Venue]: ...
     @property
     def debug(self) -> bool: ...
+    @property
+    def initial_trading_state(self) -> model.TradingState: ...
     def __new__(
         cls,
         bypass: bool | None = None,
@@ -1063,6 +1068,7 @@ class LiveRiskEngineConfig:
         max_notional_per_order: typing.Mapping[str, typing.Any] | None = None,
         full_position_exit_venues: typing.Sequence[model.Venue] | None = None,
         debug: bool | None = None,
+        initial_trading_state: model.TradingState | None = None,
         *,
         max_market_price_age_ns: int | None = None,
         require_healthy_persistence: bool = False,

@@ -39,6 +39,7 @@ from nautilus_trader.live import RoutingConfig
 from nautilus_trader.live import SubmissionRecoveryPolicy
 from nautilus_trader.model import BarIntervalType
 from nautilus_trader.model import ClientId
+from nautilus_trader.model import TradingState
 from nautilus_trader.model import Venue
 
 
@@ -591,6 +592,33 @@ def test_live_risk_engine_config_defaults() -> None:
 
     assert isinstance(config, LiveRiskEngineConfig)
     assert config.full_position_exit_venues == []
+    assert config.initial_trading_state == TradingState.ACTIVE
+
+
+@pytest.mark.parametrize("state", [TradingState.ACTIVE, TradingState.REDUCING, TradingState.HALTED])
+def test_live_risk_engine_config_initial_trading_state(state: TradingState) -> None:
+    """
+    Test live risk engine config accepts explicit initial trading states.
+    """
+    config = LiveRiskEngineConfig(initial_trading_state=state)
+
+    assert config.initial_trading_state == state
+
+
+@pytest.mark.parametrize("state", [TradingState.REDUCING, TradingState.HALTED])
+def test_live_risk_engine_config_rejects_bypass_with_non_active_initial_trading_state(
+    state: TradingState,
+) -> None:
+    """
+    Test live risk engine config rejects bypass paired with a non-ACTIVE initial state.
+    """
+    expected_err = (
+        "invalid LiveRiskEngineConfig.initial_trading_state: "
+        "cannot be non-ACTIVE when bypass is enabled"
+    )
+
+    with pytest.raises(ValueError, match=re.escape(expected_err)):
+        LiveRiskEngineConfig(bypass=True, initial_trading_state=state)
 
 
 def test_live_risk_engine_config_explicit() -> None:
@@ -744,3 +772,18 @@ def test_execution_streams_ready_unknown_client() -> None:
     Distinguish an unavailable stream check from a disconnected client.
     """
     assert Cache().execution_streams_ready(ClientId("EXEC-001")) is None
+
+
+def test_halted_start_preserves_price_and_persistence_guards() -> None:
+    """
+    Configure the startup state alongside both live execution safeguards.
+    """
+    config = LiveRiskEngineConfig(
+        initial_trading_state=TradingState.HALTED,
+        max_market_price_age_ns=5_000_000_001,
+        require_healthy_persistence=True,
+    )
+
+    assert config.initial_trading_state == TradingState.HALTED
+    assert config.max_market_price_age_ns == 5_000_000_001
+    assert config.require_healthy_persistence

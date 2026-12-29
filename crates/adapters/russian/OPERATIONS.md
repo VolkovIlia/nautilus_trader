@@ -40,6 +40,32 @@ Retain the previous build and its configuration for rollback.
   configured routing, lot and tick sizes, fees, balances and restart behavior.
   Verify any outstanding order through reconciliation before enabling submissions.
 
+## Start with submissions halted
+
+Set the initial risk state on the node before starting the strategy. For
+example, pass this configuration to the Python live node builder with
+`with_risk_engine_config`.
+
+```python
+from nautilus_trader.live import LiveRiskEngineConfig
+from nautilus_trader.model import TradingState
+
+risk = LiveRiskEngineConfig(bypass=False, initial_trading_state=TradingState.HALTED)
+```
+
+In Rust set `LiveRiskEngineConfig.initial_trading_state` to `TradingState::Halted`.
+Confirm the applied state on the node handle. A runtime request can be pending,
+and a later request can supersede it. A halt still allows queries and cancels.
+Previously routed orders can fill. Check existing broker protection before
+halting because the risk engine also denies newly released emulated stops.
+See [trading state](../../../docs/concepts/execution/index.md#trading-state).
+
+Before allowing new orders, check the exact board, current API availability,
+own-funds lot limit and broker quote for the target account. For example, a
+one-lot SBMX limit of 15.991 RUB can return a principal of 15.99 RUB from
+`GetOrderPrice`. An exact principal mismatch blocks the preview. Keep the
+strategy's limit intact and investigate the estimate before retrying.
+
 ## Upgrade
 
 1. Disable new submissions and automatic supervisor restarts. Record broker

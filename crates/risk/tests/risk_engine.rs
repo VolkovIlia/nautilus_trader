@@ -220,6 +220,7 @@ fn test_deny_order_exceeding_max_notional(
         require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
+        ..RiskEngineConfig::default()
     };
 
     let mut risk_engine = get_risk_engine(
@@ -374,6 +375,7 @@ fn config_fixture(
         require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
+        ..RiskEngineConfig::default()
     }
 }
 
@@ -519,6 +521,7 @@ fn get_risk_engine(
         require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
+        ..RiskEngineConfig::default()
     });
     let clock = clock.unwrap_or(Rc::new(RefCell::new(VirtualClock::new())));
     let portfolio = Portfolio::new(
@@ -542,6 +545,7 @@ fn get_risk_engine_for_full_position_exit(
         require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: [venue].into_iter().collect(),
+        ..RiskEngineConfig::default()
     };
     get_risk_engine(cache, Some(config), None, false)
 }
@@ -12745,6 +12749,7 @@ fn test_set_trading_state_publishes_trading_state_changed_event() {
         require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: [Venue::from("BINANCE")].into_iter().collect(),
+        ..RiskEngineConfig::default()
     };
 
     let mut risk_engine = get_risk_engine(None, Some(config), None, false);
@@ -12772,6 +12777,7 @@ fn test_set_trading_state_publishes_trading_state_changed_event() {
     assert_eq!(event.config["max_order_modify_rate"], "50/00:00:01");
     assert_eq!(event.config["full_position_exit_venues"], "BINANCE");
     assert_eq!(event.config["debug"], "true");
+    assert_eq!(event.config["initial_trading_state"], "ACTIVE");
     assert_eq!(event.config["max_notional_per_order.AUD/USD.SIM"], "500000");
 }
 
@@ -12814,6 +12820,7 @@ fn test_reset_restores_trading_state_and_config_notionals() {
         require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
+        ..RiskEngineConfig::default()
     };
 
     let mut risk_engine = get_risk_engine(None, Some(config), None, false);
@@ -12879,6 +12886,113 @@ fn test_reset_from_active_publishes_nothing_and_logs_no_unchanged_state_warning(
     msgbus::unsubscribe_any(MessagingSwitchboard::risk_events_topic().into(), &handler);
     assert!(msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler).is_empty());
     assert!(take_risk_logs().is_empty());
+}
+
+#[rstest]
+#[case(TradingState::Halted)]
+#[case(TradingState::Reducing)]
+fn test_new_starts_in_configured_initial_trading_state_without_event(
+    #[case] initial_state: TradingState,
+) {
+    let handler = msgbus::stubs::get_message_saving_handler::<TradingStateChanged>(None);
+    msgbus::subscribe_any(
+        MessagingSwitchboard::risk_events_topic().into(),
+        handler.clone(),
+        None,
+    );
+
+    let config = RiskEngineConfig {
+        initial_trading_state: initial_state,
+        ..RiskEngineConfig::default()
+    };
+
+    let risk_engine = get_risk_engine(None, Some(config), None, false);
+
+    msgbus::unsubscribe_any(MessagingSwitchboard::risk_events_topic().into(), &handler);
+    assert_eq!(risk_engine.trading_state(), initial_state);
+    assert!(msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler).is_empty());
+}
+
+#[rstest]
+#[case(TradingState::Halted)]
+#[case(TradingState::Reducing)]
+fn test_reset_restores_configured_initial_trading_state(#[case] initial_state: TradingState) {
+    let config = RiskEngineConfig {
+        initial_trading_state: initial_state,
+        ..RiskEngineConfig::default()
+    };
+
+    let mut risk_engine = get_risk_engine(None, Some(config), None, false);
+    risk_engine.set_trading_state(TradingState::Active);
+
+    let handler = msgbus::stubs::get_message_saving_handler::<TradingStateChanged>(None);
+    msgbus::subscribe_any(
+        MessagingSwitchboard::risk_events_topic().into(),
+        handler.clone(),
+        None,
+    );
+
+    risk_engine.reset();
+
+    msgbus::unsubscribe_any(MessagingSwitchboard::risk_events_topic().into(), &handler);
+    assert_eq!(risk_engine.trading_state(), initial_state);
+    let events = msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].state, initial_state);
+    assert_eq!(
+        events[0].config["initial_trading_state"],
+        initial_state.to_string()
+    );
+}
+
+#[rstest]
+fn test_reset_from_matching_non_active_initial_state_publishes_nothing() {
+    let config = RiskEngineConfig {
+        initial_trading_state: TradingState::Halted,
+        ..RiskEngineConfig::default()
+    };
+
+    let mut risk_engine = get_risk_engine(None, Some(config), None, false);
+    let handler = msgbus::stubs::get_message_saving_handler::<TradingStateChanged>(None);
+    msgbus::subscribe_any(
+        MessagingSwitchboard::risk_events_topic().into(),
+        handler.clone(),
+        None,
+    );
+    capture_risk_logs();
+
+    risk_engine.reset();
+
+    msgbus::unsubscribe_any(MessagingSwitchboard::risk_events_topic().into(), &handler);
+    assert_eq!(risk_engine.trading_state(), TradingState::Halted);
+    assert!(msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler).is_empty());
+    assert!(take_risk_logs().is_empty());
+}
+
+#[rstest]
+fn test_trading_state_observer_prevents_replacement_until_cleared() {
+    let mut risk_engine = get_risk_engine(None, None, None, false);
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let observed_clone = Rc::clone(&observed);
+    let token = risk_engine
+        .set_trading_state_observer(Box::new(move |state| {
+            observed_clone.borrow_mut().push(state);
+        }))
+        .unwrap();
+
+    assert!(
+        risk_engine
+            .set_trading_state_observer(Box::new(|_| {}))
+            .is_err()
+    );
+    assert!(!risk_engine.clear_trading_state_observer(token.wrapping_add(1)));
+
+    risk_engine.set_trading_state(TradingState::Halted);
+    assert_eq!(observed.borrow().as_slice(), &[TradingState::Halted]);
+
+    assert!(risk_engine.clear_trading_state_observer(token));
+    risk_engine.set_trading_state(TradingState::Active);
+    assert_eq!(observed.borrow().as_slice(), &[TradingState::Halted]);
 }
 
 #[rstest]
@@ -19442,4 +19556,41 @@ fn test_trading_status_gap_blocks_list_and_modifications_before_bypass(
             ))
         );
     }
+}
+
+#[rstest]
+#[case(TradingState::Active, TradingState::Halted, TradingState::Halted)]
+#[case(TradingState::Halted, TradingState::Active, TradingState::Halted)]
+#[case(TradingState::Reducing, TradingState::Active, TradingState::Reducing)]
+#[case(TradingState::Active, TradingState::Reducing, TradingState::Reducing)]
+#[case(TradingState::Reducing, TradingState::Halted, TradingState::Halted)]
+#[case(TradingState::Halted, TradingState::Reducing, TradingState::Halted)]
+fn test_dated_checkpoint_keeps_stricter_trading_state_without_republishing(
+    #[case] initial: TradingState,
+    #[case] saved: TradingState,
+    #[case] expected: TradingState,
+) {
+    let build = |initial_trading_state| {
+        let config = RiskEngineConfig {
+            initial_trading_state,
+            ..RiskEngineConfig::default()
+        };
+        get_risk_engine(None, Some(config), None, false)
+    };
+    let checkpoint = build(saved).dated_checkpoint(0).unwrap();
+    let mut engine = build(initial);
+    let handler = msgbus::stubs::get_message_saving_handler::<TradingStateChanged>(None);
+    msgbus::subscribe_any(
+        MessagingSwitchboard::risk_events_topic().into(),
+        handler.clone(),
+        None,
+    );
+
+    engine
+        .restore_dated_checkpoint(Some(&checkpoint), &[])
+        .unwrap();
+
+    msgbus::unsubscribe_any(MessagingSwitchboard::risk_events_topic().into(), &handler);
+    assert_eq!(engine.trading_state(), expected);
+    assert!(msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler).is_empty());
 }
