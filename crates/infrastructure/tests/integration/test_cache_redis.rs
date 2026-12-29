@@ -3299,6 +3299,8 @@ mod serial_tests {
         let mut conn = adapter.database.con.clone();
         let mut keys = Vec::new();
 
+        assert_eq!(adapter.persistence_healthy(), Some(true));
+
         for key in ["general:first", "general:second"] {
             let payload = Bytes::from_static(b"record");
             adapter
@@ -3311,6 +3313,8 @@ mod serial_tests {
                 .unwrap()
                 .unwrap();
 
+            assert_eq!(adapter.persistence_healthy(), Some(true));
+
             for stored in &keys {
                 let actual: Vec<u8> = conn.get(stored).await.unwrap();
                 assert_eq!(actual, payload);
@@ -3318,6 +3322,7 @@ mod serial_tests {
         }
         adapter.close().unwrap();
         assert!(adapter.drain_writes().unwrap().await.is_err());
+        assert_eq!(adapter.persistence_healthy(), Some(false));
         let removed: usize = conn.del(&keys).await.unwrap();
         assert_eq!(removed, 2);
     }
@@ -3364,6 +3369,78 @@ mod serial_tests {
         assert_eq!(stored, "not a list");
         let _: () = conn.del(&key).await.unwrap();
         adapter.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_redis_persistence_health_requires_a_working_write_connection_at_startup() {
+        let _guard = redis_test_mutex().lock().await;
+        // Allow the reader's version check, then reject the writer's check.
+        let checks = AtomicUsize::new(0);
+        let (_admin, config) = redis_proxy(move |line| {
+            if line == b"INFO\r\n" && checks.fetch_add(1, Ordering::SeqCst) != 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(None)
+            }
+        })
+        .await;
+
+        let error = RedisCacheDatabase::new(
+            TraderId::from(format!("HEALTH-{}", UUID4::new())),
+            UUID4::new(),
+            CacheConfig::default(),
+            config,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Failed to start Redis cache writer");
+    }
+
+    #[tokio::test]
+    async fn test_redis_persistence_health_latches_before_shutdown_and_survives_later_writes() {
+        let _guard = redis_test_mutex().lock().await;
+        let trader = TraderId::from(format!("HEALTH-{}", UUID4::new()));
+        let database = RedisCacheDatabase::new(
+            trader,
+            UUID4::new(),
+            CacheConfig::default(),
+            redis_cache_config(),
+        )
+        .await
+        .unwrap();
+        let mut adapter = RedisCacheDatabaseAdapter { database };
+        let mut conn = adapter.database.con.clone();
+        let invalid = format!("{}:orders:broken", adapter.database.trader_key);
+        let valid = format!("{}:general:later", adapter.database.trader_key);
+        let _: () = conn.set(&invalid, "not a list").await.unwrap();
+        assert_eq!(adapter.persistence_healthy(), Some(true));
+
+        adapter
+            .database
+            .insert(
+                "orders:broken".to_string(),
+                Some(vec![Bytes::from_static(b"event")]),
+            )
+            .unwrap();
+        wait_until_async(
+            || async { adapter.persistence_healthy() == Some(false) },
+            Duration::from_secs(3),
+        )
+        .await;
+
+        adapter
+            .database
+            .insert(
+                "general:later".to_string(),
+                Some(vec![Bytes::from_static(b"later")]),
+            )
+            .unwrap();
+        assert!(adapter.drain_writes().unwrap().await.is_err());
+        let stored: String = conn.get(&valid).await.unwrap();
+        assert_eq!(stored, "later");
+        assert_eq!(adapter.persistence_healthy(), Some(false));
+        adapter.close().unwrap();
+        let _: () = conn.del(&[invalid, valid]).await.unwrap();
     }
 
     #[tokio::test]

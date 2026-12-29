@@ -187,10 +187,18 @@ durable storage. Restored state can therefore differ from the running cache.
 Set `require_healthy_persistence=True` on `LiveRiskEngineConfig` or `RiskEngineConfig` to
 restrict new exposure when the backing writer fails. The default is disabled.
 `cache.persistence_healthy()` returns `None` if no reporting backing is installed.
-PostgreSQL reports `False` after a detected worker write failure, an uncertain
-financial commit, or closure of the writer queue. A successful later write does
-not clear the failure. Restart with a fresh connection and reconcile broker
-state, the execution journal and the cache before resuming.
+PostgreSQL and Redis report `False` after a detected background write failure
+or closure of the writer queue. PostgreSQL also reports uncertain financial
+commits. Redis establishes both read and write connections before startup
+succeeds. The first queued write failure remains visible even if a later
+write succeeds. Restart with a fresh connection and reconcile broker state,
+the execution journal and the cache before resuming.
+
+During graceful shutdown, LiveNode waits up to five seconds for PostgreSQL
+or Redis to acknowledge queued writes after the final callbacks. Check the
+result of the owning run or stop call before restarting. A failed write,
+lost acknowledgement or timeout makes shutdown fail. Redis crash recovery
+also depends on the server's persistence settings.
 
 With the option enabled, a failed or unavailable writer blocks submissions,
 lists and modifications at RiskEngine admission, including in bypass mode.

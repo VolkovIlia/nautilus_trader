@@ -85,7 +85,7 @@ class GeneralDataActor(DataActor):
         On start.
         """
         cls = type(self)
-
+        assert self.cache.persistence_healthy() is True
         if cls.write_on_start:
             self.cache.add(cls.key, cls.token)
         else:

@@ -346,6 +346,7 @@ pub struct RedisCacheDatabase {
     tx: tokio::sync::mpsc::UnboundedSender<DatabaseCommand>,
     handle: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
     shutdown_progress: Arc<OnceLock<Mutex<Instant>>>,
+    first_write_failure: Arc<OnceLock<String>>,
 }
 
 impl Debug for RedisCacheDatabase {
@@ -382,18 +383,23 @@ impl RedisCacheDatabase {
         let bulk_read_batch_size = config.bulk_read_batch_size;
         let timestamps_as_iso8601 = config.timestamps_as_iso8601;
         let shutdown_progress = Arc::new(OnceLock::new());
-        let shutdown_progress_writer = Arc::clone(&shutdown_progress);
+        let first_write_failure = Arc::new(OnceLock::new());
 
-        let handle = get_runtime().spawn(async move {
-            process_commands(
-                rx,
-                trader_key_clone,
-                config,
-                database,
-                shutdown_progress_writer,
-            )
+        // The reader can connect even when the server refuses another connection.
+        // Establish the writer on its owning runtime before reporting it healthy.
+        let write_con = get_runtime()
+            .spawn(async move { create_redis_connection(CACHE_WRITE, &database).await })
             .await
-        });
+            .context("Redis cache writer startup task failed")?
+            .context("Failed to start Redis cache writer")?;
+        let writer = CacheWriter {
+            con: write_con,
+            shutdown_progress: Arc::clone(&shutdown_progress),
+            shutdown_error: None,
+            first_write_failure: Arc::clone(&first_write_failure),
+        };
+
+        let handle = get_runtime().spawn(process_commands(rx, trader_key_clone, config, writer));
 
         Ok(Self {
             con,
@@ -405,6 +411,7 @@ impl RedisCacheDatabase {
             tx,
             handle: Some(handle),
             shutdown_progress,
+            first_write_failure,
         })
     }
 
@@ -883,22 +890,9 @@ async fn process_commands(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<DatabaseCommand>,
     trader_key: String,
     config: CacheConfig,
-    database: RedisCacheConfig,
-    shutdown_progress: Arc<OnceLock<Mutex<Instant>>>,
+    mut writer: CacheWriter,
 ) -> anyhow::Result<()> {
     log_task_started(CACHE_PROCESS);
-
-    let con = create_redis_connection(CACHE_WRITE, &database)
-        .await
-        .inspect_err(|e| log::error!("Error in task '{CACHE_PROCESS}': {e}"))
-        .context("Failed to start Redis cache writer")?;
-
-    let mut writer = CacheWriter {
-        con,
-        shutdown_progress,
-        shutdown_error: None,
-        first_write_failure: None,
-    };
 
     // Buffering
     let mut buffer: VecDeque<DatabaseCommand> = VecDeque::new();
@@ -956,7 +950,7 @@ struct CacheWriter {
     con: ConnectionManager,
     shutdown_progress: Arc<OnceLock<Mutex<Instant>>>,
     shutdown_error: Option<anyhow::Error>,
-    first_write_failure: Option<String>,
+    first_write_failure: Arc<OnceLock<String>>,
 }
 
 impl CacheWriter {
@@ -1005,10 +999,8 @@ impl CacheWriter {
     }
 
     fn record_error(&mut self, e: anyhow::Error) {
+        self.first_write_failure.get_or_init(|| format!("{e:#}"));
         log::error!("{e:#}");
-
-        self.first_write_failure
-            .get_or_insert_with(|| format!("{e:#}"));
 
         if self.shutdown_progress.get().is_some() {
             self.shutdown_error.get_or_insert(e);
@@ -1077,7 +1069,7 @@ async fn handle_command(
             if !buffer.is_empty() {
                 drain_buffer(writer, trader_key, config, buffer).await;
             }
-            let result = match &writer.first_write_failure {
+            let result = match writer.first_write_failure.get() {
                 Some(error) => Err(anyhow::anyhow!(
                     "Redis cache writer reported a failure: {error}"
                 )),
@@ -2094,6 +2086,10 @@ impl CacheDatabaseFactory for RedisCacheConfig {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
+    fn persistence_healthy(&self) -> Option<bool> {
+        Some(!self.database.tx.is_closed() && self.database.first_write_failure.get().is_none())
+    }
+
     fn drain_writes(&self) -> Option<CacheWriteBarrier> {
         let (reply, mut drained) = tokio::sync::mpsc::unbounded_channel();
         let queued = self.database.tx.send(DatabaseCommand {

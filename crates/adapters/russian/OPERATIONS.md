@@ -268,3 +268,21 @@ insert reproduced stale balances in eight cases. With the writer
 acknowledgement, all 13 passed in each configuration. These checks cover
 graceful shutdown. A process kill and a live broker reconnect with working
 orders still require separate evidence.
+
+### Live market data on 2026-12-29
+
+Two production data runs used a Python strategy on LiveNode with trading
+halted and no execution client. The strategy subscribed to status, depth,
+quotes and trades for SBER, SBMX, OFZ 26238, SRH7, CNYRUB_TOM, GLDRUB_TOM
+and SR280CM7. Each run received status, depth and quotes for all seven.
+Neither run observed a trade on the option.
+
+| Stop timer | Depth callbacks | Quotes | Trades | Book time regressions detected upstream |
+| ---------- | --------------- | ------ | ------ | --------------------------------------- |
+| 48 seconds | 828             | 834    | 379    | 2                                       |
+| 90 seconds | 1,541           | 1,521  | 470    | 6                                       |
+
+The affected depth or quote streams advanced again after all eight
+regressions. The second run checked nondecreasing event times per instrument
+and stream at the strategy and found 470 distinct instrument and trade ID
+pairs. These observations cannot establish that every exchange event arrived.
