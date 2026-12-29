@@ -108,6 +108,7 @@ recovery.
 | Unreadable, misplaced or quarantined run       | Preserve the complete directory and logs. Check permissions, storage health and the instance ID. Keep trading stopped until the history can be verified. |
 | Recovery parent changed                        | Ensure a single writer, reconstruct the node from the same directory with state loading enabled and verify the selected parent.                          |
 | Journal writer halted or broker call timed out | Treat the broker outcome as unknown. Query orders and fills by retained identifiers before deciding whether any further action is needed.                |
+| Failed to restore open order reservations      | Check the instrument and account for each open order. Restore missing records and verify locked and free balances before enabling submissions.           |
 | Cash, position or commission mismatch          | Compare dated terms, broker reports and journal events at the same cutoff. Retain the discrepancy for investigation and keep submissions disabled.       |
 
 ## Roll back
@@ -286,3 +287,22 @@ The affected depth or quote streams advanced again after all eight
 regressions. The second run checked nondecreasing event times per instrument
 and stream at the strategy and found 470 distinct instrument and trade ID
 pairs. These observations cannot establish that every exchange event arrived.
+
+### Restoring local reservations on 2026-12-29
+
+A Python strategy used T-Bank sandbox quotes and the native local sandbox
+execution client. Each run placed a limit buy for 10 SBER shares below the
+bid. The process was killed after the database recorded a checkpoint with
+the accepted order and its nonzero RUB reservation. The database stayed up.
+
+| Cache      | Startup reconciliation | Locked after restart | Locked after cancel and restart |
+| ---------- | ---------------------- | -------------------: | ------------------------------: |
+| Redis      | Off                    |         2,654.50 RUB |                        0.00 RUB |
+| PostgreSQL | Off                    |         2,654.50 RUB |                        0.00 RUB |
+| Redis      | On                     |         2,654.60 RUB |                        0.00 RUB |
+| PostgreSQL | On                     |         2,654.70 RUB |                        0.00 RUB |
+
+Each first restart matched the original order identifiers, event IDs, price,
+quantity and total, free and locked balances. After cancellation the next
+process found one canceled order with five distinct events and the entire
+100,000 RUB available. Broker-side order recovery remains unverified.

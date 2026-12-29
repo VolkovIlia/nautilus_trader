@@ -3550,6 +3550,24 @@ impl Portfolio {
         true
     }
 
+    /// Rebuilds local reservations and position state after loading the execution cache.
+    ///
+    /// Position valuations may still need fresh prices. Open order reservations must be
+    /// available before a strategy can rely on the free balance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if order reservations are incomplete or a cache update fails.
+    pub fn restore_from_cache(&mut self) -> anyhow::Result<()> {
+        self.try_initialize_orders()?;
+        anyhow::ensure!(
+            self.is_initialized(),
+            "Failed to restore open order reservations"
+        );
+        self.try_initialize_positions()?;
+        self.initialize_wallet_orders()
+    }
+
     /// Initializes account margin based on existing open orders.
     ///
     /// Cash and margin accounts with `calculate_account_state` disabled retain reported balances
@@ -3559,6 +3577,11 @@ impl Portfolio {
     ///
     /// Panics if updating the cache with a mutated account fails.
     pub fn initialize_orders(&mut self) {
+        self.try_initialize_orders()
+            .expect("Failed to update cached account");
+    }
+
+    fn try_initialize_orders(&self) -> anyhow::Result<()> {
         let mut initialized = true;
         let orders_and_instruments = {
             let cache = self.cache.borrow();
@@ -3642,10 +3665,7 @@ impl Portfolio {
 
                 match result {
                     Some((updated_account, _)) => {
-                        self.cache
-                            .borrow_mut()
-                            .update_account(&updated_account)
-                            .unwrap();
+                        self.cache.borrow_mut().update_account(&updated_account)?;
                     }
                     None => {
                         self.inner
@@ -3671,6 +3691,7 @@ impl Portfolio {
         );
 
         self.inner.borrow_mut().initialized = initialized;
+        Ok(())
     }
 
     /// Rebuilds Wallet account reservations from locally active orders.
@@ -3774,6 +3795,11 @@ impl Portfolio {
     ///
     /// Panics if calculation of PnL or updating the cache with a mutated account fails.
     pub fn initialize_positions(&mut self) {
+        self.try_initialize_positions()
+            .expect("Failed to update cached account");
+    }
+
+    fn try_initialize_positions(&self) -> anyhow::Result<()> {
         {
             let cache = self.cache.borrow();
             let mut state = self.inner.borrow_mut();
@@ -3863,7 +3889,7 @@ impl Portfolio {
                 instrument
             };
 
-            initialized &= self.initialize_position_margins(&instrument, &positions_open);
+            initialized &= self.initialize_position_margins(&instrument, &positions_open)?;
         }
 
         let open_count = all_positions_open.len();
@@ -3889,13 +3915,14 @@ impl Portfolio {
                 );
             }
         }
+        Ok(())
     }
 
     fn initialize_position_margins(
         &self,
         instrument: &InstrumentAny,
         positions_open: &[Position],
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         let mut initialized = true;
         let mut by_account: IndexMap<AccountId, Vec<&Position>> = IndexMap::new();
         for position in positions_open {
@@ -3939,14 +3966,13 @@ impl Portfolio {
                 Some((updated_account, _)) => {
                     self.cache
                         .borrow_mut()
-                        .update_account(&AccountAny::Margin(updated_account))
-                        .unwrap();
+                        .update_account(&AccountAny::Margin(updated_account))?;
                 }
                 None => initialized = false,
             }
         }
 
-        initialized
+        Ok(initialized)
     }
 
     fn orders_initialized(&self) -> bool {

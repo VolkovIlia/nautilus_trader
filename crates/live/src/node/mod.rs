@@ -912,10 +912,7 @@ impl LiveNode {
                 "startup reconciliation is required for retained execution facts",
             );
             log::info!("Startup reconciliation disabled");
-            self.kernel
-                .portfolio
-                .borrow_mut()
-                .initialize_wallet_orders()?;
+            self.initialize_startup_portfolio()?;
             return Self::check_startup_callbacks();
         }
 
@@ -1255,12 +1252,7 @@ impl LiveNode {
             );
         }
 
-        self.kernel.portfolio.borrow_mut().initialize_orders();
-        self.kernel.portfolio.borrow_mut().initialize_positions();
-        self.kernel
-            .portfolio
-            .borrow_mut()
-            .initialize_wallet_orders()?;
+        self.initialize_startup_portfolio()?;
 
         let elapsed_secs = start.elapsed().as_secs_f64();
         log_info!(
@@ -1270,6 +1262,28 @@ impl LiveNode {
         );
 
         Self::check_startup_callbacks()
+    }
+
+    fn initialize_startup_portfolio(&self) -> anyhow::Result<()> {
+        let restored = self.config.exec_engine.load_cache
+            && self.kernel.cache().borrow().has_backing()
+            && !self
+                .config
+                .cache
+                .as_ref()
+                .is_some_and(|config| config.flush_on_start);
+        let mut portfolio = self.kernel.portfolio.borrow_mut();
+
+        if restored {
+            return portfolio.restore_from_cache();
+        }
+
+        if self.config.exec_engine.reconciliation {
+            portfolio.initialize_orders();
+            portfolio.initialize_positions();
+        }
+
+        portfolio.initialize_wallet_orders()
     }
 
     // A callback failure latched during startup must stop startup before the trader starts
@@ -1699,6 +1713,7 @@ impl LiveNode {
         let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
         Self::drain_receivers(
             &mut receivers,
+            DrainMode::All,
             self.pending.exec_evts.drain(..),
             |event| {
                 self.exec_manager
@@ -2758,20 +2773,32 @@ impl LiveNode {
         let result = self.stop_during_startup(reason, startup).await;
 
         if integrated {
-            self.drain_aborted_startup();
+            // Preserve incoming reports and request failures, but do not run queued
+            // commands or timers against a partially disconnected engine.
+            let mode = if result.is_err() {
+                DrainMode::EventsOnly
+            } else {
+                DrainMode::All
+            };
+            self.drain_aborted_startup(mode);
         }
 
         self.complete_stop(result).await
     }
 
-    fn drain_aborted_startup(&mut self) {
+    fn drain_aborted_startup(&mut self, mode: DrainMode) {
         self.pending.system_events.clear();
         self.pending.system_commands.clear();
         let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
-        Self::drain_channels(&mut receivers, self.pending.exec_evts.drain(..), |event| {
-            self.exec_manager
-                .dispatch_exec_event(event, &self.kernel.exec_engine);
-        });
+        Self::drain_channels(
+            &mut receivers,
+            mode,
+            self.pending.exec_evts.drain(..),
+            |event| {
+                self.exec_manager
+                    .dispatch_exec_event(event, &self.kernel.exec_engine);
+            },
+        );
     }
 
     async fn abort_started_trader(&mut self, reason: &str, integrated: bool) -> anyhow::Result<()> {
@@ -3072,24 +3099,32 @@ impl LiveNode {
         receivers: &mut RunnerReceivers<'_>,
         dispatch: impl FnMut(ExecutionEvent),
     ) -> Result<(), actor::CallbackDispatchError> {
-        Self::drain_receivers(receivers, std::iter::empty(), dispatch, || {
-            while drain_callback_batch()? {}
-            Ok(())
-        })
+        Self::drain_receivers(
+            receivers,
+            DrainMode::All,
+            std::iter::empty(),
+            dispatch,
+            || {
+                while drain_callback_batch()? {}
+                Ok(())
+            },
+        )
     }
 
     fn drain_channels(
         receivers: &mut RunnerReceivers<'_>,
+        mode: DrainMode,
         deferred: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
         dispatch: impl FnMut(ExecutionEvent),
     ) {
-        let Ok(()) = Self::drain_receivers(receivers, deferred, dispatch, || {
+        let Ok(()) = Self::drain_receivers(receivers, mode, deferred, dispatch, || {
             Ok::<_, std::convert::Infallible>(())
         });
     }
 
     fn drain_receivers<E>(
         receivers: &mut RunnerReceivers<'_>,
+        mode: DrainMode,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
         mut dispatch: impl FnMut(ExecutionEvent),
         mut settle: impl FnMut() -> Result<(), E>,
@@ -3119,7 +3154,9 @@ impl LiveNode {
         };
 
         while let Ok(handler) = receivers.time_evt.try_recv() {
-            let _ = AsyncRunner::handle_time_event(handler);
+            if mode == DrainMode::All {
+                let _ = AsyncRunner::handle_time_event(handler);
+            }
             after_message()?;
         }
 
@@ -3137,7 +3174,9 @@ impl LiveNode {
         }
 
         while let Ok(cmd) = receivers.data_cmd.try_recv() {
-            AsyncRunner::handle_data_command(cmd);
+            if mode == DrainMode::All {
+                AsyncRunner::handle_data_command(cmd);
+            }
             after_message()?;
         }
 
@@ -3148,7 +3187,9 @@ impl LiveNode {
         }
 
         while let Ok(cmd) = receivers.exec_cmd.try_recv() {
-            AsyncRunner::handle_trading_command(cmd);
+            if mode == DrainMode::All {
+                AsyncRunner::handle_trading_command(cmd);
+            }
             after_message()?;
         }
 
@@ -3822,6 +3863,12 @@ impl Drop for RunStartupGuard<'_> {
 struct StartupIngress {
     receiver: Option<tokio::sync::mpsc::Receiver<BusMessage>>,
     pending: VecDeque<BusMessage>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainMode {
+    All,
+    EventsOnly,
 }
 
 struct RunnerReceivers<'a> {
@@ -7546,6 +7593,7 @@ mod tests {
 
             LiveNode::drain_channels(
                 &mut receivers,
+                DrainMode::All,
                 std::iter::empty(),
                 AsyncRunner::handle_exec_event,
             );
@@ -8471,6 +8519,31 @@ mod tests {
         node.dispose();
     }
 
+    #[tokio::test]
+    async fn test_startup_disconnect_failure_does_not_dispatch_queued_trading_commands() {
+        let mut node = LiveNode::build("StartupCommands".to_string(), None).unwrap();
+        node.config.timeout_disconnection = Duration::MAX;
+        node.handle.set_starting();
+        node.kernel.start_async().await;
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let received = commands.clone();
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_execute(),
+            TypedIntoHandler::from(move |command: TradingCommand| {
+                received.borrow_mut().push(command);
+            }),
+        );
+        nautilus_common::runner::get_trading_cmd_sender().execute(stub_trading_command_message());
+
+        let error = node
+            .abort_live_startup("Startup abort", Ok(()), true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timeout_disconnection"));
+        assert!(commands.borrow().is_empty());
+        node.dispose();
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_integrated_startup_drains_request_failure_when_disconnect_fails(
@@ -8592,6 +8665,95 @@ mod tests {
             node.stop().await.unwrap();
         }
 
+        node.dispose();
+    }
+
+    #[rstest]
+    #[case::calculated(true, true, "1000 USDT")]
+    #[case::reported(false, true, "123 USDT")]
+    #[case::missing_instrument(true, false, "0 USDT")]
+    #[tokio::test]
+    async fn test_startup_restores_order_reservations(
+        #[case] calculated: bool,
+        #[case] has_instrument: bool,
+        #[case] expected_locked: &str,
+        #[values(false, true)] reconciliation: bool,
+    ) {
+        use nautilus_model::accounts::CashAccount;
+        use nautilus_testkit::cache::TestCacheDatabaseControl;
+
+        let mut node = LiveNode::build("LocalReservations".to_string(), None).unwrap();
+        node.config.exec_engine.reconciliation = reconciliation;
+        node.config.exec_engine.load_cache = true;
+        let (database, _control) = TestCacheDatabaseControl::create();
+        node.set_cache_database(Box::new(database)).unwrap();
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let account_id = AccountId::from("BINANCE-001");
+        let currency = instrument.quote_currency();
+        let total = Money::from("100000 USDT");
+        let locked = if calculated {
+            Money::zero(currency)
+        } else {
+            Money::from("123 USDT")
+        };
+        let state = AccountState::new(
+            account_id,
+            AccountType::Cash,
+            vec![AccountBalance::new(total, locked, total - locked)],
+            vec![],
+            false,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+            None,
+        );
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("10000.00"))
+            .quantity(Quantity::from("0.100000"))
+            .build();
+        {
+            let mut cache = node.kernel.cache.borrow_mut();
+            if has_instrument {
+                cache.add_instrument(instrument).unwrap();
+            }
+            cache
+                .add_account(AccountAny::Cash(CashAccount::new(state, calculated, false)))
+                .unwrap();
+            cache
+                .add_order(order.clone(), None, Some(ClientId::from("SANDBOX")), false)
+                .unwrap();
+            cache
+                .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+                .unwrap();
+            cache
+                .update_order(&TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    VenueOrderId::from("V-RESTORE"),
+                ))
+                .unwrap();
+        }
+
+        let result = node.perform_startup_reconciliation().await;
+        if has_instrument {
+            result.unwrap();
+            let cache = node.kernel.cache.borrow();
+            let account = cache.account(&account_id).unwrap();
+            let expected = Money::from(expected_locked);
+            assert_eq!(
+                account.balances()[&currency],
+                AccountBalance::new(total, expected, total - expected)
+            );
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("order reservations")
+            );
+        }
         node.dispose();
     }
 

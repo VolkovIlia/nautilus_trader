@@ -440,6 +440,10 @@ Direct connections and the factory use the same native configuration path.
   before connecting clients or reconciling execution state. The node stops startup if recovery
   returns a read or replay error. If the underlying error identifies an unreadable record, repair
   the record before restarting.
+- After loading the cache, LiveNode rebuilds local order reservations and position state before
+  starting strategies, even when venue reconciliation is disabled. Cash and margin accounts
+  configured to use broker balances keep their reported amounts. If the portfolio cannot rebuild
+  open order reservations, startup stops. Position valuations may still need fresh prices.
 - `CacheConfig.flush_on_start = true` clears the backing instead. Redis clears the selected
   database. Stop any other writers to that database before running the flush. Postgres clears
   only the node's trader rows. The node stops startup if the flush fails.
