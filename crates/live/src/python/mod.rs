@@ -105,6 +105,7 @@ pub fn live(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<node::PyLiveNodeHandle>()?;
     m.add_class::<node::PyLiveNodeBuilder>()?;
     m.add_class::<node::NodeState>()?;
+    m.add_class::<config::PyEventStoreConfig>()?;
     m.add_class::<crate::config::LiveNodeConfig>()?;
     m.add_class::<crate::config::LiveDataEngineConfig>()?;
     m.add_class::<crate::config::LiveRiskEngineConfig>()?;

@@ -572,6 +572,13 @@ impl LiveNodeBuilder {
         self.config.validate_runtime_support()?;
         self.validate_execution_requirements()?;
 
+        if let Some(store) = &self.config.event_store {
+            anyhow::ensure!(
+                store.replay_from_run_id.is_none() || self.config.load_state,
+                "Event-store replay requires load_state=true"
+            );
+        }
+
         if self.config.event_store.is_some() && self.event_store_factory.is_none() {
             anyhow::bail!(
                 "LiveNodeConfig.event_store is set but no factory was registered; \

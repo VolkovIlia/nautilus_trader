@@ -34,6 +34,7 @@ from nautilus_trader.data import DataEngineConfig
 from nautilus_trader.execution import ExecutionEngineConfig
 from nautilus_trader.execution import OrderEmulatorConfig
 from nautilus_trader.live import DataClientConfig
+from nautilus_trader.live import EventStoreConfig
 from nautilus_trader.live import ExecutionClientConfig
 from nautilus_trader.live import InstrumentProviderConfig
 from nautilus_trader.live import LiveDataEngineConfig
@@ -67,6 +68,7 @@ __all__ = [
     "DataCatalogConfig",
     "DataClientConfig",
     "DataEngineConfig",
+    "EventStoreConfig",
     "ExecutionAlgorithmConfig",
     "ExecutionClientConfig",
     "ExecutionEngineConfig",

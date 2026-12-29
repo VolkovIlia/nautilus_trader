@@ -42,6 +42,7 @@ extension-module = [
   "streaming",
 ]
 python = [
+  "dep:nautilus-event-store",
   "streaming",
   "node",
   "nautilus-common/python",
@@ -60,6 +61,7 @@ python = [
 defi = [
   "nautilus-common/defi",
   "nautilus-data?/defi",
+  "nautilus-event-store?/defi",
   "nautilus-persistence?/defi",
 ]
 simulation = [
@@ -82,6 +84,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core = { workspace = true }
+nautilus-event-store = { workspace = true, features = ["live"], optional = true }
 nautilus-execution = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true }

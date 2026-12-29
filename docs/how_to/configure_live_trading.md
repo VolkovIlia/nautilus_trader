@@ -93,6 +93,42 @@ exposure for client order IDs only: order list IDs and position IDs keep the tag
 unique tags remain required.
 :::
 
+### Record and recover a Python live node
+
+Set a stable instance ID and give each node its own journal directory. Keep both
+values unchanged across restarts. The following example configures a sandbox node.
+
+```python
+from nautilus_trader.common import Environment
+from nautilus_trader.core import UUID4
+from nautilus_trader.live import EventStoreConfig, LiveNodeConfig
+
+config = LiveNodeConfig(
+    environment=Environment.SANDBOX,
+    instance_id=UUID4.from_str("7990f46c-78af-4e49-935b-8570bd9e75a0"),
+    event_store=EventStoreConfig("state/sandbox"),
+)
+```
+
+Both `LiveNode.build` and `LiveNodeBuilder.from_config` install the native event store.
+With this configuration, `load_state` defaults to true. A normal restart restores
+the selected crashed predecessor before connecting clients. Check
+`node.event_store_parent_run_id` after construction. A clean shutdown seals
+the current run and ends automatic recovery for that chain.
+
+For offline inspection, pass the sealed run's filename stem as
+`replay_from_run_id` to `EventStoreConfig`. Use the same instance ID and directory.
+The kernel opens a child journal and skips live connections, reconciliation and
+strategy startup. After the run returns, check `node.is_event_store_replay` before
+reading the cache. An unsuccessful replay can leave the node stopped. The child
+ID is available as `node.event_store_run_id` while the journal is open. Dispose the
+node when inspection finishes.
+
+Keep the cache backing and referenced snapshot blobs alongside the run files.
+Journal writes are asynchronous. Reconcile outstanding orders and fills with
+the broker after a crash, including requests that might have reached the venue
+before the last durable write.
+
 ### Cache database configuration
 
 Rust-native live systems keep cache behavior in `CacheConfig` and Redis connection settings in

@@ -499,6 +499,10 @@ impl LiveNode {
 
         self.handle.set_shutting_down();
 
+        if self.kernel.is_event_store_replay() {
+            return self.finish_replay_stop().await;
+        }
+
         #[cfg(feature = "plugin")]
         let controller_stop_result = self.plugins.stop_controllers();
         #[cfg(not(feature = "plugin"))]
@@ -2614,6 +2618,15 @@ impl LiveNode {
             .await
     }
 
+    // Offline replay never starts the trader, connects clients or runs report
+    // tasks. Seal its journal without dispatching pending live messages.
+    async fn finish_replay_stop(&mut self) -> anyhow::Result<()> {
+        self.close_external_ingress();
+        let result = self.kernel.finalize_stop().await;
+        self.handle.set_stopped();
+        result
+    }
+
     async fn abort_startup(
         &mut self,
         reason: &str,
@@ -2622,7 +2635,13 @@ impl LiveNode {
         log::info!("{reason}, aborting startup");
         self.handle.set_shutting_down();
 
-        match (startup, self.finalize_stop(Vec::new()).await) {
+        let finalized = if self.kernel.is_event_store_replay_configured() {
+            self.finish_replay_stop().await
+        } else {
+            self.finalize_stop(Vec::new()).await
+        };
+
+        match (startup, finalized) {
             (Ok(()), result) => result,
             (Err(e), Ok(())) => Err(e),
             (Err(e), Err(finalize_err)) => {

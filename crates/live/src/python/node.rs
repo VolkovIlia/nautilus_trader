@@ -901,6 +901,34 @@ impl PyLiveNode {
         self.handle.is_running()
     }
 
+    /// The open journal run, or None before opening and after sealing.
+    #[getter]
+    fn event_store_run_id(&self) -> PyResult<Option<String>> {
+        Ok(self
+            .node()?
+            .kernel()
+            .event_store()
+            .and_then(|store| store.run_id())
+            .map(str::to_owned))
+    }
+
+    /// The configured replay source or the predecessor selected at boot.
+    #[getter]
+    fn event_store_parent_run_id(&self) -> PyResult<Option<String>> {
+        Ok(self
+            .node()?
+            .kernel()
+            .event_store()
+            .and_then(|store| store.parent_run_id())
+            .map(str::to_owned))
+    }
+
+    /// Whether the kernel successfully loaded the requested offline replay.
+    #[getter]
+    fn is_event_store_replay(&self) -> PyResult<bool> {
+        Ok(self.node()?.kernel().is_event_store_replay())
+    }
+
     /// Returns the cache shared with the kernel and registered components.
     #[getter]
     #[pyo3(name = "cache")]
@@ -2188,12 +2216,25 @@ impl PyLiveNodeBuilder {
             .transpose()?
             .unwrap_or_default();
 
+        let event_store = native_config.event_store.clone();
+        let mut native_builder = LiveNodeBuilder::from_config(native_config)
+            .map_err(to_pyruntime_err)?
+            .with_name(name);
+
+        if let Some(store) = event_store {
+            native_builder = native_builder.with_event_store(move |instance_id, clock| {
+                Ok(Box::new(nautilus_event_store::EventStoreLifecycle::boot(
+                    Some(store),
+                    instance_id,
+                    clock,
+                )?))
+            });
+        }
+
         let builder = Self {
             clients: PythonClients::default(),
             state: Rc::new(Cell::new(PyLiveNodeBuilderState::Ready(Box::new(
-                LiveNodeBuilder::from_config(native_config)
-                    .map_err(to_pyruntime_err)?
-                    .with_name(name),
+                native_builder,
             )))),
         };
 

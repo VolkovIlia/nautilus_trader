@@ -149,6 +149,13 @@ async fn test_event_store_replay_startup(
     assert!(node.kernel().is_event_store_replay_configured());
     assert_eq!(node.kernel().is_event_store_replay(), !fail_restore);
     assert_eq!(sender.is_closed(), integrated);
+
+    if !fail_restore {
+        node.stop().await.unwrap();
+        assert_eq!(handle.state(), NodeState::Stopped);
+        assert!(node.kernel().ts_shutdown().is_some());
+        assert!(!node.kernel().trader.borrow().is_running());
+    }
 }
 
 #[rstest]

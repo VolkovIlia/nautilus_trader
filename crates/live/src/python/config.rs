@@ -33,6 +33,7 @@ use nautilus_model::{
 };
 use nautilus_persistence::config::{DataCatalogConfig, StreamingConfig};
 use nautilus_portfolio::config::PortfolioConfig;
+use nautilus_system::event_store::EventStoreConfig;
 use nautilus_trading::ImportableControllerConfig;
 use pyo3::{
     Bound, IntoPyObject, Py, PyAny, PyResult, Python, pymethods,
@@ -1165,6 +1166,58 @@ impl QueueMonitorConfig {
     }
 }
 
+/// Native journal for a live node with a stable instance ID.
+///
+/// Without a replay ID, record a new run and recover a crashed predecessor if present.
+/// A replay ID selects a sealed run for offline cache reconstruction without trading.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyo3::pyclass(
+    name = "EventStoreConfig",
+    module = "nautilus_trader.live",
+    frozen,
+    from_py_object
+)]
+pub struct PyEventStoreConfig(EventStoreConfig);
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyEventStoreConfig {
+    #[new]
+    #[pyo3(signature = (base_dir, *, replay_from_run_id=None))]
+    fn py_new(base_dir: String, replay_from_run_id: Option<String>) -> PyResult<Self> {
+        if base_dir.trim().is_empty() || base_dir.contains('\0') {
+            return Err(to_pyvalue_err(
+                "base_dir must be a non-empty directory path",
+            ));
+        }
+
+        if let Some(id) = &replay_from_run_id
+            && (id.trim().is_empty()
+                || matches!(id.as_str(), "." | "..")
+                || id.contains(['/', '\\', ':', '\0']))
+        {
+            return Err(to_pyvalue_err("replay_from_run_id must be a single run ID"));
+        }
+
+        Ok(Self(EventStoreConfig {
+            base_dir: base_dir.into(),
+            replay_from_run_id,
+            ..EventStoreConfig::default()
+        }))
+    }
+
+    #[getter]
+    fn base_dir(&self) -> String {
+        self.0.base_dir.to_string_lossy().into_owned()
+    }
+
+    #[getter]
+    fn replay_from_run_id(&self) -> Option<String> {
+        self.0.replay_from_run_id.clone()
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl LiveNodeConfig {
@@ -1174,7 +1227,7 @@ impl LiveNodeConfig {
     /// 64-bit nanosecond count and in the platform's monotonic timer range.
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (environment=None, trader_id=None, load_state=None, save_state=None, shutdown_on_error=None, logging=None, instance_id=None, timeout_connection_secs=None, timeout_reconciliation_secs=None, timeout_portfolio_secs=None, timeout_disconnection_secs=None, delay_post_stop_secs=None, cache=None, msgbus=None, portfolio=None, queue_monitor=None, loop_debug=None, data_engine=None, risk_engine=None, exec_engine=None, controller=None, plugins=None, streaming=None, catalogs=None, *, data_clients=None, exec_clients=None, emulator=None))]
+    #[pyo3(signature = (environment=None, trader_id=None, load_state=None, save_state=None, shutdown_on_error=None, logging=None, instance_id=None, timeout_connection_secs=None, timeout_reconciliation_secs=None, timeout_portfolio_secs=None, timeout_disconnection_secs=None, delay_post_stop_secs=None, cache=None, msgbus=None, portfolio=None, queue_monitor=None, loop_debug=None, data_engine=None, risk_engine=None, exec_engine=None, controller=None, plugins=None, streaming=None, catalogs=None, *, data_clients=None, exec_clients=None, emulator=None, event_store=None))]
     fn py_new(
         environment: Option<Environment>,
         trader_id: Option<TraderId>,
@@ -1203,9 +1256,24 @@ impl LiveNodeConfig {
         data_clients: Option<Bound<'_, PyDict>>,
         exec_clients: Option<Bound<'_, PyDict>>,
         emulator: Option<OrderEmulatorConfig>,
+        event_store: Option<PyEventStoreConfig>,
     ) -> PyResult<Self> {
+        if event_store.is_some() && instance_id.is_none() {
+            return Err(to_pyvalue_err("event_store requires a stable instance_id"));
+        }
         let _ = (data_clients, exec_clients);
         let default = Self::default();
+        let load_state = load_state.unwrap_or(event_store.is_some() || default.load_state);
+
+        if !load_state
+            && event_store
+                .as_ref()
+                .is_some_and(|store| store.0.replay_from_run_id.is_some())
+        {
+            return Err(to_pyvalue_err(
+                "event-store replay requires load_state=True",
+            ));
+        }
 
         let to_duration = |value: f64, name: &str| -> PyResult<Duration> {
             duration_from_secs_f64(name, value).map_err(config_error_to_pyvalue_err)
@@ -1214,7 +1282,7 @@ impl LiveNodeConfig {
         Ok(Self {
             environment: environment.unwrap_or(default.environment),
             trader_id: trader_id.unwrap_or(default.trader_id),
-            load_state: load_state.unwrap_or(default.load_state),
+            load_state,
             save_state: save_state.unwrap_or(default.save_state),
             shutdown_on_error: shutdown_on_error.unwrap_or(default.shutdown_on_error),
             logging: logging.unwrap_or(default.logging),
@@ -1246,7 +1314,7 @@ impl LiveNodeConfig {
             streaming,
             catalogs: catalogs.unwrap_or_default(),
             queue_monitor,
-            event_store: None,
+            event_store: event_store.map(|config| config.0),
             loop_debug: loop_debug.unwrap_or(false),
             data_engine: data_engine.unwrap_or_default(),
             risk_engine: risk_engine.unwrap_or_default(),
@@ -1386,6 +1454,11 @@ impl LiveNodeConfig {
     #[pyo3(name = "logging")]
     fn py_logging(&self) -> LoggerConfig {
         self.logging.clone()
+    }
+
+    #[getter]
+    fn event_store(&self) -> Option<PyEventStoreConfig> {
+        self.event_store.clone().map(PyEventStoreConfig)
     }
 
     #[getter]
