@@ -3285,6 +3285,88 @@ mod serial_tests {
     }
 
     #[tokio::test]
+    async fn test_drain_writes_commits_redis_buffer_without_closing_or_deleting_data() {
+        let _guard = redis_test_mutex().lock().await;
+        let trader = TraderId::from(format!("DRAIN-{}", UUID4::new()));
+        let config = CacheConfig {
+            buffer_interval_ms: Some(60_000),
+            ..Default::default()
+        };
+        let database = RedisCacheDatabase::new(trader, UUID4::new(), config, redis_cache_config())
+            .await
+            .unwrap();
+        let mut adapter = RedisCacheDatabaseAdapter { database };
+        let mut conn = adapter.database.con.clone();
+        let mut keys = Vec::new();
+
+        for key in ["general:first", "general:second"] {
+            let payload = Bytes::from_static(b"record");
+            adapter
+                .database
+                .insert(key.to_string(), Some(vec![payload.clone()]))
+                .unwrap();
+            keys.push(format!("{}:{key}", adapter.database.trader_key));
+            tokio::time::timeout(Duration::from_secs(10), adapter.drain_writes().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+
+            for stored in &keys {
+                let actual: Vec<u8> = conn.get(stored).await.unwrap();
+                assert_eq!(actual, payload);
+            }
+        }
+        adapter.close().unwrap();
+        assert!(adapter.drain_writes().unwrap().await.is_err());
+        let removed: usize = conn.del(&keys).await.unwrap();
+        assert_eq!(removed, 2);
+    }
+
+    #[tokio::test]
+    async fn test_drain_writes_keeps_redis_batch_failure_visible() {
+        let _guard = redis_test_mutex().lock().await;
+        let trader = TraderId::from(format!("DRAIN-{}", UUID4::new()));
+        let config = CacheConfig {
+            buffer_interval_ms: Some(60_000),
+            ..Default::default()
+        };
+        let database = RedisCacheDatabase::new(trader, UUID4::new(), config, redis_cache_config())
+            .await
+            .unwrap();
+        let mut adapter = RedisCacheDatabaseAdapter { database };
+        let mut conn = adapter.database.con.clone();
+        let key = format!("{}:orders:drain-test", adapter.database.trader_key);
+        let _: () = conn.set(&key, "not a list").await.unwrap();
+        adapter
+            .database
+            .insert(
+                "orders:drain-test".to_string(),
+                Some(vec![Bytes::from_static(b"event")]),
+            )
+            .unwrap();
+
+        // The second barrier sees an empty buffer but must still report the lost write.
+        for _ in 0..2 {
+            let error =
+                tokio::time::timeout(Duration::from_secs(10), adapter.drain_writes().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Redis cache writer reported a failure"),
+                "{error}"
+            );
+        }
+
+        let stored: String = conn.get(&key).await.unwrap();
+        assert_eq!(stored, "not a list");
+        let _: () = conn.del(&key).await.unwrap();
+        adapter.close().unwrap();
+    }
+
+    #[tokio::test]
     async fn test_buffer_drains_on_close() {
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("CLOSE-{}", UUID4::new()));

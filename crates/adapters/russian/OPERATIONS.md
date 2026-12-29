@@ -78,8 +78,11 @@ and reconciliation still require independent execution evidence.
    orders, executions, balances and positions with their observation times.
    Follow the account's approved policy for working orders. They may fill
    during maintenance.
-2. Stop the node gracefully. Confirm the writer exited. Take a consistent
-   backup of all state and record the last run ID. Keep the backup immutable.
+2. Stop the node gracefully. Wait for the owning `run` call or the manual
+   `stop` call to return successfully. A stop request or a `Stopped` state
+   alone can precede the final callbacks and cache writes. Confirm the writer
+   exited. Take a consistent backup of all state and record the last run ID.
+   Keep the backup immutable.
 3. Test the candidate against a disposable copy with broker access disabled.
    Follow [offline replay](../../../docs/how_to/configure_live_trading.md#record-and-recover-a-python-live-node).
    Replay writes a child journal. Confirm the replay flag and compare the
@@ -90,6 +93,14 @@ and reconciliation still require independent execution evidence.
    Resolve discrepancies before enabling the strategy and its supervisor.
 
 ## Diagnose and recover
+
+PostgreSQL and Redis acknowledge queued cache writes after the final live
+callbacks. The five-second wait is independent of client disconnection. A timeout,
+writer failure or lost acknowledgement makes shutdown fail. Keep automatic
+restarts disabled and reconcile with the broker before resuming. Never use
+`flush_db` to wait for writes. It deletes stored data. A successful response
+from Redis still depends on the server's persistence settings for crash
+recovery.
 
 | Symptom                                        | Action                                                                                                                                                   |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -238,3 +249,22 @@ reconstructed 20 fills on 11 distinct instruments, with one cycle each.
 Only sandbox supplied evidence of repeated closes on the same listing.
 Both checks used in-memory caches and existing broker activity. Neither
 exercised a production process restart.
+
+### Production opening inventory on 2026-12-29
+
+Two calls to `TBankHistoryClient.audit_production_cash_day` agreed on opening
+RUB cash and seven positions at Moscow midnight. The same 20 fills, two
+dividend credits and two tax debits appeared in both reads. Each income and
+tax posting matched by operation ID, instrument, time and signed amount.
+There were no bond coupon postings. The opening inventory did not establish
+a midnight portfolio valuation for the daily loss limit.
+
+### LiveNode shutdown and PostgreSQL restart on 2026-12-29
+
+The 13 derivative restart cases used the `production-node` feature, a fresh
+PostgreSQL database per case and simulated broker responses. Three failed
+before the shutdown change. Adding an 80 ms delay after each account event
+insert reproduced stale balances in eight cases. With the writer
+acknowledgement, all 13 passed in each configuration. These checks cover
+graceful shutdown. A process kill and a live broker reconnect with working
+orders still require separate evidence.

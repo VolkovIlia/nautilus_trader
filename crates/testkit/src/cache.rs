@@ -21,7 +21,7 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use indexmap::IndexMap;
 use nautilus_common::{
-    cache::database::{CacheDatabaseAdapter, CacheMap},
+    cache::database::{CacheDatabaseAdapter, CacheMap, CacheWriteBarrier},
     signal::Signal,
 };
 use nautilus_core::UnixNanos;
@@ -45,6 +45,11 @@ use nautilus_model::{
 use parking_lot::Mutex;
 use ustr::Ustr;
 
+type PendingDrain = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<anyhow::Result<()>>,
+);
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent switches cover lifecycle persistence failure modes"
@@ -63,6 +68,7 @@ struct TestCacheDatabaseState {
     fail_update_position: bool,
     fail_update_position_id: Option<PositionId>,
     updated_positions: Vec<Position>,
+    drain: Option<PendingDrain>,
 }
 
 /// Shared control and observation handle for [`TestCacheDatabase`].
@@ -82,6 +88,20 @@ impl TestCacheDatabaseControl {
             },
             control,
         )
+    }
+
+    /// Signal the next write barrier and hold it until the test supplies a result.
+    #[must_use]
+    pub fn hold_writes(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    ) {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.state.lock().drain = Some((started, receiver));
+        (ready, reply)
     }
 
     /// Records an event in the shared lifecycle log.
@@ -184,6 +204,12 @@ pub struct TestCacheDatabase {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for TestCacheDatabase {
+    fn drain_writes(&self) -> Option<CacheWriteBarrier> {
+        let (started, receiver) = self.control.state.lock().drain.take()?;
+        let _ = started.send(());
+        Some(Box::pin(async move { receiver.await? }))
+    }
+
     fn close(&mut self) -> anyhow::Result<()> {
         self.control.record("database.close");
         Ok(())

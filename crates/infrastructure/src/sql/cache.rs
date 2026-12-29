@@ -35,7 +35,7 @@ use nautilus_common::{
         CacheConfig,
         database::{
             CacheDatabaseAdapter, CacheDatabaseFactory, CacheMap, CacheOrderIndexes, CacheRecovery,
-            POSITION_OMS_KEY_PREFIX, register_loaded_currencies,
+            CacheWriteBarrier, POSITION_OMS_KEY_PREFIX, register_loaded_currencies,
         },
     },
     live::{block_on_nautilus_with, get_runtime},
@@ -1000,6 +1000,21 @@ pub async fn get_pg_cache_database(trader_id: TraderId) -> anyhow::Result<Postgr
 impl CacheDatabaseAdapter for PostgresCacheDatabase {
     fn persistence_healthy(&self) -> Option<bool> {
         Some(!self.tx.0.is_closed() && !self.write_failed.load(Ordering::Acquire))
+    }
+
+    fn drain_writes(&self) -> Option<CacheWriteBarrier> {
+        let (reply, drained) = tokio::sync::oneshot::channel();
+        let queued = self.tx.send(WriteCommand::Drain(reply));
+        let failed = Arc::clone(&self.write_failed);
+        Some(Box::pin(async move {
+            queued?;
+            drained.await?;
+            anyhow::ensure!(
+                !failed.load(Ordering::Acquire),
+                "PostgreSQL cache writer reported a failure"
+            );
+            Ok(())
+        }))
     }
 
     fn close(&mut self) -> anyhow::Result<()> {
@@ -2357,6 +2372,56 @@ mod tests {
         assert!(buffer.first_write_failure.is_none());
         assert!(!buffer.write_failed.load(Ordering::Acquire));
         assert!(!buffer.settlement_fence.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn test_drain_writes_waits_for_postgres_and_propagates_failures() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: None,
+        };
+        database.add_currency(&Currency::RUB()).unwrap();
+        let mut pending = database.drain_writes().unwrap();
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WriteCommand::Query(DatabaseQuery::AddCurrency(_)))
+        ));
+        let Ok(WriteCommand::Drain(reply)) = rx.try_recv() else {
+            panic!("Expected a barrier after the currency write");
+        };
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        reply.send(()).unwrap();
+        pending.await.unwrap();
+
+        let failed = database.drain_writes().unwrap();
+        let Ok(WriteCommand::Drain(reply)) = rx.try_recv() else {
+            panic!("Expected a second barrier");
+        };
+        database.write_failed.store(true, Ordering::Release);
+        reply.send(()).unwrap();
+        assert!(
+            failed
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("writer reported a failure")
+        );
+        let lost = database.drain_writes().unwrap();
+        drop(rx);
+        assert!(
+            lost.await
+                .unwrap_err()
+                .is::<tokio::sync::oneshot::error::RecvError>()
+        );
+        assert!(database.drain_writes().unwrap().await.is_err());
     }
 
     #[tokio::test]

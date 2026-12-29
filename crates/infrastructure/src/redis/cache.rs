@@ -56,8 +56,8 @@ use nautilus_common::{
     cache::{
         CacheConfig,
         database::{
-            CacheDatabaseAdapter, CacheDatabaseFactory, CacheMap, POSITION_OMS_KEY_PREFIX,
-            register_loaded_currencies,
+            CacheDatabaseAdapter, CacheDatabaseFactory, CacheMap, CacheWriteBarrier,
+            POSITION_OMS_KEY_PREFIX, register_loaded_currencies,
         },
     },
     enums::SerializationEncoding,
@@ -294,6 +294,7 @@ pub enum DatabaseOperation {
         ts_now: UnixNanos,
         lookback_secs: u64,
     },
+    Drain(tokio::sync::mpsc::UnboundedSender<anyhow::Result<()>>),
     Flush(SyncSender<RedisResult<()>>),
     Close,
 }
@@ -896,6 +897,7 @@ async fn process_commands(
         con,
         shutdown_progress,
         shutdown_error: None,
+        first_write_failure: None,
     };
 
     // Buffering
@@ -954,6 +956,7 @@ struct CacheWriter {
     con: ConnectionManager,
     shutdown_progress: Arc<OnceLock<Mutex<Instant>>>,
     shutdown_error: Option<anyhow::Error>,
+    first_write_failure: Option<String>,
 }
 
 impl CacheWriter {
@@ -1003,6 +1006,9 @@ impl CacheWriter {
 
     fn record_error(&mut self, e: anyhow::Error) {
         log::error!("{e:#}");
+
+        self.first_write_failure
+            .get_or_insert_with(|| format!("{e:#}"));
 
         if self.shutdown_progress.get().is_some() {
             self.shutdown_error.get_or_insert(e);
@@ -1066,6 +1072,19 @@ async fn handle_command(
         }
         DatabaseOperation::Close => {
             return ControlFlow::Break(());
+        }
+        DatabaseOperation::Drain(reply) => {
+            if !buffer.is_empty() {
+                drain_buffer(writer, trader_key, config, buffer).await;
+            }
+            let result = match &writer.first_write_failure {
+                Some(error) => Err(anyhow::anyhow!(
+                    "Redis cache writer reported a failure: {error}"
+                )),
+                None => Ok(()),
+            };
+            let _ = reply.send(result);
+            return ControlFlow::Continue(());
         }
         DatabaseOperation::Flush(reply_tx) => {
             if !buffer.is_empty() {
@@ -1170,6 +1189,7 @@ async fn drain_buffer(
             }
             #[cfg(feature = "defi")]
             DatabaseOperation::Defi { .. } => unreachable!("DeFi writes execute before buffering"),
+            DatabaseOperation::Drain(_) => unreachable!("Drain runs before buffering"),
             DatabaseOperation::Close => panic!("Close command should not be drained"),
             DatabaseOperation::Flush(_) => panic!("Flush command should not be drained"),
             operation if msg.currencies.is_empty() => {
@@ -2074,6 +2094,23 @@ impl CacheDatabaseFactory for RedisCacheConfig {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
+    fn drain_writes(&self) -> Option<CacheWriteBarrier> {
+        let (reply, mut drained) = tokio::sync::mpsc::unbounded_channel();
+        let queued = self.database.tx.send(DatabaseCommand {
+            op_type: DatabaseOperation::Drain(reply),
+            key: None,
+            payload: None,
+            currencies: Vec::new(),
+        });
+        Some(Box::pin(async move {
+            queued.map_err(|_| anyhow::anyhow!("Redis cache writer unavailable"))?;
+            drained
+                .recv()
+                .await
+                .context("Redis cache writer dropped acknowledgement")?
+        }))
+    }
+
     fn close(&mut self) -> anyhow::Result<()> {
         self.database.close_writer()
     }

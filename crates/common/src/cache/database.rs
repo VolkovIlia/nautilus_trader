@@ -139,6 +139,9 @@ pub struct CacheRecovery {
     pub order_indexes: CacheOrderIndexes,
 }
 
+/// A queued write acknowledgement that can outlive the cache borrow.
+pub type CacheWriteBarrier = LocalBoxFuture<'static, anyhow::Result<()>>;
+
 /// Factory for constructing cache database adapters at runtime.
 ///
 /// Implementations own the concrete database configuration and return the transport-neutral
@@ -163,6 +166,14 @@ pub trait CacheDatabaseAdapter {
     /// Returns the writer's observed health without blocking on storage.
     /// Unsupported backings return None. True does not acknowledge queued writes.
     fn persistence_healthy(&self) -> Option<bool> {
+        None
+    }
+
+    /// Queue a non-destructive write barrier, if supported by this backing.
+    ///
+    /// The future owns the acknowledgement so callers can release cache borrows
+    /// before waiting. A lost acknowledgement or failed write returns an error.
+    fn drain_writes(&self) -> Option<CacheWriteBarrier> {
         None
     }
 

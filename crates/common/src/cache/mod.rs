@@ -1607,6 +1607,12 @@ impl Cache {
         self.database.as_ref()?.persistence_healthy()
     }
 
+    /// Wait for previously queued cache writes without closing or clearing the database.
+    /// Returns None for backings without a write barrier.
+    pub fn drain_writes(&self) -> Option<database::CacheWriteBarrier> {
+        self.database.as_ref()?.drain_writes()
+    }
+
     /// Whether the installed backing can acknowledge durable execution fact commits.
     #[must_use]
     pub fn supports_durable_execution_facts(&self) -> bool {

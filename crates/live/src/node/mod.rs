@@ -180,6 +180,8 @@ pub use state::{LiveNodeHandle, NodeRunMode, NodeState};
 /// which shows up as lapsed heartbeats and reconnects rather than as backpressure.
 const DISPATCHES_PER_YIELD: usize = 64;
 const MAX_TRADING_STATE_SYNC_STEPS: usize = 8;
+// Nodes without clients may disable the disconnect wait but still persist state.
+const CACHE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 static NODE_PROCESS_OWNED: AtomicBool = AtomicBool::new(false);
 
@@ -508,7 +510,8 @@ impl LiveNode {
     /// # Errors
     ///
     /// Returns an error if shutdown fails or retained submissions remain unresolved at the end
-    /// of `delay_post_stop`. Teardown still completes; subsequent events cannot clear this result.
+    /// of `delay_post_stop`. A supported cache writer must acknowledge pending writes within
+    /// five seconds. Teardown still completes on error.
     pub async fn stop(&mut self) -> anyhow::Result<()> {
         if !self.state().is_running() {
             anyhow::bail!("Not running");
@@ -541,6 +544,7 @@ impl LiveNode {
         }
 
         let stop_result = Self::shutdown_result(drain_callback_batch().map(|_| ()), stop_result);
+        let stop_result = self.complete_stop(stop_result).await;
         match (controller_stop_result, stop_result) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(controller_err), Ok(())) => Err(controller_err),
@@ -1370,6 +1374,7 @@ impl LiveNode {
     /// 2. Trader components stopped (triggers order cancellations, etc.).
     /// 3. Event loop continues processing residual events for the configured grace period.
     /// 4. Kernel finalized, clients disconnected, remaining events drained.
+    /// 5. Await queued writes on backings with a barrier before returning to the caller.
     ///
     /// # Errors
     ///
@@ -1591,13 +1596,7 @@ impl LiveNode {
             .abort_reason()
             .or_else(|| self.startup_abort_reason())
         {
-            self.abort_startup(reason, Ok(())).await?;
-
-            if integrated {
-                self.drain_aborted_startup();
-            }
-
-            return Ok(());
+            return self.abort_live_startup(reason, Ok(()), integrated).await;
         }
 
         let Some(result) =
@@ -2173,7 +2172,8 @@ impl LiveNode {
         });
 
         log::info!("Event loop stopped");
-        Self::shutdown_result(final_dispatch, stop_result)
+        self.complete_stop(Self::shutdown_result(final_dispatch, stop_result))
+            .await
     }
 
     fn shutdown_result(
@@ -2626,11 +2626,12 @@ impl LiveNode {
         self.pending.system_events.clear();
         self.pending.system_commands.clear();
         let result = self.abort_after_trader_start_failure(e).await;
-        if integrated {
+        let result = if integrated {
             Self::shutdown_result(self.drain_startup_channels(), result)
         } else {
             result
-        }
+        };
+        self.complete_stop(result).await
     }
 
     async fn finish_startup_trader(&mut self, integrated: bool) -> anyhow::Result<()> {
@@ -2667,10 +2668,10 @@ impl LiveNode {
 
         if matches!(self.state(), NodeState::Starting | NodeState::ShuttingDown) {
             let result = self
-                .abort_startup("Stop signal received during startup", Ok(()))
+                .stop_during_startup("Stop signal received during startup", Ok(()))
                 .await;
             self.drain_runner_pending();
-            return result;
+            return self.complete_stop(result).await;
         }
 
         self.handle.set_stopped();
@@ -2721,6 +2722,15 @@ impl LiveNode {
         reason: &str,
         startup: anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        let result = self.stop_during_startup(reason, startup).await;
+        self.complete_stop(result).await
+    }
+
+    async fn stop_during_startup(
+        &mut self,
+        reason: &str,
+        startup: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         log::info!("{reason}, aborting startup");
         self.handle.set_shutting_down();
 
@@ -2745,13 +2755,13 @@ impl LiveNode {
         startup: anyhow::Result<()>,
         integrated: bool,
     ) -> anyhow::Result<()> {
-        let result = self.abort_startup(reason, startup).await;
+        let result = self.stop_during_startup(reason, startup).await;
 
         if integrated {
             self.drain_aborted_startup();
         }
 
-        result
+        self.complete_stop(result).await
     }
 
     fn drain_aborted_startup(&mut self) {
@@ -2826,7 +2836,8 @@ impl LiveNode {
             Err(anyhow::anyhow!("{}", errors.join("; ")))
         };
 
-        Self::shutdown_result(final_dispatch, stop_result)
+        self.complete_stop(Self::shutdown_result(final_dispatch, stop_result))
+            .await
     }
 
     async fn process_receivers_until(
@@ -2957,6 +2968,33 @@ impl LiveNode {
         }
     }
 
+    // Final execution callbacks can enqueue writes after the kernel stops.
+    // Release the cache borrow before waiting on its independent writer.
+    async fn complete_stop(&self, stop: anyhow::Result<()>) -> anyhow::Result<()> {
+        if self.kernel.is_event_store_replay_configured() {
+            return stop;
+        }
+        let persistence = self.await_cache_writes().await;
+
+        match (stop, persistence) {
+            (Err(stop), Err(write)) => {
+                let message = format!("{stop:#}; {write:#}");
+                Err(stop.context(message))
+            }
+            (stop, persistence) => stop.and(persistence),
+        }
+    }
+
+    async fn await_cache_writes(&self) -> anyhow::Result<()> {
+        let Some(pending) = self.kernel.cache().try_borrow()?.drain_writes() else {
+            return Ok(());
+        };
+        dst::time::timeout(CACHE_WRITE_TIMEOUT, pending)
+            .await
+            .context("Timed out waiting for pending cache writes")?
+            .context("Failed to persist pending cache writes")
+    }
+
     async fn finalize_stop(&mut self, mut errors: Vec<String>) -> anyhow::Result<()> {
         // Capture recovery at the grace-period boundary, before disconnection can queue more
         // evidence. A later drain must not turn incomplete recovery into a successful shutdown.
@@ -3002,7 +3040,6 @@ impl LiveNode {
 
         let readiness_result = self.await_engines_disconnected(deadline).await;
         let kernel_result = self.kernel.finalize_stop().await;
-
         self.handle.set_stopped();
         self.sync_trading_state();
 
@@ -8388,6 +8425,53 @@ mod tests {
     }
 
     #[rstest]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_startup_abort_preserves_trader_and_cache_errors(
+        #[values(false, true)] hosted: bool,
+    ) {
+        use nautilus_testkit::cache::TestCacheDatabaseControl;
+
+        let (database, control) = TestCacheDatabaseControl::create();
+        let (ready, reply) = control.hold_writes();
+        let mut node = LiveNode::build("FailedTraderPersistence".to_string(), None).unwrap();
+        node.set_cache_database(Box::new(database)).unwrap();
+        node.add_actor(FailingStartActor {
+            core: DataActorCore::new(DataActorConfig::default()),
+        })
+        .unwrap();
+
+        let start = async {
+            if hosted {
+                node.run_with_mode(NodeRunMode::Hosted).await
+            } else {
+                node.start().await
+            }
+        };
+        let reject = async {
+            ready.await.unwrap();
+            reply.send(Err(anyhow::anyhow!("write rejected"))).unwrap();
+        };
+        let (result, ()) = dst::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(start, reject)
+        })
+        .await
+        .unwrap();
+
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("actor startup failed: venue refused"),
+            "{error}"
+        );
+        assert!(error.contains("write rejected"), "{error}");
+        assert_eq!(node.state(), NodeState::Stopped);
+        node.dispose();
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_integrated_startup_drains_request_failure_when_disconnect_fails(
         #[values(false, true)] failed: bool,
@@ -12475,6 +12559,86 @@ mod tests {
         use super::*;
         #[cfg(feature = "python")]
         use crate::python::node::PyLiveNode;
+
+        #[rstest]
+        #[case::confirmed(true, false)]
+        #[case::failed(false, false)]
+        #[case::timeout(false, true)]
+        #[cfg_attr(
+            not(all(feature = "simulation", madsim)),
+            tokio::test(start_paused = true)
+        )]
+        #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+        async fn test_node_stop_waits_for_cache_writes(
+            #[values(false, true)] hosted: bool,
+            #[case] confirmed: bool,
+            #[case] timeout: bool,
+        ) {
+            use nautilus_common::live::dst::time;
+            use nautilus_testkit::cache::TestCacheDatabaseControl;
+
+            let (database, control) = TestCacheDatabaseControl::create();
+            let (ready, reply) = control.hold_writes();
+            let mut node = LiveNode::build("WriteBarrier".to_string(), None).unwrap();
+            // Database acknowledgements are independent of client disconnection.
+            node.config.timeout_disconnection = Duration::ZERO;
+            node.set_cache_database(Box::new(database)).unwrap();
+            let cache = node.kernel.cache();
+            let handle = node.handle();
+            let stop = async {
+                if hosted {
+                    node.run_with_mode(NodeRunMode::Hosted).await
+                } else {
+                    node.start().await.unwrap();
+                    node.stop().await
+                }
+            };
+            let acknowledge = async {
+                if hosted {
+                    while !handle.is_running() {
+                        time::sleep(Duration::from_millis(1)).await;
+                    }
+                    handle.stop();
+                }
+
+                ready.await.unwrap();
+                assert!(cache.try_borrow_mut().is_ok());
+
+                if timeout {
+                    return Some(reply);
+                }
+                time::sleep(Duration::from_millis(80)).await;
+                let result = if confirmed {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("write rejected"))
+                };
+                reply.send(result).unwrap();
+                None
+            };
+            let (result, pending) = time::timeout(Duration::from_secs(120), async {
+                tokio::join!(stop, acknowledge)
+            })
+            .await
+            .unwrap();
+
+            if timeout {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Timed out waiting for pending cache writes")
+                );
+                assert!(pending.unwrap().is_closed());
+            } else if confirmed {
+                result.unwrap();
+            } else {
+                assert!(format!("{:#}", result.unwrap_err()).contains("write rejected"));
+            }
+            assert_eq!(node.state(), NodeState::Stopped);
+            assert!(!control.events().iter().any(|e| e == "database.flush"));
+            node.dispose();
+        }
 
         #[tokio::test]
         async fn test_final_drain_blocks_subscriptions_and_preserves_data_and_cleanup() {
