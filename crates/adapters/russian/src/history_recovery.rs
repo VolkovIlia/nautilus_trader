@@ -5,7 +5,10 @@ mod clearing;
 mod opening;
 mod settlement;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt::{Debug, Display},
+};
 
 use anyhow::Context;
 pub use cash_audit::SandboxCashAudit;
@@ -338,6 +341,47 @@ pub(crate) fn opening_request_key(id: &str) -> std::borrow::Cow<'_, str> {
     }
     std::borrow::Cow::Borrowed(id)
 }
+
+/// A stopped journal and the broker disagree on client request IDs for older orders.
+/// Only exchange IDs are available for explicit investigation. Formatting the error
+/// never prints account, request or exchange identifiers.
+pub struct LegacyRequestConflict {
+    pub(crate) venues: Vec<VenueOrderId>,
+    pub(crate) total: usize,
+}
+
+impl LegacyRequestConflict {
+    /// Exchange IDs of affected orders in deterministic order.
+    #[must_use]
+    pub fn venue_order_ids(&self) -> &[VenueOrderId] {
+        &self.venues
+    }
+
+    /// Total number of retained orders compared.
+    #[must_use]
+    pub fn orders_checked(&self) -> usize {
+        self.total
+    }
+}
+
+impl Display for LegacyRequestConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "broker request IDs changed for {} of {} legacy orders",
+            self.venues.len(),
+            self.total
+        )
+    }
+}
+
+impl Debug for LegacyRequestConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for LegacyRequestConflict {}
 
 /// Independently queried broker order identity and order terms.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

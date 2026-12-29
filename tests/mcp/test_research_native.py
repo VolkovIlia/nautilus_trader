@@ -1,0 +1,318 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Exercise paired research with authenticated job boundaries and the native weekly worker.
+"""
+
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from mcp.server.auth.provider import AccessToken
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import jobs
+from nautilus_mcp.jobs import Outcome
+from nautilus_mcp.jobs import Queue
+from nautilus_mcp.jobs import register_jobs
+from nautilus_mcp.research import register_research
+
+
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "live" / "russian"
+
+CANDIDATE = {
+    "instrument_id": "ABC-TQBR.MOEX",
+    "monday": "2026-11-23",
+    "fast": 8,
+    "slow": 24,
+    "signal": "trend",
+    "fee": "0.001",
+}
+
+BASELINE = CANDIDATE | {"signal": "passive"}
+
+EXPERIMENT = {
+    "candidate": CANDIDATE,
+    "baseline": BASELINE,
+    "weeks": 2,
+    "idempotency_key": "trend-vs-passive",
+    "minimum_excess_rub": "0.000000001",
+}
+
+LOOKUP = {"hypothesis_key": EXPERIMENT["idempotency_key"]}
+
+
+def _server(queue: Queue) -> FastMCP:
+    server = FastMCP("weekly research")
+    instruments = {"ABC-TQBR.MOEX"}
+    register_jobs(server, queue, instruments, remote=False)
+    register_research(server, queue, instruments)
+    return server
+
+
+def _claim(queue: Queue) -> tuple[jobs.Job, str]:
+    claimed = queue.claim()
+    assert claimed is not None
+    return claimed
+
+
+def _outcome(pnl: str) -> Outcome:
+    return Outcome(
+        net_pnl_rub=pnl,
+        final_cash_rub=str(Decimal(300000) + Decimal(pnl)),
+        max_drawdown="0",
+        iterations=110,
+        closed_positions=1,
+        orders=2,
+        denied_orders=0,
+    )
+
+
+def test_research_requires_complete_principal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Refuse partial OAuth identities and isolate issuers, users and clients.
+    """
+    token = AccessToken(
+        token="unused",
+        subject="analyst",
+        client_id="test",
+        scopes=["read", "research"],
+        claims={"iss": "https://issuer.example"},
+    )
+
+    monkeypatch.setattr(jobs, "get_access_token", lambda: token)
+    owner = jobs.research_principal(remote=True)
+
+    for change in (
+        {"claims": None},
+        {"claims": {}},
+        {"scopes": ["read"]},
+        {"scopes": ["research"]},
+        {"client_id": ""},
+        {"subject": None},
+    ):
+        monkeypatch.setattr(
+            jobs,
+            "get_access_token",
+            lambda change=change: token.model_copy(update=change),
+        )
+        with pytest.raises(ValueError, match="Research permission required"):
+            jobs.research_principal(remote=True)
+
+    for change in (
+        {"claims": {"iss": "https://another.example"}},
+        {"subject": "another"},
+        {"client_id": "another"},
+    ):
+        monkeypatch.setattr(
+            jobs,
+            "get_access_token",
+            lambda change=change: token.model_copy(update=change),
+        )
+        assert jobs.research_principal(remote=True) != owner
+
+
+@pytest.mark.asyncio
+async def test_hypothesis_precommits_all_pairs(tmp_path: Path) -> None:
+    """
+    Recover exact paired results after restart without cherry-picking.
+    """
+    db = tmp_path / "jobs.db"
+    queue = Queue(db, "v1")
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        for invalid in [
+            {"weeks": 33},
+            {"candidate": CANDIDATE | {"path": "arbitrary"}},
+            {"candidate": BASELINE},
+            {"candidate": BASELINE | {"slow": 32}},
+            {"baseline": BASELINE | {"instrument_id": "XYZ-TQBR.MOEX"}},
+            {"baseline": BASELINE | {"fee": "0.0"}},
+            {"baseline": BASELINE | {"monday": "2026-11-30"}},
+            {"minimum_excess_rub": "0.0000000001"},
+            {"minimum_excess_rub": "NaN"},
+        ]:
+            assert (await client.call_tool("research.hypothesis", EXPERIMENT | invalid)).isError
+
+        assert queue.claim() is None
+        response = await client.call_tool("research.hypothesis", EXPERIMENT)
+        assert response.structuredContent is not None
+        ids = response.structuredContent["job_ids"]
+        assert len(ids) == 4
+        assert (await client.call_tool("research.evaluate", LOOKUP)).isError
+        assert (
+            await client.call_tool("research.hypothesis", EXPERIMENT)
+        ).structuredContent == response.structuredContent
+        changed = EXPERIMENT | {"minimum_excess_rub": "0"}
+        assert (await client.call_tool("research.hypothesis", changed)).isError
+
+        batch = await client.call_tool("backtest.batch_result", {"job_ids": ids[::-1]})
+        assert batch.structuredContent is not None
+        rows = batch.structuredContent["result"]
+        assert [row["job_id"] for row in rows] == ids[::-1]
+        assert all(row["status"] == "queued" for row in rows)
+
+        for invalid_ids in [[], [ids[0], ids[0]], [ids[1], "0" * 32], ids * 17]:
+            assert (
+                await client.call_tool("backtest.batch_result", {"job_ids": invalid_ids})
+            ).isError
+
+    with pytest.raises(ValueError, match="Unknown hypothesis"):
+        Queue(db, "v2").hypothesis("stdio", LOOKUP["hypothesis_key"])
+    with pytest.raises(ValueError, match="Unknown hypothesis"):
+        queue.hypothesis("other", LOOKUP["hypothesis_key"])
+    with pytest.raises(ValueError, match="Unknown job"):
+        queue.batch("other", ids)
+
+    for job_id, pnl in zip(ids, ("2.000000001", "-1", "1", "0"), strict=True):
+        job, lease = _claim(queue)
+        assert job.job_id == job_id
+        assert queue.finish(job_id, lease, _outcome(pnl))
+
+    async with create_connected_server_and_client_session(_server(Queue(db, "v1"))) as client:
+        report = (await client.call_tool("research.evaluate", LOOKUP)).structuredContent
+        assert report is not None
+        assert report["dataset"] == "v1"
+        assert report["exceeded_threshold"] is False
+        assert report["total_excess_rub"] == report["minimum_excess_rub"] == "0.000000001"
+        assert report["outperforming_weeks"] == 1
+        assert [row["excess_rub"] for row in report["weeks"]] == ["1.000000001", "-1"]
+        assert [row["candidate_job_id"] for row in report["weeks"]] == ids[:2]
+        assert [row["baseline_job_id"] for row in report["weeks"]] == ids[2:]
+
+
+@pytest.mark.asyncio
+async def test_hypothesis_rejects_partial_results_and_unpaired_grids(tmp_path: Path) -> None:
+    """
+    Prevent evaluation of an ordinary grid, incomplete pairs or abandoned work.
+    """
+    queue = Queue(tmp_path / "jobs.db", "v1")
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        response = await client.call_tool("research.hypothesis", EXPERIMENT)
+        assert response.structuredContent is not None
+        ids = response.structuredContent["job_ids"]
+        for job_id in ids[:-1]:
+            job, lease = _claim(queue)
+            assert job.job_id == job_id
+            assert queue.finish(job_id, lease, _outcome("1"))
+
+        job, lease = _claim(queue)
+        queue.command("stdio", "cancel", "stop", job.job_id)
+        assert not queue.finish(job.job_id, lease, _outcome("0"))
+        assert (await client.call_tool("research.evaluate", LOOKUP)).isError
+        batch = await client.call_tool("backtest.batch_result", {"job_ids": ids})
+        assert batch.structuredContent is not None
+        assert batch.structuredContent["result"][-1]["status"] == "cancelled"
+        grid = {"candidates": [CANDIDATE, BASELINE], "weeks": 2, "idempotency_key": "grid"}
+        assert not (await client.call_tool("optimization.grid", grid)).isError
+        assert (await client.call_tool("research.evaluate", {"hypothesis_key": "grid"})).isError
+
+
+@pytest.mark.asyncio
+async def test_hypothesis_rejects_failed_and_denied_jobs(tmp_path: Path) -> None:
+    """
+    Refuse to infer an effect from worker failures or denied execution.
+    """
+    queue = Queue(tmp_path / "jobs.db", "v1")
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        for index, result in enumerate(
+            [None, _outcome("2").model_copy(update={"denied_orders": 1})],
+        ):
+            key = f"experiment-{index}"
+            response = await client.call_tool(
+                "research.hypothesis",
+                EXPERIMENT | {"weeks": 1, "idempotency_key": key},
+            )
+            assert not response.isError
+
+            for outcome in [result, _outcome("0")]:
+                job, lease = _claim(queue)
+                assert queue.finish(job.job_id, lease, outcome)
+            assert (await client.call_tool("research.evaluate", {"hypothesis_key": key})).isError
+
+
+@pytest.mark.asyncio
+async def test_hypothesis_runs_native_weekly_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Run both strategies through the worker, Parquet and BacktestNode.
+    """
+    from nautilus_trader.model import Bar
+    from nautilus_trader.model import Price
+    from nautilus_trader.model import Quantity
+    from nautilus_trader.persistence import ParquetDataCatalog
+
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    from examples.live.russian.weekly_backtest import instant
+    from examples.live.russian.weekly_backtest import ns
+    from examples.live.russian.weekly_catalog import bar_type
+    from examples.live.russian.weekly_catalog import listing
+    from examples.live.russian.weekly_worker import run_one
+
+    instrument, _ = listing(
+        "ABC",
+        [
+            {
+                "uid": "share-abc",
+                "positionUid": "position-abc",
+                "exchange": "moex",
+                "realExchange": "REAL_EXCHANGE_MOEX",
+                "shareType": "SHARE_TYPE_COMMON",
+                "ticker": "ABC",
+                "classCode": "TQBR",
+                "currency": "rub",
+                "minPriceIncrement": {"units": "0", "nano": 10000000},
+                "lot": 10,
+            },
+        ],
+    )
+    assert str(instrument.id) == CANDIDATE["instrument_id"]
+    root = tmp_path / "catalog"
+    root.mkdir()
+    catalog = ParquetDataCatalog(str(root))
+    catalog.write_instruments([instrument])
+    price = Price.from_str("100.00")
+    size = Quantity.from_str("100000")
+    start = instant(CANDIDATE["monday"])
+    bars = []
+
+    for day in range(-7, 5):
+        for hour in range(10, 19):
+            ts = ns(start + timedelta(days=day, hours=hour))
+            bars.append(
+                Bar(bar_type(instrument.id), price, price, price, price, size, ts, ts + 10**9),
+            )
+    catalog.write_bars(bars)
+
+    queue = Queue(tmp_path / "jobs.db", "native-v1")
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        response = await client.call_tool("research.hypothesis", EXPERIMENT | {"weeks": 1})
+        assert not response.isError
+        assert run_one(queue, root)
+        assert run_one(queue, root)
+        assert not run_one(queue, root)
+        result = await client.call_tool("research.evaluate", LOOKUP)
+        assert not result.isError
+        report = result.structuredContent
+        assert report is not None
+        (week,) = report["weeks"]
+        assert week["candidate_closed_positions"] == 0
+        assert week["baseline_closed_positions"] == 1
+        assert Decimal(week["candidate_pnl_rub"]) == 0
+        assert Decimal(week["baseline_pnl_rub"]) < 0
+        assert Decimal(report["total_excess_rub"]) == -Decimal(week["baseline_pnl_rub"])
+        assert report["exceeded_threshold"] is True

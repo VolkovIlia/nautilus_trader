@@ -93,7 +93,7 @@ def sandbox_data(token_file: Path | None) -> TBankHistoryClient | None:
     """
     if token_file is None:
         return None
-    return TBankHistoryClient("sandbox", token_file.read_text().strip(), 12)
+    return TBankHistoryClient("sandbox", token_file.read_text(encoding="utf-8").strip(), 12)
 
 
 def _resolve(catalog: "Catalog", uid: str) -> "Reference":
@@ -121,7 +121,9 @@ def register_snapshots(server: FastMCP, catalog: "Catalog", client: TBankHistory
         Read a sandbox exchange price, possibly stale, with event and receipt UTC ns.
         """
         row = _resolve(catalog, uid)
-        if not row.is_index and (not row.exact_native_grid or not row.broker_lot):
+        if not row.native_id or (
+            not row.is_index and (not row.exact_native_grid or not row.broker_lot)
+        ):
             raise ValueError("Invalid native grid")
 
         if lock.locked():

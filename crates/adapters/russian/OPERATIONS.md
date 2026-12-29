@@ -273,6 +273,15 @@ request IDs for older orders, the snapshot fails with a count of the
 conflicts. Matching venue IDs and cash amounts cannot establish that the
 client request identities are interchangeable.
 
+For private investigation, downcast the Rust error to
+`history_recovery::LegacyRequestConflict` and inspect `venue_order_ids()` and
+`orders_checked()`. In Python, the corresponding `RuntimeError` exposes
+`conflicting_venue_order_ids` and `orders_checked`. These fields are present
+only for the legacy request conflict. The message includes counts only.
+Keep exchange IDs private when comparing the affected orders with broker
+records. A new external request that collides with a retained strategy
+client order ID also stops recovery, even when its order terms are incomplete.
+
 This comparison establishes consistency with the old balance. The journal
 cannot independently confirm the identities of postings it never recorded.
 The read leaves the journal unchanged and does not change live startup checks.

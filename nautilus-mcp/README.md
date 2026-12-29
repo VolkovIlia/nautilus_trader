@@ -1,8 +1,9 @@
 # Nautilus MCP
 
 This server loads a local Russian adapter catalog audit. It defaults to read-only
-access and can queue research jobs when enabled. It has no trading
-or account access. The workflow inventory in `acceptance.toml` separates native entry
+access. Operators can enable research jobs, sandbox observations and
+one preconfigured paper strategy. Execution uses a local simulated venue.
+The server cannot submit orders to a broker. The workflow inventory in `acceptance.toml` separates native entry
 points, current MCP tools and pending real-world events. A missing operation is an
 open gap. Scope lists describe the factory boundaries at the baseline, without
 certifying individual accounts or instruments.
@@ -254,3 +255,91 @@ half-open UTC nanosecond window as `market.bars` (up to one day).
   than one period and can include scheduled market closures. The check
   uses the catalog's recorded timestamps and cannot detect later revisions
   that reused the original timestamps.
+
+## Agent discovery and permissions
+
+Use the same server for clients that support stdio or Streamable HTTP. After
+initialization, call `system.guide` and `system.capabilities` with the current
+credentials. The guide works as a tool for clients without resources or prompts.
+The same topics (start, market, research, accounts, execution) are available
+at `nautilus://guide/{topic}` and as `plan_{topic}` prompts. Repeat discovery
+after switching users. A listed tool or an entry in the acceptance matrix
+does not grant access. The handler checks permissions on each request.
+
+The protocol tests exercise stdio, structured and text responses, signed
+HTTP requests and scope changes. They do not certify a particular version
+of Claude, ChatGPT or a Yandex client. Use a client with a compatible transport
+and authorization flow. Never paste brokerage credentials into a chat.
+
+## Market and account observations
+
+With sandbox data enabled, request `market.batch_status` first. Use up to
+eight unique catalog UIDs for this operation and `market.current_quotes`.
+`market.current_depth` accepts one UID and 1 to 50 levels. These tools bound
+age to 1 to 60 seconds. Empty books without an exchange timestamp cannot
+provide executable quotes. `market.recent_trades` covers the last 1 to 900
+seconds and returns at most 100 records. Inspect the truncation flag.
+Use `market.session_close` for the broker's closing observation.
+
+With a configured sandbox account alias, `portfolio.exposure` reports
+signed units separately for each listing. `portfolio.allocation` counts
+positions by side and gives the ratio of reported money to portfolio value
+when measurable. The ratio is not a set of market weights.
+
+`orders.preview` checks a single DAY limit using the server-side inventory.
+For example, replace the UID and account alias with approved values.
+
+```json
+{
+  "account": "demo",
+  "order": {"uid": "approved-uid", "side": "BUY", "lots": 1, "price": "250.00"},
+  "mode": "funded"
+}
+```
+
+Use whole lots and a decimal string in the instrument's quote convention.
+Bond prices are clean percentages. The funded preview checks the current
+account and trading conditions. Selecting `estimate` for a security skips
+coverage and session checks. Neither mode reserves cash or sends an order.
+
+## Paired research
+
+Call `research.hypothesis` with a candidate and a baseline using the trial
+schema above, a common instrument, fee and Monday, 1 to 32 weeks, a unique
+`idempotency_key` and an optional `minimum_excess_rub` decimal string.
+The server queues candidate weeks first and baseline weeks second.
+Read `backtest.batch_result` with the returned job IDs. Pass the original
+key as `hypothesis_key` to `research.evaluate`. The candidate must beat
+the fixed threshold on summed net RUB results. Incomplete pairs cannot
+support a verdict. A result never authorizes execution.
+
+## One-shot paper execution
+
+Follow the [weekly paper workflow](../examples/live/russian/weekly_workflow.md#forward-paper-run)
+to prepare a frozen WeeklyCash candidate. Add
+`--paper-control /private/run-01.sqlite` to the weekly_live.py command
+and to the stdio server command. The worker creates a new file in an
+operator-owned private directory. Use a local filesystem with SQLite locking.
+The worker sets the strategy, instrument, time bounds and native risk settings.
+There is no client-selectable module, token, account, command line or risk override.
+
+For HTTP, set `paper_control` to that file and `paper_operators` to a
+subset of `readers`. Require all three scopes `read`, `strategy` and `paper`.
+Local stdio clients with file access share the local identity.
+
+1. Call `node.status` and verify the deployment ID, instrument, strategy and
+   freshness. The heartbeat is stale after five seconds.
+2. Before the selected Monday, call `strategy.start` with that
+   `deployment_id` and a new `idempotency_key`. The optional one-lot smoke
+   run accepts a start within 30 seconds. Only one start can be accepted.
+3. Poll `node.status`. Receipts record requests. The observed phase and
+   native trading state confirm their application.
+4. Use `risk.halt` to request HALTED at risk admission, or `node.stop`
+   to request shutdown. Use a different key for each action. Previously
+   admitted orders may still execute. Neither command guarantees order
+   cancellation or flat positions. Check the final paper reports.
+
+The worker polls every 250 ms. A pre-start halt prevents startup. There is
+no resume command. After a crash, inspect the last observation and reconcile
+the run before provisioning a fresh deployment. An old request cannot start
+a different deployment. Never restore a control database over a running one.

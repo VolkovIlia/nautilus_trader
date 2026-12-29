@@ -60,6 +60,14 @@ from nautilus_trader.model import Venue
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
+try:
+    from nautilus_mcp import paper
+except ModuleNotFoundError as e:
+    if e.name != "nautilus_mcp":
+        raise
+    paper = None
+
+
 class WeeklyPaper(WeeklyCash):
     """
     Run a weekly strategy with live quotes and simulated execution.
@@ -200,6 +208,35 @@ def _configure_data(args, selection) -> tuple[Equity, BarType, TBankDataClientCo
     return instrument, bars, data
 
 
+def _run_node(node: LiveNode, args, strategy: WeeklyCash, start, stop_at) -> bool:
+    control = getattr(args, "paper_control", None)
+    if control:
+        if paper is None:
+            raise RuntimeError("Install nautilus-mcp for paper control")
+
+        now = datetime.now(tz=MOSCOW)
+
+        deployment = paper.PaperDeployment(
+            control,
+            type(strategy).__name__,
+            str(strategy.weekly_config.instrument_id),
+            ns(now + timedelta(seconds=30)) if args.smoke else ns(start),
+            ns(now + timedelta(seconds=150)) if args.smoke else ns(stop_at),
+        )
+
+        return paper.run_paper_node(node, deployment)
+
+    timeout = 150 if args.smoke else (stop_at - datetime.now(tz=MOSCOW)).total_seconds()
+    timer = threading.Timer(timeout, node.handle().stop)
+    timer.daemon = True
+    timer.start()
+    try:
+        node.run()
+        return True
+    finally:
+        timer.cancel()
+
+
 def run(args) -> None:
     """
     Run the paper node and verify the resulting execution reports.
@@ -268,12 +305,9 @@ def run(args) -> None:
         strategy = WeeklyCash(config)
     strategy.stop_node = handle.stop
     node.add_strategy(strategy)
-    timeout = 150 if args.smoke else (stop_at - now).total_seconds()
-    timer = threading.Timer(timeout, handle.stop)
-    timer.daemon = True
-    timer.start()
     try:
-        node.run()
+        if not _run_node(node, args, strategy, start, stop_at):
+            return
         account = node.portfolio.account(instrument.id.venue)
         orders = node.cache.orders(instrument_id=instrument.id)
         positions = node.cache.positions(instrument_id=instrument.id)
@@ -326,7 +360,6 @@ def run(args) -> None:
         ):
             raise RuntimeError(f"incomplete paper cycle, see {args.output / 'summary.json'}")
     finally:
-        timer.cancel()
         node.dispose()
 
 
@@ -337,5 +370,6 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--token-file", required=True, type=Path)
     parser.add_argument("--monday", required=True)
+    parser.add_argument("--paper-control", type=Path, help="Wait for MCP paper authorization")
     parser.add_argument("--smoke", action="store_true", help="trade one virtual lot immediately")
     run(parser.parse_args())

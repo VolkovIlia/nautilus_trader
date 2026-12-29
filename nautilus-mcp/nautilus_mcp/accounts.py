@@ -18,6 +18,7 @@ Read only operator-configured sandbox accounts with caller-specific aliases.
 
 import asyncio
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -28,6 +29,10 @@ from pydantic import SecretStr
 
 from nautilus_mcp.monitoring import Alias
 from nautilus_mcp.monitoring import register_monitoring
+from nautilus_mcp.portfolio import CurrencyRow
+from nautilus_mcp.portfolio import Observation
+from nautilus_mcp.portfolio import register_portfolio
+from nautilus_mcp.previews import register_previews
 from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import TBankSandboxAccount
 from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
@@ -72,18 +77,6 @@ class Amount(BaseModel):
     nanos: str
 
 
-class Observation(BaseModel):
-    """
-    Preserve both non-atomic broker read windows in UTC nanoseconds.
-    """
-
-    account: Alias
-    positions_start_ns: str
-    positions_end_ns: str
-    portfolio_start_ns: str
-    portfolio_end_ns: str
-
-
 class Wallet(Observation):
     """
     Keep reported money separate from the broker's blocked amounts.
@@ -102,15 +95,6 @@ class Holding(BaseModel):
     uid: str
     quantity: str
     blocked: str
-
-
-class CurrencyRow(BaseModel):
-    """
-    Retain the reported portfolio currency instrument and quantity.
-    """
-
-    uid: str
-    quantity: str
 
 
 class Inventory(Observation):
@@ -181,7 +165,7 @@ def _amount(row: tuple[str, int]) -> Amount:
     return Amount(currency=row[0], nanos=str(row[1]))
 
 
-def register_accounts(server: FastMCP, path: Path) -> bool:
+def register_accounts(server: FastMCP, path: Path) -> Callable[[], tuple[bool, bool]]:
     """
     Register sandbox tools only for explicitly configured account sources.
     """
@@ -259,12 +243,27 @@ def register_accounts(server: FastMCP, path: Path) -> bool:
         raw = data.portfolio_value_nanos
         return Valuation(**windows, value=_amount(raw) if raw is not None else None)
 
+    register_portfolio(server, observe)
+    register_previews(server, sources, accounts)
+
+    _register_monitors(server, sources, accounts)
+
+    def visible() -> tuple[bool, bool]:
+        aliases = accounts()
+        return bool(aliases), any(sources[name].account.soak_log is not None for name in aliases)
+
+    return visible
+
+
+def _register_monitors(
+    server: FastMCP,
+    sources: dict[str, Source],
+    accounts: Callable[[], list[str]],
+) -> None:
     def resolve(account: str) -> Path:
         if account in accounts() and (log := sources[account].account.soak_log) is not None:
             return log
         raise ValueError("Unknown sandbox monitor")
 
-    if {s.account.soak_log for s in sources.values()} - {None}:
+    if any(s.account.soak_log for s in sources.values()):
         register_monitoring(server, resolve)
-        return True
-    return False

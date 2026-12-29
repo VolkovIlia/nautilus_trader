@@ -1,0 +1,290 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Check request-scoped guidance through a real MCP client.
+"""
+
+import json
+import sys
+import time
+from datetime import timedelta
+from pathlib import Path
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from mcp import ClientSession
+from mcp import StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.types import TextContent
+from mcp.types import TextResourceContents
+from nautilus_mcp.discovery import INSTRUCTIONS
+from nautilus_mcp.discovery import Guide
+from nautilus_mcp.discovery import register_discovery
+from nautilus_mcp.remote import Settings
+from nautilus_mcp.remote import build_server
+from nautilus_mcp.server import MATRIX
+from pydantic import AnyUrl
+
+
+@pytest.mark.asyncio
+async def test_workflow_guides_cover_enabled_tools_and_match_prompts() -> None:
+    """
+    Expose the same operations across tools-only, resource and prompt clients.
+    """
+    server = FastMCP("guides")
+    available = {name for tools in MATRIX["mcp"].values() for name in tools}
+    register_discovery(server, lambda: {"read": sorted(available)})
+
+    async with create_connected_server_and_client_session(server) as client:
+        (tool,) = (await client.list_tools()).tools
+        assert tool.name == "system.guide"
+        assert tool.annotations is not None
+        assert tool.annotations.readOnlyHint
+        assert not tool.annotations.destructiveHint
+        assert not tool.annotations.openWorldHint
+        assert tool.outputSchema
+
+        start = await client.call_tool(tool.name, {})
+        overview = Guide.model_validate(start.structuredContent)
+        assert overview.topic == "start"
+        assert set(overview.topics) == {"start", "market", "research", "accounts", "execution"}
+        assert {p.name for p in (await client.list_prompts()).prompts} == {
+            f"plan_{topic}" for topic in overview.topics
+        }
+        assert {str(r.uri) for r in (await client.list_resources()).resources} == {
+            f"nautilus://guide/{topic}" for topic in overview.topics
+        }
+
+        covered = set()
+
+        for topic in overview.topics:
+            result = await client.call_tool(tool.name, {"topic": topic})
+            guide = Guide.model_validate(result.structuredContent)
+            resource = await client.read_resource(AnyUrl(f"nautilus://guide/{topic}"))
+            prompt = await client.get_prompt(f"plan_{topic}")
+            assert guide.topic == topic
+            assert isinstance(resource.contents[0], TextResourceContents)
+            assert isinstance(prompt.messages[0].content, TextContent)
+            assert resource.contents[0].mimeType == "text/markdown"
+            assert resource.contents[0].text == guide.markdown()
+            assert prompt.messages[0].content.text.endswith(guide.markdown())
+            assert "Do not change state" in prompt.messages[0].content.text
+            covered.update(guide.steps)
+
+        assert covered == available
+        invalid = await client.call_tool(tool.name, {"topic": "../secrets"})
+        assert invalid.isError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("topic", "group", "action"),
+    [
+        ("execution", "paper", "strategy.start"),
+        ("research", "research", "backtest.run"),
+        ("accounts", "read", "accounts.balance"),
+    ],
+)
+async def test_guides_refresh_permissions_on_each_request(
+    topic: str,
+    group: str,
+    action: str,
+) -> None:
+    """
+    Refresh grants on each request and exclude missing targets.
+    """
+    server = FastMCP("guides")
+    capabilities = {group: [action]}
+    register_discovery(server, lambda: capabilities)
+    async with create_connected_server_and_client_session(server) as client:
+        approved = await client.call_tool("system.guide", {"topic": topic})
+        assert list(Guide.model_validate(approved.structuredContent).steps) == [action]
+
+        capabilities.clear()
+        capabilities.update({"missing": [action], "future": [action]})
+        limited = await client.call_tool("system.guide", {"topic": topic})
+        resource = await client.read_resource(AnyUrl(f"nautilus://guide/{topic}"))
+        prompt = await client.get_prompt(f"plan_{topic}")
+
+        assert Guide.model_validate(limited.structuredContent).steps == {}
+        assert isinstance(resource.contents[0], TextResourceContents)
+        assert isinstance(prompt.messages[0].content, TextContent)
+        assert action not in resource.contents[0].text
+        assert action not in prompt.messages[0].content.text
+        assert "No tools" in prompt.messages[0].content.text
+
+
+@pytest.fixture
+def discovery_settings(tmp_path: Path) -> tuple[Settings, rsa.RSAPrivateKey]:
+    """
+    Prepare a local issuer key and paper deployment path without a running node.
+    """
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = tmp_path / "issuer.pem"
+    public.write_bytes(
+        key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ),
+    )
+    catalog = tmp_path / "catalog.jsonl"
+    catalog.write_text(
+        json.dumps(
+            {
+                "family": "Shares",
+                "uid": "test",
+                "ticker": "ABC",
+                "board": "TQBR",
+                "figi": None,
+                "native_id": "ABC-TQBR.MOEX",
+                "broker_lot": 10,
+                "broker_tick": "0.01",
+                "api_trade_available": True,
+                "exact_native_grid": True,
+            },
+        ),
+        encoding="utf-8",
+    )
+
+    settings = Settings(
+        issuer="https://issuer.example",
+        resource="https://api.example/mcp",
+        public_key=public,
+        certificate=public,
+        private_key=public,
+        catalog=catalog,
+        readers={"operator", "reader"},
+        researchers={"operator"},
+        paper_operators={"operator"},
+        paper_control=tmp_path / "paper.db",
+        jobs=tmp_path / "jobs.db",
+        dataset="weekly",
+    )
+
+    return settings, key
+
+
+@pytest.mark.asyncio
+async def test_stdio_onboarding_for_text_only_clients(
+    discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
+) -> None:
+    """
+    Start the standalone server and compare the plain text payload to its typed result.
+    """
+    settings, _ = discovery_settings
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "nautilus_mcp.server", str(settings.catalog)],
+    )
+
+    async with (
+        stdio_client(params) as streams,
+        ClientSession(*streams, read_timeout_seconds=timedelta(seconds=15)) as client,
+    ):
+        handshake = await client.initialize()
+        result = await client.call_tool("system.guide", {"topic": "market"})
+        guide = Guide.model_validate(result.structuredContent)
+        assert handshake.instructions == INSTRUCTIONS
+        assert isinstance(result.content[0], TextContent)
+        assert json.loads(result.content[0].text) == result.structuredContent
+        assert "instruments.resolve" in guide.steps
+        assert "market.current_quotes" not in guide.steps
+        assert "market.bars" not in guide.steps
+
+
+@pytest.mark.asyncio
+async def test_http_guidance_uses_current_oauth_grants(
+    discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
+) -> None:
+    """
+    Alternate signed requests on one stateless endpoint without an MCP client SDK.
+    """
+    settings, key = discovery_settings
+    app = build_server(settings).streamable_http_app()
+    now = int(time.time())
+
+    claims = {
+        "iss": settings.issuer,
+        "aud": settings.resource,
+        "exp": now + 120,
+        "iat": now,
+        "client_id": "test",
+    }
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+        for subject, scope, paper, research in [
+            ("operator", "read strategy paper research", True, True),
+            ("operator", "read", False, False),
+            ("operator", "read strategy research", False, True),
+            ("operator", "read paper", False, False),
+            ("operator", "read strategy paper", True, False),
+            ("reader", "read strategy paper research", False, False),
+        ]:
+            token = jwt.encode(
+                claims | {"sub": subject, "scope": scope},
+                key,
+                algorithm="RS256",
+                headers={"typ": "at+jwt"},
+            )
+
+            request = {
+                "name": "strategy.start",
+                "arguments": {"deployment_id": "0" * 32, "idempotency_key": "probe"},
+            }
+
+            denied = await client.post(
+                settings.resource,
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": request},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            error = denied.json()["result"]
+            assert error["isError"]
+            expected = "Paper control unavailable" if paper else "Paper access required"
+            assert expected in error["content"][0]["text"]
+
+            for method, params, action, granted in [
+                (
+                    "tools/call",
+                    {"name": "system.guide", "arguments": {"topic": "execution"}},
+                    "strategy.start",
+                    paper,
+                ),
+                ("resources/read", {"uri": "nautilus://guide/research"}, "backtest.run", research),
+                ("prompts/get", {"name": "plan_execution"}, "risk.halt", paper),
+            ]:
+                response = await client.post(
+                    settings.resource,
+                    json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert response.status_code == 200
+                result = response.json()["result"]
+                assert not result.get("isError")
+                assert (action in json.dumps(result)) is granted
+
+    assert settings.paper_control is not None
+    assert not settings.paper_control.exists()

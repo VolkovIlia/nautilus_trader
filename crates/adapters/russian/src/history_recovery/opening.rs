@@ -25,7 +25,7 @@ struct ConfirmedOrder {
 
 impl ReconciledSpotHistory {
     pub(crate) fn verify_legacy_order_identities(&self, current: &Self) -> anyhow::Result<()> {
-        let mut changed = 0;
+        let mut changed = Vec::new();
 
         for (operation, saved) in &self.orders {
             let fresh = current
@@ -40,14 +40,18 @@ impl ReconciledSpotHistory {
             );
 
             if fresh.request_id != saved.request_id {
-                changed += 1;
+                changed.push(saved.venue_order_id);
             }
         }
-        anyhow::ensure!(
-            changed == 0,
-            "broker request IDs changed for {changed} of {} legacy orders",
-            self.orders.len()
-        );
+
+        if !changed.is_empty() {
+            changed.sort_unstable();
+            return Err(LegacyRequestConflict {
+                venues: changed,
+                total: self.orders.len(),
+            }
+            .into());
+        }
         Ok(())
     }
 

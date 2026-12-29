@@ -3290,6 +3290,8 @@ impl PyTBankHistoryClient {
     /// Check `status.reports_complete` before relying on terminal order coverage.
     /// The fourth result identifies orders with missing terms.
     /// An optional stopped node journal can confirm missing terms for its own orders.
+    /// On changed legacy request IDs, the `RuntimeError` exposes `conflicting_venue_order_ids`
+    /// and `orders_checked` for private reconciliation.
     #[pyo3(signature = (account, provider, client_id, trader_id, *, max_age_ns=30_000_000_000, max_pages=10, broker_report_tasks=None, journal=None))]
     #[expect(
         clippy::too_many_arguments,
@@ -3332,7 +3334,25 @@ impl PyTBankHistoryClient {
                         PyTBankOpeningOrderCoverage { inner },
                     )
                 })
-                .map_err(to_pyruntime_err)
+                .map_err(|e| {
+                    let failure = to_pyruntime_err(&e);
+
+                    if let Some(conflict) =
+                        e.downcast_ref::<crate::history_recovery::LegacyRequestConflict>()
+                    {
+                        return Python::attach(|py| {
+                            let value = failure.value(py);
+                            value.setattr(
+                                "conflicting_venue_order_ids",
+                                conflict.venue_order_ids().to_vec(),
+                            )?;
+                            value.setattr("orders_checked", conflict.orders_checked())?;
+                            Ok(failure)
+                        })
+                        .unwrap_or_else(|e: PyErr| e);
+                    }
+                    failure
+                })
         })
     }
 

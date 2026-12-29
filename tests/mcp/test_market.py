@@ -1,0 +1,379 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Exercise broker market tools through the MCP transport without credentials.
+"""
+
+import asyncio
+import json
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
+
+import pytest
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import market
+from nautilus_mcp.server import Catalog
+
+from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.model import AggressorSide
+from nautilus_trader.model import BookOrder
+from nautilus_trader.model import InstrumentClose
+from nautilus_trader.model import InstrumentCloseType
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import InstrumentStatus
+from nautilus_trader.model import MarketStatusAction
+from nautilus_trader.model import OrderBookDepth
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import TradeId
+from nautilus_trader.model import TradeTick
+
+
+NOW = 1_800_000_000_000_000_001
+KEY = InstrumentId.from_str("SBER-TQBR.MOEX")
+OTHER = InstrumentId.from_str("OTHER-TQBR.MOEX")
+BID = Price.from_str("99.000000001")
+ASK = Price.from_str("99.000000002")
+SIZE = Quantity.from_int(10)
+
+
+@pytest.fixture
+def feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[FastMCP, Mock]:
+    """
+    Serve a native listing tied to a deterministic local snapshot.
+    """
+    monkeypatch.setattr(market, "time", SimpleNamespace(time_ns=lambda: NOW))
+
+    share = {
+        "ticker": "SBER",
+        "uid": "share",
+        "positionUid": "position-uid",
+        "shareType": "SHARE_TYPE_COMMON",
+        "classCode": "TQBR",
+        "realExchange": "REAL_EXCHANGE_MOEX",
+        "exchange": "moex",
+        "isin": "RU0009029540",
+        "currency": "rub",
+        "lot": 10,
+        "minPriceIncrement": {"nano": 1},
+    }
+
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([share]), NOW - 100)
+
+    row = {
+        "family": "Shares",
+        "uid": "share",
+        "ticker": "SBER",
+        "figi": None,
+        "board": "TQBR",
+        "native_id": str(KEY),
+        "broker_lot": 10,
+        "broker_tick": "0.000000001",
+        "api_trade_available": True,
+        "exact_native_grid": True,
+    }
+
+    invalid = row | {"uid": "invalid", "native_id": "INVALID.MOEX", "exact_native_grid": False}
+    other = row | {"uid": "other", "native_id": str(OTHER), "ticker": "OTHER"}
+    path = tmp_path / "catalog.jsonl"
+    path.write_text("\n".join(map(json.dumps, [row, other, invalid])), encoding="utf-8")
+    broker = Mock(spec=TBankHistoryClient)
+    broker.with_direct_lookups.return_value = broker
+    broker.moex_instruments_by_uid = AsyncMock(return_value=provider)
+    server = FastMCP("sandbox")
+    market.register_market(server, Catalog(path), broker)
+    return server, broker
+
+
+@pytest.mark.asyncio
+async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Preserve exact units and UTC nanoseconds across MCP JSON encoding.
+    """
+    server, broker = feed
+    event = NOW - 123
+
+    broker.current_quotes = AsyncMock(
+        return_value=[QuoteTick(KEY, BID, ASK, SIZE, SIZE, event, NOW)],
+    )
+
+    broker.order_book_depth = AsyncMock(
+        return_value=OrderBookDepth(
+            KEY,
+            [BookOrder(OrderSide.BUY, BID, SIZE, 0)],
+            [BookOrder(OrderSide.SELL, ASK, SIZE, 0)],
+            [0],
+            [0],
+            0,
+            0,
+            event,
+            NOW,
+        ),
+    )
+
+    broker.session_close = AsyncMock(
+        return_value=InstrumentClose(
+            KEY,
+            BID,
+            InstrumentCloseType.END_OF_SESSION,
+            NOW - 86400 * 10**9,
+            NOW,
+        ),
+    )
+
+    broker.batched_trading_statuses = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                instrument_id=KEY,
+                observed_at_ns=NOW,
+                source_status="SECURITY_TRADING_STATUS_BREAK_IN_TRADING",
+                api_trading=True,
+                market_orders=False,
+                limit_orders=True,
+                to_instrument_status=lambda: InstrumentStatus(
+                    KEY,
+                    MarketStatusAction.PAUSE,
+                    NOW,
+                    NOW,
+                    is_trading=False,
+                ),
+            ),
+        ],
+    )
+
+    async with create_connected_server_and_client_session(server) as client:
+        tools = (await client.list_tools()).tools
+        assert len(tools) == 5
+        for tool in tools:
+            assert tool.annotations is not None
+            assert tool.annotations.readOnlyHint
+            assert tool.annotations.openWorldHint
+            assert tool.outputSchema
+        batch = {"uids": ["share"], "max_age_seconds": 3}
+        quotes = await client.call_tool("market.current_quotes", batch)
+        status = await client.call_tool("market.batch_status", batch)
+        depth = await client.call_tool("market.current_depth", {"uid": "share", "depth": 1})
+        close = await client.call_tool("market.session_close", {"uid": "share"})
+    assert quotes.structuredContent is not None
+    assert quotes.structuredContent["result"] == [
+        {
+            "uid": "share",
+            "instrument_id": str(KEY),
+            "ts_event": str(event),
+            "ts_init": str(NOW),
+            "bid_price": "99.000000001",
+            "ask_price": "99.000000002",
+            "bid_size": "10",
+            "ask_size": "10",
+        },
+    ]
+    broker.current_quotes.assert_awaited_once_with(
+        broker.moex_instruments_by_uid.return_value,
+        [KEY],
+        max_book_age_ns=3_000_000_000,
+    )
+    assert status.structuredContent is not None
+    flags = status.structuredContent["result"][0]
+    assert flags["is_trading"] is False
+    assert flags["api_trading"] is True
+    assert flags["market_orders"] is False
+    assert depth.structuredContent is not None
+    assert depth.structuredContent["bids"][0]["price"] == str(BID)
+    assert depth.structuredContent["asks"][0]["price"] == str(ASK)
+    assert close.structuredContent is not None
+    assert close.structuredContent["close_price"] == str(BID)
+    assert close.structuredContent["close_type"] == "END_OF_SESSION"
+
+
+@pytest.mark.asyncio
+async def test_recent_trades(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Keep equal-time prints distinct and expose a truncated prefix.
+    """
+    server, broker = feed
+
+    broker.trades = AsyncMock(
+        return_value=[
+            TradeTick(KEY, ASK, SIZE, AggressorSide.BUY, TradeId(str(i)), NOW - 2, NOW)
+            for i in range(3)
+        ],
+    )
+
+    params = {"uid": "share", "limit": 2, "lookback_seconds": 120}
+    async with create_connected_server_and_client_session(server) as client:
+        page = await client.call_tool("market.recent_trades", params)
+        broker.trades.return_value = []
+        empty = await client.call_tool("market.recent_trades", params)
+
+        broker.trades.return_value = [
+            TradeTick(KEY, ASK, SIZE, AggressorSide.BUY, TradeId("4"), NOW - 121 * 10**9, NOW),
+        ]
+
+        late = await client.call_tool("market.recent_trades", params)
+    assert broker.trades.await_args is not None
+    _, key, start, end = broker.trades.await_args.args
+    assert key == KEY
+    assert end - start == timedelta(seconds=120)
+    assert broker.trades.await_args.kwargs == {"limit": 3}
+    assert page.structuredContent is not None
+    assert page.structuredContent["truncated"]
+    assert page.structuredContent["end_ns"] == str(NOW - 1)
+    assert [row["trade_id"] for row in page.structuredContent["trades"]] == ["1", "2"]
+    assert empty.structuredContent is not None
+    assert empty.structuredContent["trades"] == []
+    assert not empty.structuredContent["truncated"]
+    assert late.isError
+
+
+@pytest.mark.asyncio
+async def test_market_selection_limits(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Deny unknown, duplicate or unbounded selections before broker I/O.
+    """
+    server, broker = feed
+    async with create_connected_server_and_client_session(server) as client:
+        for name, params in [
+            ("current_quotes", {"uids": ["share", "unknown"]}),
+            ("batch_status", {"uids": ["share", "share"]}),
+            ("current_quotes", {"uids": ["share"] * 9}),
+            ("current_quotes", {"uids": []}),
+            ("session_close", {"uid": "invalid"}),
+            ("recent_trades", {"uid": "share", "limit": 101}),
+            ("recent_trades", {"uid": "share", "lookback_seconds": 901}),
+            ("current_depth", {"uid": "share", "depth": 51}),
+            ("current_depth", {"uid": "share", "max_age_seconds": 0}),
+            ("current_quotes", {"uids": ["share"], "max_age_seconds": 61}),
+        ]:
+            result = await client.call_tool(f"market.{name}", params)
+            assert result.isError
+    broker.moex_instruments_by_uid.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_market_failures(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Reject missing, stale and mismatched observations without disclosing diagnostics.
+    """
+    server, broker = feed
+    other = InstrumentId.from_str("OTHER.MOEX")
+
+    broker.current_quotes = AsyncMock(
+        side_effect=[
+            [],
+            [QuoteTick(KEY, BID, ASK, SIZE, SIZE, NOW - 11 * 10**9, NOW)],
+            [QuoteTick(KEY, BID, ASK, SIZE, SIZE, NOW, NOW + 1)],
+            [QuoteTick(other, BID, ASK, SIZE, SIZE, NOW, NOW)],
+            RuntimeError("private diagnostic"),
+        ],
+    )
+
+    async with create_connected_server_and_client_session(server) as client:
+        for _ in range(5):
+            result = await client.call_tool("market.current_quotes", {"uids": ["share"]})
+            assert result.isError
+            assert "private diagnostic" not in str(result.content)
+
+        broker.moex_instruments_by_uid.return_value = SimpleNamespace(
+            mappings=[(KEY, "share", 9, 0, 100)],
+        )
+
+        result = await client.call_tool("market.current_quotes", {"uids": ["share"]})
+        assert result.isError
+    assert broker.current_quotes.await_count == 5
+
+
+@pytest.mark.asyncio
+async def test_market_batch_order(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Preserve caller order when provider order differs.
+    """
+    server, broker = feed
+
+    broker.moex_instruments_by_uid.return_value = SimpleNamespace(
+        mappings=[(KEY, "share", 9, 0, 10), (OTHER, "other", 9, 0, 10)],
+    )
+
+    quotes = [QuoteTick(key, BID, ASK, SIZE, SIZE, NOW, NOW) for key in [OTHER, KEY]]
+    broker.current_quotes = AsyncMock(side_effect=[quotes, quotes[::-1], quotes[:1]])
+    args = {"uids": ["other", "share"]}
+    async with create_connected_server_and_client_session(server) as client:
+        batch = await client.call_tool("market.current_quotes", args)
+        reversed_batch = await client.call_tool("market.current_quotes", args)
+        partial = await client.call_tool("market.current_quotes", args)
+    assert batch.structuredContent is not None
+    assert [row["uid"] for row in batch.structuredContent["result"]] == args["uids"]
+    assert broker.current_quotes.await_args is not None
+    assert broker.current_quotes.await_args.args[1] == [OTHER, KEY]
+    assert reversed_batch.isError
+    assert partial.isError
+
+
+@pytest.mark.asyncio
+async def test_concurrent_market_reads(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Reject a second read without opening another broker request.
+    """
+    server, broker = feed
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed(*_args: object, **_kwargs: object) -> list[QuoteTick]:
+        ready.set()
+        await release.wait()
+        return [QuoteTick(KEY, BID, ASK, SIZE, SIZE, NOW, NOW)]
+
+    broker.current_quotes = AsyncMock(side_effect=delayed)
+    async with (
+        asyncio.timeout(5),
+        create_connected_server_and_client_session(server) as client,
+        asyncio.TaskGroup() as group,
+    ):
+        pending = group.create_task(client.call_tool("market.current_quotes", {"uids": ["share"]}))
+        await ready.wait()
+        try:
+            blocked = await client.call_tool("market.session_close", {"uid": "share"})
+        finally:
+            release.set()
+    assert not pending.result().isError
+    assert blocked.isError
+    broker.moex_instruments_by_uid.assert_awaited_once_with(["share"])
+
+
+@pytest.mark.asyncio
+async def test_empty_book_reports_no_timestamp(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Reject an empty book without inferring the session state.
+    """
+    server, broker = feed
+
+    broker.order_book_depth = AsyncMock(
+        side_effect=RuntimeError(
+            "T-Bank order book unavailable: empty book without exchange timestamp",
+        ),
+    )
+
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool("market.current_depth", {"uid": "share"})
+        assert result.isError
+        broker.order_book_depth.assert_awaited_once()
+        assert "market.batch_status" in str(result.content)
+        assert not result.structuredContent

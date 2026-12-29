@@ -2022,6 +2022,33 @@ impl OrderJournal {
         .then_some(baseline)
     }
 
+    // External reports use the broker request as ClientOrderId. A new external
+    // order must not acquire the identity of a retained strategy order, even
+    // when the broker omits terms and only the fill report would be returned.
+    pub(crate) fn verify_external_clients(
+        &self,
+        history: &ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        let clients: HashSet<_> = self
+            .clients
+            .keys()
+            .map(|id| opening_request_key(id.as_str()))
+            .collect();
+
+        for order in history.orders.values() {
+            if self
+                .request_for_venue(order.venue_order_id.as_str())
+                .is_none()
+            {
+                anyhow::ensure!(
+                    !clients.contains(opening_request_key(&order.request_id).as_ref()),
+                    "external request conflicts with retained client order ID"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn preserve_opening_time(&self, facts: &mut [ExecutionFillFact]) {
         if let Some(at) = self.opening_observed_at {
             for fact in facts {
@@ -11713,6 +11740,7 @@ mod tests {
             std::slice::from_ref(&issue),
         )
         .unwrap();
+        let mut external_history = history.clone();
         let execution = &mut history.executions[0];
         let filled_at = execution.trades[0].at;
         let placed_at = UnixNanos::from(filled_at.as_u64() - 1);
@@ -11795,6 +11823,22 @@ mod tests {
                 missing_limit_price: true
             }
         ));
+        let mut external = order.clone();
+        external.venue_order_id = VenueOrderId::from("external");
+        external.request_id = journal
+            .order(request)
+            .unwrap()
+            .client_order_id()
+            .to_string();
+        external_history.orders.insert("external".into(), external);
+        assert!(journal.verify_external_clients(&external_history).is_err());
+        external_history
+            .orders
+            .get_mut("external")
+            .unwrap()
+            .request_id = "independent".into();
+        journal.verify_external_clients(&external_history).unwrap();
+
         let mut wrong = order.clone();
         wrong.request_id = UUID4::new().to_string();
         assert!(read(execution, &wrong).is_err());

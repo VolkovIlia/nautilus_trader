@@ -37,6 +37,7 @@ from pydantic import Field
 from nautilus_mcp.history import READ
 
 
+MAX_TRIALS = 64
 Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9._-]{1,128}$")]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 
@@ -154,6 +155,38 @@ class Queue:
         with closing(sqlite3.connect(self.path)) as db:
             return self._get(db, principal, job_id)
 
+    def batch(self, principal: str, job_ids: list[str]) -> list[Job]:
+        """
+        Read one ordered snapshot and reject the batch if any job is missing.
+        """
+        if not 1 <= len(job_ids) <= MAX_TRIALS or len(set(job_ids)) != len(job_ids):
+            raise ValueError("Expected 1 to 64 distinct job IDs")
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN")
+            return [self._get(db, principal, job_id) for job_id in job_ids]
+
+    def hypothesis(self, principal: str, key: str) -> tuple[str, list[Job]]:
+        """
+        Read this principal's original threshold and paired trials.
+        """
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT payload,response FROM commands WHERE principal=? AND key=?",
+                (principal, key),
+            ).fetchone()
+
+        if row is None:
+            raise ValueError("Unknown hypothesis")
+        payload = json.loads(row[0])
+        if payload[:2] != [self.dataset, "hypothesis"]:
+            raise ValueError("Unknown hypothesis")
+
+        jobs = self.batch(principal, Tickets.model_validate_json(row[1]).job_ids)
+        if [job.trial.model_dump_json() for job in jobs] != payload[2]:
+            raise ValueError("Stored trials do not match the hypothesis")
+        return payload[3], jobs
+
     def _get(self, db: sqlite3.Connection, principal: str, job_id: str) -> Job:
         row = db.execute(
             "SELECT trial, created, status, result FROM jobs "
@@ -218,12 +251,25 @@ class Queue:
             )
             return response
 
-    def enqueue(self, owner: str, key: str, trials: list[Trial]) -> Tickets:
+    def enqueue(
+        self,
+        owner: str,
+        key: str,
+        trials: list[Trial],
+        *,
+        minimum_excess_rub: str | None = None,
+    ) -> Tickets:
         """
         Atomically queue an entire validated parameter grid and store its ticket list.
         """
+        if not 1 <= len(trials) <= MAX_TRIALS:
+            raise ValueError("Expected 1 to 64 trials")
+
         serialized = [trial.model_dump_json() for trial in trials]
-        payload = json.dumps([self.dataset, "grid", serialized])
+        if minimum_excess_rub is None:
+            payload = json.dumps([self.dataset, "grid", serialized])
+        else:
+            payload = json.dumps([self.dataset, "hypothesis", serialized, minimum_excess_rub])
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -313,9 +359,18 @@ def research_principal(*, remote: bool) -> str:
     if not remote:
         return "stdio"
     token = get_access_token()
-    if not token or "research" not in token.scopes or not token.subject:
+
+    if (
+        not token
+        or not {"read", "research"} <= set(token.scopes)
+        or not token.subject
+        or not token.client_id
+    ):
         raise ValueError("Research permission required")
-    return json.dumps([token.claims["iss"], token.subject, token.client_id])
+    issuer = (token.claims or {}).get("iss")
+    if not isinstance(issuer, str) or not issuer:
+        raise ValueError("Research permission required")
+    return json.dumps([issuer, token.subject, token.client_id])
 
 
 def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remote: bool) -> None:
@@ -354,6 +409,15 @@ def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remot
         Read current status and exact cash results for an owned trial.
         """
         return queue.get(research_principal(remote=remote), job_id)
+
+    @server.tool(name="backtest.batch_result", annotations=READ)
+    def batch_result(
+        job_ids: Annotated[list[JobId], Field(min_length=1, max_length=MAX_TRIALS)],
+    ) -> list[Job]:
+        """
+        Return one status snapshot for up to 64 distinct owned jobs in request order.
+        """
+        return queue.batch(research_principal(remote=remote), job_ids)
 
     @server.tool(name="backtest.compare", annotations=READ)
     def compare(left: JobId, right: JobId) -> Comparison:

@@ -22,6 +22,7 @@ import json
 import tomllib
 from collections import Counter
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -29,15 +30,21 @@ from pathlib import Path
 from typing import Annotated
 from typing import Literal
 
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from pydantic import Field
 
 from nautilus_mcp.accounts import register_accounts
+from nautilus_mcp.discovery import INSTRUCTIONS
+from nautilus_mcp.discovery import register_discovery
 from nautilus_mcp.history import register_history
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import register_jobs
+from nautilus_mcp.market import register_market
+from nautilus_mcp.paper import paper_principal
+from nautilus_mcp.paper import register_paper
 from nautilus_mcp.research import register_research
 from nautilus_mcp.snapshots import register_snapshots
 from nautilus_mcp.snapshots import sandbox_data
@@ -45,7 +52,7 @@ from nautilus_trader import __version__
 from nautilus_trader.adapters.russian import TBankHistoryClient
 
 
-MATRIX = tomllib.loads(Path(__file__).with_name("acceptance.toml").read_text())
+MATRIX = tomllib.loads(Path(__file__).with_name("acceptance.toml").read_text(encoding="utf-8"))
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 Identifier = Annotated[str, Field(min_length=1, max_length=256)]
 Key = Literal["uid", "figi", "native_id", "ticker"]
@@ -232,20 +239,42 @@ class SandboxReads:
 
     market: TBankHistoryClient | None = None
     accounts: Path | None = None
+    paper_control: Path | None = None
 
 
-def _register_sandbox(server: FastMCP, catalog: Catalog, sandbox: SandboxReads) -> list[str]:
-    enabled = []
-
-    if sandbox.accounts is not None:
-        if register_accounts(server, sandbox.accounts):
-            enabled.extend(MATRIX["mcp"]["monitoring"])
-        enabled.extend(MATRIX["mcp"]["accounts"])
-
+def _register_sandbox(
+    server: FastMCP,
+    catalog: Catalog,
+    sandbox: SandboxReads,
+) -> Callable[[], list[str]]:
+    access = register_accounts(server, sandbox.accounts) if sandbox.accounts is not None else None
     if sandbox.market is not None:
         register_snapshots(server, catalog, sandbox.market)
-        enabled.extend(MATRIX["mcp"]["snapshots"])
-    return enabled
+        register_market(server, catalog, sandbox.market)
+
+    def visible() -> list[str]:
+        enabled = []
+
+        if access:
+            accounts, monitoring = access()
+            if accounts:
+                enabled.extend(MATRIX["mcp"]["accounts"])
+
+            if monitoring:
+                enabled.extend(MATRIX["mcp"]["monitoring"])
+
+        if sandbox.market is not None:
+            enabled.extend(MATRIX["mcp"]["snapshots"])
+        return enabled
+
+    return visible
+
+
+def _research_access(*, remote: bool) -> bool:
+    if not remote:
+        return True
+    token = get_access_token()
+    return bool(token and token.subject and "research" in token.scopes)
 
 
 def register(
@@ -275,7 +304,7 @@ def register(
         )
         available.extend(MATRIX["mcp"]["parquet"])
 
-    available.extend(_register_sandbox(server, catalog, sandbox))
+    visible = _register_sandbox(server, catalog, sandbox)
     research = []
 
     if queue is not None:
@@ -290,6 +319,11 @@ def register(
         register_jobs(server, queue, instruments, remote=server.settings.auth is not None)
         register_research(server, queue, instruments)
         research = MATRIX["mcp"]["research"]
+    remote = server.settings.auth is not None
+    paper = sandbox.paper_control
+    if paper is not None:
+        register_paper(server, paper)
+
     _register_instruments(server, catalog)
     _register_reference(server, catalog)
 
@@ -301,8 +335,8 @@ def register(
         return {
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
-            "research": queue.dataset if queue else "disabled",
-            "trading": "disabled",
+            "research": queue.dataset if queue and _research_access(remote=remote) else "disabled",
+            "trading": "paper" if paper and paper_principal(remote=remote) else "disabled",
         }
 
     @server.tool(name="system.version", annotations=READ)
@@ -317,7 +351,7 @@ def register(
         """
         List available operations and uncovered workflow targets.
 
-        No trading is enabled.
+        Access depends on server configuration and caller permissions.
 
         """
         targets = {
@@ -326,11 +360,18 @@ def register(
             for action in actions
         }
 
+        reads = available + visible()
+        experiments = research if _research_access(remote=remote) else []
+        control = MATRIX["mcp"]["paper"] if paper and paper_principal(remote=remote) else []
+
         return {
-            "read": available,
-            "research": research,
-            "missing": sorted(targets.difference(available, research)),
+            "read": reads,
+            "research": experiments,
+            "paper": control,
+            "missing": sorted(targets.difference(reads, experiments, control)),
         }
+
+    register_discovery(server, capabilities)
 
     @server.tool(name="catalog.quality", annotations=READ)
     def quality() -> Quality:
@@ -412,7 +453,7 @@ def _register_instruments(server: FastMCP, catalog: Catalog) -> None:
         Lot is in units and tick is a decimal quote string.
 
         """
-        return catalog.matches(key, value, board)[offset : offset + limit]
+        return list(catalog.matches(key, value, board)[offset : offset + limit])
 
     @server.tool(name="instruments.resolve", annotations=READ)
     def resolve(key: Key, value: Identifier, board: Identifier | None = None) -> Resolution:
@@ -442,6 +483,7 @@ def main() -> None:
     parser.add_argument("catalog", type=Path)
     parser.add_argument("--parquet", type=Path)
     parser.add_argument("--jobs", type=Path)
+    parser.add_argument("--paper-control", type=Path)
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
     parser.add_argument("--sandbox-accounts", type=Path)
@@ -449,13 +491,17 @@ def main() -> None:
     if bool(args.jobs) != bool(args.dataset):
         parser.error("--jobs and --dataset must be supplied together")
     queue = Queue(args.jobs, args.dataset) if args.jobs else None
-    server = FastMCP("nautilus-mcp")
+    server = FastMCP("nautilus-mcp", instructions=INSTRUCTIONS)
     register(
         server,
         Catalog(args.catalog),
         args.parquet,
         queue=queue,
-        sandbox=SandboxReads(sandbox_data(args.sandbox_data_token_file), args.sandbox_accounts),
+        sandbox=SandboxReads(
+            sandbox_data(args.sandbox_data_token_file),
+            args.sandbox_accounts,
+            args.paper_control,
+        ),
     )
     server.run(transport="stdio")
 

@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 import jwt
 import uvicorn
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
@@ -32,6 +33,7 @@ from pydantic import AnyHttpUrl
 from pydantic import BaseModel
 from pydantic import ConfigDict
 
+from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.server import Catalog
 from nautilus_mcp.server import SandboxReads
@@ -57,6 +59,8 @@ class Settings(BaseModel):
     bind: str = "127.0.0.1"
     readers: set[str]
     researchers: set[str] = set()
+    paper_control: Path | None = None
+    paper_operators: set[str] = set()
     jobs: Path | None = None
     dataset: str | None = None
 
@@ -71,7 +75,10 @@ class Verifier:
         Load the operator-selected verification key.
         """
         self.settings = settings
-        self.key = load_pem_public_key(settings.public_key.read_bytes())
+        key = load_pem_public_key(settings.public_key.read_bytes())
+        if not isinstance(key, RSAPublicKey):
+            raise TypeError("Expected RSA verification key")
+        self.key = key
 
     async def verify_token(self, token: str) -> AccessToken | None:
         """
@@ -104,6 +111,13 @@ class Verifier:
 
             if self.settings.sandbox_accounts and "accounts" in claims["scope"].split():
                 scopes.append("accounts")
+
+            if (
+                self.settings.paper_control
+                and claims["sub"] in self.settings.paper_operators
+                and {"strategy", "paper"} <= set(claims["scope"].split())
+            ):
+                scopes.extend(["strategy", "paper"])
 
             return AccessToken(
                 token=token,
@@ -138,6 +152,7 @@ def build_server(settings: Settings) -> FastMCP:
 
     server = FastMCP(
         "nautilus-mcp",
+        instructions=INSTRUCTIONS,
         stateless_http=True,
         json_response=True,
         token_verifier=Verifier(settings),
@@ -152,6 +167,13 @@ def build_server(settings: Settings) -> FastMCP:
             allowed_origins=[f"https://{resource.netloc}"],
         ),
     )
+
+    if (settings.paper_control or settings.paper_operators) and not (
+        settings.paper_control
+        and settings.paper_operators
+        and settings.paper_operators <= settings.readers
+    ):
+        raise ValueError("Expected paper_control and paper_operators included in readers")
 
     queue = None
 
@@ -172,6 +194,7 @@ def build_server(settings: Settings) -> FastMCP:
         sandbox=SandboxReads(
             sandbox_data(settings.sandbox_data_token_file),
             settings.sandbox_accounts,
+            settings.paper_control,
         ),
     )
     return server

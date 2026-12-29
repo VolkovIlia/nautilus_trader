@@ -381,6 +381,7 @@ impl QuietHistory {
         }
         let mut orders = OpeningOrderCoverage::default();
         let by_id: HashMap<_, _> = if let Some(journal) = journal {
+            journal.verify_external_clients(history)?;
             for id in journal.requests() {
                 let latest = journal.latest(id).context("missing local order evidence")?;
                 anyhow::ensure!(
@@ -612,6 +613,16 @@ mod tests {
                 .to_string(),
             "broker request IDs changed for 1 of 1 legacy orders",
         );
+        let error = prior.verify_legacy_order_identities(&changed).unwrap_err();
+        let conflict = error
+            .downcast_ref::<history_recovery::LegacyRequestConflict>()
+            .unwrap();
+        assert_eq!(conflict.orders_checked(), 1);
+        assert_eq!(
+            conflict.venue_order_ids(),
+            &[prior.orders["buy"].venue_order_id]
+        );
+        assert_eq!(format!("{conflict:?}"), error.to_string());
         assert!(changed.with_retained_spot_terms(&prior).is_err());
         let mut changed = missing.clone();
         changed.account = "other".into();

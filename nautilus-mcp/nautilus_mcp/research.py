@@ -19,6 +19,7 @@ Evaluate bounded grids of independently funded weekly cash backtests.
 from datetime import date
 from datetime import timedelta
 from decimal import Decimal
+from decimal import localcontext
 from typing import Annotated
 from typing import Literal
 
@@ -27,6 +28,7 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from nautilus_mcp.history import READ
+from nautilus_mcp.jobs import MAX_TRIALS
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import Job
 from nautilus_mcp.jobs import JobId
@@ -37,9 +39,38 @@ from nautilus_mcp.jobs import Trial
 from nautilus_mcp.jobs import research_principal
 
 
-MAX_TRIALS = 64
 Weeks = Annotated[int, Field(ge=1, le=MAX_TRIALS, strict=True)]
 Ids = Annotated[list[JobId], Field(min_length=2, max_length=MAX_TRIALS)]
+
+
+class PairedWeek(BaseModel):
+    """
+    Report the candidate and baseline on the same Moscow trading week.
+    """
+
+    monday: date
+    candidate_job_id: JobId
+    baseline_job_id: JobId
+    candidate_pnl_rub: str
+    baseline_pnl_rub: str
+    excess_rub: str
+    candidate_closed_positions: int
+    baseline_closed_positions: int
+
+
+class Evaluation(BaseModel):
+    """
+    Measure a preregistered net RUB difference over independent equal-capital weeks.
+    """
+
+    dataset: str
+    candidate: Trial
+    baseline: Trial
+    weeks: list[PairedWeek]
+    outperforming_weeks: int
+    total_excess_rub: str
+    minimum_excess_rub: str
+    exceeded_threshold: bool
 
 
 class Split(BaseModel):
@@ -141,10 +172,11 @@ def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> N
     remote = server.settings.auth is not None
 
     _register_grid(server, queue, instruments)
+    _register_hypotheses(server, queue, instruments)
 
     def completed(job_ids: list[str]) -> list[Job]:
         owner = research_principal(remote=remote)
-        jobs = [queue.get(owner, job_id) for job_id in job_ids]
+        jobs = queue.batch(owner, job_ids)
         if len({job.trial.instrument_id for job in jobs}) != 1:
             raise ValueError("Trials must cover one instrument")
 
@@ -239,4 +271,105 @@ def _register_grid(server: FastMCP, queue: Queue, instruments: set[str]) -> None
             owner,
             idempotency_key,
             [trial.model_copy(update={"monday": day}) for trial in candidates for day in dates],
+        )
+
+
+def _paired_week(candidate: Job, baseline: Job) -> PairedWeek:
+    left = candidate.result
+    right = baseline.result
+    if left is None or right is None:
+        raise ValueError("Both trials must have completed for every week")
+
+    if any(result.denied_orders or not result.iterations for result in (left, right)):
+        raise ValueError("Expected complete runs without denied orders")
+
+    return PairedWeek(
+        monday=candidate.trial.monday,
+        candidate_job_id=candidate.job_id,
+        baseline_job_id=baseline.job_id,
+        candidate_pnl_rub=left.net_pnl_rub,
+        baseline_pnl_rub=right.net_pnl_rub,
+        excess_rub=format(_pnl(candidate) - _pnl(baseline), "f"),
+        candidate_closed_positions=left.closed_positions,
+        baseline_closed_positions=right.closed_positions,
+    )
+
+
+def _register_hypotheses(server: FastMCP, queue: Queue, instruments: set[str]) -> None:
+    remote = server.settings.auth is not None
+
+    @server.tool(name="research.hypothesis", annotations=WRITE)
+    def hypothesis(
+        candidate: Trial,
+        baseline: Trial,
+        weeks: Annotated[int, Field(ge=1, le=MAX_TRIALS // 2, strict=True)],
+        idempotency_key: Key,
+        minimum_excess_rub: Annotated[
+            str,
+            Field(pattern=r"^(0|[1-9][0-9]{0,17})(\.[0-9]{1,9})?$"),
+        ] = "0",
+    ) -> Tickets:
+        """
+        Queue two WeeklyCash rules for 1-32 weeks on the same share, Monday and fee.
+
+        Fix the total net RUB outperformance threshold before the first run. Tickets
+        list the candidate weeks followed by the baseline weeks. Poll
+        backtest.batch_result and pass the original idempotency key to
+        research.evaluate.
+
+        """
+        owner = research_principal(remote=remote)
+
+        if (
+            candidate.instrument_id not in instruments
+            or candidate.instrument_id != baseline.instrument_id
+            or candidate.monday != baseline.monday
+            or Decimal(candidate.fee) != Decimal(baseline.fee)
+            or _identity(candidate) == _identity(baseline)
+            or candidate.signal == baseline.signal == "passive"
+        ):
+            raise ValueError("Expected two distinct rules for one supported share, Monday and fee")
+
+        candidate.window()
+        baseline.window()
+        dates = _weeks(candidate.monday, weeks)
+        return queue.enqueue(
+            owner,
+            idempotency_key,
+            [
+                trial.model_copy(update={"monday": day})
+                for trial in (candidate, baseline)
+                for day in dates
+            ],
+            minimum_excess_rub=minimum_excess_rub,
+        )
+
+    @server.tool(name="research.evaluate", annotations=READ)
+    def evaluate(hypothesis_key: Key) -> Evaluation:
+        """
+        Compare all weeks with the original baseline and RUB threshold.
+
+        Independent weekly results do not compound. Exceeding the threshold describes
+        this sample only and does not authorize trading.
+
+        """
+        owner = research_principal(remote=remote)
+        threshold, jobs = queue.hypothesis(owner, hypothesis_key)
+        midpoint = len(jobs) // 2
+        with localcontext(prec=50):
+            weeks = [
+                _paired_week(candidate, baseline)
+                for candidate, baseline in zip(jobs[:midpoint], jobs[midpoint:], strict=True)
+            ]
+            excess = sum((Decimal(week.excess_rub) for week in weeks), Decimal(0))
+
+        return Evaluation(
+            dataset=queue.dataset,
+            candidate=jobs[0].trial,
+            baseline=jobs[midpoint].trial,
+            weeks=weeks,
+            outperforming_weeks=sum(Decimal(week.excess_rub) > 0 for week in weeks),
+            total_excess_rub=format(excess, "f"),
+            minimum_excess_rub=threshold,
+            exceeded_threshold=excess > Decimal(threshold),
         )

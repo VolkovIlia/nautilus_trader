@@ -73,9 +73,12 @@ python_exports = [
 
 # Each operation is a separate acceptance target. Absence of evidence leaves a gap.
 [workflow]
-system = ["version", "capabilities", "configuration"]
+system = ["guide", "version", "capabilities", "configuration"]
 instruments = ["search", "resolve", "specification", "schedule", "accrual"]
 market = [
+  "current_quotes",
+  "current_depth",
+  "recent_trades",
   "bars",
   "quotes",
   "depth",
@@ -89,11 +92,11 @@ market = [
   "session_close",
 ]
 catalog = ["import", "export", "coverage", "quality"]
-research = ["data", "hypothesis", "split", "walk_forward"]
-backtest = ["create", "run", "stop", "result", "compare"]
+research = ["evaluate", "data", "hypothesis", "split", "walk_forward"]
+backtest = ["batch_result", "create", "run", "stop", "result", "compare"]
 optimization = ["grid", "sensitivity", "stability"]
 strategy = ["register", "configure", "start", "pause", "stop"]
-node = ["start", "stop", "diagnostics", "recovery"]
+node = ["status", "start", "stop", "diagnostics", "recovery"]
 accounts = ["list", "balance", "margin", "limits"]
 orders = [
   "preview",
@@ -273,6 +276,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.delivery" = "Real delivery settlement"
 
 [mcp]
+paper = ["node.status", "strategy.start", "risk.halt", "node.stop"]
 monitoring = [
   "node.diagnostics",
   "monitoring.metrics",
@@ -284,9 +288,23 @@ accounts = [
   "accounts.balance",
   "positions.list",
   "portfolio.value",
+  "portfolio.exposure",
+  "portfolio.allocation",
+  "orders.preview",
 ]
-snapshots = ["market.last_price", "instruments.schedule"]
+snapshots = [
+  "market.last_price",
+  "instruments.schedule",
+  "market.current_quotes",
+  "market.current_depth",
+  "market.recent_trades",
+  "market.batch_status",
+  "market.session_close",
+]
 research = [
+  "research.hypothesis",
+  "research.evaluate",
+  "backtest.batch_result",
   "research.split",
   "research.walk_forward",
   "optimization.grid",
@@ -310,6 +328,7 @@ parquet = [
   "derivatives.greeks",
 ]
 read = [
+  "system.guide",
   "system.version",
   "system.configuration",
   "system.capabilities",

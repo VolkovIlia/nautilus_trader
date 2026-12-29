@@ -1,0 +1,364 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Serve bounded exchange observations through an operator-configured T-Bank client.
+"""
+
+import asyncio
+import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from typing import TYPE_CHECKING
+from typing import Annotated
+
+from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel
+from pydantic import Field
+
+from nautilus_mcp.history import Depth
+from nautilus_mcp.history import Observation
+from nautilus_mcp.history import Quote
+from nautilus_mcp.history import Trade
+from nautilus_mcp.history import _levels
+from nautilus_mcp.snapshots import READ
+from nautilus_mcp.snapshots import Uid
+from nautilus_mcp.snapshots import _resolve
+from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.model import InstrumentId
+
+
+if TYPE_CHECKING:
+    from nautilus_mcp.server import Catalog
+    from nautilus_mcp.server import Reference
+
+
+Selection = Annotated[list[Uid], Field(min_length=1, max_length=8)]
+MaxAge = Annotated[int, Field(strict=True, ge=1, le=60)]
+SECOND = 1_000_000_000
+
+
+class CurrentQuote(Quote):
+    """
+    Return a level-one quote in the original quotation units.
+    """
+
+    uid: str
+    instrument_id: str
+
+
+class CurrentDepth(Depth):
+    """
+    Identify the listing behind a current exchange book.
+    """
+
+    uid: str
+    instrument_id: str
+
+
+class TradingStatus(BaseModel):
+    """
+    Distinguish broker permissions from exchange session observations.
+    """
+
+    uid: str
+    instrument_id: str
+    observed_at_ns: str
+    source_status: str
+    action: str
+    is_trading: bool | None
+    api_trading: bool
+    limit_orders: bool
+    market_orders: bool
+
+
+class Close(Observation):
+    """
+    Retain the exchange closing price, close type and observation time.
+    """
+
+    uid: str
+    instrument_id: str
+    close_price: str
+    close_type: str
+
+
+class RecentTrades(BaseModel):
+    """
+    Describe the inclusive exchange-time window and any truncated prefix.
+    """
+
+    uid: str
+    instrument_id: str
+    start_ns: str
+    end_ns: str
+    truncated: bool
+    trades: list[Trade]
+
+
+def _fresh(event: int, received: int, now: int, age: int) -> None:
+    if not 0 < event <= received <= now or now - event > age * SECOND:
+        raise ValueError("Stale or inconsistent market observation")
+
+
+def register_market(server: FastMCP, catalog: "Catalog", client: TBankHistoryClient) -> None:
+    """
+    Restrict broker reads to unique catalog listings with matching native lot sizes.
+    """
+    reader = _MarketReader(catalog, client)
+    server.add_tool(reader.current_quotes, name="market.current_quotes", annotations=READ)
+    server.add_tool(reader.current_depth, name="market.current_depth", annotations=READ)
+    server.add_tool(reader.batch_status, name="market.batch_status", annotations=READ)
+    server.add_tool(reader.session_close, name="market.session_close", annotations=READ)
+    server.add_tool(reader.recent_trades, name="market.recent_trades", annotations=READ)
+
+
+def _instrument_ids(
+    provider: TBankInstrumentProvider,
+    rows: list["Reference"],
+) -> list[InstrumentId]:
+    mappings = {uid: (key, lot) for key, uid, _, _, lot in provider.mappings}
+    ids = []
+
+    for row in rows:
+        key, lot = mappings[row.uid]
+        if str(key) != row.native_id or lot != row.broker_lot:
+            raise ValueError("Catalog changed")
+        ids.append(key)
+    return ids
+
+
+class _MarketReader:
+    def __init__(self, catalog: "Catalog", client: TBankHistoryClient) -> None:
+        self.catalog = catalog
+        self.client = client
+        self.lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def _selection(
+        self,
+        uids: list[str],
+    ) -> AsyncGenerator[tuple[TBankInstrumentProvider, list[InstrumentId]]]:
+        if len(set(uids)) != len(uids):
+            raise ValueError("Duplicate market listing")
+        rows = [_resolve(self.catalog, uid) for uid in uids]
+        if any(not r.exact_native_grid or not r.broker_lot or r.is_index for r in rows):
+            raise ValueError("Invalid native grid")
+
+        if self.lock.locked():
+            raise ValueError("Market data request in progress")
+
+        async with self.lock:
+            try:
+                async with asyncio.timeout(30):
+                    provider = await self.client.with_direct_lookups().moex_instruments_by_uid(uids)
+                    yield provider, _instrument_ids(provider, rows)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as e:
+                if str(e) == "T-Bank order book unavailable: empty book without exchange timestamp":
+                    raise ValueError(
+                        "Empty book without exchange timestamp. Check market.batch_status.",
+                    ) from None
+                raise ValueError("Market observation unavailable or inconsistent") from None
+
+    async def current_quotes(
+        self,
+        uids: Selection,
+        max_age_seconds: MaxAge = 10,
+    ) -> list[CurrentQuote]:
+        """
+        Read fresh sandbox exchange quotes for 1 to 8 catalog UIDs in order.
+
+        Books are sampled sequentially. A stale or missing quote fails the batch.
+
+        """
+        async with self._selection(uids) as (provider, ids):
+            quotes = await self.client.current_quotes(
+                provider,
+                ids,
+                max_book_age_ns=max_age_seconds * SECOND,
+            )
+            now = time.time_ns()
+            result = []
+
+            for uid, key, quote in zip(uids, ids, quotes, strict=True):
+                if quote.instrument_id != key:
+                    raise ValueError("Unexpected quote instrument")
+                _fresh(quote.ts_event, quote.ts_init, now, max_age_seconds)
+                result.append(
+                    CurrentQuote(
+                        uid=uid,
+                        instrument_id=str(key),
+                        ts_event=str(quote.ts_event),
+                        ts_init=str(quote.ts_init),
+                        bid_price=str(quote.bid_price),
+                        ask_price=str(quote.ask_price),
+                        bid_size=str(quote.bid_size),
+                        ask_size=str(quote.ask_size),
+                    ),
+                )
+            return result
+
+    async def current_depth(
+        self,
+        uid: Uid,
+        depth: Annotated[int, Field(strict=True, ge=1, le=50)] = 10,
+        max_age_seconds: MaxAge = 10,
+    ) -> CurrentDepth:
+        """
+        Read up to 50 sandbox exchange levels per side.
+
+        Counts and sequence are unavailable.
+
+        """
+        async with self._selection([uid]) as (provider, ids):
+            book = await self.client.order_book_depth(
+                provider,
+                ids[0],
+                depth,
+                max_book_age_ns=max_age_seconds * SECOND,
+            )
+
+            if book.instrument_id != ids[0]:
+                raise ValueError("Unexpected book instrument")
+            _fresh(book.ts_event, book.ts_init, time.time_ns(), max_age_seconds)
+
+            return CurrentDepth(
+                uid=uid,
+                instrument_id=str(book.instrument_id),
+                ts_event=str(book.ts_event),
+                ts_init=str(book.ts_init),
+                bids=_levels(book.bids, book.bid_counts),
+                asks=_levels(book.asks, book.ask_counts),
+                flags=book.flags,
+                sequence=str(book.sequence),
+            )
+
+    async def batch_status(
+        self,
+        uids: Selection,
+        max_age_seconds: MaxAge = 10,
+    ) -> list[TradingStatus]:
+        """
+        Read fresh sandbox trading flags for 1 to 8 UIDs.
+
+        Account eligibility is separate.
+
+        """
+        async with self._selection(uids) as (provider, ids):
+            statuses = await self.client.batched_trading_statuses(provider, ids)
+            now = time.time_ns()
+            result = []
+
+            for uid, key, status in zip(uids, ids, statuses, strict=True):
+                if status.instrument_id != key:
+                    raise ValueError("Unexpected trading status instrument")
+                observed = status.observed_at_ns
+                _fresh(observed, observed, now, max_age_seconds)
+                event = status.to_instrument_status()
+                result.append(
+                    TradingStatus(
+                        uid=uid,
+                        instrument_id=str(key),
+                        observed_at_ns=str(observed),
+                        source_status=status.source_status,
+                        action=event.action.name,
+                        is_trading=event.is_trading,
+                        api_trading=status.api_trading,
+                        limit_orders=status.limit_orders,
+                        market_orders=status.market_orders,
+                    ),
+                )
+            return result
+
+    async def session_close(self, uid: Uid) -> Close:
+        """
+        Read the last published sandbox exchange close.
+
+        Check event time before use.
+
+        """
+        async with self._selection([uid]) as (provider, ids):
+            row = await self.client.session_close(provider, ids[0])
+
+            if row.instrument_id != ids[0] or not 0 < row.ts_event <= row.ts_init <= time.time_ns():
+                raise ValueError("Invalid session close")
+
+            return Close(
+                uid=uid,
+                instrument_id=str(ids[0]),
+                ts_event=str(row.ts_event),
+                ts_init=str(row.ts_init),
+                close_price=str(row.close_price),
+                close_type=row.close_type.name,
+            )
+
+    async def recent_trades(
+        self,
+        uid: Uid,
+        lookback_seconds: Annotated[int, Field(strict=True, ge=1, le=900)] = 60,
+        limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50,
+    ) -> RecentTrades:
+        """
+        Read the latest sandbox exchange trades in the last 1 to 900 seconds.
+
+        Return up to 100 prints in event order. An empty interval is valid.
+
+        """
+        async with self._selection([uid]) as (provider, ids):
+            end_ns = time.time_ns() // 1000 * 1000
+            start_ns = end_ns - lookback_seconds * SECOND
+            end = datetime.fromtimestamp(end_ns // SECOND, UTC) + timedelta(
+                microseconds=end_ns % SECOND // 1000,
+            )
+            ticks = await self.client.trades(
+                provider,
+                ids[0],
+                end - timedelta(seconds=lookback_seconds),
+                end,
+                limit=limit + 1,
+            )
+            now = time.time_ns()
+            previous = start_ns
+
+            for tick in ticks:
+                if (
+                    tick.instrument_id != ids[0]
+                    or not previous <= tick.ts_event <= end_ns
+                    or not end_ns <= tick.ts_init <= now
+                ):
+                    raise ValueError("Inconsistent recent trades")
+                previous = tick.ts_event
+
+            return RecentTrades(
+                uid=uid,
+                instrument_id=str(ids[0]),
+                start_ns=str(start_ns),
+                end_ns=str(end_ns),
+                truncated=len(ticks) > limit,
+                trades=[
+                    Trade(
+                        ts_event=str(tick.ts_event),
+                        ts_init=str(tick.ts_init),
+                        trade_id=str(tick.trade_id),
+                        price=str(tick.price),
+                        size=str(tick.size),
+                        aggressor_side=tick.aggressor_side.name,
+                    )
+                    for tick in ticks[-limit:]
+                ],
+            )
