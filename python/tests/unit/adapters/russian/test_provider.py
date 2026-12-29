@@ -3805,6 +3805,94 @@ def test_native_moex_executable_quote_lot(size: int) -> None:
         assert fills == [(106, 20)]
 
 
+@pytest.mark.parametrize(
+    ("algorithm", "params", "expected"),
+    [
+        ("SPLIT", {"max_child_qty": "35", "min_interval_secs": "1"}, [20, 30, 30]),
+        ("TWAP", {"horizon_secs": "3", "interval_secs": "1"}, [20] * 4),
+    ],
+)
+@pytest.mark.parametrize("quantity", [80, 81])
+def test_native_moex_algorithm_lots(
+    algorithm: str,
+    params: dict[str, str],
+    expected: list[int],
+    quantity: int,
+) -> None:
+    """
+    Reject an invalid total before the first fill and route only whole lots.
+    """
+    from nautilus_trader.model import ExecAlgorithmId
+    from nautilus_trader.trading import ExecutionAlgorithmConfig
+    from nautilus_trader.trading import SplitAlgorithm
+    from nautilus_trader.trading import TwapAlgorithm
+
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    algorithm_id = ExecAlgorithmId(algorithm)
+    algorithm_type = SplitAlgorithm if algorithm == "SPLIT" else TwapAlgorithm
+
+    class Probe(Strategy):
+        def on_start(self) -> None:
+            self.clock.set_time_alert_ns("buy", 1_500_000_000)
+
+        def on_time_event(self, event) -> None:
+            if event.name != "buy":
+                return
+
+            order = self.order_factory.market(
+                instrument_id=equity.id,
+                order_side=OrderSide.BUY,
+                quantity=Quantity.from_int(quantity),
+                exec_algorithm_id=algorithm_id,
+                exec_algorithm_params=params,
+            )
+            self.submit_order(order)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_exec_algorithm(
+            algorithm_type(ExecutionAlgorithmConfig(exec_algorithm_id=algorithm_id)),
+        )
+        engine.add_strategy(Probe(StrategyConfig()))
+        engine.add_data(
+            [
+                QuoteTick(
+                    equity.id,
+                    Price.from_str("10.00"),
+                    Price.from_str("10.01"),
+                    Quantity.from_int(100),
+                    Quantity.from_int(100),
+                    ts,
+                    ts,
+                )
+                for ts in range(1_000_000_000, 8_000_000_000, 1_000_000_000)
+            ],
+        )
+        engine.run()
+        orders = engine.cache.orders()
+        if quantity == 81:
+            assert [order.status for order in orders] == [OrderStatus.DENIED]
+            assert not engine.cache.positions_open()
+        else:
+            assert {order.status for order in orders} == {OrderStatus.FILLED}
+            assert sorted(order.filled_qty.as_decimal() for order in orders) == expected
+            assert len({order.exec_spawn_id for order in orders}) == 1
+            assert [position.quantity for position in engine.cache.positions_open()] == [
+                Quantity.from_int(quantity),
+            ]
+    finally:
+        engine.dispose()
+
+
 def _run_lot_probe(equity: Equity, strategy: Strategy, bypass: bool) -> Quantity:
     from nautilus_trader.risk import RiskEngineConfig
 

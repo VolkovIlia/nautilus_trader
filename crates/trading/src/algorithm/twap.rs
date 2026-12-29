@@ -177,6 +177,10 @@ nautilus_execution_algorithm!(TwapAlgorithm, {
         }
 
         let total_qty = order.quantity();
+        let increment = match super::slice_increment(&instrument, &order) {
+            Ok(increment) => increment,
+            Err(reason) => return self.deny_order(&order, Ustr::from(&reason.to_string())),
+        };
         let quotient = total_qty.as_decimal() / Decimal::from(num_intervals);
         let floored = quotient.round_dp_with_strategy(
             u32::from(instrument.size_precision()),
@@ -189,9 +193,7 @@ nautilus_execution_algorithm!(TwapAlgorithm, {
         } else {
             Quantity::from_decimal_dp(floored, instrument.size_precision())
                 .ok()
-                .and_then(|quantity| {
-                    quantity.checked_floor_to_increment(instrument.size_increment())
-                })
+                .and_then(|quantity| quantity.checked_floor_to_increment(increment))
                 .context("cannot round down to the size increment")
         };
         let qty_per_interval = match qty_per_interval {
@@ -204,7 +206,7 @@ nautilus_execution_algorithm!(TwapAlgorithm, {
             }
         };
 
-        if qty_per_interval == total_qty || qty_per_interval < instrument.size_increment() {
+        if qty_per_interval == total_qty || qty_per_interval < increment {
             log::warn!(
                 "Submitting for entire size: qty_per_interval={qty_per_interval}, order_quantity={total_qty}"
             );
@@ -841,6 +843,43 @@ mod tests {
         let mut scheduled = vec![first];
         scheduled.extend(&algo.scheduled_orders[&primary_id].remaining_sizes);
         scheduled
+    }
+
+    #[rstest]
+    #[case("MOEX", &[20, 20, 20, 20])]
+    #[case("XNAS", &[26, 26, 26, 2])]
+    fn test_twap_required_order_lots(#[case] venue: &str, #[case] expected: &[u64]) {
+        use nautilus_model::{instruments::stubs::equity_aapl, orders::OrderTestBuilder};
+
+        let mut algo = create_twap_algorithm();
+        register_algorithm(&mut algo);
+        let mut equity = equity_aapl();
+        equity.id = InstrumentId::from(format!("TEST.{venue}").as_str());
+        equity.lot_size = Some(Quantity::from(10));
+        let primary_id = ClientOrderId::from("O-001");
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(equity.id)
+            .client_order_id(primary_id)
+            .exec_algorithm_id(ExecAlgorithmId::from("TWAP"))
+            .exec_spawn_id(primary_id)
+            .exec_algorithm_params(
+                [
+                    ("horizon_secs".into(), "60".into()),
+                    ("interval_secs".into(), "20".into()),
+                ]
+                .into(),
+            )
+            .quantity(Quantity::from(80))
+            .build();
+        algo.core
+            .cache_rc()
+            .borrow_mut()
+            .add_instrument(InstrumentAny::Equity(equity))
+            .unwrap();
+        algo.on_order(order).unwrap();
+
+        let expected: Vec<_> = expected.iter().copied().map(Quantity::from).collect();
+        assert_eq!(scheduled_sizes(&algo, primary_id), expected);
     }
 
     #[rstest]
