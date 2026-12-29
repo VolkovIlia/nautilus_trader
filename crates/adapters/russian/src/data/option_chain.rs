@@ -134,7 +134,9 @@ impl RussianHistoryDataClient {
         &self,
         request: RequestOptionChainReferencePrice,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.tasks.len() < 4, "market request admission exhausted");
+        let slot = Arc::clone(&self.request_slots)
+            .try_acquire_owned()
+            .context("market request admission exhausted")?;
         let Provider::TBank(client) = &self.provider else {
             anyhow::bail!("MOEX ISS option chain references are unsupported");
         };
@@ -152,6 +154,7 @@ impl RussianHistoryDataClient {
         let client_id = self.id;
         self.tasks
             .spawn_named("tbank-option-chain-reference", async move {
+                let _slot = slot;
                 let result = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,

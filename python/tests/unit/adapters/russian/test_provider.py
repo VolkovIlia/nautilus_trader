@@ -9091,6 +9091,99 @@ async def test_live_node_offline_trade_receipt_and_complete_batch(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
 @pytest.mark.asyncio
+async def test_live_node_fills_staggered_trade_catalog_gaps(tmp_path: Path) -> None:
+    """
+    Recover eight distinct missing intervals and replay after losing the broker cache.
+    """
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    end = start + timedelta(seconds=50)
+    raw = tmp_path / "source"
+    empty = tmp_path / "empty"
+    catalog = tmp_path / "catalog"
+    for path in (raw, empty, catalog):
+        path.mkdir()
+
+    instruments = []
+    bars = []
+
+    for index in range(8):
+        item = InstrumentId.from_str(f"TEST{index}-TQBR.MOEX")
+        uid = f"share-{index}"
+        instruments.append(item)
+        bar_type = BarType.from_str(f"{item}-1-MINUTE-LAST-EXTERNAL")
+        bars.append((RussianBarMapping(bar_type, 2, 0, "10"), uid))
+        rows = [_trade_row(at) | {"instrumentUid": uid} for at in (start, end)]
+        _trade_minute(raw, start, rows, instrument=str(item), uid=uid)
+
+    async def run(ids, until, write):
+        config = LiveNodeConfig(
+            environment=Environment.SANDBOX,
+            trader_id=TraderId("CACHE-003"),
+            catalogs=[DataCatalogConfig(str(catalog), name="moex", read_only=not write)],
+        )
+
+        client = TBankDataClientConfig(
+            bars,
+            "sandbox",
+            "test-token",
+            cache_directory=raw if write else empty,
+            offline=True,
+        )
+
+        node = (
+            LiveNodeBuilder.from_config("TBANK-GAPS", config)
+            .with_reconciliation(False)
+            .with_delay_post_stop_secs(0)
+            .add_data_client(None, TBankDataClientFactory(), client)
+            .build()
+        )
+        handle = node.handle()
+        received = []
+        completed = []
+
+        class Reader(Strategy):
+            def on_start(self):
+                self.request_id = self.request_trades(
+                    ids,
+                    start=start,
+                    end=until,
+                    client_id=TBANK_CLIENT_ID,
+                    params={"assumed_delay_ns": 0, "update_catalog": write, "catalog_name": "moex"},
+                )
+
+            def on_historical_trades(self, trades):
+                received.extend(trades)
+
+            def on_data_response(self, response):
+                if response.completed:
+                    completed.append((response.correlation_id, response.failure_reason))
+                    handle.stop()
+
+        reader = Reader(StrategyConfig())
+        node.add_strategy(reader)
+        timeout = asyncio.get_running_loop().call_later(5, handle.stop)
+        try:
+            await node.run_async()
+            assert completed == [(reader.request_id, None)]
+            assert all(t.ts_event == t.ts_init for t in received)
+            return received
+        finally:
+            timeout.cancel()
+            node.dispose()
+
+    for index, item in enumerate(instruments):
+        (first,) = await run([item], start + timedelta(seconds=index + 1), True)
+        assert first.instrument_id == item
+
+    filled = await run(instruments, end, True)
+    assert [t.instrument_id for t in filled] == instruments * 2
+    assert len({t.trade_id for t in filled}) == 16
+    restored = await run(instruments, end, False)
+    assert restored == filled
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
 @pytest.mark.parametrize("complete", [True, False])
 async def test_large_selection_trade_history_through_live_node(
     tmp_path: Path,

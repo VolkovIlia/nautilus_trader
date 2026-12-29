@@ -154,7 +154,9 @@ impl RussianHistoryDataClient {
             self.connected && request.client.is_none_or(|id| id == self.id),
             "invalid market snapshot routing"
         );
-        anyhow::ensure!(self.tasks.len() < 4, "market request admission exhausted");
+        let slot = Arc::clone(&self.request_slots)
+            .try_acquire_owned()
+            .context("market request admission exhausted")?;
         anyhow::ensure!(
             (1..=50).contains(&request.depth),
             "snapshot depth must be 1..=50"
@@ -170,6 +172,7 @@ impl RussianHistoryDataClient {
         let request_id = request.request_id;
 
         self.tasks.spawn_named("tbank-book-request", async move {
+            let _slot = slot;
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,

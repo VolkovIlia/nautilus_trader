@@ -101,10 +101,9 @@ impl RussianHistoryDataClient {
     }
 
     fn refresh_definitions(&self, request: DefinitionRequest) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.tasks.len() < 4,
-            "instrument request admission exhausted"
-        );
+        let slot = Arc::clone(&self.request_slots)
+            .try_acquire_owned()
+            .context("instrument request admission exhausted")?;
         let source = self
             .instruments
             .as_ref()
@@ -118,6 +117,7 @@ impl RussianHistoryDataClient {
         let cancel = self.tasks.cancellation_token();
         self.tasks
             .spawn_named("tbank-instrument-request", async move {
+                let _slot = slot;
                 let result = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,

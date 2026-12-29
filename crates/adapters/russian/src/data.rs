@@ -447,6 +447,7 @@ pub struct RussianHistoryDataClient {
     selections: HashMap<BarType, Selection>,
     sender: EventSender<DataEvent>,
     tasks: TaskGroup,
+    request_slots: Arc<tokio::sync::Semaphore>,
     connected: bool,
     streams: Subscriptions,
     historical_terms: Option<std::sync::Arc<TermsBook>>,
@@ -513,6 +514,7 @@ impl RussianHistoryDataClient {
             selections: index,
             sender,
             tasks: TaskGroup::new(),
+            request_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             connected: false,
             streams: Subscriptions::new(id),
             historical_terms: None,
@@ -520,6 +522,26 @@ impl RussianHistoryDataClient {
             calendars: HashMap::new(),
             history_cache: None,
         })
+    }
+
+    // One catalog request can fan out into a separate missing interval per
+    // instrument. Bound queued work independently of concurrent broker calls.
+    fn spawn_history(&self, work: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.tasks.len() < 64,
+            "historical request admission exhausted"
+        );
+        let slots = Arc::clone(&self.request_slots);
+        let cancel = self.tasks.cancellation_token();
+        self.tasks.spawn(async move {
+            let _slot = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                permit = slots.acquire() => permit.expect("request semaphore is never closed"),
+            };
+            work.await;
+        })?;
+        Ok(())
     }
 
     fn bar_selection(&self, bar_type: BarType) -> anyhow::Result<Selection> {
@@ -1003,10 +1025,6 @@ impl DataClient for RussianHistoryDataClient {
             self.connected && request.client_id.is_none_or(|id| id == self.id),
             "invalid historical request routing"
         );
-        anyhow::ensure!(
-            self.tasks.len() < 4,
-            "historical request admission exhausted"
-        );
         let bar_type = request.single_bar_type()?;
         let selection = self.bar_selection(bar_type)?;
         let start = request.start.context("explicit UTC start is required")?;
@@ -1074,7 +1092,7 @@ impl DataClient for RussianHistoryDataClient {
         let provider = self.provider.clone();
         let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
-        self.tasks.spawn(async move {
+        self.spawn_history(async move {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -1194,7 +1212,9 @@ impl DataClient for RussianHistoryDataClient {
             self.connected && request.client_id.is_none_or(|id| id == self.id),
             "invalid quote request routing"
         );
-        anyhow::ensure!(self.tasks.len() < 4, "market request admission exhausted");
+        let slot = Arc::clone(&self.request_slots)
+            .try_acquire_owned()
+            .context("market request admission exhausted")?;
         validate_quote_request(&request)?;
         let Provider::TBank(client) = &self.provider else {
             anyhow::bail!("MOEX ISS current quotes are unsupported");
@@ -1210,6 +1230,7 @@ impl DataClient for RussianHistoryDataClient {
         let cancel = self.tasks.cancellation_token();
         let client_id = self.id;
         self.tasks.spawn_named("tbank-quote-request", async move {
+            let _slot = slot;
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -1250,10 +1271,6 @@ impl DataClient for RussianHistoryDataClient {
             "invalid historical request routing"
         );
         anyhow::ensure!(
-            self.tasks.len() < 4,
-            "historical request admission exhausted"
-        );
-        anyhow::ensure!(
             request.limit.is_none() || request.instrument_ids.len() == 1,
             "a trade limit requires one instrument"
         );
@@ -1286,7 +1303,7 @@ impl DataClient for RussianHistoryDataClient {
         let cancel = self.tasks.cancellation_token();
         let client_id = request.client_id.unwrap_or(self.id);
 
-        self.tasks.spawn(async move {
+        self.spawn_history(async move {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -1938,9 +1955,11 @@ mod tests {
         assert_eq!(full.correlation_id(), &request_id);
     }
 
-    #[rstest::rstest]
-    fn historical_requests_reject_another_client_before_provider_access() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    fn history_client() -> (
+        RussianHistoryDataClient,
+        tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
         set_data_event_sender(tx);
         let (universe, _) =
             TBankInstrumentUniverse::from_shares(vec![listing()], 20_u64.into()).unwrap();
@@ -1954,6 +1973,58 @@ mod tests {
         )
         .unwrap();
         client.connected = true;
+        (client, rx)
+    }
+
+    #[tokio::test]
+    async fn history_admission_bounds_work_and_cancels_waiters_on_shutdown() {
+        let (client, _events) = history_client();
+        let held = client.request_slots.try_acquire().unwrap();
+        let (started, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        let release = tokio_util::sync::CancellationToken::new();
+
+        for _ in 0..64 {
+            let tx = started.clone();
+            let cancel = release.clone();
+            client
+                .spawn_history(async move {
+                    tx.send(()).unwrap();
+                    cancel.cancelled().await;
+                })
+                .unwrap();
+        }
+        assert!(client.spawn_history(async {}).is_err());
+
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(client.request_slots.available_permits(), 0);
+        assert!(receiver.try_recv().is_err());
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(client.request_slots.try_acquire().is_err());
+
+        client.tasks.begin_shutdown();
+        release.cancel();
+        client
+            .tasks
+            .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(client.request_slots.available_permits(), 4);
+    }
+
+    #[rstest::rstest]
+    fn historical_requests_reject_another_client_before_provider_access() {
+        let (client, mut rx) = history_client();
         let other = Some(ClientId::from("OTHER"));
         let minute: BarType = "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap();
         let bars = RequestBars::new(

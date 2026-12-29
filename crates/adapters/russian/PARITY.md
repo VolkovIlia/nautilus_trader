@@ -608,6 +608,19 @@ cannot invalidate existing coverage. For offline replay, register the
 populated catalog as read-only and omit `update_catalog`. A fully covered
 interval works without a broker connection.
 
+A single request can produce several client requests when each instrument has
+a different coverage gap. The data client admits historical bars and trades
+while it has fewer than 64 outstanding request tasks. Up to four requests run
+at once across history, quotes, books, reference prices and instrument refreshes.
+Current observations require an immediately available slot. Disconnecting
+cancels history waiting for a slot.
+
+For recent trades, configure `cache_directory` on the T-Bank data client
+when recording and retain it for offline use. The Parquet catalog extends
+adjacent coverage for an empty response, but an isolated empty interval
+has no file to extend. With `offline=True`, the client can recover those
+minutes from the original cache. A missing minute fails the request.
+
 ### T-Bank account inventory
 
 Use `client.open_accounts().await?` on `TBankClient` in Rust or
