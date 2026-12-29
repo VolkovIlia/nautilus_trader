@@ -6941,6 +6941,82 @@ fn test_journal_halt_denies_each_amendment_with_original_cause(
 }
 
 #[rstest]
+fn test_persistence_checked_after_local_order_creation(
+    mut execution_engine: ExecutionEngine,
+    #[values(false, true)] list: bool,
+) {
+    let instrument = audusd_sim();
+    let client_id = ClientId::from("STUB");
+    let client = StubExecutionClient::new(
+        client_id,
+        AccountId::from("SIM-001"),
+        instrument.id.venue,
+        OmsType::Netting,
+        None,
+    );
+    let submitted = client.submitted_order_ids();
+    execution_engine.register_client(Box::new(client)).unwrap();
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_instrument(instrument.clone().into())
+        .unwrap();
+    let make = |id: &str| {
+        OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from(id))
+            .quantity(Quantity::from(100_000))
+            .build()
+    };
+    let orders = [make("O-FIRST"), make("O-SECOND")];
+    let first = &orders[0];
+    let command = if list {
+        TradingCommand::SubmitOrderList(SubmitOrderList::new(
+            first.trader_id(),
+            Some(client_id),
+            first.strategy_id(),
+            OrderList::new(
+                OrderListId::from("L-STORAGE"),
+                instrument.id,
+                first.strategy_id(),
+                orders.iter().map(Order::client_order_id).collect(),
+                UnixNanos::default(),
+            ),
+            orders.iter().map(|o| o.init_event().clone()).collect(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+    } else {
+        TradingCommand::SubmitOrder(SubmitOrder::from_order(
+            first,
+            first.trader_id(),
+            Some(client_id),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        ))
+    };
+    // Report failure only after local order preparation has changed the cache.
+    execution_engine.set_persistence_check(|cache, _| {
+        cache
+            .order_exists(&ClientOrderId::from("O-FIRST"))
+            .then_some("writer failed")
+    });
+    execution_engine.execute(command);
+    assert!(submitted.borrow().is_empty());
+
+    for order in orders.iter().take(if list { 2 } else { 1 }) {
+        let cached = cached_order_or(&execution_engine, order);
+        assert!(matches!(cached.last_event(), OrderEventAny::Denied(event)
+            if event.reason == "writer failed"));
+    }
+}
+
+#[rstest]
 fn test_journal_halt_denies_uncached_submissions(
     mut execution_engine: ExecutionEngine,
     #[values(false, true)] list: bool,

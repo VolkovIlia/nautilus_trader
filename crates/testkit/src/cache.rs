@@ -69,6 +69,7 @@ struct TestCacheDatabaseState {
     fail_update_position_id: Option<PositionId>,
     updated_positions: Vec<Position>,
     drain: Option<PendingDrain>,
+    persistence_healthy: Option<bool>,
 }
 
 /// Shared control and observation handle for [`TestCacheDatabase`].
@@ -88,6 +89,11 @@ impl TestCacheDatabaseControl {
             },
             control,
         )
+    }
+
+    /// Set the writer health observed by the next cache check.
+    pub fn set_persistence_healthy(&self, healthy: Option<bool>) {
+        self.state.lock().persistence_healthy = healthy;
     }
 
     /// Signal the next write barrier and hold it until the test supplies a result.
@@ -204,6 +210,10 @@ pub struct TestCacheDatabase {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for TestCacheDatabase {
+    fn persistence_healthy(&self) -> Option<bool> {
+        self.control.state.lock().persistence_healthy
+    }
+
     fn drain_writes(&self) -> Option<CacheWriteBarrier> {
         let (started, receiver) = self.control.state.lock().drain.take()?;
         let _ = started.send(());

@@ -435,9 +435,14 @@ impl NautilusKernel {
             clock.clone(),
             cache.clone(),
         );
-        let risk_engine = Rc::new(RefCell::new(risk_engine));
+        let mut exec_engine =
+            ExecutionEngine::new(clock.clone(), cache.clone(), config.exec_engine());
 
-        let exec_engine = ExecutionEngine::new(clock.clone(), cache.clone(), config.exec_engine());
+        if risk_engine.config().require_healthy_persistence {
+            exec_engine.set_persistence_check(RiskEngine::persistence_denial);
+        }
+
+        let risk_engine = Rc::new(RefCell::new(risk_engine));
         let exec_engine = Rc::new(RefCell::new(exec_engine));
 
         let order_emulator = OrderEmulatorAdapter::with_config(
@@ -2633,6 +2638,125 @@ mod risk_config_validation_tests {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("initial_trading_state"));
         assert_eq!(get_message_bus().borrow().trader_id, existing_trader_id);
+    }
+
+    #[rstest]
+    #[case::failed(true, Some(false), true)]
+    #[case::unknown(true, None, true)]
+    #[case::healthy(true, Some(true), false)]
+    #[case::disabled(false, Some(false), false)]
+    fn test_kernel_rechecks_persistence_after_risk_admission(
+        #[case] enabled: bool,
+        #[case] health: Option<bool>,
+        #[case] denied: bool,
+        #[values(false, true)] bypass: bool,
+    ) {
+        use nautilus_common::{
+            messages::execution::{CancelAllOrders, QueryAccount, SubmitOrder, TradingCommand},
+            msgbus::{self, stubs::get_any_saving_handler},
+            runner::with_deferred_trading_commands,
+        };
+        use nautilus_core::UnixNanos;
+        use nautilus_execution::engine::config::ExecutionEngineConfig;
+        use nautilus_model::{
+            accounts::stubs::cash_account_million_usd,
+            enums::{OrderSide, OrderType},
+            events::{OrderEventAny, account::stubs::cash_account_state_million_usd},
+            identifiers::{AccountId, ClientId},
+            instruments::stubs::audusd_sim,
+            orders::{Order, OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use nautilus_testkit::cache::TestCacheDatabaseControl;
+
+        let (database, control) = TestCacheDatabaseControl::create();
+        control.set_persistence_healthy(Some(true));
+        let client = ClientId::from("EXTERNAL");
+        let kernel = NautilusKernelBuilder::default()
+            .with_cache_database(Box::new(database))
+            .with_risk_engine_config(RiskEngineConfig {
+                require_healthy_persistence: enabled,
+                bypass,
+                ..Default::default()
+            })
+            .with_exec_engine_config(ExecutionEngineConfig {
+                external_clients: Some(vec![client]),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let cache = kernel.cache();
+        let mut state = cash_account_state_million_usd("1000000 USD", "0 USD", "1000000 USD");
+        state.account_id = AccountId::from("SIM-001");
+        cache
+            .borrow_mut()
+            .add_account(cash_account_million_usd(state).into())
+            .unwrap();
+        let instrument = audusd_sim();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .side(OrderSide::Buy)
+            .price(Price::from("0.65000"))
+            .instrument_id(instrument.id)
+            .quantity(Quantity::from(100_000))
+            .build();
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.into())
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client), false)
+            .unwrap();
+        let submit = TradingCommand::SubmitOrder(SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        ));
+        let cancel = TradingCommand::CancelAllOrders(CancelAllOrders::new(
+            order.trader_id(),
+            Some(client),
+            order.strategy_id(),
+            order.instrument_id(),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ));
+        let query = TradingCommand::QueryAccount(QueryAccount::new(
+            order.trader_id(),
+            Some(client),
+            AccountId::from("SIM-001"),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ));
+        let pattern: msgbus::MStr<msgbus::Pattern> = "commands.trading.EXTERNAL".into();
+        let (handler, saved) = get_any_saving_handler::<TradingCommand>(None);
+        msgbus::subscribe_any(pattern, handler.clone(), None);
+        with_deferred_trading_commands(|| {
+            kernel.risk_engine.borrow_mut().execute(submit.clone());
+            assert_eq!(kernel.exec_engine.borrow().command_count(), 0);
+            control.set_persistence_healthy(health);
+        });
+        assert_eq!(kernel.exec_engine.borrow().command_count(), 1);
+        kernel.exec_engine.borrow().execute(cancel.clone());
+        kernel.risk_engine.borrow_mut().execute(query.clone());
+        msgbus::unsubscribe_any(pattern, &handler);
+
+        if denied {
+            assert_eq!(saved.get_messages(), vec![cancel, query]);
+            let cache = cache.borrow();
+            let cached = cache.order(&order.client_order_id()).unwrap();
+            assert!(matches!(cached.last_event(), OrderEventAny::Denied(event)
+                if event.reason == "Cache persistence failed or unavailable"));
+        } else {
+            assert_eq!(saved.get_messages(), vec![submit, cancel, query]);
+        }
     }
 
     #[rstest]

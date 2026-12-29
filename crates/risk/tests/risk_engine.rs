@@ -4902,6 +4902,81 @@ fn test_persistence_guard_requires_identified_reducing_exit(
 }
 
 #[rstest]
+#[case::exact_exit("1.000", true)]
+#[case::over_close("1.500", false)]
+#[case::closed("2.000", false)]
+fn test_persistence_guard_rechecks_remaining_position_after_another_fill(
+    #[case] filled: &str,
+    #[case] allowed: bool,
+    client_id_binance: ClientId,
+    instrument_eth_usdt: InstrumentAny,
+    mut simple_cache: Cache,
+) {
+    let instrument = instrument_eth_usdt;
+    simple_cache.add_instrument(instrument.clone()).unwrap();
+    add_margin_account_for_close_position(&mut simple_cache);
+    let id = PositionId::from("P-STORAGE");
+    add_position_for_close_position(
+        &mut simple_cache,
+        &instrument,
+        Quantity::from("2.000"),
+        id,
+        PositionSide::Long,
+    );
+    let order = reducing_order(
+        instrument.id(),
+        ClientOrderId::from("O-QUEUED"),
+        OrderSide::Sell,
+        Quantity::from("1.000"),
+        true,
+    );
+    simple_cache
+        .add_order(order.clone(), Some(id), Some(client_id_binance), false)
+        .unwrap();
+    let command = reducing_command(
+        order.trader_id(),
+        client_id_binance,
+        order.strategy_id(),
+        &order,
+        Some(id),
+        UnixNanos::default(),
+    );
+    assert_eq!(
+        RiskEngine::persistence_denial(&simple_cache, Some(&command)),
+        None
+    );
+
+    let other = reducing_order(
+        instrument.id(),
+        ClientOrderId::from("O-OTHER"),
+        OrderSide::Sell,
+        Quantity::from(filled),
+        true,
+    );
+    let mut fill = order_filled(
+        &other,
+        &instrument,
+        None,
+        Some(AccountId::from("BINANCE-001")),
+        Some(VenueOrderId::from("V-OTHER")),
+        None,
+        None,
+        Some(Price::from("10")),
+        None,
+        None,
+        None,
+    );
+    fill.position_id = Some(id);
+    fill.trade_id = TradeId::from("T-OTHER");
+    simple_cache.update_position_from_fill(id, &fill).unwrap();
+
+    assert_eq!(
+        RiskEngine::persistence_denial(&simple_cache, Some(&command)).is_none(),
+        allowed
+    );
+}
+
+#[rstest]
 fn test_persistence_guard_covers_direct_mixed_admission(instrument_eth_usdt: InstrumentAny) {
     use nautilus_model::financial::{ExactMoney, FuturesCollateral};
 

@@ -733,17 +733,22 @@ impl RiskEngine {
             return;
         }
 
-        if self.persistence_restricted() {
-            match &command {
-                TradingCommand::SubmitOrder(submit) if self.is_persistence_exit(submit) => {}
-                TradingCommand::SubmitOrder(_)
-                | TradingCommand::SubmitOrderList(_)
+        if self.config.require_healthy_persistence {
+            let denial = match &command {
+                TradingCommand::SubmitOrder(submit) => {
+                    Self::persistence_denial(&self.cache.borrow(), Some(submit))
+                }
+                TradingCommand::SubmitOrderList(_)
                 | TradingCommand::ModifyOrder(_)
                 | TradingCommand::ModifyOrders(_) => {
-                    self.deny_command(command, PERSISTENCE_UNAVAILABLE);
-                    return;
+                    Self::persistence_denial(&self.cache.borrow(), None)
                 }
-                _ => {}
+                _ => None,
+            };
+
+            if let Some(reason) = denial {
+                self.deny_command(command, reason);
+                return;
             }
         }
 
@@ -1103,7 +1108,8 @@ impl RiskEngine {
         fee_bound: ExactMoney,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.persistence_restricted() || self.is_persistence_exit(command),
+            !self.persistence_restricted()
+                || Self::is_persistence_exit(&self.cache.borrow(), command),
             PERSISTENCE_UNAVAILABLE
         );
         anyhow::ensure!(
@@ -1188,7 +1194,8 @@ impl RiskEngine {
         economics: BondOrderEconomics,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.persistence_restricted() || self.is_persistence_exit(command),
+            !self.persistence_restricted()
+                || Self::is_persistence_exit(&self.cache.borrow(), command),
             PERSISTENCE_UNAVAILABLE
         );
         anyhow::ensure!(
@@ -1859,7 +1866,8 @@ impl RiskEngine {
     ) -> anyhow::Result<()> {
         use nautilus_common::messages::execution::futures::FuturesCommandLane;
         anyhow::ensure!(
-            !self.persistence_restricted() || self.is_persistence_exit(command),
+            !self.persistence_restricted()
+                || Self::is_persistence_exit(&self.cache.borrow(), command),
             PERSISTENCE_UNAVAILABLE
         );
         anyhow::ensure!(
@@ -2258,11 +2266,25 @@ impl RiskEngine {
             && self.cache.borrow().persistence_healthy() != Some(true)
     }
 
-    fn is_persistence_exit(&self, command: &SubmitOrder) -> bool {
-        self.cache
-            .borrow()
+    /// Checks the current writer and position before admitting or dispatching exposure.
+    ///
+    /// Pass the single submission for exit validation, or `None` for lists and amendments.
+    /// The kernel installs this check only when persistence protection is enabled.
+    /// Reading the cache directly also works during synchronous risk dispatch.
+    #[must_use]
+    pub fn persistence_denial(
+        cache: &Cache,
+        submission: Option<&SubmitOrder>,
+    ) -> Option<&'static str> {
+        (cache.persistence_healthy() != Some(true)
+            && !submission.is_some_and(|submit| Self::is_persistence_exit(cache, submit)))
+        .then_some(PERSISTENCE_UNAVAILABLE)
+    }
+
+    fn is_persistence_exit(cache: &Cache, command: &SubmitOrder) -> bool {
+        cache
             .order(&command.client_order_id)
-            .is_some_and(|order| self.is_reducing_submission(command, &order))
+            .is_some_and(|order| Self::is_reducing_submission(cache, command, &order))
     }
 
     fn matches_submission(command: &SubmitOrder, order: &OrderAny) -> bool {
@@ -2275,7 +2297,7 @@ impl RiskEngine {
         }
     }
 
-    fn is_reducing_submission(&self, command: &SubmitOrder, order: &OrderAny) -> bool {
+    fn is_reducing_submission(cache: &Cache, command: &SubmitOrder, order: &OrderAny) -> bool {
         // Both restricted modes must authorize the actual outgoing command.
         // A cached reduce-only flag alone cannot establish what will be sent.
         Self::matches_submission(command, order)
@@ -2286,29 +2308,28 @@ impl RiskEngine {
             && order.is_reduce_only()
             && order.quantity().is_positive()
             && command.instrument_id == order.instrument_id()
-            && self
-                .identified_open_position(command, order)
-                .is_some_and(|(side, quantity)| {
+            && Self::identified_open_position(cache, command, order).is_some_and(
+                |(side, quantity)| {
                     order.would_reduce_only(side, quantity) && order.quantity() <= quantity
-                })
+                },
+            )
     }
 
     fn reduces_identified_open_position(&self, command: &SubmitOrder, order: &OrderAny) -> bool {
-        self.identified_open_position(command, order)
+        Self::identified_open_position(&self.cache.borrow(), command, order)
             .is_some_and(|(side, quantity)| order.would_reduce_only(side, quantity))
     }
 
     fn identified_open_position(
-        &self,
+        cache: &Cache,
         command: &SubmitOrder,
         order: &OrderAny,
     ) -> Option<(PositionSide, Quantity)> {
         let position_id = command.position_id?;
         let account_id =
-            self.order_account_id(order, command.client_id, command.instrument_id.venue);
+            Self::order_account_id(cache, order, command.client_id, command.instrument_id.venue);
 
         let position = {
-            let cache = self.cache.borrow();
             if cache.position_id(&order.client_order_id()).copied() != Some(position_id) {
                 return None;
             }
@@ -3096,7 +3117,12 @@ impl RiskEngine {
         let mut orders_by_account: AHashMap<Option<AccountId>, Vec<&OrderAny>> = AHashMap::new();
         for order in orders {
             orders_by_account
-                .entry(self.order_account_id(order, client_id, venue))
+                .entry(Self::order_account_id(
+                    &self.cache.borrow(),
+                    order,
+                    client_id,
+                    venue,
+                ))
                 .or_default()
                 .push(order);
         }
@@ -3173,7 +3199,7 @@ impl RiskEngine {
     // client, or a command no registered client handles, uses the single account issued under the
     // venue.
     fn order_account_id(
-        &self,
+        cache: &Cache,
         order: &OrderAny,
         client_id: Option<ClientId>,
         venue: Venue,
@@ -3181,8 +3207,6 @@ impl RiskEngine {
         if let Some(account_id) = order.account_id() {
             return Some(account_id);
         }
-
-        let cache = self.cache.borrow();
 
         let routed_account_id = || {
             cache
@@ -4071,7 +4095,7 @@ impl RiskEngine {
                         return;
                     };
 
-                    if self.is_reducing_submission(&submit_order, &order) {
+                    if Self::is_reducing_submission(&self.cache.borrow(), &submit_order, &order) {
                         self.record_reservations(reservations);
                         self.throttler_submit
                             .send(TradingCommand::SubmitOrder(submit_order));

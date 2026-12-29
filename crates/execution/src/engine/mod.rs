@@ -150,6 +150,8 @@ const TIMER_PURGE_ACCOUNT_EVENTS: &str = "ExecEngine_PURGE_ACCOUNT_EVENTS";
 /// Explicit cancellation route owned by an isolated dated backtest ledger.
 pub type BondCancelRoute = Rc<dyn Fn(&CancelOrder) -> anyhow::Result<()>>;
 
+type PersistenceCheck = fn(&Cache, Option<&SubmitOrder>) -> Option<&'static str>;
+
 pub struct ExecutionEngine {
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
@@ -170,6 +172,7 @@ pub struct ExecutionEngine {
     filtered_unclaimed_external_order_count: u64,
     snapshot_anchorer: Option<SnapshotAnchorer>,
     journal_halt_probe: Option<Rc<dyn Fn() -> bool>>,
+    persistence_check: Option<PersistenceCheck>,
     execution_facts: execution_facts::ExecutionFactIndex,
 }
 
@@ -356,6 +359,7 @@ impl ExecutionEngine {
             filtered_unclaimed_external_order_count: 0,
             snapshot_anchorer: None,
             journal_halt_probe: None,
+            persistence_check: None,
             execution_facts: execution_facts::ExecutionFactIndex::default(),
         }
     }
@@ -481,6 +485,12 @@ impl ExecutionEngine {
     /// Installs the current journal's fail-stop check at command dispatch.
     pub fn set_journal_halt_probe(&mut self, probe: Option<Rc<dyn Fn() -> bool>>) {
         self.journal_halt_probe = probe;
+    }
+
+    /// Installs the risk engine's cache persistence check for queued commands.
+    /// Only individual submissions can qualify as reducing exits.
+    pub fn set_persistence_check(&mut self, check: PersistenceCheck) {
+        self.persistence_check = Some(check);
     }
 
     /// Sets the cache snapshot anchorer.
@@ -4741,6 +4751,19 @@ impl ExecutionEngine {
         }
     }
 
+    fn dispatch_denial(&self, submission: Option<&SubmitOrder>) -> Option<&'static str> {
+        if self
+            .journal_halt_probe
+            .as_ref()
+            .is_some_and(|halted| halted())
+        {
+            return Some("Event store halted");
+        }
+
+        self.persistence_check
+            .and_then(|check| check(&self.cache.borrow(), submission))
+    }
+
     fn execute_command(&self, command: TradingCommand) {
         self.command_count.set(self.command_count.get() + 1);
 
@@ -4880,24 +4903,27 @@ impl ExecutionEngine {
             }
         }
 
-        // Commands may have passed risk before capture failed. Keep cancellation
-        // and reconciliation available while the node drains pending events.
-        if self
-            .journal_halt_probe
-            .as_ref()
-            .is_some_and(|halted| halted())
-        {
-            match &command {
-                TradingCommand::SubmitOrder(_) | TradingCommand::SubmitOrderList(_) => {
-                    self.deny_submission(&command, "Event store halted");
+        // A writer can fail while an admitted command is waiting for dispatch.
+        match &command {
+            TradingCommand::SubmitOrder(cmd) => {
+                if let Some(reason) = self.dispatch_denial(Some(cmd)) {
+                    self.deny_submission(&command, reason);
                     return;
                 }
-                TradingCommand::ModifyOrder(_) | TradingCommand::ModifyOrders(_) => {
-                    self.deny_routed_command(command, "Event store halted");
-                    return;
-                }
-                _ => {}
             }
+            TradingCommand::SubmitOrderList(_) => {
+                if let Some(reason) = self.dispatch_denial(None) {
+                    self.deny_submission(&command, reason);
+                    return;
+                }
+            }
+            TradingCommand::ModifyOrder(_) | TradingCommand::ModifyOrders(_) => {
+                if let Some(reason) = self.dispatch_denial(None) {
+                    self.deny_routed_command(command, reason);
+                    return;
+                }
+            }
+            _ => {}
         }
 
         // Status may have changed while the command waited in a queue.
@@ -5482,6 +5508,12 @@ impl ExecutionEngine {
             return;
         }
 
+        // Preparing the order and claiming its route can itself enqueue writes.
+        if let Some(reason) = self.dispatch_denial(Some(&cmd)) {
+            self.deny_order(&order, reason);
+            return;
+        }
+
         if self.config.manage_own_order_books {
             self.add_to_own_order_book(&order);
         }
@@ -5634,6 +5666,12 @@ impl ExecutionEngine {
             .to_string();
 
             self.deny_orders(&orders, &reason);
+            return;
+        }
+
+        // Preparing the order and claiming its route can itself enqueue writes.
+        if let Some(reason) = self.dispatch_denial(None) {
+            self.deny_orders(&orders, reason);
             return;
         }
 

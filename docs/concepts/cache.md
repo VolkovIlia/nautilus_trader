@@ -202,8 +202,10 @@ also depends on the server's persistence settings.
 
 With the option enabled, a failed or unavailable writer blocks submissions,
 lists and modifications at RiskEngine admission, including in bypass mode.
-A single reduce-only order can proceed through the remaining checks if it
-matches a known open position and stays within its quantity. Cancellations
+The kernel also checks writer health in ExecutionEngine before dispatch to
+a local or external client. A single reduce-only order can proceed through
+the remaining checks if it matches a known open position and stays within
+its current quantity. A fill during queueing can change that quantity. Cancellations
 and account queries remain available. This check cannot retract dispatched
 commands or detect a failure before the writer reports it. A healthy signal
 does not guarantee that outstanding writes have committed.
