@@ -6692,6 +6692,24 @@ async def test_position_reports_require_scope_and_age_before_broker_io() -> None
         await client.position_status_reports("account", ambiguous, 1_000_000_000)
 
 
+def test_trading_schedule_groups_round_trip_mixed_boards() -> None:
+    """
+    Retain unresolved schedules without assigning the venue's default calendar.
+    """
+    other = SHARE | {"uid": "other", "classCode": "TQTF", "exchange": "MoEx"}
+    missing = SHARE | {"uid": "missing", "classCode": "TQTD", "exchange": "UNKNOWN"}
+    fx = currency_listing("kzt", 100) | {"exchange": "fx"}
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["share", other], ["currency", fx], ["share", missing], ["share", SHARE]]),
+        100,
+    )
+    first, pair, unresolved, last = (row[0] for row in provider.mappings)
+    expected = {"MOEX": [first, last], "FX": [pair], None: [unresolved]}
+    assert provider.trading_schedule_groups() == expected
+    restored = TBankInstrumentProvider.from_snapshot_json(provider.snapshot_json())
+    assert restored.trading_schedule_groups() == expected
+
+
 def test_schedule_archive_verifies_publication_and_request_offline() -> None:
     """
     Replay an independently encoded schedule without credentials.
@@ -6726,6 +6744,29 @@ def test_schedule_archive_verifies_publication_and_request_offline() -> None:
         received,
         [("2025-02-03T00:00:00Z", True, [window])],
     )
+
+    shifted = raw.replace(b"2025-02-03", b"2025-02-04")
+    wrong_day = json.dumps(
+        publication | {"bytes": list(shifted), "sha256": hashlib.sha256(shifted).hexdigest()},
+    ).encode()
+    with pytest.raises(ValueError, match="outside requested UTC dates"):
+        restore(wrong_day, hashlib.sha256(wrong_day).hexdigest(), **request)
+
+    next_day = end.replace(day=4, hour=0, minute=0)
+    extended = json.dumps(
+        publication
+        | {
+            "bytes": list(shifted),
+            "sha256": hashlib.sha256(shifted).hexdigest(),
+            "to": "2025-02-04T00:00:00Z",
+        },
+    ).encode()
+    result = restore(
+        extended,
+        hashlib.sha256(extended).hexdigest(),
+        **(request | {"end": next_day}),
+    )
+    assert result[2][0][0] == "2025-02-04T00:00:00Z"
 
     for change in ({"environment": "production"}, {"exchange": "MOEX_FX"}):
         with pytest.raises(ValueError, match="scope mismatch"):

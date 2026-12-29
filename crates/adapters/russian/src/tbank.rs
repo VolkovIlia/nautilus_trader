@@ -1034,6 +1034,7 @@ pub struct ScheduleTimes {
     pub end_ts: Timestamp,
 }
 
+const SCHEDULE_DAY_NS: i128 = 86_400_000_000_000;
 const MAX_SCHEDULE_ARCHIVE_BYTES: usize = 40 * 1024 * 1024;
 
 impl TradingScheduleEvidence {
@@ -1222,7 +1223,17 @@ impl TradingScheduleEvidence {
             "duplicate or unordered T-Bank schedule days"
         );
 
+        // A schedule labels whole UTC dates, including the end date even for
+        // midnight requests. Phase timestamps may cross midnight.
+        let dates = self.from.as_nanosecond().div_euclid(SCHEDULE_DAY_NS)
+            ..=self.to.as_nanosecond().div_euclid(SCHEDULE_DAY_NS);
         for day in &exchange.days {
+            let label = day.date.as_nanosecond();
+            anyhow::ensure!(
+                label.rem_euclid(SCHEDULE_DAY_NS) == 0
+                    && dates.contains(&label.div_euclid(SCHEDULE_DAY_NS)),
+                "T-Bank schedule day outside requested UTC dates or not midnight"
+            );
             anyhow::ensure!(
                 day.intervals.len() <= 128,
                 "T-Bank schedule interval budget exceeded"
@@ -1959,14 +1970,13 @@ impl TBankClient {
         let exchange = exchange.to_ascii_uppercase();
         let now = get_atomic_clock_realtime().get_time_ns();
         let now_ns = i128::from(now.as_u64());
-        let day_ns = 86_400_000_000_000_i128;
         // Admit the current UTC day and a bounded forward horizon; the
         // provider may enforce a narrower calendar-day boundary.
         anyhow::ensure!(
             from < to
-                && from.as_nanosecond() >= now_ns.div_euclid(day_ns) * day_ns
-                && to.as_nanosecond() <= now_ns + 7 * day_ns
-                && to.as_nanosecond() - from.as_nanosecond() <= 7 * day_ns,
+                && from.as_nanosecond() >= now_ns.div_euclid(SCHEDULE_DAY_NS) * SCHEDULE_DAY_NS
+                && to.as_nanosecond() <= now_ns + 7 * SCHEDULE_DAY_NS
+                && to.as_nanosecond() - from.as_nanosecond() <= 7 * SCHEDULE_DAY_NS,
             "T-Bank schedule request must be within the prospective week"
         );
         let bytes = self
@@ -3476,6 +3486,30 @@ mod tests {
         };
         let book = TermsBook::new(vec![first, late]).unwrap();
         assert!(dated_history_windows(mapping(), &book, from, to, 2).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("2025-02-02T00:00:00Z")]
+    #[case("2025-02-04T00:00:00Z")]
+    #[case("2025-02-03T08:00:00Z")]
+    fn schedule_rejects_misdated_day_even_with_valid_digest(#[case] date: &str) {
+        let (from, to, received_at) = window();
+        let bytes = serde_json::to_vec(&json!({"exchanges": [{
+            "exchange": "MOEX",
+            "days": [{"date": date, "isTradingDay": false}]
+        }]}))
+        .unwrap();
+        let evidence = TradingScheduleEvidence {
+            environment: Environment::Sandbox,
+            exchange: "MOEX".into(),
+            from,
+            to,
+            received_at,
+            sha256: evidence_digest(&bytes),
+            bytes,
+        };
+        assert!(evidence.days().is_err());
+        assert!(evidence.to_archive().is_err());
     }
 
     #[rstest::rstest]

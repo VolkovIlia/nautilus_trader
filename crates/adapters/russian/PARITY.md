@@ -4170,6 +4170,26 @@ For T-Bank, a configured instrument provider supplies the authoritative
 class code. Without a provider, use board-qualified native symbols. An
 unqualified symbol alone cannot independently establish a board.
 
+Use `TBankInstrumentUniverse::trading_schedule_groups` in Rust or
+`TBankInstrumentProvider.trading_schedule_groups()` in Python to resolve
+schedule codes from the selected listings. Codes are uppercase and each
+group retains provider order. For example, CETS currency and metal
+listings can use different calendars even on the same board. The
+`None` group retains unresolved `UNKNOWN` listings. Leave their coverage
+unknown. Never substitute the venue name or a closed day.
+
+```python
+groups = provider.trading_schedule_groups()
+unresolved = groups.pop(None, [])
+archives = {}
+for code in groups:
+    archives[code] = await client.trading_schedule_archive(code, start, end)
+```
+
+Day labels must be UTC midnight on a date in the inclusive request
+range. Intraday requests can return the whole day. An end bound at
+midnight can include that date. Session intervals may cross midnight.
+
 T-Bank accepts prospective schedule requests from the current UTC day
 up to seven days ahead. Retain successive publications for longer recovery
 windows. In Rust, use `TradingScheduleEvidence::to_archive` and
@@ -9083,3 +9103,8 @@ Direct discovery returned 1,968 active options for `SBER-TQBR.MOEX` and
 contained 24 contracts. The filtered request, local selection and snapshot
 replay yielded identical mappings. The two status batches returned all
 50 requested instruments in order, including both underlyings.
+
+For the same week, direct sandbox lookups of SBER, SBMX, SU26238RMFS4,
+CNYRUB_TOM, GLDRUB_TOM, SRH7 and SR280CM7 resolved seven distinct schedule
+codes. All seven sandbox calendars matched the production dates, phase
+names and timestamps after offline replay. These are read-only observations.

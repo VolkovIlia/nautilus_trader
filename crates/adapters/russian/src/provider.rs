@@ -19,7 +19,7 @@ mod snapshot;
 mod uid;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
@@ -2462,6 +2462,30 @@ impl TBankInstrumentUniverse {
         .map(Some)
     }
 
+    /// Group listings by the exchange code accepted by `TradingSchedules`.
+    ///
+    /// Each group preserves provider order. None retains listings for which
+    /// the broker returned UNKNOWN. A schedule does not grant trading permission.
+    ///
+    /// # Errors
+    /// Returns an error if an exchange code cannot be used in a broker request.
+    pub fn trading_schedule_groups(
+        &self,
+    ) -> anyhow::Result<BTreeMap<Option<String>, Vec<InstrumentId>>> {
+        let mut groups = BTreeMap::new();
+
+        for manifest in &self.manifests {
+            segment(&manifest.exchange)?;
+            let code = manifest.exchange.to_ascii_uppercase();
+            let key = (code != "UNKNOWN").then_some(code);
+            groups
+                .entry(key)
+                .or_insert_with(Vec::new)
+                .push(manifest.mapping.instrument);
+        }
+        Ok(groups)
+    }
+
     /// Returns the broker position UID from the selected manifest.
     ///
     /// # Errors
@@ -3934,6 +3958,34 @@ pub(crate) mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[rstest::rstest]
+    fn trading_schedule_groups_preserve_boards_and_unresolved_exchanges() {
+        let make = |exchange: &str, board: &str| {
+            let mut item = listing();
+            item["exchange"] = json!(exchange);
+            item["classCode"] = json!(board);
+            item["uid"] = json!(board);
+            (InstrumentFamily::Share, item)
+        };
+        let provider = TBankInstrumentUniverse::from_listings(
+            &[
+                make("moex", "TQBR"),
+                make("Unknown", "TQTF"),
+                make("MOEX", "TQTD"),
+            ],
+            5.into(),
+        )
+        .unwrap();
+        let ids: Vec<_> = provider.mappings().map(|m| m.instrument).collect();
+        let groups = provider.trading_schedule_groups().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[&None], [ids[1]]);
+        assert_eq!(groups[&Some("MOEX".to_string())], [ids[0], ids[2]]);
+        let invalid =
+            TBankInstrumentUniverse::from_listings(&[make("../other", "TQBR")], 5.into()).unwrap();
+        assert!(invalid.trading_schedule_groups().is_err());
     }
 
     #[rstest::rstest]

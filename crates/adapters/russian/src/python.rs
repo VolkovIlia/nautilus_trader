@@ -1,6 +1,10 @@
 //! Standalone async Python bindings; all transport and conversion remain in Rust.
 
-use std::{collections::HashMap, num::NonZeroU64, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroU64,
+    path::PathBuf,
+};
 
 use jiff::Timestamp;
 use nautilus_common::{
@@ -4000,6 +4004,13 @@ impl PyTBankInstrumentProvider {
                     )
                 })
             })
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Group provider IDs by schedule exchange, with None for unresolved listings.
+    fn trading_schedule_groups(&self) -> PyResult<BTreeMap<Option<String>, Vec<InstrumentId>>> {
+        self.universe
+            .trading_schedule_groups()
             .map_err(to_pyvalue_err)
     }
 
