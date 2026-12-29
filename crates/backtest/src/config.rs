@@ -1293,6 +1293,9 @@ pub struct BacktestRunConfig {
     /// (range `[1, 1_000_000]`).
     /// If `None`, the backtest will run without streaming, loading all data at once.
     chunk_size: Option<usize>,
+    /// For trade-only catalogs, break equal receipt times by exchange timestamp.
+    #[builder(default)]
+    sort_trade_ties_by_event: bool,
     /// If exceptions during build or run should interrupt processing.
     #[builder(default)]
     raise_exception: bool,
@@ -1345,6 +1348,20 @@ impl BacktestRunConfig {
             owners <= 1,
             ConfigError::invalid_value("replay", "only one scheduled replay may own a run"),
         );
+
+        if self.sort_trade_ties_by_event {
+            errors.check(
+                !self.data.is_empty()
+                    && self
+                        .data
+                        .iter()
+                        .all(|item| matches!(item.data_type(), NautilusDataType::TradeTick)),
+                ConfigError::invalid_value(
+                    "sort_trade_ties_by_event",
+                    "requires trade-only catalog data",
+                ),
+            );
+        }
 
         let inspection = self
             .engine
@@ -1560,6 +1577,11 @@ impl BacktestRunConfig {
     #[must_use]
     pub fn engine(&self) -> &BacktestEngineConfig {
         &self.engine
+    }
+
+    #[must_use]
+    pub fn sort_trade_ties_by_event(&self) -> bool {
+        self.sort_trade_ties_by_event
     }
 
     #[must_use]

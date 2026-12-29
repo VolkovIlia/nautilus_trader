@@ -836,6 +836,22 @@ struct PyTBankTradeHistory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankTradeHistory {
+    /// Return one nonempty group per instrument for `ParquetDataCatalog.write_trades`.
+    /// Groups follow request order and use a common display precision per instrument.
+    #[pyo3(signature = (*, assumed_delay_ns=None))]
+    fn catalog_partitions(
+        &self,
+        py: Python<'_>,
+        assumed_delay_ns: Option<u64>,
+    ) -> PyResult<Vec<Vec<TradeTick>>> {
+        let availability = assumed_delay_ns.map_or(
+            ReplayAvailability::Observed,
+            ReplayAvailability::AssumedDelayNs,
+        );
+        py.detach(|| self.inner.catalog_partitions(availability))
+            .map_err(to_pyvalue_err)
+    }
+
     /// Replay by original receipt time or by exchange time plus an assumed delay.
     #[pyo3(signature = (*, assumed_delay_ns=None))]
     fn replay(&self, py: Python<'_>, assumed_delay_ns: Option<u64>) -> PyResult<Vec<TradeTick>> {

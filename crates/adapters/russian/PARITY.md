@@ -4593,19 +4593,29 @@ event. The example uses an assumed 250 ms delay for simulation.
 
 ```python
 history = await history_client.trade_history(
-    provider, [instrument_id], start, end, cache_directory=directory, offline=True
+    provider, instrument_ids, start, end, cache_directory=directory, offline=True
 )
 observed = history.replay()
-simulated = history.replay(assumed_delay_ns=250_000_000)
-catalog.write_trades(simulated)
+for trades in history.catalog_partitions(assumed_delay_ns=250_000_000):
+    catalog.write_trades(trades)
 ```
 
 A single-instrument `limit` selects the latest exchange observations before
 replay ordering. Equal availability times retain exchange order, then instrument
 request order and occurrence order. Each replay returns a separate vector of
-native ticks. For a mixed replay write each instrument to its own catalog
-partition. These replay settings do not alter `Strategy.request_trades` or the
-live client clock.
+native ticks. Rust `TradeHistory::catalog_partitions` and Python
+`history.catalog_partitions()` return one nonempty group per instrument in
+request order. Each group uses the widest observed price and size precision
+for that instrument so that a single Parquet file can span a tick change.
+The original observations retain their dated precision. Use the same
+availability policy for all groups in a replay. A combined catalog query can
+return equal-time trades in file order. To retain request order across
+instruments in `BacktestNode`, supply one `BacktestDataConfig` per instrument
+in request order. When several exchange times have the same receipt time,
+set `sort_trade_ties_by_event=True` on `BacktestRunConfig` to reproduce
+the exchange order across partitions. This option requires trade-only
+catalog data and defaults to false. These settings do not alter `Strategy.request_trades`
+or the live client clock.
 
 Historical `TBH-` identifiers hash the instrument UID, exchange timestamp,
 exact price and quantity, side and occurrence number within matching rows.

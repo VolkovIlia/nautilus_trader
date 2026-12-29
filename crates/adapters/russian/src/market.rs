@@ -1036,17 +1036,58 @@ impl WireTrade {
 #[derive(Clone, Debug)]
 pub struct TradeHistory {
     ticks: Vec<TradeTick>,
+    instruments: Vec<InstrumentId>,
 }
 
 impl TradeHistory {
     fn new(mut ticks: Vec<TradeTick>, limit: Option<usize>) -> Self {
+        // The input is assembled in request order. Keep that order even if
+        // sorting by event or receipt time moves a later instrument first.
+        let mut seen = HashSet::new();
+        let instruments = ticks
+            .iter()
+            .map(|tick| tick.instrument_id)
+            .filter(|id| seen.insert(*id))
+            .collect();
         ticks.sort_by_key(|tick| tick.ts_event);
         if let Some(limit) = limit
             && limit < ticks.len()
         {
             ticks = ticks.split_off(ticks.len() - limit);
         }
-        Self { ticks }
+        Self { ticks, instruments }
+    }
+
+    /// Prepare one nonempty Parquet partition per instrument in request order.
+    /// Each partition is ordered by replay availability. Display precision is
+    /// widened within each instrument without changing prices or quantities.
+    /// The original observations retain their dated precision and timestamps.
+    ///
+    /// # Errors
+    /// Returns an error if the requested delay overflows the replay clock.
+    pub fn catalog_partitions(
+        &self,
+        availability: ReplayAvailability,
+    ) -> anyhow::Result<Vec<Vec<TradeTick>>> {
+        let mut groups = HashMap::<InstrumentId, Vec<TradeTick>>::new();
+
+        for tick in &self.ticks {
+            let mut item = *tick;
+            item.ts_init = availability.timestamp(tick.ts_event, tick.ts_init)?;
+            groups.entry(item.instrument_id).or_default().push(item);
+        }
+        let mut partitions = Vec::with_capacity(groups.len());
+
+        for id in &self.instruments {
+            if let Some(mut rows) = groups.remove(id) {
+                if matches!(availability, ReplayAvailability::Observed) {
+                    rows.sort_by_key(|tick| tick.ts_init);
+                }
+                crate::data::align_catalog_trades(&mut rows);
+                partitions.push(rows);
+            }
+        }
+        Ok(partitions)
     }
 
     pub(crate) fn into_batch(mut self, init: UnixNanos) -> anyhow::Result<Vec<TradeTick>> {
@@ -2643,6 +2684,48 @@ pub(crate) mod tests {
             limited.replay(ReplayAvailability::Observed).unwrap(),
             [tick(5, 10)]
         );
+    }
+
+    #[rstest::rstest]
+    fn catalog_partitions_preserve_request_order_and_exact_dated_values() {
+        let first = InstrumentId::from("Z.MOEX");
+        let second = InstrumentId::from("A.MOEX");
+        let tick = |instrument_id, event: u64, receipt: u64, price, size| TradeTick {
+            instrument_id,
+            ts_event: event.into(),
+            ts_init: receipt.into(),
+            price,
+            size,
+            ..TradeTick::default()
+        };
+        let early = tick(first, 2, 12, Price::from("11.25"), Quantity::from("10"));
+        let late = tick(first, 3, 11, Price::from("11.255"), Quantity::from("1.0"));
+        let other = tick(second, 1, 10, Price::from("44.1"), Quantity::from("7"));
+        let history = TradeHistory::new(vec![early, late, other], None);
+        let observed = history
+            .catalog_partitions(ReplayAvailability::Observed)
+            .unwrap();
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0], [late, early]);
+        assert_eq!(observed[1], [other]);
+        assert_eq!(observed[0][1].price.to_string(), "11.250");
+        assert_eq!(observed[0][1].size.to_string(), "10.0");
+        assert_eq!(observed[1][0].price.to_string(), "44.1");
+        let simulated = history
+            .catalog_partitions(ReplayAvailability::AssumedDelayNs(5))
+            .unwrap();
+        assert_eq!(simulated[0][0].ts_init.as_u64(), 7);
+        assert_eq!(simulated[0][1].ts_init.as_u64(), 8);
+        assert_eq!(simulated[1][0].ts_init.as_u64(), 6);
+        assert!(
+            history
+                .catalog_partitions(ReplayAvailability::AssumedDelayNs(u64::MAX))
+                .is_err()
+        );
+        let original = history.replay(ReplayAvailability::Observed).unwrap();
+        assert_eq!(original[2].price.to_string(), "11.25");
+        assert_eq!(original[2].size.to_string(), "10");
+        assert_eq!(original[2].ts_init.as_u64(), 12);
     }
 
     #[rstest::rstest]

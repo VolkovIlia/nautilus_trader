@@ -132,7 +132,7 @@ fn align_catalog_bars(bars: &mut [Bar]) {
     }
 }
 
-fn align_catalog_trades(ticks: &mut [TradeTick]) {
+pub(crate) fn align_catalog_trades(ticks: &mut [TradeTick]) {
     let mut precisions = HashMap::new();
 
     for tick in ticks.iter() {

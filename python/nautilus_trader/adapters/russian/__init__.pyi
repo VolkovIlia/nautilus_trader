@@ -1892,6 +1892,9 @@ class TBankStructuredNotePrice:
 
 @typing.final
 class TBankTradeHistory:
+    def catalog_partitions(
+        self, *, assumed_delay_ns: int | None = None
+    ) -> list[list[model.TradeTick]]: ...
     def replay(self, *, assumed_delay_ns: int | None = None) -> list[model.TradeTick]: ...
 
 @typing.final

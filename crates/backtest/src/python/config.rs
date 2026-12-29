@@ -880,6 +880,7 @@ impl BacktestRunConfig {
         futures_strategy = None,
         historical_futures = None,
         historical_mixed = None,
+        sort_trade_ties_by_event = false,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -907,6 +908,7 @@ impl BacktestRunConfig {
         futures_strategy: Option<(String, Py<PyAny>)>,
         historical_futures: Option<&str>,
         historical_mixed: Option<&str>,
+        sort_trade_ties_by_event: bool,
     ) -> pyo3::PyResult<Self> {
         let start = timestamp_from_python(start)?;
         let end = timestamp_from_python(end)?;
@@ -959,6 +961,7 @@ impl BacktestRunConfig {
             .maybe_engine(engine)
             .maybe_id(id)
             .maybe_chunk_size(chunk_size)
+            .sort_trade_ties_by_event(sort_trade_ties_by_event)
             .maybe_raise_exception(raise_exception)
             .maybe_dispose_on_completion(dispose_on_completion)
             .maybe_start(start)
@@ -1051,6 +1054,12 @@ impl BacktestRunConfig {
     #[pyo3(name = "engine")]
     fn py_engine(&self) -> BacktestEngineConfig {
         self.engine().clone()
+    }
+
+    #[getter]
+    #[pyo3(name = "sort_trade_ties_by_event")]
+    fn py_sort_trade_ties_by_event(&self) -> bool {
+        self.sort_trade_ties_by_event()
     }
 
     #[getter]

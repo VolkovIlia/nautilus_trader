@@ -184,6 +184,13 @@ under different schedules without changing the instrument definition.
 Set `chunk_size` to a value in `[1, 1_000_000]` to enable streaming. Leave it as `None` to load all
 data at once.
 
+For a run with only `TradeTick` catalog inputs, set `sort_trade_ties_by_event=True` to order trades
+that share a `ts_init` by ascending `ts_event`. This is useful when one receipt covers multiple
+exchange timestamps. Trades with equal values for both timestamps retain data configuration order
+and then source order. The option applies to both streaming and in-memory runs and defaults to
+`False`. It preserves the original timestamps. Rust callers can set
+`.sort_trade_ties_by_event(true)` on the run configuration builder.
+
 To add constructed components to a built run, call `add_actor`, `add_strategy`, or
 `add_exec_algorithm` on `BacktestNode`. Each method takes the run config ID first.
 

@@ -8541,6 +8541,167 @@ def test_l2_book_snapshots_replace_stale_levels_in_backtest_node(
         node.dispose()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+async def test_catalog_partitions_span_dated_trade_terms(tmp_path: Path) -> None:
+    """
+    Preserve dated quantities and receipt times across a price precision change.
+    """
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    end = start + timedelta(minutes=1)
+    change = int(end.timestamp()) * 10**9
+    provider = _dated_share_provider(change, tick="0.005")
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    _trade_minute(tmp_path, start, [_trade_row(start)], received=change + 121_000_000_000)
+    row = _trade_row(end) | {"price": {"units": "100", "nano": 255_000_000}}
+    _trade_minute(tmp_path, end, [row])
+    history = await TBankHistoryClient("sandbox", "test-token").trade_history(
+        provider,
+        [instrument],
+        start,
+        end,
+        cache_directory=tmp_path,
+        offline=True,
+    )
+
+    (observed,) = history.catalog_partitions()
+    assert [str(t.price) for t in observed] == ["100.255", "100.250"]
+    assert [t.ts_init - change for t in observed] == [60_000_000_000, 121_000_000_000]
+    (simulated,) = history.catalog_partitions(assumed_delay_ns=5)
+    assert [str(t.price) for t in simulated] == ["100.250", "100.255"]
+    assert [str(t.size) for t in simulated] == ["30", "3"]
+    assert [str(t.price) for t in history.replay()] == ["100.255", "100.25"]
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_trades(simulated)
+    stored = catalog.query_trades([str(instrument)])
+    assert stored == simulated
+    assert all(t.ts_init == t.ts_event + 5 for t in stored)
+    with pytest.raises(ValueError, match="replay clock overflow"):
+        history.catalog_partitions(assumed_delay_ns=2**64 - 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("delay", [None, 5])
+async def test_mixed_trade_catalog_matches_native_engine(
+    tmp_path: Path,
+    chunk_size: int | None,
+    delay: int | None,
+) -> None:
+    """
+    Replay simultaneous trades in request order through both native backtest APIs.
+    """
+    first = SHARE | {"apiTradeAvailableFlag": True}
+    second = first | {
+        "ticker": "GAZP",
+        "uid": "gazp-uid",
+        "positionUid": "gazp-pos",
+        "isin": "RU0007661625",
+    }
+    provider, equities = TBankInstrumentProvider.from_shares(json.dumps([first, second]), 100)
+    instruments = [equity.id for equity in equities]
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    end = start + timedelta(seconds=2)
+
+    for listing in (first, second):
+        uid = listing["uid"]
+        rows = [_trade_row(at) | {"instrumentUid": uid} for at in (start, end)]
+        instrument = f"{listing['ticker']}-TQBR.MOEX"
+        _trade_minute(tmp_path, start, rows, instrument=instrument, uid=uid)
+
+    history = await TBankHistoryClient("sandbox", "test-token").trade_history(
+        provider,
+        instruments,
+        start,
+        end,
+        cache_directory=tmp_path,
+        offline=True,
+    )
+    ticks = history.replay(assumed_delay_ns=delay)
+    expected = [(t.instrument_id, t.ts_event, t.ts_init, str(t.trade_id)) for t in ticks]
+    assert len(expected) == 4
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments(equities)
+    for group in history.catalog_partitions(assumed_delay_ns=delay):
+        catalog.write_trades(group)
+
+    class Reader(Strategy):
+        def on_start(self):
+            self.seen = []
+            self.subscribe_trades(instruments)
+
+        def on_trade(self, trade):
+            self.seen.append(
+                (
+                    trade.instrument_id,
+                    trade.ts_event,
+                    self.clock.timestamp_ns(),
+                    str(trade.trade_id),
+                ),
+            )
+
+    rub = Currency.from_str("RUB")
+    engine_config = BacktestEngineConfig(bypass_logging=True, run_analysis=False)
+    engine = BacktestEngine(engine_config)
+    try:
+        engine.add_venue(
+            venue=instruments[0].venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5000), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+
+        for equity in equities:
+            engine.add_instrument(equity)
+        engine.add_data(ticks)
+        reader = Reader(StrategyConfig())
+        engine.add_strategy(reader)
+        engine.run()
+        assert reader.seen == expected
+    finally:
+        engine.dispose()
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                base_currency=rub,
+                starting_balances=["5000 RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=NautilusDataType.TradeTick,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=item,
+            )
+            for item in instruments
+        ],
+        engine=engine_config,
+        chunk_size=chunk_size,
+        sort_trade_ties_by_event=True,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    assert config.sort_trade_ties_by_event
+    node = BacktestNode([config])
+    try:
+        node.build()
+        reader = Reader(StrategyConfig())
+        node.add_strategy(config.id, reader)
+        assert len(node.run()) == 1
+        assert reader.seen == expected
+    finally:
+        node.dispose()
+
+
 class _TradeReplay(Strategy):
     instrument_id: InstrumentId
     seen: list[tuple[int, int, str]]
@@ -8980,6 +9141,14 @@ async def test_large_selection_trade_history_through_live_node(
     if complete:
         replay = await history.trade_history(provider, instruments, start, end, **options)
         assert [tick.instrument_id for tick in replay.replay()] == instruments
+        catalog = ParquetDataCatalog(str(tmp_path))
+        partitions = replay.catalog_partitions()
+        assert [group[0].instrument_id for group in partitions] == instruments
+        for group in partitions:
+            catalog.write_trades(group)
+
+        for tick in replay.replay():
+            assert catalog.query_trades([str(tick.instrument_id)]) == [tick]
     else:
         with pytest.raises(RuntimeError, match="cache miss"):
             await history.trade_history(provider, instruments, start, end, **options)

@@ -1162,6 +1162,32 @@ def test_run_config_repr() -> None:
     assert "BacktestRunConfig" in repr(config)
 
 
+def test_trade_tie_ordering_requires_trade_only_catalogs() -> None:
+    """
+    Retain the default merge order and reject a partial ordering of mixed streams.
+    """
+    venue = BacktestVenueConfig(
+        name="SIM",
+        oms_type=OmsType.HEDGING,
+        account_type=AccountType.MARGIN,
+        book_type=BookType.L1_MBP,
+        starting_balances=["1_000_000 USD"],
+    )
+
+    data = [
+        BacktestDataConfig(
+            data_type=kind,
+            catalog=DataCatalogConfig(path="/data/catalog"),
+            instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
+        )
+        for kind in (NautilusDataType.TradeTick, NautilusDataType.QuoteTick)
+    ]
+    assert not BacktestRunConfig(venues=[venue], data=data).sort_trade_ties_by_event
+    for streams in ([], data):
+        with pytest.raises(ValueError, match="requires trade-only catalog data"):
+            BacktestRunConfig(venues=[venue], data=streams, sort_trade_ties_by_event=True)
+
+
 def test_run_config_chunk_size_zero_rejected() -> None:
     """
     Test run config chunk size zero rejected.

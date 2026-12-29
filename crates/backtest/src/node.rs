@@ -761,6 +761,8 @@ fn run_oneshot(
         );
     }
 
+    let mut trades = Vec::new();
+
     for data_config in config.data() {
         let data = load_data(
             data_config,
@@ -775,8 +777,17 @@ fn run_oneshot(
             continue;
         }
 
-        run.engine
-            .add_data(data, data_config.client_id(), false, false)?;
+        if config.sort_trade_ties_by_event() {
+            trades.extend(data);
+        } else {
+            run.engine
+                .add_data(data, data_config.client_id(), false, false)?;
+        }
+    }
+
+    if !trades.is_empty() {
+        sort_trade_ties(&mut trades)?;
+        run.engine.add_data(trades, None, false, false)?;
     }
 
     run.register_pending_instruments(config.start())?;
@@ -787,6 +798,21 @@ fn run_oneshot(
         Some(config.id().to_string()),
         false,
     )
+}
+
+// Stable ordering preserves catalog configuration and source order for
+// simultaneous executions. The run configuration restricts this to trades.
+fn sort_trade_ties(data: &mut [Data]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        data.iter().all(|item| matches!(item, Data::Trade(_))),
+        "trade catalog returned non-trade data",
+    );
+
+    data.sort_by_key(|item| match item {
+        Data::Trade(trade) => (trade.ts_init, trade.ts_event),
+        _ => unreachable!("validated trade-only catalog"),
+    });
+    Ok(())
 }
 
 fn run_streaming(
@@ -901,8 +927,13 @@ fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
 
     loop {
         let end = if iter.peek().is_some() {
-            let chunk = take_aligned_chunk(&mut iter, chunk_size)
+            let mut chunk = take_aligned_chunk(&mut iter, chunk_size)
                 .map_err(|e| end_after_load_failure(&mut run.engine, started, e))?;
+
+            if config.sort_trade_ties_by_event() {
+                sort_trade_ties(&mut chunk)
+                    .map_err(|e| end_after_load_failure(&mut run.engine, started, e))?;
+            }
 
             let end = if iter.peek().is_none() {
                 config.end()
@@ -1420,6 +1451,39 @@ mod tests {
             deltas.ts_event,
             deltas.ts_init,
         )
+    }
+
+    #[rstest]
+    fn trade_ties_reject_wrong_catalog_rows() {
+        let mut rows = [trade(2), quote(1)];
+        assert!(sort_trade_ties(&mut rows).is_err());
+        assert_eq!(rows, [trade(2), quote(1)]);
+    }
+
+    #[rstest]
+    fn trade_ties_keep_availability_first_and_source_order_last() {
+        let timed = |event, receipt, id| {
+            let Data::Trade(mut tick) = trade(receipt) else {
+                unreachable!()
+            };
+            tick.ts_event = UnixNanos::from(event);
+            tick.trade_id = TradeId::from(id);
+            Data::Trade(tick)
+        };
+        let mut rows = [
+            timed(3_u64, 5, "T-1"),
+            timed(2, 5, "T-3"),
+            timed(2, 5, "T-2"),
+            timed(4, 4, "T-4"),
+        ];
+        let expected = [
+            rows[3].clone(),
+            rows[1].clone(),
+            rows[2].clone(),
+            rows[0].clone(),
+        ];
+        sort_trade_ties(&mut rows).unwrap();
+        assert_eq!(rows, expected);
     }
 
     #[rstest]

@@ -432,6 +432,8 @@ class BacktestRunConfig:
     @property
     def engine(self) -> BacktestEngineConfig: ...
     @property
+    def sort_trade_ties_by_event(self) -> bool: ...
+    @property
     def chunk_size(self) -> int | None: ...
     @property
     def raise_exception(self) -> bool: ...
@@ -458,6 +460,7 @@ class BacktestRunConfig:
         futures_strategy: tuple[str, typing.Any] | None = None,
         historical_futures: str | None = None,
         historical_mixed: str | None = None,
+        sort_trade_ties_by_event: bool = False,
     ) -> BacktestRunConfig: ...
 
 @typing.final
