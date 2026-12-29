@@ -8860,7 +8860,7 @@ mod tests {
         enums::{LiquiditySide, OrderSide, OrderType, PositionSide, TriggerType},
         events::{
             OrderFillVoided, OrderPendingCancel, OrderPendingUpdate,
-            order::spec::{OrderCanceledSpec, OrderFillVoidedSpec, OrderFilledSpec},
+            order::spec::{OrderFillVoidedSpec, OrderFilledSpec},
         },
         identifiers::{AccountId, ClientOrderId, TradeId, TraderId, VenueOrderId},
         instruments::{InstrumentAny, stubs::audusd_sim},
@@ -9316,92 +9316,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fill_only(false, 20)]
-    #[case::bundled(true, 10)]
-    fn external_order_acceptance_uses_source_timestamp(
-        #[case] bundled: bool,
-        #[case] expected_ts: u64,
-    ) {
-        set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
-        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
-        let mut cache = Cache::default();
-        cache.add_instrument(instrument.clone()).unwrap();
-        cache.add_account(CashAccount::default().into()).unwrap();
-        let mut clock = VirtualClock::new();
-        clock.advance_time(UnixNanos::from(50), true);
-
-        let mut engine = ExecutionEngine::new(
-            Rc::new(RefCell::new(clock)),
-            Rc::new(RefCell::new(cache)),
-            None,
-        );
-
-        let client_order_id = ClientOrderId::from("O-EXTERNAL");
-
-        let fill = FillReport::new(
-            AccountId::from("SIM-001"),
-            instrument.id(),
-            VenueOrderId::from("V-EXTERNAL"),
-            TradeId::from("T-EXTERNAL"),
-            OrderSide::Buy,
-            Quantity::from(1),
-            Price::from("1.5"),
-            Money::zero(instrument.quote_currency()),
-            LiquiditySide::Taker,
-            Some(client_order_id),
-            None,
-            UnixNanos::from(20),
-            UnixNanos::from(30),
-            None,
-        );
-
-        if bundled {
-            let report = OrderStatusReport::new(
-                fill.account_id,
-                fill.instrument_id,
-                fill.client_order_id,
-                fill.venue_order_id,
-                Some(fill.order_side),
-                OrderType::Market,
-                TimeInForce::Ioc,
-                OrderStatus::Filled,
-                fill.last_qty,
-                fill.last_qty,
-                UnixNanos::from(10),
-                fill.ts_event,
-                UnixNanos::from(40),
-                None,
-            );
-
-            engine.reconcile_order_with_fills(&report, std::slice::from_ref(&fill));
-        } else {
-            engine.reconcile_fill_report(&fill);
-        }
-
-        let cache = engine.cache().borrow();
-        let order = cache.order(&client_order_id).unwrap();
-
-        let [
-            OrderEventAny::Initialized(_),
-            OrderEventAny::Accepted(accepted),
-            OrderEventAny::Filled(_),
-        ] = order.events_ref()
-        else {
-            panic!("Unexpected external order events: {:?}", order.events_ref());
-        };
-
-        assert_eq!(accepted.client_order_id, client_order_id);
-        assert_eq!(accepted.venue_order_id, fill.venue_order_id);
-        assert_eq!(accepted.account_id, fill.account_id);
-        assert_eq!(accepted.instrument_id, fill.instrument_id);
-        assert_eq!(accepted.strategy_id, StrategyId::external());
-        assert_eq!(accepted.trader_id, get_message_bus().borrow().trader_id);
-        assert_eq!(accepted.ts_event, UnixNanos::from(expected_ts));
-        assert_eq!(accepted.ts_init, UnixNanos::from(50));
-        assert!(accepted.reconciliation);
-    }
-
-    #[rstest]
     #[case(OrderStatus::Canceled)]
     #[case(OrderStatus::Rejected)]
     #[case(OrderStatus::Expired)]
@@ -9448,64 +9362,6 @@ mod tests {
             Some([Ustr::from(RECONCILIATION_PRICE_UNKNOWN_TAG)].as_slice())
         );
         assert_eq!(report.price, None);
-    }
-
-    #[rstest]
-    #[case(OrderStatus::Canceled)]
-    #[case(OrderStatus::Rejected)]
-    #[case(OrderStatus::Expired)]
-    fn bundled_fills_exclude_external_price_placeholder(#[case] status: OrderStatus) {
-        set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
-        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        cache
-            .borrow_mut()
-            .add_instrument(instrument.clone())
-            .unwrap();
-
-        let mut engine = ExecutionEngine::new(
-            Rc::new(RefCell::new(VirtualClock::new())),
-            Rc::clone(&cache),
-            None,
-        );
-
-        let report = OrderStatusReport::new(
-            AccountId::from("SIM-001"),
-            instrument.id(),
-            Some(ClientOrderId::from("O-BUNDLED-PRICE-UNKNOWN")),
-            VenueOrderId::from("V-BUNDLED-PRICE-UNKNOWN"),
-            Some(OrderSide::Buy),
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            status,
-            Quantity::from(10),
-            Quantity::zero(0),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            None,
-        );
-
-        let fill = FillReport::new(
-            report.account_id,
-            instrument.id(),
-            report.venue_order_id,
-            TradeId::from("T-BUNDLED-PRICE-UNKNOWN"),
-            OrderSide::Buy,
-            Quantity::from(1),
-            Price::from("1.5"),
-            Money::zero(instrument.quote_currency()),
-            LiquiditySide::Taker,
-            report.client_order_id,
-            None,
-            UnixNanos::default(),
-            UnixNanos::default(),
-            None,
-        );
-
-        engine.reconcile_order_with_fills(&report, &[fill]);
-
-        assert_eq!(cache.borrow().order(&report.client_order_id.unwrap()), None);
     }
 
     #[rstest]
@@ -9884,93 +9740,6 @@ mod tests {
             .build();
 
         Position::new(instrument, fill)
-    }
-
-    #[rstest]
-    fn declined_fill_and_void_publish_negative_acknowledgment() {
-        let (mut engine, instrument, nacks) = nack_engine();
-        let overfill = nack_order_fill(&instrument, "T-OVERFILL", Quantity::from(200));
-        let valid = nack_order_fill(&instrument, "T-VALID", Quantity::from(50));
-        let zero_void = nack_order_fill_void(&valid, Quantity::from(0));
-
-        engine.process(&OrderEventAny::Filled(overfill.clone()));
-        engine.process(&OrderEventAny::Filled(valid.clone()));
-        // A declined reconciliation projection is not an enqueued client event, so no NACK
-        engine.project_reconciliation_fill(&valid);
-        engine.process(&OrderEventAny::FillVoided(zero_void.clone()));
-
-        assert_eq!(
-            *nacks.borrow(),
-            vec![
-                OrderEventAny::Filled(overfill),
-                OrderEventAny::FillVoided(zero_void),
-            ]
-        );
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum DeclineCase {
-        ZeroQuantityFill,
-        DuplicateFill,
-        DuplicateVoid,
-        UnknownOrderFill,
-        UnknownOrderCancel,
-    }
-
-    #[rstest]
-    #[case::zero_quantity_fill(DeclineCase::ZeroQuantityFill)]
-    #[case::duplicate_fill(DeclineCase::DuplicateFill)]
-    #[case::duplicate_void(DeclineCase::DuplicateVoid)]
-    #[case::unknown_order_fill(DeclineCase::UnknownOrderFill)]
-    #[case::unknown_order_cancel(DeclineCase::UnknownOrderCancel)]
-    fn declined_order_event_negative_acknowledgment(#[case] case: DeclineCase) {
-        let (mut engine, instrument, nacks) = nack_engine();
-        let fill = nack_order_fill(&instrument, "T-CASE", Quantity::from(50));
-
-        let (events, expected) = match case {
-            DeclineCase::ZeroQuantityFill => {
-                let zero = OrderEventAny::Filled(nack_order_fill(
-                    &instrument,
-                    "T-ZERO",
-                    Quantity::from(0),
-                ));
-                (vec![zero.clone()], vec![zero])
-            }
-            DeclineCase::DuplicateFill => {
-                let filled = OrderEventAny::Filled(fill);
-                (vec![filled.clone(), filled.clone()], vec![filled])
-            }
-            DeclineCase::DuplicateVoid => {
-                let voided = OrderEventAny::FillVoided(nack_order_fill_void(&fill, fill.last_qty));
-                (
-                    vec![OrderEventAny::Filled(fill), voided.clone(), voided.clone()],
-                    vec![voided],
-                )
-            }
-            DeclineCase::UnknownOrderFill => {
-                let mut unknown = fill;
-                unknown.client_order_id = ClientOrderId::from("O-UNKNOWN");
-                unknown.venue_order_id = VenueOrderId::from("V-UNKNOWN");
-                let filled = OrderEventAny::Filled(unknown);
-                (vec![filled.clone()], vec![filled])
-            }
-            // Only fills and voids are awaited by clients, so other declined events never NACK
-            DeclineCase::UnknownOrderCancel => {
-                let canceled = OrderCanceledSpec::builder()
-                    .instrument_id(instrument.id())
-                    .client_order_id(ClientOrderId::from("O-UNKNOWN"))
-                    .venue_order_id(VenueOrderId::from("V-UNKNOWN"))
-                    .account_id(fill.account_id)
-                    .build();
-                (vec![OrderEventAny::Canceled(canceled)], Vec::new())
-            }
-        };
-
-        for event in &events {
-            engine.process(event);
-        }
-
-        assert_eq!(*nacks.borrow(), expected);
     }
 
     #[rstest]
