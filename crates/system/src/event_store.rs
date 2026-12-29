@@ -65,6 +65,19 @@ pub struct RegisteredComponents {
 /// `nautilus-system`. Implementations are typically built by the caller and injected via
 /// [`crate::builder::NautilusKernelBuilder::with_event_store`].
 pub trait KernelEventStore: Debug {
+    /// Checks the automatic recovery source before the kernel mutates the cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the source cannot be used in the requested environment.
+    fn validate_recovery(
+        &self,
+        _instance_id: UUID4,
+        _environment: Environment,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Restores cache state from a configured replay source or recovered parent run.
     ///
     /// Implementations may open a sealed replay source, validate its snapshot anchor, and

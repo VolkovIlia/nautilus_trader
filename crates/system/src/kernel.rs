@@ -829,11 +829,25 @@ impl NautilusKernel {
                 anyhow::bail!("Event-store replay requires load_state=true");
             }
 
-            if self.config.load_state()
-                && let Err(e) =
-                    event_store.restore_parent_cache(self.instance_id, &mut self.cache.borrow_mut())
+            if environment != Environment::Backtest
+                && event_store.parent_run_id().is_some()
+                && !self.config.load_state()
             {
-                return Err(e.context("Failed to restore cache from event-store replay source"));
+                anyhow::bail!("Trading journal recovery requires load_state=true");
+            }
+
+            if self.config.load_state() {
+                let restore = if event_store_replay_configured {
+                    Ok(())
+                } else {
+                    event_store.validate_recovery(self.instance_id, environment)
+                };
+
+                if let Err(e) = restore.and_then(|()| {
+                    event_store.restore_parent_cache(self.instance_id, &mut self.cache.borrow_mut())
+                }) {
+                    return Err(e.context("Failed to restore cache from event-store replay source"));
+                }
             }
 
             if let Err(e) = event_store.open(self.instance_id, &components, environment) {

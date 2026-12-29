@@ -76,7 +76,7 @@ impl PyEventStoreConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error for an unstable journal identity or disabled replay loading.
+    /// Returns an error if the journal identity is unstable or replay loading is disabled.
     pub fn resolve_load_state(
         store: Option<&Self>,
         instance_id: Option<UUID4>,

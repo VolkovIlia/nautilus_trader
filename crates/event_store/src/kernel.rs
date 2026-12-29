@@ -27,6 +27,7 @@ use std::{
     any::Any,
     cell::RefCell,
     fmt::Debug,
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -74,6 +75,8 @@ const RUN_STARTED_TOPIC: &str = "run.lifecycle.RunStarted";
 const RUN_STARTED_PAYLOAD_TYPE: &str = "RunStarted";
 const RUN_ENDED_TOPIC: &str = "run.lifecycle.RunEnded";
 const RUN_ENDED_PAYLOAD_TYPE: &str = "RunEnded";
+const LIVE_FLAG: &str = "event_store.live";
+const SANDBOX_FLAG: &str = "event_store.sandbox";
 const BACKTEST_FLAG: &str = "event_store.backtest";
 const REPLAY_ONLY_FLAG: &str = "event_store.replay_only";
 
@@ -121,6 +124,7 @@ type SharedMarkerCapture = Rc<RefCell<Option<DataMarkerCapture>>>;
 #[derive(Clone)]
 pub struct EventStoreLifecycleOptions {
     backtest: bool,
+    environment: Option<Environment>,
     registry_factory: Arc<RegistryFactory>,
     backend_opener: Arc<BackendOpener>,
     marker_registry_factory: Arc<MarkerRegistryFactory>,
@@ -137,6 +141,7 @@ impl Default for EventStoreLifecycleOptions {
     fn default() -> Self {
         Self {
             backtest: false,
+            environment: None,
             registry_factory: Arc::new(default_registry),
             backend_opener: Arc::new(default_backend_opener),
             marker_registry_factory: Arc::new(DataMarkerExtractorRegistry::default_registry),
@@ -470,6 +475,7 @@ pub struct EventStoreLifecycle {
     recovered: Vec<RecoveredRun>,
     parent_run_id: Option<String>,
     session: Option<EventStoreSession>,
+    trading_lock: Option<File>,
     halt: HaltSignal,
     // Held so `Drop` can stamp the seal even when the kernel never called seal()
     // explicitly. Cloning the kernel's clock Rc keeps the wrapper independent of
@@ -556,6 +562,7 @@ impl EventStoreLifecycle {
             recovered,
             parent_run_id,
             session: None,
+            trading_lock: None,
             halt: HaltSignal::new(),
             clock,
         })
@@ -610,6 +617,21 @@ impl EventStoreLifecycle {
         } else {
             self.parent_run_id.clone()
         };
+        let trading_lock =
+            if environment != Environment::Backtest && config.replay_from_run_id.is_none() {
+                Some(
+                    lock_trading_journal(
+                        &config.base_dir,
+                        &instance_id.to_string(),
+                        parent_run_id.as_deref(),
+                        environment,
+                    )
+                    .map_err(BootError::from)?,
+                )
+            } else {
+                None
+            };
+        self.options.environment = Some(environment);
         let session = open_run_with_options(
             &config,
             &instance_id.to_string(),
@@ -630,6 +652,7 @@ impl EventStoreLifecycle {
         if let Some(adapter) = session.adapter() {
             install_bus_tap(Arc::clone(adapter), session.marker_capture.clone(), clock);
         }
+        self.trading_lock = trading_lock;
         self.session = Some(session);
         Ok(())
     }
@@ -686,6 +709,8 @@ impl EventStoreLifecycle {
     /// `Ended`. Idempotent: a closed or absent session makes this a no-op. Halted
     /// sessions skip the close (the recovery sweep on next boot owns the seal).
     pub fn seal(&mut self, ts_init: UnixNanos) {
+        // Release ownership only after the session and its writer have closed.
+        let _trading_lock = self.trading_lock.take();
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -829,6 +854,106 @@ pub fn recover_predecessors(
     recover_runs(base_dir, instance_id, false)
 }
 
+// A linked child supersedes its parent even if the clock moved backwards.
+// Inspecting a predecessor does not acknowledge live recovery.
+fn trading_head(manifests: &[RunManifest]) -> Option<&RunManifest> {
+    let operational = manifests.iter().filter(|m| !is_replay_only(m));
+    let parents: indexmap::IndexSet<_> = operational
+        .clone()
+        .filter_map(|m| m.parent_run_id.as_deref())
+        .collect();
+    operational
+        .rev()
+        .find(|m| !parents.contains(m.run_id.as_str()))
+}
+
+fn validate_trading_environment(
+    manifest: &RunManifest,
+    environment: Environment,
+) -> Result<(), EventStoreError> {
+    // Older runs have no environment tag. Preserve their existing recovery path.
+    for flag in &manifest.feature_flags {
+        if (flag == LIVE_FLAG && environment != Environment::Live)
+            || (flag == SANDBOX_FLAG && environment != Environment::Sandbox)
+        {
+            return Err(EventStoreError::Backend(format!(
+                "trading environment mismatch for run {} ({flag}, requested {environment:?})",
+                manifest.run_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn lock_trading_journal(
+    base_dir: &Path,
+    instance_id: &str,
+    expected_parent: Option<&str>,
+    environment: Environment,
+) -> Result<File, EventStoreError> {
+    let dir = base_dir.join(instance_id);
+    fs::create_dir_all(&dir).map_err(|e| {
+        EventStoreError::Backend(format!(
+            "cannot create journal directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    // Keep the pathname stable across owners. Dropping the file releases the
+    // OS lock, including on process death, without an unlink/recreate race.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("trading.lock"))
+        .map_err(|e| {
+            EventStoreError::Backend(format!("cannot open trading lock for {instance_id}: {e}"))
+        })?;
+    lock.try_lock().map_err(|e| {
+        EventStoreError::Backend(format!(
+            "cannot lock trading journal for {instance_id}: {e}"
+        ))
+    })?;
+
+    let mut manifests = RedbBackend::trading_manifests(base_dir, instance_id)?;
+    manifests.retain(|m| {
+        !m.feature_flags.iter().any(|flag| flag == BACKTEST_FLAG) && !is_replay_only(m)
+    });
+
+    if let Some(run) = manifests.iter().find(|m| m.status == RunStatus::Running) {
+        return Err(EventStoreError::Backend(format!(
+            "unresolved trading run {}",
+            run.run_id
+        )));
+    }
+
+    let current = match trading_head(&manifests) {
+        Some(run) if run.status == RunStatus::Quarantined => {
+            return Err(EventStoreError::Corrupted(format!(
+                "trading run {} is quarantined",
+                run.run_id
+            )));
+        }
+        Some(run) if run.status == RunStatus::CrashedRecovered => {
+            validate_trading_environment(run, environment)?;
+            Some(run.run_id.as_str())
+        }
+        None if !manifests.is_empty() => {
+            return Err(EventStoreError::Corrupted(
+                "no terminal trading run in recovery chain".into(),
+            ));
+        }
+        _ => None,
+    };
+
+    if current != expected_parent {
+        return Err(EventStoreError::Backend(
+            "trading recovery parent changed since boot".into(),
+        ));
+    }
+    Ok(lock)
+}
+
 fn recover_runs(
     base_dir: &Path,
     instance_id: &str,
@@ -838,23 +963,14 @@ fn recover_runs(
     manifests.retain(|run| run.feature_flags.iter().any(|flag| flag == BACKTEST_FLAG) == backtest);
     let mut outcome = RecoveryOutcome::default();
 
-    let operational = manifests.iter().filter(|m| !is_replay_only(m));
-
-    if !backtest && !operational.clone().any(|m| m.status == RunStatus::Running) {
-        // A linked child supersedes its parent even if the clock moved backwards.
-        // Inspecting a predecessor does not acknowledge live recovery.
-        let parents: indexmap::IndexSet<_> = operational
-            .clone()
-            .filter_map(|m| m.parent_run_id.as_deref())
-            .collect();
-
-        if let Some(latest) = operational
-            .rev()
-            .find(|m| !parents.contains(m.run_id.as_str()))
-            && latest.status == RunStatus::CrashedRecovered
-        {
-            outcome.parent_run_id = Some(latest.run_id.clone());
-        }
+    if !backtest
+        && !manifests
+            .iter()
+            .any(|m| !is_replay_only(m) && m.status == RunStatus::Running)
+        && let Some(latest) = trading_head(&manifests)
+        && latest.status == RunStatus::CrashedRecovered
+    {
+        outcome.parent_run_id = Some(latest.run_id.clone());
     }
 
     let crashed: Vec<RunManifest> = manifests
@@ -1025,6 +1141,12 @@ pub fn open_run_with_options(
 
     if options.backtest {
         manifest.feature_flags.push(BACKTEST_FLAG.to_string());
+    } else if config.replay_from_run_id.is_none() {
+        match options.environment {
+            Some(Environment::Sandbox) => manifest.feature_flags.push(SANDBOX_FLAG.to_string()),
+            Some(Environment::Live) => manifest.feature_flags.push(LIVE_FLAG.to_string()),
+            _ => {}
+        }
     }
 
     let backend = options.open_backend(config, &manifest)?;
@@ -1176,8 +1298,14 @@ fn build_manifest(
     components: RegisteredComponents,
 ) -> RunManifest {
     let mut feature_flags = config.identity.feature_flags.clone();
-    // Only the kernel's replay configuration can identify a non-trading run.
-    feature_flags.retain(|flag| flag != REPLAY_ONLY_FLAG && flag != BACKTEST_FLAG);
+    // Only the kernel can assign run mode and trading environment flags.
+    feature_flags.retain(|flag| {
+        !matches!(
+            flag.as_str(),
+            REPLAY_ONLY_FLAG | BACKTEST_FLAG | LIVE_FLAG | SANDBOX_FLAG
+        )
+    });
+
     if config.replay_from_run_id.is_some() {
         feature_flags.push(REPLAY_ONLY_FLAG.to_string());
     }
@@ -1408,6 +1536,19 @@ fn install_bus_tap(
     reason = "Self would dispatch back into this trait impl"
 )]
 impl KernelEventStoreTrait for EventStoreLifecycle {
+    fn validate_recovery(
+        &self,
+        instance_id: UUID4,
+        environment: Environment,
+    ) -> anyhow::Result<()> {
+        if let (Some(config), Some(parent)) = (&self.config, &self.parent_run_id) {
+            let backend =
+                RedbBackend::open_sealed(&config.base_dir, &instance_id.to_string(), parent)?;
+            validate_trading_environment(&backend.manifest()?, environment)?;
+        }
+        Ok(())
+    }
+
     fn restore_parent_cache(
         &mut self,
         instance_id: UUID4,
@@ -2846,6 +2987,142 @@ mod tests {
         fn high_watermark(&self) -> Result<u64, EventStoreError> {
             Ok(0)
         }
+    }
+
+    #[rstest]
+    #[case(Environment::Live, Environment::Sandbox, LIVE_FLAG)]
+    #[case(Environment::Sandbox, Environment::Live, SANDBOX_FLAG)]
+    fn trading_recovery_checks_environment_before_restore_and_open(
+        #[case] source: Environment,
+        #[case] other: Environment,
+        #[case] expected_flag: &str,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let instance = UUID4::new();
+        let mut config = make_config(tmp.path().to_path_buf());
+        config.identity.feature_flags = vec![LIVE_FLAG.into(), SANDBOX_FLAG.into()];
+        let build = || {
+            EventStoreLifecycle::boot(
+                Some(config.clone()),
+                instance,
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .unwrap()
+        };
+        let mut first = build();
+        let components = RegisteredComponents::default();
+        first.open(instance, &components, source).unwrap();
+        first.halt.callback()(HaltReason::BackendDisk("ENOSPC".to_string()));
+        first.seal(5.into());
+
+        let mut next = build();
+        let runs = RedbBackend::list_runs(tmp.path(), &instance.to_string()).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].feature_flags.iter().any(|f| f == expected_flag));
+        assert_eq!(next.parent_run_id(), Some(runs[0].run_id.as_str()));
+        next.validate_recovery(instance, source).unwrap();
+        let err = next.validate_recovery(instance, other).unwrap_err();
+        assert!(err.to_string().contains("trading environment mismatch"));
+        let err = next.open(instance, &components, other).unwrap_err();
+        assert!(err.to_string().contains("trading environment mismatch"));
+        next.open(instance, &components, source).unwrap();
+        next.seal(10.into());
+    }
+
+    #[rstest]
+    fn trading_journal_admits_one_writer_until_sealed() {
+        let tmp = TempDir::new().unwrap();
+        let instance = UUID4::new();
+        let build = || {
+            EventStoreLifecycle::boot(
+                Some(make_config(tmp.path().to_path_buf())),
+                instance,
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .unwrap()
+        };
+        let mut first = build();
+        let mut second = build();
+        let components = RegisteredComponents::default();
+        first
+            .open(instance, &components, Environment::Sandbox)
+            .unwrap();
+        let err = second
+            .open(instance, &components, Environment::Live)
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot lock trading journal"));
+        assert!(second.run_id().is_none());
+        first.seal(5.into());
+        second
+            .open(instance, &components, Environment::Live)
+            .unwrap();
+        second.seal(10.into());
+        assert_eq!(
+            RedbBackend::list_runs(tmp.path(), &instance.to_string())
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[rstest]
+    #[case(RunStatus::Running, "unresolved trading run")]
+    #[case(RunStatus::CrashedRecovered, "parent changed")]
+    #[case(RunStatus::Quarantined, "quarantined")]
+    fn trading_journal_rechecks_pending_recovery_before_open(
+        #[case] status: RunStatus,
+        #[case] expected: &str,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let config = make_config(tmp.path().to_path_buf());
+        let mut backend = RedbBackend::new(config.base_dir.clone());
+        backend
+            .open_run(build_manifest(
+                &config,
+                INSTANCE_ID,
+                "previous".into(),
+                None,
+                1.into(),
+                RegisteredComponents::default(),
+            ))
+            .unwrap();
+
+        if status != RunStatus::Running {
+            backend.seal(status).unwrap();
+        }
+        drop(backend);
+        let err =
+            lock_trading_journal(tmp.path(), INSTANCE_ID, None, Environment::Sandbox).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+
+        if status == RunStatus::CrashedRecovered {
+            lock_trading_journal(
+                tmp.path(),
+                INSTANCE_ID,
+                Some("previous"),
+                Environment::Sandbox,
+            )
+            .unwrap();
+        }
+    }
+
+    #[rstest]
+    fn trading_journal_rejects_misplaced_manifest_without_sealing_original() {
+        let tmp = TempDir::new().unwrap();
+        let config = make_config(tmp.path().to_path_buf());
+        seed_crashed_predecessor(&config, "previous", CrashPoint::AfterCommitBeforeSnapshot);
+        let original = tmp.path().join(INSTANCE_ID).join("previous.redb");
+        let other = "other-instance";
+        fs::create_dir(tmp.path().join(other)).unwrap();
+        fs::copy(&original, tmp.path().join(other).join("previous.redb")).unwrap();
+        let result = recover_predecessors(tmp.path(), other).unwrap();
+        assert!(result.recovered.is_empty());
+        assert_eq!(
+            RedbBackend::list_runs(tmp.path(), INSTANCE_ID).unwrap()[0].status,
+            RunStatus::Running
+        );
+        let err = lock_trading_journal(tmp.path(), other, None, Environment::Sandbox).unwrap_err();
+        assert!(err.to_string().contains("identity mismatch"), "{err}");
     }
 
     #[rstest]

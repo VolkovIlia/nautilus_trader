@@ -315,13 +315,31 @@ tail:
 | Clean, ending in `RunEnded`               | `Ended`            | No              |
 | Hash mismatch, gap, or structural failure | `Quarantined`      | No              |
 
-The sweep never leaves the trader unbootable because one run file is damaged:
+The recovery sweep can still process healthy files when one file is damaged.
 
 - **Repair**: after a hard kill (SIGKILL, OOM kill, or power loss), redb refuses to open the run
   file read-only. The listing falls back to a writable open, which performs redb's repair pass
   before recovery proceeds.
 - **Skip and retry**: if a file still cannot be opened or lacks a manifest, recovery skips it and logs an
   error. Recovery retries that file on the next boot. Recovery and retention continue over the healthy runs.
+
+Before a live or sandbox node opens a trading run, it acquires an exclusive OS lock
+on `<base_dir>/<instance_id>/trading.lock`. The file stays in place. The OS releases
+the lock when the writer closes or its process exits. Never delete or replace the lock
+file while a node may be using the directory. Use a filesystem that supports file locking.
+
+Under the lock, the node checks that every run file has a readable manifest matching
+its instance directory and filename. An unresolved trading run, a quarantined trading
+head, or a change to the selected recovery parent prevents startup. Trading recovery
+requires `load_state=true`. Inspect the affected files and reconcile with the broker
+before restarting. Backtests and explicit offline replay do not take the trading lock.
+
+New kernel trading runs record the environment in the manifest as
+`event_store.live` or `event_store.sandbox`. The kernel rejects automatic recovery
+from a different environment before restoring the cache. Explicit offline replay
+remains available across environments. Older manifests without either tag can
+still be recovered, so verify their origin before upgrading. Keep separate storage
+and instance IDs for each account and environment.
 
 Only `CrashedRecovered` predecessors become `parent_run_id`. A configured `replay_from_run_id`
 overrides a recovered parent after validation.

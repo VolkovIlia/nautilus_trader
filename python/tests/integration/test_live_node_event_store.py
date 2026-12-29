@@ -12,7 +12,9 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
-"""Exercise the native live journal using isolated local run files."""
+"""
+Exercise the native live journal using isolated local run files.
+"""
 
 import asyncio
 import subprocess
@@ -46,13 +48,17 @@ from tests.unit.common.actor import LifecycleProbeStrategy
 
 @pytest.mark.parametrize("run_id", ["", " ", "..", "../foreign", "other\\run", "D:run"])
 def test_replay_id_must_identify_one_local_run(run_id: str) -> None:
-    """Reject directory traversal before touching the filesystem."""
+    """
+    Reject directory traversal before touching the filesystem.
+    """
     with pytest.raises(ValueError, match="replay_from_run_id"):
         EventStoreConfig("journal", replay_from_run_id=run_id)
 
 
 def test_event_store_requires_stable_instance_and_replay_load(tmp_path: Path) -> None:
-    """Validate instance identity and load settings through both entry points."""
+    """
+    Validate instance identity and load settings through both entry points.
+    """
     assert LiveNodeConfig().event_store is None
     with pytest.raises(ValueError, match="base_dir"):
         EventStoreConfig("")
@@ -107,15 +113,19 @@ def _crash_after_run_started(tmp_path: Path, instance: UUID4) -> Path:
 
 @pytest.mark.asyncio
 async def test_offline_replay_seals_crash_without_starting_strategy(tmp_path: Path) -> None:
-    """Recover a crashed child process without activating the trading strategy."""
+    """
+    Recover a crashed child process without activating the trading strategy.
+    """
     instance = UUID4()
     journal = await asyncio.to_thread(_crash_after_run_started, tmp_path, instance)
+
     config = LiveNodeConfig(
         environment=Environment.SANDBOX,
         instance_id=instance,
         event_store=EventStoreConfig(str(tmp_path), replay_from_run_id=journal.stem),
         delay_post_stop_secs=0,
     )
+
     LifecycleProbeStrategy.reset()
     node = LiveNodeBuilder.from_config("RECOVERY", config).build()
     try:
@@ -151,7 +161,9 @@ async def test_offline_replay_seals_crash_without_starting_strategy(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_crashed_offline_inspection_preserves_trading_parent(tmp_path: Path) -> None:
-    """A second process dies after loading the journal but before sealing its child."""
+    """
+    A second process dies after loading the journal but before sealing its child.
+    """
     instance = UUID4()
     journal = await asyncio.to_thread(_crash_after_run_started, tmp_path, instance)
     script = dedent("""
@@ -191,6 +203,7 @@ async def test_crashed_offline_inspection_preserves_trading_parent(tmp_path: Pat
         instance_id=instance,
         event_store=EventStoreConfig(str(tmp_path)),
     )
+
     for _ in range(2):
         node = LiveNode.build("RECOVERY", config)
         try:
@@ -202,9 +215,12 @@ async def test_crashed_offline_inspection_preserves_trading_parent(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_missing_recovered_parent_stops_startup_before_strategy(tmp_path: Path) -> None:
-    """A missing predecessor must stop normal startup before any strategy runs."""
+    """
+    A missing predecessor must stop normal startup before any strategy runs.
+    """
     instance = UUID4()
     journal = await asyncio.to_thread(_crash_after_run_started, tmp_path, instance)
+
     config = LiveNodeConfig(
         environment=Environment.SANDBOX,
         instance_id=instance,
@@ -212,6 +228,7 @@ async def test_missing_recovered_parent_stops_startup_before_strategy(tmp_path: 
         event_store=EventStoreConfig(str(tmp_path)),
         delay_post_stop_secs=0,
     )
+
     LifecycleProbeStrategy.reset()
     node = LiveNode.build("RECOVERY", config)
     try:
@@ -229,9 +246,12 @@ async def test_missing_recovered_parent_stops_startup_before_strategy(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_live_restart_recovers_then_seals_without_reusing_parent(tmp_path: Path) -> None:
-    """A normal restart starts the strategy once and clean shutdown ends the chain."""
+    """
+    A normal restart starts the strategy once and clean shutdown ends the chain.
+    """
     instance = UUID4()
     journal = await asyncio.to_thread(_crash_after_run_started, tmp_path, instance)
+
     config = LiveNodeConfig(
         environment=Environment.SANDBOX,
         instance_id=instance,
@@ -239,6 +259,7 @@ async def test_live_restart_recovers_then_seals_without_reusing_parent(tmp_path:
         event_store=EventStoreConfig(str(tmp_path)),
         delay_post_stop_secs=0,
     )
+
     LifecycleProbeStrategy.reset()
     node = LiveNode.build("RECOVERY", config)
     try:
@@ -268,12 +289,20 @@ async def test_live_restart_recovers_then_seals_without_reusing_parent(tmp_path:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing", [False, True])
 async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: bool) -> None:
-    """Replay the status published by the data engine without reconnecting the feed."""
+    """
+    Replay the status published by the data engine without reconnecting the feed.
+    """
     instance = UUID4()
     instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+
     loss = InstrumentStatus(
-        instrument, MarketStatusAction.NONE, 20, 25, reason="STATUS_UNAVAILABLE"
+        instrument,
+        MarketStatusAction.NONE,
+        20,
+        25,
+        reason="STATUS_UNAVAILABLE",
     )
+
     connections = []
 
     class StatusClient(MarketDataClient):
@@ -297,6 +326,7 @@ async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: 
             exec_engine=LiveExecutionEngineConfig(reconciliation=False),
             delay_post_stop_secs=0,
         )
+
         return (
             LiveNodeBuilder.from_config("MOEX", config)
             .add_data_client("MOEX", StatusFactory, DataClientConfig())
@@ -328,6 +358,7 @@ async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: 
     finally:
         replay.dispose()
     assert connections == ["connect", "disconnect"]
+
     if not missing:
         _check_backtest_node_status(instance, journal, instrument)
 
@@ -344,13 +375,15 @@ def _check_backtest_node_status(
         engine=BacktestEngineConfig(
             instance_id=instance,
             event_store=EventStoreConfig(
-                str(journal.parent.parent), replay_from_run_id=journal.stem
+                str(journal.parent.parent),
+                replay_from_run_id=journal.stem,
             ),
             run_analysis=False,
         ),
         dispose_on_completion=False,
         raise_exception=True,
     )
+
     node = BacktestNode([config])
     try:
         assert len(node.run()) == 1
@@ -365,17 +398,26 @@ def _check_backtest_node_status(
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_backtest_journal_restart_and_node_replay(tmp_path: Path, streaming: bool) -> None:
-    """A closed simulation is readable before disposal and keeps its identity across reset."""
+    """
+    A closed simulation is readable before disposal and keeps its identity across reset.
+    """
     instance = UUID4()
     instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+
     loss = InstrumentStatus(
-        instrument, MarketStatusAction.NONE, 20, 25, reason="STATUS_UNAVAILABLE"
+        instrument,
+        MarketStatusAction.NONE,
+        20,
+        25,
+        reason="STATUS_UNAVAILABLE",
     )
+
     config = BacktestEngineConfig(
         instance_id=instance,
         event_store=EventStoreConfig(str(tmp_path)),
         run_analysis=False,
     )
+
     assert config.event_store.base_dir == str(tmp_path)
     engine = BacktestEngine(config)
     try:
@@ -383,6 +425,7 @@ def test_backtest_journal_restart_and_node_replay(tmp_path: Path, streaming: boo
         engine.run(streaming=streaming)
         journal_id = engine.event_store_run_id
         assert journal_id
+
         if streaming:
             engine.end()
         assert engine.event_store_run_id == journal_id
@@ -395,12 +438,16 @@ def test_backtest_journal_restart_and_node_replay(tmp_path: Path, streaming: boo
         engine.dispose()
 
     _check_backtest_node_status(
-        instance, tmp_path / str(instance) / f"{journal_id}.redb", instrument
+        instance,
+        tmp_path / str(instance) / f"{journal_id}.redb",
+        instrument,
     )
 
 
 def test_backtest_journal_rejects_missing_source_and_mixed_data(tmp_path: Path) -> None:
-    """Explicit inspection must never silently start a simulation."""
+    """
+    Explicit inspection must never silently start a simulation.
+    """
     with pytest.raises(ValueError, match="instance_id"):
         BacktestEngineConfig(event_store=EventStoreConfig(str(tmp_path)))
     with pytest.raises(ValueError, match="load_state"):
@@ -417,14 +464,20 @@ def test_backtest_journal_rejects_missing_source_and_mixed_data(tmp_path: Path) 
             run_analysis=False,
         ),
     )
+
     try:
         with pytest.raises(RuntimeError, match="event-store replay did not start"):
             engine.run()
         assert engine.run_id is None
         assert engine.event_store_run_id is None
+
         status = InstrumentStatus(
-            InstrumentId.from_str("SBER-TQBR.MOEX"), MarketStatusAction.TRADING, 1, 1
+            InstrumentId.from_str("SBER-TQBR.MOEX"),
+            MarketStatusAction.TRADING,
+            1,
+            1,
         )
+
         engine.add_data([status], validate=False)
         with pytest.raises(RuntimeError, match="cannot include"):
             engine.run()
@@ -435,17 +488,26 @@ def test_backtest_journal_rejects_missing_source_and_mixed_data(tmp_path: Path) 
 
 @pytest.mark.asyncio
 async def test_backtest_cannot_acknowledge_a_live_crash(tmp_path: Path) -> None:
-    """A simulation sharing the directory is inspectable but never a trading parent."""
+    """
+    A simulation sharing the directory is inspectable but never a trading parent.
+    """
     instance = UUID4()
     source = await asyncio.to_thread(_crash_after_run_started, tmp_path, instance)
     store = EventStoreConfig(str(tmp_path))
     instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+
     loss = InstrumentStatus(
-        instrument, MarketStatusAction.NONE, 20, 25, reason="STATUS_UNAVAILABLE"
+        instrument,
+        MarketStatusAction.NONE,
+        20,
+        25,
+        reason="STATUS_UNAVAILABLE",
     )
+
     engine = BacktestEngine(
         BacktestEngineConfig(instance_id=instance, event_store=store, run_analysis=False),
     )
+
     try:
         engine.add_data([loss], validate=False)
         engine.run()
@@ -500,10 +562,13 @@ async def test_backtest_cannot_acknowledge_a_live_crash(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(
-    sys.platform != "linux", reason="Uses Linux file size limits for journal writes"
+    sys.platform != "linux",
+    reason="Uses Linux file size limits for journal writes",
 )
 def test_live_journal_write_failure_stops_and_disconnects(tmp_path: Path) -> None:
-    """Fail real journal I/O after startup without changing the test runner's file limits."""
+    """
+    Fail real journal I/O after startup without changing the test runner's file limits.
+    """
     script = dedent("""
         import asyncio
         import resource
@@ -563,8 +628,8 @@ def test_live_journal_write_failure_stops_and_disconnects(tmp_path: Path) -> Non
                 connected[0]._handle_data(status)
                 async with asyncio.timeout(10):
                     await task
-            except RuntimeError as err:
-                assert "event store halted" in str(err), err
+            except RuntimeError as e:
+                assert "event store halted" in str(e), e
             else:
                 raise AssertionError("LiveNode completed successfully after journal failure")
             finally:
@@ -583,3 +648,127 @@ def test_live_journal_write_failure_stops_and_disconnects(tmp_path: Path) -> Non
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.asyncio
+async def test_second_process_cannot_start_same_trading_journal(tmp_path: Path) -> None:
+    """
+    Hold ownership across the full run and release it on a clean stop.
+    """
+    instance = UUID4()
+
+    config = LiveNodeConfig(
+        environment=Environment.SANDBOX,
+        instance_id=instance,
+        exec_engine=LiveExecutionEngineConfig(reconciliation=False),
+        event_store=EventStoreConfig(str(tmp_path)),
+        delay_post_stop_secs=0,
+    )
+
+    contender = dedent("""
+        import os
+        import sys
+
+        from nautilus_trader.common import DataActor, Environment
+        from nautilus_trader.core import UUID4
+        from nautilus_trader.live import EventStoreConfig, LiveExecutionEngineConfig, LiveNode, LiveNodeConfig
+
+        class UnexpectedStart(DataActor):
+            def on_start(self):
+                os._exit(73)
+
+        config = LiveNodeConfig(
+            environment=Environment.SANDBOX,
+            instance_id=UUID4.from_str(sys.argv[2]),
+            exec_engine=LiveExecutionEngineConfig(reconciliation=False),
+            event_store=EventStoreConfig(sys.argv[1]),
+            delay_post_stop_secs=0,
+        )
+        node = LiveNode.build("CONTENDER", config)
+        node.add_actor(UnexpectedStart())
+        try:
+            node.run()
+        except RuntimeError as e:
+            assert "cannot lock trading journal" in str(e), e
+        else:
+            raise AssertionError("second trading writer was admitted")
+        finally:
+            node.dispose()
+        """)
+    node = LiveNode.build("OWNER", config)
+    try:
+        handle = node.handle()
+        task = asyncio.create_task(node.run_async())
+        try:
+            await eventually(lambda: handle.is_running or task.done(), timeout_secs=10)
+            assert handle.is_running
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-c", contender, str(tmp_path), str(instance)],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            assert result.returncode == 0, result.stderr
+            assert handle.is_running
+            assert len(list((tmp_path / str(instance)).glob("*.redb"))) == 1
+        finally:
+            handle.stop()
+            async with asyncio.timeout(10):
+                await task
+    finally:
+        node.dispose()
+    del node
+    restarted = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", contender, str(tmp_path), str(instance)],
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert restarted.returncode == 73, restarted.stderr
+    recovered = LiveNode.build("RECOVERED", config)
+    try:
+        assert recovered.event_store_parent_run_id is not None
+    finally:
+        recovered.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["unreadable", "renamed", "skip_restore", "wrong_environment"])
+async def test_unsafe_trading_restart_cannot_start_strategy(tmp_path: Path, damage: str) -> None:
+    """
+    Reject ambiguous recovery before opening a child journal or starting a strategy.
+    """
+    instance = UUID4()
+    journal = await asyncio.to_thread(_crash_after_run_started, tmp_path, instance)
+    if damage == "unreadable":
+        journal.write_bytes(b"damaged journal")
+    elif damage == "renamed":
+        journal = journal.rename(journal.with_name("misplaced.redb"))
+
+    config = LiveNodeConfig(
+        environment=Environment.LIVE if damage == "wrong_environment" else Environment.SANDBOX,
+        instance_id=instance,
+        exec_engine=LiveExecutionEngineConfig(reconciliation=False),
+        event_store=EventStoreConfig(str(tmp_path)),
+        load_state=damage != "skip_restore",
+        delay_post_stop_secs=0,
+    )
+
+    LifecycleProbeStrategy.reset()
+    node = LiveNode.build("RECOVERY", config)
+    try:
+        node.add_strategy(LifecycleProbeStrategy())
+        reason = {
+            "skip_restore": "requires load_state",
+            "wrong_environment": "trading environment mismatch",
+        }.get(damage, "cannot verify trading journal")
+        async with asyncio.timeout(10):
+            with pytest.raises(RuntimeError, match=reason):
+                await node.run_async()
+        assert not node.is_running
+        assert LifecycleProbeStrategy.started == 0
+        assert list(journal.parent.glob("*.redb")) == [journal]
+    finally:
+        node.dispose()

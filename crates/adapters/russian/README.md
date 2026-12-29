@@ -2,6 +2,7 @@
 
 See the [native integration audit](PARITY.md) for the current component
 coverage, data configuration and production execution boundaries.
+See the [operations guide](OPERATIONS.md) for installation, upgrades, recovery and rollback.
 
 Native Rust, using Nautilus network transport and model types. No OsEngine runtime,
 Python broker SDK, subprocess, or external trading engine is required.

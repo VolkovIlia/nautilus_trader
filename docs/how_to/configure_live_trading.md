@@ -116,6 +116,11 @@ the selected crashed predecessor before connecting clients. Check
 `node.event_store_parent_run_id` after construction. A clean shutdown seals
 the current run and ends automatic recovery for that chain.
 
+Only one trading node can hold the journal lock for an instance in a given
+directory. After a crash, keep `load_state=True` to restore the predecessor.
+If another writer owns the lock, stop that writer before retrying. Leave
+`trading.lock` in place. The operating system releases it on process exit.
+
 If the journal writer halts, the native execution engine denies new submissions
 and amendments, including those waiting in a queue. The integrated node starts
 shutdown at its next stop check and reports the failure to its caller. Orders

@@ -370,10 +370,8 @@ impl LiveNodeBuilder {
     ///
     /// The factory receives the kernel's instance id and clock so the returned
     /// `KernelEventStore` shares the same time source the kernel uses to stamp run
-    /// lifecycle entries. The concrete implementation lives outside this crate;
-    /// callers typically build it from
-    /// [`LiveNodeConfig::event_store`](crate::config::LiveNodeConfig::event_store)
-    /// inside the closure.
+    /// lifecycle entries. Construct the store from the application's event store
+    /// configuration inside the closure.
     #[must_use]
     pub fn with_event_store<F>(mut self, factory: F) -> Self
     where

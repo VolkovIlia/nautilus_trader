@@ -38,6 +38,7 @@ use nautilus_common::messages::{
     },
 };
 use nautilus_portfolio::config::PortfolioConfig;
+use nautilus_system::python::config::PyEventStoreConfig;
 use pyo3::prelude::*;
 
 const INSTRUMENT_HANDLER_NAME: &str = "_on_instrument";
@@ -105,7 +106,7 @@ pub fn live(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<node::PyLiveNodeHandle>()?;
     m.add_class::<node::PyLiveNodeBuilder>()?;
     m.add_class::<node::NodeState>()?;
-    m.add_class::<nautilus_system::python::config::PyEventStoreConfig>()?;
+    m.add_class::<PyEventStoreConfig>()?;
     m.add_class::<crate::config::LiveNodeConfig>()?;
     m.add_class::<crate::config::LiveDataEngineConfig>()?;
     m.add_class::<crate::config::LiveRiskEngineConfig>()?;

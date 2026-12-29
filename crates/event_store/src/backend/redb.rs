@@ -262,6 +262,22 @@ impl RedbBackend {
         base_dir: &Path,
         instance_id: &str,
     ) -> Result<Vec<RunManifest>, EventStoreError> {
+        Self::list_manifests(base_dir, instance_id, false)
+    }
+
+    /// Requires every journal to be identifiable before admitting a trading writer.
+    pub(crate) fn trading_manifests(
+        base_dir: &Path,
+        instance_id: &str,
+    ) -> Result<Vec<RunManifest>, EventStoreError> {
+        Self::list_manifests(base_dir, instance_id, true)
+    }
+
+    fn list_manifests(
+        base_dir: &Path,
+        instance_id: &str,
+        strict: bool,
+    ) -> Result<Vec<RunManifest>, EventStoreError> {
         let dir = base_dir.join(instance_id);
         let entries = match fs::read_dir(&dir) {
             Ok(it) => it,
@@ -286,9 +302,29 @@ impl RedbBackend {
                 continue;
             }
 
-            match Self::read_run_manifest(&path) {
+            let result = Self::read_run_manifest(&path).and_then(|manifest| {
+                // Recovery reopens the manifest identity for writing. Never let a
+                // misplaced file redirect that operation to a different journal.
+                if manifest.instance_id != instance_id
+                    || path.file_stem() != Some(manifest.run_id.as_ref())
+                {
+                    return Err(EventStoreError::Corrupted(format!(
+                        "manifest identity mismatch at {}",
+                        path.display()
+                    )));
+                }
+                Ok(manifest)
+            });
+
+            match result {
                 Ok(manifest) => manifests.push(manifest),
                 Err(e) if format::is_unsupported_store_format(&e) => return Err(e),
+                Err(e) if strict => {
+                    return Err(EventStoreError::Backend(format!(
+                        "cannot verify trading journal {}: {e}",
+                        path.display()
+                    )));
+                }
                 Err(e) => {
                     log::error!("Skipping unreadable run file {}: {e}", path.display());
                 }

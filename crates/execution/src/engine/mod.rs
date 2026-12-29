@@ -8889,6 +8889,7 @@ enum SubmissionValidationResult {
 #[cfg(test)]
 mod tests {
     use nautilus_common::{
+        cache::CacheSnapshotRef,
         clock::VirtualClock,
         msgbus::{MessageBus, TypedHandler, set_message_bus},
     };
@@ -10499,7 +10500,7 @@ mod tests {
                 let frame = Cache::default()
                     .snapshot_position_encoded(&cycles[i])
                     .unwrap();
-                let prefix = nautilus_common::cache::CacheSnapshotRef::POSITION_PREFIX;
+                let prefix = CacheSnapshotRef::POSITION_PREFIX;
                 cache
                     .restore_snapshot_blob(&format!("{prefix}{second}/{offset}"), frame.blob)
                     .unwrap();
