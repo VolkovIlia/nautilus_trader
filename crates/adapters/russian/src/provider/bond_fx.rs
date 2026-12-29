@@ -14,7 +14,10 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::{InstrumentFamily, InstrumentManifest, TBankInstrumentUniverse, WireInstrument};
+use super::{
+    InstrumentFamily, InstrumentManifest, TBankInstrumentUniverse, WireInstrument,
+    accrual::BoardAssessment,
+};
 use crate::{
     common::segment,
     live_instruments,
@@ -47,7 +50,7 @@ impl TBankClient {
         account: &str,
         max_age_ns: u64,
         board: Option<IssBondBoard>,
-    ) -> anyhow::Result<(TBankInstrumentUniverse, Option<IssBondBoard>)> {
+    ) -> anyhow::Result<(TBankInstrumentUniverse, Option<BoardAssessment>)> {
         segment(account)?;
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns),
@@ -67,7 +70,7 @@ impl TBankClient {
         account: &str,
         max_age_ns: u64,
         board: Option<IssBondBoard>,
-    ) -> anyhow::Result<(TBankInstrumentUniverse, Option<IssBondBoard>)> {
+    ) -> anyhow::Result<(TBankInstrumentUniverse, Option<BoardAssessment>)> {
         let clock = get_atomic_clock_realtime();
         let start = clock.get_time_ns();
         let end = start
@@ -133,7 +136,7 @@ impl TBankClient {
         universe.broker_fx_environment = has_fx.then_some(environment);
         let verified_board = if let Some(board) = board {
             let checked = self
-                .check_board_rows(&mut universe, board, selections, &rows, start)
+                .check_board_rows(&universe, board, selections, &rows, start)
                 .await?;
             anyhow::ensure!(clock.get_time_ns() < end, "bond FX selection expired");
             Some(checked)

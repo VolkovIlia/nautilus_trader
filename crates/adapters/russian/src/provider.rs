@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
-pub use accrual::BondAccrualSnapshot;
+pub use accrual::{BondAccrualSnapshot, BondBoardScreen};
 pub(crate) use active_orders::ReconciledDays;
 use anyhow::Context;
 use async_trait::async_trait;

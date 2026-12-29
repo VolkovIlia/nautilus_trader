@@ -1611,6 +1611,28 @@ RUB principal. Indexed bonds require the settlement nominal even when the
 displayed face value differs. Amortizing issues and foreign bonds with a
 blank zero use the calendar already checked during the same refresh.
 
+For an optional watchlist, use `screen_bond_board` to isolate nominal
+and accrued interest conflicts in one discovery window. In Python the
+result contains the filtered provider, the original board with any
+loaded schedules and a dictionary of conflicts keyed by instrument ID.
+
+```python
+provider, checked_board, rejected = await client.screen_bond_board(board, instrument_ids)
+for instrument_id, reason in rejected.items():
+    print(instrument_id, reason)
+if provider is not None:
+    snapshot = provider.snapshot_json()
+```
+
+Rust returns `BondBoardScreen` from `TBankClient::screen_bond_board` or
+`TBankClient::screen_bond_board_with_broker_fx`. The latter accepts the
+account and maximum observation age, corresponding to Python's
+`broker_fx_account` and `max_fx_age_ns`. When every issue conflicts,
+the provider is `None`. Identity, grid, schedule, transport and freshness
+failures still abort discovery. Use strict `discover_bond_board` for all
+required holdings, outstanding orders and recovery. The returned ISS
+board alone does not establish which instruments passed screening.
+
 When the broker also flags an indexed issue as amortizing, use
 `discover_bond_board` and retain the returned board. Discovery and refresh
 require an ISS schedule containing only future dates strictly after

@@ -75,6 +75,88 @@ pub struct BondAccrualSnapshot {
     redemption: Option<Value>,
 }
 
+/// Settlement screening results for a requested ISS bond selection.
+/// Only the provider is filtered. The board retains the original ISS evidence.
+#[derive(Debug)]
+pub struct BondBoardScreen {
+    /// Verified listings, or none when every requested bond conflicts.
+    pub provider: Option<TBankInstrumentUniverse>,
+    /// Original board including any schedules loaded during the check.
+    pub board: IssBondBoard,
+    /// Per-instrument nominal or accrued interest discrepancies.
+    pub rejected: BTreeMap<InstrumentId, String>,
+}
+
+pub(super) struct BoardAssessment {
+    board: IssBondBoard,
+    rejected: BTreeMap<InstrumentId, String>,
+}
+
+impl BoardAssessment {
+    fn require_all(
+        self,
+        mut provider: TBankInstrumentUniverse,
+    ) -> anyhow::Result<(TBankInstrumentUniverse, IssBondBoard)> {
+        anyhow::ensure!(
+            self.rejected.is_empty(),
+            "{}",
+            self.rejected.into_values().collect::<Vec<_>>().join("; ")
+        );
+        provider.publish_principals(&self.board)?;
+        Ok((provider, self.board))
+    }
+
+    fn screen(self, provider: TBankInstrumentUniverse) -> anyhow::Result<BondBoardScreen> {
+        let ids: Vec<_> = provider
+            .mappings()
+            .map(|m| m.instrument)
+            .filter(|id| !self.rejected.contains_key(id))
+            .collect();
+        let provider = if ids.is_empty() {
+            None
+        } else {
+            let mut selected = if self.rejected.is_empty() {
+                provider
+            } else {
+                TBankInstrumentUniverse::from_catalogs(&[(&provider, Some(&ids))])?
+            };
+            selected.publish_principals(&self.board)?;
+            Some(selected)
+        };
+        Ok(BondBoardScreen {
+            provider,
+            board: self.board,
+            rejected: self.rejected,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct NominalConflict {
+    id: InstrumentId,
+    settlement: Date,
+    expected: Decimal,
+    broker: Decimal,
+    currency: Currency,
+}
+
+impl Display for NominalConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "broker terms conflict with ISS bond {} for settlement {}: expected nominal {} {}, broker nominal {} {}",
+            self.id,
+            self.settlement,
+            self.expected.normalize(),
+            self.currency,
+            self.broker.normalize(),
+            self.currency
+        )
+    }
+}
+
+impl std::error::Error for NominalConflict {}
+
 #[derive(Debug)]
 struct AccrualConflict {
     id: InstrumentId,
@@ -451,15 +533,41 @@ impl TBankClient {
         ids: &[InstrumentId],
         terms: Vec<DatedTerms>,
     ) -> anyhow::Result<(TBankInstrumentUniverse, IssBondBoard)> {
+        let (provider, assessment) = self.assess_bond_board(board, ids, terms).await?;
+        assessment.require_all(provider)
+    }
+
+    /// Screen a watchlist in one discovery window. Only nominal and accrued
+    /// interest discrepancies are isolated by instrument. For required account
+    /// inventory use strict discovery instead.
+    ///
+    /// # Errors
+    /// Returns an error if the selection, identity, grid, calendar or schedule
+    /// is invalid or evidence is stale or incomplete.
+    pub async fn screen_bond_board(
+        &self,
+        board: IssBondBoard,
+        ids: &[InstrumentId],
+        terms: Vec<DatedTerms>,
+    ) -> anyhow::Result<BondBoardScreen> {
+        let (provider, assessment) = self.assess_bond_board(board, ids, terms).await?;
+        assessment.screen(provider)
+    }
+
+    async fn assess_bond_board(
+        &self,
+        board: IssBondBoard,
+        ids: &[InstrumentId],
+        terms: Vec<DatedTerms>,
+    ) -> anyhow::Result<(TBankInstrumentUniverse, BoardAssessment)> {
         let start = get_atomic_clock_realtime().get_time_ns();
         let selections = board.bond_selection(ids, start)?;
         let rows = self.moex_listings(&selections, true).await?;
         let at = get_atomic_clock_realtime().get_time_ns();
         anyhow::ensure!(at >= start, "bond discovery clock regression");
-        let mut provider =
-            TBankInstrumentUniverse::from_listings_with_bond_terms(&rows, at, terms)?;
+        let provider = TBankInstrumentUniverse::from_listings_with_bond_terms(&rows, at, terms)?;
         let board = self
-            .check_board_rows(&mut provider, board, &selections, &rows, start)
+            .check_board_rows(&provider, board, &selections, &rows, start)
             .await?;
         Ok((provider, board))
     }
@@ -492,23 +600,64 @@ impl TBankClient {
         account: &str,
         max_age_ns: u64,
     ) -> anyhow::Result<(TBankInstrumentUniverse, IssBondBoard)> {
-        let selections = board.bond_selection(ids, get_atomic_clock_realtime().get_time_ns())?;
-        let (provider, verified) = self
+        self.assess_board_with_fx(
+            board,
+            ids,
+            account,
+            max_age_ns,
+            BoardAssessment::require_all,
+        )
+        .await
+    }
+
+    /// Screen a watchlist with read-only FX estimates under one observation budget.
+    ///
+    /// # Errors
+    /// Returns an error if FX evidence or the age budget is invalid or if
+    /// discovery fails beyond a nominal or accrued interest discrepancy.
+    pub async fn screen_bond_board_with_broker_fx(
+        &self,
+        board: IssBondBoard,
+        ids: &[InstrumentId],
+        account: &str,
+        max_age_ns: u64,
+    ) -> anyhow::Result<BondBoardScreen> {
+        self.assess_board_with_fx(board, ids, account, max_age_ns, BoardAssessment::screen)
+            .await
+    }
+
+    async fn assess_board_with_fx<T>(
+        &self,
+        board: IssBondBoard,
+        ids: &[InstrumentId],
+        account: &str,
+        max_age_ns: u64,
+        finish: impl FnOnce(BoardAssessment, TBankInstrumentUniverse) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let clock = get_atomic_clock_realtime();
+        let start = clock.get_time_ns();
+        let selections = board.bond_selection(ids, start)?;
+        let (provider, assessment) = self
             .bounded_bond_fx(&selections, account, max_age_ns, Some(board))
             .await?;
-        Ok((provider, verified.context("missing verified ISS board")?))
+        let result = finish(assessment.context("missing verified ISS board")?, provider)?;
+        let end = clock.get_time_ns();
+        anyhow::ensure!(
+            end >= start && end.as_u64() - start.as_u64() < max_age_ns && day(start)? == day(end)?,
+            "bond FX selection expired"
+        );
+        Ok(result)
     }
 
     pub(super) async fn check_board_rows(
         &self,
-        provider: &mut TBankInstrumentUniverse,
+        provider: &TBankInstrumentUniverse,
         mut board: IssBondBoard,
         selections: &[(InstrumentFamily, InstrumentId)],
         rows: &[(InstrumentFamily, Value)],
         start: UnixNanos,
-    ) -> anyhow::Result<IssBondBoard> {
+    ) -> anyhow::Result<BoardAssessment> {
         anyhow::ensure!(selections.len() == rows.len(), "incomplete bond selection");
-        let book = provider.current_book();
         let mut calendars = Vec::with_capacity(rows.len());
         for ((_, id), (_, row)) in selections.iter().zip(rows) {
             if board.needs_schedule(*id, row)? {
@@ -530,8 +679,7 @@ impl TBankClient {
             "invalid board discovery chronology"
         );
 
-        provider.validate_board_selection(&board, selections, rows, &calendars, at, &book)?;
-        Ok(board)
+        provider.assess_board_selection(board, selections, rows, &calendars, at)
     }
 
     async fn board_calendars(
@@ -1165,32 +1313,40 @@ impl TBankInstrumentUniverse {
         Ok(())
     }
 
-    fn validate_board_selection(
-        &mut self,
-        board: &IssBondBoard,
+    fn assess_board_selection(
+        &self,
+        board: IssBondBoard,
         selections: &[(InstrumentFamily, InstrumentId)],
         rows: &[(InstrumentFamily, Value)],
         calendars: &[BoardCalendars<Value>],
         at: UnixNanos,
-        book: &TermsBook,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<BoardAssessment> {
         anyhow::ensure!(
-            selections.len() == rows.len() && rows.len() == calendars.len(),
+            selections.len() == rows.len()
+                && rows.len() == calendars.len()
+                && self
+                    .mappings()
+                    .map(|m| m.instrument)
+                    .eq(selections.iter().map(|(_, id)| *id)),
             "incomplete bond selection"
         );
-        let mut conflicts = Vec::new();
-        let mut listings = Vec::with_capacity(rows.len());
+        let book = self.current_book();
+        let mut rejected = BTreeMap::new();
+
         for (((_, id), (_, row)), calendar) in selections.iter().zip(rows).zip(calendars) {
-            match self.check_board_bond(board, *id, row, at, book, calendar.as_ref()) {
-                Ok(_) => listings.push(board.listing(*id)?),
-                Err(e) if e.is::<AccrualConflict>() => conflicts.push(e.to_string()),
-                Err(e) => return Err(e),
+            if let Err(e) = self.check_board_bond(&board, *id, row, at, &book, calendar.as_ref()) {
+                if !e.is::<AccrualConflict>() && !e.is::<NominalConflict>() {
+                    return Err(e);
+                }
+                rejected.insert(*id, e.to_string());
             }
         }
-        anyhow::ensure!(conflicts.is_empty(), "{}", conflicts.join("; "));
+        Ok(BoardAssessment { board, rejected })
+    }
 
-        // Publish principal requirements only after the entire selection agrees.
-        for listing in listings {
+    fn publish_principals(&mut self, board: &IssBondBoard) -> anyhow::Result<()> {
+        for manifest in &self.manifests {
+            let listing = board.listing(manifest.mapping.instrument)?;
             if listing.nominal_currency == listing.currency {
                 self.iss_rub_bonds
                     .insert(listing.id, RubPrincipal::from_board(board, listing));
@@ -1321,12 +1477,13 @@ impl TBankInstrumentUniverse {
         );
         anyhow::ensure!(
             expected_nominal == nominal,
-            "broker terms conflict with ISS bond {id} for settlement {}: expected nominal {} {}, broker nominal {} {}",
-            row.settlement,
-            expected_nominal.normalize(),
-            row.nominal_currency,
-            nominal.normalize(),
-            nominal_currency,
+            NominalConflict {
+                id,
+                settlement: row.settlement,
+                expected: expected_nominal,
+                broker: nominal,
+                currency: nominal_currency,
+            }
         );
         let accrued = if needs_zero_calendar(row, source) {
             confirm_zero_calendar(row, calendar.context("missing foreign zero evidence")?)?;
@@ -1677,8 +1834,7 @@ mod tests {
                 "SUR"
             ]));
         }
-        let mut provider = TBankInstrumentUniverse::from_listings(&rows, 10_u64.into()).unwrap();
-        let book = provider.current_book();
+        let provider = TBankInstrumentUniverse::from_listings(&rows, 10_u64.into()).unwrap();
         let calendars = vec![
             BoardCalendars {
                 accrual: None,
@@ -1688,7 +1844,9 @@ mod tests {
         ];
         let board = board_rows(&listings, at);
         let err = provider
-            .validate_board_selection(&board, &selections, &rows, &calendars, at, &book)
+            .assess_board_selection(board.clone(), &selections, &rows, &calendars, at)
+            .unwrap()
+            .require_all(provider.clone())
             .unwrap_err()
             .to_string();
         assert!(
@@ -1700,13 +1858,70 @@ mod tests {
             "{err}"
         );
         assert!(provider.iss_rub_bonds.is_empty());
+        let screened = provider
+            .assess_board_selection(board, &selections, &rows, &calendars, at)
+            .unwrap()
+            .screen(provider.clone())
+            .unwrap();
+        assert_eq!(screened.rejected.len(), 2);
+        let selected = screened.provider.unwrap();
+        assert_eq!(selected.mappings().count(), 1);
+        assert!(selected.iss_rub_bonds.contains_key(&selections[0].1));
+        assert!(selected.manifest(&selections[1].1).is_err());
+        let restored =
+            TBankInstrumentUniverse::from_snapshot_json(&selected.snapshot_json().unwrap())
+                .unwrap();
+        assert_eq!(restored.iss_rub_bonds, selected.iss_rub_bonds);
+        assert!(restored.manifest(&selections[2].1).is_err());
+
+        listings[0][7] = json!(999.25);
+        let all = provider
+            .assess_board_selection(
+                board_rows(&listings, at),
+                &selections,
+                &rows,
+                &calendars,
+                at,
+            )
+            .unwrap()
+            .screen(provider.clone())
+            .unwrap();
+        assert!(all.provider.is_none());
+        assert_eq!(all.rejected.len(), 3);
+        assert!(all.rejected[&selections[0].1].contains("expected nominal 999.25 RUB"));
+        listings[2][5] = json!(0.02);
+        assert!(
+            provider
+                .assess_board_selection(
+                    board_rows(&listings, at),
+                    &selections,
+                    &rows,
+                    &calendars,
+                    at
+                )
+                .is_err()
+        );
+        listings[2][5] = json!(0.01);
+        listings[0][7] = json!(1000);
         listings[1][9] = json!(0.000000001);
         listings[2][9] = json!(0.123456789);
         let corrected = board_rows(&listings, at);
-        provider
-            .validate_board_selection(&corrected, &selections, &rows, &calendars, at, &book)
+        let complete = provider
+            .assess_board_selection(corrected.clone(), &selections, &rows, &calendars, at)
+            .unwrap()
+            .screen(provider.clone())
+            .unwrap();
+        assert!(complete.rejected.is_empty());
+        let (provider, _) = provider
+            .assess_board_selection(corrected, &selections, &rows, &calendars, at)
+            .unwrap()
+            .require_all(provider)
             .unwrap();
         assert_eq!(provider.iss_rub_bonds.len(), 3);
+        assert_eq!(
+            complete.provider.unwrap().snapshot_json().unwrap(),
+            provider.snapshot_json().unwrap()
+        );
     }
 
     #[rstest::rstest]

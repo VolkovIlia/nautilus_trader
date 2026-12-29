@@ -3032,6 +3032,50 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Screen an optional watchlist. Return the verified provider (None if empty),
+    /// original board with schedules and nominal or accrual conflicts by instrument.
+    /// Use strict discovery for required holdings and open orders.
+    #[pyo3(signature=(board,instrument_ids,*,bond_terms_json=None,broker_fx_account=None,max_fx_age_ns=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankInstrumentProvider | None, MoexBondBoard, dict[nautilus_trader.model.InstrumentId, str]]]", imports = ("typing", "nautilus_trader.model")))]
+    fn screen_bond_board<'py>(
+        &self,
+        py: Python<'py>,
+        board: &PyMoexBondBoard,
+        instrument_ids: Vec<InstrumentId>,
+        bond_terms_json: Option<&str>,
+        broker_fx_account: Option<String>,
+        max_fx_age_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let selection = board.inner.clone();
+        let terms =
+            parse_discovery_terms(bond_terms_json, broker_fx_account.as_deref(), max_fx_age_ns)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let result = match broker_fx_account.zip(max_fx_age_ns) {
+                Some((account, age)) => {
+                    client
+                        .screen_bond_board_with_broker_fx(selection, &instrument_ids, &account, age)
+                        .await
+                }
+                None => {
+                    client
+                        .screen_bond_board(selection, &instrument_ids, terms)
+                        .await
+                }
+            }
+            .map_err(to_pyruntime_err)?;
+            Ok((
+                result
+                    .provider
+                    .map(|universe| PyTBankInstrumentProvider { universe }),
+                PyMoexBondBoard {
+                    inner: result.board,
+                },
+                result.rejected,
+            ))
+        })
+    }
+
     /// Capture broker accrual for the ISS settlement date or the current Moscow day.
     #[pyo3(signature=(provider,instrument_id,*,board=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
