@@ -612,6 +612,57 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn option_chain_from_separate_catalogs_preserves_scope_and_publications() {
+        let asset = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Share, listing())],
+            5.into(),
+        )
+        .unwrap();
+        let underlying = asset.manifests[0].mapping.instrument;
+        let mut other = option("OTHER", 30);
+        other["basicAssetPositionUid"] = json!("other-position");
+        other["basicAsset"] = json!("OTHER");
+        let options = TBankInstrumentUniverse::from_listings(
+            &[
+                (InstrumentFamily::Option, option("FIRST", 20)),
+                (InstrumentFamily::Option, other),
+                (InstrumentFamily::Option, option("NEXT", 30)),
+            ],
+            7.into(),
+        )
+        .unwrap();
+        let all = asset
+            .chain_from_options(underlying, &options, None)
+            .unwrap();
+        let ids: Vec<_> = all.mappings().map(|m| m.instrument).collect();
+        assert_eq!(
+            ids,
+            [
+                underlying,
+                options.id_by_uid("FIRST").unwrap(),
+                options.id_by_uid("NEXT").unwrap()
+            ]
+        );
+        let selected = asset
+            .chain_from_options(underlying, &options, Some(30.into()))
+            .unwrap();
+        let expected = all
+            .select_option_chain(underlying, Some(30.into()))
+            .unwrap();
+        assert_eq!(
+            selected.snapshot_json().unwrap(),
+            expected.snapshot_json().unwrap()
+        );
+        assert_eq!(selected.listing_details[&underlying].0, UnixNanos::from(5));
+        assert_eq!(selected.listing_details[&ids[2]].0, UnixNanos::from(7));
+        assert!(
+            asset
+                .chain_from_options(underlying, &options, Some(21.into()))
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
     fn option_chain_refresh_retains_publications_and_scopes_new_strikes() {
         let prior = TBankInstrumentUniverse::from_listings(
             &[

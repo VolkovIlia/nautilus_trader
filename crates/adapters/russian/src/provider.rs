@@ -843,6 +843,37 @@ impl TBankClient {
         TBankInstrumentUniverse::from_listings(&listings, observed)
     }
 
+    /// Discover active MOEX options on one board-qualified share, fund or currency.
+    ///
+    /// The underlying comes first, followed by matching contracts in catalog order.
+    /// The optional expiry is an exact UTC timestamp. Session and account permissions
+    /// must be checked separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the listing is invalid, the underlying identity is inconsistent,
+    /// the catalog is unavailable or the selection is empty.
+    pub async fn moex_option_chain(
+        &self,
+        family: InstrumentFamily,
+        underlying: InstrumentId,
+        expiry: Option<UnixNanos>,
+    ) -> anyhow::Result<TBankInstrumentUniverse> {
+        anyhow::ensure!(
+            matches!(
+                family,
+                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Currency
+            ),
+            "unsupported option underlying {underlying}"
+        );
+        ticker_and_board(&underlying)?;
+        let asset = self.moex_instruments(&[(family, underlying)]).await?;
+        let options = self
+            .moex_active_derivatives(InstrumentKind::Options)
+            .await?;
+        asset.chain_from_options(underlying, &options, expiry)
+    }
+
     /// Discover a mixed data universe in caller order using the configured lookup policy.
     ///
     /// # Errors
@@ -2302,6 +2333,17 @@ impl TBankInstrumentUniverse {
         let mut ids = self.option_chain_legs(asset, |at| expiry.is_none_or(|value| at == value))?;
         ids.insert(0, underlying);
         Self::from_catalogs(&[(self, Some(&ids))])
+    }
+
+    fn chain_from_options(
+        &self,
+        underlying: InstrumentId,
+        options: &Self,
+        expiry: Option<UnixNanos>,
+    ) -> anyhow::Result<Self> {
+        let asset = self.manifest(&underlying)?;
+        let ids = options.option_chain_legs(asset, |at| expiry.is_none_or(|value| at == value))?;
+        Self::from_catalogs(&[(self, Some(&[underlying])), (options, Some(&ids))])
     }
 
     fn option_chain_legs(

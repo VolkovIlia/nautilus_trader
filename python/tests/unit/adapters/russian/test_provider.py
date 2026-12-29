@@ -8115,7 +8115,12 @@ def test_session_closes_require_distinct_mapped_instruments_before_network_acces
 
 @pytest.mark.parametrize(
     "method",
-    ["batched_last_price_snapshot", "batched_session_close_snapshot", "batched_trading_statuses"],
+    [
+        "batched_last_price_snapshot",
+        "batched_session_close_snapshot",
+        "batched_trading_statuses",
+        "batched_trading_status_snapshot",
+    ],
 )
 def test_batched_snapshots_validate_entire_selection_before_io(method: str) -> None:
     """
@@ -8999,6 +9004,20 @@ async def test_history_range_rejects_invalid_windows_before_io() -> None:
         await client.bars_range("share-uid", mapping, end, start, max_requests=3)
     with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
         await client.bars_range("../other", mapping, start, end, max_requests=3)
+
+
+@pytest.mark.asyncio
+async def test_option_chain_discovery_checks_underlying_before_io() -> None:
+    """
+    Reject unrelated families, missing boards and foreign venues before discovery.
+    """
+    history = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match="unsupported option underlying"):
+        await history.moex_option_chain("bond", InstrumentId.from_str("BOND-TQOB.MOEX"))
+    with pytest.raises(RuntimeError, match="board-qualified"):
+        await history.moex_option_chain("share", InstrumentId.from_str("SBER.MOEX"))
+    with pytest.raises(RuntimeError, match="invalid or duplicate MOEX"):
+        await history.moex_option_chain("share", InstrumentId.from_str("SBER-TQBR.OTHER"))
 
 
 @pytest.mark.asyncio

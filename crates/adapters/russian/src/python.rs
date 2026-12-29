@@ -1821,6 +1821,26 @@ pub struct PyTBankHistoryClient {
     inner: TBankClient,
 }
 
+impl PyTBankHistoryClient {
+    fn read_status_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        mappings: Vec<MarketMapping>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let statuses = client
+                .trading_status_snapshot(&mappings)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(statuses
+                .into_iter()
+                .map(|row| row.map(|inner| PyTBankTradingStatus { inner }))
+                .collect::<Vec<_>>())
+        })
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankHistoryClient {
@@ -2001,6 +2021,29 @@ impl PyTBankHistoryClient {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let universe = client
                 .moex_active_derivatives(kind)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankInstrumentProvider { universe })
+        })
+    }
+
+    /// Discover active options on a board-qualified share, fund or currency.
+    /// The first listing is the underlying. Session and account permissions are separate.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
+    #[pyo3(signature = (family, underlying, *, expiration_ns=None))]
+    fn moex_option_chain<'py>(
+        &self,
+        py: Python<'py>,
+        family: String,
+        underlying: InstrumentId,
+        expiration_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let family =
+            serde_json::from_value(serde_json::Value::String(family)).map_err(to_pyvalue_err)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let universe = client
+                .moex_option_chain(family, underlying, expiration_ns.map(Into::into))
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyTBankInstrumentProvider { universe })
@@ -3281,17 +3324,24 @@ impl PyTBankHistoryClient {
         instruments: Vec<(PyRussianBarMapping, String)>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mappings = snapshot_mappings(instruments, crate::market::validate_snapshot_selection)?;
-        let client = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let statuses = client
-                .trading_status_snapshot(&mappings)
-                .await
-                .map_err(to_pyruntime_err)?;
-            Ok(statuses
-                .into_iter()
-                .map(|row| row.map(|inner| PyTBankTradingStatus { inner }))
-                .collect::<Vec<_>>())
-        })
+        self.read_status_snapshot(py, mappings)
+    }
+
+    /// Discover statuses by provider ID, retaining None for omitted listings.
+    /// An omitted status grants no trading permissions.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankTradingStatus | None]]", imports = ("typing",)))]
+    fn batched_trading_status_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_ids: Vec<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = provider_snapshot_mappings(
+            provider,
+            instrument_ids,
+            crate::market::validate_snapshot_selection,
+        )?;
+        self.read_status_snapshot(py, mappings)
     }
 
     /// Read trading statuses for distinct provider IDs in request order.

@@ -171,6 +171,24 @@ Rust `TBankInstrumentUniverse::derivative_underlying_id(id)` and Python
 `basicAssetPositionUid` to a unique selected listing. Missing position
 links, self-references and ambiguous boards fail even if a ticker matches.
 
+Use `TBankClient::moex_option_chain` in Rust or the history client in Python
+to discover active contracts on one board-qualified listing. The provider
+contains the underlying followed by its options in broker order. Supply
+`expiration_ns` to restrict the result to one exact UTC expiry.
+
+```python
+asset = InstrumentId.from_str("SBER-TQBR.MOEX")
+chain = await client.moex_option_chain("share", asset)
+legs = [row[0] for row in chain.mappings[1:]]
+statuses = await client.batched_trading_status_snapshot(chain, legs)
+```
+
+The Python status snapshot uses the same ordered batches as Rust
+`TBankClient::trading_status_snapshot`. A missing row yields `None` and grants
+no permission. Use `batched_trading_statuses` to require every row.
+Receipt times can differ between groups. Check the age of each status
+before use. Account permissions and limits require separate checks.
+
 When a catalog contains several boards for one underlying, select an
 explicit listing before configuring the data client or replay. Rust
 `TBankInstrumentUniverse::select_option_chain` accepts a native ID and
@@ -8995,3 +9013,73 @@ publication, the client skips the call and retains the intent for
 reconciliation. It does not publish a second decision or resend the order.
 These checks do not restrict cancellations or guarantee when the broker
 will receive a request.
+
+## Production reference and market data observations on 2026-12-29
+
+Two consecutive reads of each MOEX catalog through the T-Bank production
+endpoint retained the same identities. These catalogs include inactive
+instruments. A boardless TRTI reference had no native listing ID.
+
+| MOEX catalog          | Rows   | Board-qualified IDs |
+| --------------------- | -----: | ------------------: |
+| Shares                | 1,289  | 1,289               |
+| Funds                 | 1,125  | 1,125               |
+| Bonds                 | 13,226 | 13,226              |
+| Currencies and metals | 28     | 28                  |
+| Futures               | 3,191  | 3,191               |
+| Options               | 24,676 | 24,676              |
+| Indicatives           | 35     | 34                  |
+
+The separate broker catalogs returned 111 structured notes and 1,265
+digital financial assets. Neither catalog supplied MOEX listings through
+the venue filter. A catalog entry alone establishes no execution permission.
+
+The active derivative providers survived a snapshot round trip. All 24,676
+options resolved to 42 underlying listings, including 37 securities and five
+currency or metal instruments. Direct listing lookups and catalog selection
+agreed on those links. An ordered status read returned all requested rows.
+
+| Active contracts | Normal trading | Session assigned | Trading break |
+| ---------------- | -------------: | ---------------: | ------------: |
+| Futures          | 515            | 0                | 0             |
+| Options          | 21,157         | 3,250            | 269           |
+
+The option batches took about seven minutes. The observations have different
+receipt times and cannot serve as current order permissions. No order was sent.
+
+For spot instruments the selection below starts with the broker's catalog
+API flag. Limit and market counts come from separate status reads for
+successfully loaded definitions. These are exchange flags. Account limits,
+permissions, current market data and order-specific checks still apply.
+
+| Instrument family     | Catalog API flag | Native definitions | Limit flag | Market flag |
+| --------------------- | ---------------: | -----------------: | ---------: | ----------: |
+| Shares                | 268              | 268                | 264        | 166         |
+| Funds                 | 69               | 69                 | 42         | 42          |
+| Currencies and metals | 14               | 14                 | 13         | 13          |
+| Bonds                 | 1,586            | 1,582              | 1,571      | 1,512       |
+
+Of the 1,582 bond definitions, 171 required a dated conversion from
+`GetOrderPrice`. The provider loaded 111 USD, 48 CNY, 10 EUR and two CHF
+nominals after snapshot round trips. Three PSAU records lacked a price
+increment. RU000A104XJ9 on TQRD had reached its maturity date. All four
+excluded records showed trading unavailable in the catalog.
+
+The prospective schedule query covered 27,128 distinct listings with the
+catalog API flag. Replaying 18 broker schedule archives for 29 December
+through 4 January reproduced calendars for 27,089 listings. The exchange
+field was `UNKNOWN` for four shares, 27 funds and eight bonds. No calendar
+was inferred for these listings.
+
+During the [MOEX closure](https://www.moex.com/n107479?nt=106) from
+31 December through 3 January, the broker marked dealer sessions for
+148 shares and 190 bonds. It also reported regular intervals for one
+`MOEX_CLOSE` listing and three `ISSUANCE` records. A broker trading day
+alone cannot establish that an exchange session is open. The `FX`,
+`FX_MTL` and derivatives calendars all showed four closed days.
+
+Direct discovery returned 1,968 active options for `SBER-TQBR.MOEX` and
+160 for `CNYRUB_TOM-CETS.MOEX`. For both underlyings the nearest expiry
+contained 24 contracts. The filtered request, local selection and snapshot
+replay yielded identical mappings. The two status batches returned all
+50 requested instruments in order, including both underlyings.
