@@ -4760,6 +4760,19 @@ pub(crate) mod tests {
                 "type":"OPERATION_TYPE_COUPON","state":"OPERATION_STATE_EXECUTED",
                 "instrumentUid":"uid","positionUid":"pos","payment":money("35", 400_000_000)}),
         ];
+        let mut indexed = verified.clone();
+        indexed.source["instrument"]["indexedNominalFlag"] = json!(true);
+        let err = replay_production(
+            "account",
+            open,
+            end,
+            operations.clone(),
+            &inventory,
+            &[indexed],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("coupon or indexation"));
+
         let mut history = replay_production(
             "account",
             open,
@@ -6647,6 +6660,48 @@ pub(crate) mod tests {
             }),
         ];
         (start, end, verified, inventory, operations)
+    }
+
+    #[rstest::rstest]
+    fn production_indexed_listing_preserves_cash_history_and_opening_without_fills() {
+        let (start, end, share, inventory, rows) = spot_fixture();
+        let (mut indexed, _) = crate::orders::tests::bond_fixture();
+        indexed.manifest.mapping.instrument = InstrumentId::from("SU52004RMFS7-TQOB.MOEX");
+        indexed.source["instrument"]["indexedNominalFlag"] = json!(true);
+        indexed.source["instrument"]["nominal"]["units"] = json!("1527");
+        let expected = replay_production(
+            "account",
+            start,
+            end,
+            rows.clone(),
+            &inventory,
+            std::slice::from_ref(&share),
+        )
+        .unwrap();
+        let instruments = [share, indexed];
+        let opening = cash_opening(start, end, &rows, &inventory, &instruments).unwrap();
+        assert_eq!(opening.cash_rub_nanos, expected.cash_nanos);
+        assert_eq!(opening.holdings.len(), 1);
+        let actual = replay_production(
+            "account",
+            start,
+            end,
+            rows.clone(),
+            &inventory,
+            &instruments,
+        )
+        .unwrap();
+        expected.verify_replay(&actual).unwrap();
+        let mut inconsistent = inventory;
+        let mut holding = inconsistent.holdings[0].clone();
+        let manifest = &instruments[1].manifest;
+        holding.instrument = manifest.mapping.instrument;
+        holding.uid.clone_from(&manifest.mapping.uid);
+        holding.position_uid.clone_from(&manifest.position_uid);
+        inconsistent.holdings.push(holding);
+        assert!(
+            replay_production("account", start, end, rows, &inconsistent, &instruments).is_err()
+        );
     }
 
     #[rstest::rstest]

@@ -636,9 +636,13 @@ impl VerifiedInstrument {
             "bond reference required"
         );
         let row = &self.source["instrument"];
+        // Legacy fixed-coupon references may omit the flag. Even if the
+        // face has returned to par, today's indexed face cannot price a fill.
+        let fixed_principal = row["indexedNominalFlag"] == false;
         anyhow::ensure!(
-            row["floatingCouponFlag"] == false
-                || (row["floatingCouponFlag"] == true && row["indexedNominalFlag"] == false),
+            (row["floatingCouponFlag"] == false
+                && (row.get("indexedNominalFlag").is_none() || fixed_principal))
+                || (row["floatingCouponFlag"] == true && fixed_principal),
             "unsupported production bond coupon or indexation"
         );
 
@@ -2136,18 +2140,36 @@ impl TBankInstrumentUniverse {
         );
         self.check_position_scope()?;
         self.check_fx_environment(client)?;
-        let cut = client
-            .production_cash_history_cut(
-                account,
-                &self.manifests,
-                &self.book,
-                max_age_ns,
-                max_pages,
-            )
+        let indexed = self
+            .manifests
+            .iter()
+            .filter(|m| {
+                self.iss_rub_bonds.get(&m.mapping.instrument)
+                    == Some(&accrual::RubPrincipal::Indexed)
+            })
+            .collect::<Vec<_>>();
+        let boards = self.refresh_boards(client, &indexed).await?;
+        let book = self.current_book();
+        let verified = client
+            .verify_history_inventory(&self.manifests, &book)
             .await?;
 
-        for listing in &cut.verified {
+        for listing in &verified {
             self.check_listing(listing)?;
+
+            if listing.manifest.family == InstrumentFamily::Bond {
+                self.check_history_bond(client, &boards, listing, &book)
+                    .await?;
+            }
+        }
+        let cut = client
+            .production_cash_history_cut(account, verified, max_age_ns, max_pages)
+            .await?;
+        let end = get_atomic_clock_realtime().get_time_ns();
+        self.check_inventory_terms(&cut.verified, end)?;
+
+        for board in boards.values() {
+            board.check_refresh_time(end)?;
         }
         Ok(cut)
     }
@@ -3589,6 +3611,7 @@ pub(crate) mod tests {
 
         for flag in [json!(true), json!("false"), Value::Null] {
             reference.source["instrument"]["indexedNominalFlag"] = flag;
+            assert!(reference.production_bond_history_nominal().is_err());
             assert!(reference.production_bond_order_nominal().is_err());
         }
         reference.source["instrument"]["indexedNominalFlag"] = json!(false);

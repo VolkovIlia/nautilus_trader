@@ -484,8 +484,10 @@ holdings and cannot authorize an order.
 Use `preview_cash_order` or `preview_cash_orders` with the complete account
 inventory to check available cash and securities. For indexed bonds, these
 methods recheck the settlement date, principal and accrued interest against
-a second ISS snapshot. A successful preview does not enable indexed order
-submission or historical risk profiles.
+a second ISS snapshot. The same provider can include indexed listings
+in cash history audits and profiled previews before their first trade.
+The adapter rejects historical fills without a verified nominal for each
+execution. Indexed order submission remains unavailable.
 
 A history audit proves the recorded RUB movements and instrument quantities against
 current broker balances and custody. Production operations include dividends

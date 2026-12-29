@@ -2895,8 +2895,9 @@ if the nominal and accrued interest stay the same. Include the provider
 from `moex_board_bonds` in `TBankInstrumentProvider.from_catalogs` alongside
 the remaining account listings, selecting each position once. The cash
 balance and purchase limits must cover the greater of the broker debit
-and the exact clean value plus accrued interest and commission. Historical
-risk profiles and production execution still require an explicitly
+and the exact clean value plus accrued interest and commission.
+A profiled preview can include indexed listings when the account passes
+the full history audit. Production execution still requires an explicitly
 non-indexed nominal.
 
 For a funded estimate use Rust `TBankClient::preview_cash_order` with
@@ -6431,6 +6432,15 @@ for entry in audit.bond_coupons:
 
 Rust callers can use `TBankInstrumentUniverse::audit_production_cash_history`
 with a production client and the same scope and limits.
+
+Both history and opening inventory audits accept non-amortizing indexed
+RUB listings supplied by `moex_board_bonds` before their first trade.
+The provider verifies the current settlement face, accrual and calendar.
+All holdings and operations remain in scope. A position without supporting
+trades fails reconciliation. An indexed fill requires historical principal
+evidence that the current board cannot supply, even if the current face
+equals the original face or the position has since closed. The lower-level
+manifest-only audit lacks board evidence and rejects indexed listings.
 
 With the production node stopped, use the account and original header
 instrument to read the last confirmed postings without a token.

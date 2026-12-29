@@ -5,7 +5,7 @@ use std::{collections::HashMap, time::Duration};
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    financial::{DatedTerms, QuoteConvention},
+    financial::{DatedTerms, QuoteConvention, TermsBook},
     identifiers::ClientOrderId,
     types::Currency,
 };
@@ -33,6 +33,27 @@ struct CashPriceTerms<'a> {
 }
 
 impl TBankInstrumentUniverse {
+    // Current settlement evidence admits an indexed listing to a read-only
+    // audit. Replay still needs the historical face for every executed trade.
+    pub(super) async fn check_history_bond(
+        &self,
+        client: &TBankClient,
+        boards: &HashMap<String, IssBondBoard>,
+        item: &VerifiedInstrument,
+        book: &TermsBook,
+    ) -> anyhow::Result<()> {
+        if let Some(board) = self.indexed_price_board(boards, item)? {
+            self.check_publication_accrual(client, boards, item, book)
+                .await?;
+            let at = get_atomic_clock_realtime().get_time_ns();
+            let terms = book.resolve(item.manifest.mapping.instrument, at, at)?;
+            bond_nominal(item, terms, at, Some(board))?;
+        } else {
+            item.production_bond_history_nominal()?;
+        }
+        Ok(())
+    }
+
     fn indexed_price_board<'a>(
         &self,
         boards: &'a HashMap<String, IssBondBoard>,

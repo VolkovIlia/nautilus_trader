@@ -754,20 +754,33 @@ impl TBankClient {
         history_recovery::ReconciledSpotHistory,
         Vec<VerifiedInstrument>,
     )> {
-        self.production_cash_history_cut(account, manifests, book, max_age_ns, max_pages)
+        let verified = self.verify_history_inventory(manifests, book).await?;
+
+        for item in &verified {
+            if item.manifest.family == InstrumentFamily::Bond {
+                item.production_bond_history_nominal()?;
+            }
+        }
+        self.production_cash_history_cut(account, verified, max_age_ns, max_pages)
             .await?
             .reconcile()
+    }
+
+    pub(crate) async fn verify_history_inventory(
+        &self,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+    ) -> anyhow::Result<Vec<VerifiedInstrument>> {
+        self.verify_cash_inventory(manifests, book, true).await
     }
 
     pub(crate) async fn production_cash_history_cut(
         &self,
         account: &str,
-        manifests: &[InstrumentManifest],
-        book: &TermsBook,
+        verified: Vec<VerifiedInstrument>,
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<CashHistoryCut> {
-        let verified = self.verify_cash_inventory(manifests, book, true).await?;
         let started_at = now();
         let before = self
             .production_cash_cut(account, &verified, max_age_ns)
@@ -1069,7 +1082,7 @@ impl TBankClient {
                 "unsupported production cash instrument"
             );
             let instrument = self.verify_instrument(manifest, book).await?;
-            if manifest.family == InstrumentFamily::Bond {
+            if !history && manifest.family == InstrumentFamily::Bond {
                 instrument.production_bond_history_nominal()?;
             }
             let at = now();
