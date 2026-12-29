@@ -6596,6 +6596,19 @@ async def test_spot_execution_snapshot_requires_bounded_security_inventory(
     trader = TraderId("RECOVERY-001")
     provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
 
+    client_id = ClientId("TBANK")
+    expected = "production endpoint required" if environment == "sandbox" else "task count"
+    with pytest.raises(RuntimeError, match=expected):
+        await client.spot_recovery_snapshot(
+            "account",
+            provider,
+            client_id,
+            trader,
+            broker_report_tasks=[],
+        )
+    with pytest.raises(RuntimeError, match="history budget"):
+        await client.spot_recovery_snapshot("account", provider, client_id, trader, max_pages=0)
+
     for age, pages in [(0, 1), (120_000_000_001, 1), (1, 0), (1, 101)]:
         with pytest.raises(RuntimeError, match="history budget"):
             await client.spot_execution_snapshot(

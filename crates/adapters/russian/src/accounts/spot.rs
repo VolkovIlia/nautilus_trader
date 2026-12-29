@@ -3,9 +3,16 @@
 use std::time::Duration;
 
 use nautilus_core::{Params, UUID4};
-use nautilus_model::{enums::AccountType, events::AccountState};
+use nautilus_model::{
+    enums::AccountType,
+    events::AccountState,
+    identifiers::ClientId,
+    instruments::InstrumentAny,
+    reports::{ExecutionFillFact, ExecutionMassStatus},
+};
 
 use super::*;
+use crate::order_journal::OpeningOrderCoverage;
 
 impl TBankClient {
     /// Reconstruct native fills and external netting cycles for RUB shares, funds and bonds.
@@ -79,8 +86,53 @@ impl TBankClient {
             cut.account,
             trader_id,
             &definitions,
-            cut.coverage.as_ref(),
+            cut.coverage.as_ref().map(|(coverage, _)| coverage),
         )
+    }
+
+    /// Reconcile a quiet RUB account, execution status and external netting positions
+    /// from the same broker observations. Positions retain closed cycles for replay.
+    /// The final return value identifies orders with missing terms.
+    ///
+    /// Inspect `reports_complete()` before using the status for order recovery.
+    /// The broker can omit original limit prices or time in force for terminal orders.
+    /// No records are installed in the execution journal or cache.
+    ///
+    /// # Errors
+    /// Returns an error if history, orders, cash or holdings disagree, optional
+    /// production reports are incomplete, or the snapshot expires.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit client and trader scope, history bounds and optional reports"
+    )]
+    pub async fn spot_recovery_snapshot(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        client_id: ClientId,
+        trader_id: TraderId,
+        max_age_ns: u64,
+        max_pages: usize,
+        tasks: Option<&[BrokerReportTask]>,
+    ) -> anyhow::Result<(
+        AccountState,
+        ExecutionMassStatus,
+        Vec<Position>,
+        OpeningOrderCoverage,
+    )> {
+        let cut = self
+            .quiet_history(
+                account,
+                universe,
+                max_age_ns,
+                max_pages,
+                HistoryScope::Spot(tasks),
+            )
+            .await?;
+        let definitions = universe.delivery_instruments(&cut.instruments)?;
+        let at = now();
+        universe.check_inventory_terms(&cut.instruments, at)?;
+        cut.spot_recovery(&definitions, client_id, trader_id, at, max_age_ns)
     }
 
     /// Returns reported RUB balances and net security positions from one observation window.
@@ -162,6 +214,121 @@ impl TBankClient {
     }
 }
 
+impl QuietHistory {
+    fn spot_recovery(
+        self,
+        definitions: &HashMap<InstrumentId, InstrumentAny>,
+        client: ClientId,
+        trader: TraderId,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(
+        AccountState,
+        ExecutionMassStatus,
+        Vec<Position>,
+        OpeningOrderCoverage,
+    )> {
+        let window = ObservationWindow {
+            started_at: self.started_at,
+            received_at: self.confirmed_at,
+        };
+        window.validate(at, max_age_ns, max_age_ns)?;
+        let inventory = &self.inventory;
+        let history = &self.history;
+        let account = self.account;
+        anyhow::ensure!(
+            self.started_at <= history.as_of
+                && history.as_of <= inventory.positions_window.started_at
+                && inventory.portfolio_window.received_at <= self.confirmed_at,
+            "inconsistent spot recovery chronology"
+        );
+        let venue = self
+            .instruments
+            .first()
+            .context("missing spot listings")?
+            .manifest
+            .mapping
+            .instrument
+            .venue;
+        anyhow::ensure!(
+            self.instruments
+                .iter()
+                .all(|item| item.manifest.mapping.instrument.venue == venue),
+            "spot recovery requires a single venue"
+        );
+        let (facts, positions) = history.spot_recovery_facts(
+            account,
+            trader,
+            definitions,
+            self.coverage.as_ref().map(|(fees, _)| fees),
+        )?;
+        inventory.verify_positions(&history.positions)?;
+        let balance = inventory.recovery_cash_balance(history.cash_nanos)?;
+        let mut state = inventory.spot_state(account, balance, window, at)?;
+        history.attach_cash_postings(&mut state)?;
+
+        if let Some((_, settlements)) = self.coverage {
+            history.attach_reported_bond_values(
+                &mut state,
+                &self.instruments,
+                inventory,
+                max_age_ns,
+                settlements,
+            )?;
+        } else {
+            history.attach_bond_values(
+                &mut state,
+                &self.instruments,
+                inventory,
+                max_age_ns,
+                &facts,
+            )?;
+        }
+        let mut orders = OpeningOrderCoverage::default();
+        let by_id: HashMap<_, _> = self
+            .instruments
+            .iter()
+            .map(|item| (item.manifest.mapping.instrument, item))
+            .collect();
+
+        for execution in &history.executions {
+            let item = by_id
+                .get(&execution.instrument_id)
+                .context("missing opening listing")?;
+            let terms = execution
+                .opening
+                .as_ref()
+                .context("missing opening terms")?;
+            let order = history
+                .orders
+                .get(&execution.operation_id)
+                .context("missing opening order")?;
+            orders.record(
+                order.venue_order_id,
+                terms.report_evidence(account, execution, order, item, at)?,
+            );
+        }
+        orders.sort();
+        let mut status = ExecutionMassStatus::new(client, account, venue, self.started_at, None);
+        status.set_report_window(Some(history.opened_at), orders.is_complete());
+        status.add_order_reports(orders.reports.clone());
+        status.add_position_reports(inventory.security_position_reports(
+            account,
+            &self.instruments,
+            None,
+        )?);
+        status.add_fill_reports(
+            facts
+                .iter()
+                .cloned()
+                .map(ExecutionFillFact::into_final_report)
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        );
+        status.set_execution_facts(facts);
+        Ok((state, status, positions, orders))
+    }
+}
+
 impl AccountObservation {
     fn spot_reports(
         &self,
@@ -238,6 +405,123 @@ impl AccountObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case("market", true)]
+    #[case("limit", true)]
+    #[case("missing_tif", false)]
+    #[case("missing_limit", false)]
+    fn recovery_preserves_verified_fills_when_order_terms_are_missing(
+        #[case] scenario: &str,
+        #[case] complete: bool,
+    ) {
+        use nautilus_model::{
+            identifiers::{Symbol, TradeId},
+            instruments::Equity,
+            types::Price,
+        };
+
+        use crate::history_recovery::tests::spot_fixture;
+
+        let (start, end, issue, inventory, rows) = spot_fixture();
+        let id = issue.manifest.mapping.instrument;
+        let equity = Equity::builder()
+            .instrument_id(id)
+            .raw_symbol(Symbol::from("SBER"))
+            .currency(Currency::RUB())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .ts_event(end)
+            .ts_init(end)
+            .build()
+            .unwrap();
+        let definitions = HashMap::from([(id, InstrumentAny::Equity(equity))]);
+        let mut history = history_recovery::replay(
+            "account",
+            start,
+            end,
+            rows,
+            &inventory,
+            std::slice::from_ref(&issue),
+        )
+        .unwrap();
+        let mut raw = json!({
+            "orderId":"buy", "orderRequestId":"request", "orderType":"ORDER_TYPE_MARKET",
+            "instrumentUid":"share", "direction":"ORDER_DIRECTION_BUY",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL", "lotsExecuted":"1",
+            "lotsRequested":"1", "orderDate":"2026-01-02T10:00:00Z",
+            "executedOrderPrice":{"currency":"rub","units":"100"},
+            "executedCommission":{"currency":"rub","units":"3"}
+        });
+
+        if scenario != "market" {
+            raw["orderType"] = json!("ORDER_TYPE_LIMIT");
+
+            if scenario != "missing_tif" {
+                raw["timeInForce"] = json!("TIME_IN_FORCE_DAY");
+            }
+
+            if scenario != "missing_limit" {
+                raw["initialSecurityPrice"] = json!({"currency":"rub","units":"10"});
+            }
+        }
+        let execution = &mut history.executions[0];
+        let order =
+            history_recovery::verify_order(execution, &issue, raw.clone(), false, false).unwrap();
+        execution.confirm_opening(&order, &issue, &raw).unwrap();
+        history.orders.insert("buy".into(), order);
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let client = ClientId::from("TBANK");
+        let trader = TraderId::from("TEST-001");
+        let cut = || QuietHistory {
+            coverage: None,
+            confirmed_at: end,
+            full_access: false,
+            account,
+            history: history.clone(),
+            instruments: vec![issue.clone()],
+            started_at: end,
+            inventory: inventory.clone(),
+        };
+        let (state, status, positions, orders) = cut()
+            .spot_recovery(&definitions, client, trader, end, 100)
+            .unwrap();
+        assert_eq!(state.balances[0].total.as_decimal(), Decimal::from(897));
+        assert_eq!(state.account_id, status.account_id);
+        assert_eq!(status.client_id, client);
+        assert_eq!(status.reports_complete(), complete);
+        assert_eq!(orders.is_complete(), complete);
+        assert_eq!(
+            orders.missing_time_in_force.len(),
+            usize::from(scenario == "missing_tif")
+        );
+        assert_eq!(
+            orders.missing_limit_price.len(),
+            usize::from(scenario == "missing_limit")
+        );
+        assert_eq!(status.lookback_start(), Some(start));
+        assert_eq!(status.order_reports().len(), usize::from(complete));
+        assert_eq!(status.position_reports()[&id][0].ts_last, state.ts_event);
+        assert_eq!(status.execution_facts()[0].trade_id, TradeId::from("trade"));
+        let fills = status.fill_reports();
+        let fill = &fills.values().next().unwrap()[0];
+        assert_eq!(positions[0].signed_qty, fill.last_qty.as_decimal());
+        assert_eq!(positions[0].commissions(), vec![fill.commission]);
+        assert_eq!(positions[0].trade_ids(), vec![fill.trade_id]);
+        let mut wrong = cut();
+        wrong.inventory.holdings[0].quantity += 1;
+        assert!(
+            wrong
+                .spot_recovery(&definitions, client, trader, end, 100)
+                .is_err()
+        );
+        let stale = UnixNanos::from(end.as_u64() + 101);
+        assert!(
+            cut()
+                .spot_recovery(&definitions, client, trader, stale, 100)
+                .is_err()
+        );
+    }
 
     #[rstest::rstest]
     #[case("TBANK_SANDBOX-a")]

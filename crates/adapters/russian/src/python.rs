@@ -3190,6 +3190,52 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Return a quiet RUB account, mass status and external positions with replay history.
+    /// Check `status.reports_complete` before relying on terminal order coverage.
+    /// The fourth result identifies orders with missing terms.
+    #[pyo3(signature = (account, provider, client_id, trader_id, *, max_age_ns=30_000_000_000, max_pages=10, broker_report_tasks=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit client and trader scope, history bounds and optional reports"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus, list[nautilus_trader.model.Position], TBankOpeningOrderCoverage]]", imports = ("typing", "nautilus_trader.model")))]
+    fn spot_recovery_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        provider: PyTBankInstrumentProvider,
+        client_id: ClientId,
+        trader_id: TraderId,
+        max_age_ns: u64,
+        max_pages: usize,
+        broker_report_tasks: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let tasks = broker_report_tasks.map(parse_broker_tasks).transpose()?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .spot_recovery_snapshot(
+                    &account,
+                    &provider.universe,
+                    client_id,
+                    trader_id,
+                    max_age_ns,
+                    max_pages,
+                    tasks.as_deref(),
+                )
+                .await
+                .map(|(state, status, positions, inner)| {
+                    (
+                        state,
+                        status,
+                        positions,
+                        PyTBankOpeningOrderCoverage { inner },
+                    )
+                })
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read fills and closed and open position cycles for RUB shares, funds and bonds from one reconciled history.
     /// Include every traded listing and use a quiet account with no orders or stops.
     /// Complete production broker reports supply per-trade fees and indexed bond quotes.

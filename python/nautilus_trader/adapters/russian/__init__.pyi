@@ -884,6 +884,24 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[list[model.Position]]: ...
+    def spot_recovery_snapshot(
+        self,
+        account: str,
+        provider: TBankInstrumentProvider,
+        client_id: model.ClientId,
+        trader_id: model.TraderId,
+        *,
+        max_age_ns: int = ...,
+        max_pages: int = 10,
+        broker_report_tasks: typing.Sequence[str] | None = None,
+    ) -> typing.Awaitable[
+        tuple[
+            model.AccountState,
+            model.ExecutionMassStatus,
+            list[model.Position],
+            TBankOpeningOrderCoverage,
+        ]
+    ]: ...
     def spot_execution_snapshot(
         self,
         account: str,

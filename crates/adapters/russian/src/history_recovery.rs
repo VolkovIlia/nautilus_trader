@@ -1169,6 +1169,22 @@ impl ReconciledSpotHistory {
         instruments: &HashMap<InstrumentId, InstrumentAny>,
         coverage: Option<&BrokerReportCoverage>,
     ) -> anyhow::Result<(Vec<FillReport>, Vec<Position>)> {
+        let (facts, positions) =
+            self.spot_recovery_facts(account_id, trader_id, instruments, coverage)?;
+        let fills = facts
+            .into_iter()
+            .map(ExecutionFillFact::into_final_report)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok((fills, Self::position_cycles(positions)?))
+    }
+
+    pub(crate) fn spot_recovery_facts(
+        &self,
+        account_id: AccountId,
+        trader_id: TraderId,
+        instruments: &HashMap<InstrumentId, InstrumentAny>,
+        coverage: Option<&BrokerReportCoverage>,
+    ) -> anyhow::Result<(Vec<ExecutionFillFact>, Vec<Position>)> {
         anyhow::ensure!(self.contract_postings.is_none(), "expected spot history");
 
         if let Some(coverage) = coverage {
@@ -1179,12 +1195,9 @@ impl ReconciledSpotHistory {
             );
         }
         let facts = self.native_opening_facts(account_id, instruments, coverage)?;
-        let fills = facts
-            .iter()
-            .map(|(fact, _)| fact.clone().into_final_report())
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let opening = facts.iter().map(|(fact, _)| fact.clone()).collect();
         let positions = self.materialize_positions(account_id, trader_id, instruments, facts)?;
-        Ok((fills, Self::position_cycles(positions)?))
+        Ok((opening, positions))
     }
 
     fn native_opening_facts(

@@ -206,6 +206,45 @@ on the same listing at an indistinguishable timestamp invalidates the
 snapshot. Each native fill and position uses the exact trade commission,
 including an explicitly reported zero.
 
+### Reconcile cash and executions together
+
+Use `TBankClient::spot_recovery_snapshot` when cash, executions and external
+positions must agree within one observation window. Provide one venue and
+include every traded listing. The same Python call accepts a sandbox or
+production history client. Omit `broker_report_tasks` in the sandbox.
+In production, pass saved tasks for exact per-trade fees and indexed bonds.
+
+```python
+from nautilus_trader.model import ClientId
+from nautilus_trader.model import TraderId
+
+state, status, positions, orders = await client.spot_recovery_snapshot(
+    account,
+    provider,
+    ClientId("TBANK"),
+    TraderId("AUDIT-001"),
+    max_age_ns=119_000_000_000,
+    max_pages=25,
+    broker_report_tasks=saved_tasks,
+)
+if not status.reports_complete:
+    missing = set(orders.missing_limit_price).union(orders.missing_time_in_force)
+    raise RuntimeError(f"Original order terms unavailable for {len(missing)} orders")
+```
+
+The account state includes confirmed cash postings and bond valuations.
+The mass status covers executed orders since account opening. Its fill
+reports and execution facts represent the same trades. Count each trade
+once. If a terminal order lacks its time in force or percentage limit,
+the snapshot keeps the executions, omits the incomplete order report
+and sets `reports_complete` to false. A discrepancy in confirmed quantities,
+payments, commissions or custody fails the entire request.
+
+The positions retain closed cycles for `position.replay_closed_cycles()`.
+This read does not install state into a running node, change strategy
+ownership or permit trading. Keep the node's journal and normal startup
+reconciliation for live recovery.
+
 ### Inspect archived closes after recovery
 
 Use a position obtained from the running node's cache with retained replay

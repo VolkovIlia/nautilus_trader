@@ -652,11 +652,12 @@ impl ExecutionReports {
         mut self,
         history: &ReconciledSpotHistory,
         instruments: &[VerifiedInstrument],
-    ) -> anyhow::Result<BrokerReportCoverage> {
+    ) -> anyhow::Result<(BrokerReportCoverage, BondSettlements)> {
         history.validate_opening_orders()?;
-        verify_replayed_coverage(history, instruments, &mut self.rows, &mut self.coverage)?;
+        let settlements =
+            verify_replayed_coverage(history, instruments, &mut self.rows, &mut self.coverage)?;
         self.coverage.require_complete()?;
-        Ok(self.coverage)
+        Ok((self.coverage, settlements))
     }
 }
 
@@ -1744,7 +1745,8 @@ mod tests {
             ExecutionReports { coverage, rows }.verify(&history, std::slice::from_ref(&instrument))
         };
         assert!(verify(std::slice::from_ref(&first)).is_err());
-        let coverage = verify(&[last, first]).unwrap();
+        let (coverage, settlements) = verify(&[last, first]).unwrap();
+        assert!(settlements.is_empty());
         let equity = Equity::builder()
             .instrument_id(id)
             .raw_symbol(Symbol::from("SBER"))

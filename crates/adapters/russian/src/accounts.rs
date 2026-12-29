@@ -27,6 +27,7 @@ pub(crate) use self::{
     discovery::{ListingEvidence, account_family, income_instrument},
 };
 use crate::{
+    bond_valuation::BondSettlements,
     broker_report::{BrokerReportCoverage, BrokerReportTask, ExecutionReports, validate_tasks},
     class_recovery::{ClassReservation, WorkingReservations},
     common::segment,
@@ -1833,7 +1834,8 @@ enum HistoryScope<'a> {
 }
 
 pub(crate) struct QuietHistory {
-    coverage: Option<BrokerReportCoverage>,
+    coverage: Option<(BrokerReportCoverage, BondSettlements)>,
+    confirmed_at: UnixNanos,
     pub full_access: bool,
     pub account: AccountId,
     pub history: history_recovery::ReconciledSpotHistory,
@@ -2152,6 +2154,7 @@ impl TBankClient {
                 .transpose()?;
             Ok(QuietHistory {
                 coverage,
+                confirmed_at: last.window.received_at,
                 full_access: access.full_access,
                 account: id,
                 history,

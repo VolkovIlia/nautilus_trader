@@ -5731,6 +5731,12 @@ and fees. Its realized PnL can be absent even after closing because dated
 settlement terms are required for monetary valuation. A missing PnL does
 not remove the cycle from the replay archive.
 
+Use [`spot_recovery_snapshot`](OPERATIONS.md#reconcile-cash-and-executions-together)
+to obtain `AccountState`, `ExecutionMassStatus` and external netting positions
+from one observation window. The positions retain their replay archives.
+Check `reports_complete` and inspect the fourth result, `OpeningOrderCoverage`,
+for terminal orders missing a limit or time in force.
+
 Rust's `TBankClient::derivative_snapshot` and the Python method above
 return one native RUB balance and a signed position report per listing.
 The account may hold shares, funds, bonds, futures and options. Include
