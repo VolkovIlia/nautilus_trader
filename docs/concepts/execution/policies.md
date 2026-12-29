@@ -108,6 +108,16 @@ The **dispatch record is process-local**: a reset clears it, and it is absent af
 a still-`INITIALIZED` dispatched order is treated like any other unrouted order until client events or a
 matching venue order report resolves it.
 
+For MOEX and TBANK_DFA, loss of a subscribed trading status can block submissions and amendments.
+The risk and execution engines check the cache independently. A decision queued before recovery
+remains ineligible if its command timestamp precedes either the event or receipt time of the
+confirmed recovery. The list timestamp applies to all submitted instruments. Batch modifications
+also check each child command timestamp. The status check leaves cancellations and queries available.
+
+A locally emulated stop may wait across a status gap. When the cached release matches the command,
+the engines use the release time and check both the target and the original trigger instrument.
+A second gap can therefore invalidate a release that is still in the queue.
+
 For modify or cancel preparation, NautilusTrader emits the matching denial only when the
 failure is attributable to that command and proves it was not sent. Otherwise, it logs the failure
 without inventing an outcome.

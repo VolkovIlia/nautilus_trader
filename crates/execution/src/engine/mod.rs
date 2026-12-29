@@ -5266,27 +5266,56 @@ impl ExecutionEngine {
         self.clients.get(&id)
     }
 
-    /// Returns the first instrument awaiting trading confirmation for a submit or amendment.
+    /// Returns the first instrument whose status was lost or recovered after the decision.
     #[must_use]
     pub fn unavailable_trading_status(
         cache: &Cache,
         command: &TradingCommand,
     ) -> Option<InstrumentId> {
-        let missing = |id: &InstrumentId| cache.has_trading_status_gap(id);
+        let unavailable = |id: &InstrumentId, at: UnixNanos| {
+            cache.has_trading_status_gap(id)
+                || cache
+                    .trading_status_recovery(id)
+                    .is_some_and(|(event, received)| at < event || at < received)
+        };
 
         match command {
             TradingCommand::SubmitOrder(cmd) => {
-                missing(&cmd.instrument_id).then_some(cmd.instrument_id)
+                // A stop can be held through a gap. The emulator keeps the original
+                // command timestamp but decides to release against a fresh price.
+                let mut at = cmd.ts_init;
+                if let Some(order) = cache.order_ref(&cmd.client_order_id)
+                    && let OrderEventAny::Released(release) = order.last_event()
+                    && order.init_id() == cmd.order_init.event_id
+                    && release.instrument_id == cmd.instrument_id
+                    && release.trader_id == cmd.trader_id
+                    && release.strategy_id == cmd.strategy_id
+                {
+                    at = release.ts_init;
+
+                    if let Some(trigger) = order.init_event().trigger_instrument_id
+                        && unavailable(&trigger, at)
+                    {
+                        return Some(trigger);
+                    }
+                }
+                unavailable(&cmd.instrument_id, at).then_some(cmd.instrument_id)
             }
             TradingCommand::ModifyOrder(cmd) => {
-                missing(&cmd.instrument_id).then_some(cmd.instrument_id)
+                unavailable(&cmd.instrument_id, cmd.ts_init).then_some(cmd.instrument_id)
             }
             TradingCommand::SubmitOrderList(cmd) => std::iter::once(cmd.instrument_id)
                 .chain(cmd.order_inits.iter().map(|init| init.instrument_id))
-                .find(missing),
-            TradingCommand::ModifyOrders(cmd) => std::iter::once(cmd.instrument_id)
-                .chain(cmd.modifies.iter().map(|child| child.instrument_id))
-                .find(missing),
+                .find(|id| unavailable(id, cmd.ts_init)),
+            TradingCommand::ModifyOrders(cmd) => {
+                if unavailable(&cmd.instrument_id, cmd.ts_init) {
+                    return Some(cmd.instrument_id);
+                }
+                cmd.modifies.iter().find_map(|child| {
+                    unavailable(&child.instrument_id, child.ts_init.min(cmd.ts_init))
+                        .then_some(child.instrument_id)
+                })
+            }
             _ => None,
         }
     }

@@ -370,6 +370,10 @@ pub(super) struct Observer {
 }
 
 impl Observation {
+    pub(super) fn unavailable(at: UnixNanos) -> Self {
+        Self::Status("STATUS_UNAVAILABLE".to_owned(), at, at)
+    }
+
     pub(super) async fn snapshot(
         client: &TBankClient,
         mapping: &MarketMapping,
@@ -404,20 +408,20 @@ impl Observation {
             };
         }
 
-        let (source, at) = match client.trading_status(mapping).await {
-            Ok(status) => (status.source_status, status.observed_at),
+        match client.trading_status(mapping).await {
+            Ok(status) => Some(Self::Status(
+                status.source_status,
+                status.observed_at,
+                status.observed_at,
+            )),
             Err(e) => {
                 log::warn!(
                     "T-Bank status unavailable for {}: {e:#}",
                     mapping.instrument
                 );
-                (
-                    "STATUS_UNAVAILABLE".to_owned(),
-                    get_atomic_clock_realtime().get_time_ns(),
-                )
+                Some(Self::unavailable(get_atomic_clock_realtime().get_time_ns()))
             }
-        };
-        Some(Self::Status(source, at, at))
+        }
     }
 }
 

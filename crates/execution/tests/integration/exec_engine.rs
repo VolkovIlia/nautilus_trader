@@ -29625,7 +29625,16 @@ fn test_execution_command_logging(
 }
 
 #[rstest]
-fn test_trading_status_gap_before_dispatch(mut execution_engine: ExecutionEngine) {
+#[case::pending(false, 10, false)]
+#[case::queued_before_gap(true, 10, false)]
+#[case::before_receipt(true, 34, false)]
+#[case::at_receipt(true, 35, true)]
+fn test_trading_status_gap_before_dispatch(
+    mut execution_engine: ExecutionEngine,
+    #[case] recovered: bool,
+    #[case] decision: u64,
+    #[case] allowed: bool,
+) {
     let mut instrument = audusd_sim();
     instrument.id = InstrumentId::from("CNYRUB_TOM-CETS.MOEX");
     let client = StubExecutionClient::new(
@@ -29648,7 +29657,7 @@ fn test_trading_status_gap_before_dispatch(mut execution_engine: ExecutionEngine
         None,
         None,
         UUID4::new(),
-        UnixNanos::from(10),
+        UnixNanos::from(decision),
     ));
     {
         let mut cache = execution_engine.cache().borrow_mut();
@@ -29667,8 +29676,46 @@ fn test_trading_status_gap_before_dispatch(mut execution_engine: ExecutionEngine
                 None,
             ))
             .unwrap();
+
+        if recovered {
+            cache
+                .add_instrument_status(InstrumentStatus::new(
+                    instrument.id,
+                    MarketStatusAction::Trading,
+                    30.into(),
+                    35.into(),
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            assert!(!cache.has_trading_status_gap(&instrument.id));
+        }
+        let cancel = TradingCommand::CancelOrder(CancelOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            instrument.id,
+            order.client_order_id(),
+            None,
+            UUID4::new(),
+            10.into(),
+            None,
+            None,
+        ));
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache, &cancel),
+            None
+        );
     }
     execution_engine.execute(command);
+
+    if allowed {
+        assert_eq!(*submitted.borrow(), vec![order.client_order_id()]);
+        return;
+    }
     assert!(submitted.borrow().is_empty());
     let cache = execution_engine.cache().borrow();
     let cached = cache.order(&order.client_order_id()).unwrap();

@@ -1321,6 +1321,50 @@ fn rejoin_status_group(members: &[SnapshotMember], routes: &[usize], periodic: b
         })
 }
 
+// A disconnected status stream can miss a halt and reopen between two
+// identical REST snapshots. Invalidate the affected permissions before
+// announcing disconnection or waiting for the next broker observation.
+fn interrupt_snapshots(
+    members: &[SnapshotMember],
+    mappings: &[MarketMapping],
+    kind: Kind,
+    cancel: &CancellationToken,
+    sender: &EventSender<DataEvent>,
+) -> bool {
+    if kind != Kind::Status {
+        return true;
+    }
+    let at = get_atomic_clock_realtime().get_time_ns();
+
+    for (member, mapping) in members.iter().zip(mappings) {
+        let Ok(state) = member.publication.lock() else {
+            return false;
+        };
+
+        // Only acknowledged members of the interrupted stream lost coverage.
+        // A reconnect request fences old frames, but not the loss notification.
+        if state.transport.is_none() || state.state == Readiness::Released {
+            continue;
+        }
+
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let event = member
+            .observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .apply(mapping.instrument, Observation::unavailable(at));
+
+        if let Some(event) = event
+            && sender.send(DataEvent::Data(event)).is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // A replacement stream is fully acknowledged while the previous stream
 // is still alive. Keep the existing transport guards and reconnect token
 // until there is an actual gap or a change to the requested membership.
@@ -1372,7 +1416,12 @@ async fn run_snapshot(
             for index in (0..members.len()).rev() {
                 if !members[index].active() {
                     // A pending handshake covered the old membership.
-                    replacement = None;
+                    if replacement.is_some() {
+                        if !interrupt_snapshots(&members, &mappings, kind, &cancel, &sender) {
+                            return;
+                        }
+                        replacement = None;
+                    }
                     members.remove(index);
                     mappings.remove(index);
                 }
@@ -1425,6 +1474,9 @@ async fn run_snapshot(
             };
 
             if !sessions.attach(&members, &routes) {
+                if !interrupt_snapshots(&members, &mappings, kind, &cancel, &sender) {
+                    return;
+                }
                 continue;
             }
             let reconnect = sessions.reconnect.clone();
@@ -1485,24 +1537,30 @@ async fn run_snapshot(
                 };
                 tokio::select! {
                     biased;
-                    () = reconnect.cancelled() => continue,
+                    () = reconnect.cancelled() => None,
                     next = reconcile => {
-                        if next.is_none() && !reconnect.is_cancelled() {
-                            return;
+                        if let Some(next) = next {
+                            replacement = Some((next, sessions));
+                            continue;
                         }
-                        replacement = next.map(|stream| (stream, sessions));
-                        continue;
+                        None
                     },
                     result = receive => result,
                 }
             };
-            let Some(error) = interrupted else {
+
+            if let Some(error) = interrupted {
+                log::warn!(
+                    "T-Bank {kind:?} stream interrupted for {} instruments: {error:#}",
+                    selected.len()
+                );
+            } else if !reconnect.is_cancelled() {
                 return;
-            };
-            log::warn!(
-                "T-Bank {kind:?} stream interrupted for {} instruments: {error:#}",
-                selected.len()
-            );
+            }
+
+            if !interrupt_snapshots(&members, &mappings, kind, &cancel, &sender) {
+                return;
+            }
             drop(stream);
             let requested = reconnect.is_cancelled();
             drop(sessions);
@@ -1820,6 +1878,7 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
+    use nautilus_common::cache::TradingStatusGap;
     use nautilus_model::{data::OrderBookDepth, enums::RecordFlag};
 
     use super::*;
@@ -2140,6 +2199,86 @@ mod tests {
             .unwrap();
             assert!(retries.is_empty());
         }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    fn interrupted_status_stream_requires_reconfirmation_only_for_joined_members(
+        #[case] requested: bool,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let cancel = CancellationToken::new();
+        let mappings = [0, 1, 2].map(|i| MarketMapping {
+            instrument: InstrumentId::from(format!("S{i}-TQBR.MOEX").as_str()),
+            uid: format!("uid-{i}"),
+            lot_size: 10,
+            price_precision: 2,
+            size_precision: 0,
+        });
+        let members = mappings.each_ref().map(|_| SnapshotMember {
+            publication: Arc::new(Mutex::new(Publication::new(SocketStateSink::new(|_| {})))),
+            observer: Mutex::default(),
+        });
+        let mut sessions = SnapshotSessions::default();
+        assert!(sessions.attach(&members, &[0, 2]));
+        members[2].publication.lock().unwrap().state = Readiness::Released;
+        let id = mappings[0].instrument;
+        let open = |at| {
+            Some(Observation::Status(
+                "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
+                at,
+                at,
+            ))
+        };
+        assert!(members[0].publish(id, open(1.into()), &cancel, &sender));
+        assert!(rx.try_recv().is_ok());
+        let revision = members[0].status_revision();
+
+        if requested {
+            sessions.reconnect.cancel();
+        }
+        let interrupt = |kind| interrupt_snapshots(&members, &mappings, kind, &cancel, &sender);
+        assert!(interrupt(Kind::Index));
+        assert!(rx.try_recv().is_err());
+        assert!(interrupt(Kind::Status));
+        let DataEvent::Data(Data::InstrumentStatus(loss)) =
+            rx.try_recv().unwrap().dispatch(std::convert::identity)
+        else {
+            panic!("expected loss of status");
+        };
+        assert_eq!(loss.instrument_id, id);
+        assert_eq!(loss.reason.unwrap().as_str(), "STATUS_UNAVAILABLE");
+        assert_eq!(loss.ts_init, loss.ts_event);
+        let mut gap = TradingStatusGap::default();
+        gap.observe(&loss);
+        assert!(gap.is_pending());
+        assert!(
+            members[0]
+                .current_status(revision, open(loss.ts_event))
+                .is_none()
+        );
+        assert!(interrupt(Kind::Status));
+        assert!(rx.try_recv().is_err());
+        drop(sessions);
+        assert!(members[0].publish(id, open(1.into()), &cancel, &sender));
+        assert!(rx.try_recv().is_err());
+        let now = get_atomic_clock_realtime().get_time_ns();
+        assert!(members[0].publish(id, open(now), &cancel, &sender));
+        let DataEvent::Data(Data::InstrumentStatus(recovered)) =
+            rx.try_recv().unwrap().dispatch(std::convert::identity)
+        else {
+            panic!("expected confirmed trading");
+        };
+        gap.observe(&recovered);
+        assert!(!gap.is_pending());
+        assert_eq!(recovered.ts_event, now);
+        let mut replacement = SnapshotSessions::default();
+        assert!(replacement.attach(&members, &[0]));
+        cancel.cancel();
+        assert!(!interrupt(Kind::Status));
         assert!(rx.try_recv().is_err());
     }
 

@@ -19571,6 +19571,7 @@ fn assert_submit_denied(event: &OrderEventAny, order: &OrderAny, reason: &str) {
 
 #[rstest]
 fn test_trading_status_gap_blocks_list_and_modifications_before_bypass(
+    #[values(false, true)] recovered: bool,
     mut instrument_audusd: InstrumentAny,
     process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
     execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
@@ -19597,6 +19598,24 @@ fn test_trading_status_gap_blocks_list_and_modifications_before_bypass(
         ))
         .unwrap();
 
+    if recovered {
+        risk.cache()
+            .borrow_mut()
+            .add_instrument_status(InstrumentStatus::new(
+                id,
+                MarketStatusAction::Trading,
+                25.into(),
+                30.into(),
+                None,
+                None,
+                Some(true),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert!(!risk.cache().borrow().has_trading_status_gap(&id));
+    }
+
     let changes: Vec<_> = orders
         .iter()
         .map(|order| modify_command(order, Some(Quantity::from(200)), None, None))
@@ -19609,7 +19628,11 @@ fn test_trading_status_gap_blocks_list_and_modifications_before_bypass(
         id,
         changes,
         UUID4::new(),
-        UnixNanos::default(),
+        if recovered {
+            UnixNanos::from(35)
+        } else {
+            UnixNanos::default()
+        },
         None,
         None,
     )));

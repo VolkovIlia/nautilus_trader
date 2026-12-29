@@ -4484,6 +4484,83 @@ mod tests {
     }
 
     #[rstest]
+    fn status_recovery_uses_the_emulator_release_time(
+        mut instrument: CryptoPerpetual,
+        #[values(false, true)] cross: bool,
+    ) {
+        use crate::engine::ExecutionEngine;
+
+        instrument.id = InstrumentId::from("SRH7-SPBFUT.MOEX");
+        let (clock, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.recovery");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.recovery");
+        add_instrument_to_cache(&cache, &instrument);
+        set_trigger_time(&clock, 100);
+        let mut source = instrument.clone();
+
+        if cross {
+            source.id = InstrumentId::from("SBER-TQBR.MOEX");
+            add_instrument_to_cache(&cache, &source);
+        }
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .trader_id("TRADER-001".into())
+            .strategy_id(StrategyId::from("STRATEGY-001"))
+            .instrument_id(instrument.id())
+            .trigger_instrument_id(source.id())
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("5100.00"))
+            .quantity(Quantity::from(1))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        let status = |at: u64, open: bool| {
+            cache
+                .borrow_mut()
+                .add_instrument_status(InstrumentStatus::new(
+                    source.id(),
+                    if open {
+                        MarketStatusAction::Trading
+                    } else {
+                        MarketStatusAction::None
+                    },
+                    at.into(),
+                    at.into(),
+                    (!open).then(|| "STATUS_UNAVAILABLE".into()),
+                    None,
+                    open.then_some(true),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        };
+        status(110, false);
+        set_trigger_time(&clock, 130);
+        let mut quote = create_quote_tick(&source, "5100.00", "5101.00");
+        quote.ts_event = 115.into();
+        quote.ts_init = 115.into();
+        emulator.borrow_mut().on_quote_tick(quote);
+        assert!(risk.get_messages().is_empty());
+        status(120, true);
+        quote.ts_event = 125.into();
+        quote.ts_init = 125.into();
+        emulator.borrow_mut().on_quote_tick(quote);
+        let messages = risk.get_messages();
+        assert_eq!(messages.len(), 1);
+        let command = &messages[0];
+        assert!(command.ts_init() < UnixNanos::from(120));
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache.borrow(), command),
+            None
+        );
+        status(140, false);
+        status(150, true);
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache.borrow(), command),
+            Some(source.id())
+        );
+    }
+
+    #[rstest]
     fn instrument_status_blocks_cross_instrument_release(instrument: CryptoPerpetual) {
         let (clock, cache, emulator) = create_emulator();
         let _events = register_risk_event_handler("RiskEngine.process.closed_target");
