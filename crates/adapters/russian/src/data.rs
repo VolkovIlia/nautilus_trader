@@ -178,6 +178,15 @@ fn completed_history(response: DataResponse) -> DataEvent {
     DataEvent::ResponseEnvelope(DataResponseEnvelope::new(response, true, None))
 }
 
+fn history_response(response: DataResponse, limit: Option<std::num::NonZeroUsize>) -> DataEvent {
+    // A latest-N selection completes the request without certifying the entire catalog interval.
+    if limit.is_some() {
+        DataEvent::Response(response)
+    } else {
+        completed_history(response)
+    }
+}
+
 // The data engine supplies a null start_ns when no catalog resume point exists
 fn is_live_subscription(params: Option<&Params>) -> bool {
     params.is_none_or(|values| {
@@ -990,7 +999,10 @@ impl DataClient for RussianHistoryDataClient {
         // Bound broker calls before admitting a historical request
         const TBANK_REQUEST_BUDGET: usize = 64;
 
-        anyhow::ensure!(self.connected, "historical client is disconnected");
+        anyhow::ensure!(
+            self.connected && request.client_id.is_none_or(|id| id == self.id),
+            "invalid historical request routing"
+        );
         anyhow::ensure!(
             self.tasks.len() < 4,
             "historical request admission exhausted"
@@ -1155,7 +1167,7 @@ impl DataClient for RussianHistoryDataClient {
                         get_atomic_clock_realtime().get_time_ns(), request.params,
                     ));
 
-                    if sender.send(completed_history(response)).is_err() {
+                    if sender.send(history_response(response, request.limit)).is_err() {
                         log::error!("historical data receiver closed");
                     }
                 }
@@ -1233,7 +1245,10 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
-        anyhow::ensure!(self.connected, "market client is disconnected");
+        anyhow::ensure!(
+            self.connected && request.client_id.is_none_or(|id| id == self.id),
+            "invalid historical request routing"
+        );
         anyhow::ensure!(
             self.tasks.len() < 4,
             "historical request admission exhausted"
@@ -1299,7 +1314,7 @@ impl DataClient for RussianHistoryDataClient {
                     if writes_catalog(request.params.as_ref()) {
                         align_catalog_trades(&mut ticks);
                     }
-                    completed_history(DataResponse::Trades(TradesResponse::new(
+                    let response = DataResponse::Trades(TradesResponse::new(
                         request.request_id,
                         client_id,
                         request.instrument_ids,
@@ -1308,7 +1323,8 @@ impl DataClient for RussianHistoryDataClient {
                         None,
                         init,
                         request.params,
-                    )))
+                    ));
+                    history_response(response, request.limit)
                 }
                 Err(e) => DataEvent::RequestFailed(DataRequestFailed {
                     request_id: request.request_id,
@@ -1897,6 +1913,80 @@ mod tests {
             let params = serde_json::from_value(input).unwrap();
             assert!(history_window(Some(&params), at, at, None, false).is_err());
         }
+    }
+
+    #[rstest::rstest]
+    fn limited_history_completes_without_certifying_catalog_coverage() {
+        let request_id = UUID4::new();
+        let response = DataResponse::Bars(BarsResponse::new(
+            request_id,
+            ClientId::from("TBANK"),
+            "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap(),
+            vec![],
+            None,
+            None,
+            20_u64.into(),
+            None,
+        ));
+        let DataEvent::Response(rows) =
+            history_response(response.clone(), std::num::NonZeroUsize::new(1))
+        else {
+            panic!("limited history must not certify coverage");
+        };
+        assert_eq!(rows.correlation_id(), &request_id);
+        let DataEvent::ResponseEnvelope(full) = history_response(response, None) else {
+            panic!("full history must certify coverage");
+        };
+        assert!(full.completed());
+        assert_eq!(full.correlation_id(), &request_id);
+    }
+
+    #[rstest::rstest]
+    fn historical_requests_reject_another_client_before_provider_access() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        set_data_event_sender(tx);
+        let (universe, _) =
+            TBankInstrumentUniverse::from_shares(vec![listing()], 20_u64.into()).unwrap();
+        let transport =
+            TBankClient::new(Environment::Sandbox, "test-token".to_owned().into(), 1).unwrap();
+        let mut client = RussianHistoryDataClient::new(
+            ClientId::from("TBANK"),
+            Provider::TBank(transport.clone()),
+            vec![],
+            Some(TBankInstrumentProvider::new(transport, universe)),
+        )
+        .unwrap();
+        client.connected = true;
+        let other = Some(ClientId::from("OTHER"));
+        let minute: BarType = "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap();
+        let bars = RequestBars::new(
+            minute,
+            None,
+            None,
+            None,
+            other,
+            UUID4::new(),
+            20_u64.into(),
+            None,
+        );
+        let trades = RequestTrades::new(
+            minute.instrument_id(),
+            None,
+            None,
+            None,
+            other,
+            UUID4::new(),
+            20_u64.into(),
+            None,
+        );
+
+        for err in [
+            client.request_bars(bars).unwrap_err(),
+            client.request_trades(trades).unwrap_err(),
+        ] {
+            assert_eq!(err.to_string(), "invalid historical request routing");
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[rstest::rstest]

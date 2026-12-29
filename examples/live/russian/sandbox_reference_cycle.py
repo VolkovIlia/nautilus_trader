@@ -88,7 +88,7 @@ class Sandbox:
         """
         Read credentials and create a direct sandbox transport.
         """
-        token = token_file.read_text().strip()
+        token = token_file.read_text(encoding="utf-8").strip()
         if not token:
             raise ValueError("empty sandbox token file")
         self.opener = build_opener(ProxyHandler({}), NoRedirect())

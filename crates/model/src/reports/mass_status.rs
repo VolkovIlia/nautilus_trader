@@ -18,7 +18,7 @@ use std::fmt::{Debug, Display};
 use indexmap::IndexMap;
 use nautilus_core::{UUID4, UnixNanos};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     data::InstrumentClose,
@@ -101,7 +101,10 @@ pub struct ExecutionMassStatus {
     #[serde(default)]
     lookback_start: Option<UnixNanos>,
     /// Whether every report source required for this mass status completed.
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_as_default"
+    )]
     reports_complete: bool,
     /// The order status reports.
     order_reports: IndexMap<VenueOrderId, OrderStatusReport>,
@@ -113,8 +116,18 @@ pub struct ExecutionMassStatus {
     /// The position status reports.
     position_reports: IndexMap<InstrumentId, Vec<PositionStatusReport>>,
     /// Authoritative option deliveries for this account.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     option_deliveries: Vec<OptionDelivery>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    position_settlements: Vec<FillReport>,
 }
 
 impl ExecutionMassStatus {
@@ -140,6 +153,7 @@ impl ExecutionMassStatus {
             execution_facts: Vec::new(),
             position_reports: IndexMap::new(),
             option_deliveries: Vec::new(),
+            position_settlements: Vec::new(),
         }
     }
 
@@ -149,7 +163,9 @@ impl ExecutionMassStatus {
         self.order_reports.clone()
     }
 
-    /// Get a copy of the fill reports map.
+    /// Returns a copy of the order fills grouped by venue order ID.
+    ///
+    /// Use [`Self::position_settlements`] for account settlements.
     #[must_use]
     pub fn fill_reports(&self) -> IndexMap<VenueOrderId, Vec<FillReport>> {
         self.fill_reports.clone()
@@ -183,6 +199,12 @@ impl ExecutionMassStatus {
         self.option_deliveries = deliveries;
     }
 
+    /// Returns account position settlements reported alongside order fills.
+    #[must_use]
+    pub fn position_settlements(&self) -> &[FillReport] {
+        &self.position_settlements
+    }
+
     /// Returns the lower timestamp bound applied to historical reports.
     #[must_use]
     pub const fn lookback_start(&self) -> Option<UnixNanos> {
@@ -212,9 +234,14 @@ impl ExecutionMassStatus {
         }
     }
 
-    /// Add fill reports to the mass status.
+    /// Adds fill reports, keeping position settlements separate from order fills.
     pub fn add_fill_reports(&mut self, reports: Vec<FillReport>) {
         for report in reports {
+            if report.is_settlement {
+                self.position_settlements.push(report);
+                continue;
+            }
+
             self.fill_reports
                 .entry(report.venue_order_id)
                 .or_default()
@@ -235,6 +262,16 @@ impl ExecutionMassStatus {
 
 const fn default_true() -> bool {
     true
+}
+
+// Arrow decoding yields null for empty lists and for rows from files written before the field
+// existed. Null completeness is false because such a row holds no evidence of it.
+fn deserialize_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 impl Display for ExecutionMassStatus {
@@ -478,7 +515,14 @@ mod tests {
             None,
         );
 
-        mass_status.add_fill_reports(vec![fill_report1.clone(), fill_report2.clone()]);
+        let mut settlement = fill_report1.clone();
+        settlement.trade_id = TradeId::from("T-SETTLEMENT");
+        settlement.is_settlement = true;
+        mass_status.add_fill_reports(vec![
+            fill_report1.clone(),
+            settlement.clone(),
+            fill_report2.clone(),
+        ]);
 
         let fill_reports = mass_status.fill_reports();
         assert_eq!(fill_reports.len(), 1); // One entry because same venue order ID
@@ -487,6 +531,7 @@ mod tests {
         assert_eq!(fills_for_order.len(), 2);
         assert_eq!(fills_for_order[0], fill_report1);
         assert_eq!(fills_for_order[1], fill_report2);
+        assert_eq!(mass_status.position_settlements(), &[settlement]);
     }
 
     #[rstest]
@@ -702,6 +747,27 @@ mod tests {
 
         assert_eq!(deserialized.lookback_start(), None);
         assert!(deserialized.reports_complete());
+    }
+
+    #[rstest]
+    fn test_deserialization_treats_null_as_absent_evidence() {
+        let original = test_execution_mass_status();
+        let mut value = serde_json::to_value(&original).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for name in [
+            "lookback_start",
+            "reports_complete",
+            "option_deliveries",
+            "position_settlements",
+        ] {
+            object.insert(name.to_string(), serde_json::Value::Null);
+        }
+
+        let deserialized: ExecutionMassStatus = serde_json::from_value(value).unwrap();
+
+        let mut expected = original;
+        expected.set_report_window(None, false);
+        assert_eq!(deserialized, expected);
     }
 
     #[rstest]

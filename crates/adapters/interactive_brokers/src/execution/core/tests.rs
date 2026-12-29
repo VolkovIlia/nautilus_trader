@@ -548,8 +548,8 @@ async fn highest_completed_order_id_reads_past_warning_notice() {
 #[rstest]
 fn stop_cancels_execution_lifecycle_and_aborts_tracked_tasks() {
     let (mut client, _receiver, _cache) = create_test_execution_client();
-    client.is_connected.store(true, Ordering::Relaxed);
-    client.core.set_connected();
+    client.session_established.store(true, Ordering::Relaxed);
+    client.core.set_session_established();
     let cancellation = client.pending_tasks.cancellation_token();
     client
         .pending_tasks
@@ -560,8 +560,8 @@ fn stop_cancels_execution_lifecycle_and_aborts_tracked_tasks() {
 
     assert!(cancellation.is_cancelled());
     assert!(!client.pending_tasks.is_open());
-    assert!(!client.is_connected.load(Ordering::Relaxed));
-    assert!(client.core.is_disconnected());
+    assert!(!client.session_established.load(Ordering::Relaxed));
+    assert!(!client.core.session_established());
 }
 
 #[rstest]
@@ -2182,6 +2182,7 @@ fn modify_changes_only_requested_fields_of_the_open_order(
 
     InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
         &cmd,
+        None,
         &mut modified,
         &instrument_provider,
     )
@@ -3492,6 +3493,45 @@ fn modify_order_denies_when_client_not_ready() {
     }
 
     assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[case::quantity_change(Some(Quantity::from(100)), Some(40))]
+#[case::price_change(None, None)]
+fn modify_display_size_reads_cached_order_for_quantity_changes(
+    #[case] quantity: Option<Quantity>,
+    #[case] expected: Option<i32>,
+) {
+    let (client, _rx, cache) = create_test_execution_client();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(create_test_stock_instrument())
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from(40))
+        .display_qty(Quantity::from(40))
+        .build();
+
+    let cmd = ModifyOrder::new(
+        client.core.trader_id,
+        Some(client.core.client_id),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        None,
+        quantity,
+        Some(Price::from("101.00")),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+
+    assert_eq!(client.modify_display_size(&cmd).unwrap(), expected);
 }
 
 #[rstest]
@@ -6801,10 +6841,6 @@ async fn test_inline_reports_report_not_connected_while_disconnected() {
     assert_eq!(error.to_string(), "IB client not connected");
 }
 
-// -------------------------------------------------------------------------------------------------
-// Position reports
-// -------------------------------------------------------------------------------------------------
-
 fn create_test_position_report(
     instrument_id: InstrumentId,
     side: PositionSide,
@@ -6885,10 +6921,6 @@ fn test_upsert_position_report_keeps_latest_quantity_for_changed_position() {
     assert_eq!(reports[0].position_side, PositionSide::Flat);
     assert_eq!(reports[0].signed_decimal_qty, Decimal::ZERO);
 }
-
-// -------------------------------------------------------------------------------------------------
-// Fill evidence
-// -------------------------------------------------------------------------------------------------
 
 fn create_test_commission_report(execution_id: &str, commission: f64) -> CommissionReport {
     CommissionReport {

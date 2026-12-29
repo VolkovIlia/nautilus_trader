@@ -23,7 +23,7 @@ use ahash::AHashMap;
 use nautilus_common::{cache::Cache, clock::Clock, messages::execution::SubmitOrder};
 use nautilus_core::UUID4;
 use nautilus_model::{
-    enums::{ContingencyType, OrderStatus},
+    enums::{ContingencyType, OmsType, OrderStatus},
     events::{
         OrderCanceled, OrderEvent, OrderEventAny, OrderExpired, OrderFilled, OrderRejected,
         OrderUpdated,
@@ -31,11 +31,13 @@ use nautilus_model::{
     identifiers::{ClientId, ClientOrderId, PositionId},
     instruments::Instrument,
     orders::{Order, OrderAny},
+    position::Position,
     types::Quantity,
 };
+use ustr::Ustr;
 
 use super::OrderManagerAction;
-use crate::engine::ExecutionEngine;
+use crate::{engine::ExecutionEngine, reconciliation::SNAPSHOT_COVERING_FILL_ID};
 
 struct OuoResize {
     requested: Quantity,
@@ -264,7 +266,7 @@ impl OrderManager {
             OrderEventAny::Expired(event) => self.handle_order_expired(*event),
             OrderEventAny::Updated(event) => self.handle_order_updated(*event),
             OrderEventAny::ModifyDenied(_) | OrderEventAny::ModifyRejected(_) => {
-                self.handle_modify_refused(event.client_order_id())
+                self.handle_modify_refused(event)
             }
             OrderEventAny::CancelDenied(_) | OrderEventAny::CancelRejected(_) => {
                 self.handle_cancel_refused(event.client_order_id())
@@ -274,7 +276,8 @@ impl OrderManager {
         }
     }
 
-    fn handle_modify_refused(&mut self, id: ClientOrderId) -> Vec<OrderManagerAction> {
+    fn handle_modify_refused(&mut self, event: &OrderEventAny) -> Vec<OrderManagerAction> {
+        let id = event.client_order_id();
         let order = self.cache.borrow().order_owned(&id);
         if order
             .as_ref()
@@ -290,6 +293,18 @@ impl OrderManager {
             return Vec::new();
         };
 
+        if order.is_closed() {
+            self.ouo_resizes.remove(&id);
+
+            return if order.contingency_type().is_some()
+                && Self::is_closed_by_refusal(&order, event)
+            {
+                self.handle_contingencies(&order)
+            } else {
+                Vec::new()
+            };
+        }
+
         let filled_during_increase = self.ouo_resizes.get(&id).is_some_and(|resize| {
             resize.requested > order.quantity() && order.filled_qty() > resize.filled_at_request
         });
@@ -301,6 +316,40 @@ impl OrderManager {
         } else {
             Vec::new()
         }
+    }
+
+    fn is_closed_by_refusal(order: &OrderAny, refusal: &OrderEventAny) -> bool {
+        if !matches!(order.status(), OrderStatus::Filled | OrderStatus::Voided) {
+            return false;
+        }
+
+        let refusal_id = match refusal {
+            OrderEventAny::ModifyDenied(event) => event.event_id,
+            OrderEventAny::ModifyRejected(event) => event.event_id,
+            _ => return false,
+        };
+
+        let events = order.events();
+
+        let Some(position) = events.iter().position(|event| match event {
+            OrderEventAny::ModifyDenied(event) => event.event_id == refusal_id,
+            OrderEventAny::ModifyRejected(event) => event.event_id == refusal_id,
+            _ => false,
+        }) else {
+            return false;
+        };
+
+        let start = events[..position]
+            .iter()
+            .rposition(|event| matches!(event, OrderEventAny::Initialized(_)))
+            .unwrap_or(0);
+        let prior_events = events[start..position].iter().copied().cloned().collect();
+
+        let Ok(mut prior) = OrderAny::from_events(prior_events) else {
+            return false;
+        };
+
+        !prior.is_closed() && prior.apply(refusal.clone()).is_ok() && prior.is_closed()
     }
 
     fn handle_cancel_refused(&mut self, id: ClientOrderId) -> Vec<OrderManagerAction> {
@@ -362,7 +411,11 @@ impl OrderManager {
 
         // A later event that closed the source handles its contingencies instead
         if order.contingency_type().is_some() && !self.is_closed_by_later_event(&order, &updated) {
-            actions.extend(self.handle_contingencies_update(&order));
+            if order.is_closed() {
+                actions.extend(self.handle_contingencies(&order));
+            } else {
+                actions.extend(self.handle_contingencies_update(&order));
+            }
         }
 
         actions
@@ -405,6 +458,7 @@ impl OrderManager {
                 }
 
                 let position_id = filled.position_id.or(cached_position_id);
+                let sizing_position_id = position_id.or_else(|| self.snapshot_position_id(&order));
                 let client_id = self
                     .cache
                     .borrow()
@@ -450,6 +504,19 @@ impl OrderManager {
                         continue;
                     }
 
+                    // An EXTERNAL correction can size a strategy's child without owning it
+                    let position_id = position_id.or_else(|| {
+                        sizing_position_id.filter(|id| {
+                            self.cache
+                                .borrow()
+                                .position_ref(id)
+                                .is_some_and(|position| {
+                                    position.strategy_id == child_order.strategy_id()
+                                        && position.instrument_id == child_order.instrument_id()
+                                })
+                        })
+                    });
+
                     if self.active_local && child_order.position_id().is_none() {
                         child_order.set_position_id(position_id);
                     }
@@ -458,7 +525,7 @@ impl OrderManager {
                         &order,
                         &child_order,
                         parent_filled_qty,
-                        position_id,
+                        sizing_position_id,
                     ) else {
                         continue;
                     };
@@ -739,6 +806,8 @@ impl OrderManager {
                     actions.extend(self.sync_oto_quantity(&contingent_order, child_quantity));
                 }
                 Some(ContingencyType::Ouo)
+                    if Self::has_open_zero_leaves_upsize(order, leaves_qty) => {}
+                Some(ContingencyType::Ouo)
                     if leaves_qty
                         == self.ouo_resize_leaves(
                             &contingent_order,
@@ -825,6 +894,9 @@ impl OrderManager {
             | OrderEventAny::Canceled(_)
             | OrderEventAny::Expired(_)
             | OrderEventAny::Rejected(_) => true,
+            OrderEventAny::ModifyRejected(_) | OrderEventAny::ModifyDenied(_) => {
+                Self::is_closed_by_refusal(order, event)
+            }
             _ => false,
         })
     }
@@ -847,6 +919,80 @@ impl OrderManager {
                         .find_map(|spawn_order| spawn_order.position_id())
                 })
             })
+            .or_else(|| self.snapshot_position_id(order))
+    }
+
+    fn has_snapshot_fill(parent: &OrderAny) -> bool {
+        let key = Ustr::from(SNAPSHOT_COVERING_FILL_ID);
+        parent.events_ref().iter().any(|event| {
+            matches!(event, OrderEventAny::Filled(fill)
+                if fill.position_id.is_none() && fill.info.as_ref().is_some_and(|info| info.contains_key(&key)))
+        })
+    }
+
+    pub(crate) fn snapshot_position_id(&self, parent: &OrderAny) -> Option<PositionId> {
+        if !Self::has_snapshot_fill(parent) {
+            return None;
+        }
+
+        let cache = self.cache.borrow();
+        cache
+            .positions_open_refs(
+                None,
+                Some(&parent.instrument_id()),
+                None,
+                parent.account_id().as_ref(),
+                None,
+            )
+            .iter()
+            .find(|position| {
+                cache.oms_type(&position.id) == Some(OmsType::Netting)
+                    && Self::parent_matches_position(position, parent)
+            })
+            .map(|position| position.id)
+    }
+
+    pub(crate) fn parent_matches_position(position: &Position, parent: &OrderAny) -> bool {
+        let parent_id = parent.client_order_id();
+
+        if parent.position_id().is_some()
+            && position
+                .events
+                .iter()
+                .any(|fill| fill.client_order_id == parent_id)
+        {
+            return true;
+        }
+
+        let key = Ustr::from(SNAPSHOT_COVERING_FILL_ID);
+        let active_trades = parent.trade_ids();
+        let mut has_coverage_record = false;
+        let mut has_legacy_fill = false;
+
+        for event in parent.events_ref() {
+            if let OrderEventAny::Filled(fill) = event
+                && fill.reconciliation
+                && fill.position_id.is_none_or(|id| id == position.id)
+                && fill.account_id == position.account_id
+                && fill.instrument_id == position.instrument_id
+                && active_trades.contains(&&fill.trade_id)
+            {
+                if let Some(covering_id) = fill.info.as_ref().and_then(|info| info.get(&key)) {
+                    has_coverage_record = true;
+
+                    if position.events.iter().any(|position_fill| {
+                        position_fill.event_id.as_str() == covering_id.as_str()
+                    }) {
+                        return true;
+                    }
+                } else if fill.position_id.is_some() {
+                    has_legacy_fill = true;
+                }
+            }
+        }
+
+        // Older projected fills carry no cover ID, so preserve recovery for an open position
+        !has_coverage_record && has_legacy_fill
     }
 
     pub(crate) fn position_adjusted_oto_quantity(
@@ -857,6 +1003,10 @@ impl OrderManager {
         position_id: Option<PositionId>,
     ) -> Option<Quantity> {
         let Some(position_id) = position_id else {
+            if child_order.is_reduce_only() && Self::has_snapshot_fill(parent_order) {
+                return Some(Quantity::zero(filled_qty.precision));
+            }
+
             return Some(filled_qty);
         };
 
@@ -966,6 +1116,10 @@ impl OrderManager {
         only_reduce: bool,
     ) -> Vec<OrderManagerAction> {
         let target_leaves = self.ouo_resize_leaves(order, leaves_qty);
+        if Self::has_open_zero_leaves_upsize(order, target_leaves) {
+            return Vec::new();
+        }
+
         if only_reduce && target_leaves >= self.ouo_resize_leaves(sibling, sibling.leaves_qty()) {
             return Vec::new();
         }
@@ -977,13 +1131,23 @@ impl OrderManager {
         }
     }
 
+    fn has_open_zero_leaves_upsize(order: &OrderAny, leaves_qty: Quantity) -> bool {
+        let fill_limit = order.pending_fill_quantity_limit();
+        !order.is_closed()
+            && leaves_qty.is_zero()
+            && fill_limit > order.quantity()
+            && fill_limit > order.filled_qty()
+    }
+
     fn ouo_resize_leaves(&self, order: &OrderAny, leaves_qty: Quantity) -> Quantity {
         let Some(resize) = self.ouo_resizes.get(&order.client_order_id()) else {
             return leaves_qty;
         };
 
         let order_leaves = order.leaves_qty();
-        let non_working_qty = order.quantity().saturating_sub(order_leaves);
+        let non_working_qty = order
+            .filled_qty()
+            .saturating_add(order.non_reopened_voided_qty());
         let projected = resize
             .target
             .checked_sub(non_working_qty)
@@ -1001,7 +1165,9 @@ impl OrderManager {
         order: &OrderAny,
         leaves_qty: Quantity,
     ) -> Vec<OrderManagerAction> {
-        let non_working_qty = order.quantity().saturating_sub(order.leaves_qty());
+        let non_working_qty = order
+            .filled_qty()
+            .saturating_add(order.non_reopened_voided_qty());
 
         let Some(quantity) = non_working_qty.checked_add(leaves_qty) else {
             log::error!(

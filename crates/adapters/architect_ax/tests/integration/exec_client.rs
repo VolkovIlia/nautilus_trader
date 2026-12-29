@@ -2803,6 +2803,7 @@ async fn test_startup_reconciles_ax_replaced_orders_by_venue_id(
                     UnixNanos::default(),
                     false,
                     Some(parent_id),
+                    None,
                 )))
                 .unwrap();
         }
@@ -5328,11 +5329,11 @@ async fn test_batch_cancel_orders_emits_one_ws_cancel_per_entry() {
             .collect();
 
         assert!(
-            cancels.contains(&"VOI-BC-1".to_string()),
+            cancels.iter().any(|i| i == "VOI-BC-1"),
             "cancels={cancels:?}"
         );
         assert!(
-            cancels.contains(&"VOI-BC-2".to_string()),
+            cancels.iter().any(|i| i == "VOI-BC-2"),
             "cancels={cancels:?}"
         );
     }

@@ -898,7 +898,9 @@ def _phase_fills(
 def _fund_fills(out: Path) -> list[dict[str, Any]]:
     if journal_cash(out) is None:
         raise RuntimeError("incomplete fund journal")
-    records = [json.loads(row) for row in (out / "orders.journal").read_text().splitlines()]
+    records = [
+        json.loads(row) for row in (out / "orders.journal").read_text(encoding="utf-8").splitlines()
+    ]
     orders = {row["Submit"]["request_id"]: row["Submit"] for row in records if "Submit" in row}
     matched = {
         row["Costs"]["request_id"]: row["Costs"]["matched"] for row in records if "Costs" in row
@@ -1111,7 +1113,7 @@ def main() -> None:
         raise FileExistsError("phase already recorded, use replay or a fresh reconciliation label")
     observed = run_live(
         args.output,
-        args.token_file.read_text().strip(),
+        args.token_file.read_text(encoding="utf-8").strip(),
         json.loads(args.postgres.read_bytes()),
         args.phase,
         args.observe and args.phase in {"buy", "sell"},

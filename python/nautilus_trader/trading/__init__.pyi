@@ -13,27 +13,41 @@ from nautilus_trader import model
 from nautilus_trader import portfolio
 
 __all__ = [
+    "CompositeMarketMaker",
     "CompositeMarketMakerConfig",
     "Controller",
+    "DeltaNeutralVol",
     "DeltaNeutralVolConfig",
+    "EmaCross",
     "EmaCrossConfig",
     "ExecutionAlgorithm",
     "ExecutionAlgorithmConfig",
     "ForexSession",
+    "GridMarketMaker",
     "GridMarketMakerConfig",
+    "HurstVpinDirectional",
     "HurstVpinDirectionalConfig",
     "ImportableControllerConfig",
     "ImportableExecutionAlgorithmConfig",
     "ImportableStrategyConfig",
+    "OrderBookImbalance",
     "OrderBookImbalanceConfig",
+    "SplitAlgorithm",
     "Strategy",
     "StrategyConfig",
+    "TwapAlgorithm",
     "fx_local_from_utc",
     "fx_next_end",
     "fx_next_start",
     "fx_prev_end",
     "fx_prev_start",
 ]
+
+@typing.final
+class CompositeMarketMaker:
+    @property
+    def config(self) -> CompositeMarketMakerConfig: ...
+    def __new__(cls, config: CompositeMarketMakerConfig) -> CompositeMarketMaker: ...
 
 @typing.final
 class CompositeMarketMakerConfig:
@@ -104,6 +118,12 @@ class Controller(common.DataActor):
     def remove_strategy_from_id(self, strategy_id: model.StrategyId) -> None: ...
 
 @typing.final
+class DeltaNeutralVol:
+    @property
+    def config(self) -> DeltaNeutralVolConfig: ...
+    def __new__(cls, config: DeltaNeutralVolConfig) -> DeltaNeutralVol: ...
+
+@typing.final
 class DeltaNeutralVolConfig:
     @property
     def strategy_id(self) -> model.StrategyId | None: ...
@@ -156,6 +176,12 @@ class DeltaNeutralVolConfig:
         entry_premium_offset_ticks: int | None = None,
         iv_param_key: str = "px_vol",
     ) -> DeltaNeutralVolConfig: ...
+
+@typing.final
+class EmaCross:
+    @property
+    def config(self) -> EmaCrossConfig: ...
+    def __new__(cls, config: EmaCrossConfig) -> EmaCross: ...
 
 @typing.final
 class EmaCrossConfig:
@@ -360,6 +386,12 @@ class ExecutionAlgorithmConfig:
     ) -> typing.Self: ...
 
 @typing.final
+class GridMarketMaker:
+    @property
+    def config(self) -> GridMarketMakerConfig: ...
+    def __new__(cls, config: GridMarketMakerConfig) -> GridMarketMaker: ...
+
+@typing.final
 class GridMarketMakerConfig:
     @property
     def strategy_id(self) -> model.StrategyId | None: ...
@@ -403,6 +435,12 @@ class GridMarketMakerConfig:
         use_uuid_client_order_ids: bool = False,
         use_hyphens_in_client_order_ids: bool = True,
     ) -> GridMarketMakerConfig: ...
+
+@typing.final
+class HurstVpinDirectional:
+    @property
+    def config(self) -> HurstVpinDirectionalConfig: ...
+    def __new__(cls, config: HurstVpinDirectionalConfig) -> HurstVpinDirectional: ...
 
 @typing.final
 class HurstVpinDirectionalConfig:
@@ -483,6 +521,12 @@ class ImportableStrategyConfig:
     ) -> ImportableStrategyConfig: ...
 
 @typing.final
+class OrderBookImbalance:
+    @property
+    def config(self) -> OrderBookImbalanceConfig: ...
+    def __new__(cls, config: OrderBookImbalanceConfig) -> OrderBookImbalance: ...
+
+@typing.final
 class OrderBookImbalanceConfig:
     @property
     def strategy_id(self) -> model.StrategyId | None: ...
@@ -520,6 +564,12 @@ class OrderBookImbalanceConfig:
         log_interval: int = 0,
         dry_run: bool = False,
     ) -> OrderBookImbalanceConfig: ...
+
+@typing.final
+class SplitAlgorithm:
+    @property
+    def config(self) -> ExecutionAlgorithmConfig: ...
+    def __new__(cls, config: ExecutionAlgorithmConfig) -> SplitAlgorithm: ...
 
 class Strategy:
     @property
@@ -851,6 +901,9 @@ class Strategy:
         strike_range: model.StrikeRange,
         snapshot_interval_ms: int | None = None,
         client_id: model.ClientId | None = None,
+        *,
+        leg_source: model.OptionChainLegSource | None = None,
+        atm_reference: model.OptionChainReference | None = None,
         params: dict | None = None,
     ) -> None: ...
     def unsubscribe_data(
@@ -1092,6 +1145,8 @@ class StrategyConfig:
     @property
     def market_exit_reduce_only(self) -> bool: ...
     @property
+    def cancel_algo_orders_on_start(self) -> bool: ...
+    @property
     def use_uuid_client_order_ids(self) -> bool: ...
     @property
     def use_hyphens_in_client_order_ids(self) -> bool: ...
@@ -1114,6 +1169,7 @@ class StrategyConfig:
         market_exit_max_attempts: int = 100,
         market_exit_time_in_force: model.TimeInForce = model.TimeInForce.GTC,
         market_exit_reduce_only: bool = True,
+        cancel_algo_orders_on_start: bool = False,
         use_uuid_client_order_ids: bool = False,
         use_hyphens_in_client_order_ids: bool = True,
         log_events: bool = True,
@@ -1121,6 +1177,12 @@ class StrategyConfig:
         log_rejected_due_post_only_as_warning: bool = True,
         **_kwargs: typing.Any,
     ) -> typing.Self: ...
+
+@typing.final
+class TwapAlgorithm:
+    @property
+    def config(self) -> ExecutionAlgorithmConfig: ...
+    def __new__(cls, config: ExecutionAlgorithmConfig) -> TwapAlgorithm: ...
 
 @typing.final
 class ForexSession(enum.Enum):

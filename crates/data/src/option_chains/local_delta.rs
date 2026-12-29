@@ -175,8 +175,10 @@ impl LocalDelta {
             (OptionKind::Put, &mut slice.puts),
         ] {
             legs.retain(|strike, data| {
-                let Some(greeks) = self.price_leg(&data.quote, *strike, kind, spot, expiry, now)
-                else {
+                let Some(quote) = data.quote.as_ref() else {
+                    return false;
+                };
+                let Some(greeks) = self.price_leg(quote, *strike, kind, spot, expiry, now) else {
                     return false;
                 };
 
@@ -275,7 +277,8 @@ mod tests {
             puts: [(
                 strike,
                 OptionStrikeData {
-                    quote,
+                    quote: Some(quote),
+                    trade: None,
                     greeks: None,
                 },
             )]

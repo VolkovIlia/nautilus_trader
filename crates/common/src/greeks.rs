@@ -645,7 +645,9 @@ impl GreeksCalculator {
                 && init <= now
                 && now.saturating_duration_since(event) <= self.option_chain_max_age
         };
-        let trade = cache.trade(&source).context("missing underlying trade")?;
+        let trade = cache
+            .latest_trade_by_event(&source)
+            .context("missing underlying trade")?;
         anyhow::ensure!(
             fresh(trade.ts_event, trade.ts_init)
                 && trade.size.is_positive()
@@ -653,7 +655,9 @@ impl GreeksCalculator {
                 && trade.price.raw() % asset.price_increment().raw() == 0,
             "invalid or stale underlying trade for {source}"
         );
-        let quote = cache.quote(&leg.id()).context("missing option quote")?;
+        let quote = cache
+            .latest_quote_by_event(&leg.id())
+            .context("missing option quote")?;
         anyhow::ensure!(
             fresh(quote.ts_event, quote.ts_init)
                 && valid_option_trade_quote(quote, leg.price_increment),
@@ -3220,6 +3224,71 @@ mod tests {
             .unwrap();
 
         (calculator, position, now_ns)
+    }
+
+    #[rstest]
+    fn test_bound_option_uses_newest_event_without_changing_cache_order() {
+        let (initial, id, quoted) = option_calculator();
+        let now = quoted + DurationNanos::from_secs(2);
+        let source = InstrumentId::from("AAPL.OPRA");
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow().set_time(now);
+        let until = (now + DurationNanos::from_secs(60)).as_u64();
+        let calculator = GreeksCalculator::new(initial.cache, clock)
+            .with_option_chain_trade_sources(HashMap::from([(id, (source, until))]));
+        let first = TradeTick::new(
+            source,
+            Price::from("150.00"),
+            Quantity::from(1),
+            AggressorSide::Buy,
+            TradeId::new("FIRST"),
+            quoted,
+            quoted,
+        );
+        let late = TradeTick {
+            price: Price::from("149.00"),
+            trade_id: TradeId::new("LATE"),
+            ts_event: quoted - DurationNanos::from_secs(1),
+            ts_init: now,
+            ..first
+        };
+        let quote = *calculator.cache.borrow().quote(&id).unwrap();
+        let lagged = QuoteTick {
+            bid_price: Price::from("8.50"),
+            ask_price: Price::from("8.60"),
+            ts_event: late.ts_event,
+            ts_init: now,
+            ..quote
+        };
+        let prices = || {
+            let option = calculator.cache.borrow().instrument(&id).unwrap().clone();
+            calculator.trade_source_prices(&option, source, until.into(), now)
+        };
+        calculator.cache.borrow_mut().add_trade(first).unwrap();
+        let expected = prices().unwrap();
+        calculator.cache.borrow_mut().add_trade(late).unwrap();
+        calculator.cache.borrow_mut().add_quote(lagged).unwrap();
+        assert_eq!(calculator.cache.borrow().quote(&id), Some(&lagged));
+        assert_eq!(calculator.cache.borrow().trade(&source), Some(&late));
+        assert_eq!(prices().unwrap(), expected);
+
+        let invalid = QuoteTick {
+            bid_price: Price::from("11.00"),
+            ts_init: now,
+            ..quote
+        };
+        calculator.cache.borrow_mut().add_quote(invalid).unwrap();
+        calculator.cache.borrow_mut().add_quote(lagged).unwrap();
+        assert!(prices().is_err());
+        calculator
+            .cache
+            .borrow_mut()
+            .add_quote(QuoteTick {
+                ts_init: now,
+                ..quote
+            })
+            .unwrap();
+        assert_eq!(prices().unwrap(), expected);
     }
 
     #[rstest]

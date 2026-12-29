@@ -15,8 +15,10 @@
 
 //! Static backtest replay using the shared ordered batch iterator.
 
+use ahash::AHashSet;
+use nautilus_core::UnixNanos;
 use nautilus_data::replay::{DataIterator, ReplayPoll};
-use nautilus_model::data::{Data, DataBatch, DataRef};
+use nautilus_model::data::{BarType, Data, DataBatch, DataRef};
 
 /// Multi-stream, time-ordered data iterator used by the backtest engine.
 #[derive(Debug, Default)]
@@ -81,6 +83,14 @@ impl BacktestDataIterator {
         visit: impl FnMut(DataRef<'_>, bool) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         self.iterator.visit_static_rows(visit)
+    }
+
+    pub(crate) fn internal_bar_types_at(&self, ts_init: UnixNanos) -> AHashSet<BarType> {
+        self.iterator
+            .buffered_bars_at(ts_init)
+            .filter(|bar| bar.bar_type.is_internally_aggregated())
+            .map(|bar| bar.bar_type.standard())
+            .collect()
     }
 
     pub(crate) fn advance(&mut self) {

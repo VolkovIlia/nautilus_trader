@@ -58,6 +58,18 @@ A position closes when the **net quantity becomes zero** (`FLAT`). At closure:
 
 ### Settlement at contract expiration
 
+Settlement can cover all accounts holding an instrument or a single account. Both paths use the same
+position accounting.
+
+```mermaid
+flowchart LR
+    Close["InstrumentClose<br/>CONTRACT_EXPIRED"] --> All["All accounts"]
+    Delivery["OptionDelivery"] --> Account["Reported account"]
+    Report["FillReport<br/>is_settlement = true"] --> Account
+    All --> Settle["Close positions<br/>and realize PnL"]
+    Account --> Settle
+```
+
 In a live node, an `InstrumentClose` of type `CONTRACT_EXPIRED` settles binary option positions only on venues
 served by the node's execution clients. Under that condition, it settles each open position in that instrument
 at the close price (such as `1` for a winning outcome and `0` for a losing one). For each position, the
@@ -429,9 +441,10 @@ the calculation fails.
 - `avg_px_open`: Decimal average entry price.
 - `avg_px_close`: Decimal quantity-weighted arithmetic average of exit fills.
 - `realized_pnl`: Realized profit/loss.
-- `realized_return`: Floating-point return ratio (for example, 0.05 for 5%). Non-premium inverse
-  positions divide cumulative gross closing PnL by the entry notional consumed by those closes.
-  Both amounts are in the settlement currency. The ratio excludes fees and funding.
+- `realized_return`: Floating-point return ratio (for example, 0.05 for 5%). It divides cumulative
+  gross closing PnL by the absolute entry value consumed by those closes. Both amounts are in the
+  settlement currency and exclude fees and funding. Each closing fill recalculates the ratio. A fill
+  that adds to an open position does not change it. The ratio is zero when the entry value is zero.
 - `quote_currency`: Quote currency of the instrument.
 - `base_currency`: Base currency if applicable.
 - `settlement_currency`: Currency for PnL settlement.
@@ -469,7 +482,7 @@ stays cumulative when an unsplit fill reverses one position.
 
 :::info
 For complete type information and detailed property documentation, see the Position
-[API Reference](/docs/python-api-latest/model/position.html#nautilus_trader.model.Position).
+[API Reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.Position).
 :::
 
 ## Events and tracking

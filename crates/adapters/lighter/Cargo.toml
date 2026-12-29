@@ -86,9 +86,11 @@ log = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
 rust_decimal = { workspace = true }
+secp256k1 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_repr = { workspace = true }
+sha3 = { workspace = true }
 strum = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -249,6 +251,20 @@ doc = false
 [[example]]
 name = "lighter-exec-tester"
 path = "examples/node_exec_tester.rs"
+required-features = ["examples"]
+doc = false
+
+# Run with `cargo run --example lighter-binary-options-data-tester --package nautilus-lighter --features examples`.
+[[example]]
+name = "lighter-binary-options-data-tester"
+path = "examples/node_binary_options_data_tester.rs"
+required-features = ["examples"]
+doc = false
+
+# Run with `cargo run --example lighter-binary-options-exec-tester --package nautilus-lighter --features examples`.
+[[example]]
+name = "lighter-binary-options-exec-tester"
+path = "examples/node_binary_options_exec_tester.rs"
 required-features = ["examples"]
 doc = false
 

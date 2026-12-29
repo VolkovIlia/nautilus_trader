@@ -90,7 +90,7 @@ async def _iss_history(ticker, instrument, start, end) -> MoexCandleHistory:
 
 
 async def _tbank_source(token_file, tickers, rows) -> tuple[TBankHistoryClient, dict[str, Equity]]:
-    client = TBankHistoryClient("sandbox", token_file.read_text().strip(), 20)
+    client = TBankHistoryClient("sandbox", token_file.read_text(encoding="utf-8").strip(), 20)
     ids = [listing(ticker, rows)[0].id for ticker in tickers]
     provider, current = await client.moex_shares(ids)
     by_id = {instrument.id: instrument for instrument in current}

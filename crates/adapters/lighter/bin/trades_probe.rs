@@ -76,28 +76,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let raw = LighterRawHttpClient::new(environment, None, 30, None)?;
     let client = LighterHttpClient::from_raw_with_registry(raw, Arc::default());
+    client.verify_ecdsa_api_key(Some(&credential)).await?;
 
     let auth = build_auth_token_for(&credential)?;
     println!("Auth token minted ({} chars)", auth.expose_secret().len());
 
     // Mirror production; probe `L` keeps the explicit negative case.
     let query = LighterTradesQuery {
-        authorization: None,
         auth: Some(auth.clone()),
-        market_id: None,
         account_index: Some(credential.account_index()),
-        order_index: None,
-        order_index_str: None,
-        integrator_account_index: None,
         sort_by: LighterTradeSortBy::Timestamp,
         sort_dir: Some(LighterSortDirection::Desc),
-        cursor: None,
-        from_timestamp: None,
-        ask_filter: None,
-        role: None,
-        trade_type: None,
         limit: LIGHTER_REST_PAGE_SIZE,
-        aggregate: None,
+        ..Default::default()
     };
 
     println!("Probe #1: mirror of generate_fill_reports (no market_id, no from_timestamp)");
@@ -121,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Probe #2: add market_id=0");
     let mut query_with_market = query.clone();
     query_with_market.market_id = Some(0);
+
     match client.get_trades(&query_with_market).await {
         Ok(response) => {
             println!(
@@ -141,6 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut market_only_query = query.clone();
     market_only_query.account_index = None;
     market_only_query.market_id = Some(0);
+
     match client.get_trades(&market_only_query).await {
         Ok(response) => {
             println!(
@@ -164,6 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let one_day_ms = 24 * 60 * 60 * 1_000_i64;
     let mut timestamped_query = query.clone();
     timestamped_query.from_timestamp = Some(now_ms - one_day_ms);
+
     match client.get_trades(&timestamped_query).await {
         Ok(response) => {
             println!(
@@ -187,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     public_query.account_index = None;
     public_query.sort_by = LighterTradeSortBy::TradeId;
     public_query.sort_dir = None;
+
     match client.get_trades(&public_query).await {
         Ok(response) => {
             println!(
@@ -210,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     market_timestamp_query.account_index = None;
     market_timestamp_query.sort_by = LighterTradeSortBy::Timestamp;
     market_timestamp_query.sort_dir = Some(LighterSortDirection::Desc);
+
     match client.get_trades(&market_timestamp_query).await {
         Ok(response) => {
             println!(
@@ -230,6 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut scoped_default_sort = query.clone();
     scoped_default_sort.sort_by = LighterTradeSortBy::TradeId;
     scoped_default_sort.market_id = Some(0);
+
     match client.get_trades(&scoped_default_sort).await {
         Ok(response) => {
             println!(
@@ -249,6 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Probe #8: account_index only, sort_by=trade_id, auth");
     let mut account_trade_id = query.clone();
     account_trade_id.sort_by = LighterTradeSortBy::TradeId;
+
     match client.get_trades(&account_trade_id).await {
         Ok(response) => {
             println!(
@@ -290,22 +288,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== URL serialized from our struct (probe #1 shape) ===");
 
     let probe1 = LighterTradesQuery {
-        authorization: None,
         auth: Some(auth.clone()),
-        market_id: None,
         account_index: Some(credential.account_index()),
-        order_index: None,
-        order_index_str: None,
-        integrator_account_index: None,
         sort_by: LighterTradeSortBy::Timestamp,
         sort_dir: Some(LighterSortDirection::Desc),
-        cursor: None,
-        from_timestamp: None,
-        ask_filter: None,
-        role: None,
-        trade_type: None,
         limit: LIGHTER_REST_PAGE_SIZE,
-        aggregate: None,
+        ..Default::default()
     };
 
     let mut serialized = url::Url::parse("https://x/api/v1/trades")?;

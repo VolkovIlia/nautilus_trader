@@ -512,11 +512,16 @@ impl SimulatedExchange {
         anyhow::anyhow!(error)
     }
 
-    fn pre_process_modules(&mut self, data: &Data) -> anyhow::Result<()> {
+    fn pre_process_modules(&mut self, make_data: impl FnOnce() -> Data) -> anyhow::Result<()> {
         self.check_callback_error()?;
 
+        if !self.has_modules() {
+            return Ok(());
+        }
+
+        let data = make_data();
         for module_index in 0..self.modules.len() {
-            if let Err(e) = self.modules[module_index].pre_process(data) {
+            if let Err(e) = self.modules[module_index].pre_process(&data) {
                 return Err(self.store_module_error(module_index, "pre_process", &e));
             }
         }
@@ -549,7 +554,7 @@ impl SimulatedExchange {
     ) -> anyhow::Result<bool> {
         match self.instruments.get(&instrument.id()) {
             None => Ok(false),
-            Some(existing) if instrument_definitions_match(existing, instrument) => Ok(true),
+            Some(existing) if existing.same_definition(instrument) => Ok(true),
             Some(_) => anyhow::bail!(
                 "Instrument {} is already registered with a different definition",
                 instrument.id()
@@ -870,6 +875,13 @@ impl SimulatedExchange {
     #[must_use]
     pub const fn get_matching_engines(&self) -> &IndexMap<InstrumentId, OrderMatchingEngine> {
         &self.matching_engines
+    }
+
+    pub(crate) fn skipped_precision_mismatch(&self) -> u64 {
+        self.matching_engines
+            .values()
+            .map(OrderMatchingEngine::skipped_precision_mismatch)
+            .sum()
     }
 
     /// Returns all order books keyed by instrument ID.
@@ -1263,9 +1275,9 @@ impl SimulatedExchange {
         if !self.message_queue.is_empty() {
             return true;
         }
-        self.inflight_queue
-            .peek()
-            .is_some_and(|inflight| inflight.timestamp <= ts_now)
+
+        self.next_inflight_command_ts()
+            .is_some_and(|ts| ts <= ts_now)
     }
 
     pub(crate) fn has_pending_commands_for_scope(
@@ -1284,6 +1296,11 @@ impl SimulatedExchange {
         self.inflight_queue
             .iter()
             .any(|inflight| inflight.timestamp <= ts_now && inflight.matches_scope(ts_now, scope))
+    }
+
+    #[must_use]
+    pub(crate) fn next_inflight_command_ts(&self) -> Option<UnixNanos> {
+        self.inflight_queue.peek().map(|command| command.timestamp)
     }
 
     /// Returns the latest arrival timestamp across all latency-deferred
@@ -1549,7 +1566,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_delta(&mut self, delta: OrderBookDelta) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::BookDelta(delta))?;
+        self.pre_process_modules(|| Data::from(delta))?;
 
         if let Some((id, module)) = &self.futures_replay {
             anyhow::ensure!(
@@ -1574,7 +1591,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        if self.prepare_market_observation(&Data::BookDeltas(Box::new(deltas.clone())))? {
+        if self.prepare_market_observation(deltas.instrument_id, || Data::from(deltas.clone()))? {
             return Ok(());
         }
 
@@ -1601,7 +1618,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_depth(&mut self, depth: &OrderBookDepth) -> anyhow::Result<()> {
-        if self.prepare_market_observation(&Data::BookDepth(Box::new(depth.clone())))? {
+        if self.prepare_market_observation(depth.instrument_id, || Data::from(depth.clone()))? {
             return Ok(());
         }
         self.dispatch_market_data(depth.instrument_id, |matching_engine| {
@@ -1616,7 +1633,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine initialization fails.
     pub fn process_mark_price(&mut self, mark: &MarkPriceUpdate) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::MarkPrice(*mark))?;
+        self.pre_process_modules(|| Data::from(*mark))?;
         self.dispatch_market_data(mark.instrument_id, |matching_engine| {
             matching_engine.process_mark_price(mark);
             Ok(())
@@ -1629,7 +1646,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_quote_tick(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        if self.prepare_market_observation(&Data::Quote(*quote))? {
+        if self.prepare_market_observation(quote.instrument_id, || Data::from(*quote))? {
             return Ok(());
         }
         self.dispatch_market_data(quote.instrument_id, |matching_engine| {
@@ -1644,7 +1661,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_trade_tick(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
-        if self.prepare_market_observation(&Data::Trade(*trade))? {
+        if self.prepare_market_observation(trade.instrument_id, || Data::from(*trade))? {
             return Ok(());
         }
         self.dispatch_market_data(trade.instrument_id, |matching_engine| {
@@ -1653,13 +1670,17 @@ impl SimulatedExchange {
         })
     }
 
-    /// Processes a bar and updates the matching engine.
+    /// Processes a bar and updates the matching engine. Ignores INDEX bars.
     ///
     /// # Errors
     ///
-    /// Returns an error if L1 bar execution receives a non-time external bar other
-    /// than a mark-price bar, or if module pre-processing or matching engine processing fails.
+    /// Returns an error if L1 bar execution receives a non-time external LAST, BID, ASK, or MID bar,
+    /// or if module pre-processing or matching engine processing fails.
     pub fn process_bar(&mut self, bar: Bar) -> anyhow::Result<()> {
+        if bar.bar_type.spec().price_type == PriceType::Index {
+            return Ok(());
+        }
+
         if self.bar_execution
             && self.book_type == BookType::L1_MBP
             && bar.bar_type.is_externally_aggregated()
@@ -1672,7 +1693,7 @@ impl SimulatedExchange {
             );
         }
 
-        if self.prepare_market_observation(&Data::Bar(bar))? {
+        if self.prepare_market_observation(bar.instrument_id(), || Data::from(bar))? {
             return Ok(());
         }
         self.dispatch_market_data(bar.instrument_id(), |matching_engine| {
@@ -1692,9 +1713,9 @@ impl SimulatedExchange {
                 !status.ts_event.is_zero() && status.ts_event <= status.ts_init,
                 "invalid bond status time"
             );
-            return self.pre_process_modules(&Data::InstrumentStatus(status));
+            return self.pre_process_modules(|| Data::from(status));
         }
-        self.pre_process_modules(&Data::InstrumentStatus(status))?;
+        self.pre_process_modules(|| Data::from(status))?;
         self.dispatch_market_data(status.instrument_id, |matching_engine| {
             matching_engine.process_instrument_status(&status);
             Ok(())
@@ -1716,9 +1737,9 @@ impl SimulatedExchange {
                     && close.ts_event <= close.ts_init,
                 "bond observations require a dated session close"
             );
-            return self.pre_process_modules(&Data::InstrumentClose(close));
+            return self.pre_process_modules(|| Data::from(close));
         }
-        self.pre_process_modules(&Data::InstrumentClose(close))?;
+        self.pre_process_modules(|| Data::from(close))?;
         self.dispatch_market_data(close.instrument_id, |matching_engine| {
             matching_engine.process_instrument_close(close);
             Ok(())
@@ -1914,7 +1935,7 @@ impl SimulatedExchange {
         &mut self,
         funding_rate: FundingRateUpdate,
     ) -> anyhow::Result<Option<UnixNanos>> {
-        self.pre_process_modules(&Data::FundingRate(funding_rate))?;
+        self.pre_process_modules(|| Data::from(funding_rate))?;
 
         let Some(boundary) = Self::funding_boundary(&funding_rate) else {
             log::debug!(
@@ -3525,14 +3546,6 @@ fn liquidation_price(
 
     // Bars closing together rank in the fallback order above, then mid, then the opposite quote
     // side, then by bar type, so the choice never depends on cache iteration order.
-    let bar_rank = |bar: &Bar| match bar.bar_type.spec().price_type {
-        PriceType::Mark => 0,
-        bar_price_type if bar_price_type == price_type => 1,
-        PriceType::Last => 2,
-        PriceType::Mid => 3,
-        PriceType::Bid | PriceType::Ask => 4,
-    };
-
     // In a backtest `ts_init` is the bar close for open- and close-stamped bars alike
     let bar_close = || {
         // Index once per currency valuation, before any liquidation callbacks can change the cache
@@ -3541,10 +3554,23 @@ fn liquidation_price(
             .get(instrument_id)
             .into_iter()
             .flatten()
-            .filter_map(|bar_type| cache.bar(bar_type))
-            .filter(|bar| is_valid(&bar.close))
-            .min_by_key(|bar| (Reverse(bar.ts_init), bar_rank(bar), bar.bar_type))
-            .map(|bar| bar.close)
+            .filter_map(|bar_type| {
+                let rank = match bar_type.spec().price_type {
+                    PriceType::Index => return None,
+                    PriceType::Mark => 0,
+                    bar_price_type if bar_price_type == price_type => 1,
+                    PriceType::Last => 2,
+                    PriceType::Mid => 3,
+                    PriceType::Bid | PriceType::Ask => 4,
+                };
+
+                cache
+                    .bar(bar_type)
+                    .filter(|bar| is_valid(&bar.close))
+                    .map(|bar| ((Reverse(bar.ts_init), rank, bar.bar_type), bar.close))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, close)| close)
     };
 
     cache
@@ -3625,31 +3651,6 @@ fn revised_futures_reservation(
         .update_orders(&account, instrument, &orders, clock.borrow().timestamp_ns())
         .ok_or_else(|| anyhow::anyhow!("Cannot recalculate initial margin for {id}"))?;
     Ok(Some(updated))
-}
-
-// Compares two instruments' tradable definitions on their serialized form without event
-// timestamps, so every field (including free-form `info`) takes part, and a serialization
-// failure compares as changed so a different definition is never accepted.
-pub(crate) fn instrument_definitions_match(a: &InstrumentAny, b: &InstrumentAny) -> bool {
-    fn normalized(instrument: &InstrumentAny) -> Option<serde_json::Value> {
-        let mut value = serde_json::to_value(instrument).ok()?;
-
-        if let Some(definition) = value
-            .as_object_mut()
-            .and_then(|obj| obj.values_mut().next())
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            definition.remove("ts_event");
-            definition.remove("ts_init");
-        }
-
-        Some(value)
-    }
-
-    match (normalized(a), normalized(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -3801,6 +3802,49 @@ mod tests {
         });
 
         assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some("90.00000"))]
+    fn test_liquidation_ignores_index_bar(#[case] eligible_close: Option<&str>) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let id = instrument.id();
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument).unwrap();
+
+        let mut add = |source, value, ts| {
+            let bar_type = BarType::new(
+                id,
+                BarSpecification::new(1, BarAggregation::Minute, source),
+                AggregationSource::External,
+            );
+
+            let price = Price::from(value);
+            cache
+                .add_bar(Bar::new(
+                    bar_type,
+                    price,
+                    price,
+                    price,
+                    price,
+                    Quantity::from(0),
+                    ts,
+                    ts,
+                ))
+                .unwrap();
+        };
+
+        if let Some(close) = eligible_close {
+            add(PriceType::Mark, close, 1.into());
+        }
+
+        add(PriceType::Index, "10.00000", 2.into());
+
+        assert_eq!(
+            liquidation_price(&cache, &id, PositionSide::Long, &mut None),
+            eligible_close.map(Price::from),
+        );
     }
 
     #[rstest]
@@ -4194,6 +4238,15 @@ mod tests {
         }
 
         SimulatedExchange::new(config, cache, clock).unwrap()
+    }
+
+    #[rstest]
+    fn test_pre_process_skips_payload_without_modules() {
+        let mut exchange = setup_exchange(Dispatch::Queued);
+
+        exchange
+            .pre_process_modules(|| panic!("constructing a payload without simulation modules"))
+            .unwrap();
     }
 
     #[rstest]

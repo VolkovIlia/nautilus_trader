@@ -192,7 +192,7 @@ def _configure_data(args, selection) -> tuple[Equity, BarType, TBankDataClientCo
     data = TBankDataClientConfig(
         [(mapping, metadata["broker_reference"]["uid"])],
         "sandbox",
-        args.token_file.read_text().strip(),
+        args.token_file.read_text(encoding="utf-8").strip(),
         12,
         provider=provider,
     )

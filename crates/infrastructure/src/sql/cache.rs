@@ -129,527 +129,6 @@ impl Debug for PostgresCacheConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use nautilus_common::cache::Cache;
-    use nautilus_model::enums::{AccountType, BookType};
-    use rstest::rstest;
-    use serde_json::json;
-
-    use super::*;
-    #[cfg(feature = "defi")]
-    use crate::defi::IntegrityError;
-
-    #[rstest]
-    fn test_default_postgres_cache_config() {
-        let config = PostgresCacheConfig::default();
-
-        assert_eq!(config.host, None);
-        assert_eq!(config.port, None);
-        assert_eq!(config.username, None);
-        assert_eq!(config.password, None);
-        assert_eq!(config.database, None);
-    }
-
-    #[rstest]
-    fn test_deserialize_postgres_cache_config() {
-        let config_json = json!({
-            "host": "localhost",
-            "port": 5432,
-            "username": "user",
-            "password": "pass",
-            "database": "nautilus"
-        });
-
-        let config: PostgresCacheConfig = serde_json::from_value(config_json).unwrap();
-
-        assert_eq!(config.host, Some("localhost".to_string()));
-        assert_eq!(config.port, Some(5432));
-        assert_eq!(config.username, Some("user".to_string()));
-        assert_eq!(config.password, Some("pass".to_string()));
-        assert_eq!(config.database, Some("nautilus".to_string()));
-    }
-
-    #[rstest::rstest]
-    fn test_fee_settlement_lost_success_ack_fences_writer() {
-        let mut buffer = WriteBuffer::default();
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        drop(receiver);
-        acknowledge_settlement(&mut buffer, reply, Ok(()));
-        assert!(
-            buffer
-                .first_write_failure
-                .as_deref()
-                .unwrap()
-                .contains("acknowledgement receiver dropped")
-        );
-        assert!(buffer.write_failed.load(Ordering::Acquire));
-        assert!(buffer.settlement_fence.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn test_fee_settlement_fence_rejects_producer_and_prequeued_writes() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        pool.close().await;
-        let trader_id = TraderId::from("TRADER-001");
-        let mut buffer = WriteBuffer::default();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let writer = DatabaseWriter(tx, Arc::clone(&buffer.settlement_fence));
-        writer
-            .send(DatabaseQuery::Add("already-queued".to_owned(), vec![1]))
-            .unwrap();
-
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        drop(receiver);
-        acknowledge_settlement(&mut buffer, reply, Ok(()));
-        let error = writer
-            .send(DatabaseQuery::Add("stale".to_owned(), vec![2]))
-            .unwrap_err();
-        assert_eq!(error.to_string(), SETTLEMENT_FENCE_ERROR);
-
-        let flow = handle_query(
-            rx.try_recv().ok(),
-            &mut buffer,
-            Duration::from_secs(60),
-            &pool,
-            &trader_id,
-        )
-        .await;
-        assert!(matches!(flow, ControlFlow::Continue(())));
-        assert!(buffer.commands.is_empty());
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
-
-        // Read-only canonical recovery remains possible, but does not clear
-        // the fence. A closed pool deliberately forces the read to fail.
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        writer.send(WriteCommand::ReadRecovery(reply)).unwrap();
-        let flow = handle_query(
-            rx.try_recv().ok(),
-            &mut buffer,
-            Duration::ZERO,
-            &pool,
-            &trader_id,
-        )
-        .await;
-        assert!(matches!(flow, ControlFlow::Continue(())));
-        assert!(receiver.await.unwrap().is_err());
-        assert!(buffer.settlement_fence.load(Ordering::Acquire));
-
-        // A failed destructive reset must not clear the fence either.
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        writer.send(WriteCommand::Flush(reply)).unwrap();
-        let flow = handle_query(
-            rx.try_recv().ok(),
-            &mut buffer,
-            Duration::ZERO,
-            &pool,
-            &trader_id,
-        )
-        .await;
-        assert!(matches!(flow, ControlFlow::Continue(())));
-        assert!(receiver.await.unwrap().is_err());
-        assert!(buffer.settlement_fence.load(Ordering::Acquire));
-        writer.send(DatabaseQuery::Close).unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_fee_settlement_delivered_success_ack_keeps_writer_healthy() {
-        let mut buffer = WriteBuffer::default();
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        acknowledge_settlement(&mut buffer, reply, Ok(()));
-        receiver.await.unwrap().unwrap();
-        assert!(buffer.first_write_failure.is_none());
-        assert!(!buffer.write_failed.load(Ordering::Acquire));
-        assert!(!buffer.settlement_fence.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn test_persistence_health_latches_worker_failure_without_fencing_ordinary_writes() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        pool.close().await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut buffer = WriteBuffer::default();
-        let database = PostgresCacheDatabase {
-            pool,
-            trader_id: TraderId::from("TRADER-001"),
-            tx: DatabaseWriter(tx, Arc::clone(&buffer.settlement_fence)),
-            write_failed: Arc::clone(&buffer.write_failed),
-            handle: Some(tokio::spawn(async {})),
-        };
-        database
-            .add("failed".into(), Bytes::from_static(b"value"))
-            .unwrap();
-        assert_eq!(database.persistence_healthy(), Some(true));
-        let _ = handle_query(
-            rx.recv().await,
-            &mut buffer,
-            Duration::ZERO,
-            &database.pool,
-            &database.trader_id,
-        )
-        .await;
-        drain_buffer(&database.pool, &database.trader_id, &mut buffer).await;
-        assert_eq!(database.persistence_healthy(), Some(false));
-        assert!(!buffer.settlement_fence.load(Ordering::Acquire));
-        database
-            .add("later".into(), Bytes::from_static(b"second"))
-            .unwrap();
-        assert_eq!(database.persistence_healthy(), Some(false));
-    }
-
-    #[tokio::test]
-    async fn test_fee_settlement_rejects_after_failed_predecessor() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        pool.close().await;
-        let trader_id = TraderId::from("TRADER-001");
-        let mut buffer = WriteBuffer::default();
-        buffer
-            .commands
-            .push_back(WriteCommand::Query(DatabaseQuery::Add(
-                "failed-predecessor".to_owned(),
-                vec![1],
-            )));
-        let account = AccountState::new(
-            AccountId::from("SIM-001"),
-            AccountType::Cash,
-            vec![],
-            vec![],
-            false,
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            None,
-        );
-        let (reply, result) = tokio::sync::oneshot::channel();
-        let flow = handle_query(
-            Some(WriteCommand::FeeSettlement {
-                account,
-                positions: vec![],
-                previous_positions: vec![],
-                reply,
-            }),
-            &mut buffer,
-            Duration::ZERO,
-            &pool,
-            &trader_id,
-        )
-        .await;
-        assert!(matches!(flow, ControlFlow::Continue(())));
-        let error = result.await.unwrap().unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("fee settlement blocked by earlier writer failure")
-        );
-        assert!(buffer.first_write_failure.is_some());
-        assert!(buffer.settlement_fence.load(Ordering::Acquire));
-        assert!(buffer.commands.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_full_recovery_waits_for_queued_definitions_before_reading_currencies() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        pool.close().await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let database = PostgresCacheDatabase {
-            pool,
-            trader_id: TraderId::from("TRADER-001"),
-            tx: DatabaseWriter(tx, Arc::default()),
-            write_failed: Arc::default(),
-            handle: None,
-        };
-        database.add_currency(&Currency::RUB()).unwrap();
-        let mut read = database.load_full_recovery();
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(read.as_mut().poll(&mut context).is_pending());
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(WriteCommand::Query(DatabaseQuery::AddCurrency(_)))
-        ));
-        let Ok(WriteCommand::Drain(ready)) = rx.try_recv() else {
-            panic!("Expected recovery to wait behind the currency write");
-        };
-        assert!(read.as_mut().poll(&mut context).is_pending());
-        // Losing the writer before acknowledgement must abort the read.
-        drop(ready);
-        let Err(e) = read.await else {
-            panic!("Recovery succeeded after losing the writer");
-        };
-        assert!(e.is::<tokio::sync::oneshot::error::RecvError>());
-    }
-
-    #[tokio::test]
-    async fn test_recovery_read_drains_predecessors_without_clearing_failure() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        pool.close().await;
-        let trader_id = TraderId::from("TRADER-001");
-        let mut buffer = WriteBuffer::default();
-        buffer
-            .commands
-            .push_back(WriteCommand::Query(DatabaseQuery::Add(
-                "failed-predecessor".to_owned(),
-                vec![1],
-            )));
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        let flow = handle_query(
-            Some(WriteCommand::ReadRecovery(reply)),
-            &mut buffer,
-            Duration::ZERO,
-            &pool,
-            &trader_id,
-        )
-        .await;
-        assert!(matches!(flow, ControlFlow::Continue(())));
-        assert!(receiver.await.unwrap().is_err());
-        assert!(buffer.commands.is_empty());
-        assert!(buffer.first_write_failure.is_some());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_postgres_cache_close_from_current_thread_waits_for_nautilus_writer() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (done, mut completed) = tokio::sync::oneshot::channel();
-
-        let handle = get_runtime().spawn(async move {
-            assert!(matches!(
-                rx.recv().await,
-                Some(WriteCommand::Query(DatabaseQuery::Close))
-            ));
-            done.send(()).unwrap();
-        });
-        let mut database = PostgresCacheDatabase {
-            pool,
-            trader_id: TraderId::from("TRADER-001"),
-            tx: DatabaseWriter(tx, Arc::default()),
-            write_failed: Arc::default(),
-            handle: Some(handle),
-        };
-        database.close().unwrap();
-        completed.try_recv().unwrap();
-        assert!(database.pool.is_closed());
-    }
-
-    #[tokio::test]
-    async fn test_postgres_cache_close_drains_once_across_repeated_disposal() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (done, received) = tokio::sync::oneshot::channel();
-
-        let handle = tokio::spawn(async move {
-            let write = rx.recv().await;
-            let close = rx.recv().await;
-            done.send((write, close)).unwrap();
-        });
-        let mut database = PostgresCacheDatabase {
-            pool,
-            trader_id: TraderId::from("TRADER-001"),
-            tx: DatabaseWriter(tx, Arc::default()),
-            write_failed: Arc::default(),
-            handle: Some(handle),
-        };
-        database
-            .add("pending".into(), Bytes::from_static(b"data"))
-            .unwrap();
-        let task = tokio::task::spawn_blocking(move || {
-            database.close().unwrap();
-            assert!(database.pool.is_closed());
-            database.close().unwrap();
-            assert_eq!(database.persistence_healthy(), Some(false));
-        });
-        tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap();
-        let (write, close) = received.await.unwrap();
-        let Some(WriteCommand::Query(DatabaseQuery::Add(key, value))) = write else {
-            panic!("Expected the pending write before the close command");
-        };
-        let prefix = trader_general_key_prefix(TraderId::from("TRADER-001"));
-        assert_eq!(key, format!("{prefix}pending"));
-        assert_eq!(value, Bytes::from_static(b"data"));
-        assert!(matches!(
-            close,
-            Some(WriteCommand::Query(DatabaseQuery::Close))
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_flush_queues_behind_pending_write_and_waits_for_result() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        pool.close().await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-
-        let handle = tokio::spawn(async {});
-        let trader_id = TraderId::from("TRADER-001");
-        let writer_pool = pool.clone();
-
-        let mut database = PostgresCacheDatabase {
-            pool,
-            trader_id,
-            tx: DatabaseWriter(tx, Arc::default()),
-            write_failed: Arc::default(),
-            handle: Some(handle),
-        };
-
-        database
-            .add("flush-order".to_string(), Bytes::from_static(b"pending"))
-            .unwrap();
-
-        let flush = tokio::task::spawn_blocking(move || database.flush());
-        let deadline = Duration::from_secs(5);
-
-        let (write, command) = tokio::time::timeout(deadline, async {
-            // Leave the write unprocessed until the flush command arrives
-            (rx.recv().await, rx.recv().await)
-        })
-        .await
-        .unwrap();
-
-        let Some(WriteCommand::Query(DatabaseQuery::Add(key, value))) = write else {
-            panic!("Expected the pending write before the flush command");
-        };
-
-        assert!(
-            matches!(command.as_ref(), Some(WriteCommand::Flush(_))),
-            "Expected a flush command on the writer queue"
-        );
-
-        let mut buffer = WriteBuffer::default();
-        let flow = handle_query(
-            command,
-            &mut buffer,
-            Duration::ZERO,
-            &writer_pool,
-            &trader_id,
-        )
-        .await;
-        let error = tokio::time::timeout(deadline, flush)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-
-        assert_eq!(
-            key,
-            "cache-database:trader:10:TRADER-001:general:flush-order"
-        );
-        assert_eq!(value, b"pending");
-        assert_eq!(flow, ControlFlow::Continue(()));
-        assert_eq!(
-            error.to_string(),
-            "Failed to flush Postgres cache for TRADER-001: attempted to acquire a connection on a closed pool"
-        );
-    }
-
-    #[cfg(feature = "defi")]
-    #[tokio::test]
-    async fn test_defi_write_closed_channel_preserves_transport_error() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        pool.close().await;
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        drop(rx);
-
-        let handle = tokio::spawn(async {});
-
-        let database = PostgresCacheDatabase {
-            pool,
-            trader_id: TraderId::from("TRADER-001"),
-            tx: DatabaseWriter(tx, Arc::default()),
-            write_failed: Arc::default(),
-            handle: Some(handle),
-        };
-
-        let error = database
-            .write_defi(|reply| DatabaseQuery::DefiCurrency(Currency::USD(), reply))
-            .unwrap_err();
-        assert!(!error.is::<IntegrityError>());
-        assert_eq!(error.to_string(), "channel closed");
-    }
-
-    #[tokio::test]
-    async fn test_unsupported_order_book_persistence_keeps_memory_current() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        pool.close().await;
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        drop(rx);
-
-        let handle = tokio::spawn(async {});
-
-        let database = PostgresCacheDatabase {
-            pool,
-            trader_id: TraderId::from("TRADER-001"),
-            tx: DatabaseWriter(tx, Arc::default()),
-            write_failed: Arc::default(),
-            handle: Some(handle),
-        };
-
-        assert_eq!(database.persistence_healthy(), Some(false));
-        let instrument_id = InstrumentId::from("AUD/USD.SIM");
-        let book_type = BookType::L2_MBP;
-        let book = OrderBook::new(instrument_id, book_type);
-        let error = database.add_order_book(&book).unwrap_err();
-
-        let mut cache = Cache::new(
-            Some(CacheConfig {
-                save_market_data: true,
-                ..Default::default()
-            }),
-            Some(Box::new(database)),
-        );
-
-        cache.add_order_book(book).unwrap();
-        let book = cache.order_book(&instrument_id).unwrap();
-
-        assert_eq!(
-            error.to_string(),
-            "Postgres order book persistence is not supported"
-        );
-        assert_eq!(book.instrument_id, instrument_id);
-        assert_eq!(book.book_type, book_type);
-    }
-
-    #[tokio::test]
-    async fn test_check_account_ownership_propagates_query_failure() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
-        pool.close().await;
-
-        let error = check_account_ownership(&pool).await.unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("Failed to check account event ownership"),
-            "was: {error}"
-        );
-    }
-
-    #[rstest]
-    fn test_deserialize_postgres_cache_config_rejects_type_selector() {
-        let config_json = json!({
-            "type": "postgres",
-        });
-
-        let error = serde_json::from_value::<PostgresCacheConfig>(config_json).unwrap_err();
-
-        assert!(error.to_string().contains("unknown field `type`"));
-    }
-}
-
 #[async_trait::async_trait]
 impl CacheDatabaseFactory for PostgresCacheConfig {
     async fn create(
@@ -2337,7 +1816,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         _client_order_id: ClientOrderId,
         _venue_order_id: VenueOrderId,
     ) -> anyhow::Result<()> {
-        todo!()
+        anyhow::bail!("Postgres venue order ID indexing is not supported")
     }
 
     fn index_order_position(
@@ -2740,4 +2219,559 @@ async fn write_order_update(
     .await?;
     order_replacements.remove(&key);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_common::cache::Cache;
+    use nautilus_model::enums::{AccountType, BookType};
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::*;
+    #[cfg(feature = "defi")]
+    use crate::defi::IntegrityError;
+
+    #[rstest]
+    fn test_default_postgres_cache_config() {
+        let config = PostgresCacheConfig::default();
+
+        assert_eq!(config.host, None);
+        assert_eq!(config.port, None);
+        assert_eq!(config.username, None);
+        assert_eq!(config.password, None);
+        assert_eq!(config.database, None);
+    }
+
+    #[rstest]
+    fn test_deserialize_postgres_cache_config() {
+        let config_json = json!({
+            "host": "localhost",
+            "port": 5432,
+            "username": "user",
+            "password": "pass",
+            "database": "nautilus"
+        });
+
+        let config: PostgresCacheConfig = serde_json::from_value(config_json).unwrap();
+
+        assert_eq!(config.host, Some("localhost".to_string()));
+        assert_eq!(config.port, Some(5432));
+        assert_eq!(config.username, Some("user".to_string()));
+        assert_eq!(config.password, Some("pass".to_string()));
+        assert_eq!(config.database, Some("nautilus".to_string()));
+    }
+
+    #[rstest::rstest]
+    fn test_fee_settlement_lost_success_ack_fences_writer() {
+        let mut buffer = WriteBuffer::default();
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        acknowledge_settlement(&mut buffer, reply, Ok(()));
+        assert!(
+            buffer
+                .first_write_failure
+                .as_deref()
+                .unwrap()
+                .contains("acknowledgement receiver dropped")
+        );
+        assert!(buffer.write_failed.load(Ordering::Acquire));
+        assert!(buffer.settlement_fence.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn test_fee_settlement_fence_rejects_producer_and_prequeued_writes() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let trader_id = TraderId::from("TRADER-001");
+        let mut buffer = WriteBuffer::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = DatabaseWriter(tx, Arc::clone(&buffer.settlement_fence));
+        writer
+            .send(DatabaseQuery::Add("already-queued".to_owned(), vec![1]))
+            .unwrap();
+
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        acknowledge_settlement(&mut buffer, reply, Ok(()));
+        let error = writer
+            .send(DatabaseQuery::Add("stale".to_owned(), vec![2]))
+            .unwrap_err();
+        assert_eq!(error.to_string(), SETTLEMENT_FENCE_ERROR);
+
+        let flow = handle_query(
+            rx.try_recv().ok(),
+            &mut buffer,
+            Duration::from_secs(60),
+            &pool,
+            &trader_id,
+        )
+        .await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(buffer.commands.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        // Read-only canonical recovery remains possible, but does not clear
+        // the fence. A closed pool deliberately forces the read to fail.
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        writer.send(WriteCommand::ReadRecovery(reply)).unwrap();
+        let flow = handle_query(
+            rx.try_recv().ok(),
+            &mut buffer,
+            Duration::ZERO,
+            &pool,
+            &trader_id,
+        )
+        .await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(receiver.await.unwrap().is_err());
+        assert!(buffer.settlement_fence.load(Ordering::Acquire));
+
+        // A failed destructive reset must not clear the fence either.
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        writer.send(WriteCommand::Flush(reply)).unwrap();
+        let flow = handle_query(
+            rx.try_recv().ok(),
+            &mut buffer,
+            Duration::ZERO,
+            &pool,
+            &trader_id,
+        )
+        .await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(receiver.await.unwrap().is_err());
+        assert!(buffer.settlement_fence.load(Ordering::Acquire));
+        writer.send(DatabaseQuery::Close).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fee_settlement_delivered_success_ack_keeps_writer_healthy() {
+        let mut buffer = WriteBuffer::default();
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        acknowledge_settlement(&mut buffer, reply, Ok(()));
+        receiver.await.unwrap().unwrap();
+        assert!(buffer.first_write_failure.is_none());
+        assert!(!buffer.write_failed.load(Ordering::Acquire));
+        assert!(!buffer.settlement_fence.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn test_persistence_health_latches_worker_failure_without_fencing_ordinary_writes() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut buffer = WriteBuffer::default();
+        let database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::clone(&buffer.settlement_fence)),
+            write_failed: Arc::clone(&buffer.write_failed),
+            handle: Some(tokio::spawn(async {})),
+        };
+        database
+            .add("failed".into(), Bytes::from_static(b"value"))
+            .unwrap();
+        assert_eq!(database.persistence_healthy(), Some(true));
+        let _ = handle_query(
+            rx.recv().await,
+            &mut buffer,
+            Duration::ZERO,
+            &database.pool,
+            &database.trader_id,
+        )
+        .await;
+        drain_buffer(&database.pool, &database.trader_id, &mut buffer).await;
+        assert_eq!(database.persistence_healthy(), Some(false));
+        assert!(!buffer.settlement_fence.load(Ordering::Acquire));
+        database
+            .add("later".into(), Bytes::from_static(b"second"))
+            .unwrap();
+        assert_eq!(database.persistence_healthy(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn test_fee_settlement_rejects_after_failed_predecessor() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let trader_id = TraderId::from("TRADER-001");
+        let mut buffer = WriteBuffer::default();
+        buffer
+            .commands
+            .push_back(WriteCommand::Query(DatabaseQuery::Add(
+                "failed-predecessor".to_owned(),
+                vec![1],
+            )));
+        let account = AccountState::new(
+            AccountId::from("SIM-001"),
+            AccountType::Cash,
+            vec![],
+            vec![],
+            false,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let flow = handle_query(
+            Some(WriteCommand::FeeSettlement {
+                account,
+                positions: vec![],
+                previous_positions: vec![],
+                reply,
+            }),
+            &mut buffer,
+            Duration::ZERO,
+            &pool,
+            &trader_id,
+        )
+        .await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        let error = result.await.unwrap().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fee settlement blocked by earlier writer failure")
+        );
+        assert!(buffer.first_write_failure.is_some());
+        assert!(buffer.settlement_fence.load(Ordering::Acquire));
+        assert!(buffer.commands.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_full_recovery_waits_for_queued_definitions_before_reading_currencies() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: None,
+        };
+        database.add_currency(&Currency::RUB()).unwrap();
+        let mut read = database.load_full_recovery();
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WriteCommand::Query(DatabaseQuery::AddCurrency(_)))
+        ));
+        let Ok(WriteCommand::Drain(ready)) = rx.try_recv() else {
+            panic!("Expected recovery to wait behind the currency write");
+        };
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        // Losing the writer before acknowledgement must abort the read.
+        drop(ready);
+        let Err(e) = read.await else {
+            panic!("Recovery succeeded after losing the writer");
+        };
+        assert!(e.is::<tokio::sync::oneshot::error::RecvError>());
+    }
+
+    #[tokio::test]
+    async fn test_recovery_read_drains_predecessors_without_clearing_failure() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let trader_id = TraderId::from("TRADER-001");
+        let mut buffer = WriteBuffer::default();
+        buffer
+            .commands
+            .push_back(WriteCommand::Query(DatabaseQuery::Add(
+                "failed-predecessor".to_owned(),
+                vec![1],
+            )));
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        let flow = handle_query(
+            Some(WriteCommand::ReadRecovery(reply)),
+            &mut buffer,
+            Duration::ZERO,
+            &pool,
+            &trader_id,
+        )
+        .await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(receiver.await.unwrap().is_err());
+        assert!(buffer.commands.is_empty());
+        assert!(buffer.first_write_failure.is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_postgres_cache_close_from_current_thread_waits_for_nautilus_writer() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done, mut completed) = tokio::sync::oneshot::channel();
+
+        let handle = get_runtime().spawn(async move {
+            assert!(matches!(
+                rx.recv().await,
+                Some(WriteCommand::Query(DatabaseQuery::Close))
+            ));
+            done.send(()).unwrap();
+        });
+        let mut database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: Some(handle),
+        };
+        database.close().unwrap();
+        completed.try_recv().unwrap();
+        assert!(database.pool.is_closed());
+    }
+
+    #[tokio::test]
+    async fn test_postgres_cache_close_drains_once_across_repeated_disposal() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done, received) = tokio::sync::oneshot::channel();
+
+        let handle = tokio::spawn(async move {
+            let write = rx.recv().await;
+            let close = rx.recv().await;
+            done.send((write, close)).unwrap();
+        });
+        let mut database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: Some(handle),
+        };
+        database
+            .add("pending".into(), Bytes::from_static(b"data"))
+            .unwrap();
+        let task = tokio::task::spawn_blocking(move || {
+            database.close().unwrap();
+            assert!(database.pool.is_closed());
+            database.close().unwrap();
+            assert_eq!(database.persistence_healthy(), Some(false));
+        });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let (write, close) = received.await.unwrap();
+        let Some(WriteCommand::Query(DatabaseQuery::Add(key, value))) = write else {
+            panic!("Expected the pending write before the close command");
+        };
+        let prefix = trader_general_key_prefix(TraderId::from("TRADER-001"));
+        assert_eq!(key, format!("{prefix}pending"));
+        assert_eq!(value, Bytes::from_static(b"data"));
+        assert!(matches!(
+            close,
+            Some(WriteCommand::Query(DatabaseQuery::Close))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_flush_queues_behind_pending_write_and_waits_for_result() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let handle = tokio::spawn(async {});
+        let trader_id = TraderId::from("TRADER-001");
+        let writer_pool = pool.clone();
+
+        let mut database = PostgresCacheDatabase {
+            pool,
+            trader_id,
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: Some(handle),
+        };
+
+        database
+            .add("flush-order".to_string(), Bytes::from_static(b"pending"))
+            .unwrap();
+
+        let flush = tokio::task::spawn_blocking(move || database.flush());
+        let deadline = Duration::from_secs(5);
+
+        let (write, command) = tokio::time::timeout(deadline, async {
+            // Leave the write unprocessed until the flush command arrives
+            (rx.recv().await, rx.recv().await)
+        })
+        .await
+        .unwrap();
+
+        let Some(WriteCommand::Query(DatabaseQuery::Add(key, value))) = write else {
+            panic!("Expected the pending write before the flush command");
+        };
+
+        assert!(
+            matches!(command.as_ref(), Some(WriteCommand::Flush(_))),
+            "Expected a flush command on the writer queue"
+        );
+
+        let mut buffer = WriteBuffer::default();
+        let flow = handle_query(
+            command,
+            &mut buffer,
+            Duration::ZERO,
+            &writer_pool,
+            &trader_id,
+        )
+        .await;
+        let error = tokio::time::timeout(deadline, flush)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+
+        assert_eq!(
+            key,
+            "cache-database:trader:10:TRADER-001:general:flush-order"
+        );
+        assert_eq!(value, b"pending");
+        assert_eq!(flow, ControlFlow::Continue(()));
+        assert_eq!(
+            error.to_string(),
+            "Failed to flush Postgres cache for TRADER-001: attempted to acquire a connection on a closed pool"
+        );
+    }
+
+    #[cfg(feature = "defi")]
+    #[tokio::test]
+    async fn test_defi_write_closed_channel_preserves_transport_error() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+
+        let handle = tokio::spawn(async {});
+
+        let database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: Some(handle),
+        };
+
+        let error = database
+            .write_defi(|reply| DatabaseQuery::DefiCurrency(Currency::USD(), reply))
+            .unwrap_err();
+        assert!(!error.is::<IntegrityError>());
+        assert_eq!(error.to_string(), "channel closed");
+    }
+
+    #[tokio::test]
+    async fn test_unsupported_order_book_persistence_keeps_memory_current() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+
+        let handle = tokio::spawn(async {});
+
+        let database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: Some(handle),
+        };
+
+        assert_eq!(database.persistence_healthy(), Some(false));
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let book_type = BookType::L2_MBP;
+        let book = OrderBook::new(instrument_id, book_type);
+        let error = database.add_order_book(&book).unwrap_err();
+
+        let mut cache = Cache::new(
+            Some(CacheConfig {
+                save_market_data: true,
+                ..Default::default()
+            }),
+            Some(Box::new(database)),
+        );
+
+        cache.add_order_book(book).unwrap();
+        let book = cache.order_book(&instrument_id).unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "Postgres order book persistence is not supported"
+        );
+        assert_eq!(book.instrument_id, instrument_id);
+        assert_eq!(book.book_type, book_type);
+    }
+
+    #[tokio::test]
+    async fn test_index_venue_order_id_returns_unsupported_error() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let handle = tokio::spawn(async {});
+
+        let database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: Some(handle),
+        };
+
+        let client_order_id = ClientOrderId::from("O-1");
+        let venue_order_id = VenueOrderId::from("V-1");
+        let error = database
+            .index_venue_order_id(client_order_id, venue_order_id)
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Postgres venue order ID indexing is not supported"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_check_account_ownership_propagates_query_failure() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+
+        let error = check_account_ownership(&pool).await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to check account event ownership"),
+            "was: {error}"
+        );
+    }
+
+    #[rstest]
+    fn test_deserialize_postgres_cache_config_rejects_type_selector() {
+        let config_json = json!({
+            "type": "postgres",
+        });
+
+        let error = serde_json::from_value::<PostgresCacheConfig>(config_json).unwrap_err();
+
+        assert!(error.to_string().contains("unknown field `type`"));
+    }
 }

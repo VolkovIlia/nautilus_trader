@@ -30,6 +30,11 @@ use super::{
     schnorr::SIG_BYTES,
 };
 
+pub(crate) const ECDSA_ORACLE_JSON: &str =
+    include_str!("../../test_data/signing_ecdsa_oracle.json");
+pub(crate) const SYNTHETIC_ECDSA_SECRET: &str =
+    "0000000000000000000000000000000000000000000000000000000000000001";
+
 /// Decode a lowercase hex string into a byte vector.
 ///
 /// Panics on odd length or non-hex characters; both are test-only contracts.
@@ -46,6 +51,7 @@ pub(crate) fn hex_to_bytes(hex: &str) -> Vec<u8> {
 #[must_use]
 pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
+
     for b in bytes {
         write!(&mut s, "{b:02x}").expect("writing into String never fails");
     }

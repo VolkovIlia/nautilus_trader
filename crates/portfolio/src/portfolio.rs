@@ -4654,9 +4654,8 @@ impl Portfolio {
                     xrate
                 } else {
                     log::warn!(
-                        // TODO: Improve logging
-                        "Cannot calculate unrealized PnL: insufficient data for \
-                        {source_currency}/{conversion_currency}"
+                        "Cannot calculate unrealized PnL for {instrument_id}: missing exchange rate \
+                        for {source_currency}/{conversion_currency}"
                     );
                     self.inner.borrow_mut().pending_calcs.insert(*instrument_id);
                     return Err(UnrealizedPnlError::MissingInput);
@@ -5483,6 +5482,10 @@ fn update_bar(
     config: PortfolioConfig,
     bar: &Bar,
 ) {
+    if bar.bar_type.spec().price_type == PriceType::Index {
+        return;
+    }
+
     let instrument_id = bar.bar_type.instrument_id();
     inner
         .borrow_mut()

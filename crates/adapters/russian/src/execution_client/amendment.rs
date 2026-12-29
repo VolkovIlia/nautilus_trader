@@ -513,6 +513,70 @@ mod tests {
     use crate::recovery::tests::{working_journal, working_pair_on};
 
     #[rstest::rstest]
+    fn timed_out_increase_blocks_replacements_until_venue_rejection() {
+        use nautilus_model::events::OrderModifyRejected;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = working_journal(&dir.path().join("timeout.jsonl"), false);
+        let mut pair = working_pair_on(&mut journal, true, true);
+        let order = &mut pair.snapshots[0].1;
+        let account = order.account_id().unwrap();
+        let command = UUID4::new();
+        let mut marker = OrderPendingUpdate::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            Some(account),
+            UUID4::new(),
+            14.into(),
+            14.into(),
+            false,
+            order.venue_order_id(),
+            Some(Quantity::from(30)),
+        );
+        marker.causation_id = Some(command);
+        order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
+
+        for (reason, reconciliation, ts) in
+            [("INFLIGHT_TIMEOUT", true, 15_u64), ("REJECTED", false, 16)]
+        {
+            let mut reject = OrderModifyRejected::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                reason.into(),
+                UUID4::new(),
+                ts.into(),
+                ts.into(),
+                reconciliation,
+                order.venue_order_id(),
+                Some(account),
+            );
+            reject.causation_id = Some(command);
+            order.apply(OrderEventAny::ModifyRejected(reject)).unwrap();
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert!(!order.has_pending_update_command());
+            assert_eq!(order.has_pending_quantity_upsizes(), reconciliation);
+            let mut cache = Cache::default();
+            cache
+                .add_order(order.clone(), None, Some(ClientId::from("TBANK")), false)
+                .unwrap();
+            let other = AccountId::from("TBANK_SANDBOX-other");
+            validate_modify_inventory(&cache, other, &[]).unwrap();
+            let result = validate_modify_inventory(&cache, account, &[]);
+
+            if reconciliation {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("unresolved quantity increase"));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[rstest::rstest]
     fn cash_batch_checks_pending_prices_and_standalone_reductions() {
         let dir = tempfile::tempdir().unwrap();
         let mut journal = working_journal(&dir.path().join("batch.jsonl"), false);
@@ -548,6 +612,7 @@ mod tests {
                 cmd.ts_init,
                 false,
                 cmd.venue_order_id,
+                order.pending_update_quantity(cmd.quantity),
             );
             marker.causation_id = Some(cmd.command_id);
             order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();

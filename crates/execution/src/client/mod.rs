@@ -168,7 +168,6 @@ impl ExecutionClientAdapter {
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let mass_status = self.client.generate_mass_status(lookback_mins).await?;
-
         self.validate_mass_status(mass_status)
     }
 
@@ -183,6 +182,24 @@ impl ExecutionClientAdapter {
         let mass_status = self
             .client
             .generate_recovered_mass_status(lookback_mins)
+            .await?;
+        self.validate_mass_status(mass_status)
+    }
+
+    /// Generates startup mass status with the configured reconciliation instrument scope.
+    ///
+    /// An empty scope includes all instruments.
+    ///
+    /// # Errors
+    /// Returns an error if generation fails or the report identity does not match the client.
+    pub async fn generate_startup_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        let mass_status = self
+            .client
+            .generate_startup_mass_status(lookback_mins, instrument_ids)
             .await?;
         self.validate_mass_status(mass_status)
     }
@@ -303,7 +320,7 @@ mod tests {
     use nautilus_model::{
         accounts::AccountAny,
         enums::OmsType,
-        identifiers::{AccountId, ClientId, Venue},
+        identifiers::{AccountId, ClientId, InstrumentId, Venue},
         reports::ExecutionMassStatus,
         types::{AccountBalance, MarginBalance},
     };
@@ -425,6 +442,7 @@ mod tests {
         #[case] report_account_id: &str,
         #[case] report_venue: &str,
         #[case] expected_error: Option<&str>,
+        #[values(false, true)] startup: bool,
     ) {
         let mass_status = ExecutionMassStatus::new(
             ClientId::from(report_client_id),
@@ -438,10 +456,15 @@ mod tests {
         let client = MassStatusClient::new(mass_status.clone(), Rc::clone(&lookbacks));
         let adapter = ExecutionClientAdapter::new(Box::new(client));
 
-        let result = adapter
-            .generate_mass_status(Some(23))
-            .now_or_never()
-            .expect("mass status stub should complete immediately");
+        let result = if startup {
+            let scope = [InstrumentId::from("ETH-PERP.SIM")];
+            adapter
+                .generate_startup_mass_status(Some(23), &scope)
+                .now_or_never()
+        } else {
+            adapter.generate_mass_status(Some(23)).now_or_never()
+        }
+        .expect("mass status stub should complete immediately");
 
         if let Some(expected_error) = expected_error {
             assert_eq!(result.unwrap_err().to_string(), expected_error);

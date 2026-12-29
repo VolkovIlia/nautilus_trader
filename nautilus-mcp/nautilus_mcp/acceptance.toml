@@ -21,39 +21,72 @@ statuses = [
   "pending_external_event",
 ]
 python_exports = [
+  "MOEX_ISS_CLIENT_ID",
+  "MoexBondBoard",
+  "MoexCandleHistory",
+  "MoexDataClientConfig",
+  "MoexDataClientFactory",
+  "MoexHistoryClient",
+  "MoexSecurity",
+  "MoexShareBoard",
+  "RussianBarCoverage",
+  "RussianBarMapping",
+  "RussianTradingCalendar",
   "TBANK",
   "TBANK_CLIENT_ID",
   "TBANK_VENUE",
-  "MoexHistoryClient",
-  "MoexSecurity",
-  "RussianBarMapping",
+  "TBankAccountAccess",
+  "TBankBondCouponPosting",
+  "TBankBrokerReportCoverage",
+  "TBankCandleHistory",
+  "TBankCashHistoryAudit",
+  "TBankCashOpening",
+  "TBankCashOrderPrice",
+  "TBankCashTransferPosting",
+  "TBankDailyCashEquity",
   "TBankDataClientConfig",
   "TBankDataClientFactory",
+  "TBankDerivativeOrderPreview",
+  "TBankDfa",
+  "TBankDividendPosting",
+  "TBankFuturesOrderMargin",
   "TBankHistoryClient",
   "TBankInstrumentProvider",
+  "TBankOpeningOrderCoverage",
+  "TBankOptionOrderPremium",
+  "TBankOrderJournal",
+  "TBankOrderPreview",
+  "TBankOrderSubmission",
   "TBankProductionExecutionClientConfig",
   "TBankProductionExecutionClientFactory",
   "TBankSandboxAccount",
   "TBankSandboxExecutionClientConfig",
   "TBankSandboxExecutionClientFactory",
+  "TBankStructuredNote",
+  "TBankStructuredNotePrice",
+  "TBankTradeHistory",
+  "TBankTradingStatus",
+  "TBankVariationMarginPosting",
   "TBankVerifiedInstrument",
-  "verify_tbank_sandbox_instrument",
+  "verify_tbank_sandbox_instrument"
 ]
 
 # Each operation is a separate acceptance target. Absence of evidence leaves a gap.
 [workflow]
 system = ["version", "capabilities", "configuration"]
-instruments = ["search", "resolve", "specification", "schedule"]
+instruments = ["search", "resolve", "specification", "schedule", "accrual"]
 market = [
   "bars",
   "quotes",
   "depth",
   "trades",
   "status",
+  "batch_status",
   "subscriptions",
   "gap_repair",
   "index",
   "last_price",
+  "session_close",
 ]
 catalog = ["import", "export", "coverage", "quality"]
 research = ["data", "hypothesis", "split", "walk_forward"]
@@ -128,6 +161,16 @@ sandbox = ["create", "fund", "close", "scenarios"]
   "CurrencyBy",
   "FutureBy",
   "OptionBy",
+  "StructuredNoteBy",
+]
+"instruments.resolve" = [
+  "TBankClient.moex_instruments_by_uid",
+  "GetInstrumentBy"
+]
+"instruments.accrual" = [
+  "TBankClient.bond_accrual_snapshot",
+  "GetAccruedInterests",
+  "GetBondEvents",
 ]
 "instruments.schedule" = ["TBankClient.trading_schedule", "TradingSchedules"]
 "market.bars" = ["DataClient.request_bars", "GetCandles"]
@@ -139,6 +182,8 @@ sandbox = ["create", "fund", "close", "scenarios"]
 ]
 "market.trades" = ["TBankClient.recent_trades", "GetLastTrades"]
 "market.status" = ["TBankClient.trading_status", "GetTradingStatus"]
+"market.batch_status" = ["TBankClient.trading_statuses", "GetTradingStatuses"]
+"market.session_close" = ["TBankClient.session_close", "GetClosePrices"]
 "market.subscriptions" = [
   "DataClient.subscribe_bars",
   "MarketDataServerSideStream",
@@ -161,6 +206,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
   "GetMaxLots",
   "GetSandboxMaxLots",
   "GetOrderPrice",
+  "GetSandboxOrderPrice",
 ]
 "orders.market" = [
   "ExecutionClient.submit_order",

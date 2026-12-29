@@ -151,6 +151,11 @@ ADAPTER_PATHS=(
   "crates/adapters/finfeed/src/instruments.rs"
   "crates/adapters/finfeed/src/loaders.rs"
 
+  "crates/adapters/gridnews/src/config.rs"
+  "crates/adapters/gridnews/src/data.rs"
+  "crates/adapters/gridnews/src/http.rs"
+  "crates/adapters/gridnews/src/stream.rs"
+
   "crates/adapters/kalshi/src/book/sync.rs"
   "crates/adapters/kalshi/src/config.rs"
   "crates/adapters/kalshi/src/data.rs"
@@ -323,8 +328,8 @@ has_preceding_dst_cfg() {
   local start_line=$((line_num - 15))
   ((start_line < 1)) && start_line=1
 
-  sed -n "${start_line},$((line_num - 1))p" "$file" 2> /dev/null |
-    grep -qE '#\[cfg\(not\(all\(feature[[:space:]]*=[[:space:]]*"simulation"[[:space:]]*,[[:space:]]*madsim\)\)\)\]|#\[cfg\(not\(madsim\)\)\]'
+  grep -qE '#\[cfg\(not\(all\(feature[[:space:]]*=[[:space:]]*"simulation"[[:space:]]*,[[:space:]]*madsim\)\)\)\]|#\[cfg\(not\(madsim\)\)\]' \
+    < <(sed -n "${start_line},$((line_num - 1))p" "$file" 2> /dev/null)
 }
 
 report() {

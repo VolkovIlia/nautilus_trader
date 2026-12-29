@@ -283,6 +283,7 @@ impl Snapshot {
             let peer_id = peer.client_order_id();
             anyhow::ensure!(
                 cache.client_id(&peer_id) == Some(&client)
+                    && !peer.has_pending_quantity_upsizes()
                     && peer.strategy_id() == cmd.strategy_id
                     && matches!(
                         peer.status(),

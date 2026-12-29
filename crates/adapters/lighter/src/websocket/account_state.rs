@@ -150,6 +150,7 @@ impl LighterAccountStateReconciler {
         let stats = inner.user_stats.as_ref()?;
 
         let mut balances = Vec::with_capacity(inner.assets.len());
+
         for asset in inner.assets.values() {
             let mut balance = match account_balance_from_lighter_asset(asset) {
                 Ok(balance) => balance,
@@ -226,6 +227,7 @@ mod tests {
             locked_balance: Decimal::from_str(locked).unwrap(),
             margin_balance: Decimal::from_str(perp).unwrap(),
             margin_mode: Ustr::from("disabled"),
+            multiplier: None,
         }
     }
 
@@ -368,6 +370,7 @@ mod tests {
                 locked_balance: Decimal::from(2),
                 margin_balance: Decimal::ZERO,
                 margin_mode: Ustr::from("disabled"),
+                multiplier: None,
             },
         );
 
@@ -440,6 +443,7 @@ mod tests {
                 locked_balance: Decimal::ZERO,
                 margin_balance: Decimal::ZERO,
                 margin_mode: Ustr::default(),
+                multiplier: None,
             },
         );
 

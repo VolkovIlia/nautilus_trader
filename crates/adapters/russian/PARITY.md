@@ -574,7 +574,10 @@ assumption. The source archive keeps its original receipt times.
 Without a delay, the ordinary broker request retains observed timestamps.
 The client rejects catalog writes in this mode because receipt times can
 fall outside the requested historical window. Write-back also requires an
-unlimited request. DataEngine owns catalog coverage and persistence.
+unlimited request. A limited bar or trade response completes the strategy
+request without certifying coverage of the entire interval. DataEngine
+owns catalog coverage and persistence. An explicit client ID must match
+the selected provider before it can read history.
 
 When a tick or lot revision changes precision within a write, the adapter
 first checks the dated grid and converts lots at each event. It then uses
@@ -8342,6 +8345,19 @@ before the client can confirm an outcome.
 
 Cash clients also prove interrupted modifications through the same retained journal
 as the single-instrument clients.
+
+After a modification times out, the native order can return to
+`Accepted` while the venue can still fill the larger requested quantity.
+The T-Bank clients check open orders on the same account for unresolved
+increases before replacing orders or admitting concurrent submissions.
+A matching venue rejection clears the increase. A timeout alone leaves
+the extra exposure unresolved. Orders on other accounts remain independent.
+
+During startup, the mass status must identify the queried execution client.
+For clients requiring durable execution facts, an account settlement cannot
+confirm a trade, even when its trade ID and commission match the journal.
+The node rejects such a snapshot before publishing its raw reports.
+Option delivery uses the separate delivery reconciliation path.
 
 When restoring a confirmed replacement chain, the T-Bank client checks
 any pending modification against the next command UUID, account and

@@ -51,7 +51,6 @@ use nautilus_model::{
     identifiers::{ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId},
     instruments::{Instrument, InstrumentAny},
     orders::{LimitOrder, MarketOrder, Order, OrderAny},
-    position::Position,
     types::{Price, Quantity},
 };
 use ustr::Ustr;
@@ -61,7 +60,6 @@ use crate::{
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
     matching_engine::continuous_action,
     order_manager::{OrderManagerAction, manager::OrderManager},
-    reconciliation::SNAPSHOT_COVERING_FILL_ID,
     trailing::trailing_stop_calculate,
 };
 
@@ -574,64 +572,28 @@ impl OrderEmulator {
     }
 
     fn should_cancel_reactivated_child(&self, parent: &OrderAny) -> bool {
-        parent.is_closed()
-            && parent.position_id().is_none_or(|id| {
-                let cache = self.cache.borrow();
-                if let Some(position) = cache.position_ref(&id) {
-                    // A reopened NETTING position can reuse the ID without the parent's fills
-                    return position.is_closed()
-                        || (cache.oms_type(&id) == Some(OmsType::Netting)
-                            && parent.filled_qty().is_positive()
-                            && !Self::parent_matches_position(&position, parent));
-                }
-
-                // Spread fills carry a position ID without creating a position
-                !cache
-                    .instrument(&parent.instrument_id())
-                    .is_some_and(InstrumentAny::is_spread)
-            })
-    }
-
-    fn parent_matches_position(position: &Position, parent: &OrderAny) -> bool {
-        let parent_id = parent.client_order_id();
-
-        if position
-            .events
-            .iter()
-            .any(|fill| fill.client_order_id == parent_id)
-        {
-            return true;
+        if !parent.is_closed() {
+            return false;
         }
 
-        let key = Ustr::from(SNAPSHOT_COVERING_FILL_ID);
-        let active_trades = parent.trade_ids();
-        let mut has_coverage_record = false;
-        let mut has_legacy_fill = false;
+        let cache = self.cache.borrow();
 
-        for event in parent.events() {
-            if let OrderEventAny::Filled(fill) = event
-                && fill.reconciliation
-                && fill.position_id == Some(position.id)
-                && fill.account_id == position.account_id
-                && fill.instrument_id == position.instrument_id
-                && active_trades.contains(&&fill.trade_id)
-            {
-                if let Some(covering_id) = fill.info.as_ref().and_then(|info| info.get(&key)) {
-                    has_coverage_record = true;
+        let Some(id) = parent.position_id() else {
+            return self.manager.snapshot_position_id(parent).is_none();
+        };
 
-                    if position.events.iter().any(|position_fill| {
-                        position_fill.event_id.as_str() == covering_id.as_str()
-                    }) {
-                        return true;
-                    }
-                } else {
-                    has_legacy_fill = true;
-                }
-            }
+        if let Some(position) = cache.position_ref(&id) {
+            // A reopened NETTING position can reuse the ID without the parent's fills
+            return position.is_closed()
+                || (cache.oms_type(&id) == Some(OmsType::Netting)
+                    && parent.filled_qty().is_positive()
+                    && !OrderManager::parent_matches_position(&position, parent));
         }
 
-        // Older projected fills carry no cover ID, so preserve recovery for an open position
-        !has_coverage_record && has_legacy_fill
+        // Spread fills carry a position ID without creating a position
+        !cache
+            .instrument(&parent.instrument_id())
+            .is_some_and(InstrumentAny::is_spread)
     }
 
     pub fn on_event(&mut self, event: &OrderEventAny) {
@@ -1932,12 +1894,6 @@ impl OrderEmulator {
             Some(mut transformed) => {
                 transformed.liquidity_side = order.liquidity_side();
 
-                // TODO: fix
-                // let triggered_price = order.trigger_price();
-                // if triggered_price.is_some() {
-                //     transformed.trigger_price() = (triggered_price.unwrap());
-                // }
-
                 transformed.prepend_events(order.events().into_iter().cloned());
                 OrderAny::Limit(transformed)
             }
@@ -2007,6 +1963,11 @@ impl OrderEmulator {
             return None;
         };
 
+        // Quantity updates leave `display_qty` unchanged, so it can exceed the order quantity
+        let display_qty = order
+            .display_qty()
+            .map(|display_qty| display_qty.min(order.quantity()));
+
         let transformed = match LimitOrder::new_checked(
             order.trader_id(),
             order.strategy_id(),
@@ -2020,7 +1981,7 @@ impl OrderEmulator {
             order.is_post_only(),
             order.is_reduce_only(),
             order.is_quote_quantity(),
-            order.display_qty(),
+            display_qty,
             None,
             Some(trigger_instrument_id),
             order.contingency_type(),
@@ -2697,7 +2658,7 @@ mod tests {
     use ustr::Ustr;
 
     use super::*;
-    use crate::reconciliation::RECONCILIATION_ORDER_TAG;
+    use crate::reconciliation::{RECONCILIATION_ORDER_TAG, SNAPSHOT_COVERING_FILL_ID};
 
     #[fixture]
     fn instrument() -> CryptoPerpetual {
@@ -6052,16 +6013,15 @@ mod tests {
             .price(Price::from("5100.00"))
             .trigger_price(Price::from("5100.00"))
             .quantity(Quantity::from(10))
-            .display_qty(Quantity::from(5))
             .emulation_trigger(TriggerType::BidAsk)
             .build();
         let client_order_id = order.client_order_id();
         submit_to_emulator(&cache, &emulator, &instrument, &order);
 
-        // A display quantity above the reduced quantity cannot form a limit order on release
+        // A zero quantity cannot form a limit order on release
         emulator
             .borrow_mut()
-            .update_order(&mut order, Quantity::from(3));
+            .update_order(&mut order, Quantity::from(0));
 
         emulator
             .borrow_mut()
@@ -6085,6 +6045,62 @@ mod tests {
                 .order_exists(client_order_id)
         );
         assert!(risk_commands.get_messages().is_empty());
+    }
+
+    #[rstest]
+    #[case::below_display(3, 3)]
+    #[case::above_display(6, 5)]
+    fn test_limit_release_caps_display_qty_at_reduced_quantity(
+        instrument: CryptoPerpetual,
+        #[case] quantity: u64,
+        #[case] expected_display_qty: u64,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let risk_commands = register_risk_command_handler("RiskEngine.queue_execute.display_qty");
+        add_instrument_to_cache(&cache, &instrument);
+        let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("5100.00"))
+            .trigger_price(Price::from("5100.00"))
+            .quantity(Quantity::from(10))
+            .display_qty(Quantity::from(5))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let client_order_id = order.client_order_id();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+
+        emulator
+            .borrow_mut()
+            .update_order(&mut order, Quantity::from(quantity));
+        let emulated_display_qty = order.display_qty();
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "5100.00", "5101.00"));
+
+        let commands = risk_commands.get_messages();
+
+        let [TradingCommand::SubmitOrder(released)] = commands.as_slice() else {
+            panic!("expected one released SubmitOrder, was {commands:?}");
+        };
+
+        let cache = cache.borrow();
+        let released_order = cache.order(&client_order_id).unwrap();
+
+        assert_eq!(emulated_display_qty, Some(Quantity::from(5)));
+        assert_eq!(released.client_order_id, client_order_id);
+        assert_eq!(released.order_init.order_type, OrderType::Limit);
+        assert_eq!(released.order_init.quantity, Quantity::from(quantity));
+        assert_eq!(
+            released.order_init.display_qty,
+            Some(Quantity::from(expected_display_qty))
+        );
+        assert_eq!(released_order.status(), OrderStatus::Released);
+        assert_eq!(released_order.quantity(), Quantity::from(quantity));
+        assert_eq!(
+            released_order.display_qty(),
+            Some(Quantity::from(expected_display_qty))
+        );
     }
 
     #[rstest]
@@ -8187,17 +8203,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fill(false)]
-    #[case::snapshot(true)]
+    #[case::fill(false, false)]
+    #[case::snapshot(true, false)]
+    #[case::order_only(true, true)]
     fn test_on_start_cancels_oto_child_after_netting_position_reopens(
         instrument: CryptoPerpetual,
         #[case] reconciled: bool,
+        #[case] order_only: bool,
     ) {
         let (_clock, cache, emulator) = create_emulator();
         let instrument = InstrumentAny::CryptoPerpetual(instrument);
         let position_id = PositionId::from("P-OTO");
         let covering_fill_id = UUID4::new();
-        let parent_fill = if reconciled {
+        let parent_fill = if order_only {
+            ParentFill::OrderOnly(covering_fill_id)
+        } else if reconciled {
             ParentFill::Reconciled(Some(covering_fill_id))
         } else {
             ParentFill::Applied
@@ -8217,6 +8237,7 @@ mod tests {
             .clone();
         let mut opening_fill: OrderFilled = opening_fill.into();
         if reconciled {
+            opening_fill.position_id = Some(position_id);
             opening_fill.client_order_id = ClientOrderId::from("O-ORIGINAL-SNAPSHOT");
             opening_fill.trade_id = TradeId::from("T-ORIGINAL-SNAPSHOT");
             opening_fill.event_id = covering_fill_id;
@@ -8288,7 +8309,10 @@ mod tests {
             let reopened = cache.position_ref(&position_id).unwrap();
             assert!(reopened.is_open());
             assert_eq!(reopened.opening_order_id, reopening_order_id);
-            assert_eq!(cache.position_id(&parent_id), Some(&position_id));
+            assert_eq!(
+                cache.position_id(&parent_id).copied(),
+                (!order_only).then_some(position_id)
+            );
         }
 
         emulator.borrow_mut().on_start().unwrap();
@@ -8331,13 +8355,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::cached(false, true)]
-    #[case::purged(true, true)]
-    #[case::legacy_purged(true, false)]
+    #[case::cached(false, true, false)]
+    #[case::purged(true, true, false)]
+    #[case::legacy_purged(true, false, false)]
+    #[case::order_only(true, true, true)]
     fn test_on_start_reactivates_oto_child_of_snapshot_reconciled_position(
         instrument: CryptoPerpetual,
         #[case] purge_snapshot: bool,
         #[case] record_coverage: bool,
+        #[case] order_only: bool,
     ) {
         let (_clock, cache, emulator) = create_emulator();
         let instrument = InstrumentAny::CryptoPerpetual(instrument);
@@ -8347,7 +8373,12 @@ mod tests {
         let child_id = {
             let mut cache = cache.borrow_mut();
             let covering_fill_id = UUID4::new();
-            let parent_fill = ParentFill::Reconciled(record_coverage.then_some(covering_fill_id));
+            let parent_fill = if order_only {
+                ParentFill::OrderOnly(covering_fill_id)
+            } else {
+                ParentFill::Reconciled(record_coverage.then_some(covering_fill_id))
+            };
+
             let (parent_id, child_id) =
                 cache_emulated_oto_pair(&mut cache, &instrument, position_id, parent_fill);
             let account_id = cache.order_ref(&parent_id).unwrap().account_id().unwrap();
@@ -8388,7 +8419,10 @@ mod tests {
             }
 
             assert_eq!(cache.order_exists(&snapshot_order_id), !purge_snapshot);
-            assert_eq!(cache.position_id(&parent_id), Some(&position_id));
+            assert_eq!(
+                cache.position_id(&parent_id).copied(),
+                (!order_only).then_some(position_id)
+            );
             assert_eq!(
                 cache.position_ref(&position_id).unwrap().client_order_ids(),
                 vec![snapshot_order_id],
@@ -8411,6 +8445,7 @@ mod tests {
     enum ParentFill {
         Applied,
         Reconciled(Option<UUID4>),
+        OrderOnly(UUID4),
     }
 
     fn cache_emulated_oto_pair(
@@ -8442,16 +8477,21 @@ mod tests {
             unreachable!()
         };
 
-        if let ParentFill::Reconciled(covering_fill_id) = parent_fill {
-            fill.reconciliation = true;
-            if let Some(covering_fill_id) = covering_fill_id {
-                fill.info.get_or_insert_with(Default::default).insert(
-                    Ustr::from(SNAPSHOT_COVERING_FILL_ID),
-                    Ustr::from(covering_fill_id.as_str()),
-                );
-            }
+        if matches!(parent_fill, ParentFill::OrderOnly(_)) {
+            fill.position_id = None;
         }
 
+        fill.reconciliation = !matches!(parent_fill, ParentFill::Applied);
+        if let ParentFill::Reconciled(Some(covering_fill_id))
+        | ParentFill::OrderOnly(covering_fill_id) = parent_fill
+        {
+            fill.info.get_or_insert_with(Default::default).insert(
+                Ustr::from(SNAPSHOT_COVERING_FILL_ID),
+                Ustr::from(covering_fill_id.as_str()),
+            );
+        }
+
+        let parent_position_id = fill.position_id;
         parent.apply(OrderEventAny::Filled(fill)).unwrap();
         let mut child = OrderTestBuilder::new(OrderType::StopMarket)
             .instrument_id(instrument.id())
@@ -8477,7 +8517,9 @@ mod tests {
         child.apply(OrderEventAny::Emulated(emulated)).unwrap();
         let position_id = (!instrument.is_spread()).then_some(position_id);
         cache.add_instrument(instrument.clone()).unwrap();
-        cache.add_order(parent, position_id, None, false).unwrap();
+        cache
+            .add_order(parent, position_id.and(parent_position_id), None, false)
+            .unwrap();
         cache.add_order(child, position_id, None, false).unwrap();
         (parent_id, child_id)
     }

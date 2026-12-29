@@ -24,7 +24,9 @@ from nautilus_trader.adapters import russian
 
 
 HERE = Path(__file__).resolve().parents[2]
-MATRIX = tomllib.loads((HERE / "nautilus-mcp" / "nautilus_mcp" / "acceptance.toml").read_text())
+MATRIX = tomllib.loads(
+    (HERE / "nautilus-mcp" / "nautilus_mcp" / "acceptance.toml").read_text(encoding="utf-8"),
+)
 SOURCE = HERE / "crates" / "adapters" / "russian" / "src"
 
 
@@ -48,7 +50,8 @@ def test_native_inventory() -> None:
     Detect unmapped adapter RPCs and stale native symbols.
     """
     sources = "\n".join(
-        path.read_text().partition("#[cfg(test)]")[0] for path in SOURCE.glob("*.rs")
+        path.read_text(encoding="utf-8").partition("#[cfg(test)]")[0]
+        for path in SOURCE.rglob("*.rs")
     )
     methods = set()
 

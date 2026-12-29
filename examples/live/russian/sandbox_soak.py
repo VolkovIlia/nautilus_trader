@@ -179,7 +179,7 @@ def main() -> None:
         observer.bind(args.directory, Sandbox(args.token_file), pool)
         final = run_live(
             args.directory,
-            args.token_file.read_text().strip(),
+            args.token_file.read_text(encoding="utf-8").strip(),
             json.loads(args.postgres.read_bytes()),
             "reconcile",
             False,

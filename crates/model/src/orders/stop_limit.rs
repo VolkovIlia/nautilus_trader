@@ -499,6 +499,7 @@ impl Order for StopLimitOrder {
         };
 
         self.core.apply(event.clone())?;
+
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }
@@ -671,7 +672,6 @@ mod tests {
 
     #[rstest]
     fn test_initialize(audusd_sim: CurrencyPair) {
-        // ---------------------------------------------------------------------
         let order = OrderTestBuilder::new(OrderType::StopLimit)
             .instrument_id(audusd_sim.id)
             .side(OrderSide::Buy)

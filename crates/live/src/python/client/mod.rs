@@ -1108,6 +1108,7 @@ impl PythonClients {
 
             let result = (|| {
                 owner.runtime.call_method0(py, "dispose")?;
+
                 if owner.runtime.getattr(py, "complete")?.extract::<bool>(py)? {
                     return Ok(true);
                 }
@@ -1299,6 +1300,7 @@ impl PythonClients {
 
                 let venue = client.getattr(py, "venue")?.extract::<Option<Venue>>(py)?;
                 let output = client.getattr(py, "_output")?.extract::<ClientOutput>(py)?;
+
                 if client
                     .getattr(py, "cache")?
                     .extract::<PyRef<'_, PyClientCache>>(py)?
@@ -2459,6 +2461,10 @@ fn mass_status_matches(
             .flatten()
             .all(|report| report.account_id == account_id)
         && report
+            .position_settlements()
+            .iter()
+            .all(|report| report.account_id == account_id)
+        && report
             .position_reports()
             .values()
             .flatten()
@@ -2773,6 +2779,7 @@ class Runtime:
             );
 
             client.request_quotes(request).unwrap();
+
             if disposed {
                 client.output.invalidate();
             }
@@ -3355,6 +3362,7 @@ class Runtime:
 
         Python::attach(|py| {
             let client_id = ClientId::from(if foreign_client { "OTHER" } else { "HISTORY" });
+
             let correlation_id = if foreign_client {
                 root
             } else {

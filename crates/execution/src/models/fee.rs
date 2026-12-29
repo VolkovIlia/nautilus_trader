@@ -15,6 +15,7 @@
 
 use std::{fmt::Debug, rc::Rc};
 
+pub use nautilus_model::fees::FeeModel;
 use nautilus_model::{
     enums::{LiquiditySide, TimeInForce},
     fees::{
@@ -32,61 +33,21 @@ use rust_decimal_macros::dec;
 #[cfg(feature = "python")]
 use crate::python::fee::{PyFeeModel, PythonFeeModel};
 
-pub trait FeeModel {
-    /// Exposes a stateless maker/taker policy for pre-trade cash checks.
-    /// Custom models need not simulate a fill during risk checks.
-    fn maker_taker_model(&self) -> Option<&MakerTakerFeeModel> {
-        None
-    }
-
-    /// Calculates commission for a fill.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if commission calculation fails.
-    fn get_commission(
-        &self,
-        order: &OrderAny,
-        fill_quantity: Quantity,
-        fill_px: Price,
-        instrument: &InstrumentAny,
-    ) -> anyhow::Result<Money>;
-
-    /// Calculates commission for a fill with additional pricing context.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if commission calculation fails.
-    fn get_commission_with_context(
-        &self,
-        order: &OrderAny,
-        fill_quantity: Quantity,
-        fill_px: Price,
-        instrument: &InstrumentAny,
-        _underlying_px: Option<Price>,
-    ) -> anyhow::Result<Money> {
-        self.get_commission(order, fill_quantity, fill_px, instrument)
-    }
-
-    /// Checks the underlying price requirements before matching an option order.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model requires an underlying price and the supplied context is invalid.
-    fn validate_commission_context(
-        &self,
-        _instrument: &InstrumentAny,
-        _underlying_px: Option<Price>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-
 /// Shared runtime handle for a fee model.
 #[derive(Clone)]
 pub struct FeeModelHandle(Rc<dyn FeeModel>);
 
 impl FeeModelHandle {
+    /// Copies the configured maker/taker policy for pre-trade cash checks.
+    #[must_use]
+    pub fn maker_taker_model(&self) -> Option<MakerTakerFeeModel> {
+        let (schedule, exact_commission) = self.maker_taker_policy()?;
+        Some(MakerTakerFeeModel {
+            exact_commission,
+            schedule: schedule.clone(),
+        })
+    }
+
     /// Creates a new [`FeeModelHandle`] from a fee model.
     #[must_use]
     pub fn new<T>(model: T) -> Self
@@ -112,8 +73,8 @@ impl Debug for FeeModelHandle {
 }
 
 impl FeeModel for FeeModelHandle {
-    fn maker_taker_model(&self) -> Option<&MakerTakerFeeModel> {
-        self.0.maker_taker_model()
+    fn maker_taker_policy(&self) -> Option<(&MakerTakerFeeSchedule, bool)> {
+        self.0.maker_taker_policy()
     }
 
     fn get_commission(
@@ -122,21 +83,10 @@ impl FeeModel for FeeModelHandle {
         fill_quantity: Quantity,
         fill_px: Price,
         instrument: &InstrumentAny,
-    ) -> anyhow::Result<Money> {
-        self.0
-            .get_commission(order, fill_quantity, fill_px, instrument)
-    }
-
-    fn get_commission_with_context(
-        &self,
-        order: &OrderAny,
-        fill_quantity: Quantity,
-        fill_px: Price,
-        instrument: &InstrumentAny,
         underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         self.0
-            .get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px)
+            .get_commission(order, fill_quantity, fill_px, instrument, underlying_px)
     }
 
     fn validate_commission_context(
@@ -168,9 +118,9 @@ pub enum FeeModelAny {
 }
 
 impl FeeModel for FeeModelAny {
-    fn maker_taker_model(&self) -> Option<&MakerTakerFeeModel> {
+    fn maker_taker_policy(&self) -> Option<(&MakerTakerFeeSchedule, bool)> {
         match self {
-            Self::MakerTaker(model) => Some(model),
+            Self::MakerTaker(model) => model.maker_taker_policy(),
             _ => None,
         }
     }
@@ -182,37 +132,17 @@ impl FeeModel for FeeModelAny {
         fill_quantity: Quantity,
         fill_px: Price,
         instrument: &InstrumentAny,
-    ) -> anyhow::Result<Money> {
-        match self {
-            Self::Fixed(model) => model.get_commission(order, fill_quantity, fill_px, instrument),
-            Self::MakerTaker(model) => model.get_commission(order, fill_quantity, fill_px, instrument),
-            Self::PerContract(model) => model.get_commission(order, fill_quantity, fill_px, instrument),
-            Self::ProbabilityPrice(model) => model.get_commission(order, fill_quantity, fill_px, instrument),
-            Self::CappedOption(model) => model.get_commission(order, fill_quantity, fill_px, instrument),
-            Self::TieredNotionalOption(model) => model.get_commission(order, fill_quantity, fill_px, instrument),
-            #[cfg(feature = "python")]
-            Self::Python(model) => model.get_commission(order, fill_quantity, fill_px, instrument),
-        }
-    }
-
-    #[rustfmt::skip]
-    fn get_commission_with_context(
-        &self,
-        order: &OrderAny,
-        fill_quantity: Quantity,
-        fill_px: Price,
-        instrument: &InstrumentAny,
         underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         match self {
-            Self::Fixed(model) => model.get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px),
-            Self::MakerTaker(model) => model.get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px),
-            Self::PerContract(model) => model.get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px),
-            Self::ProbabilityPrice(model) => model.get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px),
-            Self::CappedOption(model) => model.get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px),
-            Self::TieredNotionalOption(model) => model.get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px),
+            Self::Fixed(model) => model.get_commission(order, fill_quantity, fill_px, instrument, underlying_px),
+            Self::MakerTaker(model) => model.get_commission(order, fill_quantity, fill_px, instrument, underlying_px),
+            Self::PerContract(model) => model.get_commission(order, fill_quantity, fill_px, instrument, underlying_px),
+            Self::ProbabilityPrice(model) => model.get_commission(order, fill_quantity, fill_px, instrument, underlying_px),
+            Self::CappedOption(model) => model.get_commission(order, fill_quantity, fill_px, instrument, underlying_px),
+            Self::TieredNotionalOption(model) => model.get_commission(order, fill_quantity, fill_px, instrument, underlying_px),
             #[cfg(feature = "python")]
-            Self::Python(model) => model.get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px),
+            Self::Python(model) => model.get_commission(order, fill_quantity, fill_px, instrument, underlying_px),
         }
     }
 
@@ -274,6 +204,7 @@ impl FeeModel for FixedFeeModel {
         _fill_quantity: Quantity,
         _fill_px: Price,
         _instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         if !self.charge_commission_once || order.filled_qty().is_zero() {
             Ok(self.commission)
@@ -325,6 +256,7 @@ impl FeeModel for PerContractFeeModel {
         fill_quantity: Quantity,
         _fill_px: Price,
         instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         let contracts = spread_contract_count(instrument)?;
         let total = mul_checked(self.commission.as_decimal(), fill_quantity.as_decimal())
@@ -457,8 +389,8 @@ impl MakerTakerFeeModel {
 }
 
 impl FeeModel for MakerTakerFeeModel {
-    fn maker_taker_model(&self) -> Option<&MakerTakerFeeModel> {
-        Some(self)
+    fn maker_taker_policy(&self) -> Option<(&MakerTakerFeeSchedule, bool)> {
+        Some((&self.schedule, self.exact_commission))
     }
 
     fn get_commission(
@@ -467,6 +399,7 @@ impl FeeModel for MakerTakerFeeModel {
         fill_quantity: Quantity,
         fill_px: Price,
         instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         let liquidity_side = order
             .liquidity_side()
@@ -535,6 +468,7 @@ impl FeeModel for ProbabilityPriceFeeModel {
         fill_quantity: Quantity,
         fill_px: Price,
         instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         if !matches!(instrument, InstrumentAny::BinaryOption(_)) {
             anyhow::bail!("ProbabilityPriceFeeModel requires a binary option instrument");
@@ -629,16 +563,6 @@ impl CappedOptionFeeModel {
 
 impl FeeModel for CappedOptionFeeModel {
     fn get_commission(
-        &self,
-        order: &OrderAny,
-        fill_quantity: Quantity,
-        fill_px: Price,
-        instrument: &InstrumentAny,
-    ) -> anyhow::Result<Money> {
-        self.get_commission_with_context(order, fill_quantity, fill_px, instrument, None)
-    }
-
-    fn get_commission_with_context(
         &self,
         order: &OrderAny,
         fill_quantity: Quantity,
@@ -755,6 +679,7 @@ impl FeeModel for TieredNotionalOptionFeeModel {
         fill_quantity: Quantity,
         fill_px: Price,
         instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         check_option_instrument(instrument, "TieredNotionalOptionFeeModel")?;
         let liquidity_side = order
@@ -850,6 +775,7 @@ mod tests {
                 Quantity::from(100_000),
                 Price::from("1.0"),
                 &aud_usd,
+                None,
             )
             .unwrap();
         assert_eq!(commission, expected_commission);
@@ -881,6 +807,7 @@ mod tests {
                 Quantity::from(50_000),
                 Price::from("1.0"),
                 &aud_usd,
+                None,
             )
             .unwrap();
         let fill = TestOrderEventStubs::filled(
@@ -902,6 +829,7 @@ mod tests {
                 Quantity::from(50_000),
                 Price::from("1.0"),
                 &aud_usd,
+                None,
             )
             .unwrap();
         assert_eq!(commission_first_fill, expected_first_fill);
@@ -941,6 +869,19 @@ mod tests {
     }
 
     #[rstest]
+    fn test_cash_check_preserves_fee_policy_through_handle() {
+        let mut model = MakerTakerFeeModel::zero().with_exact_commission();
+        model.set_override(
+            audusd_sim().id(),
+            MakerTakerFeeRates::new(dec!(-0.0001), dec!(0.0005)),
+        );
+        let handle = FeeModelHandle::new(FeeModelAny::MakerTaker(model.clone()));
+        let projected = handle.maker_taker_model().unwrap();
+        assert_eq!(projected.schedule(), model.schedule());
+        assert!(projected.exact_commission);
+    }
+
+    #[rstest]
     fn test_maker_taker_fee_model_maker_commission() {
         let fee_model = MakerTakerFeeModel::new(dec!(0.00002), dec!(0.00002));
         let aud_usd = InstrumentAny::CurrencyPair(audusd_sim());
@@ -955,7 +896,13 @@ mod tests {
         let fill = TestOrderStubs::make_filled_order(&limit_order, &aud_usd, LiquiditySide::Maker);
         let expected_commission = fill.quantity().as_decimal() * price.as_decimal() * maker_fee;
         let commission = fee_model
-            .get_commission(&fill, Quantity::from(100_000), Price::from("1.0"), &aud_usd)
+            .get_commission(
+                &fill,
+                Quantity::from(100_000),
+                Price::from("1.0"),
+                &aud_usd,
+                None,
+            )
             .unwrap();
         assert_eq!(commission.as_decimal(), expected_commission);
     }
@@ -978,6 +925,7 @@ mod tests {
                 Quantity::from(100_000),
                 Price::from("1.0"),
                 &instrument,
+                None,
             )
             .unwrap();
         let commission_b = schedule_b
@@ -986,6 +934,7 @@ mod tests {
                 Quantity::from(100_000),
                 Price::from("1.0"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1011,6 +960,7 @@ mod tests {
                 Quantity::from(100_000),
                 Price::from("1.0"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1040,7 +990,7 @@ mod tests {
             MakerTakerFeeRates::new(dec!(-0.0001), dec!(0.0005)),
         );
         let fee = model
-            .get_commission(&fill, quantity, price, &instrument)
+            .get_commission(&fill, quantity, price, &instrument, None)
             .unwrap();
         assert_eq!(fee.as_decimal(), expected);
         assert_eq!(fee.currency, Currency::USD());
@@ -1048,7 +998,7 @@ mod tests {
         let invalid = MakerTakerFeeModel::new(tiny, tiny).with_exact_commission();
         assert!(
             invalid
-                .get_commission(&fill, quantity, price, &instrument)
+                .get_commission(&fill, quantity, price, &instrument, None)
                 .is_err()
         );
     }
@@ -1068,7 +1018,7 @@ mod tests {
         let fill = TestOrderStubs::make_filled_order(&limit_order, &aud_usd, LiquiditySide::Maker);
 
         let commission = fee_model
-            .get_commission(&fill, quantity, price, &aud_usd)
+            .get_commission(&fill, quantity, price, &aud_usd, None)
             .unwrap();
 
         assert_eq!(commission, Money::from("2.34 USD"));
@@ -1092,6 +1042,7 @@ mod tests {
             Quantity::from("9000000000"),
             Price::from("1.0"),
             &instrument,
+            None,
         );
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -1111,8 +1062,13 @@ mod tests {
             .build();
         let fill = TestOrderStubs::make_filled_order(&order, &instrument, LiquiditySide::Maker);
 
-        let result =
-            fee_model.get_commission(&fill, Quantity::from("2"), Price::from("1.0"), &instrument);
+        let result = fee_model.get_commission(
+            &fill,
+            Quantity::from("2"),
+            Price::from("1.0"),
+            &instrument,
+            None,
+        );
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -1136,7 +1092,13 @@ mod tests {
         let fill = TestOrderStubs::make_filled_order(&limit_order, &aud_usd, LiquiditySide::Taker);
         let expected_commission = fill.quantity().as_decimal() * price.as_decimal() * taker_fee;
         let commission = fee_model
-            .get_commission(&fill, Quantity::from(100_000), Price::from("1.0"), &aud_usd)
+            .get_commission(
+                &fill,
+                Quantity::from(100_000),
+                Price::from("1.0"),
+                &aud_usd,
+                None,
+            )
             .unwrap();
         assert_eq!(commission.as_decimal(), expected_commission);
     }
@@ -1158,6 +1120,7 @@ mod tests {
                 Quantity::from(100),
                 Price::from("1.0"),
                 &aud_usd,
+                None,
             )
             .unwrap();
         assert_eq!(commission, Money::new(50.0, Currency::USD()));
@@ -1183,6 +1146,7 @@ mod tests {
                 Quantity::from(2),
                 Price::from("1.0"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1210,6 +1174,7 @@ mod tests {
                 Quantity::from(2),
                 Price::from("1.0"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1234,6 +1199,7 @@ mod tests {
                 Quantity::from(2),
                 Price::from("1.0"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1260,6 +1226,7 @@ mod tests {
             Quantity::from(2),
             Price::from("1.0"),
             &instrument,
+            None,
         );
 
         assert_eq!(
@@ -1290,6 +1257,7 @@ mod tests {
             Quantity::from(2),
             Price::from("1.0"),
             &instrument,
+            None,
         );
 
         assert_eq!(
@@ -1315,6 +1283,7 @@ mod tests {
                 Quantity::from(400),
                 Price::from("1.0"),
                 &aud_usd,
+                None,
             )
             .unwrap();
         assert_eq!(commission, Money::new(500.0, Currency::USD()));
@@ -1338,6 +1307,7 @@ mod tests {
                 Quantity::from("4.69"),
                 Price::from("1.0"),
                 &aud_usd,
+                None,
             )
             .unwrap();
 
@@ -1378,6 +1348,7 @@ mod tests {
                 Quantity::from("1.00"),
                 Price::from(price),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1403,6 +1374,7 @@ mod tests {
                 Quantity::from("1.00"),
                 Price::from("0.500"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1420,6 +1392,7 @@ mod tests {
                 Quantity::from("1.00"),
                 Price::from("0.500"),
                 &instrument,
+                None,
             )
             .unwrap();
         fee_model.set_override(
@@ -1433,6 +1406,7 @@ mod tests {
                 Quantity::from("1.00"),
                 Price::from("0.500"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1453,6 +1427,7 @@ mod tests {
             Quantity::from("5.00"),
             Price::from("0.500"),
             &instrument,
+            None,
         );
 
         assert_eq!(
@@ -1485,6 +1460,7 @@ mod tests {
                 Quantity::from(100_000),
                 Price::from("1.0"),
                 &aud_usd,
+                None,
             )
             .unwrap();
 
@@ -1515,6 +1491,7 @@ mod tests {
                 Quantity::from(100_000),
                 Price::from("1.0"),
                 &aud_usd,
+                None,
             )
             .unwrap();
 
@@ -1534,6 +1511,7 @@ mod tests {
             _fill_quantity: Quantity,
             _fill_px: Price,
             _instrument: &InstrumentAny,
+            _underlying_px: Option<Price>,
         ) -> anyhow::Result<Money> {
             self.calls.set(self.calls.get() + 1);
             Ok(self.commission)
@@ -1551,6 +1529,7 @@ mod tests {
             Quantity::from("1.00"),
             Price::from("0.500"),
             &instrument,
+            None,
         );
 
         assert_eq!(
@@ -1575,6 +1554,7 @@ mod tests {
             Quantity::from("1.00"),
             Price::from(price),
             &instrument,
+            None,
         );
 
         assert_eq!(
@@ -1600,6 +1580,7 @@ mod tests {
                 Quantity::from("1.00"),
                 Price::from(price),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1639,7 +1620,7 @@ mod tests {
         let fill = option_fill_order(&instrument, LiquiditySide::Taker);
 
         let commission = fee_model
-            .get_commission_with_context(
+            .get_commission(
                 &fill,
                 Quantity::from("2.0"),
                 Price::from("100.00"),
@@ -1666,7 +1647,7 @@ mod tests {
         );
 
         let commission = fee_model
-            .get_commission_with_context(
+            .get_commission(
                 &fill,
                 Quantity::from("2.0"),
                 Price::from("100.00"),
@@ -1687,7 +1668,7 @@ mod tests {
         let fill = option_fill_order(&instrument, LiquiditySide::Maker);
         let mut fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
         let default_commission = fee_model
-            .get_commission_with_context(
+            .get_commission(
                 &fill,
                 Quantity::from("2.0"),
                 Price::from("100.00"),
@@ -1703,7 +1684,7 @@ mod tests {
             .unwrap();
 
         let override_commission = fee_model
-            .get_commission_with_context(
+            .get_commission(
                 &fill,
                 Quantity::from("2.0"),
                 Price::from("100.00"),
@@ -1747,7 +1728,7 @@ mod tests {
         let fill = option_fill_order(&instrument, LiquiditySide::Maker);
         let fee_model = CappedOptionFeeModel::new(Decimal::MAX, dec!(0.0003), None).unwrap();
 
-        let result = fee_model.get_commission_with_context(
+        let result = fee_model.get_commission(
             &fill,
             Quantity::from("2.0"),
             Price::from("100.00"),
@@ -1770,7 +1751,7 @@ mod tests {
         let fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
 
         let commission = fee_model
-            .get_commission_with_context(
+            .get_commission(
                 &fill,
                 Quantity::from("2.0"),
                 Price::from("10.00"),
@@ -1793,7 +1774,7 @@ mod tests {
         let fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
 
         let commission = fee_model
-            .get_commission_with_context(
+            .get_commission(
                 &fill,
                 Quantity::from("2"),
                 Price::from("2.00"),
@@ -1821,6 +1802,7 @@ mod tests {
                 Quantity::from("2.0"),
                 Price::from("0.010"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1849,7 +1831,7 @@ mod tests {
         let fill = option_fill_order(&instrument, LiquiditySide::Taker);
         let fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
 
-        let result = fee_model.get_commission_with_context(
+        let result = fee_model.get_commission(
             &fill,
             Quantity::from("1.0"),
             Price::from("10.00"),
@@ -1866,7 +1848,7 @@ mod tests {
         let fill = option_fill_order(&instrument, LiquiditySide::Taker);
         let fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
 
-        let result = fee_model.get_commission_with_context(
+        let result = fee_model.get_commission(
             &fill,
             Quantity::from("1.0"),
             Price::from("10.00"),
@@ -1900,6 +1882,7 @@ mod tests {
                 Quantity::from("2.0"),
                 Price::from("100.00"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1920,6 +1903,7 @@ mod tests {
                 Quantity::from("2.0"),
                 Price::from("100.00"),
                 &instrument,
+                None,
             )
             .unwrap();
         fee_model
@@ -1935,6 +1919,7 @@ mod tests {
                 Quantity::from("2.0"),
                 Price::from("100.00"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1955,6 +1940,7 @@ mod tests {
             Quantity::from("2.0"),
             Price::from("100.00"),
             &instrument,
+            None,
         );
 
         assert_eq!(
@@ -1978,6 +1964,7 @@ mod tests {
                 Quantity::from("2.0"),
                 Price::from("0.010"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1996,6 +1983,7 @@ mod tests {
             Quantity::from("1.0"),
             Price::from("10.00"),
             &instrument,
+            None,
         );
 
         assert_eq!(
@@ -2061,6 +2049,7 @@ mod tests {
             Quantity::from("1.0"),
             Price::from("10.00"),
             &instrument,
+            None,
         );
 
         assert_eq!(result.unwrap_err().to_string(), "Liquidity side not set");

@@ -52,6 +52,8 @@ use crate::{
 
 pub type Statistic = Arc<dyn PortfolioStatistic<Item = f64> + Send + Sync>;
 
+type DailyCloses = BTreeMap<UnixNanos, (UnixNanos, f64)>;
+
 /// Analyzes portfolio performance and calculates various statistics.
 ///
 /// The `PortfolioAnalyzer` tracks account balances, positions, and realized PnLs
@@ -674,13 +676,6 @@ impl PortfolioAnalyzer {
         }
     }
 
-    /// Records a return at a specific timestamp.
-    ///
-    /// This is a backward-compatible alias for [`Self::add_position_return`].
-    pub fn add_return(&mut self, timestamp: UnixNanos, value: f64) {
-        self.add_position_return(timestamp, value);
-    }
-
     /// Computes daily portfolio returns from account balance snapshots.
     ///
     /// Returns `None` (falling back to per-position returns) when:
@@ -760,7 +755,7 @@ impl PortfolioAnalyzer {
         }
 
         let mut currency = None;
-        let mut equity_by_account: AHashMap<AccountId, BTreeMap<UnixNanos, f64>> = AHashMap::new();
+        let mut equity_by_account: AHashMap<AccountId, DailyCloses> = AHashMap::new();
 
         for snapshot in snapshots {
             if !expected_accounts.contains(&snapshot.account_id) {
@@ -804,7 +799,14 @@ impl PortfolioAnalyzer {
                     .or_default()
                     .insert(snapshot.ts_event, day_start);
             }
-            daily_equity.insert(day_start, equity.as_f64());
+
+            // Keep the latest event, preserving input order for ties
+            if daily_equity
+                .get(&day_start)
+                .is_none_or(|(ts_event, _)| snapshot.ts_event >= *ts_event)
+            {
+                daily_equity.insert(day_start, (snapshot.ts_event, equity.as_f64()));
+            }
         }
 
         if equity_by_account.len() != expected_accounts.len() {
@@ -843,7 +845,7 @@ impl PortfolioAnalyzer {
 
     fn aggregate_daily_equity(
         expected_accounts: &IndexSet<AccountId>,
-        equity_by_account: &AHashMap<AccountId, BTreeMap<UnixNanos, f64>>,
+        equity_by_account: &AHashMap<AccountId, DailyCloses>,
     ) -> Option<BTreeMap<UnixNanos, f64>> {
         let first_day = equity_by_account
             .values()
@@ -860,7 +862,7 @@ impl PortfolioAnalyzer {
 
         loop {
             for account_id in expected_accounts {
-                if let Some(equity) = equity_by_account
+                if let Some((_, equity)) = equity_by_account
                     .get(account_id)
                     .and_then(|values| values.get(&current_day))
                 {
@@ -1509,18 +1511,16 @@ mod tests {
     use nautilus_core::{DurationNanos, UUID4, approx_eq, datetime::NANOSECONDS_IN_DAY};
     use nautilus_model::{
         accounts::{AccountAny, CashAccount, MarginAccount},
-        enums::{AccountType, InstrumentClass, LiquiditySide, OrderSide, PositionSide},
-        events::{AccountState, OrderFilled, PortfolioSnapshot},
-        fees::MakerTakerFeeRates,
+        enums::{AccountType, InstrumentClass, OrderSide, PositionSide},
+        events::{AccountState, PortfolioSnapshot},
         identifiers::{
             AccountId, ClientOrderId,
             stubs::{instrument_id_aud_usd_sim, strategy_id_ema_cross, trader_id},
         },
-        instruments::InstrumentAny,
         position::PositionReplayEvents,
         stubs::TestDefault,
         types::{
-            AccountBalance, Money, Price, Quantity,
+            AccountBalance, Money, Quantity,
             fixed::FIXED_PRECISION,
             money::{MONEY_RAW_MAX, MONEY_RAW_MIN},
         },
@@ -1654,124 +1654,20 @@ mod tests {
             qty_closed: 0.into(),
             realized_pnl_remainder: 0.into(),
             allows_negative_price: Some(false),
-            inverse_gross_pnl_closed: 0.into(),
-            inverse_entry_notional_closed: 0.into(),
+            gross_pnl_closed: 0.into(),
+            entry_value_closed: 0.into(),
             fee_only_fill_id: None,
         }
     }
 
-    struct MockAccount {
-        starting_balances: AHashMap<Currency, Money>,
-        current_balances: AHashMap<Currency, Money>,
-        events: Vec<AccountState>,
-    }
+    fn create_account_state(total: i64, currency: Currency, ts_event: u64) -> AccountState {
+        let total = Money::from_decimal(Decimal::from(total), currency).unwrap();
+        let balance = AccountBalance::new(total, Money::zero(currency), total);
 
-    impl Account for MockAccount {
-        fn starting_balances(&self) -> IndexMap<Currency, Money> {
-            self.starting_balances.clone().into_iter().collect()
-        }
-        fn balances_total(&self) -> IndexMap<Currency, Money> {
-            self.current_balances.clone().into_iter().collect()
-        }
-        fn id(&self) -> AccountId {
-            todo!()
-        }
-        fn account_type(&self) -> AccountType {
-            todo!()
-        }
-        fn base_currency(&self) -> Option<Currency> {
-            todo!()
-        }
-        fn is_cash_account(&self) -> bool {
-            todo!()
-        }
-        fn is_margin_account(&self) -> bool {
-            todo!()
-        }
-        fn calculated_account_state(&self) -> bool {
-            todo!()
-        }
-        fn balance_total(&self, _: Option<Currency>) -> Option<Money> {
-            todo!()
-        }
-        fn balance_free(&self, _: Option<Currency>) -> Option<Money> {
-            todo!()
-        }
-        fn balances_free(&self) -> IndexMap<Currency, Money> {
-            todo!()
-        }
-        fn balance_locked(&self, _: Option<Currency>) -> Option<Money> {
-            todo!()
-        }
-        fn balances_locked(&self) -> IndexMap<Currency, Money> {
-            todo!()
-        }
-        fn last_event(&self) -> Option<AccountState> {
-            self.events.last().cloned()
-        }
-        fn events(&self) -> Vec<AccountState> {
-            self.events.clone()
-        }
-        fn event_count(&self) -> usize {
-            self.events.len()
-        }
-        fn currencies(&self) -> Vec<Currency> {
-            self.current_balances.keys().copied().collect()
-        }
-        fn balances(&self) -> IndexMap<Currency, AccountBalance> {
-            todo!()
-        }
-        fn apply(&mut self, _: AccountState) -> anyhow::Result<()> {
-            todo!()
-        }
-        fn calculate_balance_locked(
-            &self,
-            _: &InstrumentAny,
-            _: OrderSide,
-            _: Quantity,
-            _: Price,
-            _: Option<bool>,
-        ) -> Result<Money, anyhow::Error> {
-            todo!()
-        }
-        fn calculate_pnls(
-            &self,
-            _: &InstrumentAny,
-            _: &OrderFilled,
-            _: Option<Position>,
-        ) -> Result<Vec<Money>, anyhow::Error> {
-            todo!()
-        }
-        fn calculate_commission(
-            &self,
-            _: &InstrumentAny,
-            _: Quantity,
-            _: Price,
-            _: LiquiditySide,
-            _: MakerTakerFeeRates,
-            _: Option<bool>,
-        ) -> Result<Money, anyhow::Error> {
-            todo!()
-        }
-
-        fn balance(&self, _: Option<Currency>) -> Option<&AccountBalance> {
-            todo!()
-        }
-
-        fn purge_account_events(&mut self, _: UnixNanos, _: u64) {
-            // MockAccount doesn't need purging
-        }
-    }
-
-    fn create_account_state(total: f64, currency: Currency, ts_event: u64) -> AccountState {
         AccountState::new(
             AccountId::new("test-account"),
             AccountType::Cash,
-            vec![AccountBalance::new(
-                Money::new(total, currency),
-                Money::new(0.0, currency),
-                Money::new(total, currency),
-            )],
+            vec![balance],
             vec![],
             true,
             UUID4::new(),
@@ -1779,6 +1675,20 @@ mod tests {
             UnixNanos::from(ts_event),
             Some(currency),
         )
+    }
+
+    fn create_account_without_events(
+        starting: i64,
+        current: i64,
+        currency: Currency,
+    ) -> AccountAny {
+        let account = AccountAny::from_events(&[
+            create_account_state(starting, currency, 0),
+            create_account_state(current, currency, NANOSECONDS_IN_DAY),
+        ])
+        .unwrap();
+
+        account.clone_without_events()
     }
 
     fn create_portfolio_snapshot(
@@ -1886,6 +1796,46 @@ mod tests {
         assert_eq!(values.len(), 2);
         assert!(approx_eq!(f64, values[0], 0.1, epsilon = 1e-12));
         assert!(approx_eq!(f64, values[1], 0.1, epsilon = 1e-12));
+    }
+
+    #[rstest]
+    #[case::ordered((1, 2), (2, 3), 0.2)]
+    #[case::out_of_order((2, 3), (1, 4), 0.1)]
+    #[case::midnight_close((NANOSECONDS_IN_DAY, NANOSECONDS_IN_DAY), (1, NANOSECONDS_IN_DAY + 1), 0.1)]
+    #[case::same_timestamp((1, 3), (1, 2), 0.2)]
+    fn test_snapshot_returns_use_latest_event_per_day(
+        #[case] first_offsets: (u64, u64),
+        #[case] second_offsets: (u64, u64),
+        #[case] expected: f64,
+    ) {
+        let account_id = AccountId::new("SIM-001");
+        let currency = Currency::USD();
+        let day = 2 * NANOSECONDS_IN_DAY;
+        let (first_event, first_init) = first_offsets;
+        let (second_event, second_init) = second_offsets;
+        let snapshots = [
+            (100, day - 1, day - 1),
+            (110, day + first_event, day + first_init),
+            (120, day + second_event, day + second_init),
+        ]
+        .map(|(equity, ts_event, ts_init)| {
+            let mut snapshot =
+                create_portfolio_snapshot(account_id, Decimal::from(equity), currency, ts_event);
+            snapshot.ts_init = UnixNanos::from(ts_init);
+            snapshot
+        });
+
+        let returns = PortfolioAnalyzer::calculate_snapshot_returns(&[account_id], &snapshots)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(returns.len(), 1);
+        assert!(approx_eq!(
+            f64,
+            returns[&UnixNanos::from(day)],
+            expected,
+            epsilon = 1e-12
+        ));
     }
 
     #[rstest]
@@ -2323,10 +2273,10 @@ mod tests {
             ));
             state
         };
-        let mut account = CashAccount::new(statement(day, 1000.0), false, false);
-        account.apply(statement(2 * day, 1050.0)).unwrap();
-        account.apply(statement(2 * day + 1, 1100.0)).unwrap();
-        account.apply(statement(3 * day, 1210.0)).unwrap();
+        let mut account = CashAccount::new(statement(day, 1000), false, false);
+        account.apply(statement(2 * day, 1050)).unwrap();
+        account.apply(statement(2 * day + 1, 1100)).unwrap();
+        account.apply(statement(3 * day, 1210)).unwrap();
         account.purge_account_events((4 * day).into(), 0);
         assert_eq!(account.events().len(), 3);
         let mut analyzer = PortfolioAnalyzer::new();
@@ -2337,10 +2287,10 @@ mod tests {
             assert!(approx_eq!(f64, *value, 0.1, epsilon = 1e-12));
         }
 
-        let mut invalid = statement(4 * day, 1210.0);
-        invalid.info = statement(5 * day, 1210.0).info;
+        let mut invalid = statement(4 * day, 1210);
+        invalid.info = statement(5 * day, 1210).info;
         account.apply(invalid).unwrap();
-        account.apply(statement(4 * day + 1, 1210.0)).unwrap();
+        account.apply(statement(4 * day + 1, 1210)).unwrap();
         account.purge_account_events((6 * day).into(), 0);
         assert_eq!(account.events().len(), 5);
         assert!(
@@ -2369,12 +2319,12 @@ mod tests {
             ));
             state
         };
-        let mut account = CashAccount::new(statement(day, 1000.0, 1_000_000_000_000), false, false);
+        let mut account = CashAccount::new(statement(day, 1000, 1_000_000_000_000), false, false);
         account
-            .apply(statement(2 * day, 1500.0, 1_500_000_000_000))
+            .apply(statement(2 * day, 1500, 1_500_000_000_000))
             .unwrap();
         account
-            .apply(statement(3 * day, 1450.0, 1_300_000_000_000))
+            .apply(statement(3 * day, 1450, 1_300_000_000_000))
             .unwrap();
         let mut analyzer = PortfolioAnalyzer::new();
         analyzer.calculate_statistics(&account, &[]);
@@ -2397,7 +2347,7 @@ mod tests {
             )
             .is_err()
         );
-        let mut bad = statement(4 * day, 1450.0, 1_300_000_000_000);
+        let mut bad = statement(4 * day, 1450, 1_300_000_000_000);
         bad.info = None;
         account.apply(bad).unwrap();
         assert!(
@@ -2417,18 +2367,7 @@ mod tests {
         let mut analyzer = PortfolioAnalyzer::new();
         let currency = Currency::USD();
 
-        // Set up mock account data
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1500.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![],
-        };
+        let account = create_account_without_events(1000, 1500, currency);
 
         analyzer.calculate_statistics(&account, &[]);
 
@@ -2449,18 +2388,7 @@ mod tests {
         let mut analyzer = PortfolioAnalyzer::new();
         let currency = Currency::USD();
 
-        // Set up mock account data
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1500.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![],
-        };
+        let account = create_account_without_events(1000, 1500, currency);
 
         analyzer.calculate_statistics(&account, &[]);
 
@@ -2670,17 +2598,7 @@ mod tests {
             create_mock_position("AUD/USD", 200.0, 0.2, currency),
         ];
 
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1500.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![],
-        };
+        let account = create_account_without_events(1000, 1500, currency);
 
         analyzer.calculate_statistics(&account, &positions);
 
@@ -2717,17 +2635,7 @@ mod tests {
 
         let positions = vec![create_mock_position("pos1", 100.0, 0.1, native_currency)];
 
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(account_currency, Money::new(1000.0, account_currency));
-
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(account_currency, Money::new(1100.0, account_currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![],
-        };
+        let account = create_account_without_events(1000, 1100, account_currency);
 
         analyzer.calculate_statistics(&account, &positions);
 
@@ -2792,17 +2700,7 @@ mod tests {
             create_mock_position("AUD/USD", 200.0, 0.2, currency),
         ];
 
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1500.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![],
-        };
+        let account = create_account_without_events(1000, 1500, currency);
 
         analyzer.calculate_statistics(&account, &positions);
 
@@ -2828,16 +2726,7 @@ mod tests {
         let currency = Currency::USD();
 
         let positions = vec![create_mock_position("AUD/USD", 100.0, 0.1, currency)];
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1500.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![],
-        };
+        let account = create_account_without_events(1000, 1500, currency);
 
         analyzer.calculate_statistics(&account, &positions);
 
@@ -2885,16 +2774,7 @@ mod tests {
         let positions1 = vec![create_mock_position("pos1", 100.0, 0.1, currency)];
         let positions2 = vec![create_mock_position("pos2", 200.0, 0.2, currency)];
 
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1500.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![],
-        };
+        let account = create_account_without_events(1000, 1500, currency);
 
         // First calculation
         analyzer.calculate_statistics(&account, &positions1);
@@ -2914,21 +2794,12 @@ mod tests {
             create_mock_position("EUR/USD", 200.0, 0.2, currency),
         ];
 
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1100.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![
-                create_account_state(1000.0, currency, 1_704_067_200_000_000_000),
-                create_account_state(1050.0, currency, 1_704_844_800_000_000_000),
-                create_account_state(1100.0, currency, 1_706_659_200_000_000_000),
-            ],
-        };
+        let account = AccountAny::from_events(&[
+            create_account_state(1000, currency, 1_704_067_200_000_000_000),
+            create_account_state(1050, currency, 1_704_844_800_000_000_000),
+            create_account_state(1100, currency, 1_706_659_200_000_000_000),
+        ])
+        .unwrap();
 
         analyzer.calculate_statistics(&account, &positions);
 
@@ -2974,10 +2845,7 @@ mod tests {
     fn test_calculate_statistics_skips_empty_balance_events() {
         let mut analyzer = PortfolioAnalyzer::new();
         let currency = Currency::USD();
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1050.0, currency));
+
         let empty_event = AccountState::new(
             AccountId::new("test-account"),
             AccountType::Cash,
@@ -2989,15 +2857,13 @@ mod tests {
             UnixNanos::from(1_705_276_800_000_000_000),
             Some(currency),
         );
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![
-                create_account_state(1000.0, currency, 1_704_067_200_000_000_000),
-                empty_event,
-                create_account_state(1050.0, currency, 1_706_659_200_000_000_000),
-            ],
-        };
+
+        let account = AccountAny::from_events(&[
+            create_account_state(1000, currency, 1_704_067_200_000_000_000),
+            empty_event,
+            create_account_state(1050, currency, 1_706_659_200_000_000_000),
+        ])
+        .unwrap();
 
         analyzer.calculate_statistics(&account, &[]);
 
@@ -3019,21 +2885,12 @@ mod tests {
         let mut analyzer = PortfolioAnalyzer::new();
         let currency = Currency::USD();
 
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(0.0, currency));
-
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1050.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![
-                create_account_state(0.0, currency, 1_704_067_200_000_000_000),
-                create_account_state(1000.0, currency, 1_704_844_800_000_000_000),
-                create_account_state(1050.0, currency, 1_706_659_200_000_000_000),
-            ],
-        };
+        let account = AccountAny::from_events(&[
+            create_account_state(0, currency, 1_704_067_200_000_000_000),
+            create_account_state(1000, currency, 1_704_844_800_000_000_000),
+            create_account_state(1050, currency, 1_706_659_200_000_000_000),
+        ])
+        .unwrap();
 
         analyzer.calculate_statistics(&account, &[]);
 
@@ -3058,21 +2915,20 @@ mod tests {
             create_mock_position("EUR/USD", 200.0, 0.2, currency),
         ];
 
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1100.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![],
-        };
+        let account = create_account_without_events(1000, 1100, currency);
 
         analyzer.calculate_statistics(&account, &positions);
 
         let returns = analyzer.returns();
+        assert!(account.events_ref().is_empty());
+        assert_eq!(
+            analyzer.account_balances_starting,
+            IndexMap::from([(currency, Money::from("1000 USD"))])
+        );
+        assert_eq!(
+            analyzer.account_balances,
+            IndexMap::from([(currency, Money::from("1100 USD"))])
+        );
         assert!(analyzer.portfolio_returns().is_empty());
         assert_eq!(returns, analyzer.position_returns());
         assert_eq!(returns.len(), 1);
@@ -3097,21 +2953,12 @@ mod tests {
             create_mock_position("EUR/USD", 200.0, 0.2, currency),
         ];
 
-        let mut starting_balances = AHashMap::new();
-        starting_balances.insert(currency, Money::new(1000.0, currency));
-
-        let mut current_balances = AHashMap::new();
-        current_balances.insert(currency, Money::new(1100.0, currency));
-
-        let account = MockAccount {
-            starting_balances,
-            current_balances,
-            events: vec![
-                create_account_state(1000.0, currency, 1_704_067_200_000_000_000),
-                create_account_state(1050.0, currency, 1_704_844_800_000_000_000),
-                create_account_state(1100.0, currency, 1_706_659_200_000_000_000),
-            ],
-        };
+        let account = AccountAny::from_events(&[
+            create_account_state(1000, currency, 1_704_067_200_000_000_000),
+            create_account_state(1050, currency, 1_704_844_800_000_000_000),
+            create_account_state(1100, currency, 1_706_659_200_000_000_000),
+        ])
+        .unwrap();
 
         analyzer.calculate_statistics(&account, &positions);
 
@@ -3257,15 +3104,15 @@ mod tests {
         let minus_unit = Money::from_raw(-1, usd);
         let zero = Money::zero(usd);
 
-        let mut initial = create_account_state(10.0, eur, 1);
+        let mut initial = create_account_state(10, eur, 1);
         initial.balances.push(AccountBalance::new(min, zero, min));
         let first = CashAccount::new(initial, true, true);
 
         let second_id = AccountId::new("test-account-2");
-        let mut initial = create_account_state(0.0, usd, 1);
+        let mut initial = create_account_state(0, usd, 1);
         initial.account_id = second_id;
         let mut second = CashAccount::new(initial, true, true);
-        let mut update = create_account_state(0.0, usd, 2);
+        let mut update = create_account_state(0, usd, 2);
         update.account_id = second_id;
         update.balances = vec![AccountBalance::new(minus_unit, zero, minus_unit)];
         second.apply(update).unwrap();
@@ -3444,7 +3291,7 @@ mod tests {
         let one_day = 86_400_000_000_000_u64;
         let start = 1_600_000_000_000_000_000_u64;
         for (i, value) in [0.03, -0.01, 0.02, 0.04].iter().enumerate() {
-            analyzer.add_return(UnixNanos::from(start + i as u64 * one_day), *value);
+            analyzer.add_position_return(UnixNanos::from(start + i as u64 * one_day), *value);
         }
 
         let mut benchmark: Returns = BTreeMap::new();

@@ -109,6 +109,15 @@ impl TradeReference {
                 .is_some_and(|&tick| valid_option_trade_quote(quote, tick))
     }
 
+    pub(super) fn accepts_leg_trade(&self, trade: &TradeTick, now: UnixNanos) -> bool {
+        trade.ts_event >= self.start
+            && self.fresh(trade.ts_event, now)
+            && self
+                .leg_ticks
+                .get(&trade.instrument_id)
+                .is_some_and(|tick| tick.is_positive() && trade.price.raw() % tick.raw() == 0)
+    }
+
     pub(super) fn observe(&mut self, trade: &TradeTick, now: UnixNanos) -> bool {
         if !self.record(trade, now) {
             return false;

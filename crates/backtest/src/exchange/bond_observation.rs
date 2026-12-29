@@ -18,6 +18,7 @@
 use nautilus_model::{
     data::{BookOrder, Data, HasTsInit, OrderBookDeltas},
     enums::{BookAction, OrderSide, RecordFlag},
+    identifiers::InstrumentId,
     instruments::{Bond, InstrumentAny},
     types::Price,
 };
@@ -27,18 +28,22 @@ use super::SimulatedExchange;
 impl SimulatedExchange {
     // A dedicated settlement route owns its L3 input. Other registered bonds
     // can publish observations without creating a generic matching engine.
-    pub(super) fn prepare_market_observation(&mut self, data: &Data) -> anyhow::Result<bool> {
-        let id = data.instrument_id();
-        let passive = if let Some(InstrumentAny::Bond(bond)) = self.instruments.get(&id)
+    pub(super) fn prepare_market_observation(
+        &mut self,
+        id: InstrumentId,
+        make_data: impl FnOnce() -> Data,
+    ) -> anyhow::Result<bool> {
+        if let Some(InstrumentAny::Bond(bond)) = self.instruments.get(&id)
             && !self.bond_replay_routes.contains_key(&id)
         {
-            validate(bond, data)?;
-            true
-        } else {
-            false
-        };
-        self.pre_process_modules(data)?;
-        Ok(passive)
+            let data = make_data();
+            validate(bond, &data)?;
+            self.pre_process_modules(|| data)?;
+            return Ok(true);
+        }
+
+        self.pre_process_modules(make_data)?;
+        Ok(false)
     }
 }
 

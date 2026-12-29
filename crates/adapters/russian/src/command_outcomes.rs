@@ -473,6 +473,7 @@ pub(crate) mod tests {
             cmd.ts_init,
             false,
             cmd.venue_order_id,
+            order.pending_update_quantity(cmd.quantity),
         );
         marker.causation_id = Some(cmd.command_id);
         order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();

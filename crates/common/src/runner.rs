@@ -435,23 +435,47 @@ impl DataCommandSender for SyncDataCommandSender {
 ///
 /// Panics if a command handler panics; remaining commands in the collected batch are then dropped.
 pub fn drain_data_cmd_queue() {
+    let _ = drain_data_cmd_queue_with(|| {}, |()| Ok(()));
+}
+
+/// Runs both hooks around each data command under that command's callback context.
+///
+/// Passes the first hook's return value to the settlement hook.
+///
+/// # Errors
+///
+/// Returns an error if the settlement hook fails, leaving undispatched commands queued.
+///
+/// # Panics
+///
+/// Panics if the command handler or either hook panics.
+#[doc(hidden)]
+pub fn drain_data_cmd_queue_with<T>(
+    mut before_dispatch: impl FnMut() -> T,
+    mut after_dispatch: impl FnMut(T) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     DATA_CMD_QUEUE.with(|queue| {
+        let mut result = Ok(());
         DispatchQueue::drain(queue, |mut commands| {
             let endpoint = MessagingSwitchboard::data_engine_execute();
 
             while let Some(mut queued) = commands.next() {
-                if callback_failure().is_some() {
+                if result.is_err() || callback_failure().is_some() {
                     requeue_cmds(queue, queued, commands);
                     return;
                 }
 
                 let command = queued.command.take().expect("queued command is present");
-                queued
-                    .context
-                    .with_chain(|| msgbus::send_data_command(endpoint, command));
+                result = queued.context.with_chain(|| {
+                    let state = before_dispatch();
+                    msgbus::send_data_command(endpoint, command);
+                    after_dispatch(state)
+                });
             }
         });
-    });
+
+        result
+    })
 }
 
 struct QueuedDataCommand {
@@ -673,6 +697,26 @@ pub fn trading_cmd_is_dispatching() -> bool {
     TRADING_CMD_DISPATCHES.with(|dispatches| !dispatches.borrow().is_empty())
 }
 
+/// Runs an inline handler and dispatches captured trading commands after it returns.
+///
+/// An installed sender or an enclosing dispatch retains control of command delivery.
+/// If the handler panics, the commands captured by this scope are dropped.
+pub fn with_deferred_trading_commands(handler: impl FnOnce()) {
+    if EXEC_CMD_SENDER.with_borrow(Option::is_some) || trading_cmd_is_dispatching() {
+        handler();
+        return;
+    }
+
+    let guard = TradingCommandDispatchGuard::new(TradingCommandDispatch::Sync(Vec::new()));
+    handler();
+
+    let TradingCommandDispatch::Sync(pending) = guard.finish() else {
+        unreachable!("synchronous dispatch returns scoped commands");
+    };
+
+    dispatch_trading_children(pending, &mut |_| {});
+}
+
 /// Captures a trading command for dispatch after the current endpoint handler returns.
 ///
 /// # Panics
@@ -863,7 +907,14 @@ fn dispatch_trading_cmd(
     message: QueuedTradingCommand,
     before: &mut impl FnMut(&TradingCommandMessage),
 ) {
-    let mut pending = message.dispatch(before, Vec::new());
+    let pending = message.dispatch(before, Vec::new());
+    dispatch_trading_children(pending, before);
+}
+
+fn dispatch_trading_children(
+    mut pending: Vec<QueuedTradingCommand>,
+    before: &mut impl FnMut(&TradingCommandMessage),
+) {
     if pending.is_empty() {
         return;
     }

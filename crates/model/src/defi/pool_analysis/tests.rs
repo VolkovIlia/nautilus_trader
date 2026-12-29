@@ -1488,7 +1488,16 @@ fn test_compare_pool_profiler_reports_exact_match(mut profiler: PoolProfiler) {
         .process(&DexPoolData::LiquidityUpdate(mint_event))
         .unwrap();
 
-    let snapshot = profiler.extract_snapshot().unwrap();
+    let mut snapshot = profiler.extract_snapshot().unwrap();
+    snapshot.state.fee_growth_global_0 = U256::from(11_u8);
+    snapshot.state.fee_growth_global_1 = U256::from(19_u8);
+    snapshot.ticks[0].fee_growth_outside_0 = U256::from(3_u8);
+    snapshot.ticks[0].fee_growth_outside_1 = U256::from(5_u8);
+    snapshot.positions[0].fee_growth_inside_0_last = U256::from(7_u8);
+    snapshot.positions[0].fee_growth_inside_1_last = U256::from(13_u8);
+    snapshot.positions[0].tokens_owed_0 = 2;
+    snapshot.positions[0].tokens_owed_1 = 4;
+    profiler.restore_from_snapshot(snapshot.clone()).unwrap();
 
     assert_eq!(
         compare_pool_profiler_detailed(&profiler, &snapshot),
@@ -1614,11 +1623,44 @@ fn test_compare_pool_profiler_reports_structural_mismatch(mut profiler: PoolProf
     |snapshot: &mut PoolSnapshot| snapshot.state.fee_protocol1_basis_points = Some(4_000),
     PoolProfilerComparison::FeeProtocolMismatch
 )]
+#[case::global_fee_growth_token0(
+    |snapshot: &mut PoolSnapshot| snapshot.state.fee_growth_global_0 += Q128,
+    PoolProfilerComparison::FeeAccountingMismatch
+)]
+#[case::global_fee_growth_token1(
+    |snapshot: &mut PoolSnapshot| snapshot.state.fee_growth_global_1 += Q128,
+    PoolProfilerComparison::FeeAccountingMismatch
+)]
+#[case::tick_fee_growth_token0(
+    |snapshot: &mut PoolSnapshot| snapshot.ticks[0].fee_growth_outside_0 += Q128,
+    PoolProfilerComparison::FeeAccountingMismatch
+)]
+#[case::tick_fee_growth_token1(
+    |snapshot: &mut PoolSnapshot| snapshot.ticks[0].fee_growth_outside_1 += Q128,
+    PoolProfilerComparison::FeeAccountingMismatch
+)]
+#[case::position_fee_growth_token0(
+    |snapshot: &mut PoolSnapshot| snapshot.positions[0].fee_growth_inside_0_last += Q128,
+    PoolProfilerComparison::FeeAccountingMismatch
+)]
+#[case::position_fee_growth_token1(
+    |snapshot: &mut PoolSnapshot| snapshot.positions[0].fee_growth_inside_1_last += Q128,
+    PoolProfilerComparison::FeeAccountingMismatch
+)]
+#[case::position_tokens_owed_token0(
+    |snapshot: &mut PoolSnapshot| snapshot.positions[0].tokens_owed_0 += 1_u128 << 64,
+    PoolProfilerComparison::FeeAccountingMismatch
+)]
+#[case::position_tokens_owed_token1(
+    |snapshot: &mut PoolSnapshot| snapshot.positions[0].tokens_owed_1 += 1_u128 << 64,
+    PoolProfilerComparison::FeeAccountingMismatch
+)]
 #[case::sqrt_precedes_fees(
     |snapshot: &mut PoolSnapshot| {
         snapshot.state.price_sqrt_ratio_x96 += U160::from(1_u8);
         snapshot.state.fee_protocol = 68;
         snapshot.state.protocol_fees_token0 += U256::from(1_u8);
+        snapshot.ticks[0].fee_growth_outside_0 += U256::from(1_u8);
     },
     PoolProfilerComparison::SqrtPriceMismatch
 )]
@@ -1626,13 +1668,22 @@ fn test_compare_pool_profiler_reports_structural_mismatch(mut profiler: PoolProf
     |snapshot: &mut PoolSnapshot| {
         snapshot.state.fee_protocol = 68;
         snapshot.state.protocol_fees_token0 += U256::from(1_u8);
+        snapshot.positions[0].fee_growth_inside_1_last += U256::from(1_u8);
     },
     PoolProfilerComparison::FeeProtocolMismatch
+)]
+#[case::protocol_balances_precede_fee_accounting(
+    |snapshot: &mut PoolSnapshot| {
+        snapshot.state.protocol_fees_token1 += U256::from(1_u8);
+        snapshot.state.fee_growth_global_0 += U256::from(1_u8);
+    },
+    PoolProfilerComparison::ProtocolFeesMismatch
 )]
 #[case::state_precedes_sqrt(
     |snapshot: &mut PoolSnapshot| {
         snapshot.state.current_tick += 1;
         snapshot.state.price_sqrt_ratio_x96 += U160::from(1_u8);
+        snapshot.state.fee_growth_global_1 += U256::from(1_u8);
     },
     PoolProfilerComparison::Mismatch
 )]
@@ -1642,6 +1693,7 @@ fn test_compare_pool_profiler_reports_structural_mismatch(mut profiler: PoolProf
         snapshot.state.price_sqrt_ratio_x96 += U160::from(1_u8);
         snapshot.state.fee_protocol = 68;
         snapshot.state.protocol_fees_token0 += U256::from(1_u8);
+        snapshot.positions[0].tokens_owed_0 += 1;
     },
     PoolProfilerComparison::Mismatch
 )]
@@ -1659,9 +1711,11 @@ fn test_compare_pool_profiler_classifies_snapshot_mismatches(
     let mut snapshot = profiler.extract_snapshot().unwrap();
     change(&mut snapshot);
 
+    let comparison = compare_pool_profiler_detailed(&profiler, &snapshot);
+    assert_eq!(comparison, expected);
     assert_eq!(
-        compare_pool_profiler_detailed(&profiler, &snapshot),
-        expected
+        comparison.is_valid_for_snapshot(),
+        expected != PoolProfilerComparison::Mismatch
     );
 }
 
@@ -1873,8 +1927,6 @@ fn test_uni_pool_profiler_initial_state(uni_pool_profiler: PoolProfiler) {
     assert_eq!(uni_pool_profiler.get_total_liquidity(), 3161);
     assert_eq!(uni_pool_profiler.liquidity_utilization_rate(), 1.0);
 }
-
-// ---------- TEST MINTS ABOVE CURRENT PRICE ----------
 
 #[rstest]
 fn test_mint_above_current_price(mut uni_pool_profiler: PoolProfiler) {
@@ -2435,8 +2487,6 @@ fn test_does_not_clear_position_fee_growth_snapshot_if_no_more_liquidity(
     assert_eq!(medium_fee_pool_profiler.analytics.total_mints, 2);
 }
 
-// ---------- TEST MINTS INCLUDING CURRENT PRICE ----------
-
 #[rstest]
 fn test_mint_if_range_includes_current_price(mut uni_pool_profiler: PoolProfiler) {
     let lower_tick = PoolTick::get_min_tick(TICK_SPACING) + TICK_SPACING;
@@ -2532,8 +2582,6 @@ fn test_mint_then_burning_and_collecting(mut uni_pool_profiler: PoolProfiler) {
     assert_eq!(uni_pool_profiler.get_total_active_positions(), 1); // Only init position
     assert_eq!(uni_pool_profiler.get_total_inactive_positions(), 0); // Cleaned up
 }
-
-// ---------- TEST MINTS BELOW CURRENT PRICE ----------
 
 #[rstest]
 fn test_mint_below_current_price_when_token1_only_changed(mut uni_pool_profiler: PoolProfiler) {
@@ -2727,8 +2775,6 @@ fn test_collect_works_with_multiple_lps(mut empty_low_fee_pool_profiler: PoolPro
     assert_eq!(position1.tokens_owed_0, 333_333_333_333_334);
 }
 
-// ---------- WORKS ACROSS LARGE FEE INCREASES ----------
-
 #[rstest]
 fn test_fee_growth_just_before_cap_binds(mut empty_low_fee_pool_profiler: PoolProfiler) {
     // https://github.com/Uniswap/v3-core/blob/main/test/UniswapV3Pool.spec.ts#L974
@@ -2830,8 +2876,6 @@ fn test_fee_growth_well_after_cap_binds(mut empty_low_fee_pool_profiler: PoolPro
     assert_eq!(position.tokens_owed_0, u128::MAX);
     assert_eq!(position.tokens_owed_1, 0);
 }
-
-// ---------- WORKS ACROSS OVERFLOW BOUNDARIES ----------
 
 #[rstest]
 fn test_fee_growth_wrap_accrues_from_high_position_snapshot(
@@ -3060,8 +3104,6 @@ fn test_flash_increases_fee_growth_by_expected_amount(mut medium_fee_pool_profil
     assert_eq!(medium_fee_pool_profiler.analytics.total_flashes, 1);
 }
 
-// ---------- ACTIVE LIQUIDITY AND TICK CROSSING TESTS WHEN SWAPPING ----------
-
 #[rstest]
 fn test_swap_crossing_tick_down_activates_position(mut uni_pool_profiler: PoolProfiler) {
     // Initial state: current tick is -23028, liquidity is 3161
@@ -3198,7 +3240,6 @@ fn test_swap_crossing_tick_up_activates_position(mut uni_pool_profiler: PoolProf
     assert_eq!(uni_pool_profiler.analytics.total_fee_collects, 0);
 }
 
-// ----------- SWAP TESTING ----------
 // https://github.com/Uniswap/v3-core/blob/main/test/UniswapV3Pool.swaps.spec.ts
 
 #[derive(Clone, Debug)]

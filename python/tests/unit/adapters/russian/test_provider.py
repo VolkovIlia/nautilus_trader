@@ -2949,34 +2949,44 @@ def test_contract_window_rejects_mismatched_and_invalid_state(
     from contract_window import ContractWindow
     from contract_window import ContractWindowConfig
 
-    params = {
-        "instrument_id": InstrumentId.from_str("TEST.MOEX"),
-        "strategy_id": StrategyId("ContractWindow-001"),
-        "oms_type": OmsType.NETTING,
-        "first_trade": 250,
-        "exit_from": 500,
-        "lots": 2,
-        "entry_cap": Price.from_str("1.01"),
-        "exit_floor": Price.from_str("1.00"),
-        "max_quote_age_ns": 10,
-        "retry_interval_ns": 50,
-        "max_exits": 2,
-        "account_id": AccountId("TBANK-001"),
-        "exec_client": ClientId("TBANK"),
-    }
+    def window(
+        *,
+        instrument: str = "TEST.MOEX",
+        account: str = "TBANK-001",
+        client: str = "TBANK",
+        max_exits: int = 2,
+        exit_floor: str = "1.00",
+    ) -> ContractWindow:
+        config = ContractWindowConfig(
+            instrument_id=InstrumentId.from_str(instrument),
+            strategy_id=StrategyId("ContractWindow-001"),
+            oms_type=OmsType.NETTING,
+            first_trade=250,
+            exit_from=500,
+            lots=2,
+            entry_cap=Price.from_str("1.01"),
+            exit_floor=Price.from_str(exit_floor),
+            max_quote_age_ns=10,
+            retry_interval_ns=50,
+            max_exits=max_exits,
+            account_id=AccountId(account),
+            exec_client=ClientId(client),
+        )
 
-    strategy = ContractWindow(ContractWindowConfig(**params))
+        assert config.cancel_algo_orders_on_start is False
+        return ContractWindow(config)
+
+    strategy = window()
     initial = strategy.save()
     saved = initial | {"attempts": b'[600, "O-1", ["O-2"], 605, false]'}
 
-    for changed in (
-        {"account_id": AccountId("TBANK-002")},
-        {"exec_client": ClientId("OTHER")},
-        {"max_exits": 3},
-        {"exit_floor": Price.from_str("0.90")},
-        {"instrument_id": InstrumentId.from_str("OTHER.MOEX")},
+    for other in (
+        window(account="TBANK-002"),
+        window(client="OTHER"),
+        window(max_exits=3),
+        window(exit_floor="0.90"),
+        window(instrument="OTHER.MOEX"),
     ):
-        other = ContractWindow(ContractWindowConfig(**(params | changed)))
         with pytest.raises(ValueError, match="configuration mismatch"):
             other.on_load(saved)
 
@@ -5171,6 +5181,7 @@ class _OptionTradeReplay(Strategy):
         leg = chain.get_put(chain.atm_strike)
         assert leg is not None
         assert leg.greeks is None
+        assert leg.quote is not None
         self.seen.append((chain.ts_init, chain.atm_strike.as_decimal(), leg.quote.instrument_id))
 
         option_id = leg.quote.instrument_id
@@ -5526,6 +5537,7 @@ def test_fixed_option_chain_checks_quote_window_without_spot_trades(interval: in
         def on_option_chain(self, chain: OptionChainSlice) -> None:
             data = chain.get_put(strike)
             assert data is not None
+            assert data.quote is not None
             seen.append((chain.ts_init, data.quote.ts_event))
 
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, data_engine=config))
@@ -6865,7 +6877,7 @@ def _publish_legacy_provisional_candle(tmp_path: Path) -> TBankCandleHistory:
     original.publish_to_cache(tmp_path)
     (index,) = tmp_path.glob("*.history-index")
     (tmp_path / f"{fingerprint}.tbhist").write_bytes(payload)
-    index.write_text(fingerprint)
+    index.write_text(fingerprint, encoding="utf-8")
     return original
 
 
@@ -6979,7 +6991,7 @@ def _trade_minute(directory, start, rows, *, received=None):
     digest = hashlib.sha256(data).hexdigest()
     path = directory / f"{digest}.tbhist"
     path.write_bytes(data)
-    (directory / f"{key}.history-index").write_text(digest)
+    (directory / f"{key}.history-index").write_text(digest, encoding="utf-8")
     return path
 
 

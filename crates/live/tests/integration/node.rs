@@ -113,10 +113,14 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
+use super::dispatch_fixtures;
+
 mod dispatch;
 mod external_msgbus;
 mod lifecycle;
 mod routing;
+#[path = "../common/startup_execution.rs"]
+mod startup_execution;
 
 #[derive(Debug)]
 struct TestActor {
@@ -157,7 +161,11 @@ impl DataActor for TestStrategy {
     }
 }
 
-nautilus_strategy!(TestStrategy);
+nautilus_strategy!(TestStrategy, {
+    fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
+        self.core.config.external_order_instrument_ids.clone()
+    }
+});
 
 #[derive(Debug)]
 struct PositionStartupStrategy {
@@ -240,35 +248,6 @@ impl DataActor for StopOnStartStrategy {
 }
 
 nautilus_strategy!(StopOnStartStrategy);
-
-#[derive(Debug)]
-struct ClaimingTestStrategy {
-    core: StrategyCore,
-    external_order_instrument_ids: Vec<InstrumentId>,
-}
-
-impl ClaimingTestStrategy {
-    fn new(strategy_id: StrategyId, instrument_id: InstrumentId) -> Self {
-        let external_order_instrument_ids = vec![instrument_id];
-
-        Self {
-            core: StrategyCore::new(StrategyConfig {
-                strategy_id: Some(strategy_id),
-                external_order_instrument_ids: Some(external_order_instrument_ids.clone()),
-                ..Default::default()
-            }),
-            external_order_instrument_ids,
-        }
-    }
-}
-
-impl DataActor for ClaimingTestStrategy {}
-
-nautilus_strategy!(ClaimingTestStrategy, {
-    fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
-        Some(self.external_order_instrument_ids.clone())
-    }
-});
 
 #[derive(Debug)]
 struct StartupTraceStrategy {
@@ -437,15 +416,19 @@ pub(crate) mod serial_tests {
             StartupMassStatusExecutionClient, StartupMassStatusExecutionClientConfig,
             StartupMassStatusExecutionClientFactory, add_reconciliation_test_account,
         },
+        startup_execution::run_until_started,
         *,
     };
 
-    #[cfg(not(madsim))]
-    mod reconciliation_bench;
-
+    mod callbacks;
     mod lifecycle;
+    mod replay;
     mod report_acceptance;
     mod startup;
+    mod strategy;
+
+    #[cfg(not(madsim))]
+    mod reconciliation_bench;
 
     #[derive(Default)]
     struct FailingIngress {
@@ -1471,6 +1454,7 @@ pub(crate) mod serial_tests {
 
                     *state.report_thread.lock() = Some(std::thread::current().id());
                     Self::run_report_cpu(&state, request_count);
+
                     if order_reports_complete {
                         state
                             .report_response_returned
@@ -1828,6 +1812,7 @@ pub(crate) mod serial_tests {
         let exec_engine = node.kernel().exec_engine().clone();
         for event in events {
             exec_engine.borrow_mut().process(event);
+
             if let OrderEventAny::Filled(fill) = event {
                 node.exec_manager_mut().commit_recent_fill_if_applied(fill);
             }
@@ -2005,15 +1990,26 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    fn test_live_node_build_preserves_sandbox_environment() {
+    fn test_live_node_build_preserves_sandbox_environment(#[values(false, true)] builder: bool) {
         let config = LiveNodeConfig {
             environment: Environment::Sandbox,
             trader_id: TraderId::from("TESTER-001"),
             ..Default::default()
         };
 
-        let node = LiveNode::build("TestNode".to_string(), Some(config)).unwrap();
+        let node = if builder {
+            LiveNode::builder(config.trader_id, config.environment)
+                .unwrap()
+                .build()
+                .unwrap()
+        } else {
+            LiveNode::build("TestNode".to_string(), Some(config)).unwrap()
+        };
 
+        assert_eq!(node.state(), NodeState::Idle);
+        assert!(!node.is_running());
+        assert_eq!(node.handle().state(), NodeState::Idle);
+        assert!(!node.handle().is_running());
         assert_eq!(node.environment(), Environment::Sandbox);
         assert_eq!(node.trader_id(), TraderId::from("TESTER-001"));
     }
@@ -2041,6 +2037,9 @@ pub(crate) mod serial_tests {
 
         assert_eq!(handle.state(), NodeState::Idle);
         assert!(!handle.should_stop());
+
+        handle.stop();
+        assert!(node.handle().should_stop());
     }
 
     #[rstest]
@@ -2258,27 +2257,6 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    fn test_add_strategy_rejects_duplicate_external_order_claim() {
-        let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
-        let instrument_id = InstrumentId::from("AUDUSD.SIM");
-        let first_strategy =
-            ClaimingTestStrategy::new(StrategyId::from("CLAIM-001"), instrument_id);
-        let duplicate_strategy =
-            ClaimingTestStrategy::new(StrategyId::from("CLAIM-002"), instrument_id);
-
-        node.add_strategy(first_strategy).unwrap();
-        let result = node.add_strategy(duplicate_strategy);
-
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("already exists for CLAIM-001")
-        );
-    }
-
-    #[rstest]
     fn test_add_exec_algorithm_registers_execute_endpoint() {
         let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
 
@@ -2292,16 +2270,6 @@ pub(crate) mod serial_tests {
         node.add_exec_algorithm(algo).unwrap();
 
         assert!(nautilus_common::msgbus::has_endpoint("MY_ALGO.execute"));
-    }
-
-    #[rstest]
-    fn test_handle_from_node_shares_state() {
-        let node = LiveNode::build("TestNode".to_string(), None).unwrap();
-        let handle = node.handle();
-
-        handle.stop();
-
-        assert!(handle.should_stop());
     }
 
     #[rstest]
@@ -2900,6 +2868,7 @@ pub(crate) mod serial_tests {
         let mut node = LiveNode::build("TestNode".to_string(), Some(config)).unwrap();
         let handle = node.handle();
         let state_handle = handle.clone();
+
         let log_thread = std::thread::spawn(move || {
             wait_until(|| state_handle.is_running(), Duration::from_secs(5));
             log::error!("LiveNode shutdown-on-error smoke test");
@@ -3761,17 +3730,17 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
+    #[case::matching_origin(Some("SOURCE-CLIENT"))]
     #[case::missing_origin(None)]
-    #[case::conflicting_origin(Some("OTHER"))]
     #[tokio::test]
-    async fn test_startup_mass_status_warns_on_untrusted_cached_order_origin(
+    async fn test_startup_mass_status_reconciles_matching_or_missing_cached_order_origin(
         #[case] cached_client_id: Option<&str>,
     ) {
         let source_client_id = ClientId::from("SOURCE-CLIENT");
         let source_account_id = AccountId::from("BLOCKING-REPORT-001");
         let source_venue = Venue::from("SOURCE");
-        let client_order_id = ClientOrderId::from("O-UNTRUSTED-SOURCE");
-        let venue_order_id = VenueOrderId::from("V-UNTRUSTED-SOURCE");
+        let client_order_id = ClientOrderId::from("O-CACHED-SOURCE");
+        let venue_order_id = VenueOrderId::from("V-CACHED-SOURCE");
         let state = StartupMassStatusClientState::default();
 
         let mut mass_status = ExecutionMassStatus::new(
@@ -3790,7 +3759,7 @@ pub(crate) mod serial_tests {
         )]);
         *state.mass_status.lock() = Some(mass_status);
         let mut node = live_node_with_available_mass_status(
-            "StartupMassStatusUntrustedOriginNode",
+            "StartupMassStatusCachedOriginNode",
             state.clone(),
             source_client_id,
             source_account_id,
@@ -3803,10 +3772,9 @@ pub(crate) mod serial_tests {
             cached_client_id.map(ClientId::from),
         );
 
-        node.start()
-            .await
-            .expect("untrusted cached order origin should warn, not abort startup");
+        node.start().await.unwrap();
 
+        assert_eq!(node.state(), NodeState::Running);
         assert!(state.registered_external_orders.lock().is_empty());
 
         {
@@ -3823,6 +3791,238 @@ pub(crate) mod serial_tests {
         }
 
         node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[case::working(true, OrderStatus::Accepted, 1, OrderStatus::PendingCancel)]
+    #[case::closed_at_venue(true, OrderStatus::Canceled, 0, OrderStatus::Canceled)]
+    #[case::disabled(false, OrderStatus::Accepted, 0, OrderStatus::Accepted)]
+    #[tokio::test]
+    async fn test_strategy_start_cancels_reconciled_algorithm_order(
+        #[case] enabled: bool,
+        #[case] venue_status: OrderStatus,
+        #[case] expected_cancels: usize,
+        #[case] expected_status: OrderStatus,
+    ) {
+        let client_id = ClientId::from("SOURCE-CLIENT");
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let venue = Venue::from("SOURCE");
+        let strategy_id = StrategyId::from("CANCEL-ALGO-001");
+        let client_order_id = ClientOrderId::from("O-ALGO");
+        let venue_order_id = VenueOrderId::from("V-ALGO");
+        let state = StartupMassStatusClientState::default();
+        let mut mass_status =
+            ExecutionMassStatus::new(client_id, account_id, venue, UnixNanos::default(), None);
+        mass_status.add_order_reports(vec![test_order_report(
+            account_id,
+            client_order_id,
+            venue_order_id,
+            venue_status,
+        )]);
+        *state.mass_status.lock() = Some(mass_status);
+        let mut node = live_node_with_available_mass_status(
+            "CancelAlgoOrdersNode",
+            state.clone(),
+            client_id,
+            account_id,
+            venue,
+        );
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .strategy_id(strategy_id)
+            .instrument_id(crypto_perpetual_ethusdt().id())
+            .client_order_id(client_order_id)
+            .quantity(Quantity::from("10.0"))
+            .price(Price::from("100.0"))
+            .exec_algorithm_id(ExecAlgorithmId::from("TWAP"))
+            .exec_spawn_id(client_order_id)
+            .build();
+        let submitted = TestOrderEventStubs::submitted(&order, account_id);
+        order.apply(submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
+        order.apply(accepted).unwrap();
+
+        {
+            let cache = node.kernel().cache();
+            let mut cache = cache.borrow_mut();
+            cache
+                .add_order(order, None, Some(client_id), false)
+                .unwrap();
+            cache.build_index();
+        }
+
+        node.add_strategy(TestStrategy::new(StrategyConfig {
+            strategy_id: Some(strategy_id),
+            cancel_algo_orders_on_start: enabled,
+            ..Default::default()
+        }))
+        .unwrap();
+
+        run_until_started(&mut node, NodeRunMode::Owned).await;
+
+        let order = node
+            .kernel()
+            .cache()
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+        assert_eq!(
+            state.cancel_orders_received.load(Ordering::Relaxed),
+            expected_cancels
+        );
+        assert_eq!(
+            state.cancel_orders_while_connected.load(Ordering::Relaxed),
+            expected_cancels > 0
+        );
+        assert_eq!(order.status(), expected_status);
+        node.dispose();
+    }
+
+    #[rstest]
+    #[case::order_by_client_id(false, true, false)]
+    #[case::order_by_venue_id(false, false, false)]
+    #[case::fill_by_client_id(true, true, false)]
+    #[case::fill_by_venue_id(true, false, false)]
+    #[case::order_claimed_during_raw_publish(false, true, true)]
+    #[tokio::test]
+    async fn test_startup_mass_status_rejects_conflicting_cached_order_origin(
+        #[case] fill_report: bool,
+        #[case] lookup_by_client_id: bool,
+        #[case] claim_during_raw_publish: bool,
+    ) {
+        let source_client_id = ClientId::from("SOURCE-CLIENT");
+        let other_client_id = ClientId::from("OTHER-CLIENT");
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let venue = Venue::from("SOURCE");
+        let client_order_id = ClientOrderId::from("O-CONFLICT");
+        let venue_order_id = VenueOrderId::from("V-CONFLICT");
+        let valid_client_order_id = ClientOrderId::from("O-MATCH");
+        let valid_venue_order_id = VenueOrderId::from("V-MATCH");
+        let state = StartupMassStatusClientState::default();
+
+        let reporting_venue_order_id = if lookup_by_client_id {
+            VenueOrderId::from("V-WITHOUT-INDEX")
+        } else {
+            venue_order_id
+        };
+
+        let reported_client_order_id = lookup_by_client_id.then_some(client_order_id);
+
+        let mut mass_status = ExecutionMassStatus::new(
+            source_client_id,
+            account_id,
+            venue,
+            UnixNanos::default(),
+            None,
+        );
+
+        mass_status.add_order_reports(vec![test_order_report(
+            account_id,
+            valid_client_order_id,
+            valid_venue_order_id,
+            OrderStatus::Canceled,
+        )]);
+
+        if fill_report {
+            let mut fill = reconciliation_fill_report(
+                client_order_id,
+                reporting_venue_order_id,
+                TradeId::from("T-CONFLICT"),
+                Price::from("100.0"),
+                Money::zero(Currency::USDT()),
+                UnixNanos::from(2_000_000),
+            );
+            fill.client_order_id = reported_client_order_id;
+            mass_status.add_fill_reports(vec![fill]);
+        } else {
+            let mut report = test_order_report(
+                account_id,
+                client_order_id,
+                reporting_venue_order_id,
+                OrderStatus::Canceled,
+            );
+            report.client_order_id = reported_client_order_id;
+            mass_status.add_order_reports(vec![report]);
+        }
+
+        *state.mass_status.lock() = Some(mass_status);
+        let mut node = live_node_with_available_mass_status(
+            "StartupMassStatusConflictingOriginNode",
+            state.clone(),
+            source_client_id,
+            account_id,
+            venue,
+        );
+        add_accepted_test_order_with_origin(
+            &node,
+            client_order_id,
+            venue_order_id,
+            (!claim_during_raw_publish).then_some(other_client_id),
+        );
+        add_accepted_test_order(
+            &node,
+            valid_client_order_id,
+            valid_venue_order_id,
+            source_client_id,
+        );
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        node.add_strategy(StartupDeliveryStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            external_order_instrument_ids: Vec::new(),
+            trace: trace.clone(),
+        })
+        .unwrap();
+
+        let raw_pattern: msgbus::MStr<msgbus::Pattern> =
+            MessagingSwitchboard::reconciliation_raw_order_status_report_topic().into();
+
+        let handler = claim_during_raw_publish.then(|| {
+            let cache = node.kernel().cache();
+
+            let handler = ShareableMessageHandler::from_typed(move |report: &OrderStatusReport| {
+                if report.client_order_id == Some(client_order_id) {
+                    cache
+                        .borrow_mut()
+                        .claim_order_clients(&[(client_order_id, other_client_id)])
+                        .unwrap();
+                }
+            });
+
+            msgbus::subscribe_any(raw_pattern, handler.clone(), None);
+            handler
+        });
+
+        let result = node.start().await;
+
+        if let Some(handler) = handler {
+            msgbus::unsubscribe_any(raw_pattern, &handler);
+        }
+
+        let error = result.expect_err("conflicting cached order origin should abort startup");
+        assert_eq!(
+            error.to_string(),
+            "Found 1 cached order(s) with an execution client origin conflicting with \
+             mass status client SOURCE-CLIENT (O-CONFLICT -> OTHER-CLIENT)",
+        );
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert!(trace.borrow().is_empty());
+        assert!(state.registered_external_orders.lock().is_empty());
+
+        {
+            let cache = node.kernel().cache();
+            let cache = cache.borrow();
+            for (id, owner) in [
+                (client_order_id, other_client_id),
+                (valid_client_order_id, source_client_id),
+            ] {
+                let order = cache.order(&id).unwrap();
+                assert_eq!(order.status(), OrderStatus::Accepted);
+                assert_eq!(order.filled_qty(), Quantity::from("0.0"));
+                assert_eq!(order.events().len(), 3);
+                assert_eq!(cache.client_id(&id).copied(), Some(owner));
+            }
+        }
+
         node.dispose();
     }
 
@@ -4564,6 +4764,7 @@ pub(crate) mod serial_tests {
         .unwrap();
 
         let handle = node.handle();
+
         let result = match mode {
             Some(mode) => node.run_with_mode(mode).await,
             None => node.start().await,
@@ -7407,6 +7608,7 @@ pub(crate) mod serial_tests {
         let mut order_reports = Vec::with_capacity(ORDER_COUNT);
         let mut fill_reports = Vec::with_capacity(ORDER_COUNT);
         let mut order_ids = Vec::with_capacity(ORDER_COUNT);
+
         for index in 0..ORDER_COUNT {
             let client_order_id = ClientOrderId::from(format!("O-STRESS-{index:02}").as_str());
             let venue_order_id = VenueOrderId::from(format!("V-STRESS-{index:02}").as_str());

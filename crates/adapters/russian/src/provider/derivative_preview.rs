@@ -820,6 +820,7 @@ impl<'a> DerivativeBatch<'a> {
     }
 }
 
+#[cfg(feature = "python")]
 impl TBankInstrumentUniverse {
     pub(crate) fn derivative_funding(&self, id: InstrumentId) -> anyhow::Result<OrderFunding> {
         self.manifest(&id)?.family.derivative_funding()

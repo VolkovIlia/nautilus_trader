@@ -38,7 +38,9 @@ use nautilus_model::{
         close::InstrumentClose,
         custom::CustomDataTrait,
         greeks::OptionGreekValues,
-        option_chain::{OptionChainSlice, OptionGreeks, StrikeRange},
+        option_chain::{
+            OptionChainLegSource, OptionChainReference, OptionChainSlice, OptionGreeks, StrikeRange,
+        },
         stubs::*,
     },
     enums::{
@@ -75,11 +77,11 @@ use {
 #[cfg(feature = "defi")]
 use super::storage::Payload;
 use super::{
-    Actor, DataActor, DataActorCore, DataActorNative, data_actor::DataActorConfig,
-    indicators::ActorIndicator,
+    Actor, DataActor, DataActorCore, DataActorNative, binding::subscribe_quotes_native,
+    data_actor::DataActorConfig, indicators::ActorIndicator,
 };
 use crate::{
-    actor::registry::{deregister_actor, get_actor, get_actor_unchecked, register_actor},
+    actor::registry::{ActorRef, deregister_actor, get_actor, get_actor_unchecked, register_actor},
     cache::Cache,
     clock::{Clock, VirtualClock},
     component::{Component, ComponentAccessError},
@@ -2010,6 +2012,8 @@ fn test_subscription_facade_sends_exact_command_matrix(
             strike_range.clone(),
             snapshot_interval_ms,
             Some(client_id),
+            OptionChainLegSource::QuotesAndTrades,
+            Some(OptionChainReference::Bar { bar_type }),
             Some(params.clone()),
         )
         .unwrap();
@@ -2265,6 +2269,11 @@ fn test_subscription_facade_sends_exact_command_matrix(
             chain.snapshot_interval_ms,
         ),
         (series_id, &strike_range, snapshot_interval_ms)
+    );
+    assert_eq!(chain.leg_source, OptionChainLegSource::QuotesAndTrades);
+    assert_eq!(
+        chain.atm_reference,
+        Some(OptionChainReference::Bar { bar_type })
     );
 
     assert_eq!(
@@ -2773,18 +2782,17 @@ fn test_invalid_identifier_list_has_no_subscription_effects(
 
     let panic = result.unwrap_err();
     let message = panic.downcast_ref::<String>().unwrap();
+    let prefix = match (quotes, subscribe) {
+        (true, true) => "invalid quote subscription identifier list or parameters",
+        (true, false) => "invalid quote subscription identifier list",
+        (false, _) => "invalid trade subscription identifier list",
+    };
     assert_eq!(
         message.lines().next().unwrap(),
         if mixed_venues {
-            format!(
-                "invalid {} subscription identifier list: multiple instrument venues require an explicit client ID",
-                if quotes { "quote" } else { "trade" }
-            )
+            format!("{prefix}: multiple instrument venues require an explicit client ID")
         } else {
-            format!(
-                "invalid {} subscription identifier list: instrument IDs cannot be empty",
-                if quotes { "quote" } else { "trade" }
-            )
+            format!("{prefix}: instrument IDs cannot be empty")
         }
     );
     assert_eq!(
@@ -2867,6 +2875,8 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
             },
             Some(1_009),
             Some(chain_client_id),
+            OptionChainLegSource::Quotes,
+            None,
             Some(chain_params),
         )
         .unwrap();
@@ -3379,6 +3389,8 @@ fn test_option_chain_duplicate_subscription_keeps_first_identity(
             first_range.clone(),
             Some(1_000),
             Some(first_client_id),
+            OptionChainLegSource::Quotes,
+            None,
             None,
         )
         .unwrap();
@@ -3388,6 +3400,8 @@ fn test_option_chain_duplicate_subscription_keeps_first_identity(
             second_range,
             Some(2_000),
             Some(second_client_id),
+            OptionChainLegSource::Quotes,
+            None,
             None,
         )
         .unwrap();
@@ -3498,6 +3512,7 @@ fn test_local_custom_subscription_upgrades_to_client_backed(
 
 #[rstest]
 fn test_unsubscribe_custom_data(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -3505,15 +3520,16 @@ fn test_unsubscribe_custom_data(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let data_type = DataType::new(TestActorCustomData::type_name_static(), None, None);
     actor.subscribe_data(data_type.clone(), None, None);
 
     let topic = get_custom_topic(&data_type);
-    let data = make_test_custom_data("CustomData-01");
-    msgbus::publish_any(topic, &data);
-    let data = make_test_custom_data("CustomData-02");
-    msgbus::publish_any(topic, &data);
+    let first = make_test_custom_data("CustomData-01");
+    msgbus::publish_any(topic, &first);
+    let second = make_test_custom_data("CustomData-02");
+    msgbus::publish_any(topic, &second);
 
     actor.unsubscribe_data(data_type, None, None);
 
@@ -3523,8 +3539,8 @@ fn test_unsubscribe_custom_data(
     let data = make_test_custom_data("CustomData-04");
     msgbus::publish_any(topic, &data);
 
-    // Actor should not receive new data
-    assert_eq!(actor.received_data.len(), 2);
+    let actor = drain_stream_callbacks(actor, queued, true);
+    assert_eq!(actor.received_custom_data, [first, second]);
 }
 
 #[rstest]
@@ -3568,6 +3584,7 @@ fn test_subscribe_and_receive_book_deltas(
 
 #[rstest]
 fn test_subscribe_and_receive_book_depth(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -3576,6 +3593,7 @@ fn test_subscribe_and_receive_book_depth(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     actor.subscribe_book_depth(audusd_sim.id, BookType::L2_MBP, None, None, false, None);
 
@@ -3584,6 +3602,7 @@ fn test_subscribe_and_receive_book_depth(
     depth.instrument_id = audusd_sim.id;
     msgbus::publish_depth(topic, &depth);
 
+    let actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.core.depth_handler_count(), 1);
     assert!(actor.core.has_depth_handler(topic.as_str()));
     assert_eq!(actor.received_depths, vec![depth]);
@@ -3591,6 +3610,7 @@ fn test_subscribe_and_receive_book_depth(
 
 #[rstest]
 fn test_unsubscribe_book_depth_stops_delivery(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -3599,6 +3619,7 @@ fn test_unsubscribe_book_depth_stops_delivery(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     actor.subscribe_book_depth(audusd_sim.id, BookType::L2_MBP, None, None, false, None);
     actor.unsubscribe_book_depth(audusd_sim.id, None, None);
@@ -3608,6 +3629,7 @@ fn test_unsubscribe_book_depth_stops_delivery(
     depth.instrument_id = audusd_sim.id;
     msgbus::publish_depth(topic, &depth);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.core.depth_handler_count(), 0);
     assert!(!actor.core.has_depth_handler(topic.as_str()));
     assert!(actor.received_depths.is_empty());
@@ -3911,6 +3933,7 @@ fn test_betfair_runner_subscription_does_not_cross_leak(
 
 #[rstest]
 fn test_unsubscribe_book_deltas(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -3919,6 +3942,7 @@ fn test_unsubscribe_book_deltas(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     actor.subscribe_book_deltas(audusd_sim.id, BookType::L2_MBP, None, None, false, None);
 
@@ -3963,8 +3987,8 @@ fn test_unsubscribe_book_deltas(
     // Publish again
     msgbus::publish_deltas(topic, &deltas2);
 
-    // Should still only have one delta
-    assert_eq!(actor.received_deltas.len(), 1);
+    let actor = drain_stream_callbacks(actor, queued, true);
+    assert_eq!(actor.received_deltas, [delta]);
 }
 
 #[rstest]
@@ -4026,6 +4050,7 @@ fn test_unsubscribe_book_at_interval(
 
 #[rstest]
 fn test_unsubscribe_book_at_interval_keeps_other_intervals(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -4034,6 +4059,7 @@ fn test_unsubscribe_book_at_interval_keeps_other_intervals(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let book_type = BookType::L2_MBP;
     let fast_interval_ms = NonZeroUsize::new(500).unwrap();
@@ -4049,18 +4075,25 @@ fn test_unsubscribe_book_at_interval_keeps_other_intervals(
     msgbus::publish_book(fast_topic, &book);
     msgbus::publish_book(slow_topic, &book);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_books.len(), 2);
 
     actor.unsubscribe_book_at_interval(audusd_sim.id, fast_interval_ms, None, None);
 
     msgbus::publish_book(fast_topic, &book);
-    msgbus::publish_book(slow_topic, &book);
+    let actor = drain_stream_callbacks(actor, queued, false);
+    assert_eq!(actor.received_books.len(), 2);
 
+    msgbus::publish_book(slow_topic, &book);
+    let actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_books.len(), 3);
 }
 
 #[rstest]
+#[case::facade(false)]
+#[case::runtime(true)]
 fn test_subscribe_and_receive_quotes(
+    #[case] runtime: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -4070,18 +4103,53 @@ fn test_subscribe_and_receive_quotes(
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
 
-    actor.subscribe_quotes(audusd_sim.id, None, None);
+    if runtime {
+        let subscribe: fn(&mut DataActorCore, Vec<InstrumentId>, Option<ClientId>, Option<Params>) =
+            subscribe_quotes_native::<TestDataActor>;
+        subscribe(actor.core_mut(), vec![audusd_sim.id], None, None);
+    } else {
+        actor.subscribe_quotes(audusd_sim.id, None, None);
+    }
 
     let topic = get_quotes_topic(audusd_sim.id);
-    let quote = QuoteTick::default();
-    msgbus::publish_quote(topic, &quote);
-    msgbus::publish_quote(topic, &quote);
 
-    assert_eq!(actor.received_quotes.len(), 2);
+    let first = QuoteTick {
+        instrument_id: audusd_sim.id,
+        ts_init: UnixNanos::from(17),
+        ..QuoteTick::default()
+    };
+
+    let second = QuoteTick {
+        ts_init: UnixNanos::from(23),
+        ..first
+    };
+
+    msgbus::publish_quote(topic, &first);
+    msgbus::publish_quote(topic, &second);
+
+    assert_eq!(actor.received_quotes, [first, second]);
+}
+
+fn drain_stream_callbacks(
+    actor: ActorRef<TestDataActor>,
+    queued: bool,
+    expect_callbacks: bool,
+) -> ActorRef<TestDataActor> {
+    if !queued {
+        return actor;
+    }
+
+    let actor_id = actor.actor_id().inner();
+    drop(actor);
+    assert_eq!(super::dispatch::has_pending(), expect_callbacks);
+    assert_eq!(super::drain_callbacks(64), Ok(false));
+    assert_eq!(super::callback_failure(), None);
+    get_actor_unchecked(&actor_id)
 }
 
 #[rstest]
 fn test_unsubscribe_quotes(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -4093,6 +4161,7 @@ fn test_unsubscribe_quotes(
 
     actor.subscribe_quotes(audusd_sim.id, None, None);
 
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
     let topic = get_quotes_topic(audusd_sim.id);
     let quote = QuoteTick::default();
     msgbus::publish_quote(topic, &quote);
@@ -4100,12 +4169,19 @@ fn test_unsubscribe_quotes(
 
     actor.unsubscribe_quotes(audusd_sim.id, None, None);
 
-    // Publish more quotes
-    msgbus::publish_quote(topic, &quote);
-    msgbus::publish_quote(topic, &quote);
+    let late = QuoteTick {
+        ts_init: UnixNanos::from(17),
+        ..quote
+    };
 
-    // Actor should not receive new quotes
-    assert_eq!(actor.received_quotes.len(), 2);
+    msgbus::publish_quote(topic, &late);
+
+    if queued {
+        assert_eq!(actor.received_quotes, []);
+    }
+
+    let actor = drain_stream_callbacks(actor, queued, true);
+    assert_eq!(actor.received_quotes, [quote, quote]);
 }
 
 #[rstest]
@@ -4131,6 +4207,7 @@ fn test_subscribe_and_receive_trades(
 
 #[rstest]
 fn test_unsubscribe_trades(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -4142,6 +4219,7 @@ fn test_unsubscribe_trades(
 
     actor.subscribe_trades(audusd_sim.id, None, None);
 
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
     let topic = get_trades_topic(audusd_sim.id);
     let trade = TradeTick::default();
     msgbus::publish_trade(topic, &trade);
@@ -4149,12 +4227,19 @@ fn test_unsubscribe_trades(
 
     actor.unsubscribe_trades(audusd_sim.id, None, None);
 
-    // Publish more trades
-    msgbus::publish_trade(topic, &trade);
-    msgbus::publish_trade(topic, &trade);
+    let late = TradeTick {
+        ts_init: UnixNanos::from(17),
+        ..trade
+    };
 
-    // Actor should not receive new trades
-    assert_eq!(actor.received_trades.len(), 2);
+    msgbus::publish_trade(topic, &late);
+
+    if queued {
+        assert_eq!(actor.received_trades, []);
+    }
+
+    let actor = drain_stream_callbacks(actor, queued, true);
+    assert_eq!(actor.received_trades, [trade, trade]);
 }
 
 #[rstest]
@@ -4180,6 +4265,7 @@ fn test_subscribe_and_receive_bars(
 
 #[rstest]
 fn test_unsubscribe_bars(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -4188,6 +4274,7 @@ fn test_unsubscribe_bars(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let bar_type = BarType::from_str(&format!("{}-1-MINUTE-LAST-INTERNAL", audusd_sim.id)).unwrap();
     actor.subscribe_bars(bar_type, None, None);
@@ -4204,6 +4291,7 @@ fn test_unsubscribe_bars(
     msgbus::publish_bar(topic, &bar);
 
     // Should still only have one bar
+    let actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_bars.len(), 1);
 }
 
@@ -5228,7 +5316,15 @@ fn test_subscribe_and_receive_option_chain(
     };
 
     actor
-        .subscribe_option_chain(series_id, strike_range, None, None, None)
+        .subscribe_option_chain(
+            series_id,
+            strike_range,
+            None,
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap();
 
     let slice = OptionChainSlice {
@@ -5256,6 +5352,7 @@ fn test_subscribe_and_receive_option_chain(
 
 #[rstest]
 fn test_unsubscribe_instruments(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -5265,6 +5362,7 @@ fn test_unsubscribe_instruments(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let venue = Venue::test_default();
     actor.subscribe_instruments(venue, None, None);
@@ -5276,6 +5374,7 @@ fn test_unsubscribe_instruments(
     let topic2 = get_instrument_topic(inst2.id());
     msgbus::publish_instrument(topic2, &inst2);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_instruments.len(), 2);
 
     actor.unsubscribe_instruments(venue, None, None);
@@ -5285,11 +5384,13 @@ fn test_unsubscribe_instruments(
     let inst4 = InstrumentAny::CurrencyPair(gbpusd_sim);
     msgbus::publish_instrument(topic2, &inst4);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.received_instruments.len(), 2);
 }
 
 #[rstest]
 fn test_unsubscribe_instrument(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -5299,6 +5400,7 @@ fn test_unsubscribe_instrument(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
     actor.subscribe_instrument(audusd_sim.id, None, None);
 
     let topic = get_instrument_topic(audusd_sim.id);
@@ -5307,6 +5409,7 @@ fn test_unsubscribe_instrument(
     let inst4 = InstrumentAny::CurrencyPair(gbpusd_sim.clone());
     msgbus::publish_instrument(topic, &inst4);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_instruments.len(), 2);
 
     actor.unsubscribe_instrument(audusd_sim.id, None, None);
@@ -5316,11 +5419,13 @@ fn test_unsubscribe_instrument(
     let inst4 = InstrumentAny::CurrencyPair(gbpusd_sim);
     msgbus::publish_instrument(topic, &inst4);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.received_instruments.len(), 2);
 }
 
 #[rstest]
 fn test_unsubscribe_mark_prices(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -5329,6 +5434,7 @@ fn test_unsubscribe_mark_prices(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     actor.subscribe_mark_prices(audusd_sim.id, None, None);
 
@@ -5352,6 +5458,7 @@ fn test_unsubscribe_mark_prices(
 
     msgbus::publish_mark_price(topic, &mp2);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_mark_prices.len(), 2);
 
     actor.unsubscribe_mark_prices(audusd_sim.id, None, None);
@@ -5374,11 +5481,13 @@ fn test_unsubscribe_mark_prices(
 
     msgbus::publish_mark_price(topic, &mp4);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.received_mark_prices.len(), 2);
 }
 
 #[rstest]
 fn test_unsubscribe_index_prices(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -5387,6 +5496,7 @@ fn test_unsubscribe_index_prices(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     actor.subscribe_index_prices(audusd_sim.id, None, None);
 
@@ -5401,6 +5511,7 @@ fn test_unsubscribe_index_prices(
 
     msgbus::publish_index_price(topic, &ip1);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_index_prices.len(), 1);
 
     actor.unsubscribe_index_prices(audusd_sim.id, None, None);
@@ -5414,11 +5525,13 @@ fn test_unsubscribe_index_prices(
 
     msgbus::publish_index_price(topic, &ip2);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.received_index_prices.len(), 1);
 }
 
 #[rstest]
 fn test_unsubscribe_funding_rates(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -5427,6 +5540,7 @@ fn test_unsubscribe_funding_rates(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     actor.subscribe_funding_rates(audusd_sim.id, None, None);
 
@@ -5443,6 +5557,7 @@ fn test_unsubscribe_funding_rates(
 
     msgbus::publish_funding_rate(topic, &fr1);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_funding_rates.len(), 1);
 
     actor.unsubscribe_funding_rates(audusd_sim.id, None, None);
@@ -5458,11 +5573,13 @@ fn test_unsubscribe_funding_rates(
 
     msgbus::publish_funding_rate(topic, &fr2);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.received_funding_rates.len(), 1);
 }
 
 #[rstest]
 fn test_unsubscribe_instrument_status(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -5471,6 +5588,7 @@ fn test_unsubscribe_instrument_status(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let instrument_id = stub_instrument_status.instrument_id;
     actor.subscribe_instrument_status(instrument_id, None, None);
@@ -5478,6 +5596,7 @@ fn test_unsubscribe_instrument_status(
     let topic = get_instrument_status_topic(instrument_id);
     msgbus::publish_any(topic, &stub_instrument_status);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_status.len(), 1);
 
     actor.unsubscribe_instrument_status(instrument_id, None, None);
@@ -5485,11 +5604,13 @@ fn test_unsubscribe_instrument_status(
     let stub2 = stub_instrument_status;
     msgbus::publish_any(topic, &stub2);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.received_status.len(), 1);
 }
 
 #[rstest]
 fn test_unsubscribe_instrument_close(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -5498,6 +5619,7 @@ fn test_unsubscribe_instrument_close(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let instrument_id = stub_instrument_close.instrument_id;
     actor.subscribe_instrument_close(instrument_id, None, None);
@@ -5505,6 +5627,7 @@ fn test_unsubscribe_instrument_close(
     let topic = get_instrument_close_topic(instrument_id);
     msgbus::publish_any(topic, &stub_instrument_close);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_closes.len(), 1);
 
     actor.unsubscribe_instrument_close(instrument_id, None, None);
@@ -5512,11 +5635,13 @@ fn test_unsubscribe_instrument_close(
     let stub2 = stub_instrument_close;
     msgbus::publish_any(topic, &stub2);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.received_closes.len(), 1);
 }
 
 #[rstest]
 fn test_unsubscribe_option_greeks(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -5524,6 +5649,7 @@ fn test_unsubscribe_option_greeks(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let instrument_id = InstrumentId::from("AAPL-20250321-200C.OPRA");
     actor.subscribe_option_greeks(instrument_id, None, None);
@@ -5550,17 +5676,20 @@ fn test_unsubscribe_option_greeks(
     let topic = get_option_greeks_topic(instrument_id);
     msgbus::publish_option_greeks(topic, &greeks);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_greeks.len(), 1);
 
     actor.unsubscribe_option_greeks(instrument_id, None, None);
 
     msgbus::publish_option_greeks(topic, &greeks);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.received_greeks.len(), 1);
 }
 
 #[rstest]
 fn test_unsubscribe_option_chain(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -5568,6 +5697,7 @@ fn test_unsubscribe_option_chain(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
     let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
     msgbus::register_data_command_endpoint(
         MessagingSwitchboard::data_engine_queue_execute(),
@@ -5587,7 +5717,15 @@ fn test_unsubscribe_option_chain(
     };
 
     actor
-        .subscribe_option_chain(series_id, strike_range, None, None, None)
+        .subscribe_option_chain(
+            series_id,
+            strike_range,
+            None,
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap();
 
     let slice = OptionChainSlice {
@@ -5609,12 +5747,14 @@ fn test_unsubscribe_option_chain(
     let owner_id = command.owner_id();
     msgbus::publish_option_chain_owner(owner_id, &slice);
 
+    let mut actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_chain_slices.len(), 1);
 
     actor.unsubscribe_option_chain(series_id, None);
 
     msgbus::publish_option_chain_owner(owner_id, &slice);
 
+    let actor = drain_stream_callbacks(actor, queued, false);
     assert_eq!(actor.received_chain_slices.len(), 1);
 }
 
@@ -6093,6 +6233,7 @@ fn test_subscribe_and_receive_blocks(
 #[cfg(feature = "defi")]
 #[rstest]
 fn test_unsubscribe_blocks(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -6100,6 +6241,7 @@ fn test_unsubscribe_blocks(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let blockchain = Blockchain::Ethereum;
     actor.subscribe_blocks(blockchain, None, None);
@@ -6136,6 +6278,7 @@ fn test_unsubscribe_blocks(
     msgbus::publish_defi_block(topic, &block2);
 
     // Should still only have one block
+    let actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_blocks.len(), 1);
     assert_eq!(actor.received_blocks[0], block1);
 }
@@ -6143,6 +6286,7 @@ fn test_unsubscribe_blocks(
 #[cfg(feature = "defi")]
 #[rstest]
 fn test_subscribe_and_receive_pools(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -6150,6 +6294,7 @@ fn test_subscribe_and_receive_pools(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let chain = Arc::new(chains::ETHEREUM.clone());
 
@@ -6209,6 +6354,7 @@ fn test_subscribe_and_receive_pools(
     later_pool.creation_block = 2_000_000;
     msgbus::publish_defi_pool(topic, &later_pool);
 
+    let actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_pools.len(), 1);
     assert_eq!(actor.received_pools[0], pool);
 }
@@ -6276,6 +6422,7 @@ fn test_subscribe_and_receive_pool_swaps(
 #[cfg(feature = "defi")]
 #[rstest]
 fn test_unsubscribe_pool_swaps(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -6283,6 +6430,7 @@ fn test_unsubscribe_pool_swaps(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
 
     let chain = Arc::new(chains::ETHEREUM.clone());
 
@@ -6355,6 +6503,7 @@ fn test_unsubscribe_pool_swaps(
     msgbus::publish_defi_swap(topic, &swap2);
 
     // Should still only have one swap
+    let actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_pool_swaps.len(), 1);
     assert_eq!(actor.received_pool_swaps[0], swap1);
 }
@@ -6362,6 +6511,7 @@ fn test_unsubscribe_pool_swaps(
 #[cfg(feature = "defi")]
 #[rstest]
 fn test_subscribe_receive_and_unsubscribe_remaining_pool_events(
+    #[values(false, true)] queued: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -6369,6 +6519,7 @@ fn test_subscribe_receive_and_unsubscribe_remaining_pool_events(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let _delivery = queued.then(super::QueuedCallbackScope::enter);
     let (liquidity, collect, flash) = make_pool_event_set(197);
     let instrument_id = liquidity.instrument_id;
 
@@ -6392,6 +6543,7 @@ fn test_subscribe_receive_and_unsubscribe_remaining_pool_events(
     msgbus::publish_defi_collect(collect_topic, &later_collect);
     msgbus::publish_defi_flash(flash_topic, &later_flash);
 
+    let actor = drain_stream_callbacks(actor, queued, true);
     assert_eq!(actor.received_pool_liquidity_updates, vec![liquidity]);
     assert_eq!(actor.received_pool_fee_collects, vec![collect]);
     assert_eq!(actor.received_pool_flash_events, vec![flash]);
@@ -6882,7 +7034,15 @@ fn test_release_subscriptions_removes_every_handler_family_and_is_idempotent(
     actor.subscribe_funding_rates(instrument_id, None, None);
     actor.subscribe_option_greeks(instrument_id, None, None);
     actor
-        .subscribe_option_chain(series_id, strike_range, Some(250), None, None)
+        .subscribe_option_chain(
+            series_id,
+            strike_range,
+            Some(250),
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap();
 
     #[cfg(feature = "defi")]
@@ -9094,6 +9254,311 @@ fn test_actor_quote_lists_validate_cached_spread_routes(
 }
 
 #[rstest]
+#[case::update_interval_float(
+    "update_interval_seconds",
+    serde_json::json!(5e8),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::update_interval_string(
+    "update_interval_seconds",
+    serde_json::json!("500"),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::update_interval_negative(
+    "update_interval_seconds",
+    serde_json::json!(-1),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::update_interval_boolean(
+    "update_interval_seconds",
+    serde_json::json!(true),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::quote_build_delay_float(
+    "quote_build_delay",
+    serde_json::json!(5e8),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+)]
+#[case::quote_build_delay_string(
+    "quote_build_delay",
+    serde_json::json!("500"),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+)]
+#[case::quote_build_delay_negative(
+    "quote_build_delay",
+    serde_json::json!(-1),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+)]
+#[case::quote_build_delay_boolean(
+    "quote_build_delay",
+    serde_json::json!(true),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+)]
+#[case::disable_vega_float(
+    "disable_vega_pricing",
+    serde_json::json!(1.0),
+    "`disable_vega_pricing` parameter must be a boolean"
+)]
+#[case::disable_vega_string(
+    "disable_vega_pricing",
+    serde_json::json!("true"),
+    "`disable_vega_pricing` parameter must be a boolean"
+)]
+#[case::disable_vega_negative(
+    "disable_vega_pricing",
+    serde_json::json!(-1),
+    "`disable_vega_pricing` parameter must be a boolean"
+)]
+#[case::disable_vega_integer(
+    "disable_vega_pricing",
+    serde_json::json!(1),
+    "`disable_vega_pricing` parameter must be a boolean"
+)]
+#[case::vega_timeout_float(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!(5e8),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::vega_timeout_string(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!("500"),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::vega_timeout_negative(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!(-1),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::vega_timeout_boolean(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!(true),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::max_quote_age_float(
+    "max_quote_age_ns",
+    serde_json::json!(5e8),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+)]
+#[case::max_quote_age_string(
+    "max_quote_age_ns",
+    serde_json::json!("500"),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+)]
+#[case::max_quote_age_negative(
+    "max_quote_age_ns",
+    serde_json::json!(-1),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+)]
+#[case::max_quote_age_boolean(
+    "max_quote_age_ns",
+    serde_json::json!(true),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+)]
+#[case::aggregate_string(
+    "aggregate_spread_quotes",
+    serde_json::json!("true"),
+    "`aggregate_spread_quotes` parameter must be a boolean"
+)]
+#[case::aggregate_integer(
+    "aggregate_spread_quotes",
+    serde_json::json!(1),
+    "`aggregate_spread_quotes` parameter must be a boolean"
+)]
+#[case::update_interval_too_large(
+    "update_interval_seconds",
+    serde_json::json!(u64::MAX),
+    "`update_interval_seconds` parameter must not exceed i64::MAX nanoseconds"
+)]
+#[case::quote_build_delay_too_large(
+    "quote_build_delay",
+    serde_json::json!(u64::MAX),
+    "`quote_build_delay` parameter must not exceed i64::MAX nanoseconds"
+)]
+#[case::vega_timeout_too_large(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!(u64::MAX),
+    "`vega_pricing_timeout_seconds` parameter must not exceed i64::MAX nanoseconds"
+)]
+fn test_actor_rejects_invalid_spread_quote_param_before_retaining_subscription(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    #[case] key: &str,
+    #[case] value: serde_json::Value,
+    #[case] expected_error: &str,
+    #[values((false, false), (true, false), (true, true))] subscription: (bool, bool),
+) {
+    let (bars, continuous) = subscription;
+    let spread = futures_spread_es();
+    let spread_id = spread.id;
+    let bar_type = if continuous {
+        BarType::from("ES.GLBX-1-MINUTE-BID-INTERNAL")
+    } else {
+        BarType::from(format!("{spread_id}-1-MINUTE-BID-INTERNAL").as_str())
+    };
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::FuturesSpread(spread))
+        .unwrap();
+    let mut actor = DataActorCore::new(DataActorConfig::default());
+    actor.register(trader_id, clock, cache).unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let mut fields = serde_json::json!({
+        "aggregate_spread_quotes": true,
+        "max_quote_age_ns": 500,
+    });
+
+    if continuous {
+        fields["continuous_future_transitions"] = serde_json::json!([]);
+    }
+    let valid_params: Params = serde_json::from_value(fields.clone()).unwrap();
+    fields[key] = value;
+    let invalid_params: Params = serde_json::from_value(fields).unwrap();
+    let subscribe = |actor: &mut DataActorCore, params: Params| {
+        if bars {
+            actor.subscribe_bars(
+                TypedHandler::from(|_: &Bar| {}),
+                bar_type,
+                None,
+                Some(params),
+            )
+        } else {
+            actor.subscribe_quotes(
+                TypedHandler::from(|_: &QuoteTick| {}),
+                spread_id,
+                None,
+                Some(params),
+            )
+        }
+    };
+    let handler_count = || {
+        if bars {
+            msgbus::exact_subscriber_count_bars(get_bars_topic(bar_type.standard()))
+        } else {
+            msgbus::exact_subscriber_count_quotes(get_quotes_topic(spread_id))
+        }
+    };
+
+    let error = subscribe(&mut actor, invalid_params).unwrap_err();
+    let handlers_after_rejection = handler_count();
+    actor.unsubscribe_all();
+    let commands_after_rejection = saver.get_messages().len();
+    subscribe(&mut actor, valid_params.clone()).unwrap();
+
+    assert_eq!(error.to_string(), expected_error);
+    assert_eq!(handlers_after_rejection, 0);
+    assert_eq!(commands_after_rejection, 0);
+    assert_eq!(handler_count(), 1);
+    let commands = saver.get_messages();
+    match commands.as_slice() {
+        [DataCommand::Subscribe(SubscribeCommand::Bars(acquired))] if bars => {
+            assert_eq!(acquired.bar_types, [bar_type]);
+            assert_eq!(acquired.params, Some(valid_params));
+        }
+        [DataCommand::Subscribe(SubscribeCommand::Quotes(acquired))] if !bars => {
+            assert_eq!(acquired.instrument_ids, [spread_id]);
+            assert_eq!(acquired.params, Some(valid_params));
+        }
+        _ => panic!("expected one acquisition: {commands:?}"),
+    }
+}
+
+#[rstest]
+fn test_actor_external_client_does_not_check_spread_quote_params(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let spread = futures_spread_es();
+    let spread_id = spread.id;
+    let bar_type = BarType::from(format!("{spread_id}-1-MINUTE-BID-INTERNAL").as_str());
+    let client_id = ClientId::from("ROUTED");
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::FuturesSpread(spread))
+        .unwrap();
+    cache.borrow_mut().add_external_data_client(client_id);
+    let mut actor = DataActorCore::new(DataActorConfig::default());
+    actor.register(trader_id, clock, cache).unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let params: Params = serde_json::from_value(serde_json::json!({
+        "aggregate_spread_quotes": "true",
+        "update_interval_seconds": 1.0,
+    }))
+    .unwrap();
+
+    actor
+        .subscribe_quotes(
+            TypedHandler::from(|_: &QuoteTick| {}),
+            spread_id,
+            Some(client_id),
+            Some(params.clone()),
+        )
+        .unwrap();
+    actor
+        .subscribe_bars(
+            TypedHandler::from(|_: &Bar| {}),
+            bar_type,
+            Some(client_id),
+            Some(params.clone()),
+        )
+        .unwrap();
+
+    let commands = saver.get_messages();
+    let [
+        DataCommand::Subscribe(SubscribeCommand::Quotes(quotes)),
+        DataCommand::Subscribe(SubscribeCommand::Bars(bars)),
+    ] = commands.as_slice()
+    else {
+        panic!("expected quote and bar acquisitions: {commands:?}");
+    };
+    assert_eq!(quotes.params, Some(params.clone()));
+    assert_eq!(bars.params, Some(params));
+}
+
+#[rstest]
+#[should_panic(expected = "invalid quote subscription identifier list or parameters")]
+fn test_subscribe_quotes_panic_covers_parameters(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let params: Params =
+        serde_json::from_value(serde_json::json!({"aggregate_spread_quotes": "true"})).unwrap();
+
+    actor.subscribe_quotes(InstrumentId::from("ESM4.GLBX"), None, Some(params));
+}
+
+#[rstest]
+#[should_panic(expected = "invalid bar subscription type list or parameters")]
+fn test_subscribe_bars_panic_covers_parameters(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let params: Params =
+        serde_json::from_value(serde_json::json!({"aggregate_spread_quotes": "true"})).unwrap();
+
+    actor.subscribe_bars(
+        BarType::from("ESM4.GLBX-1-MINUTE-BID-INTERNAL"),
+        None,
+        Some(params),
+    );
+}
+
+#[rstest]
 fn test_request_envelopes_preserve_handler_and_allow_completion_chaining(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
@@ -9562,6 +10027,8 @@ fn test_option_chain_zero_interval_has_no_side_effects(
                 },
                 Some(750),
                 Some(client_id),
+                OptionChainLegSource::Quotes,
+                None,
                 Some(params.clone()),
             )
             .unwrap();
@@ -9570,7 +10037,15 @@ fn test_option_chain_zero_interval_has_no_side_effects(
     }
 
     let error = actor
-        .subscribe_option_chain(series_id, StrikeRange::Fixed(vec![]), Some(0), None, None)
+        .subscribe_option_chain(
+            series_id,
+            StrikeRange::Fixed(vec![]),
+            Some(0),
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -9599,4 +10074,1253 @@ fn test_option_chain_zero_interval_has_no_side_effects(
         assert_eq!(command.params, Some(params));
         assert_eq!(get_message_bus().borrow().option_chain_owners.len(), 0);
     }
+}
+
+const WARMUP_MINUTE_NS: u64 = 60_000_000_000;
+
+/// A callback a warming actor receives, with the minute of each bar's `ts_event`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Warmup {
+    Indicator(u64),
+    Live(u64),
+    History(Vec<u64>),
+    Response(bool, Option<String>),
+    Running(bool),
+    OnBarEnd(u64),
+}
+
+type WarmupLog = Rc<RefCell<Vec<Warmup>>>;
+
+fn warmup_minute(ts: UnixNanos) -> u64 {
+    ts.as_u64() / WARMUP_MINUTE_NS
+}
+
+#[derive(Debug)]
+struct BarWarmupActor {
+    core: DataActorCore,
+    log: WarmupLog,
+    unsubscribe_on_response: Option<BarType>,
+    respond_on_completion: Option<UUID4>,
+    publish_on_history: Option<(BarType, u64)>,
+    // Publishes the second minute's bar of the same bar type from `on_bar` for the first minute
+    republish: Option<(u64, u64)>,
+    // Records `is_running` after each response
+    record_running: bool,
+    // Requests a group of this request from `on_bar`, then records the end of `on_bar`
+    group_on_bar: Option<UUID4>,
+    // Unsubscribes this bar type from `on_bar`, before any group it requests
+    unsubscribe_on_bar: Option<BarType>,
+    // Releases subscriptions from `on_bar`, then completes a new warmup that held this minute's bar
+    rewarm_on_bar: Option<u64>,
+}
+
+nautilus_actor!(BarWarmupActor);
+
+impl DataActor for BarWarmupActor {
+    fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        self.log
+            .borrow_mut()
+            .push(Warmup::Live(warmup_minute(bar.ts_event)));
+
+        if let Some((after, minute)) = self.republish
+            && warmup_minute(bar.ts_event) == after
+        {
+            publish_warmup_bar(bar.bar_type, minute);
+        }
+
+        if let Some(bar_type) = self.unsubscribe_on_bar.take() {
+            self.unsubscribe_bars(bar_type, None, None);
+        }
+
+        if let Some(request_id) = self.group_on_bar.take() {
+            self.request_group(vec![request_id], None)?;
+            self.log
+                .borrow_mut()
+                .push(Warmup::OnBarEnd(warmup_minute(bar.ts_event)));
+        }
+
+        if let Some(minute) = self.rewarm_on_bar.take() {
+            self.release_subscriptions();
+            self.subscribe_bars(bar.bar_type, None, None);
+            let params = update_subscriptions_params(true);
+            let request_id =
+                self.request_bars(bar.bar_type, None, None, None, None, Some(params))?;
+            publish_warmup_bar(bar.bar_type, minute);
+            let envelope = DataResponseEnvelope::terminal(request_id, None);
+            self.handle_response(&envelope);
+        }
+        Ok(())
+    }
+
+    fn on_historical_bars(&mut self, bars: &[Bar]) -> anyhow::Result<()> {
+        let minutes = bars.iter().map(|bar| warmup_minute(bar.ts_event)).collect();
+        self.log.borrow_mut().push(Warmup::History(minutes));
+
+        if let Some((bar_type, minute)) = self.publish_on_history.take() {
+            publish_warmup_bar(bar_type, minute);
+            publish_warmup_bar(bar_type, minute + 1);
+        }
+        Ok(())
+    }
+
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        self.log.borrow_mut().push(Warmup::Response(
+            response.completed(),
+            response.failure_reason().map(str::to_owned),
+        ));
+
+        if self.record_running {
+            self.log
+                .borrow_mut()
+                .push(Warmup::Running(self.is_running()));
+        }
+
+        let unsubscribe = self.unsubscribe_on_response.take();
+        if let Some(request_id) = self.respond_on_completion.take() {
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+        }
+
+        if let Some(bar_type) = unsubscribe {
+            self.unsubscribe_bars(bar_type, None, None);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct BarWarmupIndicator {
+    log: WarmupLog,
+}
+
+impl ActorIndicator for BarWarmupIndicator {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn initialized(&self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn handle_quote(&self, _quote: &QuoteTick) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn handle_trade(&self, _trade: &TradeTick) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn handle_bar(&self, bar: &Bar) -> anyhow::Result<()> {
+        self.log
+            .borrow_mut()
+            .push(Warmup::Indicator(warmup_minute(bar.ts_event)));
+        Ok(())
+    }
+}
+
+// Fails the first update with the bar of `minute`, and logs nothing
+#[derive(Debug)]
+struct FailOnceIndicator {
+    minute: u64,
+    failed: Cell<bool>,
+}
+
+impl ActorIndicator for FailOnceIndicator {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn initialized(&self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn handle_quote(&self, _quote: &QuoteTick) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn handle_trade(&self, _trade: &TradeTick) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn handle_bar(&self, bar: &Bar) -> anyhow::Result<()> {
+        if warmup_minute(bar.ts_event) == self.minute && !self.failed.replace(true) {
+            anyhow::bail!("indicator failed");
+        }
+        Ok(())
+    }
+}
+
+fn warmup_time_bar_type() -> BarType {
+    BarType::from_str("AUD/USD.SIM-1-MINUTE-LAST-INTERNAL").unwrap()
+}
+
+fn warmup_other_bar_type() -> BarType {
+    BarType::from_str("GBP/USD.SIM-1-MINUTE-LAST-INTERNAL").unwrap()
+}
+
+fn warmup_composite_bar_type() -> BarType {
+    BarType::from_str("AUD/USD.SIM-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL").unwrap()
+}
+
+fn warmup_tick_bar_type() -> BarType {
+    BarType::from_str("AUD/USD.SIM-100-TICK-LAST-INTERNAL").unwrap()
+}
+
+// A live bar is stamped after its close, so `ts_init` trails `ts_event`
+fn warmup_bar(bar_type: BarType, minute: u64) -> Bar {
+    Bar {
+        bar_type,
+        ts_event: UnixNanos::from(minute * WARMUP_MINUTE_NS),
+        ts_init: UnixNanos::from(minute * WARMUP_MINUTE_NS + 1_000),
+        ..Bar::default()
+    }
+}
+
+fn warmup_bars_response(request_id: UUID4, bar_type: BarType, minutes: &[u64]) -> DataResponse {
+    let bars: Vec<_> = minutes
+        .iter()
+        .map(|minute| warmup_bar(bar_type, *minute))
+        .collect();
+    DataResponse::Bars(BarsResponse::new(
+        request_id,
+        ClientId::new("HISTORY"),
+        bar_type,
+        bars,
+        None,
+        None,
+        UnixNanos::default(),
+        None,
+    ))
+}
+
+fn update_subscriptions_params(update_subscriptions: bool) -> Params {
+    let entry = (
+        "update_subscriptions".to_string(),
+        serde_json::json!(update_subscriptions),
+    );
+    Params::new([entry].into())
+}
+
+/// Registers and starts an actor whose registered indicator and handlers write to one log.
+fn start_bar_warmup_actor(bar_types: &[BarType]) -> (Ustr, WarmupLog) {
+    set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    *get_message_bus().borrow_mut() = MessageBus::default();
+    let log = WarmupLog::default();
+
+    let mut actor = BarWarmupActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        log: log.clone(),
+        unsubscribe_on_response: None,
+        respond_on_completion: None,
+        publish_on_history: None,
+        republish: None,
+        record_running: false,
+        group_on_bar: None,
+        unsubscribe_on_bar: None,
+        rewarm_on_bar: None,
+    };
+    actor.register(trader_id(), clock(), cache()).unwrap();
+    let indicator = Rc::new(BarWarmupIndicator { log: log.clone() });
+
+    for bar_type in bar_types {
+        actor
+            .core_mut()
+            .register_indicator_for_bars(bar_type.standard(), indicator.clone());
+        actor.subscribe_bars(*bar_type, None, None);
+    }
+
+    actor.start().unwrap();
+    let actor_id = actor.actor_id().inner();
+    register_actor(actor);
+    (actor_id, log)
+}
+
+fn request_warmup_bars(actor_id: &Ustr, bar_type: BarType, update_subscriptions: bool) -> UUID4 {
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(actor_id);
+    let params = update_subscriptions_params(update_subscriptions);
+    actor
+        .request_bars(bar_type, None, None, None, None, Some(params))
+        .unwrap()
+}
+
+fn publish_warmup_bar(bar_type: BarType, minute: u64) {
+    msgbus::publish_bar(get_bars_topic(bar_type), &warmup_bar(bar_type, minute));
+}
+
+fn history(minutes: &[u64]) -> Vec<Warmup> {
+    let mut expected: Vec<_> = minutes.iter().map(|m| Warmup::Indicator(*m)).collect();
+    expected.push(Warmup::History(minutes.to_vec()));
+    expected
+}
+
+fn live(minute: u64) -> Vec<Warmup> {
+    vec![Warmup::Indicator(minute), Warmup::Live(minute)]
+}
+
+fn completed(failure: Option<&str>) -> Vec<Warmup> {
+    vec![Warmup::Response(true, failure.map(str::to_owned))]
+}
+
+#[rstest]
+#[case::live_bar_waits_for_history(
+    true,
+    warmup_time_bar_type(),
+    warmup_time_bar_type(),
+    &[1, 2, 3],
+    &[4],
+    [history(&[1, 2, 3]), completed(None), live(4)].concat()
+)]
+#[case::live_copy_of_history_is_read_once(
+    true,
+    warmup_time_bar_type(),
+    warmup_time_bar_type(),
+    &[1, 2, 3],
+    &[3],
+    [history(&[1, 2, 3]), completed(None)].concat()
+)]
+#[case::second_live_copy_of_one_history_bar_is_delivered(
+    true,
+    warmup_time_bar_type(),
+    warmup_time_bar_type(),
+    &[1, 2, 3],
+    &[3, 3],
+    [history(&[1, 2, 3]), completed(None), live(3)].concat()
+)]
+#[case::each_history_copy_absorbs_one_live_copy(
+    true,
+    warmup_time_bar_type(),
+    warmup_time_bar_type(),
+    &[1, 2, 3, 3],
+    &[3, 3],
+    [history(&[1, 2, 3, 3]), completed(None)].concat()
+)]
+#[case::request_without_parameter_delivers_live_bars_on_arrival(
+    false,
+    warmup_time_bar_type(),
+    warmup_time_bar_type(),
+    &[1, 2, 3],
+    &[4],
+    [live(4), history(&[1, 2, 3]), completed(None)].concat()
+)]
+#[case::bar_type_not_requested_passes(
+    true,
+    warmup_time_bar_type(),
+    warmup_other_bar_type(),
+    &[1, 2, 3],
+    &[4],
+    [live(4), history(&[1, 2, 3]), completed(None)].concat()
+)]
+#[case::non_time_bar_type_passes(
+    true,
+    warmup_tick_bar_type(),
+    warmup_tick_bar_type(),
+    &[1, 2, 3],
+    &[4],
+    [live(4), history(&[1, 2, 3]), completed(None)].concat()
+)]
+fn test_update_subscriptions_bar_request_orders_live_bars_after_history(
+    #[case] update_subscriptions: bool,
+    #[case] requested: BarType,
+    #[case] live_bar_type: BarType,
+    #[case] history_minutes: &[u64],
+    #[case] live_minutes: &[u64],
+    #[case] expected: Vec<Warmup>,
+) {
+    let (actor_id, log) = start_bar_warmup_actor(&[requested, live_bar_type]);
+    let request_id = request_warmup_bars(&actor_id, requested, update_subscriptions);
+
+    for minute in live_minutes {
+        publish_warmup_bar(live_bar_type, *minute);
+    }
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, requested, history_minutes),
+    );
+
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+#[case::with_history(
+    true,
+    [history(&[1, 2, 3]), completed(Some("venue unavailable")), live(4)].concat()
+)]
+#[case::without_history(
+    false,
+    [completed(Some("venue unavailable")), live(4)].concat()
+)]
+fn test_update_subscriptions_bar_request_failure_runs_before_held_bars(
+    #[case] with_history: bool,
+    #[case] expected: Vec<Warmup>,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let reason = "venue unavailable".to_string();
+    let envelope = if with_history {
+        let response = warmup_bars_response(request_id, bar_type, &[1, 2, 3]);
+        DataResponseEnvelope::new(response, true, None).with_failure(reason)
+    } else {
+        DataResponseEnvelope::terminal(request_id, Some(reason))
+    };
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&envelope);
+
+    assert_eq!(*log.borrow(), expected);
+}
+
+// The documented hold limit for one bar type
+const WARMUP_HOLD_LIMIT: u64 = 10_000;
+
+fn fill_warmup_hold(bar_type: BarType) {
+    for minute in 1..=WARMUP_HOLD_LIMIT {
+        publish_warmup_bar(bar_type, minute);
+    }
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_hold_limit_fails_request_before_releasing(
+    #[values(false, true)] queued: bool,
+    #[values(1, 2)] requests: usize,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_ids: Vec<_> = (0..requests)
+        .map(|_| request_warmup_bars(&actor_id, bar_type, true))
+        .collect();
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    for minute in 1..WARMUP_HOLD_LIMIT {
+        publish_warmup_bar(bar_type, minute);
+    }
+    let before_limit = log.borrow().len();
+    publish_warmup_bar(bar_type, WARMUP_HOLD_LIMIT);
+    publish_warmup_bar(bar_type, WARMUP_HOLD_LIMIT + 1);
+    assert_eq!(
+        super::drain_callbacks(4 * WARMUP_HOLD_LIMIT as usize),
+        Ok(false)
+    );
+    drop(queued_delivery);
+    publish_warmup_bar(bar_type, WARMUP_HOLD_LIMIT + 2);
+
+    let log = log.borrow();
+    assert_eq!(before_limit, 0);
+    assert!(
+        log[..requests]
+            .iter()
+            .all(|entry| matches!(entry, Warmup::Response(true, Some(_))))
+    );
+    // Under queued delivery the bar after the limit arrives while the failure waits to run
+    let dropped = queued.then_some(WARMUP_HOLD_LIMIT + 1);
+    let delivered: Vec<_> = (1..=WARMUP_HOLD_LIMIT + 2)
+        .filter(|minute| Some(*minute) != dropped)
+        .flat_map(live)
+        .collect();
+    assert_eq!(log[requests..], delivered);
+    let actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    assert!(
+        request_ids
+            .iter()
+            .all(|request_id| !actor.core.is_pending_request(request_id))
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_request_joining_full_hold_fails() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    fill_warmup_hold(bar_type);
+    let late = request_warmup_bars(&actor_id, bar_type, true);
+    assert_eq!(
+        super::drain_callbacks(4 * WARMUP_HOLD_LIMIT as usize),
+        Ok(false)
+    );
+    drop(queued_delivery);
+    publish_warmup_bar(bar_type, WARMUP_HOLD_LIMIT + 1);
+
+    let log = log.borrow();
+    assert!(
+        log[..2]
+            .iter()
+            .all(|entry| matches!(entry, Warmup::Response(true, Some(_))))
+    );
+    let delivered: Vec<_> = (1..=WARMUP_HOLD_LIMIT + 1).flat_map(live).collect();
+    assert_eq!(log[2..], delivered);
+    let actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    assert!(!actor.core.is_pending_request(&late));
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_history_after_hold_limit_is_ignored() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    fill_warmup_hold(bar_type);
+    let after_limit = log.borrow().clone();
+
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[0]),
+    );
+
+    assert_eq!(log.borrow()[after_limit.len()..], []);
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_request_holds_across_partial_responses() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let partial = |minutes: &[u64]| {
+        let response = warmup_bars_response(request_id, bar_type, minutes);
+        DataResponseEnvelope::new(response, false, None)
+    };
+
+    msgbus::send_response_envelope(&partial(&[1]));
+    publish_warmup_bar(bar_type, 1);
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&partial(&[2]));
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+
+    let in_progress = vec![Warmup::Response(false, None)];
+    let expected = [
+        history(&[1]),
+        in_progress.clone(),
+        history(&[2]),
+        in_progress,
+        completed(None),
+        live(4),
+    ]
+    .concat();
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+#[case::reset("reset", live(5))]
+#[case::fault("fault", vec![])]
+fn test_update_subscriptions_bar_release_subscriptions_drops_held_bars(
+    #[case] operation: &str,
+    #[case] expected: Vec<Warmup>,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+
+    publish_warmup_bar(bar_type, 4);
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+
+    match operation {
+        "reset" => {
+            actor.stop().unwrap();
+            actor.reset().unwrap();
+            actor.start().unwrap();
+            actor.subscribe_bars(bar_type, None, None);
+        }
+        "fault" => actor.fault().unwrap(),
+        _ => unreachable!(),
+    }
+    drop(actor);
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1]),
+    );
+    publish_warmup_bar(bar_type, 5);
+
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_unsubscribe_drops_held_bars(
+    #[values(false, true)] from_response_hook: bool,
+    #[values(warmup_time_bar_type(), warmup_composite_bar_type())] subscribed: BarType,
+) {
+    let bar_type = subscribed.standard();
+    let (actor_id, log) = start_bar_warmup_actor(&[subscribed]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+
+    publish_warmup_bar(bar_type, 4);
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    if from_response_hook {
+        actor.unsubscribe_on_response = Some(subscribed);
+    } else {
+        actor.unsubscribe_bars(subscribed, None, None);
+    }
+    drop(actor);
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1]),
+    );
+
+    assert_eq!(*log.borrow(), [history(&[1]), completed(None)].concat());
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_requests_for_one_bar_type_share_a_hold() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let first = request_warmup_bars(&actor_id, bar_type, true);
+    let second = request_warmup_bars(&actor_id, bar_type, true);
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response(&first, &warmup_bars_response(first, bar_type, &[1]));
+    let after_first = log.borrow().clone();
+    msgbus::send_response(&second, &warmup_bars_response(second, bar_type, &[2]));
+
+    assert_eq!(after_first, [history(&[1]), completed(None)].concat());
+    assert_eq!(
+        *log.borrow(),
+        [
+            history(&[1]),
+            completed(None),
+            history(&[2]),
+            completed(None),
+            live(4)
+        ]
+        .concat()
+    );
+}
+
+#[rstest]
+#[case::synchronous(false, false)]
+#[case::queued(true, false)]
+#[case::queued_response_before_transition(true, true)]
+fn test_update_subscriptions_bar_lifecycle_transition_skips_hook_for_held_bars(
+    #[case] queued: bool,
+    #[case] response_first: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+    let respond = || {
+        msgbus::send_response(
+            &request_id,
+            &warmup_bars_response(request_id, bar_type, &[1]),
+        );
+    };
+
+    publish_warmup_bar(bar_type, 4);
+
+    if response_first {
+        respond();
+    }
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    actor.stop().unwrap();
+    actor.resume().unwrap();
+    drop(actor);
+    publish_warmup_bar(bar_type, 5);
+
+    if !response_first {
+        respond();
+    }
+    assert_eq!(super::drain_callbacks(64), Ok(false));
+    drop(queued_delivery);
+
+    let expected = [
+        history(&[1]),
+        completed(None),
+        vec![Warmup::Indicator(4)],
+        live(5),
+    ]
+    .concat();
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_group_notifies_after_held_bars(
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let child = request_warmup_bars(&actor_id, bar_type, true);
+    get_actor_unchecked::<BarWarmupActor>(&actor_id)
+        .request_group(vec![child], None)
+        .unwrap();
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+    let drained = queued.then(|| super::drain_callbacks(64));
+    drop(queued_delivery);
+
+    assert!(drained.is_none_or(|drained| drained == Ok(false)));
+    assert_eq!(
+        *log.borrow(),
+        [completed(None), live(4), completed(None)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_group_from_last_replayed_bar_notifies_after_it(
+    #[values(false, true)] queued: bool,
+    #[values(false, true)] unsubscribes: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let child = request_warmup_bars(&actor_id, bar_type, true);
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    actor.request_group(vec![child], None).unwrap();
+    actor.group_on_bar = Some(child);
+    actor.unsubscribe_on_bar = unsubscribes.then_some(bar_type);
+    drop(actor);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+    let drained = queued.then(|| super::drain_callbacks(64));
+    drop(queued_delivery);
+
+    assert!(drained.is_none_or(|drained| drained == Ok(false)));
+    assert_eq!(
+        *log.borrow(),
+        [
+            completed(None),
+            live(4),
+            vec![Warmup::OnBarEnd(4)],
+            completed(None),
+            completed(None),
+        ]
+        .concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_unsubscribe_from_replayed_bar_keeps_later_replay() {
+    let bar_type = warmup_time_bar_type();
+    let other_bar_type = warmup_other_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type, other_bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let other = request_warmup_bars(&actor_id, other_bar_type, true);
+    get_actor_unchecked::<BarWarmupActor>(&actor_id).unsubscribe_on_bar = Some(bar_type);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    publish_warmup_bar(bar_type, 5);
+    publish_warmup_bar(other_bar_type, 6);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(other, None));
+    let drained = super::drain_callbacks(64);
+    drop(queued_delivery);
+
+    assert_eq!(drained, Ok(false));
+    assert_eq!(
+        *log.borrow(),
+        [completed(None), completed(None), live(4), live(6)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_new_warmup_from_replayed_bar_keeps_its_bars() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    get_actor_unchecked::<BarWarmupActor>(&actor_id).rewarm_on_bar = Some(5);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+    let drained = super::drain_callbacks(64);
+    drop(queued_delivery);
+
+    assert_eq!(drained, Ok(false));
+    assert_eq!(
+        *log.borrow(),
+        [completed(None), live(4), completed(None), live(5)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_group_after_restart_sees_running_actor(
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let child = request_warmup_bars(&actor_id, bar_type, true);
+    publish_warmup_bar(bar_type, 4);
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    actor.request_group(vec![child], None).unwrap();
+    actor.stop().unwrap();
+    actor.resume().unwrap();
+    actor.record_running = true;
+    drop(actor);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+    let drained = queued.then(|| super::drain_callbacks(64));
+    drop(queued_delivery);
+
+    assert!(drained.is_none_or(|drained| drained == Ok(false)));
+    assert_eq!(
+        *log.borrow(),
+        [
+            Warmup::Response(true, None),
+            Warmup::Running(true),
+            Warmup::Indicator(4),
+            Warmup::Response(true, None),
+            Warmup::Running(true),
+        ]
+    );
+}
+
+#[rstest]
+#[case::made_ready_ahead_of_replay(
+    "ready_ahead",
+    [completed(None), completed(None), live(4), completed(None)].concat()
+)]
+#[case::registered_while_replay_pending(
+    "registered",
+    [completed(None), live(4), completed(None)].concat()
+)]
+#[case::replay_cancelled_by_unsubscribe(
+    "cancelled",
+    [completed(None), completed(None)].concat()
+)]
+fn test_update_subscriptions_bar_queued_group_waits_for_replay(
+    #[case] scenario: &str,
+    #[case] expected: Vec<Warmup>,
+) {
+    let bar_type = warmup_time_bar_type();
+    let other_bar_type = warmup_other_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type, other_bar_type]);
+    let child = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+    publish_warmup_bar(bar_type, 4);
+
+    let drained = match scenario {
+        "ready_ahead" => {
+            let other = request_warmup_bars(&actor_id, other_bar_type, false);
+            get_actor_unchecked::<BarWarmupActor>(&actor_id)
+                .request_group(vec![child, other], None)
+                .unwrap();
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(other, None));
+            super::drain_callbacks(64)
+        }
+        "registered" => {
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            assert_eq!(super::drain_callbacks(1), Ok(true));
+            get_actor_unchecked::<BarWarmupActor>(&actor_id)
+                .request_group(vec![child], None)
+                .unwrap();
+            super::drain_callbacks(64)
+        }
+        "cancelled" => {
+            get_actor_unchecked::<BarWarmupActor>(&actor_id)
+                .request_group(vec![child], None)
+                .unwrap();
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            assert_eq!(super::drain_callbacks(1), Ok(true));
+            get_actor_unchecked::<BarWarmupActor>(&actor_id).unsubscribe_bars(bar_type, None, None);
+            super::drain_callbacks(64)
+        }
+        _ => unreachable!(),
+    };
+    drop(queued_delivery);
+
+    assert_eq!(drained, Ok(false));
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_request_orders_queued_delivery() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1, 2, 3]),
+    );
+    publish_warmup_bar(bar_type, 5);
+    let drained = super::drain_callbacks(64);
+
+    assert_eq!(drained, Ok(false));
+    assert_eq!(
+        *log.borrow(),
+        [history(&[1, 2, 3]), completed(None), live(4), live(5)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_queued_replay_takes_one_callback_per_bar() {
+    let bar_type = warmup_time_bar_type();
+    let other_bar_type = warmup_other_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type, other_bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let other = request_warmup_bars(&actor_id, other_bar_type, true);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    publish_warmup_bar(other_bar_type, 5);
+    publish_warmup_bar(other_bar_type, 6);
+    msgbus::send_response(&other, &warmup_bars_response(other, other_bar_type, &[2]));
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1]),
+    );
+    let responses = super::drain_callbacks(2);
+    let after_responses = log.borrow().clone();
+    let first = super::drain_callbacks(1);
+    let after_first = log.borrow().clone();
+    let replays = super::drain_callbacks(2);
+    drop(queued_delivery);
+
+    let responded = [
+        history(&[2]),
+        completed(None),
+        history(&[1]),
+        completed(None),
+    ]
+    .concat();
+    assert_eq!(responses, Ok(true));
+    assert_eq!(after_responses, responded);
+    assert_eq!(first, Ok(true));
+    assert_eq!(after_first, [responded.clone(), live(5)].concat());
+    assert_eq!(replays, Ok(false));
+    assert_eq!(
+        *log.borrow(),
+        [responded, live(5), live(6), live(4)].concat()
+    );
+}
+
+#[rstest]
+#[case::success(None)]
+#[case::failure(Some("venue unavailable"))]
+fn test_update_subscriptions_bar_hold_filling_behind_queued_final_response_reports_failure(
+    #[case] failure: Option<&str>,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    match failure {
+        Some(reason) => msgbus::send_response_envelope(&DataResponseEnvelope::terminal(
+            request_id,
+            Some(reason.to_string()),
+        )),
+        None => msgbus::send_response(
+            &request_id,
+            &warmup_bars_response(request_id, bar_type, &[0]),
+        ),
+    }
+    fill_warmup_hold(bar_type);
+    let drained = super::drain_callbacks(4 * WARMUP_HOLD_LIMIT as usize);
+    drop(queued_delivery);
+
+    let log = log.borrow();
+    assert_eq!(drained, Ok(false));
+    let Warmup::Response(true, Some(reason)) = &log[0] else {
+        panic!("expected a failed final response first, was {:?}", log[0]);
+    };
+
+    // A queued failure keeps its own reason
+    if let Some(failure) = failure {
+        assert_eq!(reason, failure);
+    }
+    let delivered: Vec<_> = (1..=WARMUP_HOLD_LIMIT).flat_map(live).collect();
+    assert_eq!(log[1..], delivered);
+    let actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    assert!(!actor.core.is_pending_request(&request_id));
+}
+
+#[rstest]
+#[case::subscriber_publishes_during_fan_out(false, &[4, 6, 5])]
+#[case::actor_publishes_during_replay(true, &[4, 5, 6, 7])]
+fn test_update_subscriptions_bar_replay_keeps_publication_order(
+    #[case] during_replay: bool,
+    #[case] expected_live: &[u64],
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    if during_replay {
+        let republish = TypedHandler::from(move |bar: &Bar| {
+            if warmup_minute(bar.ts_event) == 6 {
+                publish_warmup_bar(bar_type, 7);
+            }
+        });
+        msgbus::subscribe_bars(get_bars_topic(bar_type).into(), republish, Some(1));
+        get_actor_unchecked::<BarWarmupActor>(&actor_id).republish = Some((4, 6));
+        publish_warmup_bar(bar_type, 4);
+    } else {
+        // A higher priority subscriber publishes bar 6 before the actor receives bar 4
+        let republish = TypedHandler::from(move |bar: &Bar| {
+            if warmup_minute(bar.ts_event) == 4 {
+                publish_warmup_bar(bar_type, 6);
+            }
+        });
+        msgbus::subscribe_bars(get_bars_topic(bar_type).into(), republish, Some(1));
+        publish_warmup_bar(bar_type, 4);
+    }
+    publish_warmup_bar(bar_type, 5);
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1]),
+    );
+    assert_eq!(super::drain_callbacks(64), Ok(false));
+    drop(queued_delivery);
+
+    let replayed = expected_live.iter().flat_map(|minute| live(*minute));
+    let expected: Vec<_> = [history(&[1]), completed(None)]
+        .concat()
+        .into_iter()
+        .chain(replayed)
+        .collect();
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+#[case::response_hook(false)]
+#[case::callback_queued_before_replay(true)]
+fn test_update_subscriptions_bar_unsubscribe_cancels_queued_replay(#[case] later_callback: bool) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let other = request_warmup_bars(&actor_id, warmup_other_bar_type(), false);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1]),
+    );
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(other, None));
+
+    if later_callback {
+        assert_eq!(super::drain_callbacks(1), Ok(true));
+    }
+    get_actor_unchecked::<BarWarmupActor>(&actor_id).unsubscribe_on_response = Some(bar_type);
+    assert_eq!(super::drain_callbacks(64), Ok(false));
+    drop(queued_delivery);
+
+    assert_eq!(
+        *log.borrow(),
+        [history(&[1]), completed(None), completed(None)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_indicator_failure_keeps_later_live_copies(
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let failing = Rc::new(FailOnceIndicator {
+        minute: 2,
+        failed: Cell::new(false),
+    });
+    get_actor_unchecked::<BarWarmupActor>(&actor_id)
+        .core_mut()
+        .register_indicator_for_bars(bar_type, failing);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    for minute in [1, 2, 3] {
+        publish_warmup_bar(bar_type, minute);
+    }
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1, 2, 3]),
+    );
+    assert_eq!(super::drain_callbacks(64), Ok(false));
+    drop(queued_delivery);
+
+    // The batch stops at bar 2, which the failing indicator never received
+    let expected = [
+        vec![Warmup::Indicator(1), Warmup::Indicator(2)],
+        completed(None),
+        live(2),
+        live(3),
+    ]
+    .concat();
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_replay_stays_within_callback_capacity() {
+    let bar_types: Vec<_> = (1..=7)
+        .map(|n| BarType::from_str(&format!("TEST{n}.SIM-1-MINUTE-LAST-INTERNAL")).unwrap())
+        .collect();
+    let (actor_id, log) = start_bar_warmup_actor(&bar_types);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    for bar_type in &bar_types {
+        request_warmup_bars(&actor_id, *bar_type, true);
+        fill_warmup_hold(*bar_type);
+    }
+    let responses = super::drain_callbacks(bar_types.len());
+    let after_responses = log.borrow().clone();
+    let count = WARMUP_HOLD_LIMIT as usize * bar_types.len();
+    let replays = super::drain_callbacks(count);
+    drop(queued_delivery);
+
+    let failed: Vec<_> = bar_types
+        .iter()
+        .map(|bar_type| {
+            Warmup::Response(
+                true,
+                Some(format!(
+                    "Warmup hold for {bar_type} reached {WARMUP_HOLD_LIMIT} live bars"
+                )),
+            )
+        })
+        .collect();
+    let expected: Vec<_> = failed
+        .iter()
+        .cloned()
+        .chain(
+            bar_types
+                .iter()
+                .flat_map(|_| (1..=WARMUP_HOLD_LIMIT).flat_map(live)),
+        )
+        .collect();
+
+    assert_eq!(responses, Ok(true));
+    assert_eq!(after_responses, failed);
+    assert_eq!(replays, Ok(false));
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_overflow_during_terminal_history_reports_failure(
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    get_actor_unchecked::<BarWarmupActor>(&actor_id).publish_on_history =
+        Some((bar_type, WARMUP_HOLD_LIMIT));
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    for minute in 1..WARMUP_HOLD_LIMIT {
+        publish_warmup_bar(bar_type, minute);
+    }
+
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[0]),
+    );
+    let replays = super::drain_callbacks((WARMUP_HOLD_LIMIT + 1) as usize);
+    drop(queued_delivery);
+
+    let reason = format!("Warmup hold for {bar_type} reached {WARMUP_HOLD_LIMIT} live bars");
+    let expected: Vec<_> = history(&[0])
+        .into_iter()
+        .chain(completed(Some(&reason)))
+        .chain((1..=WARMUP_HOLD_LIMIT).flat_map(live))
+        .collect();
+    assert_eq!(replays, Ok(false));
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_nested_response_leaves_replay_until_outer_hook_returns() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let nested = request_warmup_bars(&actor_id, warmup_other_bar_type(), false);
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    actor.respond_on_completion = Some(nested);
+    actor.unsubscribe_on_response = Some(bar_type);
+    drop(actor);
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+
+    assert_eq!(*log.borrow(), [completed(None), completed(None)].concat());
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_unsubscribe_during_fanout_retires_handler(
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let unsubscribe = TypedHandler::from(move |_: &Bar| {
+        get_actor_unchecked::<BarWarmupActor>(&actor_id).unsubscribe_bars(bar_type, None, None);
+    });
+    msgbus::subscribe_bars(get_bars_topic(bar_type).into(), unsubscribe, Some(1));
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+    let result = super::drain_callbacks(2);
+    drop(queued_delivery);
+
+    assert_eq!(result, Ok(false));
+    assert_eq!(*log.borrow(), completed(None));
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_rejects_external_stream_history() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let client_id = ClientId::new("EXTERNAL");
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    actor
+        .cache_rc()
+        .borrow_mut()
+        .add_external_data_client(client_id);
+    let result = actor.request_bars(
+        bar_type,
+        None,
+        None,
+        None,
+        Some(client_id),
+        Some(update_subscriptions_params(true)),
+    );
+    drop(actor);
+
+    publish_warmup_bar(bar_type, 4);
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Bar warmup requires historical data, external client EXTERNAL only streams live data"
+    );
+    assert_eq!(*log.borrow(), live(4));
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_replay_cannot_revive_cleared_callbacks(
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    let cleared = request_warmup_bars(&actor_id, bar_type, true);
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(cleared, None));
+    assert_eq!(super::drain_callbacks(1), Ok(true));
+    assert_eq!(super::clear_callbacks(), Ok(()));
+    drop(queued_delivery);
+    let _queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    let current = request_warmup_bars(&actor_id, bar_type, true);
+    publish_warmup_bar(bar_type, 5);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(current, None));
+
+    assert_eq!(super::drain_callbacks(8), Ok(false));
+    assert_eq!(
+        *log.borrow(),
+        [completed(None), completed(None), live(5)].concat()
+    );
 }

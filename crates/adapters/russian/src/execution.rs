@@ -8967,6 +8967,7 @@ pub(crate) mod tests {
             14.into(),
             false,
             cached.venue_order_id(),
+            cached.pending_update_quantity(command.quantity),
         );
         pending.causation_id = Some(command.command_id);
         cached.apply(OrderEventAny::PendingUpdate(pending)).unwrap();

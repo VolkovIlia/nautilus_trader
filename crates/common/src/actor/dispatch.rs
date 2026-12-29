@@ -183,6 +183,7 @@ pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
                     chain: Some(chain),
                     accounting,
                     state: RefCell::new(SlotState::Reserved),
+                    repeat: Cell::new(false),
                     bytes,
                 })
             };
@@ -314,6 +315,8 @@ fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, Dis
 
         let _chain = ChainScope::enter(Some(slot.chain().clone()));
         let pending = std::mem::replace(&mut *slot.state.borrow_mut(), SlotState::Reserved);
+        let mut retire = true;
+
         match pending {
             SlotState::Reserved => {
                 status = DrainStatus::Reserved;
@@ -333,8 +336,13 @@ fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, Dis
                     break;
                 }
 
-                // Callback-local guards end before the owned capture is destroyed
-                drop(delivery);
+                if slot.repeat.replace(false) {
+                    *slot.state.borrow_mut() = SlotState::Ready(delivery);
+                    retire = false;
+                } else {
+                    // Callback-local guards end before the owned capture is destroyed
+                    drop(delivery);
+                }
                 delivered += 1;
                 slot.chain().delivered.set(slot.chain().delivered.get() + 1);
             }
@@ -342,8 +350,11 @@ fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, Dis
 
         processed += 1;
         drop(slot);
-        let removed = DISPATCH.with_borrow_mut(Dispatcher::retire);
-        drop(removed);
+
+        if retire {
+            let removed = DISPATCH.with_borrow_mut(Dispatcher::retire);
+            drop(removed);
+        }
     }
 
     DISPATCH.with_borrow_mut(|state| {
@@ -360,6 +371,16 @@ fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, Dis
     })
 }
 
+// Keeps the running callback at the head of the queue for another budgeted delivery
+pub(super) fn repeat_current() {
+    DISPATCH.with_borrow(|state| {
+        debug_assert!(state.draining);
+        let (_, slot) = state.pending.front().expect("callback is running");
+        debug_assert!(matches!(*slot.state.borrow(), SlotState::Reserved));
+        slot.repeat.set(true);
+    });
+}
+
 pub(super) fn record_failure(error: DispatchError) {
     let _ = DISPATCH.try_with(|state| state.borrow_mut().fail(error));
 }
@@ -367,6 +388,14 @@ pub(super) fn record_failure(error: DispatchError) {
 pub(super) fn failure() -> Option<DispatchError> {
     DISPATCH
         .try_with(|state| state.borrow().error)
+        .ok()
+        .flatten()
+}
+
+/// Returns the ordinal of the publication being delivered, the order of the callbacks it queues.
+pub(super) fn publication() -> Option<u64> {
+    DISPATCH
+        .try_with(|state| state.try_borrow().ok().and_then(|state| state.publication))
         .ok()
         .flatten()
 }
@@ -467,6 +496,7 @@ struct Slot {
     chain: Option<Rc<Chain>>,
     accounting: Rc<Accounting>,
     state: RefCell<SlotState>,
+    repeat: Cell<bool>,
     bytes: usize,
 }
 
@@ -957,8 +987,8 @@ mod tests {
         runner::{
             DataCommandSender, SyncDataCommandSender, SyncTradingCommandSender,
             TradingCommandMessage, TradingCommandSender, capture_trading_cmd, clear_command_queues,
-            data_cmd_queue_is_empty, drain_data_cmd_queue, drain_trading_cmd_queue,
-            trading_cmd_is_dispatching, trading_cmd_queue_is_empty,
+            data_cmd_queue_is_empty, drain_data_cmd_queue, drain_data_cmd_queue_with,
+            drain_trading_cmd_queue, trading_cmd_is_dispatching, trading_cmd_queue_is_empty,
         },
         timer::{TimeEvent, TimeEventHandler},
     };
@@ -2969,6 +2999,89 @@ bus.subscribe('dispatch.*', raw, priority=100)
         assert_eq!(roots[1].delivered.get(), 1);
         assert_eq!(parent.chain().delivered.get(), 0);
         assert_eq!(failure(), None);
+    }
+
+    #[rstest]
+    #[case::success(false)]
+    #[case::settlement_error(true)]
+    fn data_command_hooks_preserve_settlement_order_and_context(#[case] reject: bool) {
+        clear().unwrap();
+        let first = rooted_context();
+        let second = rooted_context();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let commands = Rc::clone(&trace);
+        let current_root = || DISPATCH.with_borrow(|state| state.current.as_ref().map(Rc::as_ptr));
+        let record = |tag| trace.borrow_mut().push((tag, current_root()));
+
+        msgbus::register_data_command_endpoint(
+            MessagingSwitchboard::data_engine_execute(),
+            TypedIntoHandler::from(move |command| {
+                let tag = if command == data_command(1) {
+                    "first command"
+                } else {
+                    assert_eq!(command, data_command(2));
+                    "second command"
+                };
+
+                commands.borrow_mut().push((tag, current_root()));
+            }),
+        );
+
+        first.with_chain(|| SyncDataCommandSender.execute(data_command(1)));
+        second.with_chain(|| SyncDataCommandSender.execute(data_command(2)));
+
+        let first_root = Some(Rc::as_ptr(first.chain()));
+        let second_root = Some(Rc::as_ptr(second.chain()));
+        assert_ne!(first_root, second_root);
+
+        let result = drain_data_cmd_queue_with(
+            || {
+                record("armed");
+                current_root()
+            },
+            |root| {
+                assert_eq!(root, current_root());
+                record("settled");
+                anyhow::ensure!(!reject, "Settlement failed");
+                Ok(())
+            },
+        );
+
+        if reject {
+            assert_eq!(result.unwrap_err().to_string(), "Settlement failed");
+            assert_eq!(
+                trace.borrow().as_slice(),
+                [
+                    ("armed", first_root),
+                    ("first command", first_root),
+                    ("settled", first_root),
+                ]
+            );
+            assert_eq!(current_root(), None);
+            drain_data_cmd_queue_with(
+                || record("armed"),
+                |()| {
+                    record("settled");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        } else {
+            result.unwrap();
+        }
+
+        assert_eq!(
+            trace.borrow().as_slice(),
+            [
+                ("armed", first_root),
+                ("first command", first_root),
+                ("settled", first_root),
+                ("armed", second_root),
+                ("second command", second_root),
+                ("settled", second_root),
+            ]
+        );
+        assert_eq!(current_root(), None);
     }
 
     #[rstest]

@@ -16,8 +16,12 @@
 //! Python bindings for [`BacktestEngine`].
 
 use std::collections::HashMap;
+#[cfg(feature = "examples")]
+use std::fmt::Debug;
 
 use ahash::AHashMap;
+#[cfg(feature = "examples")]
+use nautilus_common::{actor::DataActorNative, component::Component};
 use nautilus_common::{
     actor::data_actor::ImportableActorConfig,
     enums::ComponentState,
@@ -57,16 +61,13 @@ use nautilus_model::{
 };
 use nautilus_portfolio::python::PyPortfolio;
 #[cfg(feature = "examples")]
-use nautilus_trading::examples::strategies::{
-    CompositeMarketMaker, CompositeMarketMakerConfig, DeltaNeutralVol, DeltaNeutralVolConfig,
-    EmaCross, EmaCrossConfig, GridMarketMaker, GridMarketMakerConfig, HurstVpinDirectional,
-    HurstVpinDirectionalConfig, OrderBookImbalance, OrderBookImbalanceConfig,
-};
+use nautilus_trading::python::examples::{NativeStrategyHost, add_example_strategy};
 use nautilus_trading::{
     ImportableExecutionAlgorithmConfig, ImportableStrategyConfig,
-    algorithm::{TwapAlgorithm, TwapAlgorithmConfig},
     python::algorithm::PyExecutionAlgorithm,
 };
+#[cfg(feature = "examples")]
+use nautilus_trading::{Strategy, StrategyNative};
 use pyo3::prelude::*;
 use rust_decimal::Decimal;
 
@@ -566,10 +567,10 @@ impl PyBacktestEngine {
         Self::add_python_actor(&mut self.0, &actor)
     }
 
-    /// Adds a strategy from a constructed Python instance.
+    /// Adds a constructed strategy instance.
     ///
-    /// The strategy ID, order ID tag, and logging flags are sourced from the instance's
-    /// config.
+    /// Accepts Python `Strategy` subclasses and the bundled Rust example strategies. The
+    /// strategy ID, order ID tag, and logging flags are sourced from the instance's config.
     #[pyo3(name = "add_strategy")]
     fn py_add_strategy(&mut self, strategy: &Bound<'_, PyAny>) -> PyResult<()> {
         log::debug!("`add_strategy` with a constructed instance");
@@ -596,10 +597,10 @@ impl PyBacktestEngine {
         Self::add_python_strategy(&mut self.0, &strategy)
     }
 
-    /// Adds an execution algorithm from a constructed Python instance.
+    /// Adds a constructed execution algorithm instance.
     ///
-    /// The execution algorithm ID and logging flags are sourced from the instance's
-    /// config.
+    /// Accepts Python execution algorithms and the Rust `SplitAlgorithm` and `TwapAlgorithm`. The
+    /// execution algorithm ID and logging flags are sourced from the instance's config.
     #[pyo3(name = "add_exec_algorithm")]
     fn py_add_exec_algorithm(&mut self, exec_algorithm: &Bound<'_, PyAny>) -> PyResult<()> {
         log::debug!("`add_exec_algorithm` with a constructed instance");
@@ -626,56 +627,6 @@ impl PyBacktestEngine {
         )?;
 
         Self::add_python_exec_algorithm(&mut self.0, &exec_algorithm)
-    }
-
-    /// Adds a built-in example actor from its type name and config.
-    ///
-    /// This method exists only to single-source bundled example actor code across
-    /// Rust and Python tests/examples. It is not a first-class extension path for
-    /// adding native actors.
-    #[cfg(feature = "examples")]
-    #[pyo3(name = "add_builtin_actor")]
-    fn py_add_builtin_actor(&mut self, type_name: &str, config: &Bound<'_, PyAny>) -> PyResult<()> {
-        let register = builtin_actor_register(type_name).ok_or_else(|| {
-            to_pytype_err(format!("Unsupported built-in actor type: {type_name}"))
-        })?;
-        register(&mut self.0, config)
-    }
-
-    /// Adds a built-in example strategy from its type name and config.
-    ///
-    /// This method exists only to single-source bundled example strategy code across
-    /// Rust and Python tests/examples. It is not a first-class extension path for
-    /// adding native strategies.
-    #[cfg(feature = "examples")]
-    #[pyo3(name = "add_builtin_strategy")]
-    fn py_add_builtin_strategy(
-        &mut self,
-        type_name: &str,
-        config: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        let register = builtin_strategy_register(type_name).ok_or_else(|| {
-            to_pytype_err(format!("Unsupported built-in strategy type: {type_name}"))
-        })?;
-        register(&mut self.0, config)
-    }
-
-    /// Adds a compiled-in native Rust execution algorithm from its type name and config.
-    ///
-    /// The type name determines which built-in execution algorithm is constructed.
-    /// All execution happens in Rust; Python is the configuration layer.
-    #[pyo3(name = "add_native_exec_algorithm")]
-    fn py_add_native_exec_algorithm(
-        &mut self,
-        type_name: &str,
-        config: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        let register = native_exec_algorithm_register(type_name).ok_or_else(|| {
-            to_pytype_err(format!(
-                "Unsupported native exec algorithm type: {type_name}"
-            ))
-        })?;
-        register(&mut self.0, config)
     }
 
     /// Runs the backtest engine.
@@ -1113,33 +1064,18 @@ impl PyBacktestEngine {
         engine: &mut BacktestEngine,
         strategy: &Py<PyAny>,
     ) -> PyResult<()> {
-        let strategy_id = engine
+        #[cfg(feature = "examples")]
+        if Python::attach(|py| add_example_strategy(engine, strategy.bind(py)))? {
+            return Ok(());
+        }
+
+        engine
             .kernel_mut()
             .trader
             .borrow_mut()
             .add_python_strategy_instance(strategy)
-            .map_err(to_pyruntime_err)?;
-
-        let oms_type = Python::attach(|py| -> PyResult<Option<OmsType>> {
-            Ok(strategy
-                .bind(py)
-                .getattr("config")
-                .ok()
-                .filter(|config| !config.is_none())
-                .and_then(|cfg| cfg.getattr("oms_type").ok())
-                .filter(|value| !value.is_none())
-                .and_then(|value| value.extract::<OmsType>().ok()))
-        })?;
-
-        if let Some(oms_type) = oms_type {
-            engine
-                .kernel()
-                .exec_engine
-                .borrow_mut()
-                .register_oms_type(strategy_id, oms_type);
-        }
-
-        Ok(())
+            .map(|_| ())
+            .map_err(to_pyruntime_err)
     }
 
     /// Configures and registers a constructed Python actor instance.
@@ -1193,6 +1129,18 @@ impl PyBacktestEngine {
         exec_algorithm: &Py<PyAny>,
     ) -> PyResult<()> {
         Self::ensure_can_add_exec_algorithm(engine)?;
+
+        let is_native = Python::attach(|py| {
+            engine
+                .kernel_mut()
+                .trader
+                .borrow_mut()
+                .add_native_exec_algorithm_instance(exec_algorithm.bind(py))
+        })?;
+
+        if is_native {
+            return Ok(());
+        }
 
         if Self::try_add_py_execution_algorithm(engine, exec_algorithm)? {
             return Ok(());
@@ -1342,112 +1290,13 @@ impl PyBacktestEngine {
 }
 
 #[cfg(feature = "examples")]
-type BuiltinActorRegister = for<'py> fn(&mut BacktestEngine, &Bound<'py, PyAny>) -> PyResult<()>;
-
-#[cfg(feature = "examples")]
-type BuiltinStrategyRegister = for<'py> fn(&mut BacktestEngine, &Bound<'py, PyAny>) -> PyResult<()>;
-
-#[cfg(feature = "examples")]
-fn builtin_actor_register(_type_name: &str) -> Option<BuiltinActorRegister> {
-    None
-}
-
-#[cfg(feature = "examples")]
-fn builtin_strategy_register(type_name: &str) -> Option<BuiltinStrategyRegister> {
-    match type_name {
-        "CompositeMarketMaker" => Some(register_composite_market_maker),
-        "DeltaNeutralVol" => Some(register_delta_neutral_vol),
-        "EmaCross" => Some(register_ema_cross),
-        "GridMarketMaker" => Some(register_grid_market_maker),
-        "HurstVpinDirectional" => Some(register_hurst_vpin_directional),
-        "OrderBookImbalance" => Some(register_orderbook_imbalance),
-        _ => None,
+impl NativeStrategyHost for BacktestEngine {
+    fn add_native_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
+    {
+        self.add_strategy(strategy)
     }
-}
-
-type NativeExecutionAlgorithmRegister =
-    for<'py> fn(&mut BacktestEngine, &Bound<'py, PyAny>) -> PyResult<()>;
-
-fn native_exec_algorithm_register(type_name: &str) -> Option<NativeExecutionAlgorithmRegister> {
-    match type_name {
-        "TwapAlgorithm" => Some(register_twap_algorithm),
-        _ => None,
-    }
-}
-
-fn register_twap_algorithm(engine: &mut BacktestEngine, config: &Bound<'_, PyAny>) -> PyResult<()> {
-    let config = config.extract::<TwapAlgorithmConfig>()?;
-    if config.exec_algorithm_id.is_none() {
-        return Err(to_pyvalue_err(
-            "TwapAlgorithm config requires `exec_algorithm_id`",
-        ));
-    }
-    engine
-        .add_exec_algorithm(TwapAlgorithm::new(config))
-        .map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-fn register_composite_market_maker(
-    engine: &mut BacktestEngine,
-    config: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let config = config.extract::<CompositeMarketMakerConfig>()?;
-    engine
-        .add_strategy(CompositeMarketMaker::new(config))
-        .map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-fn register_delta_neutral_vol(
-    engine: &mut BacktestEngine,
-    config: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let config = config.extract::<DeltaNeutralVolConfig>()?;
-    engine
-        .add_strategy(DeltaNeutralVol::new(config))
-        .map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-fn register_ema_cross(engine: &mut BacktestEngine, config: &Bound<'_, PyAny>) -> PyResult<()> {
-    let config = config.extract::<EmaCrossConfig>()?;
-    engine
-        .add_strategy(EmaCross::from_config(config))
-        .map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-fn register_grid_market_maker(
-    engine: &mut BacktestEngine,
-    config: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let config = config.extract::<GridMarketMakerConfig>()?;
-    engine
-        .add_strategy(GridMarketMaker::new(config))
-        .map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-fn register_hurst_vpin_directional(
-    engine: &mut BacktestEngine,
-    config: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let config = config.extract::<HurstVpinDirectionalConfig>()?;
-    let strategy =
-        HurstVpinDirectional::new_checked(config).map_err(config_error_to_pyvalue_err)?;
-    engine.add_strategy(strategy).map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-pub(super) fn register_orderbook_imbalance(
-    engine: &mut BacktestEngine,
-    config: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let config = config.extract::<OrderBookImbalanceConfig>()?;
-    engine
-        .add_strategy(OrderBookImbalance::from_config(config).map_err(to_pyvalue_err)?)
-        .map_err(to_pyruntime_err)
 }
 
 #[cfg(all(test, feature = "examples"))]
@@ -1464,42 +1313,6 @@ mod tests {
     use rstest::rstest;
 
     use crate::{config::BacktestEngineConfig, engine::BacktestEngine};
-
-    #[rstest]
-    #[case("CompositeMarketMaker")]
-    #[case("DeltaNeutralVol")]
-    #[case("EmaCross")]
-    #[case("GridMarketMaker")]
-    #[case("HurstVpinDirectional")]
-    #[case("OrderBookImbalance")]
-    fn test_builtin_strategy_register_accepts_supported_names(#[case] type_name: &str) {
-        assert!(super::builtin_strategy_register(type_name).is_some());
-    }
-
-    #[rstest]
-    fn test_builtin_register_rejects_unknown_names() {
-        assert!(super::builtin_strategy_register("UnknownStrategy").is_none());
-        assert!(super::builtin_actor_register("UnknownActor").is_none());
-    }
-
-    #[rstest]
-    fn test_builtin_strategy_register_rejects_mismatched_config() {
-        Python::initialize();
-
-        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
-        Python::attach(|py| {
-            let register = super::builtin_strategy_register("EmaCross").unwrap();
-            let config = PyDict::new(py);
-            let error = register(&mut engine, config.as_any()).unwrap_err();
-
-            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
-        });
-    }
-
-    #[rstest]
-    fn test_builtin_actor_register_rejects_retired_imbalance() {
-        assert!(super::builtin_actor_register("BookImbalanceActor").is_none());
-    }
 
     #[rstest]
     fn test_add_strategy_registers_python_instance() {
@@ -3799,6 +3612,7 @@ class BatchStrategy(MixedStrategy):
         super().on_start()
         self.updated = []
         self.denied = []
+        self.duplicate_rejected = False
         self.fill_quantities = []
         self.fill_pnls = []
         if not getattr(self, "restored", False):
@@ -3821,10 +3635,21 @@ class BatchStrategy(MixedStrategy):
         first, second = sorted(self.cache.orders_open(instrument_id=instruments[0]), key=lambda o: str(o.client_order_id))
         if event.name == "batch":
             target = first if self.mode == "duplicate" else second
-            self.modify_orders([
+            changes = [
                 (first.client_order_id, six if self.mode == "collateral" else None, resting_price, None),
                 (target.client_order_id, six if self.mode == "collateral" else two, None, None),
-            ])
+            ]
+            if self.mode == "duplicate":
+                # Strategy rejects duplicate IDs before it publishes either pending event.
+                before = first.event_count
+                try:
+                    self.modify_orders(changes)
+                except RuntimeError as exc:
+                    assert str(exc) == f"Cannot batch modify duplicate order {first.client_order_id}"
+                    assert self.cache.order(first.client_order_id).event_count == before
+                    self.duplicate_rejected = True
+            else:
+                self.modify_orders(changes)
         elif self.mode == "accepted":
             assert first.price == resting_price and second.quantity == two
             self.modify_order(first.client_order_id, price=lower_price)
@@ -3862,12 +3687,13 @@ def run_batch(mode, start, listed=False, **kwargs):
         reason = "exceeded mixed modification rate"
     else:
         updates = [(5, quantity, resting_price)]
-        denials = [4, 4]
+        denials = [] if mode == "duplicate" else [4, 4]
         reason = {"rate": "exceeded mixed modification rate", "notional": "maximum monetary notional",
                   "collateral": "insufficient shared cash order collateral",
-                  "duplicate": "Invalid mixed modification batch"}[mode]
-    assert strategy.updated == [item for item in updates if item[0] > start], strategy.updated
-    assert [t for t, _ in strategy.denied] == [t for t in denials if t > start], strategy.denied
+                  "duplicate": None}[mode]
+    assert strategy.duplicate_rejected == (mode == "duplicate" and start == 1)
+    assert strategy.updated == [item for item in updates if item[0] > start], (mode, start, strategy.updated, strategy.denied)
+    assert [t for t, _ in strategy.denied] == [t for t in denials if t > start], (mode, start, strategy.updated, strategy.denied)
     assert all(reason in message for _, message in strategy.denied), strategy.denied
     assert len(strategy.accepted) == 2 and len(strategy.fills) == 1
     assert strategy.portfolio.net_position(instruments[0]) == 1

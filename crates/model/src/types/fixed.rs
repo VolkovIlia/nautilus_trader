@@ -77,10 +77,6 @@ use crate::types::{price::PriceRaw, quantity::QuantityRaw};
 #[allow(unsafe_code)]
 pub static HIGH_PRECISION_MODE: u8 = cfg!(feature = "high-precision") as u8;
 
-// -----------------------------------------------------------------------------
-// FIXED_PRECISION
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The maximum fixed-point precision.
 pub const FIXED_PRECISION: u8 = 16;
@@ -98,10 +94,6 @@ pub(crate) const MAX_PRECISION: u8 = WEI_PRECISION;
 #[cfg(not(feature = "defi"))]
 pub(crate) const MAX_PRECISION: u8 = FIXED_PRECISION;
 
-// -----------------------------------------------------------------------------
-// PRECISION_BYTES (size of integer backing the fixed-point values)
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The width in bytes for fixed-point value types in high-precision mode (128-bit).
 pub const PRECISION_BYTES: i32 = 16;
@@ -112,10 +104,6 @@ pub const PRECISION_BYTES: i32 = 8;
 
 /// The Arrow data type name for fixed-point value types.
 pub const FIXED_DECIMAL: &str = "Decimal128(38, 16)";
-
-// -----------------------------------------------------------------------------
-// FIXED_SCALAR
-// -----------------------------------------------------------------------------
 
 #[cfg(feature = "high-precision")]
 pub(crate) const FIXED_SCALAR_RAW: QuantityRaw = 10_000_000_000_000_000;
@@ -131,10 +119,6 @@ pub const FIXED_SCALAR: f64 = 10_000_000_000_000_000.0;
 /// The scalar value corresponding to the maximum precision (10^9).
 pub const FIXED_SCALAR: f64 = 1_000_000_000.0;
 
-// -----------------------------------------------------------------------------
-// PRECISION_DIFF_SCALAR
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The scalar representing the difference between high-precision and standard-precision modes.
 pub const PRECISION_DIFF_SCALAR: f64 = 10_000_000.0; // 10^(16-9)
@@ -143,15 +127,11 @@ pub const PRECISION_DIFF_SCALAR: f64 = 10_000_000.0; // 10^(16-9)
 /// The scalar representing the difference between high-precision and standard-precision modes.
 pub const PRECISION_DIFF_SCALAR: f64 = 1.0;
 
-// -----------------------------------------------------------------------------
-// POWERS_OF_10 (lookup table for fast validation)
-// -----------------------------------------------------------------------------
-
 /// Precomputed powers of 10 for fast scale lookup.
 ///
 /// Index i contains 10^i. Table covers 10^0 through 10^16 (sufficient for `FIXED_PRECISION`).
 /// Used by `check_fixed_raw_*` functions to avoid runtime exponentiation.
-const POWERS_OF_10: [u64; 17] = [
+pub(crate) const POWERS_OF_10: [u64; 17] = [
     1,                      // 10^0
     10,                     // 10^1
     100,                    // 10^2
@@ -177,8 +157,6 @@ const _: () = assert!(
     (FIXED_PRECISION as usize) < POWERS_OF_10.len(),
     "FIXED_PRECISION exceeds POWERS_OF_10 table size"
 );
-
-// -----------------------------------------------------------------------------
 
 /// The maximum precision that can be safely used with f64-based constructors.
 ///
@@ -369,19 +347,30 @@ pub(crate) fn parse_decimal_mantissa(value: &str) -> Result<(i128, u8), String> 
     };
 
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    if fraction.contains('.') {
-        return Err(format!("Invalid decimal value '{value}'"));
-    }
-
-    let digits = whole.bytes().chain(fraction.bytes());
-    if (whole.is_empty() && fraction.is_empty())
-        || !digits.clone().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(format!("Invalid decimal value '{value}'"));
+    let invalid_decimal = || format!("Invalid decimal value '{value}'");
+    let mut digits = whole.bytes().chain(fraction.bytes());
+    let len = whole.len() + fraction.len();
+    let short = len <= 19;
+    if len == 0 || (!short && !digits.clone().all(|byte| byte.is_ascii_digit())) {
+        return Err(invalid_decimal());
     }
 
     let precision = u8::try_from(fraction.len())
         .map_err(|_| format!("Decimal value '{value}' has too many fractional digits"))?;
+
+    // Every 19-digit magnitude fits in u64, so only longer inputs need checked i128 arithmetic
+    if short {
+        let magnitude = digits
+            .try_fold(0_u64, |acc, byte| {
+                byte.is_ascii_digit()
+                    .then(|| acc * 10 + u64::from(byte - b'0'))
+            })
+            .ok_or_else(invalid_decimal)?;
+
+        let mantissa = i128::from(magnitude);
+        return Ok((if negative { -mantissa } else { mantissa }, precision));
+    }
+
     let mut mantissa = 0_i128;
     for digit in digits.map(|byte| i128::from(byte - b'0')) {
         mantissa = if negative {
@@ -419,6 +408,22 @@ pub(crate) fn format_scaled_u128(raw: u128, precision: u8) -> String {
         raw % scale,
         width = usize::from(precision),
     )
+}
+
+pub(super) fn min_increment_precision(raw: u128, precision: u8) -> u8 {
+    let mut fraction = raw % 10_u128.pow(u32::from(precision));
+    if fraction == 0 {
+        return precision;
+    }
+
+    let mut precision = precision;
+
+    while fraction.is_multiple_of(10) {
+        fraction /= 10;
+        precision -= 1;
+    }
+
+    precision
 }
 
 /// Returns `lhs * rhs / FIXED_SCALAR`, truncated toward zero.
@@ -463,10 +468,6 @@ const _: () = {
     let max_remainder = FIXED_SCALAR_RAW - 1;
     assert!(max_remainder.checked_mul(max_remainder).is_some());
 };
-
-// -----------------------------------------------------------------------------
-// Raw value validation
-// -----------------------------------------------------------------------------
 
 /// Returns `true` if validation should be skipped, `false` to proceed.
 ///
@@ -639,9 +640,6 @@ pub fn check_fixed_raw_i64(raw: i64, precision: u8) -> anyhow::Result<()> {
     Ok(())
 }
 
-// -----------------------------------------------------------------------------
-// Raw value correction functions
-// -----------------------------------------------------------------------------
 // These functions round raw values to the nearest valid multiple of the scale
 // factor for a given precision. This is needed when reading data from catalogs
 // or other sources that may have been created with floating-point precision
@@ -873,7 +871,11 @@ pub fn mantissa_exponent_to_fixed_i128(
     };
 
     let scale_after_rounding = frac_digits.min(precision_i16);
-    let scale_exp = target_scale - scale_after_rounding;
+    let scale_exp = (target_scale - scale_after_rounding).cast_unsigned();
+    if scale_exp == 0 {
+        return Ok(mantissa);
+    }
+
     if scale_exp > 38 {
         return Err(CorrectnessError::PredicateViolation {
             message: format!(
@@ -882,10 +884,10 @@ pub fn mantissa_exponent_to_fixed_i128(
         });
     }
 
-    if scale_exp >= 0 {
-        mantissa.checked_mul(10_i128.pow(u32::from(scale_exp.cast_unsigned())))
-    } else {
-        Some(mantissa / 10_i128.pow(u32::from((-scale_exp).cast_unsigned())))
+    // Separate products let LLVM specialize the checked multiply for u64 table entries
+    match POWERS_OF_10.get(usize::from(scale_exp)) {
+        Some(&scale) => mantissa.checked_mul(i128::from(scale)),
+        None => mantissa.checked_mul(10_i128.pow(u32::from(scale_exp))),
     }
     .ok_or_else(|| CorrectnessError::PredicateViolation {
         message: "Overflow when scaling mantissa to fixed precision".to_string(),
@@ -1238,6 +1240,8 @@ mod tests {
     #[case("-.5", -5, 1)]
     #[case("1.", 1, 0)]
     #[case("0001.0200", 10200, 4)]
+    #[case("-999999999.9999999999", -9_999_999_999_999_999_999, 10)]
+    #[case("1844674407370955161.6", 18_446_744_073_709_551_616, 1)]
     fn test_parse_decimal_mantissa_syntax(
         #[case] input: &str,
         #[case] mantissa: i128,
@@ -1256,6 +1260,7 @@ mod tests {
     #[case("1 ")]
     #[case("1 2")]
     #[case("１")]
+    #[case("170141183460469231731687303715884105728x")]
     fn test_parse_decimal_mantissa_invalid_syntax(#[case] input: &str) {
         assert_eq!(
             parse_decimal_mantissa(input),
@@ -1267,6 +1272,7 @@ mod tests {
     fn test_parse_decimal_mantissa_fraction_length_limit() {
         let accepted = format!("0.{}", "0".repeat(255));
         let rejected = format!("{accepted}0");
+        let invalid = format!("{accepted}x");
 
         assert_eq!(parse_decimal_mantissa(&accepted), Ok((0, 255)));
         assert_eq!(
@@ -1274,6 +1280,10 @@ mod tests {
             Err(format!(
                 "Decimal value '{rejected}' has too many fractional digits"
             )),
+        );
+        assert_eq!(
+            parse_decimal_mantissa(&invalid),
+            Err(format!("Invalid decimal value '{invalid}'")),
         );
     }
 
@@ -1716,10 +1726,6 @@ mod tests {
         let result = fixed_u128_to_f64(value);
         assert_eq!(result, (value as f64) / FIXED_SCALAR);
     }
-
-    // -------------------------------------------------------------------------
-    // Raw value validation tests (high-precision: FIXED_PRECISION = 16)
-    // -------------------------------------------------------------------------
 
     #[rstest]
     #[case(0, 0)] // Zero is always valid
@@ -2631,5 +2637,136 @@ mod checked_mul_div_tests {
         (min..=QuantityRaw::MAX / 2).prop_filter("rhs remainder is nonzero", |rhs| {
             rhs % FIXED_SCALAR_RAW != 0
         })
+    }
+}
+
+#[cfg(all(test, feature = "defi"))]
+pub(super) mod scale_tests {
+    use std::{
+        cmp::Ordering,
+        fmt::Debug,
+        hash::{DefaultHasher, Hash, Hasher},
+    };
+
+    use alloy_primitives::U256;
+    use proptest::{prelude::*, test_runner::Config as ProptestConfig};
+    use rstest::rstest;
+
+    use crate::{
+        enums::CurrencyType,
+        types::{Currency, Money, Price, Quantity, price::PRICE_RAW_MAX},
+    };
+
+    #[rstest]
+    #[case(1, 1, Ordering::Equal)]
+    #[case(100, 1, Ordering::Greater)]
+    #[case(1, 100, Ordering::Less)]
+    #[case(-1, -1, Ordering::Equal)]
+    #[case(-100, -1, Ordering::Less)]
+    #[case(-1, -100, Ordering::Greater)]
+    #[case(-1, 1, Ordering::Less)]
+    #[case(0, 0, Ordering::Equal)]
+    fn test_scale_ordering(
+        #[case] lhs: i128,
+        #[case] rhs: i128,
+        #[case] expected: Ordering,
+        #[values(16, 17, 18)] lhs_precision: u8,
+        #[values(16, 17, 18)] rhs_precision: u8,
+    ) {
+        let lhs_raw = lhs * 10_i128.pow(u32::from(lhs_precision));
+        let rhs_raw = rhs * 10_i128.pow(u32::from(rhs_precision));
+        assert_scale_ordering(
+            &Price::from_raw(lhs_raw, lhs_precision),
+            &Price::from_raw(rhs_raw, rhs_precision),
+            expected,
+        );
+        let lhs_currency = Currency::new("SCALE", lhs_precision, 0, "Scale", CurrencyType::Crypto);
+        let rhs_currency = Currency::new("SCALE", rhs_precision, 0, "Scale", CurrencyType::Crypto);
+        assert_scale_ordering(
+            &Money::from_raw(lhs_raw, lhs_currency),
+            &Money::from_raw(rhs_raw, rhs_currency),
+            expected,
+        );
+
+        if lhs >= 0 && rhs >= 0 {
+            assert_scale_ordering(
+                &Quantity::from_raw(lhs_raw as u128, lhs_precision),
+                &Quantity::from_raw(rhs_raw as u128, rhs_precision),
+                expected,
+            );
+        }
+    }
+
+    #[rstest]
+    fn test_scale_ordering_preserves_low_digits() {
+        let raw = 10_i128.pow(28);
+        assert_scale_ordering(
+            &Price::from_raw(raw, 17),
+            &Price::from_raw(raw * 10 + 1, 18),
+            Ordering::Less,
+        );
+        assert_scale_ordering(
+            &Price::from_raw(-raw, 17),
+            &Price::from_raw(-raw * 10 - 1, 18),
+            Ordering::Greater,
+        );
+        assert_scale_ordering(
+            &Quantity::from_raw(raw as u128, 17),
+            &Quantity::from_raw((raw * 10 + 1) as u128, 18),
+            Ordering::Less,
+        );
+        let currency17 = Currency::new("SCALE", 17, 0, "Scale", CurrencyType::Crypto);
+        let currency18 = Currency::new("SCALE", 18, 0, "Scale", CurrencyType::Crypto);
+        assert_scale_ordering(
+            &Money::from_raw(raw, currency17),
+            &Money::from_raw(raw * 10 + 1, currency18),
+            Ordering::Less,
+        );
+        assert_scale_ordering(
+            &Money::from_raw(-raw, currency17),
+            &Money::from_raw(-raw * 10 - 1, currency18),
+            Ordering::Greater,
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4_096))]
+
+        #[rstest]
+        fn prop_scale_ordering_matches_wide_integer_products(
+            lhs_raw in 0_i128..=PRICE_RAW_MAX,
+            rhs_raw in 0_i128..=PRICE_RAW_MAX,
+            lhs_precision in 16_u8..=18,
+            rhs_precision in 16_u8..=18,
+        ) {
+            let lhs_scaled = U256::from(lhs_raw as u128) * U256::from(10_u128.pow(u32::from(rhs_precision)));
+            let rhs_scaled = U256::from(rhs_raw as u128) * U256::from(10_u128.pow(u32::from(lhs_precision)));
+            let expected = lhs_scaled.cmp(&rhs_scaled);
+            assert_scale_ordering(&Price::from_raw(lhs_raw, lhs_precision), &Price::from_raw(rhs_raw, rhs_precision), expected);
+            assert_scale_ordering(&Price::from_raw(-lhs_raw, lhs_precision), &Price::from_raw(-rhs_raw, rhs_precision), expected.reverse());
+            assert_scale_ordering(&Quantity::from_raw(lhs_raw as u128, lhs_precision), &Quantity::from_raw(rhs_raw as u128, rhs_precision), expected);
+        }
+    }
+
+    pub(in crate::types) fn assert_scale_ordering<T: Debug + Ord + Hash>(
+        lhs: &T,
+        rhs: &T,
+        expected: Ordering,
+    ) {
+        assert_eq!(lhs.cmp(rhs), expected);
+        assert_eq!(lhs.partial_cmp(rhs), Some(expected));
+        assert_eq!(*lhs == *rhs, expected == Ordering::Equal);
+        assert_eq!(*lhs < *rhs, expected == Ordering::Less);
+        assert_eq!(*lhs <= *rhs, expected != Ordering::Greater);
+        assert_eq!(*lhs > *rhs, expected == Ordering::Greater);
+        assert_eq!(*lhs >= *rhs, expected != Ordering::Less);
+
+        if expected == Ordering::Equal {
+            let mut lhs_hash = DefaultHasher::new();
+            let mut rhs_hash = DefaultHasher::new();
+            lhs.hash(&mut lhs_hash);
+            rhs.hash(&mut rhs_hash);
+            assert_eq!(lhs_hash.finish(), rhs_hash.finish());
+        }
     }
 }

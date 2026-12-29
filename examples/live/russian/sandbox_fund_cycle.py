@@ -74,7 +74,9 @@ def journal_cash(out: Path) -> Decimal | None:
     """
     source = load(out, "opening-positions")
     (cash,) = (exact(item) for item in source["money"] if item["currency"].lower() == "rub")
-    records = [json.loads(row) for row in (out / "orders.journal").read_text().splitlines()]
+    records = [
+        json.loads(row) for row in (out / "orders.journal").read_text(encoding="utf-8").splitlines()
+    ]
     orders = {
         record["Submit"]["request_id"]: record["Submit"] for record in records if "Submit" in record
     }
@@ -499,7 +501,7 @@ def run_node(out, token, postgres, phase) -> CycleResult | None:
     opening_order = None
     journal = out / "orders.journal"
     if phase == "resume":
-        records = [json.loads(row) for row in journal.read_text().splitlines()]
+        records = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
         orders = [row["Submit"] for row in records if "Submit" in row]
         if len(orders) != 1 or orders[0]["side"] != "BUY":
             raise RuntimeError("expected one retained buy and no retained sell")
@@ -513,7 +515,9 @@ def run_node(out, token, postgres, phase) -> CycleResult | None:
     elif phase == "trade":
         if not journal.exists():
             execution.create_journal()
-        elif any("Submit" in json.loads(row) for row in journal.read_text().splitlines()):
+        elif any(
+            "Submit" in json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()
+        ):
             raise RuntimeError("an existing intent requires recovery before any new trade")
 
     bars = RussianBarMapping(
@@ -623,7 +627,7 @@ def main() -> None:
         )
     native = run_node(
         args.output,
-        args.token_file.read_text().strip(),
+        args.token_file.read_text(encoding="utf-8").strip(),
         json.loads(args.postgres.read_bytes()),
         args.phase,
     )

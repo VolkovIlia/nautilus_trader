@@ -215,11 +215,15 @@ With the `streaming` feature enabled, register catalogs through `LiveNodeConfig.
 `DataCatalogConfig` entries. Historical requests read available catalog intervals and request missing
 intervals from the data client.
 
+For historical requests routed by catalog coverage, such as quote, trade, and bar requests, set
+`params={"skip_catalog_data": True}` to skip catalog coverage checks and reads. The data client
+receives the full time window.
+
 Quote and trade requests with an explicit `params["schema"]` bypass catalog reads and write-back.
 Source schemas can change sampling or trade IDs, but catalog keys do not distinguish them.
 
 Set `params={"update_catalog": True}` to write successful source responses back to the catalog.
-Use `"catalog_name"` to select a registered catalog explicitly.
+You can combine it with `skip_catalog_data`. Use `"catalog_name"` to select a registered catalog.
 
 Write-back requires a client that reports completion explicitly, such as Databento, OKX, or a Python adapter.
 OKX reports completion only for instrument requests whose fetches and parsing all succeeded, and for bar, trade, and
@@ -262,8 +266,9 @@ to support byte ranges.
 - One of `instrument_id`, `instrument_ids`, or `bar_types` is required.
 - `start_time` and `end_time` are optional UNIX nanosecond bounds.
 - `filter_expr` is an optional DataFusion SQL predicate.
-- For bars, `bar_spec` combines with the instrument ID to select an `EXTERNAL` bar type. Explicit
-  `bar_types` can select internal, external, or composite bars.
+- For bars, a nonempty `bar_types` list takes precedence over `instrument_id` and `instrument_ids`
+  for venue validation, instrument setup, and replay. It can select internal, external, or composite bars.
+  Otherwise, `bar_spec` combines with each selected instrument ID to select its `EXTERNAL` bar type.
 - `optimize_file_loading` registers whole directories when possible.
 - `batch_deltas` (default `True`) replays `OrderBookDelta` data as `OrderBookDeltas` batches closed
   by `F_LAST`. See [order book delta replay](../backtesting/apis-and-runs.md#order-book-delta-replay).
@@ -401,7 +406,9 @@ run_config = BacktestRunConfig(
 When a backtest runs, the `BacktestNode` processes each `BacktestDataConfig`:
 
 1. Create a `ParquetDataCatalog` from the configuration.
-1. Load the required instrument definitions while building the engine.
+1. Load instrument definitions while building the engine. See
+   [Instrument definition replay](../backtesting/apis-and-runs.md#instrument-definition-replay)
+   for how the node selects the starting definition.
 1. Build and run a DataFusion query from the configuration fields.
 1. Sort merged data by `ts_init` and add it to the backtest engine.
 
@@ -437,10 +444,25 @@ All of these query methods use UNIX nanosecond time bounds and accept a DataFusi
   concrete model type.
 - `query_custom_data` resolves custom decoders through the runtime registry.
 
+:::warning[Record columns added by a later version]
+[Migrate the catalog](../../how_to/migrate_parquet_catalog.md) before filtering on a record column that a later version
+added. In a directory that mixes older and later files, the older rows read as null, so a filter such as
+`is_settlement = false` skips them without an error. In a directory with only older files, the query fails.
+[Consolidating](#consolidate-catalog) a mixed directory also adds the missing columns to the rows it merges.
+:::
+
+Parquet and Feather `ExecutionMassStatus` files that predate the following columns stay readable without a filter on
+them. Each report decodes with these values:
+
+- `lookback_start=None` and `reports_complete=false`.
+- Empty `option_deliveries` and `position_settlements`.
+
+Parquet catalog migration keeps these values because it cannot recover the originals.
+
 :::warning[Time-zone database mismatch]
 With the current `Cargo.lock`, DataFusion SQL temporal functions resolve named time zones with the
-transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.38
-with its bundled IANA 2026e database. Zone results can differ when zone rules change or historical
+transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.46
+with its bundled IANA 2026f database. Zone results can differ when zone rules change or historical
 data is corrected after 2025b until DataFusion migrates.
 
 Maintain the `chrono` and `chrono-tz` unmaintained advisory exceptions in `.cargo/audit.toml` and
@@ -514,6 +536,18 @@ validation, earlier directories stay consolidated and later ones are not process
 `ensure_contiguous_files=False` to merge gaps or overlaps intentionally. The combined filename marks the
 full span as covered, including gaps. Instrument snapshots can contain gaps, so a strict catalog-wide
 call can stop at an instrument directory.
+
+A record directory can mix files written before and after a version added optional columns. Consolidation adds the
+missing columns to the older rows and stores the value that each row decodes to. For example, an older `FillReport`
+stores `is_settlement = false` instead of null, so a filter on that value finds it.
+
+- **Same columns in every file**: The combined file keeps only those columns, even if a later version added more.
+  [Migrate the catalog](../../how_to/migrate_parquet_catalog.md) before filtering on the added columns.
+- **Incompatible columns**: Consolidation stops with a `field schemas differ` error if the column names, types, or
+  counts still differ. Examples are a file that lacks a required column, or one that lacks a column before another
+  that it has.
+- **Unreadable rows**: Consolidation stops if it needs to add columns to a row that it cannot decode, such as one with
+  an unregistered currency. The source files stay unchanged.
 
 When these methods merge Parquet files directly, each directory merge accepts up to 256 MiB of
 stored source data and 512 MiB of decoded Arrow array data. Sorting and deduplication reserve

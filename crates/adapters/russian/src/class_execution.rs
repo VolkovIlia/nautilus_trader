@@ -7725,6 +7725,7 @@ pub(crate) mod tests {
             14.into(),
             false,
             peers[0].venue_order_id(),
+            None,
         );
         marker.causation_id = Some(revised.request_id());
         changing[0]
@@ -7974,6 +7975,7 @@ pub(crate) mod tests {
                 14.into(),
                 false,
                 cached.venue_order_id(),
+                None,
             );
             marker.causation_id = Some(command);
             cached.apply(OrderEventAny::PendingUpdate(marker)).unwrap();

@@ -187,6 +187,7 @@ async fn handle_ws_upgrade(
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
     state.upgrade_attempts.fetch_add(1, Ordering::SeqCst);
+
     if state.reject_upgrade.load(Ordering::SeqCst) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -329,6 +330,7 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
         .await
         .expect("bind ws listener");
     let addr = listener.local_addr().expect("local addr");
+
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("ws server");
     });
@@ -1029,6 +1031,7 @@ async fn book_missing_initial_snapshot_recovers(#[case] mode: usize) {
     let mut harness = ClientHarness::build(addr).await;
     let id = harness.instrument(PERP_MARKET_INDEX);
     let subscriber = harness.client.clone();
+
     let subscription = tokio::spawn(async move { subscriber.subscribe_book(id).await });
     await_subscribe_count(&state, 1).await;
     // The replacement receives a typed snapshot after the first deadline expires.
@@ -1162,6 +1165,130 @@ async fn book_subscribe_failure_preserves_distinct_waiting_subscriber() {
 }
 
 #[tokio::test]
+async fn subscription_limit_fails_rejected_subscriber_and_frees_its_slot() {
+    let state = Arc::new(TestServerState::default());
+    state.nonbook_acks_silent.store(2, Ordering::SeqCst);
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let accepted_id = harness.instrument(PERP_MARKET_INDEX);
+    let rejected_id = harness.instrument(SECOND_MARKET_INDEX);
+    let accepted_client = harness.client.clone();
+    let rejected_client = harness.client.clone();
+
+    let accepted = tokio::spawn(async move { accepted_client.subscribe_trades(accepted_id).await });
+    await_subscribe_count(&state, 1).await;
+    state
+        .enqueue_push(json!({"error": {"code": 23001, "message": "Too Many Subscriptions!"}}))
+        .await;
+    state
+        .enqueue_push(json!({"type": "subscribed", "channel": "trade:0"}))
+        .await;
+
+    let rejected = tokio::spawn(async move { rejected_client.subscribe_trades(rejected_id).await });
+    await_subscribe_count(&state, 2).await;
+
+    // The mock pushes one frame per subscribe, so this one releases the delayed acknowledgement
+    harness.client.subscribe_book(accepted_id).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), accepted)
+        .await
+        .expect("accepted subscription must acknowledge")
+        .unwrap()
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(10), rejected)
+        .await
+        .expect("rejected subscription must answer")
+        .unwrap()
+        .unwrap_err();
+    harness.client.subscribe_trades(rejected_id).await.unwrap();
+
+    assert_eq!(
+        error.to_string(),
+        "client error: subscription trade:1 failed after 1 attempts: venue rejected the \
+         WebSocket subscribe with code 23001: too many subscriptions"
+    );
+    assert_eq!(state.subscribes().await.len(), 4);
+    harness.client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::limit_rejects_deltas(json!({"error": {"code": 23001}}), "23001", false)]
+#[case::venue_rejects_depth(
+    json!({"type": "error", "code": 30012, "channel": "order_book:0"}),
+    "30012",
+    true
+)]
+#[tokio::test]
+async fn book_rejected_initial_subscribe_resubscribes_for_other_consumer(
+    #[case] rejection: Value,
+    #[case] code: &str,
+    #[case] depth_rejected: bool,
+) {
+    let state = Arc::new(TestServerState::default());
+    state.book_ack_mode.store(1, Ordering::SeqCst);
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let id = harness.instrument(PERP_MARKET_INDEX);
+    let subscriber = harness.client.clone();
+
+    let subscription = tokio::spawn(async move {
+        if depth_rejected {
+            subscriber.subscribe_book_depth(id).await
+        } else {
+            subscriber.subscribe_book(id).await
+        }
+    });
+
+    await_subscribe_count(&state, 1).await;
+
+    if depth_rejected {
+        harness.client.subscribe_book(id).await.unwrap();
+    } else {
+        harness.client.subscribe_book_depth(id).await.unwrap();
+    }
+
+    // The mock pushes one frame per subscribe: the rejection, then the snapshot
+    state.enqueue_push(rejection).await;
+    state
+        .enqueue_push(load_json("ws_order_book_subscribed.json"))
+        .await;
+    state.book_ack_mode.store(0, Ordering::SeqCst);
+    harness
+        .client
+        .subscribe_trades(harness.instrument(SECOND_MARKET_INDEX))
+        .await
+        .unwrap();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), subscription)
+        .await
+        .expect("rejected subscription must answer")
+        .unwrap()
+        .unwrap_err();
+    let event = next_event_within(&mut harness.client, Duration::from_secs(10))
+        .await
+        .expect("snapshot for the other consumer");
+
+    let instrument_id = match event {
+        NautilusWsMessage::Deltas(deltas) if depth_rejected => deltas.instrument_id,
+        NautilusWsMessage::Depth(depth) if !depth_rejected => depth.instrument_id,
+        event => panic!("unexpected event for the other consumer: {event:?}"),
+    };
+
+    let channels: Vec<_> = state
+        .subscribes()
+        .await
+        .into_iter()
+        .map(|frame| frame["channel"].as_str().unwrap().to_string())
+        .collect();
+
+    assert!(error.to_string().contains(code), "{error}");
+    assert_eq!(instrument_id, id);
+    assert_eq!(channels, ["order_book/0", "trade/1", "order_book/0"]);
+    assert!(state.unsubscribes().await.is_empty());
+    harness.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn unattributed_subscribe_failure_recovers_book_and_completes_waiter() {
     let state = Arc::new(TestServerState::default());
     state.book_ack_mode.store(1, Ordering::SeqCst);
@@ -1169,6 +1296,7 @@ async fn unattributed_subscribe_failure_recovers_book_and_completes_waiter() {
     let mut harness = ClientHarness::build(addr).await;
     let id = harness.instrument(PERP_MARKET_INDEX);
     let subscriber = harness.client.clone();
+
     let subscription = tokio::spawn(async move { subscriber.subscribe_book(id).await });
     await_subscribe_count(&state, 1).await;
     state.enqueue_push(json!({"error": {"code": 30012}})).await;
@@ -1272,6 +1400,7 @@ async fn book_rejected_replacement_answers_waiting_subscriber() {
     let mut harness = ClientHarness::build(addr).await;
     let id = harness.instrument(PERP_MARKET_INDEX);
     let subscriber = harness.client.clone();
+
     let subscription = tokio::spawn(async move { subscriber.subscribe_book(id).await });
     await_subscribe_count(&state, 1).await;
     state.book_ack_mode.store(3, Ordering::SeqCst);
@@ -2404,6 +2533,7 @@ async fn test_old_session_book_failure_preserves_current_session(#[case] depth: 
     harness.client.disconnect().await.expect("first disconnect");
     state.book_ack_mode.store(0, Ordering::SeqCst);
     harness.client.connect().await.expect("second connect");
+
     if depth {
         harness
             .client
@@ -2692,6 +2822,7 @@ async fn shutdown_mainnet_public_book_reconnect() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });

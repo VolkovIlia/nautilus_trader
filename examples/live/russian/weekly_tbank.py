@@ -652,9 +652,9 @@ def run(args) -> None:
     symbol = InstrumentId.from_str(selection["instrument"])
     account = json.loads((root / "account.json").read_bytes())["accountId"]
     manifests = json.loads((root / "manifests.json").read_bytes())
-    terms = (root / "terms.json").read_text()
+    terms = (root / "terms.json").read_text(encoding="utf-8")
     postgres = json.loads((root / "postgres.json").read_bytes())
-    token = args.token_file.read_text().strip()
+    token = args.token_file.read_text(encoding="utf-8").strip()
     (manifest,) = (
         row["mapping"] for row in manifests if row["mapping"]["instrument"] == str(symbol)
     )

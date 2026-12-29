@@ -47,16 +47,14 @@ use crate::{
         enums::{LighterDeployment, LighterEnvironment},
         urls::lighter_chain_id,
     },
-    config::{LighterDataClientConfig, LighterExecutionClientConfig},
+    config::{LighterBinaryOptionsConfig, LighterDataClientConfig, LighterExecutionClientConfig},
     factories::{LighterDataClientFactory, LighterExecutionClientFactory},
     http::{
         client::{LighterHttpClient, LighterRawHttpClient},
         models::LighterSendTxRequest,
+        query::LighterEventKind,
     },
-    signing::{
-        auth_token::fresh_k,
-        tx::{ApproveIntegratorTxInfo, LighterTx, TxContext, TxInfoJson, sign_tx},
-    },
+    signing::tx::{ApproveIntegratorTxInfo, LighterTx, TxContext, TxInfoJson},
 };
 
 const TX_EXPIRY_MS: i64 = 5 * 60 * 1_000;
@@ -120,6 +118,7 @@ async fn submit_integrator_revocation(environment: LighterEnvironment) -> anyhow
 
     let raw = LighterRawHttpClient::new(environment, None, 30, None)?;
     let http = LighterHttpClient::from_raw(raw);
+    http.verify_ecdsa_api_key(Some(&credential)).await?;
     let next_nonce = http
         .get_next_nonce(credential.account_index(), credential.api_key_index())
         .await?
@@ -143,8 +142,9 @@ async fn submit_integrator_revocation(environment: LighterEnvironment) -> anyhow
         skip_nonce: 0,
     };
 
-    let l2_signed = sign_tx(&tx, chain_id, &credential.private_key()?, fresh_k()?)?;
-    let tx_info_str = TxInfoJson::approve_integrator(&tx, &l2_signed, "");
+    let signer = credential.tx_signer()?;
+    let l2_signed = signer.sign(&tx, chain_id)?;
+    let tx_info_str = TxInfoJson::approve_integrator(&tx, &l2_signed, "")?;
     let request = LighterSendTxRequest::new(tx.tx_type() as u8, tx_info_str);
     let response = http.send_tx(&request).await?;
 
@@ -197,8 +197,10 @@ pub fn lighter(m: &Bound<'_, PyModule>) -> PyResult<()> {
         LIGHTER_ROBINHOOD_CLIENT_ID = *LIGHTER_ROBINHOOD_CLIENT_ID,
         LIGHTER_ROBINHOOD_VENUE = *LIGHTER_ROBINHOOD_VENUE,
     );
+    m.add_class::<LighterBinaryOptionsConfig>()?;
     m.add_class::<LighterDeployment>()?;
     m.add_class::<LighterEnvironment>()?;
+    m.add_class::<LighterEventKind>()?;
     m.add_class::<LighterDataClientConfig>()?;
     m.add_class::<LighterDataClientFactory>()?;
     m.add_class::<LighterExecutionClientConfig>()?;

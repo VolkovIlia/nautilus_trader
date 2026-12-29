@@ -473,6 +473,7 @@ pub(crate) fn retained_replacement_updates(
         anyhow::ensure!(
             projected.status() == OrderStatus::Accepted
                 && !projected.has_pending_update_command()
+                && !projected.has_pending_quantity_upsizes()
                 && !projected.has_pending_cancel_command(),
             "retained replacement leaves unresolved commands"
         );
@@ -550,6 +551,16 @@ pub(crate) fn validate_modify_inventory(
     account: AccountId,
     commands: &[ModifyOrder],
 ) -> anyhow::Result<()> {
+    // A reconciliation timeout can restore Accepted while the venue can still
+    // fill the larger quantity. The in-flight index alone misses this exposure.
+    for id in cache.iter_client_order_ids_open(None, None, None, Some(&account)) {
+        let order = cache.order(&id).context("missing open order")?;
+        anyhow::ensure!(
+            !order.has_pending_quantity_upsizes(),
+            "replacement blocked by unresolved quantity increase for {id}"
+        );
+    }
+
     for id in cache.iter_client_order_ids_inflight(None, None, None, Some(&account)) {
         let order = cache.order(&id).context("missing in-flight order")?;
         anyhow::ensure!(

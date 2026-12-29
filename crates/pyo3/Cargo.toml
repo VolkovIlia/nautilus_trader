@@ -35,7 +35,7 @@ adapters = [
   "dep:nautilus-derive",
   "dep:nautilus-dydx",
   "dep:nautilus-finfeed",
-  "dep:nautilus-russian",
+  "dep:nautilus-gridnews",
   "dep:nautilus-hyperliquid",
   "dep:nautilus-interactive-brokers",
   "dep:nautilus-kalshi",
@@ -43,6 +43,7 @@ adapters = [
   "dep:nautilus-lighter",
   "dep:nautilus-okx",
   "dep:nautilus-polymarket",
+  "dep:nautilus-russian",
   "dep:nautilus-sandbox",
   "dep:nautilus-tardis",
 ]
@@ -81,7 +82,7 @@ extension-module = [
   "nautilus-dydx?/extension-module",
   "nautilus-execution/extension-module",
   "nautilus-finfeed?/extension-module",
-  "nautilus-russian?/extension-module",
+  "nautilus-gridnews?/extension-module",
   "nautilus-hyperliquid?/extension-module",
   "nautilus-indicators/extension-module",
   "nautilus-infrastructure/extension-module",
@@ -94,6 +95,7 @@ extension-module = [
   "nautilus-okx?/extension-module",
   "nautilus-portfolio/extension-module",
   "nautilus-polymarket?/extension-module",
+  "nautilus-russian?/extension-module",
   "nautilus-sandbox?/extension-module",
   "nautilus-persistence/extension-module",
   "nautilus-risk/extension-module",
@@ -117,13 +119,13 @@ high-precision = [
   "nautilus-derive?/high-precision",
   "nautilus-dydx?/high-precision",
   "nautilus-finfeed?/high-precision",
-  "nautilus-russian?/high-precision",
   "nautilus-hyperliquid?/high-precision",
   "nautilus-kalshi?/high-precision",
   "nautilus-kraken?/high-precision",
   "nautilus-lighter?/high-precision",
   "nautilus-okx?/high-precision",
   "nautilus-polymarket?/high-precision",
+  "nautilus-russian?/high-precision",
   "nautilus-sandbox?/high-precision",
   "nautilus-tardis?/high-precision",
 ]
@@ -190,6 +192,7 @@ nautilus-deribit = { workspace = true, optional = true, features = ["python"] }
 nautilus-derive = { workspace = true, optional = true, features = ["python"] }
 nautilus-dydx = { workspace = true, optional = true, features = ["python"] }
 nautilus-finfeed = { workspace = true, optional = true, features = ["python"] }
+nautilus-gridnews = { workspace = true, optional = true, features = ["python"] }
 nautilus-hyperliquid = { workspace = true, optional = true, features = [
   "python",
 ] }

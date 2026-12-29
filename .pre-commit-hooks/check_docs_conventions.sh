@@ -6,6 +6,7 @@
 # 2. `# Panics` sections that say "does not panic" (self-contradictory)
 # 3. `# Errors` on functions that don't return Result/Option
 # 4. Nonstandard Errors/Panics lead-ins and condition bullets without periods
+#    Rustdoc section order: Errors, Panics, Safety, Examples
 #
 # Cargo features (crates/**/Cargo.toml):
 # 5. Every non-default feature is listed once, in alphabetical order, under
@@ -173,9 +174,7 @@ check_feature_docs() {
   VIOLATIONS=$((VIOLATIONS + 1))
 }
 
-# =============================================================================
 # Rust doc sections: `# Panics` and `# Errors` (crates/**/*.rs)
-# =============================================================================
 
 # One awk pass reads every file with a matching heading and reports each
 # violation as a kind, line, function name, and path record; the path comes
@@ -418,10 +417,22 @@ if [[ -n "$doc_section_files" ]]; then
   ' <<< "$doc_section_files")
 fi
 
+rustdoc_order_output=""
+if [[ -d crates ]]; then
+  rustdoc_order_output=$(
+    (rg_workspace --files crates --type rust --glob '!**/generated/**' --null --sort path || test "$?" -eq 1) |
+      uv run --quiet --script "$(dirname "${BASH_SOURCE[0]}")/check_rustdoc_order.py"
+  )
+fi
+
 while IFS=$'\t' read -r kind line_num fn_name file; do
   [[ -z "$kind" ]] && continue
 
   case "$kind" in
+    section-order)
+      echo -e "${RED}Error:${NC} Rustdoc section \`# ${fn_name% *}\` must precede \`# ${fn_name#* }\` in $file:$line_num"
+      echo
+      ;;
     lead-in)
       echo -e "${RED}Error:${NC} Nonstandard \`# ${fn_name}\` lead-in in $file:$line_num"
       if [[ "$fn_name" == "Panics" ]]; then
@@ -471,7 +482,7 @@ while IFS=$'\t' read -r kind line_num fn_name file; do
       ;;
   esac
   VIOLATIONS=$((VIOLATIONS + 1))
-done <<< "$doc_section_output"
+done <<< "$doc_section_output"$'\n'"$rustdoc_order_output"
 
 while IFS= read -r manifest; do
   expected=$(manifest_feature_names "$manifest")
@@ -483,9 +494,7 @@ while IFS= read -r manifest; do
   check_feature_docs "$crate_dir/$lib_path" "# Feature Flags" true "$expected"
 done < <(rg_workspace --files crates -g Cargo.toml 2> /dev/null | LC_ALL=C sort)
 
-# =============================================================================
 # Markdown table checks (docs/**/*.md)
-# =============================================================================
 
 # One ripgrep pass per rule; each hit is reported as file:line:content. Hidden
 # files are included because the replaced find walk scanned them.
@@ -510,9 +519,7 @@ report_markdown_hits "Soft hyphen (U+00AD)" '\x{00AD}'
 # Table lines ending with a trailing hyphen on a word fragment
 report_markdown_hits "Trailing hyphen at end of table line" '^\|.*[a-z]-\s*$'
 
-# =============================================================================
 # Documentation site URL shape
-# =============================================================================
 
 # nautilustrader.io serves docs pages as directory URLs; the `.html` form 404s.
 # RELEASES.md is excluded because its entries record links as they were published, and

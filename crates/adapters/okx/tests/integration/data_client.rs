@@ -43,11 +43,10 @@ use nautilus_common::{
     messages::{
         DataEvent, DataResponse,
         data::{
-            BookResponse, InstrumentResponse, InstrumentsResponse,
-            OptionChainReferencePriceResponse, RequestBars, RequestBookSnapshot, RequestInstrument,
-            RequestInstruments, RequestOptionChainReferencePrice, RequestTrades,
-            SubscribeBookDepth, SubscribeQuotes, SubscribeTrades, UnsubscribeBookDepth,
-            UnsubscribeQuotes, UnsubscribeTrades,
+            BookResponse, InstrumentResponse, InstrumentsResponse, RequestBars,
+            RequestBookSnapshot, RequestFundingRates, RequestInstrument, RequestInstruments,
+            RequestOptionChainReferencePrice, RequestTrades, SubscribeBookDepth, SubscribeQuotes,
+            SubscribeTrades, UnsubscribeBookDepth, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
     testing::wait_until_async,
@@ -56,20 +55,21 @@ use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::{BarType, Data},
     enums::BookType,
-    identifiers::{InstrumentId, OptionSeriesId},
+    identifiers::{ClientId, InstrumentId, OptionSeriesId},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
 };
 use nautilus_okx::{
     common::{
         consts::{OKX_CLIENT_ID, OKX_VENUE, resolve_book_depth},
-        enums::{OKXEnvironment, OKXInstrumentType},
+        enums::{OKXContractType, OKXEnvironment, OKXInstrumentType},
     },
     config::OKXDataClientConfig,
     data::OKXDataClient,
 };
-use nautilus_testkit::events::{collect_data_events_until_response, drain_data_events};
+use nautilus_testkit::events::collect_data_events_until_response;
 use rstest::rstest;
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use ustr::Ustr;
 
@@ -77,13 +77,13 @@ use ustr::Ustr;
 struct TestServerState {
     instrument_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     option_summary_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
-    option_summary_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     rpi_book_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     spread_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     fail_spreads: bool,
     fail_instruments: bool,
     fail_rpi_book: bool,
     instrument_response: Option<Value>,
+    option_summary_response: Option<Value>,
     spread_response: Option<Value>,
 }
 
@@ -116,6 +116,7 @@ fn create_router(state: TestServerState) -> Router {
                 let state = instruments_state.clone();
                 async move {
                     state.instrument_queries.lock().await.push(params);
+
                     if state.fail_instruments {
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
@@ -133,13 +134,11 @@ fn create_router(state: TestServerState) -> Router {
                 let state = option_summary_state.clone();
                 async move {
                     state.option_summary_queries.lock().await.push(params);
-                    let response = state
-                        .option_summary_response
-                        .lock()
-                        .await
-                        .clone()
-                        .unwrap_or_else(|| load_test_data("http_get_option_summary.json"));
-                    Json(response).into_response()
+
+                    match state.option_summary_response {
+                        Some(response) => Json(response).into_response(),
+                        None => (StatusCode::INTERNAL_SERVER_ERROR, "unavailable").into_response(),
+                    }
                 }
             }),
         )
@@ -149,6 +148,7 @@ fn create_router(state: TestServerState) -> Router {
                 let state = rpi_book_state.clone();
                 async move {
                     state.rpi_book_queries.lock().await.push(params);
+
                     if state.fail_rpi_book {
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
@@ -201,6 +201,7 @@ fn candles_route() -> axum::routing::MethodRouter {
         let limit = params
             .get("limit")
             .map_or(100, |v| v.parse::<usize>().unwrap());
+
         let data: Vec<Value> = (0..1_440)
             .rev()
             .map(|index| first_ms + index * 60_000)
@@ -213,6 +214,7 @@ fn candles_route() -> axum::routing::MethodRouter {
                 candle
             })
             .collect();
+
         Json(json!({"code": "0", "msg": "", "data": data}))
     })
 }
@@ -270,13 +272,28 @@ fn create_test_data_client(
     OKXDataClient,
     tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
 ) {
+    create_test_data_client_with_config(
+        addr,
+        OKXDataClientConfig {
+            load_spreads,
+            ..OKXDataClientConfig::default()
+        },
+    )
+}
+
+fn create_test_data_client_with_config(
+    addr: SocketAddr,
+    config: OKXDataClientConfig,
+) -> (
+    OKXDataClient,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(tx);
 
     let base_url = format!("http://{addr}");
+
     let config = OKXDataClientConfig {
-        instrument_types: vec![OKXInstrumentType::Spot],
-        load_spreads,
         base_url_http: Some(base_url),
         base_url_ws_public: Some(format!("ws://{addr}/ws/public")),
         base_url_ws_business: Some(format!("ws://{addr}/ws/business")),
@@ -285,7 +302,7 @@ fn create_test_data_client(
         max_retries: 0,
         retry_delay_initial_ms: 1,
         retry_delay_max_ms: 1,
-        ..OKXDataClientConfig::default()
+        ..config
     };
 
     let client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("OKX data client");
@@ -296,7 +313,6 @@ fn create_test_data_client(
 async fn test_failed_connect_tears_down_public_websocket_before_retry() {
     let (addr, ws_state) = start_data_session_failure_server().await;
     let (mut client, _rx) = create_test_data_client(addr, true);
-
     for attempt in 1..=2 {
         let error = client.connect().await.unwrap_err();
         assert!(
@@ -385,22 +401,6 @@ fn book_response(events: &[DataEvent]) -> Option<&BookResponse> {
     })
 }
 
-fn option_chain_reference_price_response(
-    events: &[DataEvent],
-) -> &OptionChainReferencePriceResponse {
-    events
-        .iter()
-        .find_map(|event| match event {
-            DataEvent::Response(DataResponse::OptionChainReferencePrice(response)) => {
-                Some(response)
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            panic!("expected DataResponse::OptionChainReferencePrice, received {events:?}")
-        })
-}
-
 #[rstest]
 #[case::depth_0_passes_through(0, 0)]
 #[case::depth_400_passes_through(400, 400)]
@@ -451,10 +451,13 @@ async fn test_request_instruments_includes_spreads_when_enabled() {
         .iter()
         .find(|instrument| instrument.id() == InstrumentId::from("BTC-USD.OKX"))
         .expect("BTC-USD instrument");
+
     let InstrumentAny::CurrencyPair(rpi_pair) = rpi_instrument else {
         panic!("expected BTC-USD currency pair");
     };
+
     let rpi_info = rpi_pair.info.as_ref().expect("RPI spacing info");
+
     let spread_ids = response
         .data
         .iter()
@@ -463,14 +466,23 @@ async fn test_request_instruments_includes_spreads_when_enabled() {
             _ => None,
         })
         .collect::<Vec<_>>();
+
     let instrument_queries = state.instrument_queries.lock().await;
     let spread_queries = state.spread_queries.lock().await;
 
     assert_eq!(spread_ids.len(), 2);
     assert_eq!(rpi_info.get_u64("okx_rpi_min_level"), Some(5));
     assert_eq!(rpi_info.get_str("okx_rpi_min_px_band"), Some("20"));
-    assert!(spread_ids.contains(&"ETH-USD-SWAP_ETH-USD-231229.OKX".to_string()));
-    assert!(spread_ids.contains(&"BTC-USDT_BTC-USDT-SWAP.OKX".to_string()));
+    assert!(
+        spread_ids
+            .iter()
+            .any(|i: &String| i == "ETH-USD-SWAP_ETH-USD-231229.OKX")
+    );
+    assert!(
+        spread_ids
+            .iter()
+            .any(|i: &String| i == "BTC-USDT_BTC-USDT-SWAP.OKX")
+    );
     assert_eq!(instrument_queries.len(), 1);
     assert_eq!(
         instrument_queries[0].get("instType").map(String::as_str),
@@ -490,6 +502,7 @@ async fn test_request_instruments_fails_with_the_rows_when_spread_endpoint_fails
         fail_spreads: true,
         ..TestServerState::default()
     };
+
     let addr = start_test_server(state.clone()).await;
     let (client, mut rx) = create_test_data_client(addr, true);
 
@@ -575,11 +588,14 @@ async fn test_request_instruments_fails_with_the_rows_when_a_definition_fails_to
     #[case] state: TestServerState,
     #[case] unparsable: &str,
     #[case] expected_ids: &[&str],
+    #[values(false, true)] bounded: bool,
 ) {
     let addr = start_test_server(state).await;
     let (client, mut rx) = create_test_data_client(addr, true);
 
-    let request = request_instruments();
+    let start = bounded.then(|| "2026-12-26T22:00:00Z".parse().unwrap());
+    let mut request = request_instruments();
+    request.start = start;
     let request_id = request.request_id;
     client
         .request_instruments(request)
@@ -591,6 +607,8 @@ async fn test_request_instruments_fails_with_the_rows_when_a_definition_fails_to
             if !matches!(event, DataEvent::Data(Data::Instrument(_))) {
                 break event;
             }
+
+            assert!(!bounded, "dated request published {event:?}");
         }
     })
     .await
@@ -612,6 +630,8 @@ async fn test_request_instruments_fails_with_the_rows_when_a_definition_fails_to
 
     assert_eq!(failure.request_id, request_id);
     assert!(failure.reason.contains(unparsable), "{}", failure.reason);
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.start, start.map(UnixNanos::from));
     assert_eq!(ids, expected_ids);
 }
 
@@ -663,98 +683,206 @@ async fn test_request_instrument_returns_spread_when_enabled() {
 }
 
 #[rstest]
+#[case::spread(
+    "BTC-USDT_BTC-USDT-SWAP.OKX",
+    OKXInstrumentType::Spot,
+    None,
+    "Instrument BTC-USDT_BTC-USDT-SWAP.OKX is a spread but load_spreads is false"
+)]
+#[case::product_type(
+    "BTC-USD-SWAP.OKX",
+    OKXInstrumentType::Spot,
+    None,
+    "Instrument BTC-USD-SWAP.OKX type Swap not in configured types [Spot]"
+)]
+#[case::contract_type(
+    "BTC-USD-SWAP.OKX",
+    OKXInstrumentType::Swap,
+    Some(OKXContractType::Linear),
+    "Instrument BTC-USD-SWAP.OKX filtered out by contract_types config"
+)]
 #[tokio::test]
-async fn test_request_instrument_emits_no_spread_when_disabled() {
-    let state = TestServerState::default();
+async fn test_request_instrument_filter_completes_the_request(
+    #[case] instrument_id: &str,
+    #[case] instrument_type: OKXInstrumentType,
+    #[case] contract_type: Option<OKXContractType>,
+    #[case] reason: &str,
+) {
+    let state = TestServerState {
+        instrument_response: Some(load_test_data("http_get_instruments_swap.json")),
+        ..TestServerState::default()
+    };
+
     let addr = start_test_server(state.clone()).await;
-    let (client, mut rx) = create_test_data_client(addr, false);
 
-    client
-        .request_instrument(request_instrument("BTC-USDT_BTC-USDT-SWAP.OKX"))
-        .expect("request_instrument");
+    let config = OKXDataClientConfig {
+        instrument_types: vec![instrument_type],
+        contract_types: contract_type.map(|contract_type| vec![contract_type]),
+        ..OKXDataClientConfig::default()
+    };
 
-    // This path emits no response, so retain a bounded absence window.
-    let events = drain_data_events(&mut rx, Duration::from_secs(1)).await;
-    let spread_queries = state.spread_queries.lock().await;
+    let (mut client, mut rx) = create_test_data_client_with_config(addr, config);
+    let request = request_instrument(instrument_id);
+    let request_id = request.request_id;
 
-    assert!(instrument_response(&events).is_none());
-    assert_eq!(spread_queries.len(), 1);
+    client.request_instrument(request).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the filtered instrument request was never completed")
+        .expect("data event channel closed");
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected instrument request failure, received {event:?}");
+    };
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(failure.reason, reason);
+    assert!(failure.response.is_none());
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(
+        state.spread_queries.lock().await.len() + state.instrument_queries.lock().await.len(),
+        1
+    );
 }
 
 #[rstest]
-#[case::valid("OPTION", "97000.125", Some("97000.125"))]
-#[case::zero("OPTION", "0", None)]
-#[case::negative("OPTION", "-1", None)]
-#[case::invalid("OPTION", "not_a_number", None)]
-#[case::non_option("SWAP", "97000.125", None)]
+#[case::valid(
+    Some(option_summary("valid")),
+    Ok(Some(Price::from_decimal(dec!(48291.85018936337323)).unwrap())),
+)]
+#[case::exact(
+    Some(option_summary_with(1, "fwdPx", "97000.125")),
+    Ok(Some(Price::from("97000.125")))
+)]
+#[case::invalid_other_option(
+    Some(option_summary_with(0, "fwdPx", "not_a_number")),
+    Ok(Some(Price::from_decimal(dec!(48291.85018936337323)).unwrap())),
+)]
+#[case::empty(Some(option_summary("empty")), Ok(None))]
+#[case::unavailable(Some(option_summary_with(1, "fwdPx", "")), Ok(None))]
+#[case::zero(Some(option_summary_with(1, "fwdPx", "0")), Ok(None))]
+#[case::negative(Some(option_summary_with(1, "fwdPx", "-1")), Ok(None))]
+#[case::non_option(Some(option_summary_with(1, "instType", "SWAP")), Ok(None))]
+#[case::unmatched(
+    Some(option_summary_with(1, "instId", "BTC-USD-261231-45500-P")),
+    Ok(None)
+)]
+#[case::invalid(
+    Some(option_summary_with(1, "fwdPx", "not_a_number")),
+    Err("invalid fwdPx for BTC-USD-261230-45500-P.OKX: Invalid decimal: unknown character".to_string())
+)]
+#[case::whitespace(
+    Some(option_summary_with(1, "fwdPx", " ")),
+    Err("invalid fwdPx for BTC-USD-261230-45500-P.OKX: Invalid decimal: unknown character".to_string())
+)]
+#[case::overflow(
+    Some(option_summary_with(1, "fwdPx", "999999999999999999")),
+    Err(format!(
+        "invalid fwdPx for BTC-USD-261230-45500-P.OKX: {}",
+        Price::from_decimal(dec!(999999999999999999)).unwrap_err()
+    ))
+)]
+#[case::provider_error(
+    Some(option_summary("error")),
+    Err("OKX error 51000: Parameter expTime error".to_string())
+)]
+#[case::http_failure(
+    None,
+    Err("Temporary HTTP status code 500 Internal Server Error: unavailable".to_string())
+)]
 #[tokio::test]
 async fn test_option_chain_reference_price_response(
-    #[case] instrument_type: &str,
-    #[case] value: &str,
-    #[case] expected: Option<&str>,
+    #[case] option_summary_response: Option<Value>,
+    #[case] expected: Result<Option<Price>, String>,
 ) {
-    let state = TestServerState::default();
-    *state.option_summary_response.lock().await = Some(json!({
-        "code": "0",
-        "msg": "",
-        "data": [{
-            "instType": instrument_type,
-            "instId": "BTC-USD-241217-92000-C",
-            "uly": "BTC-USD",
-            "bidVol": "0.45",
-            "askVol": "0.46",
-            "markVol": "0.455",
-            "fwdPx": value,
-            "ts": "1734166000000"
-        }]
-    }));
+    let state = TestServerState {
+        option_summary_response,
+        ..Default::default()
+    };
+
     let addr = start_test_server(state.clone()).await;
-    let (client, mut rx) = create_test_data_client(addr, false);
-    let series_id = OptionSeriesId::new_derived(
-        *OKX_VENUE,
-        Ustr::from("BTC"),
-        Ustr::from("USD"),
-        UnixNanos::from(1_734_393_600_000_000_000),
-    );
-    let instrument_id = InstrumentId::from("BTC-USD-241217-92000-C.OKX");
-    let params = Params::new([("test-case".to_string(), json!(instrument_type))].into());
+    let (mut client, mut rx) = create_test_data_client(addr, false);
+    let series_id =
+        OptionSeriesId::from_expiry("OKX", "BTC", "USD", "2026-12-30T08:00:00Z", None).unwrap();
+    let instrument_id = InstrumentId::from("BTC-USD-261230-45500-P.OKX");
+    let client_id = ClientId::new("OKX-OPTIONS");
+    let params = Params::new([("test-case".to_string(), json!("reference-price"))].into());
+    let request_id = UUID4::new();
 
     let request = RequestOptionChainReferencePrice::new(
         series_id,
         instrument_id,
-        Some(*OKX_CLIENT_ID),
-        UUID4::new(),
+        Some(client_id),
+        request_id,
         UnixNanos::from(42),
         Some(params.clone()),
     );
-    let request_id = request.request_id;
+
     let clock = get_atomic_clock_realtime();
     let before_ns = clock.get_time_ns();
 
     client
         .request_option_chain_reference_price(request)
-        .expect("request option-chain reference price");
-    let events =
-        collect_data_events_until_response(&mut rx, request_id, Duration::from_secs(5)).await;
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("option-chain reference price request was never completed")
+        .expect("data event channel closed");
     let after_ns = clock.get_time_ns();
-    let response = option_chain_reference_price_response(&events);
-    let queries = state.option_summary_queries.lock().await;
+    client.disconnect().await.unwrap();
 
-    assert_eq!(response.correlation_id, request_id);
-    assert_eq!(response.client_id, *OKX_CLIENT_ID);
-    assert_eq!(response.series_id, series_id);
-    assert_eq!(response.price, expected.map(Price::from));
-    assert!(response.ts_init >= before_ns && response.ts_init <= after_ns);
-    assert_eq!(response.params, Some(params));
-    assert_eq!(queries.len(), 1);
+    match (expected, event) {
+        (Ok(price), DataEvent::Response(DataResponse::OptionChainReferencePrice(response))) => {
+            assert_eq!(response.correlation_id, request_id);
+            assert_eq!(response.client_id, client_id);
+            assert_eq!(response.series_id, series_id);
+            assert_eq!(response.price, price);
+            assert_eq!(
+                response.price.map(|p| p.precision),
+                price.map(|p| p.precision)
+            );
+            assert!((before_ns..=after_ns).contains(&response.ts_init));
+            assert_eq!(response.params, Some(params));
+        }
+        (Err(reason), DataEvent::RequestFailed(failure)) => {
+            assert_eq!(failure.request_id, request_id);
+            assert!(failure.response.is_none());
+            let expected = format!(
+                "failed to request OKX option-chain reference price for {series_id}: {reason}"
+            );
+            assert_eq!(failure.reason, expected);
+        }
+        (expected, event) => panic!("expected {expected:?}, received {event:?}"),
+    }
+
     assert_eq!(
-        queries[0].get("instFamily").map(String::as_str),
-        Some("BTC-USD")
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
     );
+    let queries = state.option_summary_queries.lock().await;
     assert_eq!(
-        queries[0].get("expTime").map(String::as_str),
-        Some("241217")
+        *queries,
+        [HashMap::from([
+            ("instFamily".to_string(), "BTC-USD".to_string()),
+            ("expTime".to_string(), "261230".to_string()),
+        ])]
     );
+}
+
+fn option_summary(name: &str) -> Value {
+    load_test_data("option_summary_responses.json")[name].take()
+}
+
+fn option_summary_with(row: usize, field: &str, value: &str) -> Value {
+    let mut response = option_summary("valid");
+    response["data"][row][field] = json!(value);
+    response
 }
 
 #[rstest]
@@ -783,6 +911,7 @@ async fn test_rpi_request_book_snapshot_routes_to_rpi_endpoint() {
         UnixNanos::default(),
         Some(params),
     );
+
     let request_id = request.request_id;
     client
         .request_book_snapshot(request)
@@ -1028,6 +1157,297 @@ async fn test_request_bars_sends_a_completed_envelope_only_for_a_covered_window(
         }
         other => panic!("unexpected event {other:?}"),
     }
+}
+
+const MARKET_DATA_ROUTES: [(&str, &str); 6] = [
+    ("/api/v5/market/books", "http_get_order_book.json"),
+    ("/api/v5/market/books-rpi", "http_get_rpi_order_book.json"),
+    ("/api/v5/market/history-trades", "http_get_trades.json"),
+    ("/api/v5/market/candles", "http_get_candlesticks.json"),
+    (
+        "/api/v5/public/funding-rate-history",
+        "http_get_funding_rate_history.json",
+    ),
+    ("/api/v5/public/opt-summary", "http_get_option_summary.json"),
+];
+
+async fn start_gated_market_data_server(
+    gate: Arc<tokio::sync::Semaphore>,
+    entered: tokio::sync::mpsc::UnboundedSender<&'static str>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let ws_state = Arc::new(WsTeardownState::default());
+    let mut router = Router::new().route(
+        "/api/v5/public/instruments",
+        get(|| async { Json(load_test_data("http_get_instruments_spot.json")) }),
+    );
+
+    for path in ["/ws/public", "/ws/business"] {
+        router = router.route(
+            path,
+            get(handle_public_ws_upgrade).with_state(ws_state.clone()),
+        );
+    }
+
+    for (path, fixture) in MARKET_DATA_ROUTES {
+        let gate = gate.clone();
+        let entered = entered.clone();
+        router = router.route(
+            path,
+            get(move || async move {
+                entered.send(path).unwrap();
+                gate.acquire().await.unwrap().forget();
+                Json(load_test_data(fixture))
+            }),
+        );
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, server)
+}
+
+fn request_market_data(
+    client: &OKXDataClient,
+) -> [(UUID4, &'static str, anyhow::Result<()>); MARKET_DATA_ROUTES.len()] {
+    let [book, rpi, trades, bars, funding, option] = std::array::from_fn(|_| UUID4::new());
+    let spot_id = InstrumentId::from("BTC-USD.OKX");
+    let swap_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+    let option_id = InstrumentId::from("BTC-USD-241217-92000-C.OKX");
+    let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
+    let series_id = OptionSeriesId::new_derived(
+        *OKX_VENUE,
+        Ustr::from("BTC"),
+        Ustr::from("USD"),
+        UnixNanos::from(1_734_393_600_000_000_000),
+    );
+    let ts_init = UnixNanos::from(42);
+    let limit = NonZeroUsize::new(1);
+    let params = Params::new([("rpi".to_string(), json!(true))].into());
+    let snapshot = |id, params| RequestBookSnapshot::new(spot_id, limit, None, id, ts_init, params);
+    let standard_request = snapshot(book, None);
+    let rpi_request = snapshot(rpi, Some(params));
+    let trades_request =
+        RequestTrades::new(spot_id, None, None, limit, None, trades, ts_init, None);
+    let bars_request = RequestBars::new(bar_type, None, None, limit, None, bars, ts_init, None);
+    let funding_request =
+        RequestFundingRates::new(swap_id, None, None, None, None, funding, ts_init, None);
+    let option_request =
+        RequestOptionChainReferencePrice::new(series_id, option_id, None, option, ts_init, None);
+
+    [
+        (
+            book,
+            "book snapshot request",
+            client.request_book_snapshot(standard_request),
+        ),
+        (
+            rpi,
+            "book snapshot request",
+            client.request_book_snapshot(rpi_request),
+        ),
+        (
+            trades,
+            "trades request",
+            client.request_trades(trades_request),
+        ),
+        (bars, "bars request", client.request_bars(bars_request)),
+        (
+            funding,
+            "funding rates request",
+            client.request_funding_rates(funding_request),
+        ),
+        (
+            option,
+            "option-chain reference price request",
+            client.request_option_chain_reference_price(option_request),
+        ),
+    ]
+}
+
+async fn assert_market_data_cancellations(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    mut expected: HashMap<UUID4, &'static str>,
+) {
+    for _ in 0..expected.len() {
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("pending market data request must complete at shutdown");
+
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected market data cancellation, received {event:?}");
+        };
+
+        let description = expected
+            .remove(&failure.request_id)
+            .expect("one event per request");
+        assert_eq!(failure.reason, format!("OKX {description} cancelled"));
+        assert!(failure.response.is_none());
+    }
+}
+
+#[rstest]
+#[case::stop("stop")]
+#[case::reset("reset")]
+#[case::disconnect("disconnect")]
+#[case::dispose("dispose")]
+#[tokio::test]
+async fn shutdown_completes_gated_market_data_requests(#[case] boundary: &str) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server) = start_gated_market_data_server(gate.clone(), entered).await;
+    let (mut client, mut rx) = create_test_data_client(addr, false);
+    client.connect().await.unwrap();
+
+    while let Ok(event) = rx.try_recv() {
+        assert!(matches!(event, DataEvent::Data(Data::Instrument(_))));
+    }
+
+    let expected = request_market_data(&client).map(|(id, description, result)| {
+        result.unwrap();
+        (id, description)
+    });
+
+    let mut paths: Vec<_> = Vec::new();
+
+    for _ in MARKET_DATA_ROUTES {
+        let path = tokio::time::timeout(Duration::from_secs(3), arrivals.recv())
+            .await
+            .expect("request must reach its HTTP gate")
+            .unwrap();
+        paths.push(path);
+    }
+
+    let mut expected_paths = MARKET_DATA_ROUTES.map(|(path, _)| path);
+    paths.sort_unstable();
+    expected_paths.sort_unstable();
+    assert_eq!(paths, expected_paths);
+
+    let failures = assert_market_data_cancellations(&mut rx, expected.into());
+
+    if boundary == "disconnect" {
+        let mut disconnect = std::pin::pin!(client.disconnect());
+        assert!(futures_util::poll!(disconnect.as_mut()).is_pending());
+        failures.await;
+        gate.add_permits(MARKET_DATA_ROUTES.len());
+        disconnect.await.unwrap();
+    } else {
+        match boundary {
+            "stop" => client.stop().unwrap(),
+            "reset" => client.reset().unwrap(),
+            "dispose" => client.dispose().unwrap(),
+            _ => unreachable!(),
+        }
+
+        failures.await;
+        gate.add_permits(MARKET_DATA_ROUTES.len());
+    }
+
+    for (_, _, result) in request_market_data(&client) {
+        assert!(result.is_err());
+    }
+
+    client.disconnect().await.unwrap();
+    assert_eq!(
+        arrivals.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+
+    client.connect().await.unwrap();
+
+    let responses = [
+        ("Book", None),
+        ("Book", None),
+        ("Trades", Some(1)),
+        ("Bars", Some(1)),
+        ("FundingRates", Some(2)),
+        ("OptionChainReferencePrice", None),
+    ];
+
+    let mut expected: HashMap<_, _> = request_market_data(&client)
+        .into_iter()
+        .zip(responses)
+        .map(|((id, _, result), response)| {
+            result.unwrap();
+            (id, response)
+        })
+        .collect();
+
+    gate.add_permits(MARKET_DATA_ROUTES.len());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !expected.is_empty() {
+            match rx.recv().await.unwrap() {
+                DataEvent::Response(response) => {
+                    let summary = (response.kind(), response.record_count());
+                    assert_eq!(expected.remove(response.correlation_id()), Some(summary));
+                    assert_eq!(response.client_id(), &*OKX_CLIENT_ID);
+                }
+                DataEvent::Data(Data::Instrument(_)) => {}
+                other => panic!("unexpected event after reconnect: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("new request generation must complete all six requests");
+
+    client.disconnect().await.unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn dropping_client_completes_pending_market_data_request() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server) = start_gated_market_data_server(gate.clone(), entered).await;
+    let (client, mut rx) = create_test_data_client(addr, false);
+
+    let request_id = UUID4::new();
+    let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+
+    let request = RequestFundingRates::new(
+        instrument_id,
+        None,
+        None,
+        None,
+        None,
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_funding_rates(request).unwrap();
+
+    let route = tokio::time::timeout(Duration::from_secs(3), arrivals.recv())
+        .await
+        .expect("request must reach its HTTP gate");
+    assert_eq!(route, Some("/api/v5/public/funding-rate-history"));
+
+    // Leave the admitted request as the only sender on the original channel
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(sender);
+    drop(client);
+
+    let expected = HashMap::from([(request_id, "funding rates request")]);
+    assert_market_data_cancellations(&mut rx, expected).await;
+    gate.add_permits(1);
+
+    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("all original senders must be dropped");
+    assert!(
+        event.is_none(),
+        "unexpected duplicate completion: {event:?}"
+    );
+    server.abort();
 }
 
 #[rstest]

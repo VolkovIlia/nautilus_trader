@@ -1293,6 +1293,7 @@ impl RecoveryFeeEvidence {
             snapshots.iter().all(|(id, order)| !working.contains(id)
                 || retained_day_limit(journal, *id, order)
                     && !order.has_pending_cancel_command()
+                    && !order.has_pending_quantity_upsizes()
                     && (!order.has_pending_update_command()
                         || updates.iter().any(|&(target, command)| target == *id
                             && order.has_pending_command(OrderStatus::PendingUpdate, command)))),

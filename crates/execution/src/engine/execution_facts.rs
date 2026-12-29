@@ -345,7 +345,8 @@ impl ExecutionFactIndex {
             .get(&(report.account_id, report.instrument_id, report.trade_id))
             .ok_or_else(|| anyhow::anyhow!("missing independently admitted execution fact"))?;
         anyhow::ensure!(
-            *source == client_id
+            !report.is_settlement
+                && *source == client_id
                 && fact.client_order_id.is_none_or(|id| id == order_id)
                 && report.client_order_id.is_none_or(|id| id == order_id)
                 && fact.venue_order_id == report.venue_order_id

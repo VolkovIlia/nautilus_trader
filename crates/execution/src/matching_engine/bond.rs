@@ -2026,7 +2026,7 @@ mod tests {
             4,
             now,
         );
-        // In L3, best_ask_size is the first resting order, not the level total.
+        // The best ask aggregates both L3 orders. Check individual FIFO quantities as well.
         let level = Price::from("98.00");
         // BookOrder equality only compares IDs, so snapshot all economic fields.
         let snapshot = |book: &OrderBook| {
@@ -2050,7 +2050,7 @@ mod tests {
         assert_eq!(preview.quantity, Quantity::from(2));
         assert_eq!(preview.dirty_consideration.amount_nanos, 1_592_680_000_000);
         assert_eq!(preview.book_sequence, 4);
-        assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
+        assert_eq!(depth.best_ask_size(), Some(Quantity::from(4)));
         assert_eq!(
             depth.get_quantity_at_level(level, OrderSide::Buy, 0),
             Quantity::from(4)
@@ -2180,7 +2180,7 @@ mod tests {
             execute_reserved_limit(&mut depth, &mut projection, &terms, stale, now, 0).is_err()
         );
         assert_eq!(projection.revision(), 1);
-        assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
+        assert_eq!(depth.best_ask_size(), Some(Quantity::from(4)));
         assert_eq!(
             depth.get_quantity_at_level(level, OrderSide::Buy, 0),
             Quantity::from(4)

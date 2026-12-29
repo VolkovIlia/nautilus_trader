@@ -7544,6 +7544,7 @@ pub(crate) mod tests {
                 cmd.ts_init,
                 false,
                 cmd.venue_order_id,
+                cmd.quantity,
             );
             marker.causation_id = Some(cmd.command_id);
             cache
@@ -7729,6 +7730,7 @@ pub(crate) mod tests {
                 at.into(),
                 false,
                 native.venue_order_id(),
+                native.pending_update_quantity(cmd.quantity),
             );
             pending.causation_id = Some(cmd.command_id);
             native.apply(OrderEventAny::PendingUpdate(pending)).unwrap();

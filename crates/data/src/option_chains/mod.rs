@@ -24,6 +24,12 @@ pub mod manager;
 pub(crate) mod local_delta;
 pub(crate) mod trade_reference;
 
+mod reference;
+
+#[cfg(test)]
+#[path = "../../tests/common/option_chains.rs"]
+mod fixtures;
+
 pub use aggregator::{OptionChainAggregator, RebalanceAction};
 pub use atm_tracker::AtmTracker;
 pub use handlers::{OptionChainGreeksHandler, OptionChainQuoteHandler, OptionChainSlicePublisher};
