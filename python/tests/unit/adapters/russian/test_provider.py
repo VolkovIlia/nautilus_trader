@@ -17323,8 +17323,18 @@ def test_indexed_bond_uses_only_confirmed_settlement_nominal(face: str) -> None:
         incomplete = decode([value, ISS_INDEXED_NOMINAL])
         with pytest.raises(ValueError, match="missing indexed settlement principal"):
             provider.bond_mark(item, raw, Decimal(100), board=incomplete)
-    with pytest.raises(ValueError, match="broker terms conflict"):
-        provider.bond_mark(item, raw, Decimal(100), board=decode([1001, ISS_INDEXED_NOMINAL]))
+
+    for principal in (1001, 999.25):
+        with pytest.raises(ValueError, match="broker terms conflict") as conflict:
+            provider.bond_mark(
+                item,
+                raw,
+                Decimal(100),
+                board=decode([principal, ISS_INDEXED_NOMINAL]),
+            )
+        assert str(item) in str(conflict.value)
+        assert "settlement 1970-01-02" in str(conflict.value)
+        assert f"expected nominal {principal} RUB, broker nominal 1000 RUB" in str(conflict.value)
     with pytest.raises(ValueError, match="broker indexed principal mismatch"):
         provider.bond_mark(item, raw, Decimal(100), board=decode([None, ISS_FIXED_NOMINAL]))
     with pytest.raises(ValueError, match="unavailable or expired"):

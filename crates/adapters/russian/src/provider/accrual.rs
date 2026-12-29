@@ -1315,10 +1315,18 @@ impl TBankInstrumentUniverse {
             self.isin(id)? == Some(row.isin.as_str())
                 && terms.money.currency == row.currency
                 && row.nominal_currency == nominal_currency
-                && expected_nominal == nominal
                 && row.tick == terms.money.price_increment
                 && Decimal::from(row.lot) == terms.money.lot_size,
             "broker terms conflict with ISS bond {id}"
+        );
+        anyhow::ensure!(
+            expected_nominal == nominal,
+            "broker terms conflict with ISS bond {id} for settlement {}: expected nominal {} {}, broker nominal {} {}",
+            row.settlement,
+            expected_nominal.normalize(),
+            row.nominal_currency,
+            nominal.normalize(),
+            nominal_currency,
         );
         let accrued = if needs_zero_calendar(row, source) {
             confirm_zero_calendar(row, calendar.context("missing foreign zero evidence")?)?;

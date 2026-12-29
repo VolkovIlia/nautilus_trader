@@ -180,6 +180,11 @@ Filter by `position.is_open` for current inventory. For supported RUB bonds,
 the fill price is a clean percentage of nominal and cash settlement includes
 accrued interest. The call neither submits orders nor restores strategy ownership.
 
+If the board and broker disagree on the nominal, check the settlement date
+and both amounts in the error. Refresh the ISS board, broker catalog and
+accrual calendar together before retrying. Keep the affected instrument
+out of trading until all sources agree, including after a date change.
+
 For production accounts with indexed bond fills or unequal commissions
 within an order, pass the saved, account-bound broker report descriptors.
 Use the same provider and tasks as for `spot_account_state`. Rust exposes
