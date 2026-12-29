@@ -24,7 +24,7 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, InstrumentClose, QuoteTick, TradeTick},
+    data::{Bar, BarType, InstrumentClose, InstrumentStatus, QuoteTick, TradeTick},
     enums::OrderSide,
     events::{AccountState, OrderInitialized, OrderSubmitted},
     financial::{DatedTerms, TermsBook},
@@ -1469,6 +1469,11 @@ pub struct PyTBankTradingStatus {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankTradingStatus {
+    /// Return the native feed event with order entry flags for replay.
+    fn to_instrument_status(&self) -> InstrumentStatus {
+        self.inner.to_instrument_status()
+    }
+
     #[getter]
     fn instrument_id(&self) -> InstrumentId {
         self.inner.instrument

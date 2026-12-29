@@ -23,7 +23,48 @@ use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
 use super::HasTsInit;
-use crate::{enums::MarketStatusAction, identifiers::InstrumentId};
+use crate::{
+    enums::{MarketStatusAction, OrderType},
+    identifiers::InstrumentId,
+};
+
+/// Order entry flags published independently of the exchange phase.
+/// These flags do not establish account access or available funds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OrderEntryPermissions {
+    pub limit: bool,
+    pub market: bool,
+}
+
+impl OrderEntryPermissions {
+    /// Encodes the flags in the existing instrument status trading event.
+    #[must_use]
+    pub fn trading_event(self) -> Ustr {
+        match (self.limit, self.market) {
+            (true, true) => "ORDER_ENTRY_LIMIT_AND_MARKET",
+            (true, false) => "ORDER_ENTRY_LIMIT_ONLY",
+            (false, true) => "ORDER_ENTRY_MARKET_ONLY",
+            (false, false) => "ORDER_ENTRY_NONE",
+        }
+        .into()
+    }
+
+    /// Checks the executable order type, including the result of a stop trigger.
+    #[must_use]
+    pub const fn allows(self, order_type: OrderType) -> bool {
+        match order_type {
+            OrderType::Limit
+            | OrderType::StopLimit
+            | OrderType::LimitIfTouched
+            | OrderType::TrailingStopLimit => self.limit,
+            OrderType::Market
+            | OrderType::StopMarket
+            | OrderType::MarketIfTouched
+            | OrderType::TrailingStopMarket => self.market,
+            OrderType::MarketToLimit => self.market && self.limit,
+        }
+    }
+}
 
 /// Represents an event that indicates a change in an instrument market status.
 #[repr(C)]
@@ -86,6 +127,19 @@ impl InstrumentStatus {
         }
     }
 
+    /// Returns explicit limit and market entry flags, if supplied by the feed.
+    #[must_use]
+    pub fn order_entry_permissions(&self) -> Option<OrderEntryPermissions> {
+        let (limit, market) = match self.trading_event?.as_str() {
+            "ORDER_ENTRY_LIMIT_AND_MARKET" => (true, true),
+            "ORDER_ENTRY_LIMIT_ONLY" => (true, false),
+            "ORDER_ENTRY_MARKET_ONLY" => (false, true),
+            "ORDER_ENTRY_NONE" => (false, false),
+            _ => return None,
+        };
+        Some(OrderEntryPermissions { limit, market })
+    }
+
     /// Returns the metadata for the type, for use with serialization formats.
     #[must_use]
     pub fn get_metadata(instrument_id: &InstrumentId) -> HashMap<String, String> {
@@ -125,6 +179,23 @@ mod tests {
 
     use super::*;
     use crate::data::stubs::stub_instrument_status;
+
+    #[rstest]
+    fn test_order_entry_permissions_round_trip(
+        #[values(false, true)] limit: bool,
+        #[values(false, true)] market: bool,
+    ) {
+        let mut status = create_test_instrument_status();
+        assert_eq!(status.order_entry_permissions(), None);
+        let flags = OrderEntryPermissions { limit, market };
+        status.trading_event = Some(flags.trading_event());
+        let restored: InstrumentStatus =
+            serde_json::from_slice(&serde_json::to_vec(&status).unwrap()).unwrap();
+        assert_eq!(restored.order_entry_permissions(), Some(flags));
+        assert_eq!(flags.allows(OrderType::Market), market);
+        assert_eq!(flags.allows(OrderType::StopLimit), limit);
+        assert_eq!(flags.allows(OrderType::MarketToLimit), market && limit);
+    }
 
     fn create_test_instrument_status() -> InstrumentStatus {
         InstrumentStatus::new(

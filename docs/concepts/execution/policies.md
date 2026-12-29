@@ -108,6 +108,14 @@ The **dispatch record is process-local**: a reset clears it, and it is absent af
 a still-`INITIALIZED` dispatched order is treated like any other unrouted order until client events or a
 matching venue order report resolves it.
 
+When an instrument status carries explicit order entry permissions, the risk and execution
+engines check the requested type on submission and amendment, including each member of a batch.
+A market-to-limit order needs both permissions. A locally emulated stop waits until its target
+allows the released order type. The simulated exchange checks permissions again on arrival and
+before triggering a working stop. A change in permissions alone leaves resting limit orders
+in the book. Cancellations remain available. Feeds without these flags retain their existing
+behavior.
+
 For MOEX and TBANK_DFA, loss of a subscribed trading status can block submissions and amendments.
 The risk and execution engines check the cache independently. A decision queued before recovery
 remains ineligible if its command timestamp precedes either the event or receipt time of the

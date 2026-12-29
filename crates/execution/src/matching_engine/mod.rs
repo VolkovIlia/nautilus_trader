@@ -54,6 +54,7 @@ use nautilus_model::{
         QuoteTick, TradeTick,
         bar::BarTickSizes,
         order::{BookOrder, OrderId},
+        status::OrderEntryPermissions,
     },
     enums::{
         AccountType, AggressorSide, BookAction, BookType, ContingencyType, InstrumentClass,
@@ -166,6 +167,7 @@ pub struct OrderMatchingEngine {
     last_quote_bid: Option<Price>,
     last_quote_ask: Option<Price>,
     trading_status_gap: TradingStatusGap,
+    order_entry: Option<OrderEntryPermissions>,
     book_reopen: Option<(UnixNanos, UnixNanos)>,
     pending_l2_snapshot: Option<Box<OrderBook>>,
     trailing_reopen_prices: ReopenPrices,
@@ -187,6 +189,29 @@ impl Debug for OrderMatchingEngine {
             .field("instrument", &self.instrument.id())
             .finish()
     }
+}
+
+// A price indication or short sale update alone does not reopen order entry.
+fn neutral_entry_update(status: &InstrumentStatus) -> bool {
+    matches!(
+        status.action,
+        MarketStatusAction::None
+            | MarketStatusAction::ShortSellRestrictionChange
+            | MarketStatusAction::NewPriceIndication
+    ) && status.order_entry_permissions().is_none()
+}
+
+pub(crate) fn cached_order_entry(
+    cache: &Cache,
+    id: &InstrumentId,
+) -> Option<OrderEntryPermissions> {
+    for index in 0.. {
+        let status = cache.instrument_status_at_index(id, index)?;
+        if !neutral_entry_update(status) {
+            return status.order_entry_permissions();
+        }
+    }
+    None
 }
 
 pub(crate) fn continuous_action(status: &InstrumentStatus) -> MarketStatusAction {
@@ -286,6 +311,7 @@ impl OrderMatchingEngine {
             last_quote_bid: None,
             last_quote_ask: None,
             trading_status_gap: TradingStatusGap::default(),
+            order_entry: None,
             book_reopen: None,
             pending_l2_snapshot: None,
             trailing_reopen_prices: ReopenPrices::default(),
@@ -382,6 +408,7 @@ impl OrderMatchingEngine {
         self.queue_stale_scratch.clear();
         self.queue_trade_entries.clear();
         self.trading_status_gap = TradingStatusGap::default();
+        self.order_entry = None;
         self.book_reopen = None;
         self.pending_l2_snapshot = None;
         self.trailing_reopen_prices = ReopenPrices::default();
@@ -2128,6 +2155,9 @@ impl OrderMatchingEngine {
             return;
         }
         self.trading_status_gap.observe(status);
+        if !neutral_entry_update(status) {
+            self.order_entry = status.order_entry_permissions();
+        }
         let action = continuous_action(status);
         let was_open = self.market_status == MarketStatus::Open;
         self.process_status(action);
@@ -2896,6 +2926,15 @@ impl OrderMatchingEngine {
                 );
             }
 
+            if self
+                .order_entry
+                .is_some_and(|flags| !flags.allows(order.order_type()))
+            {
+                break 'validate Some(
+                    format!("Order type unavailable for {}", self.instrument.id()).into(),
+                );
+            }
+
             // Contingent orders checks
             if self.config.support_contingent_orders {
                 if let Some(parent_order_id) = order.parent_order_id() {
@@ -3378,6 +3417,23 @@ impl OrderMatchingEngine {
                 return;
             }
         };
+
+        if self
+            .order_entry
+            .is_some_and(|flags| !flags.allows(order.order_type()))
+        {
+            self.generate_order_modify_rejected(
+                command.trader_id,
+                command.strategy_id,
+                command.instrument_id,
+                command.client_order_id,
+                format!("Order type unavailable for {}", self.instrument.id()).into(),
+                command.venue_order_id,
+                Some(account_id),
+                Some(command.command_id),
+            );
+            return;
+        }
 
         let update_success = self.update_order(
             &order,
@@ -7413,6 +7469,16 @@ impl OrderMatchingEngine {
 
         if order.is_closed() {
             log::debug!("Cannot trigger stop order: {client_order_id} already closed");
+            return;
+        }
+
+        // A working stop may have been accepted in an earlier phase.
+        // Already triggered limit orders retain their place in the book.
+        if order.is_triggered() != Some(true)
+            && self
+                .order_entry
+                .is_some_and(|flags| !flags.allows(order.order_type()))
+        {
             return;
         }
 

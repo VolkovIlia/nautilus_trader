@@ -6,7 +6,9 @@ use std::{collections::HashSet, time::Duration};
 use anyhow::Context;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::{Data, IndexPriceUpdate, InstrumentClose, InstrumentStatus},
+    data::{
+        Data, IndexPriceUpdate, InstrumentClose, InstrumentStatus, status::OrderEntryPermissions,
+    },
     identifiers::InstrumentId,
 };
 use prost::Message;
@@ -14,7 +16,7 @@ use tonic::Streaming;
 
 use crate::{
     grpc::{Ping, Quotation, decimal, open_stream, stream_init_time, timestamp},
-    market::{MarketLastPrice, MarketMapping},
+    market::{MarketLastPrice, MarketMapping, TradingStatus},
     tbank::{Environment, TBankClient},
 };
 
@@ -28,7 +30,7 @@ pub(crate) enum Kind {
 pub(crate) const MAX_SNAPSHOT_BATCH: usize = 16;
 
 pub(super) enum Observation {
-    Status(String, UnixNanos, UnixNanos),
+    Status(String, UnixNanos, UnixNanos, Option<OrderEntryPermissions>),
     Index(MarketLastPrice),
     Close(InstrumentClose),
 }
@@ -115,6 +117,10 @@ struct Status {
     code: i32,
     #[prost(message, optional, tag = "3")]
     time: Option<prost_types::Timestamp>,
+    #[prost(bool, tag = "4")]
+    limit_orders: bool,
+    #[prost(bool, tag = "5")]
+    market_orders: bool,
     #[prost(string, tag = "6")]
     uid: String,
 }
@@ -248,6 +254,10 @@ fn decode(
                 source(status.code)?.to_owned(),
                 at,
                 now,
+                Some(OrderEntryPermissions {
+                    limit: status.limit_orders,
+                    market: status.market_orders,
+                }),
             )))
         }
         (_, None, None, Some(ping)) if ping.stream_id == stream_id => {
@@ -365,13 +375,26 @@ pub(super) struct Observer {
     last_index: Option<IndexPriceUpdate>,
     last_close: Option<InstrumentClose>,
     previous: Option<String>,
+    permissions: Option<OrderEntryPermissions>,
     status_revision: u64,
     last_event: Option<UnixNanos>,
 }
 
+impl From<TradingStatus> for Observation {
+    fn from(status: TradingStatus) -> Self {
+        let permissions = status.order_entry_permissions();
+        Self::Status(
+            status.source_status,
+            status.observed_at,
+            status.observed_at,
+            Some(permissions),
+        )
+    }
+}
+
 impl Observation {
     pub(super) fn unavailable(at: UnixNanos) -> Self {
-        Self::Status("STATUS_UNAVAILABLE".to_owned(), at, at)
+        Self::Status("STATUS_UNAVAILABLE".to_owned(), at, at, None)
     }
 
     pub(super) async fn snapshot(
@@ -409,11 +432,7 @@ impl Observation {
         }
 
         match client.trading_status(mapping).await {
-            Ok(status) => Some(Self::Status(
-                status.source_status,
-                status.observed_at,
-                status.observed_at,
-            )),
+            Ok(status) => Some(status.into()),
             Err(e) => {
                 log::warn!(
                     "T-Bank status unavailable for {}: {e:#}",
@@ -460,8 +479,8 @@ impl Observer {
                 self.last_close = Some(close);
                 Some(Data::InstrumentClose(close))
             }
-            Observation::Status(source, at, received) => self
-                .update(instrument, &source, at, received)
+            Observation::Status(source, at, received, permissions) => self
+                .update(instrument, &source, at, received, permissions)
                 .map(Data::InstrumentStatus),
         }
     }
@@ -496,6 +515,7 @@ impl Observer {
         source: &str,
         at: UnixNanos,
         received: UnixNanos,
+        permissions: Option<OrderEntryPermissions>,
     ) -> Option<InstrumentStatus> {
         if self.last_event.is_some_and(|last| at < last) {
             return None;
@@ -504,11 +524,12 @@ impl Observer {
         self.last_event = Some(at);
         self.status_revision = self.status_revision.wrapping_add(1);
 
-        if self.previous.as_deref() == Some(source) {
+        if self.previous.as_deref() == Some(source) && self.permissions == permissions {
             return None;
         }
         self.previous = Some(source.to_owned());
-        let mut event = super::status_event(instrument, source, at);
+        self.permissions = permissions;
+        let mut event = super::status_event(instrument, source, at, permissions);
         event.ts_init = received;
         Some(event)
     }
@@ -655,6 +676,7 @@ mod tests {
                 "STATUS_UNAVAILABLE",
                 1.into(),
                 1.into(),
+                None,
             )
             .unwrap();
         let reduced = status_retry_routes(&members, Kind::Status).unwrap();
@@ -793,10 +815,35 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn status_permission_changes_are_published_without_a_phase_change() {
+        let map = mapping();
+        let now = UnixNanos::from(1_000_000_020_u64);
+        let mut observer = Observer::default();
+
+        for (flags, changed) in [(0x20, true), (0x20, false), (0x28, true)] {
+            // Fields 4 and 5 are independent protobuf booleans.
+            let bytes = [0x42, 11, 0x10, 5, 0x1a, 2, 8, 1, flags, 1, 0x32, 1, b'u'];
+            let frame = Response::decode(&bytes[..]).unwrap();
+            let update = decode(Kind::Status, frame, &map, "s", now, &mut None)
+                .unwrap()
+                .unwrap();
+            let event = observer.apply(map.instrument, update);
+            assert_eq!(event.is_some(), changed);
+
+            if let Some(Data::InstrumentStatus(status)) = event {
+                let permissions = status.order_entry_permissions().unwrap();
+                assert_eq!(permissions.limit, flags == 0x20);
+                assert_eq!(permissions.market, flags == 0x28);
+                assert_eq!(status.is_trading, Some(true));
+            }
+        }
+    }
+
+    #[rstest::rstest]
     fn stream_checks_identity_time_and_session_after_acknowledgement() {
         let map = mapping();
         let now = UnixNanos::from(1_000_000_020_u64);
-        let Observation::Status(source, at, received) =
+        let Observation::Status(source, at, received, permissions) =
             decode(Kind::Status, update(), &map, "s", now, &mut None)
                 .unwrap()
                 .unwrap()
@@ -806,6 +853,13 @@ mod tests {
         assert_eq!(source, "SECURITY_TRADING_STATUS_NORMAL_TRADING");
         assert_eq!(at.as_u64(), 1_000_000_000);
         assert_eq!(received, now);
+        assert_eq!(
+            permissions,
+            Some(OrderEntryPermissions {
+                limit: false,
+                market: false
+            })
+        );
         assert!(decode(Kind::Status, ack(), &map, "s", now, &mut None).is_err());
         assert!(
             decode(
@@ -846,20 +900,24 @@ mod tests {
         let open = source(5).unwrap();
         let closed = source(12).unwrap();
         let ns = UnixNanos::from;
-        assert!(observer.update(id, closed, ns(1_u64), ns(1)).is_some());
-        assert!(observer.update(id, closed, ns(5), ns(5)).is_none());
-        assert!(observer.update(id, open, ns(4), ns(6)).is_none());
-        let event = observer.update(id, open, ns(7), ns(9)).unwrap();
+        assert!(
+            observer
+                .update(id, closed, ns(1_u64), ns(1), None)
+                .is_some()
+        );
+        assert!(observer.update(id, closed, ns(5), ns(5), None).is_none());
+        assert!(observer.update(id, open, ns(4), ns(6), None).is_none());
+        let event = observer.update(id, open, ns(7), ns(9), None).unwrap();
         assert_eq!(event.action, MarketStatusAction::Trading);
         assert_eq!(event.ts_event, ns(7));
         assert_eq!(event.ts_init, ns(9));
         let unknown = observer
-            .update(id, "STATUS_UNAVAILABLE", ns(10), ns(10))
+            .update(id, "STATUS_UNAVAILABLE", ns(10), ns(10), None)
             .unwrap();
         assert_eq!(unknown.is_trading, None);
-        assert!(observer.update(id, open, ns(8), ns(11)).is_none());
+        assert!(observer.update(id, open, ns(8), ns(11), None).is_none());
         let dealer = observer
-            .update(id, source(14).unwrap(), ns(12), ns(13))
+            .update(id, source(14).unwrap(), ns(12), ns(13), None)
             .unwrap();
         assert_eq!(dealer.is_trading, Some(false));
     }

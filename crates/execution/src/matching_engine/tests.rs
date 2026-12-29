@@ -30,6 +30,7 @@ use nautilus_model::{
         MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::OptionGreeks,
         order::{BookOrder, OrderId},
+        status::OrderEntryPermissions,
     },
     enums::{
         AccountType, AggressorSide, BookAction, BookType, ContingencyType, InstrumentCloseType,
@@ -6128,6 +6129,49 @@ fn test_market_status_l1_reopen_boundaries(#[case] trading: Option<bool>, #[case
     engine.reset();
     engine.process_quote_tick(&quote(1, 1));
     assert_eq!(engine.core.bid, Some(Price::from("1499.00")));
+}
+
+#[rstest]
+fn test_order_entry_permissions_at_arrival_and_reset() {
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);
+    let id = engine.instrument.id();
+    let permissions = OrderEntryPermissions {
+        limit: true,
+        market: false,
+    };
+    let mut status = InstrumentStatus::new(
+        id,
+        MarketStatusAction::Trading,
+        4_u64.into(),
+        4_u64.into(),
+        None,
+        Some(permissions.trading_event()),
+        Some(true),
+        None,
+        None,
+    );
+    engine.process_instrument_status(&status);
+    status.instrument_id = InstrumentId::from("OTHER.MOEX");
+    status.trading_event = None;
+    engine.process_instrument_status(&status);
+
+    status.instrument_id = id;
+    status.action = MarketStatusAction::ShortSellRestrictionChange;
+    engine.process_instrument_status(&status);
+
+    let mut order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    assert!(matches!(
+        events.borrow().as_slice(),
+        [OrderEventAny::Rejected(event)] if event.reason.as_str() == format!("Order type unavailable for {id}")
+    ));
+    engine.reset();
+    assert_eq!(engine.order_entry, None);
 }
 
 #[rstest]

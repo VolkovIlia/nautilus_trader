@@ -26,7 +26,7 @@ use nautilus_live::{
     task::{TaskGroup, TaskRef},
 };
 use nautilus_model::{
-    data::{Bar, BarType, BookOrder, Data, InstrumentStatus},
+    data::{Bar, BarType, BookOrder, Data, InstrumentStatus, status::OrderEntryPermissions},
     enums::MarketStatusAction,
     financial::TermsBook,
     identifiers::{ClientId, InstrumentId},
@@ -1084,10 +1084,11 @@ fn exchange_paused(status: &str) -> bool {
     )
 }
 
-fn status_event(
+pub(crate) fn status_event(
     instrument: InstrumentId,
     source: &str,
     observed_at: UnixNanos,
+    permissions: Option<OrderEntryPermissions>,
 ) -> InstrumentStatus {
     let action = exchange_action(source);
     let trading = match action {
@@ -1101,7 +1102,7 @@ fn status_event(
         observed_at,
         observed_at,
         Some(source.into()),
-        None,
+        permissions.map(OrderEntryPermissions::trading_event),
         trading,
         None,
         None,
@@ -1236,10 +1237,7 @@ async fn refresh_snapshots(
                                 .zip(&routes)
                                 .zip(revisions)
                                 .map(|((row, member), revision)| {
-                                    let event = row.map(|status| {
-                                        let at = status.observed_at;
-                                        Observation::Status(status.source_status, at, at)
-                                    });
+                                    let event = row.map(Observation::from);
                                     member.current_status(revision, event)
                                 })
                                 .collect::<Vec<_>>()
@@ -2046,6 +2044,7 @@ mod tests {
                 "SECURITY_TRADING_STATUS_BREAK_IN_TRADING".into(),
                 at.into(),
                 15.into(),
+                None,
             ))
         };
         let open = || {
@@ -2053,6 +2052,7 @@ mod tests {
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
                 20.into(),
                 20.into(),
+                None,
             ))
         };
         let group = member.status_revision();
@@ -2126,6 +2126,7 @@ mod tests {
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
                 at.into(),
                 at.into(),
+                None,
             ))
         };
         let refresh = |at| {
@@ -2160,7 +2161,8 @@ mod tests {
             Some(Observation::Status(
                 "STATUS_UNAVAILABLE".into(),
                 11.into(),
-                11.into()
+                11.into(),
+                None,
             )),
             &cancel,
             &sender
@@ -2231,6 +2233,7 @@ mod tests {
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
                 at,
                 at,
+                None,
             ))
         };
         assert!(members[0].publish(id, open(1.into()), &cancel, &sender));
@@ -2326,7 +2329,8 @@ mod tests {
                 Some(Observation::Status(
                     "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
                     at.into(),
-                    20.into()
+                    20.into(),
+                    None,
                 )),
                 &cancel,
                 &sender
@@ -2462,7 +2466,7 @@ mod tests {
         let instrument = InstrumentId::from("SBER-TQBR.MOEX");
         let source = format!("SECURITY_TRADING_STATUS_{source}");
         let at = UnixNanos::from(42_u64);
-        let event = status_event(instrument, &source, at);
+        let event = status_event(instrument, &source, at, None);
         assert_eq!(event.instrument_id, instrument);
         assert_eq!(event.reason.unwrap().as_str(), source);
         assert_eq!(event.ts_event, at);
@@ -2497,6 +2501,7 @@ mod tests {
                     "SECURITY_TRADING_STATUS_NORMAL_TRADING".to_owned(),
                     at.into(),
                     15.into(),
+                    None,
                 ),
                 Kind::Index => Observation::Index(crate::market::MarketLastPrice {
                     instrument,
@@ -2626,6 +2631,7 @@ mod tests {
             InstrumentId::from("SBER-TQBR.MOEX"),
             "SECURITY_TRADING_STATUS_NORMAL_TRADING",
             UnixNanos::from(1_u64),
+            None,
         );
         assert!(publish_snapshot(
             || Some(Data::InstrumentStatus(event)),

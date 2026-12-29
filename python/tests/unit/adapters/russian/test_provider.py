@@ -7983,7 +7983,15 @@ def test_bond_observation_node_keeps_status_close_and_denies_routeless_order(
     Observe a bond through the native cache without enabling generic execution.
     """
     item = _observation_bond()
-    status = InstrumentStatus(item.id, MarketStatusAction.TRADING, 150, 160, is_trading=True)
+
+    status = InstrumentStatus(
+        item.id,
+        MarketStatusAction.TRADING,
+        150,
+        160,
+        is_trading=True,
+        trading_event=InstrumentStatus.order_entry_event(limit=True, market=False),
+    )
 
     close = InstrumentClose(
         item.id,
@@ -8062,6 +8070,7 @@ def test_bond_observation_node_keeps_status_close_and_denies_routeless_order(
         node.add_strategy(config.id, Reader(StrategyConfig()))
         assert len(node.run()) == 1
         assert observed == [(status, 160), (close, 210)]
+        assert observed[0][0].order_entry_permissions == (True, False)
         assert denials == ["Bond order requires explicit dated financial routing"]
     finally:
         node.dispose()
@@ -12033,6 +12042,126 @@ def test_provider_equity_emulated_stop_respects_session(
         engine.run()
         expected = [] if at_start else [("held", 1000)]
         assert strategy.lifecycle == [*expected, ("released", 4000), ("filled", 4000)]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_fills", "expected_denials"),
+    [
+        ("market", [2000, 3000], [1000]),
+        ("limit", [1000, 3000], [2000]),
+        ("emulated", [3000], []),
+        ("resting", [2000], []),
+        ("stop", [3000], []),
+    ],
+)
+def test_equity_order_entry_permissions_change_during_trading(
+    mode: str,
+    expected_fills: list[int],
+    expected_denials: list[int],
+) -> None:
+    """
+    Preserve limit entry at the closing price and hold a local stop until allowed.
+    """
+    equity = _cash_equity("share")
+    size = Quantity.from_int(10)
+    filled = []
+    denied = []
+
+    class EntryProbe(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(equity.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if mode in ("resting", "stop") and quote.ts_event != 1000:
+                return
+
+            if mode == "stop":
+                order = self.order_factory.stop_limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    size,
+                    price=Price.from_str("100.25"),
+                    trigger_price=Price.from_str("100.00"),
+                    trigger_type=TriggerType.BID_ASK,
+                    time_in_force=TimeInForce.DAY,
+                )
+            elif mode == "market":
+                order = self.order_factory.market(equity.id, OrderSide.BUY, size)
+            else:
+                order = self.order_factory.limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    size,
+                    Price.from_str("100.00") if mode == "resting" else quote.ask_price,
+                    time_in_force=TimeInForce.DAY,
+                    post_only=False,
+                )
+            self.submit_order(order)
+
+        def on_order_denied(self, event: OrderDenied) -> None:
+            denied.append(event.ts_event)
+
+        def on_order_filled(self, event: OrderFilled) -> None:
+            filled.append(event.ts_event)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+
+        if mode == "emulated":
+            strategy = _ConditionalEntry(StrategyConfig())
+            strategy.configure(equity, False)
+            engine.add_strategy(strategy)
+        else:
+            engine.add_strategy(EntryProbe(StrategyConfig()))
+        engine.add_data(
+            [
+                InstrumentStatus(
+                    equity.id,
+                    MarketStatusAction.TRADING,
+                    ts,
+                    ts,
+                    is_trading=True,
+                    trading_event=InstrumentStatus.order_entry_event(limit=limit, market=market),
+                )
+                for ts, limit, market in [
+                    (500, True, False),
+                    (1500, False, True),
+                    (2500, True, True),
+                ]
+            ],
+        )
+        first_ask = {"resting": "100.01", "stop": "99.99", "emulated": "99.99"}.get(mode, "100.00")
+        engine.add_data(
+            [
+                QuoteTick(
+                    equity.id,
+                    Price.from_str("99.90"),
+                    Price.from_str(first_ask if ts == 1000 else "100.00"),
+                    Quantity.from_int(100),
+                    Quantity.from_int(100),
+                    ts,
+                    ts,
+                )
+                for ts in (1000, 2000, 3000)
+            ],
+        )
+        engine.run()
+
+        if mode == "emulated":
+            assert strategy.lifecycle == [("held", 1000), ("released", 3000), ("filled", 3000)]
+            filled = [ts for event, ts in strategy.lifecycle if event == "filled"]
+        assert filled == expected_fills
+        assert denied == expected_denials
     finally:
         engine.dispose()
 

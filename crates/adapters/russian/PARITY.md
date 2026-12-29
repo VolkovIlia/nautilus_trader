@@ -4575,6 +4575,24 @@ this notification. Socket and data callbacks can run in different orders.
 Unknown states leave `is_trading` unset. Order permissions require separate
 broker checks.
 
+A T-Bank snapshot exposes `to_instrument_status()` in Rust and Python.
+REST snapshots and gRPC updates (fields 4 and 5 of `TradingStatus`) carry
+limit and market entry flags separately from the trading phase. Changing
+either flag triggers a status callback even when the phase stays the same.
+A stream gap carries no entry flags. In Python, `status.order_entry_permissions`
+returns `(limit, market)` or `None` if the event has no flags. In Rust,
+`status.order_entry_permissions()` returns `Option<OrderEntryPermissions>`.
+These flags describe order types. Check API access and account eligibility
+separately before routing.
+
+For example, a closing price session can allow limit orders while blocking
+market orders. To replay this combination, pass
+`trading_event=InstrumentStatus.order_entry_event(limit=True, market=False)`
+to the Python status constructor, or use `OrderEntryPermissions::trading_event`
+in Rust. The existing Parquet field preserves the flags and leaves the
+source status in `reason`. These permissions do not simulate auction price
+formation or allocation.
+
 For MOEX and TBANK_DFA, an explicit `STATUS_UNAVAILABLE` or unrecognized
 `SECURITY_TRADING_STATUS_*` with no action or permission opens a status gap.
 Rust and Python strategies can inspect `cache.has_trading_status_gap(instrument_id)`.

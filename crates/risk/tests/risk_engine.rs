@@ -60,6 +60,7 @@ use nautilus_model::{
     },
     data::{
         Bar, BarSpecification, BarType, InstrumentStatus, QuoteTick, TradeTick,
+        status::OrderEntryPermissions,
         stubs::{quote_audusd, quote_ethusdt_binance},
     },
     enums::{
@@ -19567,6 +19568,83 @@ fn assert_submit_denied(event: &OrderEventAny, order: &OrderAny, reason: &str) {
     assert_eq!(event.reason, Ustr::from(reason));
     assert_eq!(event.ts_event, UnixNanos::default());
     assert_eq!(event.ts_init, UnixNanos::default());
+}
+
+#[rstest]
+fn test_order_entry_permissions_block_limit_list_and_amendments_before_bypass(
+    instrument_audusd: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let id = instrument_audusd.id();
+    let (registered, orders, list) = submit_order_list_for_accounts(&instrument_audusd, None, None);
+    let mut risk = get_risk_engine(Some(Rc::clone(registered.cache())), None, None, true);
+    let permissions = OrderEntryPermissions {
+        limit: false,
+        market: true,
+    };
+    risk.cache()
+        .borrow_mut()
+        .add_instrument_status(InstrumentStatus::new(
+            id,
+            MarketStatusAction::Trading,
+            20.into(),
+            20.into(),
+            None,
+            Some(permissions.trading_event()),
+            Some(true),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    risk.cache()
+        .borrow_mut()
+        .add_instrument_status(InstrumentStatus::new(
+            id,
+            MarketStatusAction::NewPriceIndication,
+            25.into(),
+            25.into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+
+    let changes: Vec<_> = orders
+        .iter()
+        .map(|order| modify_command(order, Some(Quantity::from(200)), None, None))
+        .collect();
+    risk.execute(TradingCommand::ModifyOrder(changes[0].clone()));
+    risk.execute(TradingCommand::ModifyOrders(BatchModifyOrders::new(
+        orders[0].trader_id(),
+        None,
+        orders[0].strategy_id(),
+        id,
+        changes,
+        UUID4::new(),
+        35.into(),
+        None,
+        None,
+    )));
+    risk.execute(TradingCommand::SubmitOrderList(list));
+    assert!(get_execute_order_event_handler_messages(&execute_order_event_handler).is_empty());
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    assert_eq!(events.len(), 5);
+    assert!(
+        events[..3]
+            .iter()
+            .all(|e| matches!(e, OrderEventAny::ModifyDenied(_)))
+    );
+    assert_eq!(order_list_denials(&events[3..]).len(), 2);
+    for event in events {
+        assert_eq!(
+            event.message().unwrap().as_str(),
+            format!("Order type unavailable for {id}")
+        );
+    }
 }
 
 #[rstest]

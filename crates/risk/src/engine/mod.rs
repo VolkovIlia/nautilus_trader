@@ -720,6 +720,13 @@ impl RiskEngine {
             return;
         }
 
+        let restricted = ExecutionEngine::restricted_order_entry(&self.cache.borrow(), &command);
+
+        if let Some(id) = restricted {
+            self.deny_command(command, &format!("Order type unavailable for {id}"));
+            return;
+        }
+
         // A verified exit can tolerate an unavailable writer, but it still
         // needs current broker streams. Check before bypass and reservations.
         let unavailable =

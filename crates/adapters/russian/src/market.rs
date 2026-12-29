@@ -19,7 +19,10 @@ use nautilus_core::{
     UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{BookOrder, InstrumentClose, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick},
+    data::{
+        BookOrder, InstrumentClose, InstrumentStatus, OrderBookDeltas, OrderBookDepth, QuoteTick,
+        TradeTick, status::OrderEntryPermissions,
+    },
     enums::{BookType, InstrumentCloseType, MarketStatusAction, OrderSide, RecordFlag},
     financial::TermsBook,
     identifiers::InstrumentId,
@@ -278,6 +281,26 @@ pub struct TradingStatus {
 }
 
 impl TradingStatus {
+    pub(crate) fn order_entry_permissions(&self) -> OrderEntryPermissions {
+        OrderEntryPermissions {
+            limit: self.limit_orders,
+            market: self.market_orders,
+        }
+    }
+
+    /// Converts the observation to a native event for replay.
+    ///
+    /// The order type flags are independent of account access and API availability.
+    #[must_use]
+    pub fn to_instrument_status(&self) -> InstrumentStatus {
+        crate::subscriptions::status_event(
+            self.instrument,
+            &self.source_status,
+            self.observed_at,
+            Some(self.order_entry_permissions()),
+        )
+    }
+
     // API permissions can remain true in a dealer session. An exchange
     // trigger must not cross that boundary on its way to the broker.
     pub(crate) fn require_exchange_order(
@@ -1706,6 +1729,17 @@ pub(crate) mod tests {
             api_trading,
             observed_at: received(),
         };
+
+        let event = observed.to_instrument_status();
+        assert_eq!(event.instrument_id, observed.instrument);
+        assert_eq!(event.reason.unwrap().as_str(), observed.source_status);
+        assert_eq!(
+            event.order_entry_permissions(),
+            Some(OrderEntryPermissions {
+                limit: limit_orders,
+                market: market_orders
+            })
+        );
 
         for limit in [
             OrderInstruction::LimitDay,

@@ -63,7 +63,7 @@ use nautilus_execution::{
 };
 use nautilus_model::{
     accounts::{AccountAny, CashAccount},
-    data::{InstrumentClose, InstrumentStatus, QuoteTick},
+    data::{InstrumentClose, InstrumentStatus, QuoteTick, status::OrderEntryPermissions},
     enums::{
         AccountType, AssetClass, ContingencyType, InstrumentCloseType, LiquiditySide,
         MarketStatusAction, OmsType, OptionPremiumStyle, OrderSide, OrderStatus, OrderType,
@@ -29625,14 +29625,16 @@ fn test_execution_command_logging(
 }
 
 #[rstest]
-#[case::pending(false, 10, false)]
-#[case::queued_before_gap(true, 10, false)]
-#[case::before_receipt(true, 34, false)]
-#[case::at_receipt(true, 35, true)]
+#[case::pending(false, 10, false, false)]
+#[case::queued_before_gap(true, 10, false, false)]
+#[case::before_receipt(true, 34, false, false)]
+#[case::at_receipt(true, 35, false, true)]
+#[case::limit_only_after_recovery(true, 35, true, false)]
 fn test_trading_status_gap_before_dispatch(
     mut execution_engine: ExecutionEngine,
     #[case] recovered: bool,
     #[case] decision: u64,
+    #[case] limit_only: bool,
     #[case] allowed: bool,
 ) {
     let mut instrument = audusd_sim();
@@ -29693,6 +29695,26 @@ fn test_trading_status_gap_before_dispatch(
                 .unwrap();
             assert!(!cache.has_trading_status_gap(&instrument.id));
         }
+
+        if limit_only {
+            let permissions = OrderEntryPermissions {
+                limit: true,
+                market: false,
+            };
+            cache
+                .add_instrument_status(InstrumentStatus::new(
+                    instrument.id,
+                    MarketStatusAction::Trading,
+                    40.into(),
+                    40.into(),
+                    None,
+                    Some(permissions.trading_event()),
+                    Some(true),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
         let cancel = TradingCommand::CancelOrder(CancelOrder::new(
             order.trader_id(),
             None,
@@ -29705,6 +29727,10 @@ fn test_trading_status_gap_before_dispatch(
             None,
             None,
         ));
+        assert_eq!(
+            ExecutionEngine::restricted_order_entry(&cache, &cancel),
+            None
+        );
         assert_eq!(
             ExecutionEngine::unavailable_trading_status(&cache, &cancel),
             None
@@ -29724,7 +29750,11 @@ fn test_trading_status_gap_before_dispatch(
     };
     assert_eq!(
         denied.reason,
-        "Trading status unavailable for CNYRUB_TOM-CETS.MOEX"
+        if limit_only {
+            "Order type unavailable for CNYRUB_TOM-CETS.MOEX"
+        } else {
+            "Trading status unavailable for CNYRUB_TOM-CETS.MOEX"
+        }
     );
 }
 

@@ -33,7 +33,9 @@ use pyo3::{IntoPyObjectExt, prelude::*, pyclass::CompareOp, types::PyDict};
 use ustr::Ustr;
 
 use crate::{
-    data::status::InstrumentStatus, enums::MarketStatusAction, identifiers::InstrumentId,
+    data::status::{InstrumentStatus, OrderEntryPermissions},
+    enums::MarketStatusAction,
+    identifiers::InstrumentId,
     python::common::PY_MODULE_MODEL,
 };
 
@@ -124,6 +126,23 @@ impl InstrumentStatus {
     #[pyo3(name = "trading_event")]
     fn py_trading_event(&self) -> Option<String> {
         self.trading_event.map(|x| x.to_string())
+    }
+
+    /// Encode explicit order entry flags for the `trading_event` field.
+    #[staticmethod]
+    #[pyo3(name = "order_entry_event", signature = (*, limit, market))]
+    fn py_order_entry_event(limit: bool, market: bool) -> String {
+        OrderEntryPermissions { limit, market }
+            .trading_event()
+            .to_string()
+    }
+
+    /// Returns explicit limit and market entry flags, if supplied by the feed.
+    #[getter]
+    #[pyo3(name = "order_entry_permissions")]
+    fn py_order_entry_permissions(&self) -> Option<(bool, bool)> {
+        self.order_entry_permissions()
+            .map(|flags| (flags.limit, flags.market))
     }
 
     #[getter]

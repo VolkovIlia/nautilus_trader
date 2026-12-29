@@ -120,6 +120,7 @@ use ustr::Ustr;
 
 use crate::{
     client::ExecutionClientAdapter,
+    matching_engine::cached_order_entry,
     reconciliation::{
         SNAPSHOT_COVERING_FILL_ID, check_position_reconciliation,
         fill_precedes_reconciled_position, initialize_external_order_price,
@@ -4916,6 +4917,13 @@ impl ExecutionEngine {
             return;
         }
 
+        let restricted = Self::restricted_order_entry(&self.cache.borrow(), &command);
+
+        if let Some(id) = restricted {
+            self.deny_routed_command(command, &format!("Order type unavailable for {id}"));
+            return;
+        }
+
         let retained = Self::retained_client_for_command(&self.cache.borrow(), &command);
         let retained_client_id = match retained {
             Ok(client_id) => client_id,
@@ -5316,6 +5324,36 @@ impl ExecutionEngine {
                         .then_some(child.instrument_id)
                 })
             }
+            _ => None,
+        }
+    }
+
+    /// Returns the first instrument whose explicit entry flags prohibit this command.
+    /// A locally held order is checked when the emulator releases it.
+    #[must_use]
+    pub fn restricted_order_entry(cache: &Cache, command: &TradingCommand) -> Option<InstrumentId> {
+        let flags = |id: &InstrumentId| cached_order_entry(cache, id);
+        let submission = |init: &OrderInitialized| {
+            (init.emulation_trigger.is_none()
+                && !flags(&init.instrument_id)?.allows(init.order_type))
+            .then_some(init.instrument_id)
+        };
+        let modification = |id: InstrumentId, client_order_id| {
+            let permissions = flags(&id)?;
+            let order = cache.order_ref(&client_order_id)?;
+            (!permissions.allows(order.order_type())).then_some(id)
+        };
+
+        match command {
+            TradingCommand::SubmitOrder(cmd) => submission(&cmd.order_init),
+            TradingCommand::SubmitOrderList(cmd) => cmd.order_inits.iter().find_map(submission),
+            TradingCommand::ModifyOrder(cmd) => {
+                modification(cmd.instrument_id, cmd.client_order_id)
+            }
+            TradingCommand::ModifyOrders(cmd) => cmd
+                .modifies
+                .iter()
+                .find_map(|child| modification(child.instrument_id, child.client_order_id)),
             _ => None,
         }
     }
