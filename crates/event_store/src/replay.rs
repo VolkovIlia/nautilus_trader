@@ -20,9 +20,12 @@
 //! does not publish to the live message bus, send commands, invoke adapters, or submit
 //! entries back into the event store.
 
-use std::{fmt::Display, path::PathBuf};
+use std::{
+    fmt::Display,
+    path::{Path, PathBuf},
+};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use nautilus_common::{
     cache::{Cache, CacheSnapshotRef},
     messages::{
@@ -1138,7 +1141,9 @@ where
 /// The loader opens `<base_dir>/<instance_id>/<run_id>.redb` through the sealed-run reader path,
 /// rejects quarantined sources, restores the cache-owned snapshot blob when an anchor exists, and
 /// applies the event-store tail in `seq` order. It does not open adapters, reconcile against a
-/// venue, submit new entries, or query the data catalog.
+/// venue, submit new entries, or query the data catalog. Without a local anchor,
+/// restore also follows the parent chain for trading status only. The returned
+/// replay counts describe entries in the requested run.
 ///
 /// # Errors
 ///
@@ -1150,7 +1155,12 @@ pub fn restore_cache_from_sealed_run(
     instance_id: &str,
     run_id: &str,
 ) -> Result<EventStoreReplayReport, CacheReplayError> {
-    let (manifest, reader) = open_event_store_replay_source(base_dir, instance_id, run_id)?;
+    let base_dir = base_dir.into();
+    let (manifest, reader) = open_event_store_replay_source(&base_dir, instance_id, run_id)?;
+
+    if manifest.parent_run_id.is_some() && reader.latest_snapshot_anchor()?.is_none() {
+        restore_ancestor_statuses(cache, &base_dir, &manifest)?;
+    }
     let cache_report =
         restore_cache_snapshot_and_replay_tail(cache, &reader, restore_cache_snapshot_blob)?;
 
@@ -1158,6 +1168,52 @@ pub fn restore_cache_from_sealed_run(
         manifest,
         cache: cache_report,
     })
+}
+
+// A second crash can leave only RunStarted in the child log. Stop at the
+// nearest position anchor, which already carries the cache-wide status clocks.
+// Keep only run IDs between passes so deep recovery chains do not pin databases.
+fn restore_ancestor_statuses(
+    cache: &mut Cache,
+    base_dir: &Path,
+    manifest: &RunManifest,
+) -> Result<(), CacheReplayError> {
+    let mut ancestors = IndexSet::new();
+    let mut next = manifest.parent_run_id.clone();
+    let instance = &manifest.instance_id;
+
+    while let Some(id) = next {
+        if id == manifest.run_id || !ancestors.insert(id.clone()) {
+            return Err(EventStoreError::Corrupted(format!("cyclic parent run {id}")).into());
+        }
+        let (parent, reader) = open_event_store_replay_source(base_dir, instance, &id)?;
+        if reader.latest_snapshot_anchor()?.is_some() {
+            break;
+        }
+        next = parent.parent_run_id;
+    }
+
+    let mut context = CacheReplayContext::default();
+
+    for id in ancestors.iter().rev() {
+        let (_, reader) = open_event_store_replay_source(base_dir, instance, id)?;
+        let (plan, entries) = reader.scan_snapshot_replay_tail()?;
+
+        if let Some(anchor) = plan.anchor {
+            let blob = verified_snapshot_blob(cache, &anchor)?;
+            cache
+                .restore_trading_status_checkpoint(&anchor.blob_ref, &blob)
+                .map_err(|e| CacheReplayError::snapshot_restore(&anchor, e))?;
+        }
+
+        for entry in entries {
+            let entry = entry?;
+            if entry.payload_type.as_str() == PAYLOAD_TYPE_INSTRUMENT_STATUS {
+                apply_instrument_status(cache, &entry, &mut context)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Opens a sealed run for replay without touching live venues.
@@ -1170,8 +1226,19 @@ pub fn open_event_store_replay_source(
     instance_id: &str,
     run_id: &str,
 ) -> Result<(RunManifest, EventStoreReader<RedbBackend>), CacheReplayError> {
+    if [instance_id, run_id]
+        .iter()
+        .any(|id| id.is_empty() || matches!(*id, "." | "..") || id.contains(['/', '\\', ':']))
+    {
+        return Err(EventStoreError::Corrupted("invalid replay source identity".into()).into());
+    }
     let backend = RedbBackend::open_sealed(base_dir, instance_id, run_id)?;
     let manifest = backend.manifest()?;
+    if manifest.instance_id != instance_id || manifest.run_id != run_id {
+        return Err(
+            EventStoreError::Corrupted("replay source manifest identity mismatch".into()).into(),
+        );
+    }
     reject_quarantined_replay_source(run_id, manifest.status)?;
     Ok((manifest, EventStoreReader::new(backend)))
 }
@@ -1186,9 +1253,7 @@ pub fn validate_event_store_replay_source(
     instance_id: &str,
     run_id: &str,
 ) -> Result<RunManifest, CacheReplayError> {
-    let backend = RedbBackend::open_sealed(base_dir, instance_id, run_id)?;
-    let manifest = backend.manifest()?;
-    reject_quarantined_replay_source(run_id, manifest.status)?;
+    let (manifest, _) = open_event_store_replay_source(base_dir, instance_id, run_id)?;
     Ok(manifest)
 }
 
@@ -1429,6 +1494,16 @@ pub fn restore_cache_snapshot_blob(
         return Ok(());
     };
 
+    let blob = verified_snapshot_blob(cache, anchor)?;
+    cache
+        .restore_snapshot_blob(&anchor.blob_ref, blob)
+        .map_err(|e| CacheReplayError::snapshot_restore(anchor, e))
+}
+
+fn verified_snapshot_blob(
+    cache: &mut Cache,
+    anchor: &SnapshotAnchor,
+) -> Result<bytes::Bytes, CacheReplayError> {
     let blob = cache
         .load_snapshot_blob(&anchor.blob_ref)
         .map_err(|e| CacheReplayError::snapshot_restore(anchor, e))?
@@ -1445,9 +1520,7 @@ pub fn restore_cache_snapshot_blob(
         ));
     }
 
-    cache
-        .restore_snapshot_blob(&anchor.blob_ref, blob)
-        .map_err(|e| CacheReplayError::snapshot_restore(anchor, e))
+    Ok(blob)
 }
 
 /// Applies one event-store entry to cache state when a replay rule exists.
@@ -3577,6 +3650,11 @@ mod tests {
         ),
         cache_mutation(
             "load_snapshot_blob",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
+            "restore_trading_status_checkpoint",
             CacheMutationRecoveryClass::SnapshotOwned,
             &[],
         ),

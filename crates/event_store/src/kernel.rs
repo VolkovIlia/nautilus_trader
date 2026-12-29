@@ -767,7 +767,8 @@ impl Drop for EventStoreLifecycle {
 /// scans every entry in the run, validating hashes; on success the manifest seals as
 /// [`RunStatus::CrashedRecovered`], otherwise as [`RunStatus::Quarantined`]. The
 /// most-recently-crashed survivor's `run_id` is returned so the new run records it as
-/// `parent_run_id`.
+/// `parent_run_id`. If boot stopped after sealing but before opening a child, the
+/// next sweep reuses that recovered parent without sealing it again.
 ///
 /// Quarantined runs do not become parents: a future replay must skip the corrupted
 /// tail rather than chain through it.
@@ -786,12 +787,29 @@ pub fn recover_predecessors(
     instance_id: &str,
 ) -> Result<RecoveryOutcome, EventStoreError> {
     let manifests = RedbBackend::list_runs(base_dir, instance_id)?;
+    let mut outcome = RecoveryOutcome::default();
+
+    if !manifests.iter().any(|m| m.status == RunStatus::Running) {
+        // A linked child supersedes its parent even if the clock moved backwards.
+        let parents: indexmap::IndexSet<_> = manifests
+            .iter()
+            .filter_map(|m| m.parent_run_id.as_deref())
+            .collect();
+
+        if let Some(latest) = manifests
+            .iter()
+            .rev()
+            .find(|m| !parents.contains(m.run_id.as_str()))
+            && latest.status == RunStatus::CrashedRecovered
+        {
+            outcome.parent_run_id = Some(latest.run_id.clone());
+        }
+        return Ok(outcome);
+    }
     let crashed: Vec<RunManifest> = manifests
         .into_iter()
         .filter(|m| matches!(m.status, RunStatus::Running))
         .collect();
-
-    let mut outcome = RecoveryOutcome::default();
 
     for predecessor in crashed {
         let run_id = predecessor.run_id.clone();
@@ -2757,6 +2775,184 @@ mod tests {
         fn high_watermark(&self) -> Result<u64, EventStoreError> {
             Ok(0)
         }
+    }
+
+    #[rstest]
+    fn recovery_retries_until_child_opens() {
+        let tmp = TempDir::new().unwrap();
+        let config = make_config(tmp.path().to_path_buf());
+        seed_crashed_predecessor(&config, "previous", CrashPoint::AfterCommitBeforeSnapshot);
+        let first = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        assert_eq!(first.parent_run_id.as_deref(), Some("previous"));
+        let retry = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        assert!(retry.recovered.is_empty());
+        assert_eq!(retry.parent_run_id, first.parent_run_id);
+
+        let mut backend = RedbBackend::new(config.base_dir.clone());
+        backend
+            .open_run(build_manifest(
+                &config,
+                INSTANCE_ID,
+                "child".into(),
+                retry.parent_run_id,
+                UnixNanos::from(1),
+                RegisteredComponents::default(),
+            ))
+            .unwrap();
+        backend.seal(RunStatus::Ended).unwrap();
+        drop(backend);
+        assert!(
+            recover_predecessors(tmp.path(), INSTANCE_ID)
+                .unwrap()
+                .parent_run_id
+                .is_none()
+        );
+    }
+
+    #[rstest]
+    #[case("missing")]
+    #[case("../other")]
+    #[case("child")]
+    #[case("cycle")]
+    #[case("quarantined")]
+    fn invalid_status_ancestry_stops_replay(#[case] parent: &str) {
+        let tmp = TempDir::new().unwrap();
+        let config = make_config(tmp.path().to_path_buf());
+        let write = |id: &str, parent: &str, status| {
+            let mut backend = RedbBackend::new(config.base_dir.clone());
+            backend
+                .open_run(build_manifest(
+                    &config,
+                    INSTANCE_ID,
+                    id.into(),
+                    Some(parent.into()),
+                    UnixNanos::from(1),
+                    RegisteredComponents::default(),
+                ))
+                .unwrap();
+            backend.seal(status).unwrap();
+        };
+        write("child", parent, RunStatus::CrashedRecovered);
+        write("cycle", "child", RunStatus::CrashedRecovered);
+        write("quarantined", "older", RunStatus::Quarantined);
+        restore_cache_from_sealed_run(&mut Cache::default(), tmp.path(), INSTANCE_ID, "child")
+            .unwrap_err();
+    }
+
+    #[rstest]
+    fn repeated_crash_restores_only_ancestor_statuses(
+        #[values(false, true)] anchor: bool,
+        #[values(false, true)] confirm: bool,
+    ) {
+        use nautilus_model::{
+            data::InstrumentStatus,
+            enums::MarketStatusAction,
+            identifiers::PositionId,
+            instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
+            position::Position,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let config = make_config(tmp.path().to_path_buf());
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let topic = msgbus::switchboard::get_instrument_status_topic(id);
+        let registry = crate::capture::builtins::default_registry();
+        let entry = |status: InstrumentStatus| {
+            let (tag, encoded) = registry.encode(&status).unwrap().unwrap();
+            append_entry(2, topic.as_ref(), tag.as_str(), encoded.payload)
+        };
+        let open = |name: &str, parent| {
+            let mut backend = RedbBackend::new(config.base_dir.clone());
+            backend
+                .open_run(build_manifest(
+                    &config,
+                    INSTANCE_ID,
+                    name.into(),
+                    parent,
+                    UnixNanos::from(1),
+                    RegisteredComponents::default(),
+                ))
+                .unwrap();
+            backend
+        };
+        let loss = InstrumentStatus::new(
+            id,
+            MarketStatusAction::None,
+            20.into(),
+            25.into(),
+            Some("STATUS_UNAVAILABLE".into()),
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut backend = open("first", None);
+        backend
+            .append_batch(&[append_run_started(1), entry(loss)])
+            .unwrap();
+        let mut restored = Cache::default();
+        let position_id = PositionId::from("P-STATUS-ANCESTOR");
+
+        if anchor {
+            let mut source = Cache::default();
+            source.add_instrument_status(loss).unwrap();
+            let other = InstrumentAny::CurrencyPair(audusd_sim());
+            let fill = OrderFilledSpec::builder()
+                .instrument_id(other.id())
+                .position_id(position_id)
+                .build();
+            let frame = source
+                .snapshot_position_encoded(&Position::new(&other, fill))
+                .unwrap();
+            restored.add(&frame.blob_ref, frame.blob.clone()).unwrap();
+            backend
+                .record_snapshot_anchor(SnapshotAnchor::new(
+                    2,
+                    frame.blob_ref,
+                    crate::compute_snapshot_content_hash(&frame.blob),
+                ))
+                .unwrap();
+        }
+        drop(backend);
+        let first = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        let mut child = open("second", first.parent_run_id);
+        let trading = InstrumentStatus::new(
+            id,
+            MarketStatusAction::Trading,
+            28.into(),
+            UnixNanos::from(if confirm { 30 } else { 24 }),
+            None,
+            None,
+            Some(true),
+            Some(true),
+            None,
+        );
+        child
+            .append_batch(&[append_run_started(1), entry(trading)])
+            .unwrap();
+        drop(child);
+        let second = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        let mut last = open("third", second.parent_run_id);
+        last.append_batch(&[append_run_started(1)]).unwrap();
+        drop(last);
+        let third = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        let run = third.parent_run_id.unwrap();
+        assert_eq!(run, "third");
+        if anchor {
+            restore_cache_from_sealed_run(&mut Cache::default(), tmp.path(), INSTANCE_ID, &run)
+                .unwrap_err();
+        }
+        restore_cache_from_sealed_run(&mut restored, tmp.path(), INSTANCE_ID, &run).unwrap();
+        assert_eq!(restored.position_snapshot_count(&position_id), 0);
+        assert_eq!(restored.has_trading_status_gap(&id), !confirm);
+        assert_eq!(
+            restored.trading_status_recovery(&id),
+            confirm.then_some((28.into(), 30.into()))
+        );
+        assert_eq!(
+            restored.instrument_status_count(&id),
+            1 + usize::from(!anchor)
+        );
     }
 
     #[rstest]

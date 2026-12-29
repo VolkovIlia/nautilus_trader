@@ -4528,7 +4528,14 @@ With the default EventStore registry, live instrument statuses replay in
 durable sequence order. Pipeline messages cannot confirm a live recovery.
 An encoded position anchor carries pending gaps and recovery clocks for
 all affected instruments, including those outside the archived position.
-Restoring the anchor requires the original cache blob. Older recordings
+Restoring the anchor requires the original cache blob. After repeated crashes,
+keep the linked run files back to the nearest anchor. Recovery reads only
+instrument statuses from those earlier runs, leaving their position frames,
+orders and balances untouched. A missing, cyclic or quarantined link before
+that anchor stops replay. A crash between sealing a predecessor and opening
+its child leaves the recovered predecessor available for the next boot.
+
+Older recordings
 without status events or checkpoints cannot establish these permissions.
 Reconfirm the current broker status after startup. When the kernel cannot
 restore the configured parent cache or open the journal, normal LiveNode

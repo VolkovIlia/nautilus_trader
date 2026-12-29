@@ -446,18 +446,11 @@ impl Cache {
     pub fn restore_snapshot_blob(&mut self, blob_ref: &str, blob: Bytes) -> anyhow::Result<()> {
         let (position_id, snapshot_index) = parse_position_snapshot_blob_ref(blob_ref)?;
         let restored = decode_position_snapshot_blob(&position_id, blob.as_ref())?;
-        let statuses = serde_json::from_slice::<AnchorStatuses>(&blob)?.trading_status_gaps;
-        let mut seen = AHashSet::new();
+        let frames = self
+            .position_snapshots
+            .get(&position_id)
+            .map_or(&[][..], Vec::as_slice);
 
-        for (id, _) in &statuses {
-            anyhow::ensure!(
-                seen.insert(*id),
-                "duplicate trading status checkpoint for {id}"
-            );
-        }
-
-        self.invalidate_position_pnl_bound(&position_id);
-        let frames = self.position_snapshots.entry(position_id).or_default();
         match frames.get(snapshot_index) {
             Some(existing) if existing.encoded()? == blob => {}
             Some(_) => {
@@ -466,34 +459,12 @@ impl Cache {
                 );
             }
             None if frames.len() == snapshot_index => {
-                for (id, state) in &statuses {
-                    if let Some(current) = self.trading_status_gaps.get(id) {
-                        let same = match *state {
-                            StatusCheckpoint::Pending(event, received) => {
-                                current.since == Some((event, received))
-                            }
-                            StatusCheckpoint::Recovered(event, received) => {
-                                current.recovery == Some((event, received))
-                            }
-                        };
-                        anyhow::ensure!(same, "conflicting trading status checkpoint for {id}");
-                    }
-                }
-                frames.push(PositionSnapshotFrame::new(restored, Some(blob.clone())));
-
-                for (id, state) in statuses {
-                    let gap = match state {
-                        StatusCheckpoint::Pending(event, received) => TradingStatusGap {
-                            since: Some((event, received)),
-                            recovery: None,
-                        },
-                        StatusCheckpoint::Recovered(event, received) => TradingStatusGap {
-                            recovery: Some((event, received)),
-                            since: None,
-                        },
-                    };
-                    self.trading_status_gaps.entry(id).or_insert(gap);
-                }
+                Self::restore_anchor_statuses(&mut self.trading_status_gaps, &blob)?;
+                self.invalidate_position_pnl_bound(&position_id);
+                self.position_snapshots
+                    .entry(position_id)
+                    .or_default()
+                    .push(PositionSnapshotFrame::new(restored, Some(blob.clone())));
             }
             None => {
                 anyhow::bail!(
@@ -504,6 +475,69 @@ impl Cache {
         }
 
         self.general.insert(blob_ref.to_string(), blob);
+        Ok(())
+    }
+
+    /// Restores only trading permissions from a previous run's verified position anchor.
+    ///
+    /// The caller checks the blob's content hash. Earlier runs must not contribute
+    /// position frames or other financial state to the current snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot identity is invalid or its status data is
+    /// ambiguous or conflicts with a checkpoint already loaded into the cache.
+    pub fn restore_trading_status_checkpoint(
+        &mut self,
+        blob_ref: &str,
+        blob: &[u8],
+    ) -> anyhow::Result<()> {
+        let (position_id, _) = parse_position_snapshot_blob_ref(blob_ref)?;
+        decode_position_snapshot_blob(&position_id, blob)?;
+        Self::restore_anchor_statuses(&mut self.trading_status_gaps, blob)
+    }
+
+    fn restore_anchor_statuses(
+        gaps: &mut ahash::AHashMap<InstrumentId, TradingStatusGap>,
+        blob: &[u8],
+    ) -> anyhow::Result<()> {
+        let statuses = serde_json::from_slice::<AnchorStatuses>(blob)?.trading_status_gaps;
+        let mut seen = AHashSet::new();
+
+        for (id, _) in &statuses {
+            anyhow::ensure!(
+                seen.insert(*id),
+                "duplicate trading status checkpoint for {id}"
+            );
+        }
+
+        for (id, state) in &statuses {
+            if let Some(current) = gaps.get(id) {
+                let same = match *state {
+                    StatusCheckpoint::Pending(event, received) => {
+                        current.since == Some((event, received))
+                    }
+                    StatusCheckpoint::Recovered(event, received) => {
+                        current.recovery == Some((event, received))
+                    }
+                };
+                anyhow::ensure!(same, "conflicting trading status checkpoint for {id}");
+            }
+        }
+
+        for (id, state) in statuses {
+            let gap = match state {
+                StatusCheckpoint::Pending(event, received) => TradingStatusGap {
+                    since: Some((event, received)),
+                    recovery: None,
+                },
+                StatusCheckpoint::Recovered(event, received) => TradingStatusGap {
+                    recovery: Some((event, received)),
+                    since: None,
+                },
+            };
+            gaps.entry(id).or_insert(gap);
+        }
         Ok(())
     }
 
