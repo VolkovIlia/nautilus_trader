@@ -74,6 +74,14 @@ const RUN_STARTED_TOPIC: &str = "run.lifecycle.RunStarted";
 const RUN_STARTED_PAYLOAD_TYPE: &str = "RunStarted";
 const RUN_ENDED_TOPIC: &str = "run.lifecycle.RunEnded";
 const RUN_ENDED_PAYLOAD_TYPE: &str = "RunEnded";
+const REPLAY_ONLY_FLAG: &str = "event_store.replay_only";
+
+fn is_replay_only(manifest: &RunManifest) -> bool {
+    manifest
+        .feature_flags
+        .iter()
+        .any(|flag| flag == REPLAY_ONLY_FLAG)
+}
 
 /// The outcome of sealing a single crashed predecessor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -768,7 +776,8 @@ impl Drop for EventStoreLifecycle {
 /// [`RunStatus::CrashedRecovered`], otherwise as [`RunStatus::Quarantined`]. The
 /// most-recently-crashed survivor's `run_id` is returned so the new run records it as
 /// `parent_run_id`. If boot stopped after sealing but before opening a child, the
-/// next sweep reuses that recovered parent without sealing it again.
+/// next sweep reuses that recovered parent without sealing it again. Replay-only
+/// runs are sealed and verified but cannot become or supersede a trading parent.
 ///
 /// Quarantined runs do not become parents: a future replay must skip the corrupted
 /// tail rather than chain through it.
@@ -789,29 +798,32 @@ pub fn recover_predecessors(
     let manifests = RedbBackend::list_runs(base_dir, instance_id)?;
     let mut outcome = RecoveryOutcome::default();
 
-    if !manifests.iter().any(|m| m.status == RunStatus::Running) {
+    let operational = manifests.iter().filter(|m| !is_replay_only(m));
+
+    if !operational.clone().any(|m| m.status == RunStatus::Running) {
         // A linked child supersedes its parent even if the clock moved backwards.
-        let parents: indexmap::IndexSet<_> = manifests
-            .iter()
+        // Inspecting a predecessor does not acknowledge live recovery.
+        let parents: indexmap::IndexSet<_> = operational
+            .clone()
             .filter_map(|m| m.parent_run_id.as_deref())
             .collect();
 
-        if let Some(latest) = manifests
-            .iter()
+        if let Some(latest) = operational
             .rev()
             .find(|m| !parents.contains(m.run_id.as_str()))
             && latest.status == RunStatus::CrashedRecovered
         {
             outcome.parent_run_id = Some(latest.run_id.clone());
         }
-        return Ok(outcome);
     }
+
     let crashed: Vec<RunManifest> = manifests
         .into_iter()
         .filter(|m| matches!(m.status, RunStatus::Running))
         .collect();
 
     for predecessor in crashed {
+        let replay_only = is_replay_only(&predecessor);
         let run_id = predecessor.run_id.clone();
         let mut backend = RedbBackend::new(base_dir.to_path_buf());
 
@@ -874,7 +886,7 @@ pub fn recover_predecessors(
             status: final_status,
         });
 
-        if matches!(final_status, RunStatus::CrashedRecovered) {
+        if !replay_only && matches!(final_status, RunStatus::CrashedRecovered) {
             outcome.parent_run_id = Some(run_id);
         }
     }
@@ -1120,6 +1132,11 @@ fn build_manifest(
     components: RegisteredComponents,
 ) -> RunManifest {
     let mut feature_flags = config.identity.feature_flags.clone();
+    // Only the kernel's replay configuration can identify a non-trading run.
+    feature_flags.retain(|flag| flag != REPLAY_ONLY_FLAG);
+    if config.replay_from_run_id.is_some() {
+        feature_flags.push(REPLAY_ONLY_FLAG.to_string());
+    }
     feature_flags.push(format!("retention={}", retention_tag(config.retention)));
 
     RunManifest {
@@ -2775,6 +2792,60 @@ mod tests {
         fn high_watermark(&self) -> Result<u64, EventStoreError> {
             Ok(0)
         }
+    }
+
+    #[rstest]
+    fn inspection_does_not_replace_trading_recovery(
+        #[values(false, true)] inspection_crashed: bool,
+        #[values(false, true)] trading_crashed: bool,
+        #[values(false, true)] inspect_other_run: bool,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(tmp.path().to_path_buf());
+        // A caller-supplied feature label must not suppress a real crash.
+        config.identity.feature_flags.push(REPLAY_ONLY_FLAG.into());
+        let write = |config: &EventStoreConfig, run_id: &str, time: u64, crash: bool| {
+            let mut backend = RedbBackend::new(config.base_dir.clone());
+            backend
+                .open_run(build_manifest(
+                    config,
+                    INSTANCE_ID,
+                    run_id.into(),
+                    config.replay_from_run_id.clone(),
+                    time.into(),
+                    RegisteredComponents::default(),
+                ))
+                .unwrap();
+            backend.append_batch(&[append_run_started(1)]).unwrap();
+            if !crash {
+                backend.seal(RunStatus::Ended).unwrap();
+            }
+        };
+        write(&config, "older", 1, false);
+        write(&config, "trading", 2, trading_crashed);
+        let expected = trading_crashed.then_some("trading");
+        let before = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        assert_eq!(before.parent_run_id.as_deref(), expected);
+
+        config.replay_from_run_id = Some(
+            if inspect_other_run {
+                "older"
+            } else {
+                "trading"
+            }
+            .into(),
+        );
+        write(&config, "inspection", 3, inspection_crashed);
+        let after = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        assert_eq!(after.parent_run_id.as_deref(), expected);
+        assert_eq!(after.recovered.len(), usize::from(inspection_crashed));
+        let inspection =
+            validate_event_store_replay_source(tmp.path(), INSTANCE_ID, "inspection").unwrap();
+        assert!(is_replay_only(&inspection));
+        assert_eq!(inspection.parent_run_id, config.replay_from_run_id);
+        let retry = recover_predecessors(tmp.path(), INSTANCE_ID).unwrap();
+        assert!(retry.recovered.is_empty());
+        assert_eq!(retry.parent_run_id.as_deref(), expected);
     }
 
     #[rstest]

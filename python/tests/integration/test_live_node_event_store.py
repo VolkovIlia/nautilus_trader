@@ -127,7 +127,73 @@ async def test_offline_replay_seals_crash_without_starting_strategy(tmp_path: Pa
         assert LifecycleProbeStrategy.started == 0
     finally:
         node.dispose()
+    del node
     assert len(list(journal.parent.glob("*.redb"))) == 2
+
+    # Inspecting a crash must not acknowledge recovery on behalf of the trading node.
+    trading = LiveNode.build(
+        "RECOVERY",
+        LiveNodeConfig(
+            environment=Environment.SANDBOX,
+            instance_id=instance,
+            event_store=EventStoreConfig(str(tmp_path)),
+        ),
+    )
+    try:
+        assert trading.event_store_parent_run_id == journal.stem
+    finally:
+        trading.dispose()
+
+
+@pytest.mark.asyncio
+async def test_crashed_offline_inspection_preserves_trading_parent(tmp_path: Path) -> None:
+    """A second process dies after loading the journal but before sealing its child."""
+    instance = UUID4()
+    journal = await asyncio.to_thread(_crash_after_run_started, tmp_path, instance)
+    script = dedent("""
+        import asyncio
+        import os
+        import sys
+
+        from nautilus_trader.common import Environment
+        from nautilus_trader.core import UUID4
+        from nautilus_trader.live import EventStoreConfig, LiveNode, LiveNodeConfig
+
+        async def inspect():
+            config = LiveNodeConfig(
+                environment=Environment.SANDBOX,
+                instance_id=UUID4.from_str(sys.argv[2]),
+                event_store=EventStoreConfig(sys.argv[1], replay_from_run_id=sys.argv[3]),
+            )
+            node = LiveNode.build("INSPECTION", config)
+            await node.run_async()
+            if node.is_event_store_replay and node.event_store_run_id != sys.argv[3]:
+                os._exit(74)
+
+        asyncio.run(inspect())
+        """)
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", script, str(tmp_path), str(instance), journal.stem],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 74, result.stderr
+    assert len(list(journal.parent.glob("*.redb"))) == 2
+
+    config = LiveNodeConfig(
+        environment=Environment.SANDBOX,
+        instance_id=instance,
+        event_store=EventStoreConfig(str(tmp_path)),
+    )
+    for _ in range(2):
+        node = LiveNode.build("RECOVERY", config)
+        try:
+            assert node.event_store_parent_run_id == journal.stem
+        finally:
+            node.dispose()
+        del node
 
 
 @pytest.mark.asyncio

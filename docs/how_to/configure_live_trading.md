@@ -124,6 +124,13 @@ reading the cache. An unsuccessful replay can leave the node stopped. The child
 ID is available as `node.event_store_run_id` while the journal is open. Dispose the
 node when inspection finishes.
 
+Offline inspection leaves the trading recovery chain intact, even if the
+inspection process crashes. New inspection journals carry the
+`event_store.replay_only` flag. Automatic recovery checks and seals these
+journals but never selects them as trading predecessors. Older journals
+without the flag cannot distinguish inspection from trading. Verify the
+selected parent before restarting a node that used older inspection runs.
+
 Keep the cache backing and referenced snapshot blobs alongside the run files.
 Journal writes are asynchronous. Reconcile outstanding orders and fills with
 the broker after a crash, including requests that might have reached the venue
