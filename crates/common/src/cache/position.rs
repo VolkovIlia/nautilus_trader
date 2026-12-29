@@ -38,7 +38,10 @@ use nautilus_model::{
     types::{Currency, Money},
 };
 
-use super::{Cache, TradingStatusGap, handle_persistence_result, index::PositionPnlBound};
+use super::{
+    Cache, ContinuousTradingSession, TradingStatusGap, handle_persistence_result,
+    index::PositionPnlBound,
+};
 
 /// Cache-owned reference to a snapshot blob.
 ///
@@ -96,6 +99,8 @@ struct AnchoredPosition<'a> {
     trading_status_gaps: Vec<(InstrumentId, StatusCheckpoint)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     order_entry_permissions: Vec<(InstrumentId, OrderEntryPermissions)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    continuous_sessions: Vec<(InstrumentId, ContinuousTradingSession)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -104,6 +109,25 @@ struct AnchorStatuses {
     trading_status_gaps: Vec<(InstrumentId, StatusCheckpoint)>,
     #[serde(default)]
     order_entry_permissions: Vec<(InstrumentId, OrderEntryPermissions)>,
+    #[serde(default)]
+    continuous_sessions: Vec<(InstrumentId, ContinuousTradingSession)>,
+}
+
+fn validate_status_entries<T: Eq>(
+    kind: &str,
+    current: &AHashMap<InstrumentId, T>,
+    rows: &[(InstrumentId, T)],
+    seen: &mut AHashSet<InstrumentId>,
+) -> anyhow::Result<()> {
+    for (id, value) in rows {
+        anyhow::ensure!(seen.insert(*id), "duplicate {kind} checkpoint for {id}");
+
+        if let Some(existing) = current.get(id) {
+            anyhow::ensure!(existing == value, "conflicting {kind} checkpoint for {id}");
+        }
+    }
+    seen.clear();
+    Ok(())
 }
 
 /// One frame in a position's NETTING snapshot history.
@@ -289,7 +313,7 @@ impl Cache {
     ///
     /// Behaves as [`Self::snapshot_position`] but encodes the frame eagerly, for callers that
     /// record the bytes or their content hash against a durable anchor. The frame also
-    /// preserves entry flags, trading status gaps and recovery times across the replay boundary.
+    /// preserves session boundaries, entry flags and gap recovery across the replay boundary.
     ///
     /// Returning the reference does not confirm that its blob has been persisted. A durable
     /// recovery anchor requires separate confirmation of blob storage.
@@ -315,6 +339,7 @@ impl Cache {
         let blob_ref = position_snapshot_blob_ref(position.id, index);
         let encoded = if self.trading_status_gaps.is_empty()
             && self.order_entry_permissions.is_empty()
+            && self.continuous_sessions.is_empty()
         {
             self.persist_position_snapshot(&blob_ref, &snapshot)?
         } else {
@@ -335,10 +360,17 @@ impl Cache {
                 .map(|(&id, &flags)| (id, flags))
                 .collect();
             order_entry_permissions.sort_unstable_by_key(|(id, _)| *id);
+            let mut continuous_sessions: Vec<_> = self
+                .continuous_sessions
+                .iter()
+                .map(|(&id, &session)| (id, session))
+                .collect();
+            continuous_sessions.sort_unstable_by_key(|(id, _)| *id);
             let frame = AnchoredPosition {
                 position: &snapshot,
                 trading_status_gaps,
                 order_entry_permissions,
+                continuous_sessions,
             };
             let encoded = Bytes::from(serde_json::to_vec(&frame)?);
             self.add(&blob_ref, encoded.clone())?;
@@ -689,6 +721,7 @@ impl Cache {
                     Self::restore_anchor_statuses(
                         &mut self.trading_status_gaps,
                         &mut self.order_entry_permissions,
+                        &mut self.continuous_sessions,
                         &blob,
                     )?;
                     frames[offset].status_pending = false;
@@ -703,6 +736,7 @@ impl Cache {
                 Self::restore_anchor_statuses(
                     &mut self.trading_status_gaps,
                     &mut self.order_entry_permissions,
+                    &mut self.continuous_sessions,
                     &blob,
                 )?;
                 self.invalidate_position_pnl_bound(&position_id);
@@ -745,6 +779,7 @@ impl Cache {
         Self::restore_anchor_statuses(
             &mut self.trading_status_gaps,
             &mut self.order_entry_permissions,
+            &mut self.continuous_sessions,
             blob,
         )
     }
@@ -752,29 +787,29 @@ impl Cache {
     fn restore_anchor_statuses(
         gaps: &mut AHashMap<InstrumentId, TradingStatusGap>,
         permissions: &mut AHashMap<InstrumentId, OrderEntryPermissions>,
+        sessions: &mut AHashMap<InstrumentId, ContinuousTradingSession>,
         blob: &[u8],
     ) -> anyhow::Result<()> {
         let AnchorStatuses {
             trading_status_gaps: statuses,
             order_entry_permissions,
+            continuous_sessions,
         } = serde_json::from_slice(blob)?;
         let mut seen = AHashSet::new();
 
-        // Validate both collections before applying either to the live cache.
-        for (id, flags) in &order_entry_permissions {
-            anyhow::ensure!(
-                seen.insert(*id),
-                "duplicate order entry checkpoint for {id}"
-            );
-
-            if let Some(current) = permissions.get(id) {
-                anyhow::ensure!(
-                    current == flags,
-                    "conflicting order entry checkpoint for {id}"
-                );
-            }
-        }
-        seen.clear();
+        // Validate every collection before applying any to the live cache.
+        validate_status_entries(
+            "order entry",
+            permissions,
+            &order_entry_permissions,
+            &mut seen,
+        )?;
+        validate_status_entries(
+            "continuous session",
+            sessions,
+            &continuous_sessions,
+            &mut seen,
+        )?;
 
         for (id, _) in &statuses {
             anyhow::ensure!(
@@ -798,6 +833,7 @@ impl Cache {
         }
 
         permissions.extend(order_entry_permissions);
+        sessions.extend(continuous_sessions);
 
         for (id, state) in statuses {
             let gap = match state {

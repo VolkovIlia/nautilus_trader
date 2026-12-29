@@ -13869,6 +13869,12 @@ fn test_purge_instrument_removes_market_data_and_preserves_history() {
     assert!(cache.funding_rate(&instrument_id).is_some());
     assert!(cache.instrument_status(&instrument_id).is_some());
     assert_eq!(cache.order_entry_permissions(&instrument_id), Some(flags));
+    assert!(
+        cache
+            .continuous_trading_session(&instrument_id)
+            .unwrap()
+            .is_open
+    );
     assert_eq!(cache.instrument_close(&instrument_id), Some(&close));
 
     cache.purge_instrument(instrument_id);
@@ -13883,6 +13889,7 @@ fn test_purge_instrument_removes_market_data_and_preserves_history() {
     assert!(cache.funding_rate(&instrument_id).is_none());
     assert!(cache.instrument_status(&instrument_id).is_none());
     assert_eq!(cache.order_entry_permissions(&instrument_id), None);
+    assert_eq!(cache.continuous_trading_session(&instrument_id), None);
     assert!(cache.instrument_close(&instrument_id).is_none());
 
     {
@@ -18154,6 +18161,90 @@ fn test_update_position_from_fill_commits_canonical_state_when_database_update_f
     assert!(cached.is_closed());
     assert!(cache.is_position_closed(&position_id));
     assert!(!cache.is_position_open(&position_id));
+}
+
+#[rstest]
+#[case::cross(MarketStatusAction::Cross, None, false)]
+#[case::pause(MarketStatusAction::Pause, Some(false), false)]
+#[case::halt(MarketStatusAction::Halt, None, false)]
+#[case::denied(MarketStatusAction::Trading, Some(false), false)]
+#[case::open(MarketStatusAction::Trading, Some(true), true)]
+fn test_continuous_session_survives_eviction_and_position_anchor(
+    #[case] action: MarketStatusAction,
+    #[case] trading: Option<bool>,
+    #[case] is_open: bool,
+) {
+    let mut source = cache_with_data_capacity(1, 10);
+    let id = InstrumentId::from("SBER-TQBR.MOEX");
+    let mut status = instrument_status_with_ts(id, 20);
+    status.ts_init = 25.into();
+    status.action = action;
+    status.is_trading = trading;
+    source.add_instrument_status(status).unwrap();
+    let mut neutral = instrument_status_with_ts(id, 26);
+    neutral.action = MarketStatusAction::ShortSellRestrictionChange;
+    neutral.is_trading = None;
+    source.add_instrument_status(neutral).unwrap();
+    assert_eq!(source.instrument_status(&id), Some(&neutral));
+    let frame = source
+        .snapshot_position_encoded(&snapshot_test_position())
+        .unwrap();
+    let mut restored = Cache::default();
+    restored
+        .restore_snapshot_blob(&frame.blob_ref, frame.blob)
+        .unwrap();
+    let boundary = restored.continuous_trading_session(&id).unwrap();
+    assert_eq!(boundary.is_open, is_open);
+    assert_eq!(boundary.ts_event, UnixNanos::from(20));
+    assert_eq!(boundary.ts_init, UnixNanos::from(25));
+    assert_eq!(restored.instrument_status_count(&id), 0);
+    neutral.action = MarketStatusAction::Trading;
+    restored.add_instrument_status(neutral).unwrap();
+    assert_eq!(restored.continuous_trading_session(&id), None);
+    source.reset();
+    assert_eq!(source.continuous_trading_session(&id), None);
+}
+
+#[rstest]
+fn test_continuous_session_conflict_keeps_entry_flags_and_position_untouched(
+    #[values(false, true)] duplicate: bool,
+) {
+    let id = InstrumentId::from("SBER-TQBR.MOEX");
+    let mut source = Cache::default();
+    let mut status = instrument_status_with_ts(id, 20);
+    status.trading_event = Some(
+        OrderEntryPermissions {
+            limit: true,
+            market: false,
+        }
+        .trading_event(),
+    );
+    source.add_instrument_status(status).unwrap();
+    let position = snapshot_test_position();
+    let frame = source.snapshot_position_encoded(&position).unwrap();
+    let mut restored = Cache::default();
+    let blob = if duplicate {
+        let mut value: serde_json::Value = serde_json::from_slice(&frame.blob).unwrap();
+        let rows = value["continuous_sessions"].as_array_mut().unwrap();
+        rows.push(rows[0].clone());
+        Bytes::from(serde_json::to_vec(&value).unwrap())
+    } else {
+        restored
+            .add_instrument_status(instrument_status_with_ts(id, 25))
+            .unwrap();
+        frame.blob
+    };
+    let before = restored.continuous_trading_session(&id);
+    let error = restored
+        .restore_snapshot_blob(&frame.blob_ref, blob)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("continuous session checkpoint"),
+        "{error}"
+    );
+    assert_eq!(restored.continuous_trading_session(&id), before);
+    assert_eq!(restored.order_entry_permissions(&id), None);
+    assert_eq!(restored.position_snapshot_count(&position.id), 0);
 }
 
 #[rstest]

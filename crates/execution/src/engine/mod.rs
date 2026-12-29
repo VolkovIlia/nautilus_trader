@@ -5299,11 +5299,21 @@ impl ExecutionEngine {
                     && release.strategy_id == cmd.strategy_id
                 {
                     at = release.ts_init;
+                    // A release can wait in either queue across a halt or a new session.
+                    let expired = |id: &InstrumentId| {
+                        cache.continuous_trading_session(id).is_some_and(|session| {
+                            !session.is_open || at < session.ts_event || at < session.ts_init
+                        })
+                    };
 
                     if let Some(trigger) = order.init_event().trigger_instrument_id
-                        && unavailable(&trigger, at)
+                        && (unavailable(&trigger, at) || expired(&trigger))
                     {
                         return Some(trigger);
+                    }
+
+                    if expired(&cmd.instrument_id) {
+                        return Some(cmd.instrument_id);
                     }
                 }
                 unavailable(&cmd.instrument_id, at).then_some(cmd.instrument_id)

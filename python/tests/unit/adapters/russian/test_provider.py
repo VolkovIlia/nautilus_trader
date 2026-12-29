@@ -11985,7 +11985,9 @@ class _ConditionalEntry(Strategy):
 
 @pytest.mark.parametrize("at_start", [False, True])
 @pytest.mark.parametrize("max_age", [None, 1000])
+@pytest.mark.parametrize("evict", [False, True])
 def test_provider_equity_emulated_stop_respects_session(
+    evict: bool,
     at_start: bool,
     max_age: int | None,
 ) -> None:
@@ -11994,7 +11996,15 @@ def test_provider_equity_emulated_stop_respects_session(
     """
     equity = _cash_equity("share")
     policy = OrderEmulatorConfig(max_trigger_age_ns=max_age)
-    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, emulator=policy))
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            emulator=policy,
+            cache=CacheConfig(data_capacity=1) if evict else None,
+        ),
+    )
+
     try:
         engine.add_venue(
             venue=equity.id.venue,
@@ -12021,6 +12031,14 @@ def test_provider_equity_emulated_stop_respects_session(
                 ),
             ],
         )
+
+        if evict:
+            engine.add_data(
+                [
+                    InstrumentStatus(equity.id, MarketStatusAction.NEW_PRICE_INDICATION, ts, ts)
+                    for ts in (1600, 3100)
+                ],
+            )
         engine.add_data(
             [
                 QuoteTick(

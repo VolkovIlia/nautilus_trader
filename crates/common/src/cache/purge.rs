@@ -1155,6 +1155,7 @@ impl Cache {
         self.instrument_statuses.remove(&instrument_id);
         self.trading_status_gaps.remove(&instrument_id);
         self.order_entry_permissions.remove(&instrument_id);
+        self.continuous_sessions.remove(&instrument_id);
         self.instrument_closes.remove(&instrument_id);
         self.greeks.remove(&instrument_id);
         self.option_greeks.remove(&instrument_id);

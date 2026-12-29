@@ -40,7 +40,7 @@ use std::{
 use indexmap::{IndexMap, IndexSet};
 use jiff::SignedDuration;
 use nautilus_common::{
-    cache::{Cache, TradingStatusGap, netting_position_id},
+    cache::{Cache, ContinuousTradingSession, TradingStatusGap, netting_position_id},
     clock::Clock,
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ModifyOrder,
@@ -188,20 +188,6 @@ impl Debug for OrderMatchingEngine {
             .field("venue", &self.venue)
             .field("instrument", &self.instrument.id())
             .finish()
-    }
-}
-
-pub(crate) fn continuous_action(status: &InstrumentStatus) -> MarketStatusAction {
-    match status.action {
-        MarketStatusAction::Close | MarketStatusAction::Halt | MarketStatusAction::Suspend => {
-            status.action
-        }
-        MarketStatusAction::NotAvailableForTrading => MarketStatusAction::Close,
-        MarketStatusAction::Cross | MarketStatusAction::Quoting | MarketStatusAction::PreCross => {
-            MarketStatusAction::Pause
-        }
-        _ if status.is_trading == Some(false) => MarketStatusAction::Pause,
-        _ => status.action,
     }
 }
 
@@ -2133,7 +2119,7 @@ impl OrderMatchingEngine {
         }
         self.trading_status_gap.observe(status);
         self.order_entry = status.updated_order_entry_permissions(self.order_entry);
-        let action = continuous_action(status);
+        let action = ContinuousTradingSession::action(status);
         let was_open = self.market_status == MarketStatus::Open;
         self.process_status(action);
 

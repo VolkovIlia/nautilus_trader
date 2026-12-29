@@ -126,7 +126,10 @@ also check each child command timestamp. The status check leaves cancellations a
 
 A locally emulated stop may wait across a status gap. When the cached release matches the command,
 the engines use the release time and check both the target and the original trigger instrument.
-A second gap can therefore invalidate a release that is still in the queue.
+A new gap, pause or auction on either instrument can invalidate a release waiting in the
+queue. After a confirmed opening, the release must be at least as recent as both the event
+and receipt timestamps of the opening. The cache keeps these boundaries independently of
+the status history limit. Inspect them with `cache.continuous_trading_session(instrument_id)`.
 
 For modify or cancel preparation, NautilusTrader emits the matching denial only when the
 failure is attributable to that command and proves it was not sent. Otherwise, it logs the failure

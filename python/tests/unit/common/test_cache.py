@@ -79,6 +79,7 @@ CACHE_NONE_CASES = [
     ("bars", (BAR_TYPE,)),
     ("client_id", (CLIENT_ORDER_ID,)),
     ("client_order_id", (VENUE_ORDER_ID,)),
+    ("continuous_trading_session", (INSTRUMENT_ID,)),
     ("exec_spawn_total_filled_qty", (CLIENT_ORDER_ID, True)),
     ("exec_spawn_total_leaves_qty", (CLIENT_ORDER_ID, True)),
     ("exec_spawn_total_quantity", (CLIENT_ORDER_ID, True)),

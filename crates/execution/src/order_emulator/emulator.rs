@@ -41,8 +41,7 @@ use nautilus_core::{UUID4, UnixNanos, WeakCell};
 use nautilus_model::{
     data::{OrderBookDeltas, QuoteTick, TradeTick},
     enums::{
-        ContingencyType, MarketStatusAction, OmsType, OrderSide, OrderStatus, OrderType,
-        TimeInForce, TriggerType,
+        ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType,
     },
     events::{
         OrderCancelDenied, OrderCanceled, OrderDeniedReason, OrderEmulated, OrderEventAny,
@@ -58,7 +57,6 @@ use ustr::Ustr;
 use super::{PendingMessage, config::OrderEmulatorConfig, handlers::OrderEmulatorOnEventHandler};
 use crate::{
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
-    matching_engine::continuous_action,
     order_manager::{OrderManagerAction, manager::OrderManager},
     trailing::trailing_stop_calculate,
 };
@@ -977,28 +975,17 @@ impl OrderEmulator {
             .map_or(TriggerSession::Unrestricted, |(event, received)| {
                 TriggerSession::Open(TriggerTime { event, received })
             });
-        // Neutral observations do not revoke a preceding halt.
-        for index in 0.. {
-            let Some(status) = cache.instrument_status_at_index(&id, index) else {
-                break;
-            };
 
-            match continuous_action(status) {
-                MarketStatusAction::Pause
-                | MarketStatusAction::Suspend
-                | MarketStatusAction::Close
-                | MarketStatusAction::Halt => return TriggerSession::Closed,
-                MarketStatusAction::Trading if status.is_trading == Some(true) => {
-                    return recovery.intersect(TriggerSession::Open(TriggerTime {
-                        event: status.ts_event,
-                        received: status.ts_init,
-                    }));
-                }
-                MarketStatusAction::Trading | MarketStatusAction::PreOpen => break,
-                _ => {}
+        match cache.continuous_trading_session(&id) {
+            Some(session) if session.is_open => {
+                recovery.intersect(TriggerSession::Open(TriggerTime {
+                    event: session.ts_event,
+                    received: session.ts_init,
+                }))
             }
+            Some(_) => TriggerSession::Closed,
+            None => recovery,
         }
-        recovery
     }
 
     fn trigger_window(&self, instrument_id: InstrumentId) -> Option<TriggerWindow> {
@@ -2648,7 +2635,10 @@ mod tests {
     use nautilus_core::UUID4;
     use nautilus_model::{
         data::InstrumentStatus,
-        enums::{OmsType, OrderSide, OrderType, TimeInForce, TrailingOffsetType, TriggerType},
+        enums::{
+            MarketStatusAction, OmsType, OrderSide, OrderType, TimeInForce, TrailingOffsetType,
+            TriggerType,
+        },
         events::{OrderExpired, OrderFilled},
         identifiers::{AccountId, ClientId, ClientOrderId, StrategyId, TradeId, VenueOrderId},
         instruments::{
@@ -4566,6 +4556,29 @@ mod tests {
             ExecutionEngine::unavailable_trading_status(&cache.borrow(), command),
             None
         );
+        cache
+            .borrow_mut()
+            .add_instrument_status(InstrumentStatus::new(
+                source.id(),
+                MarketStatusAction::Pause,
+                131.into(),
+                131.into(),
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache.borrow(), command),
+            Some(source.id())
+        );
+        status(135, true);
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache.borrow(), command),
+            Some(source.id())
+        );
         status(140, false);
         status(150, true);
         assert_eq!(
@@ -4576,6 +4589,8 @@ mod tests {
 
     #[rstest]
     fn instrument_status_blocks_cross_instrument_release(instrument: CryptoPerpetual) {
+        use crate::engine::ExecutionEngine;
+
         let (clock, cache, emulator) = create_emulator();
         let _events = register_risk_event_handler("RiskEngine.process.closed_target");
         let risk = register_risk_command_handler("RiskEngine.queue_execute.closed_target");
@@ -4601,6 +4616,8 @@ mod tests {
         };
         set_status(90, false);
         let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .trader_id("TRADER-001".into())
+            .strategy_id(StrategyId::from("STRATEGY-001"))
             .instrument_id(instrument.id())
             .trigger_instrument_id(trigger.id())
             .side(OrderSide::Buy)
@@ -4618,7 +4635,22 @@ mod tests {
         quote.ts_event = 100.into();
         quote.ts_init = 100.into();
         emulator.borrow_mut().on_quote_tick(quote);
-        assert_eq!(risk.get_messages().len(), 1);
+        let commands = risk.get_messages();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache.borrow(), &commands[0]),
+            None
+        );
+        set_status(101, false);
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache.borrow(), &commands[0]),
+            Some(instrument.id())
+        );
+        set_status(102, true);
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache.borrow(), &commands[0]),
+            Some(instrument.id())
+        );
     }
 
     #[rstest]

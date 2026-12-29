@@ -204,6 +204,34 @@ pub type ExecutionStreamCheck = Box<dyn Fn() -> bool>;
 /// Checks must use local state only and must not mutate the cache.
 pub type OrderReleaseCheck = Box<dyn Fn(&Cache, &OrderAny) -> bool>;
 
+/// Latest explicit continuous trading phase used to validate local triggers.
+/// Status gaps and order type permissions are checked separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContinuousTradingSession {
+    pub is_open: bool,
+    pub ts_event: UnixNanos,
+    pub ts_init: UnixNanos,
+}
+
+impl ContinuousTradingSession {
+    /// Resolves an exchange action for continuous matching and local order emulation.
+    #[must_use]
+    pub fn action(status: &InstrumentStatus) -> MarketStatusAction {
+        match status.action {
+            MarketStatusAction::Close | MarketStatusAction::Halt | MarketStatusAction::Suspend => {
+                status.action
+            }
+            MarketStatusAction::NotAvailableForTrading => MarketStatusAction::Close,
+            MarketStatusAction::Cross
+            | MarketStatusAction::Quoting
+            | MarketStatusAction::PreCross => MarketStatusAction::Pause,
+            _ if status.is_trading == Some(false) => MarketStatusAction::Pause,
+            _ => status.action,
+        }
+    }
+}
+
 /// Tracks a loss of trading permission independently of bounded status history.
 /// The exchange simulator receives each observation before the shared cache.
 #[derive(Clone, Copy, Debug, Default)]
@@ -279,6 +307,7 @@ pub struct Cache {
     instrument_statuses: AHashMap<InstrumentId, BoundedVecDeque<InstrumentStatus>>,
     trading_status_gaps: AHashMap<InstrumentId, TradingStatusGap>,
     order_entry_permissions: AHashMap<InstrumentId, OrderEntryPermissions>,
+    continuous_sessions: AHashMap<InstrumentId, ContinuousTradingSession>,
     bars: AHashMap<BarType, BoundedVecDeque<Bar>>,
     custom_data: AHashMap<DataType, BoundedVecDeque<CustomData>>,
     greeks: AHashMap<InstrumentId, GreeksData>,
@@ -412,6 +441,7 @@ impl Cache {
             instrument_statuses: AHashMap::new(),
             trading_status_gaps: AHashMap::new(),
             order_entry_permissions: AHashMap::new(),
+            continuous_sessions: AHashMap::new(),
             bars: AHashMap::new(),
             custom_data: AHashMap::new(),
             greeks: AHashMap::new(),
@@ -2315,6 +2345,7 @@ impl Cache {
         self.instrument_statuses.clear();
         self.trading_status_gaps.clear();
         self.order_entry_permissions.clear();
+        self.continuous_sessions.clear();
         self.instrument_closes.clear();
         self.bars.clear();
         self.accounts.clear();
@@ -2699,6 +2730,32 @@ impl Cache {
             self.trading_status_gaps.insert(id, gap);
         }
 
+        let action = ContinuousTradingSession::action(&status);
+        match action {
+            // Preserve the behavior of feeds that publish only the action.
+            MarketStatusAction::Trading if status.is_trading.is_none() => {
+                self.continuous_sessions.remove(&id);
+            }
+            MarketStatusAction::PreOpen => {
+                self.continuous_sessions.remove(&id);
+            }
+            MarketStatusAction::Pause
+            | MarketStatusAction::Suspend
+            | MarketStatusAction::Close
+            | MarketStatusAction::Halt
+            | MarketStatusAction::Trading => {
+                self.continuous_sessions.insert(
+                    id,
+                    ContinuousTradingSession {
+                        is_open: action == MarketStatusAction::Trading,
+                        ts_event: status.ts_event,
+                        ts_init: status.ts_init,
+                    },
+                );
+            }
+            _ => {}
+        }
+
         let previous = self.order_entry_permissions(&id);
         let updated = status.updated_order_entry_permissions(previous);
 
@@ -2716,6 +2773,15 @@ impl Cache {
             .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
         statuses_deque.push_front(status);
         Ok(())
+    }
+
+    /// Returns the last explicit session boundary independently of status history capacity.
+    #[must_use]
+    pub fn continuous_trading_session(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Option<ContinuousTradingSession> {
+        self.continuous_sessions.get(instrument_id).copied()
     }
 
     /// Returns effective order type flags independently of bounded status history.

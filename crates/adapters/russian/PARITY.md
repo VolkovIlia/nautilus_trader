@@ -4592,6 +4592,17 @@ evicts the original event. A replacement phase without flags clears them.
 The cache can retain the preceding flags during a status gap. Always check
 the gap separately before interpreting the flags.
 
+A Python strategy can read `cache.continuous_trading_session(instrument_id)`
+as `(is_open, ts_event, ts_init)` with nanosecond timestamps, or `None`
+when there is no explicit boundary. The Rust cache returns
+`Option<ContinuousTradingSession>`. The boundary describes continuous
+matching. Check the status gap and order type permissions separately.
+An auction, halt or break blocks local triggers. After a confirmed opening,
+a price must be current on both the event and receipt clocks. A neutral
+update preserves the boundary even in a cache with capacity one.
+An action-only trading or pre-open update without a trading flag retains
+the existing behavior of feeds that supply no explicit opening time.
+
 For example, a closing price session can allow limit orders while blocking
 market orders. To replay this combination, pass
 `trading_event=InstrumentStatus.order_entry_event(limit=True, market=False)`
@@ -4618,12 +4629,12 @@ Absence of a status subscription alone does not open a gap.
 
 With the default EventStore registry, live instrument statuses replay in
 durable sequence order. Pipeline messages cannot confirm a live recovery.
-An encoded position anchor carries effective order entry flags, pending
-gaps and recovery clocks for all affected instruments, including those
+An encoded position anchor carries continuous session boundaries, effective
+order entry flags, pending gaps and recovery clocks for instruments including those
 outside the archived position. Restoring it does not invent a status
-callback. Duplicate or conflicting permissions stop restoration. Older
-anchors contain no entry flags, so a new status observation is needed
-to establish them.
+callback. Duplicate or conflicting permissions or boundaries stop restoration.
+Older anchors may lack flags or boundaries. A new status observation
+establishes the missing values.
 Restoring the anchor requires the original cache blob. After repeated crashes,
 keep the linked run files back to the nearest anchor. Recovery reads only
 instrument statuses from those earlier runs, leaving their position frames,

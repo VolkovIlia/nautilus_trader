@@ -356,6 +356,7 @@ async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: 
         try:
             await eventually(lambda: cache.has_trading_status_gap(instrument), timeout_secs=5)
             assert cache.order_entry_permissions(restricted) == (True, False)
+            assert cache.continuous_trading_session(restricted) == (True, 15, 15)
         finally:
             handle.stop()
             async with asyncio.timeout(10):
@@ -371,6 +372,9 @@ async def test_moex_status_gap_survives_offline_replay(tmp_path: Path, missing: 
         assert replay.is_event_store_replay is not missing
         assert replay.cache.has_trading_status_gap(instrument) is not missing
         assert replay.cache.instrument_status_count(instrument) == (0 if missing else 1)
+        assert replay.cache.continuous_trading_session(restricted) == (
+            None if missing else (True, 15, 15)
+        )
         assert replay.cache.order_entry_permissions(restricted) == (
             None if missing else (True, False)
         )
@@ -416,6 +420,7 @@ def _check_backtest_node_status(
                 == MarketStatusAction.NEW_PRICE_INDICATION
             )
             assert cache.order_entry_permissions(restricted) == (True, False)
+            assert cache.continuous_trading_session(restricted) == (True, 15, 15)
         child = node.get_event_store_run_id("MOEX")
         assert child
         assert child != journal.stem

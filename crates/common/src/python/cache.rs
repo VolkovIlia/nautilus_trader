@@ -605,6 +605,24 @@ impl PyCache {
         self.0.borrow().has_instrument_statuses(&instrument_id)
     }
 
+    /// Returns the session open flag and event and receipt times in nanoseconds.
+    #[pyo3(name = "continuous_trading_session")]
+    fn py_continuous_trading_session(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> Option<(bool, u64, u64)> {
+        self.0
+            .borrow()
+            .continuous_trading_session(&instrument_id)
+            .map(|session| {
+                (
+                    session.is_open,
+                    session.ts_event.as_u64(),
+                    session.ts_init.as_u64(),
+                )
+            })
+    }
+
     /// Returns effective limit and market flags, independent of status history capacity.
     #[pyo3(name = "order_entry_permissions")]
     fn py_order_entry_permissions(&self, instrument_id: InstrumentId) -> Option<(bool, bool)> {
@@ -2737,6 +2755,22 @@ impl Cache {
     #[pyo3(name = "has_instrument_statuses")]
     fn py_has_instrument_statuses(&self, instrument_id: InstrumentId) -> bool {
         self.has_instrument_statuses(&instrument_id)
+    }
+
+    /// Returns the last explicit session boundary independently of status history capacity.
+    #[pyo3(name = "continuous_trading_session")]
+    fn py_continuous_trading_session(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> Option<(bool, u64, u64)> {
+        self.continuous_trading_session(&instrument_id)
+            .map(|session| {
+                (
+                    session.is_open,
+                    session.ts_event.as_u64(),
+                    session.ts_init.as_u64(),
+                )
+            })
     }
 
     /// Returns effective order type flags independently of bounded status history.

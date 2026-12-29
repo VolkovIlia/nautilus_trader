@@ -3397,6 +3397,10 @@ mod tests {
         }
         restore_cache_from_sealed_run(&mut restored, tmp.path(), INSTANCE_ID, &run).unwrap();
         assert_eq!(restored.position_snapshot_count(&position_id), 0);
+        let session = restored.continuous_trading_session(&other_id).unwrap();
+        assert!(session.is_open);
+        assert_eq!(session.ts_event, UnixNanos::from(18));
+        assert_eq!(session.ts_init, UnixNanos::from(19));
         assert_eq!(restored.order_entry_permissions(&other_id), Some(flags));
         assert_eq!(restored.has_trading_status_gap(&id), !confirm);
         assert_eq!(

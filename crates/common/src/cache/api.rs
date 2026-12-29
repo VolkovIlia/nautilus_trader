@@ -48,7 +48,7 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::{
-    Cache,
+    Cache, ContinuousTradingSession,
     error::{
         AccountLookupError, CurrencyLookupError, InstrumentLookupError, OrderBookLookupError,
         OrderListLookupError, OrderLookupError, OwnOrderBookLookupError, PositionLookupError,
@@ -1583,6 +1583,19 @@ impl<'a> CacheApi<'a> {
     #[must_use]
     pub fn instrument_status(&self, instrument_id: &InstrumentId) -> Option<InstrumentStatus> {
         self.cache().instrument_status(instrument_id).copied()
+    }
+
+    /// Returns the last explicit continuous trading session boundary.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache is already mutably borrowed.
+    #[must_use]
+    pub fn continuous_trading_session(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Option<ContinuousTradingSession> {
+        self.cache().continuous_trading_session(instrument_id)
     }
 
     /// Returns effective order type flags independently of bounded status history.
