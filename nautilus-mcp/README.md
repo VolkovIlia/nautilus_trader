@@ -1,8 +1,9 @@
 # Nautilus MCP
 
 This server loads a local Russian adapter catalog audit. It defaults to read-only
-access. Operators can enable research jobs, sandbox observations and
-one preconfigured paper strategy. Execution uses a local simulated venue.
+access. Operators can enable research jobs, sandbox observations,
+read-only production report audits and one preconfigured paper strategy.
+Execution uses a local simulated venue.
 The server cannot submit orders to a broker. The workflow inventory in `acceptance.toml` separates native entry
 points, current MCP tools and pending real-world events. A missing operation is an
 open gap. Scope lists describe the factory boundaries at the baseline, without
@@ -470,6 +471,39 @@ current deployment ID. The server never accepts module names or code.
    `strategy.start`. Check the applied ID and running phase in `node.status`.
    The worker writes `selection.json` with the job provenance and candidate
    before starting the native node. The same key cannot launch a new selection.
+
+## Read-only production report audits
+
+To enable `reports.broker`, supply `--broker-reports /private/reports.toml`
+for stdio or set `broker_reports = "/private/reports.toml"` for HTTP.
+Keep this configuration and its inputs private on the execution host.
+Use a dedicated read-only production token. A minimal configuration follows.
+
+```toml
+[reports.settled]
+broker_account = "<production account>"
+token_file = "/private/read-token"
+provider_snapshot = "/private/provider.json"
+tasks = ["/private/task.json"]
+local = true
+readers = ["operator"]
+```
+
+Save the output of `TBankInstrumentProvider.snapshot_json()` for the
+account inventory and 1 to 24 separate JSON descriptors previously
+returned by `TBankHistoryClient.request_broker_report`. The server only
+reads existing tasks. Stdio requires `local = true`. HTTP requires the
+subject in both reader lists and the `read` and `reports` scopes.
+Sandbox and offline archive permissions do not grant this access.
+
+Read the comma-separated `broker_report_aliases` from `system.configuration`.
+Call `reports.broker` with `alias` set to `settled` for this example.
+The native production audit requires a quiet account without working
+orders or stops. It compares current holdings, cash operations and
+report trades. Treat `complete = false` as incomplete evidence.
+Commission totals cover matched trades only, in RUB nanounits as a
+decimal integer string. The total is null without matches. Timestamps
+are Unix nanoseconds. An audit failure leaves the result unknown.
 
 ## Offline order and income archives
 

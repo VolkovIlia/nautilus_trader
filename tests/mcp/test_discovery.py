@@ -456,6 +456,7 @@ async def test_all_configured_tools_match_workflow(
             market=TBankHistoryClient("sandbox", "test-only", 12),
             accounts=account_config,
             archives=archive,
+            broker_reports=_report_config(tmp_path, provider_snapshot),
             stream_token_file=tmp_path / "secret",
             paper_control=tmp_path / "paper.db",
         ),
@@ -483,3 +484,167 @@ async def test_all_configured_tools_match_workflow(
         assert set(result["missing"]) == targets - enabled
         assert not (tmp_path / "paper.db").exists()
         assert not (tmp_path / "closed.jsonl").exists()
+
+
+def _report_config(root: Path, snapshot: Path) -> Path:
+    config = root / "reports.toml"
+    token = root / "read.token"
+    token.write_text("test-only", encoding="utf-8")
+    task = root / "descriptor.json"
+    task.write_text("private-task", encoding="utf-8")
+    config.write_text(
+        '[reports.verified]\nlocal=true\nreaders=["operator"]\n'
+        'broker_account="private-account"\n'
+        f"token_file={json.dumps(str(token))}\n"
+        f"provider_snapshot={json.dumps(str(snapshot))}\n"
+        f"tasks=[{json.dumps(str(task))}]\n",
+        encoding="utf-8",
+    )
+    return config
+
+
+@pytest.mark.asyncio
+async def test_reports_require_explicit_permission(
+    provider_snapshot: Path,
+    discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Check production report permissions and protect private identifiers.
+    """
+    from types import SimpleNamespace
+
+    from nautilus_mcp import broker_reports
+
+    settings, key = discovery_settings
+    settings.broker_reports = _report_config(tmp_path, provider_snapshot)
+    attempts = []
+
+    class History:
+        def __init__(self, environment: str, token: str, timeout: int) -> None:
+            assert (environment, token, timeout) == ("production", "test-only", 12)
+
+        async def audit_production_broker_reports(self, provider, account, tasks):
+            assert isinstance(provider, TBankInstrumentProvider)
+            assert account == "private-account"
+            assert tasks == ["private-task"]
+            attempts.append(True)
+            if len(attempts) == 3:
+                raise RuntimeError("private-account private-task test-only")
+
+            pending = len(attempts) == 1
+
+            return SimpleNamespace(window_ns=(100, 200)), SimpleNamespace(
+                is_complete=not pending,
+                ready_reports=0 if pending else 1,
+                pending_reports=int(pending),
+                matched_orders=0 if pending else 1,
+                matched_trades=0 if pending else 2,
+                missing_trades=2 if pending else 0,
+                trade_commissions_rub_nanos={}
+                if pending
+                else {"private-trade": 123456789, "other": 1},
+                matched_evidence_sha256="" if pending else "a" * 64,
+            )
+
+    monkeypatch.setattr(broker_reports, "TBankHistoryClient", History)
+    app = build_server(settings).streamable_http_app()
+    now = int(time.time())
+
+    claims = {
+        "iss": settings.issuer,
+        "aud": settings.resource,
+        "exp": now + 120,
+        "iat": now,
+        "client_id": "test",
+    }
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+        for subject, scope, alias, expected in [
+            ("operator", "read archive accounts strategy paper", "verified", "denied"),
+            ("reader", "read reports", "verified", "denied"),
+            ("operator", "read reports", "another", "denied"),
+            ("operator", "read reports", "verified", "pending"),
+            ("operator", "read reports", "verified", "complete"),
+            ("operator", "read reports", "verified", "failed"),
+        ]:
+            token = jwt.encode(
+                claims | {"sub": subject, "scope": scope},
+                key,
+                algorithm="RS256",
+                headers={"typ": "at+jwt"},
+            )
+            info = await client.post(
+                settings.resource,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "system.configuration", "arguments": {}},
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            config = info.json()["result"]["structuredContent"]
+            granted = subject == "operator" and scope == "read reports"
+            assert config["broker_report_aliases"] == ("verified" if granted else "")
+            assert config["broker_reports"] == ("production" if granted else "disabled")
+            payload = {"name": "reports.broker", "arguments": {"alias": alias}}
+            response = await client.post(
+                settings.resource,
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": payload},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 200
+            assert "private-" not in response.text
+            assert "test-only" not in response.text
+            result = response.json()["result"]
+            if expected in {"denied", "failed"}:
+                assert result["isError"]
+                assert (
+                    "access required" if expected == "denied" else "audit unavailable"
+                ) in response.text
+                continue
+            assert not result["isError"]
+            row = result["structuredContent"]
+            assert row["complete"] is (expected == "complete")
+            assert row["pending_reports"] == int(expected == "pending")
+            assert row["missing_trades"] == (2 if expected == "pending" else 0)
+            assert row["matched_commissions_rub_nanos"] == (
+                "123456790" if expected == "complete" else None
+            )
+
+    assert len(attempts) == 3
+
+
+@pytest.mark.asyncio
+async def test_reports_reject_invalid_native_task(
+    provider_snapshot: Path,
+    tmp_path: Path,
+) -> None:
+    """
+    Reject malformed descriptors in the native binding before any network request.
+    """
+    from nautilus_mcp.broker_reports import register_reports
+
+    server = FastMCP("reports")
+    config = _report_config(tmp_path, provider_snapshot)
+    register_reports(server, config)
+    async with create_connected_server_and_client_session(server) as client:
+        for arguments in [
+            {"alias": "verified", "token_file": "unexpected"},
+            {"alias": "unknown"},
+            {"alias": "verified"},
+        ]:
+            result = await client.call_tool("reports.broker", arguments)
+            assert result.isError
+            assert "private-task" not in str(result.content)
+            assert "private-account" not in str(result.content)
+            assert "test-only" not in str(result.content)
+        assert "audit unavailable" in str(result.content)

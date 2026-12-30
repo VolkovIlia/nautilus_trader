@@ -40,6 +40,7 @@ from pydantic import Field
 from nautilus_mcp.accounts import register_accounts
 from nautilus_mcp.accrual import register_accrual
 from nautilus_mcp.archives import register_archives
+from nautilus_mcp.broker_reports import register_reports
 from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.discovery import register_discovery
 from nautilus_mcp.history import register_history
@@ -255,6 +256,7 @@ class ServerSources(SandboxReads):
 
     archives: Path | None = None
     stream_token_file: Path | None = None
+    broker_reports: Path | None = None
 
 
 def _register_sandbox(
@@ -379,6 +381,11 @@ def register(
         available.extend(MATRIX["mcp"]["parquet"])
 
     visible = _register_sources(server, catalog, sandbox)
+    reports = (
+        register_reports(server, sandbox.broker_reports)
+        if isinstance(sandbox, ServerSources) and sandbox.broker_reports is not None
+        else None
+    )
     _register_workflows(server, catalog, queue, sandbox)
     research = MATRIX["mcp"]["research"] if queue is not None else []
     remote = server.settings.auth is not None
@@ -392,7 +399,11 @@ def register(
         """
         Report enabled storage and execution modes without exposing paths or secrets.
         """
+        aliases = reports() if reports else []
+
         return {
+            "broker_reports": "production" if aliases else "disabled",
+            "broker_report_aliases": ",".join(aliases),
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
             "research": queue.dataset if queue and _research_access(remote=remote) else "disabled",
@@ -421,6 +432,8 @@ def register(
         }
 
         reads = available + visible()
+        if reports and reports():
+            reads.extend(MATRIX["mcp"]["broker_reports"])
         experiments = research if _research_access(remote=remote) else []
         control = MATRIX["mcp"]["paper"] if paper and paper_principal(remote=remote) else []
         if control and experiments:
@@ -547,6 +560,7 @@ def main() -> None:
     parser.add_argument("--jobs", type=Path)
     parser.add_argument("--paper-control", type=Path)
     parser.add_argument("--archives", type=Path)
+    parser.add_argument("--broker-reports", type=Path)
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
     parser.add_argument("--sandbox-accounts", type=Path)
@@ -566,6 +580,7 @@ def main() -> None:
             args.paper_control,
             args.archives,
             stream_token_file=args.sandbox_data_token_file,
+            broker_reports=args.broker_reports,
         ),
     )
     server.run(transport="stdio")

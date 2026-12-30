@@ -277,6 +277,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.delivery" = "Real delivery settlement"
 
 [mcp]
+broker_reports = ["reports.broker"]
 archives = [
   "archives.list",
   "orders.list",

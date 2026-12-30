@@ -68,7 +68,7 @@ _OBJECTIVES: dict[Topic, str] = {
     "start": "Identify the data source and the tools available in this session.",
     "market": "Review one MOEX listing, its trading session and the freshness of its prices.",
     "research": "Plan a reproducible hypothesis test with a baseline and held-out weeks.",
-    "accounts": "Reconcile sandbox cash, blocked amounts and holdings for an authorized alias.",
+    "accounts": "Check the environment and reconcile account evidence for an authorized alias.",
     "execution": "Review the operator's paper strategy and its controls before any change.",
 }
 
@@ -123,6 +123,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "research.walk_forward": "Evaluate on weeks following each training window.",
     },
     "accounts": {
+        "reports.broker": "Check production reports for pending tasks and missing trades.",
         "archives.list": "Select an authorized stopped journal. Check its environment.",
         "orders.list": "Read recorded orders. Never assume they reflect live broker state.",
         "orders.status": "Use the opaque order alias from the same archive.",
