@@ -32,7 +32,7 @@ use nautilus_common::{
         execution::{
             BatchModifyOrders, ModifyOrder, PARAMS_CLOSE_POSITION, SubmitOrder, SubmitOrderList,
             TradingCommand,
-            bond::{BondCommandClock, BondCommandLane},
+            bond::{BondCommandClock, BondCommandLane, publish_bond_observations},
         },
         system::trading::TradingStateChanged,
     },
@@ -1135,6 +1135,16 @@ impl RiskEngine {
                     && fee_bound.amount_nanos >= 0,
                 "sandbox bond command outside owner, clock or fee bounds"
             );
+            let order = cache
+                .order_owned(&command.client_order_id)
+                .context("missing sandbox bond order")?;
+            anyhow::ensure!(
+                order.status() == OrderStatus::Initialized
+                    && order.init_event() == &command.order_init
+                    && cache.position_id(&command.client_order_id).copied() == command.position_id
+                    && cache.client_id(&command.client_order_id).copied() == command.client_id,
+                "sandbox bond command differs from cached order"
+            );
             let InstrumentAny::Bond(bond) = cache.try_instrument(&command.instrument_id)? else {
                 anyhow::bail!("expected a registered sandbox bond");
             };
@@ -1147,10 +1157,22 @@ impl RiskEngine {
             receipt.revision > projection.revision(),
             "duplicate sandbox bond command"
         );
+        let events = self
+            .cache
+            .borrow()
+            .sandbox_bond_observations(account, projection, &staged, book)?;
+        anyhow::ensure!(
+            matches!(events.as_slice(), [OrderEventAny::Accepted(_)]),
+            "expected native bond acceptance"
+        );
         self.check_bond_submit(
             account, projection, command, &bond, book, quote, fee_bound, clock.at,
         )?;
+        self.cache
+            .borrow_mut()
+            .apply_bond_order_observations(account, &events)?;
         *projection = staged;
+        publish_bond_observations(&events);
         Ok(receipt)
     }
 

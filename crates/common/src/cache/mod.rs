@@ -99,7 +99,9 @@ use nautilus_model::{
         MarketStatusAction, OmsType, OrderSide, OrderStatus, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, OrderFilled, PositionAdjusted},
-    financial::{CashAuthority, FinancialProjection, FinancialScope, TermsBook},
+    financial::{
+        CashAuthority, FinancialProjection, FinancialScope, TermsBook, bond_order_notifications,
+    },
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId,
         PositionId, StrategyId, TradeId, Venue, VenueOrderId,
@@ -4734,6 +4736,39 @@ impl Cache {
                             instrument.instrument_class() == InstrumentClass::Bond
                         })
                 })
+    }
+
+    /// Reconstruct and preflight sandbox notifications before committing a financial change.
+    ///
+    /// # Errors
+    /// Returns an error if the ledger, native order identities or transitions are inconsistent.
+    pub fn sandbox_bond_observations(
+        &self,
+        account: AccountId,
+        projection: &FinancialProjection,
+        staged: &FinancialProjection,
+        book: &TermsBook,
+    ) -> anyhow::Result<Vec<OrderEventAny>> {
+        let (client, venue) = self.sandbox_bond_owner(account, projection)?;
+        anyhow::ensure!(
+            staged.scope() == projection.scope() && staged.revision() > projection.revision(),
+            "sandbox bond observations require a new financial transition"
+        );
+        let observations =
+            bond_order_notifications::reconstruct(staged, book, account, projection.revision())?;
+        let mut events = Vec::with_capacity(observations.len());
+
+        for observation in observations {
+            let event = observation.event;
+            anyhow::ensure!(
+                event.instrument_id().venue == venue
+                    && self.client_id(&event.client_order_id()) == Some(&client),
+                "sandbox bond order client or venue mismatch"
+            );
+            events.push(event);
+        }
+        self.validate_dated_order_observations(account, &events, InstrumentClass::Bond, None)?;
+        Ok(events)
     }
 
     /// Apply committed dated-lane order notifications to the native order cache

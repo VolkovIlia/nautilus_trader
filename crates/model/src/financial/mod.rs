@@ -18,6 +18,8 @@
 //! These are pure calculations, not authorization to change a broker balance.
 //! The execution, portfolio and event-store integration is a separate boundary.
 
+pub mod bond_order_notifications;
+
 mod accrual;
 mod arithmetic;
 mod claims;

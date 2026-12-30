@@ -19,6 +19,7 @@ use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce},
+    events::OrderEventAny,
     financial::{
         ExactMoney, FinancialAction, FinancialEvent, FinancialScope, PublishedBondQuote, TermsBook,
     },
@@ -29,6 +30,7 @@ use nautilus_model::{
 };
 
 use super::{CancelOrder, SubmitOrder};
+use crate::msgbus;
 
 /// Trusted command lane identity. The caller binds this to the account's
 /// financial projection and validates ownership before constructing the lane.
@@ -304,6 +306,15 @@ impl BondCommandLane {
         id: ClientOrderId,
     ) -> anyhow::Result<String> {
         self.order_key(instrument, id)
+    }
+}
+
+/// Notify native subscribers after committing the financial and order projections.
+/// Dispatching these observations through generic execution would post cash twice.
+pub fn publish_bond_observations(events: &[OrderEventAny]) {
+    for event in events {
+        let topic = msgbus::switchboard::get_event_order_topic(event.strategy_id());
+        msgbus::publish_order_event(topic, event);
     }
 }
 

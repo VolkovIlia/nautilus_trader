@@ -37,6 +37,7 @@ use nautilus_common::{
             GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
             GeneratePositionStatusReports, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
             SubmitOrderList, TradingCommand,
+            bond::{BondCommandClock, BondCommandLane, publish_bond_observations},
         },
     },
     msgbus::{
@@ -66,6 +67,7 @@ use nautilus_model::{
     events::{OrderCancelDenied, OrderEventAny, OrderModifyDenied, OrderRejected, PositionEvent},
     financial::{
         FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, TermsBook,
+        bond_order_notifications::native_venue_order_id,
     },
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -537,8 +539,65 @@ impl SandboxExecutionClient {
         )
     }
 
+    /// Cancel an outstanding dated order without releasing unsettled title or cash.
+    ///
+    /// # Errors
+    /// Returns an error if ownership, timing or the cached order identity conflicts.
+    pub fn cancel_bond_order(
+        &self,
+        projection: &mut FinancialProjection,
+        book: &TermsBook,
+        lane: &BondCommandLane,
+        command: &CancelOrder,
+        clock: &BondCommandClock,
+    ) -> anyhow::Result<FinancialReceipt> {
+        let account = self.account_id();
+        let now = self.clock.borrow().timestamp_ns();
+        anyhow::ensure!(
+            self.is_connected()
+                && self.core.borrow().is_started()
+                && command.instrument_id.venue == self.venue()
+                && lane.client_id == Some(self.client_id())
+                && &lane.scope == projection.scope()
+                && clock.at <= now
+                && projection.next_bond_deadline().is_none_or(|at| now < at)
+                && self
+                    .cache
+                    .borrow()
+                    .sandbox_bond_owner(account, projection)?
+                    == (self.client_id(), self.venue()),
+            "sandbox bond cancellation owner or clock mismatch"
+        );
+        let mut command = command.clone();
+
+        if let Some(venue_order) = command.venue_order_id.take() {
+            let key = lane.financial_order_id(command.instrument_id, command.client_order_id)?;
+            anyhow::ensure!(
+                venue_order == native_venue_order_id(projection.scope(), &key)?,
+                "sandbox bond cancellation venue order mismatch"
+            );
+        }
+        let event = lane.cancel_event(&command, clock)?;
+        let mut staged = projection.clone();
+        let receipt = staged.apply(book, event)?;
+        let events = self
+            .cache
+            .borrow()
+            .sandbox_bond_observations(account, projection, &staged, book)?;
+        anyhow::ensure!(
+            matches!(events.as_slice(), [OrderEventAny::Canceled(_)]),
+            "expected native bond cancellation"
+        );
+        self.cache
+            .borrow_mut()
+            .apply_bond_order_observations(account, &events)?;
+        *projection = staged;
+        publish_bond_observations(&events);
+        Ok(receipt)
+    }
+
     /// Apply one reserved execution against the client's observed quote.
-    /// The caller owns the dated ledger and publishes the committed observations.
+    /// The bound ledger and cached native order advance together before publication.
     ///
     /// # Errors
     /// Returns an error if the account, reservation, market data or financial evidence is invalid.
@@ -567,12 +626,32 @@ impl SandboxExecutionClient {
                     == (self.client_id(), self.venue()),
             "sandbox bond session or settlement clock mismatch"
         );
-        self.inner
+        let account = self.account_id();
+        let mut staged = projection.clone();
+        staged.apply(book, event.clone())?;
+        let events = self
+            .cache
+            .borrow()
+            .sandbox_bond_observations(account, projection, &staged, book)?;
+        anyhow::ensure!(
+            matches!(events.as_slice(), [OrderEventAny::Filled(_)]),
+            "expected native bond fill"
+        );
+        let result = self
+            .inner
             .borrow_mut()
             .matching_engines
             .get_mut(&instrument)
             .ok_or_else(|| anyhow::anyhow!("missing observed sandbox bond market"))?
-            .execute_sandbox_bond_limit(projection, book, event, max_age_ns)
+            .execute_sandbox_bond_limit(projection, book, event, max_age_ns)?;
+
+        if result.is_some() {
+            self.cache
+                .borrow_mut()
+                .apply_bond_order_observations(account, &events)?;
+            publish_bond_observations(&events);
+        }
+        Ok(result)
     }
 
     /// Process the earliest due expiration or settlement for the bound wallet.
@@ -605,6 +684,10 @@ impl SandboxExecutionClient {
         );
         let mut staged = projection.clone();
         let receipts = staged.advance_bond_deadline(book, at)?;
+        let events = self
+            .cache
+            .borrow()
+            .sandbox_bond_observations(account, projection, &staged, book)?;
         let currency = Currency::RUB();
 
         for effect in receipts
@@ -650,6 +733,10 @@ impl SandboxExecutionClient {
             std::mem::swap(projection, &mut staged);
             anyhow::bail!("sandbox bond wallet changed during settlement");
         }
+        self.cache
+            .borrow_mut()
+            .apply_bond_order_observations(account, &events)?;
+        publish_bond_observations(&events);
         Ok(receipts)
     }
 

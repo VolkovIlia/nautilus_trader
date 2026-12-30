@@ -2407,8 +2407,12 @@ fn sandbox_bond_definition(id: InstrumentId) -> (Bond, TermsBook) {
 }
 
 #[rstest]
+#[case::fill(OrderStatus::Filled)]
+#[case::cancel(OrderStatus::Canceled)]
+#[case::expire(OrderStatus::Expired)]
 #[tokio::test]
 async fn test_sandbox_bond_native_risk_quote_and_portfolio(
+    #[case] outcome: OrderStatus,
     trader_id: TraderId,
     account_id: AccountId,
 ) {
@@ -2425,6 +2429,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
     let id = InstrumentId::from("OFZ.MOEX");
     let (bond, book) = sandbox_bond_definition(id);
+    let book = Rc::new(book);
     let currency = Currency::RUB();
     let mut context = create_test_context_with(trader_id, account_id, id.venue, |config| {
         config.base_currency = Some(currency);
@@ -2498,6 +2503,12 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         now,
         None,
     );
+    let order = OrderAny::from_events(vec![OrderEventAny::Initialized(command.order_init.clone())])
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order, command.position_id, Some(client), false)
+        .unwrap();
     let mut quote = PublishedBondQuote {
         instrument: id,
         terms_id: "ofz".into(),
@@ -2539,9 +2550,52 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     assert!(reserve(&mut risk, &mut projection).is_err());
     assert_eq!(projection.revision(), 0);
     risk.set_max_notional_per_order(id, Decimal::from(992));
-    reserve(&mut risk, &mut projection).unwrap();
+    drop(projection);
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let updates = observed.clone();
+    let order_cache = cache.clone();
+    msgbus::subscribe_order_events(
+        msgbus::switchboard::get_event_order_topic(lane.strategy_id).into(),
+        TypedHandler::from(move |event: &OrderEventAny| {
+            let order_id = event.client_order_id();
+            let status = order_cache.borrow().order(&order_id).unwrap().status();
+            updates.borrow_mut().push(status);
+        }),
+        None,
+    );
+    let route_ledger = ledger.clone();
+    let route_book = book.clone();
+    let route_lane = lane.clone();
+    let evidence = Rc::new(RefCell::new((quote.clone(), clock.clone())));
+    let route_evidence = evidence.clone();
+    risk.register_bond_submit_route(
+        id,
+        Rc::new(move |risk, cmd| {
+            let mut current = route_ledger.try_borrow_mut()?;
+            let (route_quote, route_clock) = &*route_evidence.borrow();
+            risk.reserve_sandbox_bond_order(
+                account_id,
+                &mut current,
+                &route_lane,
+                cmd,
+                &route_book,
+                route_quote,
+                fee,
+                route_clock,
+                1,
+            )?;
+            Ok(())
+        }),
+    )
+    .unwrap();
+    risk.execute(TradingCommand::SubmitOrder(command.clone()));
+    let mut projection = ledger.borrow_mut();
     assert!(reserve(&mut risk, &mut projection).is_err());
     assert_eq!(projection.revision(), 1);
+    assert_eq!(
+        cache.borrow().order(&order_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
     let reserved = risk
         .portfolio_mut()
         .bond_account_snapshot(account_id, &projection, &book, &[], 1)
@@ -2553,6 +2607,53 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     clock.at = at;
     clock.sequence = 2;
     clock.expected_revision = 1;
+
+    if outcome != OrderStatus::Filled {
+        if outcome == OrderStatus::Canceled {
+            let mut cancel = CancelOrder::new(
+                trader_id,
+                Some(client),
+                lane.strategy_id,
+                id,
+                order_id,
+                Some(VenueOrderId::from("OTHER")),
+                UUID4::new(),
+                at,
+                None,
+                None,
+            );
+            assert!(
+                context
+                    .client
+                    .cancel_bond_order(&mut projection, &book, &lane, &cancel, &clock)
+                    .is_err()
+            );
+            assert_eq!(projection.revision(), 1);
+            cancel.venue_order_id = cache.borrow().order(&order_id).unwrap().venue_order_id();
+            context
+                .client
+                .cancel_bond_order(&mut projection, &book, &lane, &cancel, &clock)
+                .unwrap();
+        } else {
+            context
+                .test_clock
+                .borrow_mut()
+                .advance_time(5_u64.into(), true);
+            context
+                .client
+                .advance_bond_deadline(&mut projection, &book)
+                .unwrap();
+        }
+        assert_eq!(cache.borrow().order(&order_id).unwrap().status(), outcome);
+        assert_eq!(*observed.borrow(), [OrderStatus::Accepted, outcome]);
+        assert!(projection.next_bond_deadline().is_none());
+        let released = risk
+            .portfolio_mut()
+            .bond_account_snapshot(account_id, &projection, &book, &[], 1)
+            .unwrap();
+        assert_eq!(released.available_cash_nanos, cash.amount_nanos);
+        return;
+    }
     quote.trade_at = at;
     quote.clean_percent = Decimal::from(98);
     let fill = lane
@@ -2588,6 +2689,16 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .unwrap()
         .unwrap();
     assert_eq!(matched.dirty_consideration.amount_nanos, 982_000_000_000);
+    assert_eq!(
+        cache.borrow().order(&order_id).unwrap().status(),
+        OrderStatus::Filled
+    );
+    assert!(
+        cache
+            .borrow()
+            .positions(None, None, None, Some(&account_id), None)
+            .is_empty()
+    );
     quote.settlement_at = at;
     let mut marks = [BondMark { bond, quote }];
     let pending = risk
@@ -2633,10 +2744,121 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     assert_eq!(settled.settlement_reserve_nanos, 0);
     assert_eq!(settled.equity_nanos, pending.equity_nanos);
     assert_eq!(settled.exposures[0].settled_quantity, Decimal::ONE);
+    assert_eq!(*observed.borrow(), [OrderStatus::Accepted, outcome]);
+    // A covered sale may use the settled title. Its proceeds stay unavailable
+    // until the second settlement, even though subscribers see the fill now.
+    let sale_at = UnixNanos::from(7_u64);
+    context.test_clock.borrow_mut().advance_time(sale_at, true);
+    let sell = ClientOrderId::from("SELL-1");
+    let sale = OrderInitialized {
+        client_order_id: sell,
+        order_side: OrderSide::Sell,
+        reduce_only: true,
+        price: Some(Price::from("97.00")),
+        expire_time: Some(9_u64.into()),
+        ts_event: sale_at,
+        ts_init: sale_at,
+        event_id: UUID4::new(),
+        ..command.order_init.clone()
+    };
+    let sell_order = OrderAny::from_events(vec![OrderEventAny::Initialized(sale.clone())]).unwrap();
+    cache
+        .borrow_mut()
+        .add_order(sell_order, command.position_id, Some(client), false)
+        .unwrap();
+    let sale_command = SubmitOrder::new(
+        trader_id,
+        Some(client),
+        lane.strategy_id,
+        id,
+        sell,
+        sale,
+        None,
+        command.position_id,
+        None,
+        UUID4::new(),
+        sale_at,
+        None,
+    );
+    let sale_quote = PublishedBondQuote {
+        trade_at: sale_at,
+        settlement_at: 10_u64.into(),
+        clean_percent: Decimal::from(97),
+        ..marks[0].quote.clone()
+    };
+    clock.at = sale_at;
+    clock.sequence = projection.last_sequence().unwrap() + 1;
+    clock.expected_revision = projection.revision();
+    *evidence.borrow_mut() = (sale_quote.clone(), clock.clone());
+    drop(projection);
+    risk.execute(TradingCommand::SubmitOrder(sale_command));
+    let mut projection = ledger.borrow_mut();
+    assert_eq!(
+        cache.borrow().order(&sell).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    clock.sequence += 1;
+    clock.expected_revision += 1;
+    let sale_fill = lane
+        .execution_event(
+            UUID4::new(),
+            id,
+            sell,
+            TradeId::from("T-2"),
+            sale_quote,
+            fee,
+            &clock,
+        )
+        .unwrap();
+    let sale_tick = QuoteTick::new(
+        id,
+        tick.bid_price,
+        tick.ask_price,
+        tick.bid_size,
+        tick.ask_size,
+        sale_at,
+        sale_at,
+    );
+    context.client.process_quote_tick(&sale_tick).unwrap();
+    context
+        .client
+        .execute_bond_limit(&mut projection, &book, sale_fill, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(projection.balance(currency), Some(settled.cash_nanos));
+    context
+        .test_clock
+        .borrow_mut()
+        .advance_time(10_u64.into(), true);
+    context
+        .client
+        .advance_bond_deadline(&mut projection, &book)
+        .unwrap();
+    let flat = risk
+        .portfolio_mut()
+        .bond_account_snapshot(account_id, &projection, &book, &[], 1)
+        .unwrap();
+    assert_eq!(flat.cash_nanos, 1_988_000_000_000);
+    assert_eq!(flat.available_cash_nanos, flat.cash_nanos);
+    assert_eq!(flat.equity_nanos, flat.cash_nanos);
+    assert!(
+        flat.exposures
+            .iter()
+            .all(|row| row.settled_quantity.is_zero() && row.unsettled_delta.is_zero())
+    );
+    assert_eq!(
+        *observed.borrow(),
+        [
+            OrderStatus::Accepted,
+            OrderStatus::Filled,
+            OrderStatus::Accepted,
+            OrderStatus::Filled
+        ]
+    );
     cache.borrow_mut().remove_client_account(&client);
     assert!(
         risk.portfolio_mut()
-            .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
+            .bond_account_snapshot(account_id, &projection, &book, &[], 1)
             .is_err()
     );
 }
