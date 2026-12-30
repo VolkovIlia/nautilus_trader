@@ -341,6 +341,7 @@ accounts = [
   "orders.preview",
   "risk.margin",
   "risk.limits",
+  "risk.leverage",
   "reconciliation.collateral",
 ]
 streams = ["market.subscriptions"]

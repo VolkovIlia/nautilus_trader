@@ -415,6 +415,19 @@ Read the per-contract trading flags separately. Cash coverage excludes
 sale proceeds and released collateral. Neither tool reserves funds,
 submits orders or grants trading permission.
 
+Use `risk.leverage` with a sandbox `account` and configured `uid` to compare
+the broker's unpriced own-funds and margin capacities in lots. A missing
+limit remains null. A positive sell limit alone cannot establish permission
+to open a short. Check the listing, access and trading flags independently.
+
+For a futures contract, optionally supply `opening` with `side`, `lots` and
+the decimal string `price` in exchange points. Divide `notional_rub_nanos`
+by `collateral_rub_nanos` for the gross multiple on that opening order.
+The native estimate uses the larger of reference and broker margin and
+adds commission separately to required cash. Capacity and pricing are
+separate observations. This tool does not calculate portfolio leverage,
+check wallet coverage, change the risk profile or authorize execution.
+
 Use `reconciliation.collateral` with an authorized sandbox `account` alias
 and a complete provider inventory including at least one future or option.
 The native client checks two rounds of positions, portfolio and withdrawal

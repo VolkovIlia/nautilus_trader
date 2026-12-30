@@ -150,17 +150,41 @@ impl ProductionDerivativeRisk {
     }
 
     pub(crate) fn check_batch(&self, previews: &[DerivativeOrderPreview]) -> anyhow::Result<i128> {
-        anyhow::ensure!(!previews.is_empty(), "empty derivative risk batch");
+        let first = previews.first().context("empty derivative risk batch")?;
+        let mut previous_free = None;
+        let mut previous_at = first.observed_at;
         let mut debit = 0_i128;
         let mut fees = 0_i128;
 
         for row in previews {
+            let buy = row.side == OrderSide::Buy;
+            anyhow::ensure!(
+                row.account_id == first.account_id
+                    && row.observed_at >= previous_at
+                    && row.lots > 0
+                    && row.lots <= row.max_lots
+                    && (row.projected_units > row.position_units) == buy
+                    && row.required_cash.currency == Currency::RUB()
+                    && row.commission.currency == Currency::RUB()
+                    && row.remaining_cash.currency == Currency::RUB(),
+                "inconsistent derivative quote batch"
+            );
             self.check_position(
                 row.instrument_id,
                 row.projected_units.abs_diff(row.position_units),
                 row.projected_units,
             )?;
             let cost = money_nanos(row.required_cash)?;
+            let remaining = money_nanos(row.remaining_cash)?;
+            // Each quote consumes the preceding free balance. Reductions cannot fund a peer.
+            if let Some(prior) = previous_free {
+                anyhow::ensure!(
+                    remaining.checked_add(cost) == Some(prior),
+                    "derivative free cash changed within batch"
+                );
+            }
+            previous_free = Some(remaining);
+            previous_at = row.observed_at;
             let fee = money_nanos(row.commission)?;
             debit = debit
                 .checked_add(cost)
@@ -170,7 +194,7 @@ impl ProductionDerivativeRisk {
                 fee >= 0
                     && cost >= fee
                     && debit <= self.max_batch_debit_rub_nanos
-                    && money_nanos(row.remaining_cash)? >= self.min_free_rub_nanos,
+                    && remaining >= self.min_free_rub_nanos,
                 "derivative debit or free cash limit exceeded"
             );
         }
@@ -1608,6 +1632,76 @@ mod tests {
         );
         risk.max_short_units.insert(id, 9);
         assert!(validate(&risk, &item, now).is_err());
+    }
+
+    #[rstest::rstest]
+    fn derivative_batch_rejects_mixed_evidence_and_unfunded_credits() {
+        let risk = risk();
+        let first = DerivativeOrderPreview {
+            account_id: AccountId::from("TBANK_SANDBOX-123"),
+            instrument_id: fixture().0.manifest.mapping.instrument,
+            side: OrderSide::Buy,
+            lots: 1,
+            max_lots: 2,
+            position_units: 0,
+            projected_units: 10,
+            required_cash: rub(40),
+            remaining_cash: rub(60),
+            commission: rub(1),
+            exchange_limit_orders: true,
+            observed_at: setup().2,
+        };
+        let second = DerivativeOrderPreview {
+            position_units: 10,
+            projected_units: 20,
+            remaining_cash: rub(20),
+            ..first
+        };
+        assert_eq!(risk.check_batch(&[first, second]).unwrap(), 2);
+        let usd =
+            |nanos| Money::from_decimal_exact(Decimal::new(nanos, 9), Currency::USD()).unwrap();
+
+        for changed in [
+            DerivativeOrderPreview {
+                account_id: AccountId::from("TBANK_PRODUCTION-123"),
+                ..second
+            },
+            DerivativeOrderPreview {
+                observed_at: 1.into(),
+                ..second
+            },
+            DerivativeOrderPreview {
+                side: OrderSide::Sell,
+                ..second
+            },
+            DerivativeOrderPreview {
+                max_lots: 0,
+                ..second
+            },
+            DerivativeOrderPreview { lots: 0, ..second },
+            DerivativeOrderPreview {
+                required_cash: usd(40),
+                ..second
+            },
+            DerivativeOrderPreview {
+                remaining_cash: usd(20),
+                ..second
+            },
+            DerivativeOrderPreview {
+                commission: usd(1),
+                ..second
+            },
+            DerivativeOrderPreview {
+                remaining_cash: rub(21),
+                ..second
+            },
+            DerivativeOrderPreview {
+                remaining_cash: rub(19),
+                ..second
+            },
+        ] {
+            assert!(risk.check_batch(&[first, changed]).is_err());
+        }
     }
 
     #[rstest::rstest]

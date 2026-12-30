@@ -1734,6 +1734,12 @@ pub(crate) struct PyTBankFuturesOrderMargin {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankFuturesOrderMargin {
+    /// Exact opening leverage as absolute notional and collateral in RUB nanounits.
+    #[getter]
+    fn opening_leverage_ratio(&self) -> PyResult<(i128, i128)> {
+        self.inner.opening_leverage_ratio().map_err(to_pyvalue_err)
+    }
+
     #[getter]
     fn notional(&self) -> Money {
         self.inner.notional

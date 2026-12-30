@@ -31,6 +31,45 @@ pub struct FuturesOrderMargin {
 }
 
 impl FuturesOrderMargin {
+    /// Return the exact gross opening leverage as (notional, collateral) in RUB nanounits.
+    /// Use the larger of exchange and broker margin. Fees consume cash separately.
+    /// This ratio applies to the quoted order only.
+    ///
+    /// # Errors
+    /// Returns an error if currencies, cash requirements or margin amounts are inconsistent.
+    pub fn opening_leverage_ratio(&self) -> anyhow::Result<(i128, i128)> {
+        use crate::execution::money_nanos;
+
+        anyhow::ensure!(
+            [
+                self.notional,
+                self.broker_notional,
+                self.order_margin,
+                self.reference_margin,
+                self.commission,
+                self.required_cash
+            ]
+            .iter()
+            .all(|m| m.currency == Currency::RUB()),
+            "expected RUB futures estimate"
+        );
+        let exposure = money_nanos(self.notional)?
+            .checked_abs()
+            .context("futures notional overflow")?;
+        let reference = money_nanos(self.reference_margin)?;
+        let broker = money_nanos(self.order_margin)?;
+        let fee = money_nanos(self.commission)?;
+        let collateral = reference.max(broker);
+        anyhow::ensure!(
+            reference > 0
+                && broker > 0
+                && fee >= 0
+                && collateral.checked_add(fee) == Some(money_nanos(self.required_cash)?),
+            "inconsistent opening collateral"
+        );
+        Ok((exposure, collateral))
+    }
+
     // The existing group budget already includes reference collateral and
     // a commission allowance. Take the higher amount for each component
     // separately so an overestimate on one leg cannot mask another.
@@ -256,6 +295,33 @@ mod tests {
 
     use super::*;
     use crate::orders::OrderInstruction;
+
+    #[rstest::rstest]
+    #[case("4 RUB", "3 RUB")]
+    #[case("2 RUB", "4 RUB")]
+    fn opening_leverage_preserves_exact_notional_and_excludes_fees(
+        #[case] reference: &str,
+        #[case] broker: &str,
+    ) {
+        let mut quote = FuturesOrderMargin {
+            notional: Money::from_decimal_exact(Decimal::new(10_000_000_001, 9), Currency::RUB())
+                .unwrap(),
+            broker_notional: Money::from("10 RUB"),
+            order_margin: Money::from(broker),
+            reference_margin: Money::from(reference),
+            commission: Money::from("0.01 RUB"),
+            required_cash: Money::from("4.01 RUB"),
+        };
+        assert_eq!(
+            quote.opening_leverage_ratio().unwrap(),
+            (10_000_000_001, 4_000_000_000)
+        );
+        quote.required_cash = Money::from("4 RUB");
+        assert!(quote.opening_leverage_ratio().is_err());
+        quote.required_cash = Money::from("4.01 RUB");
+        quote.commission = Money::from("0.01 USD");
+        assert!(quote.opening_leverage_ratio().is_err());
+    }
 
     #[rstest::rstest]
     #[case(6427, 10695, 941_940_000, 940_000_000, 2)]

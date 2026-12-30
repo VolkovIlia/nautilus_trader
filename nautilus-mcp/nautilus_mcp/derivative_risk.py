@@ -19,6 +19,7 @@ Estimate derivative costs and joint sandbox capacity without trading.
 import time
 from collections.abc import AsyncGenerator
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from decimal import localcontext
@@ -34,10 +35,14 @@ from pydantic import model_validator
 
 from nautilus_mcp.monitoring import Alias
 from nautilus_mcp.previews import MAX_AGE_NS
+from nautilus_mcp.previews import Limit
 from nautilus_mcp.previews import LimitOrder
+from nautilus_mcp.previews import Lots
+from nautilus_mcp.previews import Side
 from nautilus_mcp.previews import _inventory
 from nautilus_mcp.previews import _rub
 from nautilus_mcp.snapshots import READ
+from nautilus_mcp.snapshots import Uid
 from nautilus_trader.adapters.russian import TBankDerivativeOrderPreview
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
@@ -200,6 +205,178 @@ async def _collateral(
     )
 
 
+LotCount = Annotated[int, Field(ge=0, le=2**63 - 1)]
+
+
+class _Lots(BaseModel, strict=True):
+    buy: LotCount | None
+    market_buy: LotCount | None
+    sell: LotCount | None
+
+
+class _Capabilities(BaseModel, strict=True):
+    account_id: str
+    environment: Literal["Sandbox"]
+    instrument_id: str
+    instrument_class: str
+    uid: str
+    lot_size: int = Field(gt=0)
+    started_at: int
+    reference_at: int
+    limits_at: int
+    received_at: int
+    own_funds: _Lots
+    margin: _Lots
+    short_enabled: bool | None
+    exchange_limit_orders: bool
+    exchange_market_orders: bool
+    buy_available: bool
+    sell_available: bool
+    api_trade_available: bool
+    full_access: bool
+    within_derivative_lifetime: bool | None = None
+
+
+class Opening(BaseModel, strict=True, extra="forbid"):
+    """
+    Request an unreserved opening futures estimate in exchange points.
+    """
+
+    side: Side
+    lots: Lots
+    price: Limit
+
+
+class OpeningLeverage(BaseModel):
+    """
+    Divide the absolute notional by collateral to get the exact opening multiple.
+    """
+
+    order: Opening
+    notional_rub_nanos: str
+    collateral_rub_nanos: str
+    commission_rub: str
+    required_cash_rub: str
+
+
+class CapacityLots(BaseModel):
+    """
+    Preserve missing broker limits separately from zero lots.
+    """
+
+    buy: str | None
+    market_buy: str | None
+    sell: str | None
+
+
+class Leverage(Observation):
+    """
+    Report unpriced lot limits and a separate optional opening estimate.
+    """
+
+    uid: str
+    instrument_id: str
+    instrument_class: str
+    lot_size: int
+    limits_ns: str
+    own_funds: CapacityLots
+    margin: CapacityLots
+    short_enabled: bool | None
+    buy_available: bool
+    sell_available: bool
+    api_trade_available: bool
+    full_access: bool
+    within_derivative_lifetime: bool | None
+    exchange_limit_orders: bool
+    exchange_market_orders: bool
+    opening: OpeningLeverage | None
+
+
+def _lot_counts(row: _Lots) -> CapacityLots:
+    return CapacityLots(**{k: None if v is None else str(v) for k, v in row.model_dump().items()})
+
+
+async def _opening(
+    client: TBankHistoryClient,
+    inventory: Inventory,
+    broker: str,
+    uid: str,
+    order: Opening,
+) -> OpeningLeverage:
+    if inventory[1][uid] != "future":
+        raise ValueError("Expected a futures listing")
+    _, request = _prepare(inventory, LimitOrder(uid=uid, **order.model_dump()))
+    quote = await client.futures_order_margin(inventory[0], broker, *request, max_age_ns=MAX_AGE_NS)
+    notional, collateral = quote.opening_leverage_ratio
+    if notional < 0 or collateral <= 0:
+        raise ValueError("Invalid leverage components")
+
+    return OpeningLeverage(
+        order=order,
+        notional_rub_nanos=str(notional),
+        collateral_rub_nanos=str(collateral),
+        commission_rub=_rub(quote.commission),
+        required_cash_rub=_rub(quote.required_cash),
+    )
+
+
+async def _leverage(
+    account: str,
+    uid: str,
+    opening: Opening | None,
+    inventory: Inventory,
+    source: "Source",
+) -> Leverage:
+    broker = source.account.broker_account.get_secret_value()
+    provider, families = inventory
+    family = families[uid]
+    instrument = provider.id_by_uid(uid)
+    client = TBankHistoryClient("sandbox", source.token.get_secret_value(), 12)
+    started = time.time_ns()
+    raw = await client.instrument_capabilities(provider, instrument, broker, MAX_AGE_NS)
+    caps = _Capabilities.model_validate_json(raw)
+
+    if (
+        caps.account_id != f"TBANK_SANDBOX-{broker}"
+        or caps.uid != uid
+        or caps.instrument_id != str(instrument)
+        or (
+            caps.instrument_class != family
+            and not (family == "currency" and caps.instrument_class == "metal")
+        )
+        or not started
+        <= caps.started_at
+        <= caps.reference_at
+        <= caps.limits_at
+        <= caps.received_at
+        <= _received(started)
+    ):
+        raise ValueError("Invalid broker capability observation")
+    estimate = await _opening(client, inventory, broker, uid, opening) if opening else None
+
+    return Leverage(
+        account=account,
+        uid=uid,
+        instrument_id=str(instrument),
+        instrument_class=caps.instrument_class,
+        lot_size=caps.lot_size,
+        started_ns=str(started),
+        received_ns=str(_received(started)),
+        limits_ns=str(caps.limits_at),
+        own_funds=_lot_counts(caps.own_funds),
+        margin=_lot_counts(caps.margin),
+        short_enabled=caps.short_enabled,
+        buy_available=caps.buy_available,
+        sell_available=caps.sell_available,
+        api_trade_available=caps.api_trade_available,
+        full_access=caps.full_access,
+        within_derivative_lifetime=caps.within_derivative_lifetime,
+        exchange_limit_orders=caps.exchange_limit_orders,
+        exchange_market_orders=caps.exchange_market_orders,
+        opening=estimate,
+    )
+
+
 class FuturesMargin(BaseModel):
     """
     Compare contract values with the broker's opening estimate.
@@ -353,14 +530,10 @@ async def _limits(
     )
 
 
-def register_derivative_risk(
-    server: FastMCP,
+def _sessions(
     sources: dict[str, "Source"],
     accounts: Callable[[], list[str]],
-) -> None:
-    """
-    Reuse sandbox authorization, locks and the complete server-owned inventory.
-    """
+) -> Callable[[str], AbstractAsyncContextManager[tuple[Inventory, str, "Source"]]]:
     inventories: dict[str, Inventory] = {}
 
     @asynccontextmanager
@@ -379,6 +552,32 @@ def register_derivative_risk(
                 raise ValueError(
                     "Sandbox derivative observation unavailable or inconsistent",
                 ) from None
+
+    return session
+
+
+def register_derivative_risk(
+    server: FastMCP,
+    sources: dict[str, "Source"],
+    accounts: Callable[[], list[str]],
+) -> None:
+    """
+    Reuse sandbox authorization, locks and the complete server-owned inventory.
+    """
+    session = _sessions(sources, accounts)
+
+    @server.tool(name="risk.leverage", annotations=READ)
+    async def leverage(account: Alias, uid: Uid, opening: Opening | None = None) -> Leverage:
+        """
+        Read sandbox own-funds and margin limits in lots. Missing limits remain null.
+
+        Optionally estimate gross opening leverage for a futures limit in points. Divide
+        notional_rub_nanos by collateral_rub_nanos. The lot limits are unpriced and
+        independent of the estimate. No wallet coverage or order admission is implied.
+
+        """
+        async with session(account) as (inventory, _, source):
+            return await _leverage(account, uid, opening, inventory, source)
 
     @server.tool(name="reconciliation.collateral", annotations=READ)
     async def collateral(account: Alias, expected: Settlement | None = None) -> Collateral:

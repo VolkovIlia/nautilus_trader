@@ -146,6 +146,17 @@ sandbox checks used `cash_order_price`. Fees depend on the account and
 environment. The checks did not submit orders or establish fill, settlement
 or restart behavior.
 
+## Check futures opening leverage
+
+For one `futures_order_margin` quote, use `FuturesOrderMargin::opening_leverage_ratio()`
+in Rust or the `TBankFuturesOrderMargin.opening_leverage_ratio` property in Python.
+The pair contains absolute contract notional and the larger of reference and
+broker collateral in RUB nanounits for the full quantity. Retain the fraction
+when comparing ratios. The numerator uses the contract calculation before
+broker rounding. Commission is included in required cash separately.
+Order admission still checks the account, position, debit and free cash limits.
+An order estimate alone cannot establish the leverage of a whole portfolio.
+
 ## Administer named sandbox accounts
 
 Use one administrator per sandbox token. The Rust `TBankClient` and Python

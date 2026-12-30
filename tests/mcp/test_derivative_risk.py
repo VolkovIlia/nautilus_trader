@@ -465,3 +465,104 @@ async def test_collateral_rejects_mismatched_evidence(feed: Feed) -> None:
         result = await client.call_tool("reconciliation.collateral", {"account": "paper"})
         assert result.isError
         assert "private" not in str(result.content)
+
+
+def _capabilities(source: Source) -> dict:
+    provider, _ = derivative_risk._inventory(source)
+
+    return {
+        "account_id": "TBANK_SANDBOX-private",
+        "environment": "Sandbox",
+        "uid": "future",
+        "instrument_id": str(provider.id_by_uid("future")),
+        "instrument_class": "future",
+        "lot_size": 1,
+        "started_at": NOW,
+        "reference_at": NOW,
+        "limits_at": NOW,
+        "received_at": NOW,
+        "own_funds": {"buy": 0, "market_buy": None, "sell": 2},
+        "margin": {"buy": 3, "market_buy": 1, "sell": 4},
+        "short_enabled": False,
+        "exchange_limit_orders": False,
+        "exchange_market_orders": False,
+        "buy_available": True,
+        "sell_available": True,
+        "api_trade_available": True,
+        "full_access": True,
+        "within_derivative_lifetime": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_leverage_separates_limits_and_opening(feed: Feed) -> None:
+    """
+    Distinguish zero and unknown limits and avoid rounding the opening multiple.
+    """
+    server, source, factory = feed
+    api = factory.return_value
+    api.instrument_capabilities = AsyncMock(return_value=json.dumps(_capabilities(source)))
+    api.futures_order_margin.return_value.opening_leverage_ratio = (204_020_000_000, 31_000_000_000)
+    args = {"account": "paper", "uid": "future"}
+    opening = {"side": "SELL", "lots": 2, "price": "102.01"}
+    async with create_connected_server_and_client_session(server) as client:
+        caps = await client.call_tool("risk.leverage", args)
+        assert caps.structuredContent is not None
+        row = caps.structuredContent
+        assert row["own_funds"] == {"buy": "0", "market_buy": None, "sell": "2"}
+        assert row["margin"] == {"buy": "3", "market_buy": "1", "sell": "4"}
+        assert row["opening"] is None
+        assert row["short_enabled"] is False
+        assert row["exchange_limit_orders"] is False
+        assert row["limits_ns"] == str(NOW)
+        api.futures_order_margin.assert_not_awaited()
+        observed = await client.call_tool("risk.leverage", args | {"opening": opening})
+        assert observed.structuredContent is not None
+        assert observed.structuredContent["opening"] == {
+            "order": opening,
+            "notional_rub_nanos": "204020000000",
+            "collateral_rub_nanos": "31000000000",
+            "commission_rub": "0.000000001",
+            "required_cash_rub": "31.000000001",
+        }
+        assert "private" not in str(observed)
+        api.futures_order_margin.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_leverage_rejects_mismatched_capabilities(feed: Feed) -> None:
+    """
+    Bind the quote to the configured account and listing before estimating margin.
+    """
+    server, source, factory = feed
+    api = factory.return_value
+    caps = _capabilities(source)
+    api.instrument_capabilities = AsyncMock()
+
+    args = {
+        "account": "paper",
+        "uid": "future",
+        "opening": {"side": "BUY", "lots": 1, "price": "102.01"},
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        assert (await client.call_tool("risk.leverage", args | {"account": "hidden"})).isError
+        async with source.lock:
+            assert (await client.call_tool("risk.leverage", args)).isError
+        api.instrument_capabilities.assert_not_awaited()
+        for change in [
+            {"environment": "Production"},
+            {"account_id": "TBANK_SANDBOX-other"},
+            {"uid": "share"},
+            {"instrument_class": "share"},
+            {"instrument_id": "OTHER.MOEX"},
+            {"limits_at": NOW - 1},
+            {"received_at": NOW + 1},
+            {"margin": caps["margin"] | {"buy": -1}},
+            {"lot_size": 0},
+        ]:
+            api.instrument_capabilities.return_value = json.dumps(caps | change)
+            result = await client.call_tool("risk.leverage", args)
+            assert result.isError
+            assert "private" not in str(result.content)
+        api.futures_order_margin.assert_not_awaited()
