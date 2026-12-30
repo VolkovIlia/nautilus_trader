@@ -1988,6 +1988,74 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Resolve a unique open sandbox account by name after a lost response.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str | None]", imports = ("typing",)))]
+    fn sandbox_account_by_name<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .sandbox_account_by_name(&name)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Open a named sandbox account and return its verified broker ID.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
+    fn open_sandbox_account<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .open_sandbox_account(&name)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Deposit simulated RUB once and return the resulting RUB balance in nanounits.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[int]", imports = ("typing",)))]
+    fn sandbox_pay_in<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        name: String,
+        amount: Money,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let balance = client
+                .sandbox_pay_in(&account, &name, amount)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(balance.amount_nanos)
+        })
+    }
+
+    /// Close an empty named sandbox account after stopping all writers.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[None]", imports = ("typing",)))]
+    fn close_empty_sandbox_account<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .close_empty_sandbox_account(&account, &name)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Return a client using paced ticker and board lookups for explicit MOEX selections.
     /// This does not change full catalog discovery or the original client.
     fn with_direct_lookups(&self) -> Self {

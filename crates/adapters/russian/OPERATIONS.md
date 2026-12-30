@@ -146,6 +146,30 @@ sandbox checks used `cash_order_price`. Fees depend on the account and
 environment. The checks did not submit orders or establish fill, settlement
 or restart behavior.
 
+## Administer named sandbox accounts
+
+Use one administrator per sandbox token. The Rust `TBankClient` and Python
+`TBankHistoryClient` expose the same asynchronous methods. All four require
+the sandbox environment. Keep the chosen name unique and save it before
+opening the account. Store broker IDs privately.
+
+- `open_sandbox_account(name)` returns the new broker ID after checking its
+  name and full access. Use `sandbox_account_by_name(name)` to resolve an
+  open account after a lost response. Duplicate open names cause an error.
+- `sandbox_pay_in(account, name, amount)` accepts positive RUB `Money`.
+  It returns the reported balance as `ExactMoney` in Rust and an integer
+  number of RUB nanounits in Python. Record the initial balance and intent
+  before dispatch. Reconcile any uncertain result against broker evidence
+  before another deposit.
+- `close_empty_sandbox_account(account, name)` requires exclusive access.
+  Stop all writers first. It checks active orders, stops, positions, cash
+  and blocked balances, then confirms disappearance from open accounts.
+  The broker can change state between the checks and closure.
+
+These commands do not automatically retry mutations. A timeout, cancellation
+or failed verification can occur after the broker has applied a change.
+Trading permissions and risk profiles remain separate.
+
 ## Reconcile a quiet RUB spot account
 
 Use `TBankClient::spot_execution_snapshot` in Rust or the asynchronous

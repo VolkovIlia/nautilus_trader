@@ -5,6 +5,7 @@
 mod averages;
 mod derivatives;
 mod discovery;
+mod sandbox;
 mod spot;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

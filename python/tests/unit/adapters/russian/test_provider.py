@@ -18133,3 +18133,35 @@ async def test_account_risk_rejects_misrouted_requests_before_io() -> None:
     for client in (sandbox, production):
         with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
             await client.account_withdrawal("../account")
+
+
+@pytest.mark.asyncio
+async def test_sandbox_admin_rejects_production_before_network() -> None:
+    """
+    Refuse even a valid named sandbox request on the production endpoint.
+    """
+    client = TBankHistoryClient("production", "test-token")
+    with pytest.raises(RuntimeError, match="sandbox endpoint required"):
+        await client.open_sandbox_account("demo")
+    with pytest.raises(RuntimeError, match="sandbox endpoint required"):
+        await client.sandbox_account_by_name("demo")
+    with pytest.raises(RuntimeError, match="sandbox endpoint required"):
+        await client.sandbox_pay_in("account", "demo", Money.from_str("10 RUB"))
+    with pytest.raises(RuntimeError, match="sandbox endpoint required"):
+        await client.close_empty_sandbox_account("account", "demo")
+
+
+@pytest.mark.asyncio
+async def test_sandbox_admin_rejects_invalid_funding_and_identity() -> None:
+    """
+    Require a valid name, account and positive RUB amount before contacting the sandbox.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+
+    for value in ("0 RUB", "-1 RUB", "1 USD"):
+        with pytest.raises(RuntimeError, match="positive RUB funding required"):
+            await client.sandbox_pay_in("account", "demo", Money.from_str(value))
+    with pytest.raises(RuntimeError, match="invalid sandbox account name"):
+        await client.open_sandbox_account(" demo")
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.close_empty_sandbox_account("../account", "demo")

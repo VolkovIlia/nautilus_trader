@@ -4037,6 +4037,8 @@ mod tests {
             ("OrdersService", "GetOrderPrice", true, json!({})),
             ("SandboxService", "PostSandboxOrder", true, json!({})),
             ("SandboxService", "SandboxPayIn", false, json!({})),
+            ("SandboxService", "OpenSandboxAccount", false, json!({})),
+            ("SandboxService", "CloseSandboxAccount", false, json!({})),
             ("SandboxService", "UnknownMethod", false, json!({})),
             (
                 "OperationsService",
