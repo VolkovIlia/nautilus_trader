@@ -691,6 +691,17 @@ impl Cache {
             .insert((instrument, strategy, client, TimeInForce::Day));
     }
 
+    /// Enable IOC releases only for a route that drains remainders at the matching clock.
+    pub fn bind_immediate_bond_route(
+        &mut self,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        client: Option<ClientId>,
+    ) {
+        self.calculated_bond_routes
+            .insert((instrument, strategy, client, TimeInForce::Ioc));
+    }
+
     /// Check the exact strategy and client registered for a simulated bond stop.
     #[must_use]
     pub fn has_calculated_bond_route(

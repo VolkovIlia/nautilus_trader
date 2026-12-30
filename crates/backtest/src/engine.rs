@@ -143,6 +143,7 @@ impl MixedLocalTrigger {
         at: UnixNanos,
         lane: &FuturesCommandLane,
         risk: &RiskEngine,
+        cache: &Cache,
     ) -> anyhow::Result<OrderAny> {
         use nautilus_model::{
             enums::{OrderStatus, OrderType, TimeInForce, TriggerType},
@@ -151,6 +152,22 @@ impl MixedLocalTrigger {
 
         let mut order = OrderAny::from_events(self.mirror.events.clone())?;
         let id = order.instrument_id();
+        let valid_tif = match order.time_in_force() {
+            TimeInForce::Day | TimeInForce::Gtd => true,
+            TimeInForce::Ioc => {
+                order.order_type() == OrderType::StopLimit
+                    && order.emulation_trigger() == Some(TriggerType::BidAsk)
+                    && order.expire_time().is_none()
+                    && matches!(cache.instrument(&id), Some(InstrumentAny::Bond(_)))
+                    && cache.supports_calculated_bond_tif(
+                        id,
+                        lane.strategy_id,
+                        lane.client_id,
+                        TimeInForce::Ioc,
+                    )
+            }
+            _ => false,
+        };
         anyhow::ensure!(
             order.status() == OrderStatus::Emulated
                 && order.trader_id() == lane.trader_id
@@ -168,7 +185,7 @@ impl MixedLocalTrigger {
                     order.order_type(),
                     OrderType::StopLimit | OrderType::LimitIfTouched | OrderType::TrailingStopLimit
                 )
-                && matches!(order.time_in_force(), TimeInForce::Day | TimeInForce::Gtd)
+                && valid_tif
                 && order.expire_time().is_none_or(|expiry| expiry > at)
                 && order.order_list_id().is_none()
                 && order.parent_order_id().is_none()
@@ -1469,7 +1486,8 @@ impl BacktestEngine {
                 _ => None,
             };
             let trigger = MixedLocalTrigger { mirror, activation };
-            let replayed = trigger.replay(at, &runtime.lane, &self.kernel.risk_engine.borrow())?;
+            let replayed =
+                trigger.replay(at, &runtime.lane, &self.kernel.risk_engine.borrow(), &cache)?;
             anyhow::ensure!(
                 replayed.price() == order.price()
                     && replayed.trigger_price() == order.trigger_price()
@@ -1828,6 +1846,7 @@ impl BacktestEngine {
                                     at,
                                     &runtime.lane,
                                     &engine.kernel.risk_engine.borrow(),
+                                    &cache,
                                 )?;
                                 anyhow::ensure!(
                                     cache.order(&order.client_order_id()).is_none(),
@@ -2005,6 +2024,7 @@ impl BacktestEngine {
                 let mut cache = self.kernel.cache.borrow_mut();
                 let strategy = runtime.lane.strategy_id;
                 let client = runtime.lane.client_id;
+                cache.bind_immediate_bond_route(id, strategy, client);
                 if runtime.module.has_day_sessions(id) {
                     cache.bind_scheduled_bond_route(id, strategy, client);
                 } else {

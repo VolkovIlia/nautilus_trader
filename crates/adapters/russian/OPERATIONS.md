@@ -340,6 +340,15 @@ session is denied. Any unfilled quantity expires at the exclusive session
 close before matching depth at that timestamp. The standalone calculated
 route still requires GTD.
 
+For an immediate bond limit in mixed replay, select IOC without an
+expiry. A direct limit or a released stop gets one matching pass against
+the eligible L3 depth at that timestamp. Any unfilled quantity receives
+a cancellation at the same timestamp, even when the book is empty or
+stale. Later updates cannot fill that remainder. After a partial sale,
+wait for settlement before reserving the same position again. Check
+`portfolio.closable_bond_positions` for the strategy's eligible cycles.
+Standalone calculated routes still require GTD.
+
 For broker orders, use the guarded route below.
 
 ### Hold a stop-limit on a reported bond

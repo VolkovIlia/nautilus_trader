@@ -1279,6 +1279,7 @@ struct Ledger {
     // Submissions and replacements can become marketable between L3 updates.
     // These same-clock matches must drain before any checkpoint can be captured.
     pending_matches: BTreeSet<(UnixNanos, InstrumentId)>,
+    pending_bond_ioc: BTreeSet<String>,
     pending_depth: BTreeMap<InstrumentId, BondReplayDepth>,
     runtime_orders: BTreeMap<String, FuturesOrderIntent>,
     notifications: Vec<FuturesOrderNotification>,
@@ -2446,6 +2447,7 @@ impl DatedMixedModule {
             auto_match: BTreeMap::new(),
             bond_evidence: BTreeMap::new(),
             pending_matches: BTreeSet::new(),
+            pending_bond_ioc: BTreeSet::new(),
             pending_depth: BTreeMap::new(),
             runtime_orders: BTreeMap::new(),
             notifications: Vec::new(),
@@ -2604,6 +2606,7 @@ impl DatedMixedModule {
         anyhow::ensure!(
             ledger.pending_depth.is_empty()
                 && ledger.pending_matches.is_empty()
+                && ledger.pending_bond_ioc.is_empty()
                 && state.opened
                 && !state.failed
                 && state.pending.is_none()
@@ -3031,6 +3034,7 @@ impl DatedMixedModule {
             auto_match: checkpoint.auto_match,
             bond_evidence: checkpoint.bond_evidence,
             pending_matches: BTreeSet::new(),
+            pending_bond_ioc: BTreeSet::new(),
             pending_depth: BTreeMap::new(),
             runtime_orders: checkpoint.runtime_orders,
             notifications: checkpoint.notifications,
@@ -4743,12 +4747,29 @@ impl DatedMixedModule {
             .last()
             .context("missing mixed final sample")?
             .at;
-        let expiry = self.runtime_expiry(
-            command.instrument_id,
-            command.order_init.time_in_force,
-            command.order_init.expire_time,
-            at,
-        )?;
+        let immediate = command.order_init.time_in_force == TimeInForce::Ioc;
+        let expiry = if immediate {
+            anyhow::ensure!(
+                modification.is_none()
+                    && matches!(treatment, MixedRuntimeTreatment::Bond { .. })
+                    && command.order_init.expire_time.is_none(),
+                "mixed IOC requires a new bond limit without expiry"
+            );
+            // Bound the internal reservation to this clock tick. The native
+            // order stays IOC and its remainder is canceled in the same match.
+            UnixNanos::from(
+                at.as_u64()
+                    .checked_add(1)
+                    .context("mixed IOC clock overflow")?,
+            )
+        } else {
+            self.runtime_expiry(
+                command.instrument_id,
+                command.order_init.time_in_force,
+                command.order_init.expire_time,
+                at,
+            )?
+        };
         anyhow::ensure!(
             expiry <= end
                 && self
@@ -4875,7 +4896,7 @@ impl DatedMixedModule {
             );
         }
         // The financial lanes consume individual GTD reservations. Keep the
-        // original list and DAY instructions in the native cache and callbacks.
+        // original list and time in force in the native cache and callbacks.
         let listed = dated.order_init.order_list_id.take().is_some();
         if dated.position_id.is_none() {
             anyhow::ensure!(modification.is_none(), "missing original mixed position");
@@ -4887,7 +4908,7 @@ impl DatedMixedModule {
             dated.position_id = Some(super::dated_position::resolve(&cache, command, listed)?);
         }
 
-        if dated.order_init.time_in_force == TimeInForce::Day {
+        if immediate || dated.order_init.time_in_force == TimeInForce::Day {
             dated.order_init.time_in_force = TimeInForce::Gtd;
             dated.order_init.expire_time = Some(expiry);
         }
@@ -5044,6 +5065,13 @@ impl DatedMixedModule {
                 (notional, observed)
             }
         };
+
+        if immediate {
+            anyhow::ensure!(
+                next.pending_bond_ioc.insert(observed.id.clone()),
+                "duplicate pending mixed IOC"
+            );
+        }
 
         if mirror.is_some() {
             let id = observed.id.clone();
@@ -5463,6 +5491,41 @@ impl DatedMixedModule {
                 .is_some_and(|end| at < *end)
     }
 
+    fn cancel_reserved_bond(
+        &self,
+        ledger: &mut Ledger,
+        id: &str,
+        at: UnixNanos,
+        source_sha256: String,
+        prefix: &str,
+    ) -> anyhow::Result<()> {
+        let sequence = ledger
+            .projection
+            .last_sequence()
+            .unwrap_or(0)
+            .checked_add(1)
+            .context("mixed bond cancellation sequence overflow")?;
+        let key = serde_json::to_vec(&(ledger.projection.scope(), id, at, sequence))?;
+        let event = FinancialEvent {
+            scope: ledger.projection.scope().clone(),
+            event_id: format!("{prefix}:{}", blake3::hash(&key).to_hex()),
+            source_sha256,
+            effective_at: at,
+            available_at: at,
+            sequence,
+            expected_revision: ledger.projection.revision(),
+            action: FinancialAction::CancelBondOrder {
+                order_id: id.to_owned(),
+            },
+        };
+        ledger
+            .orders
+            .apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
+        self.observe(ledger, id, at, Transition::Canceled)?;
+        ledger.runtime_orders.remove(id);
+        Ok(())
+    }
+
     fn match_automatic_bonds(
         &self,
         ledger: &mut Ledger,
@@ -5694,30 +5757,7 @@ impl DatedMixedModule {
         bonds.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         canceled += bonds.len();
         for (id, source_sha256) in bonds {
-            let sequence = ledger
-                .projection
-                .last_sequence()
-                .unwrap_or(0)
-                .checked_add(1)
-                .context("mixed margin cancellation sequence overflow")?;
-            let key = serde_json::to_vec(&(ledger.projection.scope(), &id, at, sequence))?;
-            let event = FinancialEvent {
-                scope: ledger.projection.scope().clone(),
-                event_id: format!("mixed-margin-cancel:{}", blake3::hash(&key).to_hex()),
-                source_sha256,
-                effective_at: at,
-                available_at: at,
-                sequence,
-                expected_revision: ledger.projection.revision(),
-                action: FinancialAction::CancelBondOrder {
-                    order_id: id.clone(),
-                },
-            };
-            ledger
-                .orders
-                .apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
-            self.observe(ledger, &id, at, Transition::Canceled)?;
-            ledger.runtime_orders.remove(&id);
+            self.cancel_reserved_bond(ledger, &id, at, source_sha256, "mixed-margin-cancel")?;
         }
         let (mut fx_liquidation_fills, mut fx_liquidation_net_nanos) = if policy.liquidate {
             self.liquidate_fx(ledger, at, fx_bids)?
@@ -7804,6 +7844,15 @@ impl DatedMixedModule {
         self.manage_margin(&mut next, at, &mut fx_bids)?;
         for instrument in touched {
             self.match_automatic(&mut next, instrument, at)?;
+        }
+
+        // Even a missing, stale or non-marketable book consumes the IOC
+        // opportunity. Never carry the remaining cash or title lock forward.
+        for id in std::mem::take(&mut next.pending_bond_ioc) {
+            if let Some(order) = next.projection.reserved_bond_order(&id) {
+                let source = order.source_sha256.clone();
+                self.cancel_reserved_bond(&mut next, &id, at, source, "mixed-ioc-cancel")?;
+            }
         }
         anyhow::ensure!(
             next.projection

@@ -3517,12 +3517,12 @@ where
                             client_id,
                         )
                 }
-                TimeInForce::Day
+                tif @ (TimeInForce::Day | TimeInForce::Ioc)
                     if core.cache_ref().supports_calculated_bond_tif(
                         order.instrument_id(),
                         strategy_id,
                         client_id,
-                        TimeInForce::Day,
+                        tif,
                     ) =>
                 {
                     order.expire_time().is_none()

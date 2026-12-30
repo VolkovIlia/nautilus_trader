@@ -8271,11 +8271,210 @@ class _MixedStop(Strategy):
     def on_order_expired(self, event) -> None:
         self.observed.append(("expired", event.ts_event, event.instrument_id))
 
+    def on_order_canceled(self, event) -> None:
+        order = self.cache.order(event.client_order_id)
+        self.observed.append(("canceled", event.ts_event, order.time_in_force, order.leaves_qty))
+
     def on_order_filled(self, event) -> None:
         self.observed.append(("filled", event.ts_event, event.instrument_id))
 
         if self.portfolio.net_position(self.bond_id) == 20:
             self.clock.set_time_alert_ns("exit", 110)
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_mixed_bond_buy_ioc_requires_executable_depth_at_release(stale: bool) -> None:
+    """
+    Cancel a buy IOC before the first ask or after the last ask has gone stale.
+    """
+    bond, equity, wire = _mixed_bond_stop_portfolio(True)
+    replay = json.loads(wire)
+    replay["client_id"] = "MOEX"
+    at = 103
+
+    if stale:
+        at = 106
+
+        for action in replay["historical"]["actions"]:
+            policy = action.get("enable_auto_match")
+            if policy and policy["instrument"] == str(bond.id):
+                policy["max_age_ns"] = 1
+            delta = action.get("market_delta")
+            if delta and delta["ts_init"] == 105:
+                delta["ts_init"] = delta["ts_event"] = 104
+
+    strategy = _MixedStop(StrategyConfig(strategy_id=StrategyId("BONDS-001")))
+    strategy.bond_id = bond.id
+    strategy.equity_id = equity.id
+    strategy.observed = []
+    strategy.bond_tif = TimeInForce.IOC
+    strategy.execution_client = ClientId("MOEX")
+
+    quote = QuoteTick(
+        bond.id,
+        Price.from_str("64.95"),
+        Price.from_str("65.00"),
+        Quantity.from_int(20),
+        Quantity.from_int(20),
+        at,
+        at,
+    )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(json.dumps(replay), [bond, equity])
+        engine.add_strategy(strategy)
+        engine.add_data([quote])
+        engine.run(start=100, end=120)
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+    finally:
+        engine.dispose()
+
+    assert report["complete"]
+    assert int(report["performance"]["pnl_nanos"]) == 0
+    assert strategy.observed == [
+        ("accepted", 102, equity.id),
+        ("released", at),
+        ("accepted", at, bond.id),
+        ("canceled", at, TimeInForce.IOC, Quantity.from_int(20)),
+        ("expired", 107, equity.id),
+    ]
+
+
+def _ioc_bond_depth(wire: str, immediate_units: int) -> str:
+    replay = json.loads(wire)
+    for action in replay["historical"]["actions"]:
+        delta = action.get("market_delta")
+        if delta and delta["ts_init"] in (111, 112):
+            original = delta["ts_init"]
+            at = 111 if (original - 110) * 10 <= immediate_units else 112
+            delta["ts_event"] = delta["ts_init"] = at
+    # A partially sold position can be reserved again after settlement at 115.
+    actions = replay["historical"]["actions"]
+    publication = next(
+        action["bond_settlement_window"]["evidence"]
+        for action in actions
+        if "bond_settlement_window" in action
+    )
+    actions.append(
+        {
+            "bond_settlement_window": {
+                "evidence": publication
+                | {"trade_at": 116, "available_at": 116, "settlement_at": 119},
+                "end_exclusive": 119,
+            },
+        },
+    )
+    return json.dumps(replay)
+
+
+class _MixedImmediateExit(_MixedStop):
+    def on_start(self) -> None:
+        super().on_start()
+
+        if self.clock.timestamp_ns() < 117:
+            self.clock.set_time_alert_ns("retry", 117)
+
+    def on_time_event(self, event) -> None:
+        if event.name == "exit":
+            self.bond_tif = TimeInForce.IOC
+
+        if event.name != "retry":
+            super().on_time_event(event)
+            return
+        remaining = self.portfolio.available_bond_quantity(self.bond_id, AccountId("MOEX-001"))
+        self.observed.append(("available", self.clock.timestamp_ns(), remaining))
+        if remaining:
+            self.submit_order(
+                self.order_factory.limit(
+                    self.bond_id,
+                    OrderSide.SELL,
+                    Quantity.from_int(int(remaining)),
+                    Price.from_str("64.90"),
+                    time_in_force=TimeInForce.IOC,
+                    reduce_only=True,
+                ),
+            )
+
+
+@pytest.mark.parametrize("checkpoint_at", [104, 110, 111, 117])
+@pytest.mark.parametrize("immediate_units", [0, 10, 20])
+def test_mixed_bond_ioc_cancels_remainder_across_restart(
+    immediate_units: int,
+    checkpoint_at: int,
+) -> None:
+    """
+    Release a sell stop, then submit a fresh IOC for any unfilled title after recovery.
+    """
+    bond, equity, wire = _mixed_bond_stop_portfolio(True)
+    wire = _ioc_bond_depth(wire, immediate_units)
+
+    def probe() -> _MixedImmediateExit:
+        strategy = _MixedImmediateExit(StrategyConfig(strategy_id=StrategyId("BONDS-001")))
+        strategy.bond_id = bond.id
+        strategy.equity_id = equity.id
+        strategy.observed = []
+        return strategy
+
+    first = probe()
+    restored = probe()
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(wire, [bond, equity])
+        engine.add_strategy(first)
+        engine.add_data(
+            [
+                QuoteTick(
+                    bond.id,
+                    Price.from_str(bid),
+                    Price.from_str("65.00"),
+                    Quantity.from_int(20),
+                    Quantity.from_int(20),
+                    ts,
+                    ts,
+                )
+                for ts, bid in [(103, "64.95"), (111, "64.90")]
+            ],
+        )
+        engine.request_mixed_strategy_checkpoint(checkpoint_at)
+        engine.run(start=100, end=120)
+        checkpoint, digest = engine.take_mixed_strategy_checkpoint()
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+    finally:
+        engine.dispose()
+
+    left = 20 - immediate_units
+    expected = [("released", 111), ("accepted", 111, bond.id)]
+    if immediate_units:
+        expected.append(("filled", 111, bond.id))
+
+    if left:
+        expected.append(("canceled", 111, TimeInForce.IOC, Quantity.from_int(left)))
+    retry = [("available", 117, left)]
+    if left:
+        retry.append(("accepted", 117, bond.id))
+        retry.append(("filled", 117, bond.id))
+    assert first.observed[6:] == expected + retry
+    assert report["complete"]
+    assert int(report["performance"]["pnl_nanos"]) == 196_000_000_000
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_strategy(restored)
+        engine.set_trading_state(TradingState.REDUCING)
+        engine.run_recovered_mixed_strategy_json(
+            wire,
+            [bond, equity],
+            checkpoint,
+            digest,
+            json.loads(checkpoint)["revision"],
+            checkpoint_at,
+            120,
+        )
+        assert restored.observed == [row for row in first.observed if row[1] > checkpoint_at]
+        assert json.loads(engine.mixed_run_reports_json())["accounts"][0] == report
+    finally:
+        engine.dispose()
 
 
 def test_mixed_bond_requirements_use_published_windows_and_native_units() -> None:
