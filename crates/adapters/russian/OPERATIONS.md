@@ -419,6 +419,18 @@ This read does not install state into a running node, change strategy
 ownership or permit trading. Keep the node's journal and normal startup
 reconciliation for live recovery.
 
+### Check the daily cash floor before starting a node
+
+For a complete version 2 trading archive, call
+`ProductionCashHistoryAudit::archived_cash_equity` in Rust or
+`audit.archived_cash_equity(opening, limits_json, archive, digest, fees_rub_nanos)`
+in Python. Supply a fresh same-day audit, its reconstructed opening, the
+original trading limits, the archive bytes and the separately trusted digest.
+Include outstanding and proposed fees. The result uses the same floor as
+`with_restored_cash_risk` and creates no journal or execution client.
+A value at the floor returns `above_floor = false`. An account valuation
+does not extend the retained order scope or clear reconciliation errors.
+
 ### Inspect archived closes after recovery
 
 Use a position obtained from the running node's cache with retained replay

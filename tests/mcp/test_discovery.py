@@ -859,6 +859,102 @@ def test_cash_day_principal_requires_report_descriptors(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_cash_archive_requires_independent_evidence_on_both_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject a failed archive check without disclosing the operator policy.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from unittest.mock import Mock
+
+    from nautilus_mcp import account_risk
+
+    config = _production_config(tmp_path)
+    archive = tmp_path / "history.tbhist"
+    limits = tmp_path / "limits.json"
+    task = tmp_path / "report.json"
+    digest = "a" * 64
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write(
+            f"[accounts.verified.cash_archive]\narchive={json.dumps(str(archive))}\n"
+            f"limits={json.dumps(str(limits))}\ndigest={json.dumps(digest)}\n",
+        )
+    with pytest.raises(ValueError, match="Invalid production account settings"):
+        account_risk.ProductionReads(config, remote=False)
+    source = config.read_text(encoding="utf-8").replace(
+        "cash_day=true",
+        f"cash_day=true\ncash_day_reports=[{json.dumps(str(task))}]",
+    )
+
+    for invalid in (
+        source.replace(str(limits), str(archive)),
+        source.replace(str(archive), "relative"),
+        source.replace(digest, "invalid"),
+    ):
+        config.write_text(invalid, encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid production account settings"):
+            account_risk.ProductionReads(config, remote=False)
+    config.write_text(source, encoding="utf-8")
+    task.write_text("private-task", encoding="utf-8")
+    archive.write_bytes(b"private-archive")
+    limits.write_text("private-policy", encoding="utf-8")
+    factory = Mock(spec=TBankHistoryClient)
+    history = factory.return_value
+    history.moex_account_instruments = AsyncMock(return_value=object())
+
+    equity = SimpleNamespace(
+        floor_rub_nanos=2**65,
+        adjusted_rub_nanos=2**65,
+        net_transfers_rub_nanos=-1,
+        above_floor=False,
+    )
+
+    error = ValueError("private-policy")
+    check = Mock(side_effect=[equity, equity, equity, error, error])
+
+    audit = SimpleNamespace(
+        window_ns=(2_000_000_000, 3_000_000_000),
+        portfolio_value_rub_nanos=2**65 - 1,
+        reported_cash_exposure_rub_nanos=0,
+        reported_daily_yield_rub_nanos=0,
+        daily_reference_rub_nanos=Mock(return_value=2**65 - 1),
+        archived_cash_equity=check,
+    )
+
+    opening = SimpleNamespace(day_start_secs=1)
+
+    history.audit_production_cash_day_with_reports = AsyncMock(
+        return_value=(audit, opening, SimpleNamespace(is_complete=True)),
+    )
+
+    monkeypatch.setattr(account_risk, "TBankHistoryClient", factory)
+    server = FastMCP("cash")
+    account_risk.register_margin(server, account_risk.ProductionReads(config, remote=False))
+    async with create_connected_server_and_client_session(server) as client:
+        for expected_error in (False, True, True):
+            result = await client.call_tool("accounts.cash_day", {"account": "verified"})
+            assert result.isError is expected_error
+            assert "private-" not in str(result)
+            assert digest not in str(result)
+            if not expected_error:
+                assert result.structuredContent["authorizes_trading"] is False
+                assert result.structuredContent["audited_equity"] == {
+                    "adjusted_rub_nanos": str(2**65),
+                    "net_transfers_rub_nanos": "-1",
+                    "floor_rub_nanos": str(2**65),
+                    "above_floor": False,
+                }
+        archive.write_bytes(b"x" * (1024 * 1024 + 1))
+        assert (await client.call_tool("accounts.cash_day", {"account": "verified"})).isError
+    assert check.call_count == 5
+    for call in check.call_args_list:
+        assert call.args == (opening, "private-policy", b"private-archive", digest, 0)
+
+
+@pytest.mark.asyncio
 async def test_production_cash_day_requires_both_report_checks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

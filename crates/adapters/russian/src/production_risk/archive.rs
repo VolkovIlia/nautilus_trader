@@ -199,6 +199,23 @@ impl ProductionCashHistoryAudit {
         self.restore_profile(opening, limits, archive, digest, None)
     }
 
+    /// Evaluate a complete trading archive without installing an execution policy.
+    /// Include outstanding and proposed fees. The result cannot authorize an order.
+    ///
+    /// # Errors
+    /// Returns an error if the archive, audit, opening, limits or fees are inconsistent.
+    pub fn archived_cash_equity(
+        &self,
+        opening: &ProductionCashOpening,
+        limits: &CashTradingLimits,
+        archive: &[u8],
+        digest: &str,
+        fees_rub_nanos: i128,
+    ) -> anyhow::Result<super::DailyCashEquity> {
+        let profile = self.restore_trading_profile(opening, limits, archive, digest)?;
+        self.daily_equity(&profile, fees_rub_nanos)
+    }
+
     pub(crate) fn restore_trading_profile(
         &self,
         opening: &ProductionCashOpening,

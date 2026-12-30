@@ -450,6 +450,14 @@ class TBankCashHistoryAudit:
     def restore_cash_risk_json(
         self, opening: TBankCashOpening, limits_json: str, archive: bytes, digest: str
     ) -> str: ...
+    def archived_cash_equity(
+        self,
+        opening: TBankCashOpening,
+        limits_json: str,
+        archive: bytes,
+        digest: str,
+        fees_rub_nanos: int,
+    ) -> TBankDailyCashEquity: ...
     def daily_equity(self, risk_profile_json: str, fees_rub_nanos: int) -> TBankDailyCashEquity: ...
 
 @typing.final

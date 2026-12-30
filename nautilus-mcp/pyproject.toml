@@ -6,7 +6,12 @@ build-backend = "uv_build"
 name = "nautilus-mcp"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["mcp==1.30.0", "PyJWT[crypto]>=2.15,<3", "uvicorn>=0.35,<1"]
+dependencies = [
+  "mcp==1.30.0",
+  "pydantic>=2.12,<3",
+  "PyJWT[crypto]>=2.15,<3",
+  "uvicorn>=0.35,<1"
+]
 
 [project.scripts]
 nautilus-mcp = "nautilus_mcp.server:main"

@@ -61,6 +61,30 @@ class SpotReview(BaseModel):
     provider_snapshot: Path
 
 
+class CashArchive(BaseModel):
+    """
+    Pin the archive to independent limits and a trusted digest.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    archive: Path
+    limits: Path
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$", repr=False)
+
+    def load(self) -> tuple[str, bytes, str]:
+        """
+        Read bounded private inputs once for both observations.
+        """
+        with self.archive.open("rb") as stream:
+            archive = stream.read(1024 * 1024 + 1)
+        with self.limits.open("rb") as stream:
+            limits = stream.read(1024 * 1024 + 1)
+
+        if max(len(archive), len(limits)) > 1024 * 1024:
+            raise ValueError("Cash archive or limits too large")
+        return limits.decode("utf-8"), archive, self.digest
+
+
 class ProductionAccount(BaseModel):
     """
     Bind an operator-managed production read token to one account.
@@ -72,6 +96,7 @@ class ProductionAccount(BaseModel):
     readers: set[str] = Field(default_factory=set, strict=False)
     local: bool = False
     spot_review: SpotReview | None = None
+    cash_archive: CashArchive | None = None
     cash_day: bool = False
     cash_day_principal: bool = False
 
@@ -98,8 +123,14 @@ class ProductionAccount(BaseModel):
         if self.spot_review is not None and not self.cash_day_reports:
             raise ValueError("Spot comparison requires broker reports")
 
+        if self.cash_archive is not None and not self.cash_day_reports:
+            raise ValueError("Archived equity requires broker reports")
+
         if self.cash_day_reports is not None:
             paths = [self.token_file, *self.cash_day_reports]
+            if self.cash_archive is not None:
+                paths.extend([self.cash_archive.archive, self.cash_archive.limits])
+
             if self.spot_review is not None:
                 paths.extend([self.spot_review.provider_snapshot, self.spot_review.journal])
 
@@ -168,6 +199,17 @@ class Margin(BaseModel):
     components: Components | None
 
 
+class AuditedEquity(BaseModel):
+    """
+    Apply the archived floor to a quiet account with no proposed fees.
+    """
+
+    adjusted_rub_nanos: str
+    net_transfers_rub_nanos: str
+    floor_rub_nanos: str
+    above_floor: bool
+
+
 class CashDay(BaseModel):
     """
     Summarize two reconciled production cash audits without disclosing inventory.
@@ -183,6 +225,12 @@ class CashDay(BaseModel):
     reported_daily_yield_rub_nanos: str
     diagnostic_reference_rub_nanos: str
     bond_principal_rub_nanos: str | None = None
+
+    audited_equity: AuditedEquity | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+
     authorizes_trading: Literal[False] = False
 
 
@@ -318,7 +366,10 @@ async def _observe_cash_day(production: ProductionReads, account: Alias) -> Cash
     )
     files = production.sources[account].cash_day_reports
     tasks = [path.read_text(encoding="utf-8") for path in files] if files else None
+    policy = production.sources[account].cash_archive
+    evidence = policy.load() if policy is not None else None
     observations = []
+    equity = None
 
     for _ in range(2):
         if tasks is None:
@@ -343,17 +394,32 @@ async def _observe_cash_day(production: ProductionReads, account: Alias) -> Cash
 
             if not coverage.is_complete:
                 raise ValueError("Incomplete report coverage")
+
+        if evidence is not None:
+            checked = audit.archived_cash_equity(opening, *evidence, 0)
+
+            if equity is not None and equity.floor_rub_nanos != str(checked.floor_rub_nanos):
+                raise ValueError("Archived floor changed")
+
+            equity = AuditedEquity(
+                adjusted_rub_nanos=str(checked.adjusted_rub_nanos),
+                net_transfers_rub_nanos=str(checked.net_transfers_rub_nanos),
+                floor_rub_nanos=str(checked.floor_rub_nanos),
+                above_floor=checked.above_floor,
+            )
         observations.append((audit, opening.day_start_secs))
     (previous, start), (current, end) = observations
     if start != end:
         raise ValueError("Cash observations cross Moscow midnight")
-    return _cash_day(
+    result = _cash_day(
         account,
         previous,
         current,
         end,
         include_principal=production.sources[account].cash_day_principal,
     )
+    result.audited_equity = equity
+    return result
 
 
 async def _compare_spot(production: ProductionReads, account: Alias) -> SpotComparison:
@@ -478,7 +544,8 @@ def register_margin(server: FastMCP, production: ProductionReads) -> None:
         Values are integer RUB nanounit strings. The diagnostic reference subtracts
         reported daily yield from equity. Never use it as an audited midnight opening,
         buying power or permission to submit orders. Optional bond principal is already
-        included in cash and covers credits since Moscow midnight.
+        included in cash and covers credits since Moscow midnight. Optional audited
+        equity uses the pinned trading archive with zero proposed fees.
 
         """
         if account not in production.cash_day_aliases():

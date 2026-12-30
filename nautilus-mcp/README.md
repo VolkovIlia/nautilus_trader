@@ -814,6 +814,20 @@ confirmed partial and final principal credits since Moscow midnight. The
 credits already appear in the cash balance. The field is null by default
 and returns `"0"` when enabled with no credits today.
 
+To include the audited daily floor, enable report checks and add a
+`[accounts.NAME.cash_archive]` table for authorized readers. Set `archive`
+and `limits` to distinct absolute paths to the private version 2 archive and
+the original trading limits JSON (each at most 1 MiB). Set `digest` to the
+64 lowercase hexadecimal characters retained independently at capture.
+Update the policy at each Moscow midnight. Never derive the trusted digest
+from a file under review.
+
+Both audits must reproduce the archived opening and limits. A failed
+verification fails the whole request. The optional `audited_equity` object
+reports the latest transfer-adjusted value, net transfers and floor in RUB
+nanounits. `above_floor` requires strict inequality and assumes zero proposed
+fees on a quiet account. It cannot authorize orders or broaden instrument scope.
+
 Each observation includes the request window in Unix nanoseconds.
 Without report descriptors, the daily cash observation uses `TBankHistoryClient.audit_production_cash_day`
 and `TBankCashHistoryAudit.daily_reference_rub_nanos` through the Python API.

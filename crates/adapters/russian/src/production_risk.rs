@@ -963,6 +963,10 @@ pub(crate) mod tests {
                 .restore_cash_risk(&opening, &limits.day, &bytes, &digest)
                 .is_err()
         );
+        let equity = |fees| later.archived_cash_equity(&opening, &limits, &bytes, &digest, fees);
+        assert!(equity(99).unwrap().above_floor());
+        assert!(!equity(100).unwrap().above_floor());
+        assert!(equity(-1).is_err());
         let (old_digest, old_bytes) = current
             .cash_risk_archive(&prior, &opening, limits.day.clone(), 1)
             .unwrap();

@@ -6189,6 +6189,33 @@ impl PyTBankCashHistoryAudit {
         serde_json::to_string(&profile).map_err(to_pyvalue_err)
     }
 
+    /// Evaluate a trusted trading archive without creating an execution client.
+    /// Include outstanding and proposed fees in the estimate.
+    fn archived_cash_equity(
+        &self,
+        py: Python<'_>,
+        opening: &PyTBankCashOpening,
+        limits_json: &str,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        digest: &str,
+        fees_rub_nanos: i128,
+    ) -> PyResult<PyTBankDailyCashEquity> {
+        let limits = serde_json::from_str(limits_json)
+            .map_err(|_| to_pyvalue_err("invalid production cash trading limits"))?;
+        let inner = py
+            .detach(|| {
+                self.inner.archived_cash_equity(
+                    &opening.inner,
+                    &limits,
+                    archive,
+                    digest,
+                    fees_rub_nanos,
+                )
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok(PyTBankDailyCashEquity { inner })
+    }
+
     /// Evaluate the observed Moscow day including outstanding and proposed fees.
     /// This historical calculation does not authorize submission.
     fn daily_equity(
@@ -8340,6 +8367,13 @@ pub(crate) fn check_trading_archive(
         assert!(observer.cash_daily_equity(&later, 0).is_err());
         assert!(restored.cash_daily_equity(&later, -1).is_err());
         let equity = restored.cash_daily_equity(&later, 100).unwrap();
+        let archived = |key: &str, fees| {
+            later.archived_cash_equity(py, &opening, &json, bytes.as_bytes(), key, fees)
+        };
+        assert_eq!(archived(&digest, 100).unwrap().inner, equity.inner);
+        assert!(archived(&digest, 99).unwrap().above_floor());
+        assert!(archived(&digest, -1).is_err());
+        assert!(archived("wrong", 0).is_err());
         assert_eq!(equity.inner.floor_rub_nanos, 801);
         assert!(!equity.inner.above_floor());
         assert!(
