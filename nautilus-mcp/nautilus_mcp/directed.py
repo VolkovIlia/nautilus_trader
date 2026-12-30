@@ -1,0 +1,156 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Run a dedicated native paper node for operator-authorized MOEX cash orders.
+"""
+
+import argparse
+import asyncio
+import time
+from pathlib import Path
+
+from nautilus_mcp.entries import ACCOUNT
+from nautilus_mcp.entries import RUB
+from nautilus_mcp.entries import DirectedCash
+from nautilus_mcp.entries import DirectedConfig
+from nautilus_mcp.entries import EntryProfile
+from nautilus_mcp.paper import PaperDeployment
+from nautilus_mcp.paper import run_paper_node
+from nautilus_mcp.paper_limits import MAX_AGE_NS
+from nautilus_mcp.paper_limits import PAPER_FEE
+from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+from nautilus_trader.adapters.russian import TBankDataClientConfig
+from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
+from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
+from nautilus_trader.common import Environment
+from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.live import LiveNode
+from nautilus_trader.live import LiveRiskEngineConfig
+from nautilus_trader.model import AccountType
+from nautilus_trader.model import BookType
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import Money
+from nautilus_trader.model import OmsType
+from nautilus_trader.model import TraderId
+
+
+async def _listing(token: str, instrument: InstrumentId) -> TBankInstrumentProvider:
+    client = TBankHistoryClient("sandbox", token, 12)
+    provider, (equity,) = await client.moex_shares([instrument])
+    if equity.id != instrument or equity.quote_currency != RUB or equity.lot_size is None:
+        raise ValueError("Invalid paper listing")
+    return provider
+
+
+def build_node(profile: EntryProfile, token_file: Path) -> LiveNode:
+    """
+    Use T-Bank for sandbox market data and only the simulated client for orders.
+    """
+    instrument = InstrumentId.from_str(profile.instrument_id)
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+        provider = asyncio.run(_listing(token, instrument))
+
+        data = TBankDataClientConfig(
+            [],
+            "sandbox",
+            token,
+            12,
+            provider=provider,
+            max_book_age_ns=MAX_AGE_NS,
+        )
+    except (OSError, ValueError, RuntimeError, TypeError):
+        raise ValueError("Cannot initialize sandbox market data") from None
+
+    execution = SandboxExecutionClientConfig(
+        venue=instrument.venue,
+        account_id=ACCOUNT,
+        starting_balances=[Money.from_str(f"{profile.starting_cash_rub} RUB")],
+        base_currency=RUB,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        book_type=BookType.L1_MBP,
+        fee_model=MakerTakerFeeModel(maker_rate=PAPER_FEE, taker_rate=PAPER_FEE),
+        bar_execution=False,
+        trade_execution=False,
+        liquidity_consumption=True,
+    )
+
+    risk = LiveRiskEngineConfig(
+        bypass=False,
+        max_market_price_age_ns=MAX_AGE_NS,
+        max_order_submit_rate="6/00:01:00",
+        max_order_modify_rate="6/00:01:00",
+        max_notional_per_order={profile.instrument_id: profile.max_order_rub},
+    )
+
+    return (
+        LiveNode.builder("MOEX-DIRECTED", TraderId("PAPER-001"), Environment.SANDBOX)
+        .with_reconciliation(reconciliation=False)
+        .with_delay_post_stop_secs(1)
+        .with_risk_engine_config(risk)
+        .add_data_client(None, TBankDataClientFactory(), data)
+        .add_simulated_exec_client("MOEX", SandboxExecutionClientFactory(), execution)
+        .build()
+    )
+
+
+def run(profile: EntryProfile, token_file: Path, control: Path) -> bool:
+    """
+    Await one authenticated start within the operator's execution window.
+    """
+    if time.time_ns() >= profile.close_ns:
+        raise ValueError("Paper window expired")
+    node = build_node(profile, token_file)
+    try:
+        strategy = DirectedCash(DirectedConfig(profile=profile, data_client=TBANK_CLIENT_ID))
+        node.add_strategy(strategy)
+
+        config = PaperDeployment(
+            control,
+            "DirectedCash",
+            profile.instrument_id,
+            profile.close_ns,
+            profile.close_ns,
+        )
+
+        return run_paper_node(node, config, strategy)
+    finally:
+        node.dispose()
+
+
+def main() -> None:
+    """
+    Read operator files locally without exposing credentials through MCP.
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", required=True, type=Path)
+    parser.add_argument("--token-file", required=True, type=Path)
+    parser.add_argument("--control", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        profile = EntryProfile.model_validate_json(args.profile.read_bytes())
+    except (ValueError, OSError):
+        parser.error("Cannot load paper entry profile")
+
+    if not run(profile, args.token_file, args.control):
+        raise SystemExit("Paper strategy did not start")
+
+
+if __name__ == "__main__":
+    main()

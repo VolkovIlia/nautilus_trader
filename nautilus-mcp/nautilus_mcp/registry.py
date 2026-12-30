@@ -31,10 +31,8 @@ from nautilus_mcp.jobs import Job
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Signal
 from nautilus_mcp.jobs import Trial
-from nautilus_mcp.paper_actor import MAX_AGE_NS
-
-
-PAPER_FEE = Decimal("0.0005")
+from nautilus_mcp.paper_limits import MAX_AGE_NS
+from nautilus_mcp.paper_limits import PAPER_FEE
 
 
 class Registration(BaseModel, frozen=True, extra="forbid"):

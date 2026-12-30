@@ -333,3 +333,26 @@ async def test_private_errors_and_busy_stream(
         assert "test-only" not in str(result)
         assert "/secret/path" not in str(result)
         client.moex_instruments_by_uid.assert_awaited_once()
+
+
+def test_explicit_tbank_routing(
+    provider: TBankInstrumentProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Avoid implicit venue routing for clients that require an explicit ID.
+    """
+    from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+
+    for channel in ("quotes", "trades", "bars"):
+        request = _Request("share", channel, 1, 1, provider.snapshot_json(), SecretStr("test-only"))
+        actor = _Collector(request)
+        start = Mock()
+        stop = Mock()
+        monkeypatch.setattr(_Collector, f"subscribe_{channel}", start)
+        monkeypatch.setattr(_Collector, f"unsubscribe_{channel}", stop)
+        actor.on_start()
+        actor.on_stop()
+        target = actor.bar_type if channel == "bars" else actor.instrument
+        start.assert_called_once_with(target, client_id=TBANK_CLIENT_ID)
+        stop.assert_called_once_with(target, client_id=TBANK_CLIENT_ID)

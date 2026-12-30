@@ -32,6 +32,10 @@ from pydantic import Field
 from nautilus_mcp.amendments import Amendment
 from nautilus_mcp.amendments import Terms
 from nautilus_mcp.amendments import terms
+from nautilus_mcp.entries import BuyLimit
+from nautilus_mcp.entries import DirectedCash
+from nautilus_mcp.entries import EntryWindow
+from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_trader.common import DataActor
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TradingState
@@ -43,9 +47,6 @@ if TYPE_CHECKING:
     from nautilus_trader.model import InstrumentId
     from nautilus_trader.model import Position
     from nautilus_trader.trading import Strategy
-
-
-MAX_AGE_NS = 5_000_000_000
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,7 @@ Action = (
     | ClosePosition
     | CancelOrders
     | Amendment
+    | BuyLimit
 )
 
 
@@ -112,6 +114,7 @@ Outcome = Literal[
     "no_quote",
     "close_requested",
     "modify_requested",
+    "submit_requested",
 ]
 
 
@@ -153,6 +156,7 @@ class Observation(BaseModel):
     orders_emulated: int
     orders_inflight: int
     orders_closed: int
+    entry: EntryWindow | None = None
     cancelable: list[RestingOrder] = Field(default_factory=list)
     pause_id: str | None
     position: Exposure | None
@@ -337,6 +341,15 @@ class PaperActor(DataActor):
             self.target.cancel_all_orders(self.instrument, strategy_only=True)
         return "cancel_requested"
 
+    def _entry(self) -> EntryWindow | None:
+        if (
+            isinstance(self.target, DirectedCash)
+            and self.target.instrument_id == self.instrument
+            and not self._restricted()
+        ):
+            return self.target.entry_window()
+        return None
+
     def _sample(self) -> Observation:
         sid = self.target.strategy_id
 
@@ -349,6 +362,7 @@ class PaperActor(DataActor):
             orders_total=self.cache.orders_total_count(strategy_id=sid),
             orders_open=count,
             cancelable=self._resting(count),
+            entry=self._entry(),
             orders_emulated=self.cache.orders_emulated_count(strategy_id=sid),
             orders_inflight=self.cache.orders_inflight_count(strategy_id=sid),
             orders_closed=self.cache.orders_closed_count(strategy_id=sid),
@@ -390,7 +404,7 @@ class PaperActor(DataActor):
         )
 
         if self._restricted() and (
-            action == "resume" or isinstance(action, (ClosePosition, Amendment))
+            action == "resume" or isinstance(action, (ClosePosition, Amendment, BuyLimit))
         ):
             return "restricted"
 
@@ -449,6 +463,14 @@ class PaperActor(DataActor):
 
         if working:
             return "busy"
+
+        return self._idle(action, sample)
+
+    def _idle(self, action: Action, sample: Observation) -> Outcome:
+        if isinstance(action, BuyLimit):
+            if not isinstance(self.target, DirectedCash) or sample.entry is None:
+                return "restricted"
+            return self.target.enter(action)
 
         if isinstance(action, ClosePosition):
             return self._close(action)

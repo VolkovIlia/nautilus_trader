@@ -39,6 +39,7 @@ from nautilus_mcp.market import SECOND
 from nautilus_mcp.market import _MarketReader
 from nautilus_mcp.snapshots import READ
 from nautilus_mcp.snapshots import Uid
+from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankHistoryClient
@@ -108,22 +109,22 @@ class _Collector(DataActor):
         self.failed = True
 
         if self.bar_type is not None:
-            self.subscribe_bars(self.bar_type)
+            self.subscribe_bars(self.bar_type, client_id=TBANK_CLIENT_ID)
         elif self.request.channel == "quotes":
-            self.subscribe_quotes(self.instrument)
+            self.subscribe_quotes(self.instrument, client_id=TBANK_CLIENT_ID)
         else:
-            self.subscribe_trades(self.instrument)
+            self.subscribe_trades(self.instrument, client_id=TBANK_CLIENT_ID)
         self.started_ns = time.time_ns()
         self.deadline = time.monotonic() + self.request.duration_seconds
         self.failed = False
 
     def on_stop(self) -> None:
         if self.bar_type is not None:
-            self.unsubscribe_bars(self.bar_type)
+            self.unsubscribe_bars(self.bar_type, client_id=TBANK_CLIENT_ID)
         elif self.request.channel == "quotes":
-            self.unsubscribe_quotes(self.instrument)
+            self.unsubscribe_quotes(self.instrument, client_id=TBANK_CLIENT_ID)
         else:
-            self.unsubscribe_trades(self.instrument)
+            self.unsubscribe_trades(self.instrument, client_id=TBANK_CLIENT_ID)
 
     def _accept(self, channel: Channel, key: InstrumentId, event: int, received: int) -> bool:
         if self.failed or len(self.rows) >= self.request.limit or time.monotonic() >= self.deadline:

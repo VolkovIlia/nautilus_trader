@@ -528,3 +528,60 @@ to the absolute path of the original provider's `snapshot_json()` output.
 Each check takes only `account`. Fills are compared to final reports
 when commissions are resolved. Replay compares two local reads without
 restoring node state. Neither check establishes live broker agreement.
+
+## Directed paper orders
+
+The operator can start a dedicated `DirectedCash` strategy on one native
+sandbox LiveNode. It uses T-Bank sandbox quotes and a virtual RUB cash
+account. There is no broker execution client in this worker. WeeklyCash
+and other existing workers cannot accept these entry requests.
+
+Prepare a private JSON profile on the node host. Replace both example
+timestamps with UTC nanoseconds for the intended window, at most 24 hours.
+
+```json
+{
+  "instrument_id": "SBER-TQBR.MOEX",
+  "starting_cash_rub": "50000.00",
+  "max_order_rub": "5000.00",
+  "max_position_units": 10,
+  "max_loss_rub": "3500.00",
+  "max_entries": 2,
+  "open_ns": 1800000000000000000,
+  "close_ns": 1800003600000000000
+}
+```
+
+Run the installed worker with a new control file. Point the MCP server at
+that same file via `--paper-control`. Keep the token and profile local.
+
+```bash
+nautilus-mcp-paper --profile profile.json --token-file sandbox-token.txt --control session.sqlite
+```
+
+1. Call `node.status`, verify the strategy and listing, then call
+   `strategy.start` with the deployment ID and a fresh idempotency key.
+2. Read `reports.strategy`. A non-null `sample.entry` gives the current
+   version, lot, tick, ask, timestamp, remaining entry count and limits.
+   Entries require a flat idle cash account, a fresh two-sided quote
+   and an active risk engine within the operator window.
+3. Call `orders.limit` with `deployment_id`, `idempotency_key` and an
+   `order` object containing `version`, integer `units` in whole shares
+   and a decimal string `limit_price` in RUB per share. For
+   `orders.stop_limit`, also supply a decimal string `trigger_price`
+   above the ask and at or below the buy limit.
+4. Match the receipt to `sample.processed_ns`. Check the resulting
+   orders and positions. Each submission consumes one entry even if
+   risk later denies it. Retrying the identical request with the same
+   key returns its receipt. A new request needs a new key.
+
+Both tools submit DAY buys through Strategy and RiskEngine. They never
+borrow or pyramid. The admission budget includes the modeled 0.05% entry
+fee rounded up to kopecks. It is the smallest of free cash, the order
+cap and cash above the initial balance less the loss allowance. The loss
+allowance applies to this deployment and is checked when flat. It does
+not force liquidation. A fresh worker has a new simulated balance.
+The native per-order notional cap also applies to exits. Verify any
+rejection and the remaining position before shutdown. Halting new
+orders or stopping the node does not guarantee cancellation or a flat
+account.

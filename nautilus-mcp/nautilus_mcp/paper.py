@@ -40,10 +40,11 @@ from pydantic import StrictBool
 
 from nautilus_mcp import registry
 from nautilus_mcp.amendments import Amendment
+from nautilus_mcp.entries import BuyLimit
+from nautilus_mcp.entries import BuyStopLimit
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import Signal
 from nautilus_mcp.jobs import research_principal
-from nautilus_mcp.paper_actor import MAX_AGE_NS
 from nautilus_mcp.paper_actor import MAX_CANCEL
 from nautilus_mcp.paper_actor import CancelOrders
 from nautilus_mcp.paper_actor import ClosePosition
@@ -51,6 +52,7 @@ from nautilus_mcp.paper_actor import Mailbox
 from nautilus_mcp.paper_actor import Observation
 from nautilus_mcp.paper_actor import PaperActor
 from nautilus_mcp.paper_actor import amendment_terms
+from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import InstrumentId
@@ -65,6 +67,8 @@ Command = Literal[
     "stop_strategy",
     "cancel_owned",
     "modify",
+    "limit",
+    "stop_limit",
     "cancel",
     "batch_cancel",
     "cancel_all",
@@ -194,7 +198,7 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
     elif sample.state != "RUNNING" or action == "resume":
         raise ValueError("Invalid paper strategy state")
 
-    if action in {"close", "resume", "modify"} and (
+    if action in {"close", "resume", "modify", "limit", "stop_limit"} and (
         report.node.requested != "start" or report.node.trading_state != "ACTIVE"
     ):
         raise ValueError("Paper trading restricted")
@@ -207,6 +211,9 @@ def _check_target(sample: Observation, action: Command, version: str | None) -> 
         not version or not CancelOrders(action, tuple(version.split(","))).matches(sample)
     ):
         raise ValueError("Paper orders changed or unavailable")
+
+    if action in {"limit", "stop_limit"}:
+        _entry_request(action, version or "").validate_window(sample.entry)
 
     if action == "modify":
         amendment = Amendment.model_validate_json(version or "")
@@ -350,11 +357,18 @@ def _observe(path: Path, deployment: str, phase: str, risk: str, mailbox: Mailbo
         return status.requested
 
 
+def _entry_request(name: str, payload: str) -> BuyLimit:
+    model = BuyStopLimit if name == "stop_limit" else BuyLimit
+    return model.model_validate_json(payload)
+
+
 def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
     payload, accepted = row
     name, _, version = payload.partition(":")
     if name == "close":
         mailbox.commands.put((ClosePosition(version), accepted))
+    elif name in {"limit", "stop_limit"}:
+        mailbox.commands.put((_entry_request(name, version), accepted))
     elif name == "modify":
         mailbox.commands.put((Amendment.model_validate_json(version), accepted))
     elif name in {"cancel", "batch_cancel", "cancel_all"}:
@@ -633,6 +647,24 @@ def _register_order_commands(
     server: FastMCP,
     command: Callable[[str, str, Command, str], Receipt],
 ) -> None:
+    @server.tool(name="orders.limit", annotations=WRITE)
+    def limit(deployment_id: Deployment, idempotency_key: Key, order: BuyLimit) -> Receipt:
+        """
+        Request a paper DAY buy using the entry version from reports.strategy.
+
+        Use whole shares and exact RUB per share. Check the subsequent order and
+        position.
+
+        """
+        return command(deployment_id, idempotency_key, "limit", order.model_dump_json())
+
+    @server.tool(name="orders.stop_limit", annotations=WRITE)
+    def stop_limit(deployment_id: Deployment, idempotency_key: Key, order: BuyStopLimit) -> Receipt:
+        """
+        Request a paper DAY stop-limit buy with an ask trigger above the current ask.
+        """
+        return command(deployment_id, idempotency_key, "stop_limit", order.model_dump_json())
+
     @server.tool(name="orders.modify", annotations=WRITE)
     def modify(deployment_id: Deployment, idempotency_key: Key, amendment: Amendment) -> Receipt:
         """

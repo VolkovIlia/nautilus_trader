@@ -228,6 +228,14 @@ async def test_strategy_control(tmp_path: Path) -> None:
             assert initial["state"] == "RUNNING"
             assert initial["positions_open"] == initial["orders_open"] == 0
             assert initial["position"] is None
+            assert initial["entry"] is None
+            buy = {"version": "0" * 32, "units": 10, "limit_price": "100"}
+            assert (
+                await client.call_tool(
+                    "orders.limit",
+                    args | {"idempotency_key": "buy", "order": buy},
+                )
+            ).isError
             close = args | {"idempotency_key": "exit", "position_version": "1" * 32}
             assert (await client.call_tool("positions.close", close)).isError
             observed = initial
@@ -797,5 +805,149 @@ def test_modify_through_native_strategy(share_definition: dict, tmp_path: Path, 
         (order,) = owner.cache.orders_open(strategy_id=owner.strategy_id)
         assert str(order.price) == {"modify": "245.00", "halt": "246.00", "stale": "244.00"}[mode]
         assert str(order.quantity) == ("20" if mode == "modify" else "30")
+    finally:
+        engine.dispose()
+
+
+async def _submit_directed(server: FastMCP, deployment: str, kind: str) -> None:
+    async with create_connected_server_and_client_session(server) as client:
+        response = await client.call_tool("reports.strategy", {})
+        assert response.structuredContent is not None
+        window = response.structuredContent["sample"]["entry"]
+        if kind == "stale":
+            assert window is None
+            return
+        assert window is not None
+        assert Decimal(window["budget_rub"]) == Decimal(3000)
+        args = {"deployment_id": deployment, "idempotency_key": "entry"}
+        buy = {"version": window["version"], "units": 10, "limit_price": "249.00"}
+        for invalid in [
+            {"units": 1},
+            {"units": 20},
+            {"units": 30},
+            {"limit_price": "249.001"},
+            {"version": "0" * 32},
+            {"max_order_rub": "10000"},
+            {"units": True},
+            {"limit_price": "300.00"},
+        ]:
+            assert (await client.call_tool("orders.limit", args | {"order": buy | invalid})).isError
+        assert (
+            await client.call_tool(
+                "orders.stop_limit",
+                args | {"order": buy | {"trigger_price": "249.00"}},
+            )
+        ).isError
+        tool = "orders.limit"
+
+        if kind in {"stop_limit", "triggered"}:
+            tool = "orders.stop_limit"
+            buy.update(trigger_price="251.00", limit_price="252.00")
+        elif kind == "fill":
+            buy.update(limit_price="251.00")
+        receipt = await client.call_tool(tool, args | {"order": buy})
+        assert not receipt.isError, receipt
+        assert (
+            await client.call_tool(tool, args | {"order": buy})
+        ).structuredContent == receipt.structuredContent
+        assert (
+            await client.call_tool(tool, args | {"order": buy | {"limit_price": "253.00"}})
+        ).isError
+
+
+@pytest.mark.parametrize("kind", ["limit", "stop_limit", "triggered", "fill", "halt", "stale"])
+def test_directed_cash_entry(share_definition: dict, tmp_path: Path, kind: str) -> None:
+    """
+    Test paper entry permissions and dispatch through native cash risk.
+    """
+    from nautilus_mcp.entries import DirectedCash
+    from nautilus_mcp.entries import DirectedConfig
+    from nautilus_mcp.entries import EntryProfile
+    from nautilus_mcp.paper import _observe
+
+    base = 1_700_000_000_000_000_000
+    _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), base)
+    actor = PaperActor()
+    server, deployment, path = _paper_server(tmp_path, instrument.id)
+
+    profile = EntryProfile(
+        instrument_id=str(instrument.id),
+        starting_cash_rub="100000",
+        max_loss_rub="3000",
+        max_order_rub="5000",
+        max_position_units=20,
+        max_entries=1,
+        open_ns=base,
+        close_ns=base + 3_000_000_000,
+    )
+
+    completed = []
+
+    class Probe(DirectedCash):
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == base + 1_000_000_000:
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                asyncio.run(_submit_directed(server, deployment, kind))
+                completed.append(True)
+                _observe(
+                    path,
+                    deployment,
+                    "running",
+                    "HALTED" if kind == "halt" else "ACTIVE",
+                    actor.mailbox,
+                )
+
+    owner = Probe(DirectedConfig(profile=profile))
+    actor.target = owner
+    actor.instrument = instrument.id
+    engine = _simulation(
+        base,
+        instrument,
+        actor,
+        owner,
+        delay_ns=7_000_000_000 if kind == "stale" else 0,
+    )
+    try:
+        if kind == "triggered":
+            ts = base + 2_500_000_000
+            size = Quantity.from_int(100)
+            engine.add_data(
+                [
+                    QuoteTick(
+                        instrument.id,
+                        Price.from_str("251.00"),
+                        Price.from_str("251.01"),
+                        size,
+                        size,
+                        ts,
+                        ts,
+                    ),
+                    QuoteTick(
+                        instrument.id,
+                        Price.from_str("251.00"),
+                        Price.from_str("251.01"),
+                        size,
+                        size,
+                        ts + 300_000_000,
+                        ts + 300_000_000,
+                    ),
+                ],
+            )
+        engine.run()
+        sample = actor.mailbox.latest()
+        assert completed == [True]
+        assert sample is not None
+        assert sample.entry is None
+        if kind in {"halt", "stale"}:
+            assert sample.orders_total == 0
+            assert owner.remaining == 1
+            return
+        assert owner.remaining == 0
+        assert sample.outcome == "submit_requested"
+        assert sample.orders_total == 1
+        assert sample.positions_open == int(kind in {"fill", "triggered"})
+        assert sample.orders_open == int(kind not in {"fill", "triggered"})
+        if kind == "stop_limit":
+            assert sample.cancelable[0].trigger_price == "251.00"
     finally:
         engine.dispose()
