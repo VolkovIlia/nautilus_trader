@@ -2365,6 +2365,76 @@ fn test_client_start_idempotent(mut execution_client: SandboxExecutionClient) {
 }
 
 #[rstest]
+fn test_start_preserves_open_bond_without_its_settlement_route(
+    trader_id: TraderId,
+    account_id: AccountId,
+) {
+    use nautilus_model::{
+        financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
+        identifiers::Symbol,
+        instruments::Bond,
+    };
+
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let id = InstrumentId::from("OFZ.MOEX");
+    let mut context = create_test_context(trader_id, account_id, id.venue);
+    let book = TermsBook::new(vec![DatedTerms {
+        id: "ofz".into(),
+        instrument: id,
+        effective_from: 1.into(),
+        effective_to: None,
+        available_at: 1.into(),
+        source_sha256: "a".repeat(64),
+        supersedes: None,
+        money: MoneyTerms {
+            currency: Currency::RUB(),
+            lot_size: Decimal::ONE,
+            quantity_increment: Decimal::ONE,
+            price_increment: Decimal::new(1, 2),
+            margin: MarginRates::default(),
+            quotation: QuoteConvention::CleanPercent {
+                nominal: Decimal::from(1000),
+                nominal_currency: Currency::RUB(),
+                nominal_fx: None,
+            },
+        },
+    }])
+    .unwrap();
+    let bond = Bond::new(
+        id,
+        Symbol::from("OFZ"),
+        1.into(),
+        100.into(),
+        1.into(),
+        1.into(),
+        2,
+        &book,
+    )
+    .unwrap();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .price(Price::from("99.00"))
+        .quantity(Quantity::from(1))
+        .build();
+    let submitted = TestOrderEventStubs::submitted(&order, account_id);
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("V-BOND"));
+    {
+        let mut cache = context.cache.borrow_mut();
+        cache.add_bond_definition(bond, &book).unwrap();
+        cache
+            .add_order(order.clone(), None, Some(context.client.client_id()), false)
+            .unwrap();
+        cache.update_order(&submitted).unwrap();
+        cache.update_order(&accepted).unwrap();
+    }
+    let failure = context.client.start().unwrap_err();
+    assert!(failure.to_string().contains("dated settlement"));
+    assert_eq!(context.client.matching_engine_count(), 0);
+    assert_eq!(cached_status(&context.cache, &order), OrderStatus::Accepted);
+}
+
+#[rstest]
 fn test_client_start_restores_cache_open_orders_into_matching_engine(
     trader_id: TraderId,
     account_id: AccountId,

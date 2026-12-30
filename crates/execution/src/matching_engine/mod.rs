@@ -2711,6 +2711,18 @@ impl OrderMatchingEngine {
             return;
         }
 
+        // A bond engine may maintain public depth for dated previews. Even
+        // direct and contingent submissions must not trade clean percentages
+        // as if they were cash prices.
+        if self.instrument.instrument_class() == InstrumentClass::Bond {
+            self.account_ids.insert(order.trader_id(), account_id);
+            self.generate_order_rejected(
+                order,
+                "Bond matching requires explicit dated settlement integration".into(),
+            );
+            return;
+        }
+
         // Expiration terminalizes other resting orders even without a fresh market tick
         // The arriving order receives its own rejection or contingent cancellation
         let ts_now = self.clock.borrow().timestamp_ns();
@@ -3342,6 +3354,11 @@ impl OrderMatchingEngine {
     /// Skips closed orders, orders with no remaining leaves, and OTO children whose
     /// rejection, cancellation, or expiry is not yet applied to the cache.
     pub fn restore_open_order(&mut self, order: &OrderAny, account_id: AccountId) {
+        if self.instrument.instrument_class() == InstrumentClass::Bond {
+            log::error!("Cannot restore a bond order without its dated settlement route");
+            return;
+        }
+
         if self.core.order_exists(order.client_order_id()) {
             return;
         }

@@ -1197,6 +1197,16 @@ class TBankInstrumentProvider:
         positions: typing.Sequence[tuple[model.Bond, decimal.Decimal, decimal.Decimal]],
         max_age_ns: int,
     ) -> tuple[int, int, int]: ...
+    def preview_bond_limit(
+        self,
+        bond: model.Bond,
+        tick: model.QuoteTick,
+        side: model.OrderSide,
+        quantity: model.Quantity,
+        limit: model.Price,
+        fee_bound_rub_nanos: int,
+        max_age_ns: int,
+    ) -> tuple[model.Price, int, int, int, int, int, decimal.Decimal] | None: ...
     def published_bond_valuation_nanos(
         self,
         bond: model.Bond,

@@ -1895,8 +1895,7 @@ mod tests {
         assert_eq!(restored.book().sequence, replay.book().sequence);
     }
 
-    #[rstest::rstest]
-    fn everdeep_bond_matching_preview_uses_native_depth_without_consuming_it() {
+    fn bond_fixture() -> (Bond, TermsBook) {
         let currency = "RUB".parse().unwrap();
         let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
         let terms = TermsBook::new(vec![DatedTerms {
@@ -1932,6 +1931,75 @@ mod tests {
             &terms,
         )
         .unwrap();
+        (bond, terms)
+    }
+
+    #[rstest::rstest]
+    fn generic_matching_cannot_submit_or_restore_undated_bond_orders() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+        use nautilus_model::{
+            enums::{AccountType, OmsType, OrderType},
+            events::OrderEventAny,
+            identifiers::{AccountId, VenueOrderId},
+            instruments::InstrumentAny,
+            orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
+        };
+
+        use crate::{
+            matching_engine::{
+                OrderMatchingEngine, config::OrderMatchingEngineConfig, tests::process_cached_order,
+            },
+            models::{
+                fee::{FeeModelAny, MakerTakerFeeModel},
+                fill::FillModelHandle,
+            },
+        };
+
+        let (bond, _) = bond_fixture();
+        let id = bond.id();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut engine = OrderMatchingEngine::new(
+            InstrumentAny::Bond(bond),
+            1,
+            FillModelHandle::default(),
+            FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+            BookType::L1_MBP,
+            OmsType::Netting,
+            AccountType::Cash,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache,
+            OrderMatchingEngineConfig::default(),
+        );
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let saved = events.clone();
+        engine.set_event_handler(Rc::new(move |event| saved.borrow_mut().push(event)));
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .price(Price::from("99.00"))
+            .quantity(Quantity::from(1))
+            .submit(true)
+            .build();
+        let account = AccountId::from("MOEX-001");
+        process_cached_order(&mut engine, &mut order, account);
+        assert!(
+            matches!(events.borrow().as_slice(), [OrderEventAny::Rejected(event)] if event.reason.contains("dated settlement"))
+        );
+        assert!(!engine.order_exists(order.client_order_id()));
+        let accepted = TestOrderEventStubs::accepted(&order, account, VenueOrderId::from("V-BOND"));
+        order.apply(accepted).unwrap();
+        engine.restore_open_order(&order, account);
+        assert!(!engine.order_exists(order.client_order_id()));
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    #[rstest::rstest]
+    fn everdeep_bond_matching_preview_uses_native_depth_without_consuming_it() {
+        let (bond, terms) = bond_fixture();
+        let instrument = bond.id();
+        let currency = "RUB".parse().unwrap();
         let fee = ExactMoney {
             currency,
             amount_nanos: 1_000_000_000,

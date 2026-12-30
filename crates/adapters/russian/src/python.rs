@@ -27,7 +27,7 @@ use nautilus_model::{
     data::{Bar, BarType, InstrumentClose, InstrumentStatus, QuoteTick, TradeTick},
     enums::OrderSide,
     events::{AccountState, OrderInitialized, OrderSubmitted},
-    financial::{DatedTerms, TermsBook},
+    financial::{DatedTerms, ExactMoney, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
         TradeId, TraderId, Venue, VenueOrderId,
@@ -35,7 +35,7 @@ use nautilus_model::{
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
-    types::{AccountBalance, Currency, MarginBalance, Money, Price},
+    types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*, types::PyBytes};
@@ -4727,6 +4727,46 @@ impl PyTBankInstrumentProvider {
             value.accrued.amount_nanos,
             value.dirty().map_err(to_pyvalue_err)?.amount_nanos,
         ))
+    }
+
+    /// Preview a fully marketable RUB bond limit using a cached ISS publication.
+    /// Returns price, settlement timestamp in ns, clean, accrued, dirty and required
+    /// cash in nanorubles, then required settled securities. None means insufficient
+    /// displayed liquidity at the limit. No funds or securities are reserved.
+    #[expect(clippy::too_many_arguments, clippy::type_complexity)]
+    fn preview_bond_limit(
+        &self,
+        bond: &Bond,
+        tick: &QuoteTick,
+        side: OrderSide,
+        quantity: Quantity,
+        limit: Price,
+        fee_bound_rub_nanos: i128,
+        max_age_ns: u64,
+    ) -> PyResult<Option<(Price, u64, i128, i128, i128, i128, Decimal)>> {
+        let fee = ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos: fee_bound_rub_nanos,
+        };
+        let Some(row) = self
+            .universe
+            .preview_bond_limit(bond, tick, side, quantity, limit, fee, max_age_ns)
+            .map_err(to_pyvalue_err)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            row.price,
+            row.settlement_at.as_u64(),
+            row.consideration.clean.amount_nanos,
+            row.consideration.accrued.amount_nanos,
+            row.consideration
+                .dirty()
+                .map_err(to_pyvalue_err)?
+                .amount_nanos,
+            row.reservation.cash_required.amount_nanos,
+            row.reservation.title_required,
+        )))
     }
 
     /// Value a cached RUB-settled bond using the latest provider publication.

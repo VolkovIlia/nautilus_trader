@@ -252,6 +252,36 @@ on the same listing at an indistinguishable timestamp invalidates the
 snapshot. Each native fill and position uses the exact trade commission,
 including an explicitly reported zero.
 
+### Preview a bond limit from a live strategy
+
+Use the ISS-backed provider supplied to the data client. In a quote callback,
+pass the cached bond, a two-sided tick, the side, quantity in securities,
+clean percentage limit and an explicit upper bound on the fee.
+
+```python
+preview = provider.preview_bond_limit(
+    bond,
+    tick,
+    OrderSide.BUY,
+    quantity,
+    tick.ask_price,
+    fee_bound_rub_nanos=fee_bound,
+    max_age_ns=30_000_000_000,
+)
+if preview is not None:
+    price, settlement_ns, clean, accrued, dirty, cash_required, title_required = preview
+```
+
+The displayed price determines clean and dirty consideration. The submitted
+limit determines required cash and settled title. Monetary amounts use RUB
+nanounits. A buy requires dirty consideration at the limit plus the fee bound.
+A sell requires the fee bound and the full quantity in settled securities.
+A nonmarketable limit or insufficient displayed quantity returns `None`.
+Invalid terms, foreign principal, stale observations or a missing publication
+raise an error. The preview does not reserve funds, consume liquidity or send
+orders. Generic sandbox matching cannot restore open bonds without the original
+dated settlement route.
+
 ### Reconcile cash and executions together
 
 Use `TBankClient::spot_recovery_snapshot` when cash, executions and external

@@ -872,7 +872,7 @@ impl ExecutionClient for SandboxExecutionClient {
             }
         }
 
-        self.inner.borrow_mut().load_open_orders();
+        self.inner.borrow_mut().load_open_orders()?;
 
         self.register_message_handlers();
         self.register_expiry_sweep_timer();
@@ -1251,7 +1251,7 @@ impl PartialEq for DelayedCommand {
 impl Eq for DelayedCommand {}
 
 impl SandboxInner {
-    fn load_open_orders(&mut self) {
+    fn load_open_orders(&mut self) -> anyhow::Result<()> {
         let venue = self.config.venue;
         let account_id = self.account_id;
         let mut open_orders: Vec<(OrderAny, AccountId)> = {
@@ -1267,6 +1267,20 @@ impl SandboxInner {
                 })
                 .collect()
         };
+
+        // Check the entire account before installing any order. Restoring
+        // clean-price limits without the original cash and title reservations
+        // would detach them from their settlement ledger.
+        {
+            let cache = self.cache.borrow();
+            anyhow::ensure!(
+                open_orders.iter().all(|(order, _)| !matches!(
+                    cache.instrument(&order.instrument_id()),
+                    Some(InstrumentAny::Bond(_))
+                )),
+                "cannot restore sandbox bond orders without dated settlement"
+            );
+        }
 
         open_orders.sort_by(|(a, _), (b, _)| {
             a.ts_init()
@@ -1304,6 +1318,7 @@ impl SandboxInner {
         }
 
         self.restore_last_prices();
+        Ok(())
     }
 
     fn restore_last_prices(&mut self) {

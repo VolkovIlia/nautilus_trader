@@ -10,15 +10,16 @@ use anyhow::Context;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::InstrumentClose,
-    enums::InstrumentCloseType,
+    data::{InstrumentClose, QuoteTick, order::BookOrder},
+    enums::{BookType, InstrumentCloseType, OrderSide},
     financial::{
         BondConsideration, DatedTerms, ExactMoney, PublishedBondQuote, QuantityUnit,
         QuoteConvention, TermsBook,
     },
     identifiers::InstrumentId,
-    instruments::{Bond, Instrument, InstrumentAny},
-    types::Currency,
+    instruments::{Bond, Instrument, InstrumentAny, bond::BondOrderEconomics},
+    orderbook::OrderBook,
+    types::{Currency, Price, Quantity},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -984,6 +985,18 @@ fn settlement_time(settlement: Date, at: UnixNanos) -> anyhow::Result<UnixNanos>
     Ok(UnixNanos::from(u64::try_from(midnight.as_nanosecond())?))
 }
 
+/// A fully marketable L1 limit at the current ISS settlement date.
+/// No title, cash or displayed liquidity has been reserved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BondLimitPreview {
+    pub price: Price,
+    pub settlement_at: UnixNanos,
+    /// Consideration at the displayed price, before commission.
+    pub consideration: BondConsideration,
+    /// Cash and title required at the submitted limit including the fee bound.
+    pub reservation: BondOrderEconomics,
+}
+
 // Keep only the selected definition and its verified economics, never the full
 // board, broker credentials or a synthetic market price. Not part of snapshots.
 #[derive(Debug)]
@@ -1080,6 +1093,23 @@ impl BondPublication {
         at: UnixNanos,
         max_age_ns: u64,
     ) -> anyhow::Result<BondConsideration> {
+        let quote = self.published_quote(bond, clean_percent, at, max_age_ns)?;
+        let value = if bond.nominal_currency() == bond.currency() {
+            bond.consideration(&self.book, &quote, quantity, QuantityUnit::Native)?
+        } else {
+            fx_valuation(bond, &self.book, &quote, quantity)?
+        };
+        value.dirty()?;
+        Ok(value)
+    }
+
+    fn published_quote(
+        &self,
+        bond: &Bond,
+        clean_percent: Decimal,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<PublishedBondQuote> {
         anyhow::ensure!(
             &self.bond == bond
                 && max_age_ns > 0
@@ -1116,13 +1146,54 @@ impl BondPublication {
             clean_percent,
             accrued_per_bond: self.accrued,
         };
-        let value = if foreign {
-            fx_valuation(bond, &self.book, &quote, quantity)?
-        } else {
-            bond.consideration(&self.book, &quote, quantity, QuantityUnit::Native)?
+        Ok(quote)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn preview_limit(
+        &self,
+        bond: &Bond,
+        tick: &QuoteTick,
+        side: OrderSide,
+        quantity: Quantity,
+        limit: Price,
+        fee_bound: ExactMoney,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<BondLimitPreview>> {
+        bond.validate_quote(tick)?;
+        bond.validate_observation_size(quantity)?;
+        bond.validate_observation_price(limit)?;
+        anyhow::ensure!(
+            bond.nominal_currency() == Currency::RUB()
+                && bond.currency() == Currency::RUB()
+                && tick.ts_init <= at
+                && day(tick.ts_event)? == day(at)?
+                && at.as_u64() - tick.ts_event.as_u64() <= max_age_ns.min(120_000_000_000),
+            "expected a current RUB bond quote"
+        );
+        let mut quote = self.published_quote(bond, limit.as_decimal(), at, max_age_ns)?;
+        let units = quantity.as_decimal();
+        let reservation = bond.order_economics(&self.book, &quote, side, units, fee_bound)?;
+        let mut book = OrderBook::new(bond.id(), BookType::L1_MBP);
+        book.update_quote_tick(tick)?;
+        let fills = book.simulate_fills(&BookOrder::new(side, limit, quantity, 1));
+        let [(price, size)] = fills.as_slice() else {
+            return Ok(None);
         };
-        value.dirty()?;
-        Ok(value)
+
+        if *size != quantity {
+            return Ok(None);
+        }
+        quote.clean_percent = price.as_decimal();
+        let consideration = bond.consideration(&self.book, &quote, units, QuantityUnit::Native)?;
+        consideration.dirty()?;
+        Ok(Some(BondLimitPreview {
+            price: *price,
+            settlement_at: quote.settlement_at,
+            consideration,
+            reservation,
+        }))
     }
 }
 
@@ -1174,6 +1245,43 @@ impl TBankInstrumentUniverse {
         BondPublication::basket_valuation(
             &publications,
             positions,
+            get_atomic_clock_realtime().get_time_ns(),
+            max_age_ns,
+        )
+    }
+
+    /// Preview a limit against a live two-sided quote for a RUB principal bond.
+    /// Uses the latest ISS-backed provider load and quantities in securities.
+    /// Returns `None` if the displayed level cannot fill the whole limit.
+    ///
+    /// # Errors
+    /// Returns an error if observations are stale or inconsistent, if the limit,
+    /// quantity or fee is invalid, or if settlement terms are unavailable.
+    #[expect(clippy::too_many_arguments)]
+    pub fn preview_bond_limit(
+        &self,
+        bond: &Bond,
+        tick: &QuoteTick,
+        side: OrderSide,
+        quantity: Quantity,
+        limit: Price,
+        fee_bound: ExactMoney,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<BondLimitPreview>> {
+        let publications = self
+            .bond_publications
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bond publication lock poisoned"))?;
+        let publication = publications
+            .get(&bond.id())
+            .context("missing live RUB bond publication")?;
+        publication.preview_limit(
+            bond,
+            tick,
+            side,
+            quantity,
+            limit,
+            fee_bound,
             get_atomic_clock_realtime().get_time_ns(),
             max_age_ns,
         )
@@ -2277,6 +2385,68 @@ mod tests {
             Arc::new(()),
         )
         .unwrap();
+        let tick = QuoteTick::new(
+            id,
+            Price::from("98.00"),
+            Price::from("99.00"),
+            Quantity::from(20),
+            Quantity::from(10),
+            at,
+            at,
+        );
+        let preview = |tick: &QuoteTick, side, size: i64, limit, fee, now| {
+            publication.preview_limit(
+                &bond,
+                tick,
+                side,
+                Quantity::from(size),
+                Price::from(limit),
+                ExactMoney {
+                    currency: Currency::RUB(),
+                    amount_nanos: fee,
+                },
+                now,
+                10,
+            )
+        };
+        let buy = preview(&tick, OrderSide::Buy, 10, "100.00", 5, at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(buy.settlement_at, quote.settlement_at);
+        assert_eq!(buy.price, tick.ask_price);
+        assert_eq!(buy.consideration, amount);
+        assert_eq!(
+            buy.reservation.cash_required.amount_nanos,
+            10_002_500_000_005
+        );
+        let sell = preview(&tick, OrderSide::Sell, 20, "97.00", 5, at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sell.price, tick.bid_price);
+        assert_eq!(sell.reservation.title_required, Decimal::from(20));
+        assert_eq!(sell.reservation.cash_required.amount_nanos, 5);
+        assert_eq!(
+            sell.consideration.dirty().unwrap().amount_nanos,
+            19_605_000_000_000
+        );
+        assert!(
+            preview(&tick, OrderSide::Buy, 20, "100.00", 5, at)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            preview(&tick, OrderSide::Sell, 10, "99.00", 5, at)
+                .unwrap()
+                .is_none()
+        );
+        assert!(preview(&tick, OrderSide::Buy, 1, "99.00", 5, at).is_err());
+        assert!(preview(&tick, OrderSide::Buy, 10, "99.00", -1, at).is_err());
+        let mut stale = tick;
+        stale.ts_event = (at.as_u64() - 11).into();
+        assert!(preview(&stale, OrderSide::Buy, 10, "99.00", 5, at).is_err());
+        stale.ts_event = at;
+        stale.ts_init = (at.as_u64() + 1).into();
+        assert!(preview(&stale, OrderSide::Buy, 10, "99.00", 5, at).is_err());
         let value = |now: u64, budget| {
             publication.valuation(&bond, price, Decimal::TEN, now.into(), budget)
         };

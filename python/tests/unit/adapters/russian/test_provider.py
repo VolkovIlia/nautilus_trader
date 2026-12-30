@@ -17535,6 +17535,27 @@ def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -
     bond, quote = provider.bond_mark(item, json.dumps(snapshot), Decimal(99), board=checked)
     with pytest.raises(ValueError, match="missing live RUB bond publication"):
         provider.published_bond_valuation_nanos(bond, Decimal(99), Decimal(10), 1_000_000_000)
+
+    tick = QuoteTick(
+        item,
+        Price.from_str("98.00"),
+        Price.from_str("99.00"),
+        Quantity.from_str("10"),
+        Quantity.from_str("10"),
+        102,
+        102,
+    )
+
+    with pytest.raises(ValueError, match="missing live RUB bond publication"):
+        provider.preview_bond_limit(
+            bond,
+            tick,
+            OrderSide.BUY,
+            Quantity.from_str("10"),
+            tick.ask_price,
+            fee_bound_rub_nanos=100,
+            max_age_ns=1_000_000_000,
+        )
     with pytest.raises(ValueError, match="empty bond basket"):
         provider.published_bond_basket_valuation_nanos([], max_age_ns=1_000_000_000)
     with pytest.raises(ValueError, match="missing live RUB bond publication"):
