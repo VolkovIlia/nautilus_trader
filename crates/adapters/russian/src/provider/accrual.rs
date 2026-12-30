@@ -874,7 +874,7 @@ impl IssBondBoard {
         self.amortization_terms(listing.id).is_some() || needs_zero_calendar(listing, source)
     }
 
-    pub(super) fn indexed_cash_nominal(
+    pub(super) fn settlement_cash_nominal(
         &self,
         item: &VerifiedInstrument,
         at: UnixNanos,
@@ -887,20 +887,45 @@ impl IssBondBoard {
         let rub = Currency::RUB();
         let face = live_instruments::money(&source["nominal"], rub)?;
         anyhow::ensure!(
-            listing.indexed == Some(true)
-                && listing.nominal_currency == rub
+            listing.nominal_currency == rub
                 && listing.currency == rub
                 && listing.lot == 1
                 && item.manifest.mapping.lot_size == 1
-                && source["indexedNominalFlag"] == true
-                && source["amortizationFlag"] == false
                 && source["floatingCouponFlag"].is_boolean()
                 && listing.settlement < broker_date(&source["maturityDate"])?
                 && face > Decimal::ZERO
-                && listing.settlement_nominal == Some(face)
                 && listing.accrued == item.bond_accrued()?,
-            "unverified indexed bond settlement terms"
+            "unverified bond settlement terms"
         );
+
+        if let Some((initial, maturity, _)) = self.amortization_identity(id) {
+            let scheduled = self
+                .amortization_terms(id)
+                .and_then(|terms| terms.last())
+                .context("missing amortization terms")?;
+            anyhow::ensure!(
+                listing.indexed != Some(true)
+                    && source["indexedNominalFlag"] == false
+                    && source["amortizationFlag"].is_boolean()
+                    && live_instruments::money(&source["initialNominal"], rub)? == initial
+                    && listing.settlement < maturity
+                    && scheduled.money.quotation
+                        == (QuoteConvention::CleanPercent {
+                            nominal: face,
+                            nominal_currency: rub,
+                            nominal_fx: None,
+                        }),
+                "unverified amortizing bond settlement terms"
+            );
+        } else {
+            anyhow::ensure!(
+                listing.indexed == Some(true)
+                    && source["indexedNominalFlag"] == true
+                    && source["amortizationFlag"] == false
+                    && listing.settlement_nominal == Some(face),
+                "unverified indexed bond settlement terms"
+            );
+        }
         Ok(face)
     }
 

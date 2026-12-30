@@ -30,7 +30,7 @@ use crate::{
 
 struct CashPriceTerms<'a> {
     terms: &'a DatedTerms,
-    indexed_board: Option<&'a IssBondBoard>,
+    settlement_board: Option<&'a IssBondBoard>,
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +102,7 @@ impl TBankClient {
 
     /// Estimate a whole-lot share, fund or bond limit without submitting an order.
     /// Prices are RUB per unit for equities and clean percentages for bonds.
+    /// For amortizing RUB issues, use a provider discovered from the ISS bond board.
     /// No session availability, ownership, cash coverage or order permission is inferred.
     ///
     /// # Errors
@@ -122,8 +123,18 @@ impl TBankClient {
             let item = self.verify_instrument(manifest, &book).await?;
             provider.check_listing(&item)?;
             let observed_at = item.observed_at;
-            let indexed_board = provider.indexed_price_board(&boards, &item)?;
-            if indexed_board.is_some() {
+            // Only a standalone estimate can use today's repayment schedule.
+            // Account replay still requires historical execution evidence.
+            let settlement_board = match provider.iss_rub_bonds.get(&request.instrument_id) {
+                Some(RubPrincipal::Amortization { .. }) => Some(
+                    boards
+                        .get(ticker_and_board(&request.instrument_id)?.1)
+                        .context("missing amortization board")?,
+                ),
+                _ => provider.indexed_price_board(&boards, &item)?,
+            };
+
+            if settlement_board.is_some() {
                 provider
                     .check_publication_accrual(self, &boards, &item, &book)
                     .await?;
@@ -138,7 +149,7 @@ impl TBankClient {
                     &item,
                     CashPriceTerms {
                         terms,
-                        indexed_board,
+                        settlement_board,
                     },
                     max_age_ns,
                 )
@@ -168,7 +179,7 @@ impl TBankClient {
                     && current.observed_at <= last.window.started_at
                     && book.resolve(request.instrument_id, end, end)?.id == terms.id
                     && (!bond
-                        || Some(bond_nominal(&current, terms, end, indexed_board)?)
+                        || Some(bond_nominal(&current, terms, end, settlement_board)?)
                             == order.production_bond_nominal()),
                 "account or terms changed during cash estimate"
             );
@@ -411,8 +422,8 @@ impl TBankClient {
                     .iter()
                     .find(|row| row.manifest.mapping.instrument == request.instrument_id)
                     .context("cash preview instrument missing")?;
-                let indexed_board = provider.indexed_price_board(&boards, item)?;
-                if indexed_board.is_some() {
+                let settlement_board = provider.indexed_price_board(&boards, item)?;
+                if settlement_board.is_some() {
                     provider
                         .check_publication_accrual(self, &boards, item, &book)
                         .await?;
@@ -427,7 +438,7 @@ impl TBankClient {
                         item,
                         CashPriceTerms {
                             terms,
-                            indexed_board,
+                            settlement_board,
                         },
                         max_age_ns,
                     )
@@ -588,7 +599,7 @@ impl TBankClient {
                 item,
                 terms,
                 at,
-                pricing.indexed_board,
+                pricing.settlement_board,
             )?)?;
         }
         crate::production_risk::check_cash_order_value(
@@ -601,12 +612,14 @@ impl TBankClient {
         } else {
             self.cash_price_response(&order).await?
         };
-        let quote =
-            if pricing.indexed_board.is_some() && self.environment() == Environment::Production {
-                verify_indexed_cash_price(&order, response)?
-            } else {
-                verify_cash_price(&order, response, self.environment())?
-            };
+        let quote = if self.environment() == Environment::Production
+            && pricing.settlement_board.is_some()
+            && item.source["instrument"]["indexedNominalFlag"] == true
+        {
+            verify_indexed_cash_price(&order, response)?
+        } else {
+            verify_cash_price(&order, response, self.environment())?
+        };
         Ok((quote, order))
     }
 }
@@ -632,10 +645,10 @@ fn bond_nominal(
     item: &VerifiedInstrument,
     terms: &DatedTerms,
     at: UnixNanos,
-    indexed_board: Option<&IssBondBoard>,
+    settlement_board: Option<&IssBondBoard>,
 ) -> anyhow::Result<Decimal> {
-    let face = if let Some(board) = indexed_board {
-        board.indexed_cash_nominal(item, at)?
+    let face = if let Some(board) = settlement_board {
+        board.settlement_cash_nominal(item, at)?
     } else {
         anyhow::ensure!(
             item.source["instrument"]["indexedNominalFlag"] == false,
@@ -766,6 +779,70 @@ mod tests {
                 check_cash_order_value(&order, Some(&item), lower.cash_preview_value_limit)
                     .is_err()
             );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case("1970-01-02", 825)]
+    #[case("1970-01-03", 1000)]
+    fn amortizing_price_requires_remaining_principal_on_settlement(
+        #[case] first_payment: &str,
+        #[case] remaining: i64,
+    ) {
+        let data = json!({"securities":{
+            "columns":["SECID","BOARDID","ISIN","SECTYPE","LOTSIZE","MINSTEP","STATUS",
+                "FACEVALUE","FACEUNIT","ACCRUEDINT","SETTLEDATE","CURRENCYID"],
+            "data":[["SU46012RMFS9","TQOB","RU0002868001","3",1,0.001,"A",1000,"SUR",
+                2,"1970-01-02","SUR"]]
+        }});
+        let schedule = json!({"amortizations":{
+            "columns":["isin","name","issuevalue","amortdate","facevalue","initialfacevalue",
+                "faceunit","valueprc","value","value_rub","data_source","secid","primary_boardid"],
+            "data":[
+                ["RU0002868001","issue",10000,first_payment,1000,1000,"RUB",17.5,175,175,
+                    "amortization","SU46012RMFS9","TQOB"],
+                ["RU0002868001","issue",10000,"1970-02-04",1000,1000,"RUB",82.5,825,825,
+                    "amortization","SU46012RMFS9","TQOB"]
+            ]
+        }});
+        let board =
+            IssBondBoard::from_response(&serde_json::to_vec(&data).unwrap(), 9.into(), "TQOB")
+                .unwrap();
+        let id = board.listings()[0].id;
+        let scheduled = board
+            .clone()
+            .with_amortization(id, &serde_json::to_vec(&schedule).unwrap(), 10.into())
+            .unwrap();
+        let (mut issue, mut terms) = crate::orders::tests::bond_fixture();
+        terms.instrument = id;
+        issue.manifest.mapping.instrument = id;
+        let row = &mut issue.source["instrument"];
+        row["placementDate"] = json!("1970-01-01T00:00:00Z");
+        row["maturityDate"] = json!("1970-02-04T00:00:00Z");
+        row["indexedNominalFlag"] = json!(false);
+        row["amortizationFlag"] = json!(true);
+        row["nominal"]["units"] = json!(remaining.to_string());
+        terms.money.quotation = QuoteConvention::CleanPercent {
+            nominal: Decimal::from(remaining),
+            nominal_currency: Currency::RUB(),
+            nominal_fx: None,
+        };
+        let check = |item: &VerifiedInstrument, board, at: u64| {
+            bond_nominal(item, &terms, at.into(), board)
+        };
+        assert_eq!(
+            check(&issue, Some(&scheduled), 11).unwrap(),
+            Decimal::from(remaining)
+        );
+        assert!(check(&issue, Some(&scheduled), 9).is_err());
+        assert!(check(&issue, Some(&board), 11).is_err());
+        assert!(check(&issue, None, 11).is_err());
+        assert!(issue.production_bond_order_nominal().is_err());
+        assert!(issue.production_bond_history_nominal().is_err());
+        for field in ["initialNominal", "nominal", "aciValue"] {
+            let mut changed = issue.clone();
+            changed.source["instrument"][field]["nano"] = json!(1);
+            assert!(check(&changed, Some(&scheduled), 11).is_err());
         }
     }
 
