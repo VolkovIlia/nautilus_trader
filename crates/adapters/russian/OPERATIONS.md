@@ -322,6 +322,14 @@ A mixed checkpoint retains a held trigger or a partially filled limit
 and its outstanding reservation. Restore the same strategy and avoid
 resubmitting orders already present at the checkpoint.
 
+To use DAY for the released limit in mixed replay, supply a
+`day_session` for the bond in `historical.actions` and omit the explicit
+expiry. Use the same strategy and client ID as the mixed route. The
+session applies when the trigger releases. A release outside a published
+session is denied. Any unfilled quantity expires at the exclusive session
+close before matching depth at that timestamp. The standalone calculated
+route still requires GTD.
+
 For broker orders, use the guarded route below.
 
 ### Hold a stop-limit on a reported bond

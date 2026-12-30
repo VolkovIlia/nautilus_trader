@@ -11395,6 +11395,32 @@ fn test_cache_client_accounts_survive_index_rebuild_and_reset(
 }
 
 #[rstest]
+fn test_calculated_bond_day_requires_scheduled_owner(mut cache: Cache) {
+    let id = InstrumentId::from("SU26238RMFS4-TQOB.MOEX");
+    let other = InstrumentId::from("SU26240RMFS0-TQOB.MOEX");
+    let strategy = StrategyId::from("BONDS-001");
+    let client = ClientId::from("MOEX");
+    cache.bind_calculated_bond_route(other, strategy, Some(client));
+    cache.bind_scheduled_bond_route(id, strategy, Some(client));
+
+    let supports =
+        |id, strategy, client, tif| cache.supports_calculated_bond_tif(id, strategy, client, tif);
+    assert!(supports(id, strategy, Some(client), TimeInForce::Day));
+    assert!(supports(id, strategy, Some(client), TimeInForce::Gtd));
+    assert!(supports(other, strategy, Some(client), TimeInForce::Gtd));
+    assert!(!supports(other, strategy, Some(client), TimeInForce::Day));
+    assert!(!supports(id, strategy, None, TimeInForce::Day));
+    assert!(!supports(
+        id,
+        StrategyId::from("BONDS-002"),
+        Some(client),
+        TimeInForce::Day
+    ));
+    assert!(!supports(id, strategy, Some(client), TimeInForce::Ioc));
+    assert!(!cache.has_guarded_bond_route(client, id));
+}
+
+#[rstest]
 fn test_cache_client_routes_survive_index_rebuild_and_reset(mut cache: Cache) {
     let alpha_id = ClientId::from("ALPHA");
     let bravo_id = ClientId::from("BRAVO");

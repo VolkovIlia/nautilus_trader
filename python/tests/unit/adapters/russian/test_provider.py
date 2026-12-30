@@ -8179,10 +8179,34 @@ def _mixed_bond_stop_portfolio(funded: bool):
     return bond, equity, json.dumps(replay)
 
 
+def _bond_day_sessions(wire: str, bond: Bond, close: int = 106) -> str:
+    replay = json.loads(wire)
+    actions = replay["historical"]["actions"]
+
+    for start, end in [(102, close), (110, 114)]:
+        session = {
+            "instrument": str(bond.id),
+            "opens_at": start,
+            "closes_at": end,
+            "available_at": 101,
+            "source_sha256": "e" * 64,
+        }
+
+        index = next(
+            i
+            for i, action in enumerate(actions)
+            if action.get("market_delta", {}).get("ts_init", 0) > start
+        )
+        actions.insert(index, {"day_session": session})
+    return json.dumps(replay)
+
+
 class _MixedStop(Strategy):
     bond_id: InstrumentId
     equity_id: InstrumentId
     observed: list
+    bond_tif = TimeInForce.GTD
+    execution_client: ClientId | None = None
 
     def on_start(self) -> None:
         if self.clock.timestamp_ns() < 102:
@@ -8203,9 +8227,10 @@ class _MixedStop(Strategy):
                     trigger_type=TriggerType.BID_ASK,
                     emulation_trigger=TriggerType.BID_ASK,
                     reduce_only=True,
-                    time_in_force=TimeInForce.GTD,
-                    expire_time=114,
+                    time_in_force=self.bond_tif,
+                    expire_time=114 if self.bond_tif == TimeInForce.GTD else None,
                 ),
+                client_id=self.execution_client,
             )
             return
         self.submit_order(
@@ -8217,6 +8242,7 @@ class _MixedStop(Strategy):
                 time_in_force=TimeInForce.GTD,
                 expire_time=107,
             ),
+            client_id=self.execution_client,
         )
         self.submit_order(
             self.order_factory.stop_limit(
@@ -8227,9 +8253,10 @@ class _MixedStop(Strategy):
                 trigger_price=Price.from_str("65.00"),
                 trigger_type=TriggerType.BID_ASK,
                 emulation_trigger=TriggerType.BID_ASK,
-                time_in_force=TimeInForce.GTD,
-                expire_time=106,
+                time_in_force=self.bond_tif,
+                expire_time=106 if self.bond_tif == TimeInForce.GTD else None,
             ),
+            client_id=self.execution_client,
         )
 
     def on_order_released(self, event) -> None:
@@ -8329,8 +8356,54 @@ def test_managed_bond_stop_expiry_survives_mixed_restart(release: bool) -> None:
     assert restored.observed == original.observed[-2:]
 
 
+@pytest.mark.parametrize("close", [103, 104])
+def test_mixed_bond_day_stop_cannot_trade_at_session_close(close: int) -> None:
+    """
+    Reject release at close or expire the accepted limit before a crossing depth update.
+    """
+    bond, equity, wire = _mixed_bond_stop_portfolio(True)
+    strategy = _MixedStop(StrategyConfig(strategy_id=StrategyId("BONDS-001")))
+    strategy.bond_id = bond.id
+    strategy.equity_id = equity.id
+    strategy.bond_tif = TimeInForce.DAY
+    strategy.observed = []
+
+    quote = QuoteTick(
+        bond.id,
+        Price.from_str("64.95"),
+        Price.from_str("65.00"),
+        Quantity.from_int(20),
+        Quantity.from_int(20),
+        103,
+        103,
+    )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(_bond_day_sessions(wire, bond, close), [bond, equity])
+        engine.add_strategy(strategy)
+        engine.add_data([quote])
+        engine.run(start=100, end=120)
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+    finally:
+        engine.dispose()
+
+    assert report["complete"]
+    assert int(report["performance"]["pnl_nanos"]) == 0
+    assert strategy.observed[:2] == [("accepted", 102, equity.id), ("released", 103)]
+    assert strategy.observed[-1] == ("expired", 107, equity.id)
+    if close == 103:
+        assert len(strategy.observed) == 4
+        assert strategy.observed[2][:2] == ("denied", 103)
+        assert "no published DAY session" in strategy.observed[2][2]
+    else:
+        assert strategy.observed[2:-1] == [("accepted", 103, bond.id), ("expired", 104, bond.id)]
+
+
+@pytest.mark.parametrize("bond_tif", [TimeInForce.GTD, TimeInForce.DAY])
 @pytest.mark.parametrize(("funded", "at"), [(False, 102), (True, 102), (True, 104), (True, 110)])
 def test_mixed_bond_stop_shares_collateral_with_working_stock_order(
+    bond_tif: TimeInForce,
     funded: bool,
     at: int,
     tmp_path: Path,
@@ -8339,12 +8412,21 @@ def test_mixed_bond_stop_shares_collateral_with_working_stock_order(
     Recover bond stops sharing cash with a working stock order.
     """
     bond, equity, wire = _mixed_bond_stop_portfolio(funded)
+    client = None
+
+    if bond_tif == TimeInForce.DAY:
+        client = ClientId("MOEX")
+        replay = json.loads(_bond_day_sessions(wire, bond))
+        replay["client_id"] = str(client)
+        wire = json.dumps(replay)
 
     def strategy(observed: list) -> _MixedStop:
         probe = _MixedStop(StrategyConfig(strategy_id=StrategyId("BONDS-001")))
         probe.bond_id = bond.id
         probe.equity_id = equity.id
         probe.observed = observed
+        probe.bond_tif = bond_tif
+        probe.execution_client = client
         return probe
 
     events = []

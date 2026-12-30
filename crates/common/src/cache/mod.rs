@@ -96,7 +96,7 @@ use nautilus_model::{
     },
     enums::{
         AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType,
-        MarketStatusAction, OmsType, OrderSide, OrderStatus, PositionSide, PriceType,
+        MarketStatusAction, OmsType, OrderSide, OrderStatus, PositionSide, PriceType, TimeInForce,
     },
     events::{AccountState, OrderEventAny, OrderFilled, OrderSubmitted, PositionAdjusted},
     financial::{
@@ -341,7 +341,7 @@ pub struct Cache {
     client_accounts: AHashMap<ClientId, AccountId>,
     reported_bond_accounts: AHashMap<ClientId, AccountId>,
     reported_bond_routes: AHashSet<(ClientId, InstrumentId)>,
-    calculated_bond_routes: AHashSet<(InstrumentId, StrategyId, Option<ClientId>)>,
+    calculated_bond_routes: AHashSet<(InstrumentId, StrategyId, Option<ClientId>, TimeInForce)>,
     sandbox_bond_accounts: AHashMap<AccountId, SandboxBondBinding>,
     netting_reduction_clients: AHashSet<ClientId>,
     client_stream_checks: AHashMap<ClientId, ExecutionStreamCheck>,
@@ -675,7 +675,20 @@ impl Cache {
         client: Option<ClientId>,
     ) {
         self.calculated_bond_routes
-            .insert((instrument, strategy, client));
+            .insert((instrument, strategy, client, TimeInForce::Gtd));
+    }
+
+    /// Register DAY support on a mixed replay route with an expiry schedule.
+    /// The mixed ledger checks the actual session at release.
+    pub fn bind_scheduled_bond_route(
+        &mut self,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        client: Option<ClientId>,
+    ) {
+        self.bind_calculated_bond_route(instrument, strategy, client);
+        self.calculated_bond_routes
+            .insert((instrument, strategy, client, TimeInForce::Day));
     }
 
     /// Check the exact strategy and client registered for a simulated bond stop.
@@ -686,8 +699,20 @@ impl Cache {
         strategy: StrategyId,
         client: Option<ClientId>,
     ) -> bool {
+        self.supports_calculated_bond_tif(instrument, strategy, client, TimeInForce::Gtd)
+    }
+
+    /// Check the simulation route owner and the released limit's time in force.
+    #[must_use]
+    pub fn supports_calculated_bond_tif(
+        &self,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        client: Option<ClientId>,
+        tif: TimeInForce,
+    ) -> bool {
         self.calculated_bond_routes
-            .contains(&(instrument, strategy, client))
+            .contains(&(instrument, strategy, client, tif))
     }
 
     /// Check that a reported bond stop has a pricing route and a live release guard.

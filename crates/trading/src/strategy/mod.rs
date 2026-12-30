@@ -3517,6 +3517,16 @@ where
                             client_id,
                         )
                 }
+                TimeInForce::Day
+                    if core.cache_ref().supports_calculated_bond_tif(
+                        order.instrument_id(),
+                        strategy_id,
+                        client_id,
+                        TimeInForce::Day,
+                    ) =>
+                {
+                    order.expire_time().is_none()
+                }
                 TimeInForce::Day | TimeInForce::Ioc => {
                     let client =
                         client_id.context("bond stop requires an explicit execution client")?;

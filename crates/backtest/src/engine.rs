@@ -2002,11 +2002,14 @@ impl BacktestEngine {
                 .register_mixed_cancel_route(id, Rc::new(move |cmd| cancel.cancel(cmd)))?;
 
             if is_bond {
-                self.kernel.cache.borrow_mut().bind_calculated_bond_route(
-                    id,
-                    runtime.lane.strategy_id,
-                    runtime.lane.client_id,
-                );
+                let mut cache = self.kernel.cache.borrow_mut();
+                let strategy = runtime.lane.strategy_id;
+                let client = runtime.lane.client_id;
+                if runtime.module.has_day_sessions(id) {
+                    cache.bind_scheduled_bond_route(id, strategy, client);
+                } else {
+                    cache.bind_calculated_bond_route(id, strategy, client);
+                }
             }
             self.add_market_data_client_if_not_exists(id.venue);
         }

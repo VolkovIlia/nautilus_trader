@@ -4069,6 +4069,10 @@ impl DatedMixedModule {
             .unwrap_or_else(|| Money::zero(currency))
     }
 
+    pub(crate) fn has_day_sessions(&self, id: InstrumentId) -> bool {
+        self.day_sessions.contains_key(&id)
+    }
+
     pub(crate) const fn account_id(&self) -> AccountId {
         self.account
     }

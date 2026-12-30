@@ -264,10 +264,11 @@ impl BondCommandLane {
                 && release.causation_id == Some(command.command_id)
                 && limit == &command.order_init
                 && limit.trigger_instrument_id == Some(command.instrument_id)
-                && cache.has_calculated_bond_route(
+                && cache.supports_calculated_bond_tif(
                     command.instrument_id,
                     command.strategy_id,
-                    command.client_id
+                    command.client_id,
+                    limit.time_in_force,
                 )
                 && cache.can_release_order(command.client_id, &order),
             "bond stop release differs from cached submission"
