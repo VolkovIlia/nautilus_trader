@@ -585,6 +585,13 @@ impl Portfolio {
         max_age_ns: u64,
     ) -> anyhow::Result<crate::bond::BondAccountSnapshot> {
         let cache = self.cache.borrow();
+        if projection.scope().environment == "sandbox" {
+            let (_, venue) = cache.sandbox_bond_owner(account_id, projection)?;
+            anyhow::ensure!(
+                marks.iter().all(|mark| mark.bond.id().venue == venue),
+                "sandbox bond mark outside registered venue"
+            );
+        }
         let account = cache.try_account(&account_id)?;
         anyhow::ensure!(
             account.is_cash_account()

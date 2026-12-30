@@ -50,6 +50,7 @@ use nautilus_execution::{
     client::core::ExecutionClientCore,
     matching_engine::{
         OrderMatchingEngine,
+        bond::BondFillPreview,
         inflight::InflightOrders,
         orders::{MatchingOrders, OtoCommand},
     },
@@ -61,14 +62,18 @@ use nautilus_model::{
         Bar, InstrumentClose, InstrumentStatus, OrderBookDeltas, OrderBookDepth, QuoteTick,
         TradeTick,
     },
-    enums::{OmsType, PriceType, TriggerType},
+    enums::{AccountType, BookType, OmsType, PriceType, TriggerType},
     events::{OrderCancelDenied, OrderEventAny, OrderModifyDenied, OrderRejected, PositionEvent},
+    financial::{
+        FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, TermsBook,
+    },
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, MarginBalance, Money, Price},
+    types::{AccountBalance, Currency, MarginBalance, Money, Price},
 };
+use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use crate::config::SandboxExecutionClientConfig;
@@ -500,6 +505,152 @@ impl SandboxExecutionClient {
         }
 
         self.cache.borrow_mut().update_account(&account)
+    }
+
+    /// Reserve this connected simulated wallet for dated bond commands.
+    /// The binding disables generic submissions on the same wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the session, account configuration or ledger is incompatible.
+    pub fn bind_bond_account(
+        &self,
+        projection: &Rc<RefCell<FinancialProjection>>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.is_connected()
+                && self.core.borrow().is_started()
+                && self.config.account_type == AccountType::Cash
+                && self.config.base_currency == Some(Currency::RUB())
+                && !self.config.frozen_account
+                && self.config.support_gtd_orders
+                && self.config.book_type == BookType::L1_MBP
+                && self.config.latency_model.is_none()
+                && self.config.venue == self.venue()
+                && self.config.account_id == self.account_id(),
+            "dated sandbox bonds require a connected RUB cash session with L1 quotes"
+        );
+        self.cache.borrow_mut().bind_sandbox_bond_account(
+            self.account_id(),
+            self.client_id(),
+            self.venue(),
+            projection,
+        )
+    }
+
+    /// Apply one reserved execution against the client's observed quote.
+    /// The caller owns the dated ledger and publishes the committed observations.
+    ///
+    /// # Errors
+    /// Returns an error if the account, reservation, market data or financial evidence is invalid.
+    pub fn execute_bond_limit(
+        &self,
+        projection: &mut FinancialProjection,
+        book: &TermsBook,
+        event: FinancialEvent,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<(BondFillPreview, FinancialReceipt)>> {
+        let instrument = match &event.action {
+            FinancialAction::ExecuteReservedBondOrder { quote, .. }
+            | FinancialAction::PartiallyExecuteReservedBondOrder { quote, .. } => quote.instrument,
+            _ => anyhow::bail!("expected reserved sandbox bond execution"),
+        };
+        let now = self.clock.borrow().timestamp_ns();
+        anyhow::ensure!(
+            self.is_connected()
+                && self.core.borrow().is_started()
+                && instrument.venue == self.venue()
+                && projection.next_bond_deadline().is_none_or(|at| now < at)
+                && self
+                    .cache
+                    .borrow()
+                    .sandbox_bond_owner(self.account_id(), projection)?
+                    == (self.client_id(), self.venue()),
+            "sandbox bond session or settlement clock mismatch"
+        );
+        self.inner
+            .borrow_mut()
+            .matching_engines
+            .get_mut(&instrument)
+            .ok_or_else(|| anyhow::anyhow!("missing observed sandbox bond market"))?
+            .execute_sandbox_bond_limit(projection, book, event, max_age_ns)
+    }
+
+    /// Process the earliest due expiration or settlement for the bound wallet.
+    /// A cash change commits only after the native account handler acknowledges
+    /// the exact balance. A failed acknowledgement requires reconciliation.
+    ///
+    /// # Errors
+    /// Returns an error if the session changed, the deadline is premature,
+    /// cash cannot be represented exactly or the account handler diverges.
+    pub fn advance_bond_deadline(
+        &self,
+        projection: &mut FinancialProjection,
+        book: &TermsBook,
+    ) -> anyhow::Result<Vec<FinancialReceipt>> {
+        let account = self.account_id();
+        let owner = (self.client_id(), self.venue());
+        let Some(at) = projection.next_bond_deadline() else {
+            anyhow::bail!("no pending sandbox bond deadline");
+        };
+        anyhow::ensure!(
+            self.is_connected()
+                && self.core.borrow().is_started()
+                && at <= self.clock.borrow().timestamp_ns()
+                && self
+                    .cache
+                    .borrow()
+                    .sandbox_bond_owner(account, projection)?
+                    == owner,
+            "sandbox bond session or deadline mismatch"
+        );
+        let mut staged = projection.clone();
+        let receipts = staged.advance_bond_deadline(book, at)?;
+        let currency = Currency::RUB();
+
+        for effect in receipts
+            .iter()
+            .flat_map(|receipt| &receipt.calculated_effects)
+        {
+            anyhow::ensure!(
+                effect.currency == currency,
+                "unexpected sandbox bond currency"
+            );
+            Money::from_decimal_exact(
+                Decimal::try_from_i128_with_scale(effect.amount_nanos, 9)?,
+                currency,
+            )?;
+        }
+        let Some(amount) = staged.balance(currency) else {
+            anyhow::bail!("missing sandbox bond settlement balance");
+        };
+        anyhow::ensure!(amount >= 0, "negative sandbox bond settlement balance");
+
+        if projection.balance(currency) != Some(amount) {
+            let total =
+                Money::from_decimal_exact(Decimal::try_from_i128_with_scale(amount, 9)?, currency)?;
+            let balances = vec![AccountBalance::new(total, Money::zero(currency), total)];
+            let id = self.send_account_state(balances, Vec::new(), false, at, None);
+            let cache = self.cache.borrow();
+            anyhow::ensure!(
+                cache
+                    .account_ref(&account)
+                    .and_then(|wallet| wallet.last_event())
+                    .is_some_and(|event| event.event_id == id),
+                "sandbox bond account update not acknowledged"
+            );
+        }
+        std::mem::swap(projection, &mut staged);
+        if self
+            .cache
+            .borrow()
+            .sandbox_bond_owner(account, projection)
+            .ok()
+            != Some(owner)
+        {
+            std::mem::swap(projection, &mut staged);
+            anyhow::bail!("sandbox bond wallet changed during settlement");
+        }
+        Ok(receipts)
     }
 
     /// Processes a quote tick through the matching engine.
@@ -959,6 +1110,13 @@ impl ExecutionClient for SandboxExecutionClient {
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self
+                .cache
+                .borrow()
+                .is_sandbox_bond_account(self.account_id()),
+            "dated sandbox bond wallet rejects generic submissions"
+        );
         let order = self.get_order(&cmd.client_order_id)?;
 
         if order.is_closed() {
@@ -980,6 +1138,13 @@ impl ExecutionClient for SandboxExecutionClient {
     }
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self
+                .cache
+                .borrow()
+                .is_sandbox_bond_account(self.account_id()),
+            "dated sandbox bond wallet rejects generic submissions"
+        );
         let ts_init = self.clock.borrow().timestamp_ns();
 
         let orders: Vec<OrderAny> = self

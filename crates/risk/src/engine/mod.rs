@@ -32,6 +32,7 @@ use nautilus_common::{
         execution::{
             BatchModifyOrders, ModifyOrder, PARAMS_CLOSE_POSITION, SubmitOrder, SubmitOrderList,
             TradingCommand,
+            bond::{BondCommandClock, BondCommandLane},
         },
         system::trading::TradingStateChanged,
     },
@@ -60,8 +61,8 @@ use nautilus_model::{
         OrderPriceField, OrderUpdated, PositionEvent,
     },
     financial::{
-        CashAuthority, ExactMoney, FinancialProjection, FuturesCollateral, FuturesOrderIntent,
-        FuturesOrderReservations, PublishedBondQuote, TermsBook,
+        CashAuthority, ExactMoney, FinancialProjection, FinancialReceipt, FuturesCollateral,
+        FuturesOrderIntent, FuturesOrderReservations, PublishedBondQuote, TermsBook,
     },
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue},
     instruments::{Bond, Instrument, InstrumentAny, bond::BondOrderEconomics},
@@ -74,7 +75,7 @@ use ustr::Ustr;
 
 type SubmitCommandFn = Box<dyn Fn(TradingCommand)>;
 type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
-/// Explicit backtest-owned dated bond admission route.
+/// Explicit simulation-owned dated bond admission route.
 pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::Result<()>>;
 
 /// Price independent list members in submission order from one dated observation.
@@ -1099,6 +1100,60 @@ impl RiskEngine {
             .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
     }
 
+    /// Reserve a sandbox GTD order against the bound simulated cash ledger.
+    /// The caller supplies the observation clock used to price this command.
+    /// Only a new, funded reservation can consume the native submission budget.
+    ///
+    /// # Errors
+    /// Returns an error if ownership, publication, chronology, funding or native risk checks fail.
+    #[expect(clippy::too_many_arguments)]
+    pub fn reserve_sandbox_bond_order(
+        &mut self,
+        account: AccountId,
+        projection: &mut FinancialProjection,
+        lane: &BondCommandLane,
+        command: &SubmitOrder,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        fee_bound: ExactMoney,
+        clock: &BondCommandClock,
+        max_age_ns: u64,
+    ) -> anyhow::Result<FinancialReceipt> {
+        let now = self.clock.borrow().timestamp_ns();
+        let bond = {
+            let cache = self.cache.borrow();
+            let (client, venue) = cache.sandbox_bond_owner(account, projection)?;
+            anyhow::ensure!(
+                lane.scope == *projection.scope()
+                    && lane.client_id == Some(client)
+                    && command.instrument_id.venue == venue
+                    && clock.at <= now
+                    && (1..=120_000_000_000).contains(&max_age_ns)
+                    && now.as_u64() - clock.at.as_u64() <= max_age_ns
+                    && command.order_init.expire_time.is_some_and(|at| now < at)
+                    && projection.next_bond_deadline().is_none_or(|at| now < at)
+                    && fee_bound.amount_nanos >= 0,
+                "sandbox bond command outside owner, clock or fee bounds"
+            );
+            let InstrumentAny::Bond(bond) = cache.try_instrument(&command.instrument_id)? else {
+                anyhow::bail!("expected a registered sandbox bond");
+            };
+            bond.clone()
+        };
+        let event = lane.submit_event(command, &bond, book, quote.clone(), fee_bound, clock)?;
+        let mut staged = projection.clone();
+        let receipt = staged.apply(book, event)?;
+        anyhow::ensure!(
+            receipt.revision > projection.revision(),
+            "duplicate sandbox bond command"
+        );
+        self.check_bond_submit(
+            account, projection, command, &bond, book, quote, fee_bound, clock.at,
+        )?;
+        *projection = staged;
+        Ok(receipt)
+    }
+
     /// Admit a staged, explicit bond command to the isolated financial lane.
     /// Uses the same configured monetary order limit and submission-rate
     /// budget as native orders. The caller must commit its already validated
@@ -1119,6 +1174,28 @@ impl RiskEngine {
         fee_bound: ExactMoney,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
+            projection.scope().environment == "backtest",
+            "expected calculated backtest bond ledger"
+        );
+        let now = self.clock.borrow().timestamp_ns();
+        self.check_bond_submit(
+            account_id, projection, command, bond, book, quote, fee_bound, now,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn check_bond_submit(
+        &mut self,
+        account_id: AccountId,
+        projection: &FinancialProjection,
+        command: &SubmitOrder,
+        bond: &Bond,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        fee_bound: ExactMoney,
+        now: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
             !self.persistence_restricted()
                 || Self::is_persistence_exit(&self.cache.borrow(), command),
             PERSISTENCE_UNAVAILABLE
@@ -1127,12 +1204,10 @@ impl RiskEngine {
             self.trading_state == TradingState::Active,
             "bond submissions require active trading state"
         );
-        let now = self.clock.borrow().timestamp_ns();
         anyhow::ensure!(
             command.instrument_id == bond.id()
                 && command.ts_init <= now
                 && quote.trade_at == now
-                && projection.scope().environment == "backtest"
                 && projection.scope().account == account_id.to_string()
                 && projection.cash_authority() == CashAuthority::Calculated
                 && projection.is_single_currency_bond_book(bond.currency()),

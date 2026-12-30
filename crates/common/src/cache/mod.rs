@@ -88,7 +88,7 @@ use nautilus_core::{
     },
 };
 use nautilus_model::{
-    accounts::{AccountAny, any::EXECUTION_FEE_CORRECTION_INFO_KEY},
+    accounts::{Account, AccountAny, any::EXECUTION_FEE_CORRECTION_INFO_KEY},
     data::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
         InstrumentClose, InstrumentStatus, MarkPriceUpdate, NautilusDataType, QuoteTick, TradeTick,
@@ -99,7 +99,7 @@ use nautilus_model::{
         MarketStatusAction, OmsType, OrderSide, OrderStatus, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, OrderFilled, PositionAdjusted},
-    financial::TermsBook,
+    financial::{CashAuthority, FinancialProjection, FinancialScope, TermsBook},
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId,
         PositionId, StrategyId, TradeId, Venue, VenueOrderId,
@@ -281,6 +281,13 @@ impl TradingStatusGap {
     }
 }
 
+struct SandboxBondBinding {
+    client: ClientId,
+    venue: Venue,
+    scope: FinancialScope,
+    ledger: Rc<RefCell<FinancialProjection>>,
+}
+
 /// A common in-memory `Cache` for market and execution related data.
 #[cfg_attr(
     feature = "python",
@@ -316,6 +323,7 @@ pub struct Cache {
     external_order_claims: AHashMap<InstrumentId, StrategyId>,
     client_accounts: AHashMap<ClientId, AccountId>,
     reported_bond_accounts: AHashMap<ClientId, AccountId>,
+    sandbox_bond_accounts: AHashMap<AccountId, SandboxBondBinding>,
     netting_reduction_clients: AHashSet<ClientId>,
     client_stream_checks: AHashMap<ClientId, ExecutionStreamCheck>,
     client_release_checks: AHashMap<ClientId, OrderReleaseCheck>,
@@ -450,6 +458,7 @@ impl Cache {
             external_order_claims: AHashMap::new(),
             client_accounts: AHashMap::new(),
             reported_bond_accounts: AHashMap::new(),
+            sandbox_bond_accounts: AHashMap::new(),
             netting_reduction_clients: AHashSet::new(),
             client_stream_checks: AHashMap::new(),
             client_release_checks: AHashMap::new(),
@@ -603,6 +612,7 @@ impl Cache {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.account_id_for_client(&client) == Some(&account)
+                && !self.sandbox_bond_accounts.contains_key(&account)
                 && self
                     .reported_bond_accounts
                     .get(&client)
@@ -610,6 +620,112 @@ impl Cache {
             "reported bond client {client} has no matching account registration"
         );
         self.reported_bond_accounts.insert(client, account);
+        Ok(())
+    }
+
+    /// Bind an isolated calculated wallet to a single sandbox client and dataset.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is reported, shared or inconsistent with the ledger.
+    pub fn bind_sandbox_bond_account(
+        &mut self,
+        account: AccountId,
+        client: ClientId,
+        venue: Venue,
+        ledger: &Rc<RefCell<FinancialProjection>>,
+    ) -> anyhow::Result<()> {
+        let projection = ledger.try_borrow()?;
+        self.check_sandbox_bond_wallet(account, client, venue, &projection)?;
+
+        if let Some(binding) = self.sandbox_bond_accounts.get(&account) {
+            anyhow::ensure!(
+                binding.client == client
+                    && binding.venue == venue
+                    && &binding.scope == projection.scope()
+                    && Rc::ptr_eq(&binding.ledger, ledger),
+                "sandbox bond account already bound"
+            );
+            return Ok(());
+        }
+        self.sandbox_bond_accounts.insert(
+            account,
+            SandboxBondBinding {
+                client,
+                venue,
+                scope: projection.scope().clone(),
+                ledger: ledger.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Whether this account is reserved for dated sandbox bond accounting.
+    #[must_use]
+    pub fn is_sandbox_bond_account(&self, account: AccountId) -> bool {
+        self.sandbox_bond_accounts.contains_key(&account)
+    }
+
+    /// Reconcile the current client registration, financial scope and native wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the sandbox owner or cash authority changed.
+    pub fn sandbox_bond_owner(
+        &self,
+        account: AccountId,
+        projection: &FinancialProjection,
+    ) -> anyhow::Result<(ClientId, Venue)> {
+        let Some(binding) = self.sandbox_bond_accounts.get(&account) else {
+            anyhow::bail!("missing sandbox bond account binding");
+        };
+        // A cloned ledger may have identical cash and scope but omit reservations.
+        // Compare the stable cell address without reborrowing an active transaction.
+        anyhow::ensure!(
+            &binding.scope == projection.scope()
+                && std::ptr::eq(binding.ledger.as_ptr(), projection),
+            "sandbox bond ledger mismatch"
+        );
+        self.check_sandbox_bond_wallet(account, binding.client, binding.venue, projection)?;
+        Ok((binding.client, binding.venue))
+    }
+
+    fn check_sandbox_bond_wallet(
+        &self,
+        account: AccountId,
+        client: ClientId,
+        venue: Venue,
+        projection: &FinancialProjection,
+    ) -> anyhow::Result<()> {
+        let wallet = self.try_account(&account)?;
+        let currency = Currency::RUB();
+        anyhow::ensure!(
+            projection.scope().environment == "sandbox"
+                && projection.scope().account == account.to_string()
+                && projection.cash_authority() == CashAuthority::Calculated
+                && projection.is_single_currency_bond_book(currency)
+                && self.unique_client_id_for_account(account, None) == Some(client)
+                && self.unique_client_id_for_account(account, Some(venue)) == Some(client)
+                && !self.reported_bond_accounts.contains_key(&client)
+                && !self
+                    .reported_bond_accounts
+                    .values()
+                    .any(|id| *id == account)
+                && self.is_isolated_bond_account(&account)
+                && matches!(&*wallet, AccountAny::Cash(cash)
+                    if cash.calculated_account_state() && !cash.allow_borrowing)
+                && wallet.balances().len() == 1,
+            "sandbox bond account requires exclusive calculated RUB cash"
+        );
+        let balance = wallet
+            .balance(Some(currency))
+            .ok_or_else(|| anyhow::anyhow!("missing sandbox RUB wallet"))?;
+        let amount = projection
+            .balance(currency)
+            .ok_or_else(|| anyhow::anyhow!("missing sandbox bond balance"))?;
+        anyhow::ensure!(
+            balance.total == balance.free
+                && balance.total.as_decimal() == Decimal::try_from_i128_with_scale(amount, 9)?,
+            "sandbox bond wallet drift"
+        );
         Ok(())
     }
 
@@ -669,12 +785,18 @@ impl Cache {
     ///
     /// Registrations survive [`Self::clear_index`] and [`Self::reset`].
     pub fn add_client_account(&mut self, client_id: ClientId, account_id: AccountId) {
-        self.client_accounts.insert(client_id, account_id);
+        if let Some(previous) = self.client_accounts.insert(client_id, account_id)
+            && previous != account_id
+        {
+            self.sandbox_bond_accounts.remove(&previous);
+        }
     }
 
     /// Removes the account registration of the execution client `client_id`.
     pub fn remove_client_account(&mut self, client_id: &ClientId) {
-        self.client_accounts.remove(client_id);
+        if let Some(account) = self.client_accounts.remove(client_id) {
+            self.sandbox_bond_accounts.remove(&account);
+        }
         self.client_execution_settings.remove(client_id);
         self.netting_reduction_clients.remove(client_id);
         self.client_stream_checks.remove(client_id);
@@ -2349,6 +2471,7 @@ impl Cache {
         self.instrument_closes.clear();
         self.bars.clear();
         self.accounts.clear();
+        self.sandbox_bond_accounts.clear();
         self.orders.clear();
         self.order_lists.clear();
         self.orders_algorithm_handed_off.clear();

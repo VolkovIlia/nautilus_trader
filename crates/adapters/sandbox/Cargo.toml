@@ -70,6 +70,7 @@ nautilus-data = { workspace = true }
 nautilus-databento = { workspace = true }
 nautilus-live = { workspace = true }
 nautilus-portfolio = { workspace = true }
+nautilus-risk = { workspace = true }
 nautilus-testkit = { workspace = true, default-features = false, features = [
   "testers",
 ] }

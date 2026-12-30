@@ -87,12 +87,13 @@ use nautilus_model::{
         account::stubs::margin_account_state,
         order::spec::{OrderCanceledSpec, OrderTriggeredSpec},
     },
+    financial::TermsBook,
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
         TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
-        BettingInstrument, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
+        BettingInstrument, Bond, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
         stubs::{
             betting, binary_option, crypto_perpetual_ethusdt, currency_pair_btcusdt,
             futures_contract_es,
@@ -2364,20 +2365,11 @@ fn test_client_start_idempotent(mut execution_client: SandboxExecutionClient) {
     assert!(result.is_ok());
 }
 
-#[rstest]
-fn test_start_preserves_open_bond_without_its_settlement_route(
-    trader_id: TraderId,
-    account_id: AccountId,
-) {
+fn sandbox_bond_definition(id: InstrumentId) -> (Bond, TermsBook) {
     use nautilus_model::{
-        financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
+        financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention},
         identifiers::Symbol,
-        instruments::Bond,
     };
-
-    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
-    let id = InstrumentId::from("OFZ.MOEX");
-    let mut context = create_test_context(trader_id, account_id, id.venue);
     let book = TermsBook::new(vec![DatedTerms {
         id: "ofz".into(),
         instrument: id,
@@ -2411,6 +2403,253 @@ fn test_start_preserves_open_bond_without_its_settlement_route(
         &book,
     )
     .unwrap();
+    (bond, book)
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_sandbox_bond_native_risk_quote_and_portfolio(
+    trader_id: TraderId,
+    account_id: AccountId,
+) {
+    use nautilus_common::messages::execution::bond::{BondCommandClock, BondCommandLane};
+    use nautilus_model::{
+        events::OrderInitialized,
+        financial::{
+            CashAuthority, ExactMoney, FinancialProjection, FinancialScope, PublishedBondQuote,
+        },
+    };
+    use nautilus_portfolio::bond::BondMark;
+    use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let id = InstrumentId::from("OFZ.MOEX");
+    let (bond, book) = sandbox_bond_definition(id);
+    let currency = Currency::RUB();
+    let mut context = create_test_context_with(trader_id, account_id, id.venue, |config| {
+        config.base_currency = Some(currency);
+        config.account_type = AccountType::Cash;
+        config.starting_balances = vec![Money::from("2000 RUB")];
+    });
+    let client = context.client.client_id();
+    let cache = context.cache.clone();
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_bond_definition(bond.clone(), &book).unwrap();
+        cache.add_client_account(client, account_id);
+        cache.add_client_execution_settings(client, id.venue, OmsType::Netting);
+    }
+    let now = UnixNanos::from(2_u64);
+    context.test_clock.borrow_mut().advance_time(now, true);
+    setup_account_state_handler(cache.clone());
+    context.client.start().unwrap();
+    context.client.connect().await.unwrap();
+    let portfolio = Portfolio::new(context.test_clock.clone(), cache.clone(), None);
+    let mut risk = RiskEngine::new(
+        RiskEngineConfig::default(),
+        portfolio,
+        context.test_clock.clone(),
+        cache.clone(),
+    );
+    let lane = BondCommandLane {
+        scope: FinancialScope {
+            dataset: "session".into(),
+            environment: "sandbox".into(),
+            account: account_id.to_string(),
+        },
+        trader_id,
+        strategy_id: StrategyId::from("BOND-001"),
+        client_id: Some(client),
+    };
+    let cash = ExactMoney {
+        currency,
+        amount_nanos: 2_000_000_000_000,
+    };
+    let mut projection =
+        FinancialProjection::new(lane.scope.clone(), CashAuthority::Calculated, vec![cash])
+            .unwrap();
+    let order_id = ClientOrderId::from("BUY-1");
+    let init = OrderInitialized {
+        trader_id,
+        strategy_id: lane.strategy_id,
+        instrument_id: id,
+        client_order_id: order_id,
+        order_side: OrderSide::Buy,
+        order_type: OrderType::Limit,
+        quantity: Quantity::from(1),
+        time_in_force: TimeInForce::Gtd,
+        price: Some(Price::from("99.00")),
+        expire_time: Some(5_u64.into()),
+        ts_event: now,
+        ts_init: now,
+        ..Default::default()
+    };
+    let command = SubmitOrder::new(
+        trader_id,
+        Some(client),
+        lane.strategy_id,
+        id,
+        order_id,
+        init,
+        None,
+        Some(PositionId::from("OFZ-1")),
+        None,
+        UUID4::new(),
+        now,
+        None,
+    );
+    let mut quote = PublishedBondQuote {
+        instrument: id,
+        terms_id: "ofz".into(),
+        trade_at: now,
+        settlement_at: 6_u64.into(),
+        available_at: now,
+        accrual_source_sha256: "b".repeat(64),
+        clean_percent: Decimal::from(99),
+        accrued_per_bond: Decimal::from(2),
+    };
+    let fee = ExactMoney {
+        currency,
+        amount_nanos: 1_000_000_000,
+    };
+    let mut clock = BondCommandClock {
+        at: now,
+        sequence: 1,
+        expected_revision: 0,
+        source_sha256: "c".repeat(64),
+    };
+    let reserve = |risk: &mut RiskEngine, ledger: &mut FinancialProjection| {
+        risk.reserve_sandbox_bond_order(
+            account_id, ledger, &lane, &command, &book, &quote, fee, &clock, 1,
+        )
+    };
+    assert!(reserve(&mut risk, &mut projection).is_err());
+    let ledger = Rc::new(RefCell::new(projection.clone()));
+    context.client.bind_bond_account(&ledger).unwrap();
+    assert!(reserve(&mut risk, &mut projection).is_err());
+    let mut projection = ledger.borrow_mut();
+    assert!(
+        cache
+            .borrow_mut()
+            .bind_reported_bond_account(client, account_id)
+            .is_err()
+    );
+    assert!(context.client.submit_order(command.clone()).is_err());
+    risk.set_max_notional_per_order(id, Decimal::from(991));
+    assert!(reserve(&mut risk, &mut projection).is_err());
+    assert_eq!(projection.revision(), 0);
+    risk.set_max_notional_per_order(id, Decimal::from(992));
+    reserve(&mut risk, &mut projection).unwrap();
+    assert!(reserve(&mut risk, &mut projection).is_err());
+    assert_eq!(projection.revision(), 1);
+    let reserved = risk
+        .portfolio_mut()
+        .bond_account_snapshot(account_id, &projection, &book, &[], 1)
+        .unwrap();
+    assert_eq!(reserved.order_reserve_nanos, 993_000_000_000);
+    assert_eq!(reserved.available_cash_nanos, 1_007_000_000_000);
+    let at = UnixNanos::from(3_u64);
+    context.test_clock.borrow_mut().advance_time(at, true);
+    clock.at = at;
+    clock.sequence = 2;
+    clock.expected_revision = 1;
+    quote.trade_at = at;
+    quote.clean_percent = Decimal::from(98);
+    let fill = lane
+        .execution_event(
+            UUID4::new(),
+            id,
+            order_id,
+            TradeId::from("T-1"),
+            quote.clone(),
+            fee,
+            &clock,
+        )
+        .unwrap();
+    assert!(
+        context
+            .client
+            .execute_bond_limit(&mut projection, &book, fill.clone(), 1)
+            .is_err()
+    );
+    let tick = QuoteTick::new(
+        id,
+        Price::from("97.00"),
+        Price::from("98.00"),
+        Quantity::from(1),
+        Quantity::from(1),
+        at,
+        at,
+    );
+    context.client.process_quote_tick(&tick).unwrap();
+    let (matched, _) = context
+        .client
+        .execute_bond_limit(&mut projection, &book, fill, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(matched.dirty_consideration.amount_nanos, 982_000_000_000);
+    quote.settlement_at = at;
+    let mut marks = [BondMark { bond, quote }];
+    let pending = risk
+        .portfolio_mut()
+        .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
+        .unwrap();
+    assert_eq!(pending.order_reserve_nanos, 0);
+    assert_eq!(pending.settlement_reserve_nanos, 983_000_000_000);
+    assert_eq!(pending.equity_nanos, 1_999_000_000_000);
+    assert!(
+        context
+            .client
+            .advance_bond_deadline(&mut projection, &book)
+            .is_err()
+    );
+    let settlement = UnixNanos::from(6_u64);
+    context
+        .test_clock
+        .borrow_mut()
+        .advance_time(settlement, true);
+    assert!(
+        risk.portfolio_mut()
+            .bond_account_snapshot(account_id, &projection, &book, &marks, 5)
+            .is_err()
+    );
+    context
+        .client
+        .advance_bond_deadline(&mut projection, &book)
+        .unwrap();
+    assert!(
+        context
+            .client
+            .advance_bond_deadline(&mut projection, &book)
+            .is_err()
+    );
+    marks[0].quote.trade_at = settlement;
+    marks[0].quote.settlement_at = settlement;
+    let settled = risk
+        .portfolio_mut()
+        .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
+        .unwrap();
+    assert_eq!(settled.cash_nanos, 1_017_000_000_000);
+    assert_eq!(settled.settlement_reserve_nanos, 0);
+    assert_eq!(settled.equity_nanos, pending.equity_nanos);
+    assert_eq!(settled.exposures[0].settled_quantity, Decimal::ONE);
+    cache.borrow_mut().remove_client_account(&client);
+    assert!(
+        risk.portfolio_mut()
+            .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
+            .is_err()
+    );
+}
+
+#[rstest]
+fn test_start_preserves_open_bond_without_its_settlement_route(
+    trader_id: TraderId,
+    account_id: AccountId,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let id = InstrumentId::from("OFZ.MOEX");
+    let mut context = create_test_context(trader_id, account_id, id.venue);
+    let (bond, book) = sandbox_bond_definition(id);
     let order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(id)
         .side(OrderSide::Buy)

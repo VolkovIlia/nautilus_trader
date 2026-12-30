@@ -57,7 +57,8 @@ impl BondCommandLane {
         client: Option<ClientId>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.scope.environment == "backtest"
+            (self.scope.environment == "backtest"
+                || (self.scope.environment == "sandbox" && self.client_id.is_some()))
                 && trader == self.trader_id
                 && strategy == self.strategy_id
                 && client == self.client_id,
@@ -264,6 +265,7 @@ impl BondCommandLane {
         commission: ExactMoney,
         clock: &BondCommandClock,
     ) -> anyhow::Result<FinancialEvent> {
+        self.check_owner(self.trader_id, self.strategy_id, self.client_id)?;
         anyhow::ensure!(
             quote.instrument == instrument && quote.trade_at == clock.at,
             "native bond execution identity or clock mismatch"

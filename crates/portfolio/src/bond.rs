@@ -156,10 +156,13 @@ pub fn value_account(
 ) -> anyhow::Result<BondAccountSnapshot> {
     anyhow::ensure!(
         projection.scope().account == account.to_string()
-            && projection.scope().environment == "backtest"
+            && matches!(
+                projection.scope().environment.as_str(),
+                "backtest" | "sandbox"
+            )
             && projection.cash_authority() == CashAuthority::Calculated
             && projection.is_single_currency_bond_book(currency),
-        "bond valuation requires a single-currency calculated backtest ledger"
+        "bond valuation requires a single-currency calculated simulation ledger"
     );
     anyhow::ensure!(
         !at.is_zero()
