@@ -507,6 +507,15 @@ Bond prices are clean percentages. The funded preview checks the current
 account and trading conditions. Selecting `estimate` for a security skips
 coverage and session checks. Neither mode reserves cash or sends an order.
 
+For amortizing RUB bonds, set `bond_estimate_snapshot` in the operator's
+`[accounts.demo]` table to the path of a trusted native provider snapshot.
+Build the provider with `moex_board_bonds` and save its `snapshot_json()`.
+The snapshot must contain exactly the configured manifests in the same order
+and the same dated terms. Restart the server after replacing the files.
+For bond estimates, the native client refreshes the ISS schedule and checks
+its digest and settlement principal against the broker. A mismatch stops the
+estimate. Funded previews continue to use the configured account inventory.
+
 Use the same account and order fields with `risk.margin` for opening
 futures margin or premium-style option estimates without checking funding.
 Use exchange points for futures and RUB for options. For a joint DAY

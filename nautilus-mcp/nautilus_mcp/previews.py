@@ -121,6 +121,23 @@ def _inventory(source: "Source") -> tuple[TBankInstrumentProvider, dict[str, str
     return TBankInstrumentProvider(manifests, "[" + ",".join(books.values()) + "]"), families
 
 
+def _bond_provider(
+    configured: TBankInstrumentProvider,
+    snapshot: str,
+) -> TBankInstrumentProvider:
+    # Preserve the schedule digests from ISS discovery. Compare canonical native
+    # selections so the snapshot cannot change the operator's scope or terms.
+    restored = TBankInstrumentProvider.from_snapshot_json(snapshot)
+
+    def scope(provider: TBankInstrumentProvider) -> tuple[list[dict], list[dict]]:
+        selection = json.loads(provider.snapshot_json(), parse_float=Decimal)["selection"]
+        return [entry["manifest"] for entry in selection["entries"]], selection["terms"]
+
+    if scope(restored) != scope(configured):
+        raise ValueError("Bond estimate snapshot conflicts with account inventory")
+    return restored
+
+
 async def _preview(
     source: "Source",
     inventory: tuple[TBankInstrumentProvider, dict[str, str]],
@@ -133,6 +150,9 @@ async def _preview(
     family = families[uid]
     if family not in {"share", "fund", "bond"} and not (family == "currency" and mode == "funded"):
         raise ValueError("Unsupported preview family")
+
+    if family == "bond" and mode == "estimate" and source.bond_estimate_snapshot is not None:
+        provider = _bond_provider(provider, source.bond_estimate_snapshot)
     key = provider.id_by_uid(uid)
     limit = Price.from_str(price)
     if limit.as_decimal() != Decimal(price) or limit.as_decimal() <= 0:

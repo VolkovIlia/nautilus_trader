@@ -70,6 +70,7 @@ class AccountFiles(BaseModel, extra="forbid"):
     local: bool = False
     soak_log: Path | None = None
     cash_journal: Path | None = None
+    bond_estimate_snapshot: Path | None = None
 
 
 class Accounts(BaseModel, extra="forbid"):
@@ -267,6 +268,11 @@ class Source:
             (f.manifest.read_text(encoding="utf-8"), f.terms.read_text(encoding="utf-8"))
             for f in account.instruments
         ]
+        self.bond_estimate_snapshot = (
+            account.bond_estimate_snapshot.read_text(encoding="utf-8")
+            if account.bond_estimate_snapshot is not None
+            else None
+        )
         self.lock = asyncio.Lock()
 
     async def read(self) -> TBankSandboxAccount:

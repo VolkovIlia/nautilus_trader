@@ -106,6 +106,10 @@ def _scope(tmp_path: Path) -> Path:
 
         if entries:
             provider = TBankInstrumentProvider.from_listings(json.dumps(entries), 100)
+            (tmp_path / f"{alias}-snapshot.json").write_text(
+                provider.snapshot_json(),
+                encoding="utf-8",
+            )
             snapshot = json.loads(provider.snapshot_json())["selection"]
             terms = tmp_path / f"{alias}-terms.json"
             terms.write_text(json.dumps(snapshot["terms"]), encoding="utf-8")
@@ -334,3 +338,50 @@ async def test_clean_bond_preview(feed: tuple[FastMCP, Mock]) -> None:
     assert result.structuredContent["price"] == "52.735"
     assert result.structuredContent["accrued_interest_rub"] == "2.000000001"
     assert result.structuredContent["estimated_cash_movement_rub"] == "1057.227350001"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["bonds", "paper", "corrupt", "different_terms"])
+async def test_bond_estimate_snapshot_scope(
+    feed: tuple[FastMCP, Mock],
+    tmp_path: Path,
+    selection: str,
+) -> None:
+    """
+    Reject changed inventories before a broker request and isolate funded checks.
+    """
+    _, constructor = feed
+    config = tmp_path / "scope.toml"
+    snapshot = tmp_path / "bonds-snapshot.json"
+    if selection == "paper":
+        snapshot = tmp_path / "paper-snapshot.json"
+    elif selection == "corrupt":
+        snapshot.write_text("{}", encoding="utf-8")
+    elif selection == "different_terms":
+        terms = tmp_path / "bonds-terms.json"
+        data = json.loads(terms.read_text(encoding="utf-8"))
+        data[0]["money"]["price_increment"] = "0.002"
+        terms.write_text(json.dumps(data), encoding="utf-8")
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "[accounts.bonds]",
+            f"[accounts.bonds]\nbond_estimate_snapshot={json.dumps(str(snapshot))}",
+        ),
+        encoding="utf-8",
+    )
+    server = FastMCP("sandbox")
+    register_accounts(server, config)
+    args = {"account": "bonds", "order": ORDER | {"uid": "bond"}}
+    broker = constructor.return_value
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool("orders.preview", args | {"mode": "estimate"})
+        if selection == "bonds":
+            assert not result.isError
+            restored = broker.cash_order_price.await_args.args[0]
+            assert restored.snapshot_json() == snapshot.read_text(encoding="utf-8")
+        else:
+            assert result.isError
+            broker.cash_order_price.assert_not_awaited()
+        funded = await client.call_tool("orders.preview", args)
+        assert not funded.isError
+        broker.preview_cash_order.assert_awaited_once()
