@@ -295,9 +295,17 @@ risk engine uses the settlement evidence available at that time,
 including accrued interest and the fee bound. Missing evidence or
 insufficient funds results in a denial without a submission. Successful
 admission publishes Submitted and Accepted together. With L1 replay,
-only a subsequent quote can fill the limit. This setup applies to
-calculated settlement on the dedicated bond route. For broker orders,
-use the guarded route below.
+only a subsequent quote can fill the limit.
+
+Mixed strategy replay accepts the same GTD stop-limit on a registered
+bond alongside equities. Provide bid/ask quotes for the trigger, L3
+deltas for execution and a settlement window covering release and fills.
+Working stock orders reduce the cash available to the bond at release.
+A mixed checkpoint retains a held trigger or a partially filled limit
+and its outstanding reservation. Restore the same strategy and avoid
+resubmitting orders already present at the checkpoint.
+
+For broker orders, use the guarded route below.
 
 ### Hold a stop-limit on a reported bond
 

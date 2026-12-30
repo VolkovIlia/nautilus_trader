@@ -4793,7 +4793,19 @@ impl DatedMixedModule {
                 "mixed runtime treatment or native definition mismatch"
             );
             released = modification.is_none() && cached.status() == OrderStatus::Released;
-            if released {
+            if released && matches!(treatment, MixedRuntimeTreatment::Bond { .. }) {
+                dated =
+                    Self::bond_lane(lane, committed).resolve_cached_submit(&cache, command, at)?;
+                anyhow::ensure!(
+                    dated.ts_init == at
+                        && matches!(cached.last_event(), OrderEventAny::Released(release) if release.ts_init == at)
+                        && command.order_init.ts_init == at
+                        && command.order_init.order_list_id.is_none()
+                        && cached.account_id().is_none()
+                        && OrderInitialized::from(&cached) == command.order_init,
+                    "mixed bond release differs from command"
+                );
+            } else if released {
                 verify_released_limit(&cached, command, at)?;
                 // The emulator retains the original submission time. Admit the
                 // transformed limit at release, using the current session and terms.

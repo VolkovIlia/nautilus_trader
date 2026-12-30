@@ -8098,12 +8098,7 @@ def _capture_bond_valuation(
         valuations.append(valuation())
 
 
-@pytest.mark.parametrize("use_node", [False, True])
-def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node: bool) -> None:
-    """
-    Expose each fill immediately and preserve the quantity across both settlements.
-    """
-    bond, terms = _bond_with_terms()
+def _bond_partial_replay(bond: Bond, terms: list[dict]) -> dict:
     key = str(bond.id)
 
     policy = {
@@ -8136,7 +8131,7 @@ def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node
             delta = OrderBookDelta(bond.id, BookAction.ADD, order, 0, ts, ts, ts)
             actions.append({"market_delta": delta.to_dict()})
 
-    replay = {
+    return {
         "schema": "nautilus-mixed-strategy-replay/v1",
         "strategy_id": "BONDS-001",
         "instruments": [{"instrument": key, "treatment": "bond"}],
@@ -8151,6 +8146,220 @@ def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node
             "max_mark_age_ns": 0,
         },
     }
+
+
+def _mixed_bond_stop_portfolio(funded: bool):
+    bond, terms = _bond_with_terms()
+    replay = _bond_partial_replay(bond, terms)
+    provider, (equity,) = TBankInstrumentProvider.from_shares(
+        json.dumps([SHARE | {"uid": "sber-uid"}]),
+        100,
+    )
+    replay["instruments"].append({"instrument": str(equity.id), "treatment": "stock"})
+    history = replay["historical"]
+    history["terms"].extend(json.loads(provider.snapshot_json())["selection"]["terms"])
+    # The stock reserves RUB 100. The bond needs RUB 13,060 plus RUB 2 in fees.
+    history["opening_cash_nanos"] = str(13_162_000_000_000 - (0 if funded else 1))
+
+    policy = {
+        "instrument": str(equity.id),
+        "at": 101,
+        "fee_per_unit": {"currency": "RUB", "amount_nanos": 0},
+        "source_sha256": "d" * 64,
+        "max_age_ns": 10,
+    }
+
+    history["actions"].insert(0, {"enable_auto_match": policy})
+    history["actions"].insert(
+        2,
+        {"market_delta": OrderBookDelta.clear(equity.id, 1, 102, 102).to_dict()},
+    )
+    return bond, equity, json.dumps(replay)
+
+
+class _MixedStop(Strategy):
+    bond_id: InstrumentId
+    equity_id: InstrumentId
+    observed: list
+
+    def on_start(self) -> None:
+        if self.clock.timestamp_ns() < 102:
+            self.clock.set_time_alert_ns("enter", 102)
+
+    def on_time_event(self, _event) -> None:
+        if self.clock.timestamp_ns() == 110:
+            self.submit_order(
+                self.order_factory.stop_limit(
+                    self.bond_id,
+                    OrderSide.SELL,
+                    Quantity.from_int(20),
+                    price=Price.from_str("64.90"),
+                    trigger_price=Price.from_str("64.90"),
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                    reduce_only=True,
+                    time_in_force=TimeInForce.GTD,
+                    expire_time=114,
+                ),
+            )
+            return
+        self.submit_order(
+            self.order_factory.limit(
+                self.equity_id,
+                OrderSide.BUY,
+                Quantity.from_int(10),
+                Price.from_str("10.00"),
+                time_in_force=TimeInForce.GTD,
+                expire_time=107,
+            ),
+        )
+        self.submit_order(
+            self.order_factory.stop_limit(
+                self.bond_id,
+                OrderSide.BUY,
+                Quantity.from_int(20),
+                price=Price.from_str("65.00"),
+                trigger_price=Price.from_str("65.00"),
+                trigger_type=TriggerType.BID_ASK,
+                emulation_trigger=TriggerType.BID_ASK,
+                time_in_force=TimeInForce.GTD,
+                expire_time=106,
+            ),
+        )
+
+    def on_order_released(self, event) -> None:
+        self.observed.append(("released", event.ts_event))
+
+    def on_order_denied(self, event) -> None:
+        self.observed.append(("denied", event.ts_event, event.reason))
+
+    def on_order_accepted(self, event) -> None:
+        self.observed.append(("accepted", event.ts_event, event.instrument_id))
+
+    def on_order_expired(self, event) -> None:
+        self.observed.append(("expired", event.ts_event, event.instrument_id))
+
+    def on_order_filled(self, event) -> None:
+        self.observed.append(("filled", event.ts_event, event.instrument_id))
+
+        if self.portfolio.net_position(self.bond_id) == 20:
+            self.clock.set_time_alert_ns("exit", 110)
+
+
+@pytest.mark.parametrize(("funded", "at"), [(False, 102), (True, 102), (True, 104), (True, 110)])
+def test_mixed_bond_stop_shares_collateral_with_working_stock_order(
+    funded: bool,
+    at: int,
+    tmp_path: Path,
+) -> None:
+    """
+    Recover bond stops sharing cash with a working stock order.
+    """
+    bond, equity, wire = _mixed_bond_stop_portfolio(funded)
+
+    def strategy(observed: list) -> _MixedStop:
+        probe = _MixedStop(StrategyConfig(strategy_id=StrategyId("BONDS-001")))
+        probe.bond_id = bond.id
+        probe.equity_id = equity.id
+        probe.observed = observed
+        return probe
+
+    events = []
+
+    quotes = [
+        QuoteTick(
+            bond.id,
+            Price.from_str(bid),
+            Price.from_str("65.00"),
+            Quantity.from_int(20),
+            Quantity.from_int(20),
+            ts,
+            ts,
+        )
+        for ts, bid in [(103, "64.95"), (111, "64.90")]
+    ]
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_quotes(quotes)
+
+    feed = BacktestDataConfig(
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path=str(tmp_path)),
+        instrument_id=bond.id,
+    )
+
+    run = BacktestRunConfig(
+        venues=[],
+        data=[feed],
+        chunk_size=1,
+        start=100,
+        end=120,
+        raise_exception=True,
+        dispose_on_completion=False,
+        mixed_strategy=(wire, [bond, equity]),
+        mixed_checkpoint_at=at,
+    )
+
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, strategy(events))
+        (result,) = node.run()
+        checkpoint, digest = node.take_mixed_strategy_checkpoint(run.id)
+        report = json.loads(result.summary["mixed_run_reports_json"])["accounts"][0]
+    finally:
+        node.dispose()
+
+    resumed = []
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_strategy(strategy(resumed))
+        state = TradingState.REDUCING if at == 110 else TradingState.ACTIVE
+        engine.set_trading_state(state)
+        engine.run_recovered_mixed_strategy_json(
+            wire,
+            [bond, equity],
+            checkpoint,
+            digest,
+            json.loads(checkpoint)["revision"],
+            at,
+            120,
+        )
+        assert engine.trading_state == state
+        assert json.loads(engine.mixed_run_reports_json())["accounts"][0] == report
+    finally:
+        engine.dispose()
+
+    assert resumed == [event for event in events if event[1] > at]
+    assert events[:2] == [("accepted", 102, equity.id), ("released", 103)]
+    assert report["complete"]
+
+    if funded:
+        assert events[2:] == [
+            ("accepted", 103, bond.id),
+            ("filled", 104, bond.id),
+            ("filled", 105, bond.id),
+            ("expired", 107, equity.id),
+            ("released", 111),
+            ("accepted", 111, bond.id),
+            ("filled", 111, bond.id),
+            ("filled", 112, bond.id),
+        ]
+        assert int(report["performance"]["pnl_nanos"]) == 196_000_000_000
+    else:
+        assert events[2][:2] == ("denied", 103)
+        assert "insufficient shared cash collateral" in events[2][2]
+        assert events[3:] == [("expired", 107, equity.id)]
+        assert int(report["performance"]["pnl_nanos"]) == 0
+
+
+@pytest.mark.parametrize("use_node", [False, True])
+def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node: bool) -> None:
+    """
+    Expose each fill immediately and preserve the quantity across both settlements.
+    """
+    bond, terms = _bond_with_terms()
+    replay = _bond_partial_replay(bond, terms)
 
     observed = []
     valuations = []

@@ -1930,13 +1930,18 @@ impl BacktestEngine {
     ) -> anyhow::Result<()> {
         let ids: Vec<_> = definitions
             .iter()
-            .map(|definition| definition.id())
+            .map(|definition| {
+                (
+                    definition.id(),
+                    matches!(definition, InstrumentAny::Bond(_)),
+                )
+            })
             .collect();
         {
             let risk = self.kernel.risk_engine.borrow();
             let execution = self.kernel.exec_engine.borrow();
             anyhow::ensure!(
-                ids.iter().all(|id| !risk.has_mixed_submit_route(*id)
+                ids.iter().all(|(id, _)| !risk.has_mixed_submit_route(*id)
                     && !risk.has_futures_submit_route(*id)
                     && !risk.has_bond_submit_route(*id)
                     && !execution.has_mixed_cancel_route(*id)
@@ -1962,7 +1967,7 @@ impl BacktestEngine {
             submit.submit_from_risk(risk, &instructions)
         });
 
-        for id in ids {
+        for (id, is_bond) in ids {
             self.kernel
                 .risk_engine
                 .borrow_mut()
@@ -1995,6 +2000,14 @@ impl BacktestEngine {
                 .exec_engine
                 .borrow_mut()
                 .register_mixed_cancel_route(id, Rc::new(move |cmd| cancel.cancel(cmd)))?;
+
+            if is_bond {
+                self.kernel.cache.borrow_mut().bind_calculated_bond_route(
+                    id,
+                    runtime.lane.strategy_id,
+                    runtime.lane.client_id,
+                );
+            }
             self.add_market_data_client_if_not_exists(id.venue);
         }
         Ok(())
