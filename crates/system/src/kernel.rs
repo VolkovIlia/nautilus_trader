@@ -2725,6 +2725,7 @@ mod risk_config_validation_tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
         let query = TradingCommand::QueryAccount(QueryAccount::new(
             order.trader_id(),
@@ -2732,6 +2733,7 @@ mod risk_config_validation_tests {
             AccountId::from("SIM-001"),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ));

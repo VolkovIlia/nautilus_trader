@@ -4531,6 +4531,7 @@ impl DatedMixedModule {
             command.command_id,
             command.ts_init,
             command.correlation_id,
+            None,
         ))
     }
 
@@ -4997,9 +4998,9 @@ impl DatedMixedModule {
                 anyhow::ensure!(previous.is_none(), "duplicate mixed native reservation");
 
                 if released {
-                    self.observe(next, &id, at, Transition::Submitted)?;
+                    self.observe(next, &id, at, Transition::Submitted(command.command_id))?;
                 }
-                Transition::Accepted
+                Transition::Accepted(command.command_id)
             };
             self.observe(next, &id, at, transition)?;
         }
@@ -8252,6 +8253,7 @@ mod tests {
             UUID4::new(),
             at,
             at,
+            None,
         );
         let cached = OrderAny::from_events(vec![
             order.last_event().clone(),

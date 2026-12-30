@@ -347,6 +347,7 @@ mod tests {
             UUID4::from("00000000-0000-4000-8000-000000000001"),
             ts_init,
             None,
+            None,
         );
 
         let order_list = OrderList::new(
@@ -369,6 +370,7 @@ mod tests {
             UUID4::from("00000000-0000-4000-8000-000000000002"),
             ts_init,
             None,
+            None,
         );
 
         let modify_order = ModifyOrder::new(
@@ -385,6 +387,7 @@ mod tests {
             ts_init,
             None,
             None,
+            None,
         );
 
         let cancel_order = CancelOrder::new(
@@ -396,6 +399,7 @@ mod tests {
             None,
             UUID4::from("00000000-0000-4000-8000-000000000005"),
             ts_init,
+            None,
             None,
             None,
         );
@@ -414,6 +418,7 @@ mod tests {
                 ts_init,
                 None,
                 None,
+                None,
             )),
             TradingCommand::CancelOrder(cancel_order.clone()),
             TradingCommand::CancelOrders(BatchCancelOrders::new(
@@ -426,6 +431,7 @@ mod tests {
                 ts_init,
                 None,
                 None,
+                None,
             )),
             TradingCommand::CancelAllOrders(CancelAllOrders::new(
                 trader_id,
@@ -435,6 +441,7 @@ mod tests {
                 None,
                 UUID4::from("00000000-0000-4000-8000-000000000007"),
                 ts_init,
+                None,
                 None,
                 None,
             )),
@@ -449,6 +456,7 @@ mod tests {
                 ts_init,
                 None,
                 None,
+                None,
             )),
             TradingCommand::QueryAccount(QueryAccount::new(
                 trader_id,
@@ -456,6 +464,7 @@ mod tests {
                 AccountId::from("SIM-001"),
                 UUID4::from("00000000-0000-4000-8000-000000000009"),
                 ts_init,
+                None,
                 None,
                 None,
             )),
@@ -600,6 +609,7 @@ mod tests {
             UUID4::from("00000000-0000-4000-8000-000000000012"),
             UnixNanos::from(1),
             Some(params.clone()),
+            None,
             None,
         ));
 

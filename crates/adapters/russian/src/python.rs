@@ -108,6 +108,7 @@ fn opening_order_query(
         venue_order_id,
         None,
         None,
+        None,
     )
 }
 
@@ -124,6 +125,7 @@ fn order_status_query(
         instrument_id,
         start_ns.map(Into::into),
         end_ns.map(Into::into),
+        None,
         None,
         None,
     )
@@ -161,6 +163,7 @@ fn fill_query(
         venue_order_id,
         start_ns.map(Into::into),
         end_ns.map(Into::into),
+        None,
         None,
         None,
     )
@@ -9270,6 +9273,7 @@ impl PyTBankProductionExecutionClientConfig {
             UUID4::new(),
             get_atomic_clock_realtime().get_time_ns(),
             instrument_id,
+            None,
             None,
             None,
             None,

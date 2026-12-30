@@ -129,7 +129,7 @@ impl Request {
 
         match self.kind {
             OrderStatus::PendingUpdate => {
-                let mut event = OrderModifyDenied::new(
+                let event = OrderModifyDenied::new(
                     self.trader,
                     self.strategy,
                     self.instrument,
@@ -140,12 +140,12 @@ impl Request {
                     at,
                     self.venue,
                     Some(account),
+                    Some(self.id),
                 );
-                event.causation_id = Some(self.id);
                 Some(OrderEventAny::ModifyDenied(event))
             }
             OrderStatus::PendingCancel => {
-                let mut event = OrderCancelDenied::new(
+                let event = OrderCancelDenied::new(
                     self.trader,
                     self.strategy,
                     self.instrument,
@@ -156,8 +156,8 @@ impl Request {
                     at,
                     self.venue,
                     Some(account),
+                    Some(self.id),
                 );
-                event.causation_id = Some(self.id);
                 Some(OrderEventAny::CancelDenied(event))
             }
             _ => None,
@@ -461,8 +461,9 @@ pub(crate) mod tests {
             20.into(),
             None,
             None,
+            None,
         );
-        let mut marker = OrderPendingUpdate::new(
+        let marker = OrderPendingUpdate::new(
             cmd.trader_id,
             cmd.strategy_id,
             cmd.instrument_id,
@@ -474,8 +475,8 @@ pub(crate) mod tests {
             false,
             cmd.venue_order_id,
             order.pending_update_quantity(cmd.quantity),
+            Some(cmd.command_id),
         );
-        marker.causation_id = Some(cmd.command_id);
         order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
         cmd
     }
@@ -544,8 +545,9 @@ pub(crate) mod tests {
             20.into(),
             None,
             None,
+            None,
         );
-        let mut marker = OrderPendingCancel::new(
+        let marker = OrderPendingCancel::new(
             cmd.trader_id,
             cmd.strategy_id,
             cmd.instrument_id,
@@ -556,8 +558,8 @@ pub(crate) mod tests {
             cmd.ts_init,
             false,
             cmd.venue_order_id,
+            Some(cmd.command_id),
         );
-        marker.causation_id = Some(cmd.command_id);
         order.apply(OrderEventAny::PendingCancel(marker)).unwrap();
         cmd
     }
@@ -618,6 +620,7 @@ pub(crate) mod tests {
             first.ts_init,
             None,
             None,
+            None,
         );
         assert!(client.batch_modify_orders(batch).is_err());
 
@@ -640,6 +643,7 @@ pub(crate) mod tests {
             vec![cancel.clone(), cancel.clone()],
             UUID4::new(),
             cancel.ts_init,
+            None,
             None,
             None,
         );

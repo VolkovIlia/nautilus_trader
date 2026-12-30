@@ -952,8 +952,9 @@ mod tests {
                 14.into(),
                 None,
                 None,
+                None,
             );
-            let mut marker = OrderPendingUpdate::new(
+            let marker = OrderPendingUpdate::new(
                 trader,
                 strategy,
                 cmd.instrument_id,
@@ -965,8 +966,8 @@ mod tests {
                 false,
                 cmd.venue_order_id,
                 order.pending_update_quantity(cmd.quantity),
+                Some(cmd.command_id),
             );
-            marker.causation_id = Some(cmd.command_id);
             order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
             changes.push((*request, cmd.command_id));
             commands.push(cmd);

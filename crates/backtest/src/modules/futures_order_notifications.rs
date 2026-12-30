@@ -45,8 +45,8 @@ pub struct FuturesOrderNotification {
 
 #[derive(Clone, Copy)]
 pub(super) enum Transition<'a> {
-    Submitted,
-    Accepted,
+    Submitted(UUID4),
+    Accepted(UUID4),
     Updated {
         price: Price,
         quantity: Quantity,
@@ -108,11 +108,29 @@ pub(super) fn notification(
     ))?;
     let event_id = stable_id(&("futures-order-event-v1", scope, &order.id, sequence))?;
     let event = match transition {
-        Transition::Submitted => OrderEventAny::Submitted(OrderSubmitted::new(
-            trader, strategy, instrument, id, account, event_id, at, at,
+        Transition::Submitted(command_id) => OrderEventAny::Submitted(OrderSubmitted::new(
+            trader,
+            strategy,
+            instrument,
+            id,
+            account,
+            event_id,
+            at,
+            at,
+            Some(command_id),
         )),
-        Transition::Accepted => OrderEventAny::Accepted(OrderAccepted::new(
-            trader, strategy, instrument, id, venue, account, event_id, at, at, false,
+        Transition::Accepted(command_id) => OrderEventAny::Accepted(OrderAccepted::new(
+            trader,
+            strategy,
+            instrument,
+            id,
+            venue,
+            account,
+            event_id,
+            at,
+            at,
+            false,
+            Some(command_id),
         )),
         Transition::Updated {
             price,
@@ -123,7 +141,7 @@ pub(super) fn notification(
                 quantity.as_decimal() == order.quantity && price.as_decimal() == order.limit,
                 "modification differs from accepted reservation"
             );
-            let mut update = OrderUpdated::new(
+            let update = OrderUpdated::new(
                 trader,
                 strategy,
                 instrument,
@@ -139,8 +157,8 @@ pub(super) fn notification(
                 None,
                 None,
                 false,
+                Some(command_id),
             );
-            update.causation_id = Some(command_id);
             OrderEventAny::Updated(update)
         }
         Transition::Canceled | Transition::CancelConfirmed(_) => {
@@ -155,6 +173,7 @@ pub(super) fn notification(
                 false,
                 Some(venue),
                 Some(account),
+                None,
                 None,
             );
 
@@ -174,6 +193,7 @@ pub(super) fn notification(
             false,
             Some(venue),
             Some(account),
+            None,
         )),
         Transition::Filled {
             trade,
@@ -217,6 +237,7 @@ pub(super) fn notification(
                 false,
                 Some(position),
                 Some(money),
+                None,
                 None,
             ))
         }

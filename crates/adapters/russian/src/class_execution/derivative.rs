@@ -997,6 +997,7 @@ impl ClassScope {
             None,
             None,
             None,
+            None,
         );
         let mut reports = self
             .quiet_derivative_orders(owner, &batch, true, Some(venue), retained, Vec::new())
@@ -2842,6 +2843,7 @@ mod tests {
             12.into(),
             15.into(),
             true,
+            None,
         );
         let order = OrderAny::from_events(vec![
             OrderEventAny::Initialized(init),
@@ -2885,6 +2887,7 @@ mod tests {
             None,
             UUID4::new(),
             16.into(),
+            None,
             None,
             None,
         );
@@ -3004,6 +3007,7 @@ mod tests {
             12.into(),
             15.into(),
             reconciled,
+            None,
         );
         let mut order = OrderAny::from_events(vec![
             OrderEventAny::Initialized(init),
@@ -3205,6 +3209,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(ObserverOrderQuery::Single(&one).selects_cancellation(&order));
         one.venue_order_id = Some(VenueOrderId::from("OTHER"));
@@ -3220,6 +3225,7 @@ mod tests {
             None,
             Some(at),
             Some(at),
+            None,
             None,
             None,
         );
@@ -3316,6 +3322,7 @@ mod tests {
             Some(instrument),
             start.map(Into::into),
             end.map(Into::into),
+            None,
             None,
             None,
         );
@@ -3956,6 +3963,7 @@ mod tests {
             at,
             None,
             None,
+            None,
         );
         let increase = old
             .prepare_replacement(&command, cached, item, terms, at, 100)
@@ -4054,6 +4062,7 @@ mod tests {
             Some(VenueOrderId::from("V-001")),
             UUID4::new(),
             clock(),
+            None,
             None,
             None,
         );
@@ -4533,6 +4542,7 @@ mod tests {
             Some(VenueOrderId::from("unknown")),
             None,
             None,
+            None,
         );
         let batch = GenerateOrderStatusReports::new(
             UUID4::new(),
@@ -4543,12 +4553,14 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let positions = GeneratePositionStatusReports::new(
             UUID4::new(),
             10.into(),
             Some(instrument),
+            None,
             None,
             None,
             None,

@@ -306,6 +306,7 @@ impl ReconciledSpotHistory {
             None,
             None,
             None,
+            None,
         );
         let mut reports = self.subsequent_order_reports(
             current,

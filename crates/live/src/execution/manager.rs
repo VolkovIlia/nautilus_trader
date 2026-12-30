@@ -1889,6 +1889,7 @@ impl ExecutionManager {
                 order.trigger_price(),
                 None,
                 order.is_quote_quantity(),
+                None,
             )));
         }
 
@@ -2760,6 +2761,7 @@ impl ExecutionManager {
             None,
             None,
             None,
+            None,
         );
 
         command.log_receipt_level = LogLevel::Debug;
@@ -2885,6 +2887,7 @@ impl ExecutionManager {
             ts_now,
             None,
             None, // correlation_id
+            None, // causation_id
         ))
     }
 
@@ -3168,6 +3171,7 @@ impl ExecutionManager {
                 order.venue_order_id(),
                 None,
                 None,
+                None,
             );
 
             targeted_queries.push(TargetedOrderQuery {
@@ -3364,6 +3368,7 @@ impl ExecutionManager {
             None, // end
             None, // params
             None, // correlation_id
+            None, // causation_id
         );
 
         command.log_receipt_level = LogLevel::Debug;
@@ -3488,6 +3493,7 @@ impl ExecutionManager {
                     Some(query_end),
                     None,
                     Some(check.command.command_id),
+                    None,
                 );
 
                 command.log_receipt_level = LogLevel::Debug;
@@ -6196,6 +6202,7 @@ impl ExecutionManager {
             None, // exec_algorithm_params
             None, // exec_spawn_id
             tags,
+            Some(report.report_id),
         )?;
 
         initialize_external_order_price(&mut initialized, report, has_fills);
@@ -6625,6 +6632,7 @@ impl ExecutionManager {
             true, // reconciliation
             fill.venue_position_id,
             Some(fill.commission),
+            None,
             None,
         );
 
@@ -8586,6 +8594,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             filtered_orders: vec![order],
             client_coverage: IndexMap::from([(
@@ -8659,6 +8668,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             filtered_orders: vec![order],
             client_coverage: IndexMap::from([(
@@ -8727,6 +8737,7 @@ pub(crate) mod tests {
                 false,
                 None,
                 Some(start),
+                None,
                 None,
                 None,
                 None,
@@ -8811,6 +8822,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             filtered_orders: vec![order],
             client_coverage: IndexMap::from([(
@@ -8886,6 +8898,7 @@ pub(crate) mod tests {
                 false,
                 None,
                 Some(cutoff),
+                None,
                 None,
                 None,
                 None,
@@ -13351,6 +13364,7 @@ pub(crate) mod tests {
                     None,
                     Some(Price::from("106.00")),
                     order.is_quote_quantity(),
+                    None,
                 )))
                 .unwrap();
             order
@@ -13490,6 +13504,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     false,
+                    None,
                 )))
                 .unwrap();
             manager.sync_inflight_after_report(&client_order_id);
@@ -13619,6 +13634,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     false,
+                    None,
                 )))
                 .unwrap();
             manager.sync_inflight_after_report(&client_order_id);
@@ -13669,6 +13685,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     false,
+                    None,
                 )))
                 .unwrap();
             order

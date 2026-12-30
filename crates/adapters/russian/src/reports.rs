@@ -2074,6 +2074,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         validate_open_order_query(&cmd).unwrap();
         cmd.end = Some(19_u64.into());
@@ -2115,6 +2116,7 @@ mod tests {
             Some(venue),
             None,
             Some(1.into()),
+            None,
             None,
             None,
         );
@@ -2183,6 +2185,7 @@ mod tests {
             Some(venue),
             Some(at),
             Some(at),
+            None,
             None,
             None,
         );

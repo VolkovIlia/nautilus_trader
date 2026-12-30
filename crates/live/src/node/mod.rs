@@ -4637,6 +4637,7 @@ mod tests {
             UUID4::new(),
             10.into(),
             None,
+            None,
         );
         assert_eq!(
             client
@@ -6075,6 +6076,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )
             })
             .collect();
@@ -6087,6 +6089,7 @@ mod tests {
             cancels,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ));
@@ -6166,6 +6169,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         node.process_exec_command(
@@ -6243,6 +6247,7 @@ mod tests {
             Some(venue),
             UUID4::new(),
             17.into(),
+            None,
             None,
             None,
         ));
@@ -6361,6 +6366,7 @@ mod tests {
                 17.into(),
                 None,
                 None,
+                None,
             );
 
             if batch {
@@ -6372,6 +6378,7 @@ mod tests {
                     vec![command],
                     UUID4::new(),
                     19.into(),
+                    None,
                     None,
                     None,
                 ))
@@ -6393,6 +6400,7 @@ mod tests {
                 17.into(),
                 None,
                 None,
+                None,
             );
 
             if batch {
@@ -6404,6 +6412,7 @@ mod tests {
                     vec![command],
                     UUID4::new(),
                     19.into(),
+                    None,
                     None,
                     None,
                 ))
@@ -6515,6 +6524,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         );
 
@@ -6713,6 +6723,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
             ))
         } else {
@@ -8931,6 +8942,7 @@ mod tests {
                         UnixNanos::default(),
                         None,
                         None,
+                        None,
                     )),
                 )
                 .into(),
@@ -10824,6 +10836,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
 
             if batch {
@@ -10835,6 +10848,7 @@ mod tests {
                     vec![cancel],
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -10856,6 +10870,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
 
             if batch {
@@ -10867,6 +10882,7 @@ mod tests {
                     vec![modify],
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -11480,6 +11496,7 @@ mod tests {
                         "SIM-001".into(),
                         UUID4::new(),
                         37.into(),
+                        None,
                         None,
                         None,
                     )),
@@ -12932,6 +12949,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             );
 
             let (failed, failed_started, fail) = shutdown_report_client(true, Duration::ZERO);
@@ -13026,6 +13044,7 @@ mod tests {
                 UUID4::new(),
                 0.into(),
                 true,
+                None,
                 None,
                 None,
                 None,

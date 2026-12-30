@@ -261,7 +261,8 @@ pub trait ExecutionAlgorithm: DataActor {
         Self: ExecutionAlgorithmNative,
     {
         let core = ExecutionAlgorithmNative::exec_algorithm_core_mut(self);
-        with_denials(|events| deny_primary(core, order, reason, None, events))
+        let cause = core.submit_command_id(&order.client_order_id());
+        with_denials(|events| deny_primary(core, order, reason, cause, events))
     }
 
     /// Handles a cancel order command for algorithm-managed orders.
@@ -309,7 +310,11 @@ pub trait ExecutionAlgorithm: DataActor {
     }
 
     /// Generates an `OrderCanceled` event for an order.
-    fn generate_order_canceled(&mut self, order: &OrderAny) -> OrderCanceled
+    fn generate_order_canceled(
+        &mut self,
+        order: &OrderAny,
+        causation_id: Option<UUID4>,
+    ) -> OrderCanceled
     where
         Self: ExecutionAlgorithmNative,
     {
@@ -329,6 +334,7 @@ pub trait ExecutionAlgorithm: DataActor {
             order.venue_order_id(),
             order.account_id(),
             None,
+            causation_id,
         )
     }
 
@@ -358,8 +364,8 @@ pub trait ExecutionAlgorithm: DataActor {
             false, // reconciliation
             order.venue_order_id(),
             quantity,
+            Some(command_id),
         )
-        .with_causation_id(Some(command_id))
     }
 
     /// Generates an `OrderPendingCancel` event for an order.
@@ -375,7 +381,7 @@ pub trait ExecutionAlgorithm: DataActor {
             .clock_mut()
             .timestamp_ns();
 
-        let mut event = OrderPendingCancel::new(
+        OrderPendingCancel::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -386,9 +392,8 @@ pub trait ExecutionAlgorithm: DataActor {
             ts_now,
             false, // reconciliation
             order.venue_order_id(),
-        );
-        event.causation_id = Some(command_id);
-        event
+            Some(command_id),
+        )
     }
 
     /// Spawns a market order from a primary order.
@@ -619,7 +624,9 @@ pub trait ExecutionAlgorithm: DataActor {
         new_qty.precision = primary_qty.precision;
 
         let core = ExecutionAlgorithmNative::exec_algorithm_core_mut(self);
-        update_primary_quantity(core, primary, new_qty).expect("Failed to update order in cache");
+        let causation_id = core.submit_command_id(&primary.client_order_id());
+        update_primary_quantity(core, primary, new_qty, causation_id)
+            .expect("Failed to update order in cache");
     }
 
     /// Restores a spawn reduction while the cached primary order remains local.
@@ -704,8 +711,8 @@ pub trait ExecutionAlgorithm: DataActor {
 
         let mut restored_qty = primary.quantity() + net_restore_qty;
         restored_qty.precision = primary.quantity().precision;
-
-        let event = match apply_primary_quantity(core, &mut primary, restored_qty) {
+        let causation_id = Some(order.last_event().event_id());
+        let event = match apply_primary_quantity(core, &mut primary, restored_qty, causation_id) {
             Ok(event) => event,
             Err(e) => {
                 log::warn!("Failed to update primary order in cache: {e}");
@@ -812,8 +819,8 @@ pub trait ExecutionAlgorithm: DataActor {
 
         let mut new_qty = primary_qty - rededuct_qty;
         new_qty.precision = primary_qty.precision;
-
-        let event = match apply_primary_quantity(core, &mut primary, new_qty) {
+        let causation_id = Some(order.last_event().event_id());
+        let event = match apply_primary_quantity(core, &mut primary, new_qty, causation_id) {
             Ok(event) => event,
             Err(e) => {
                 log::warn!("Failed to update primary order in cache: {e}");
@@ -963,6 +970,7 @@ pub trait ExecutionAlgorithm: DataActor {
             ts_init,
             None, // params,
             None, // correlation_id
+            None, // causation_id
         );
 
         if ExecutionAlgorithmNative::exec_algorithm_core_mut(self)
@@ -1064,6 +1072,7 @@ pub trait ExecutionAlgorithm: DataActor {
             trigger_price,
             None, // protection_price
             order.is_quote_quantity(),
+            None,
         );
 
         let event = OrderEventAny::Updated(updated);
@@ -1151,6 +1160,7 @@ pub trait ExecutionAlgorithm: DataActor {
             ts_init,
             None, // params,
             None, // correlation_id
+            None, // causation_id
         );
 
         if ExecutionAlgorithmNative::exec_algorithm_core_mut(self)
@@ -1624,6 +1634,10 @@ where
 
     let core = algo.exec_algorithm_core_mut();
     let ts_init = core.clock_mut().timestamp_ns();
+    let causation_id = order
+        .exec_spawn_id()
+        .and_then(|id| core.submit_command_id(&id))
+        .or_else(|| core.submit_command_id(&order.client_order_id()));
 
     // For spawned orders, use the parent's strategy ID
     let strategy_id = order.strategy_id();
@@ -1658,6 +1672,7 @@ where
         UUID4::new(),
         ts_init,
         None, // correlation_id
+        causation_id,
     );
 
     if core.config.log_commands {
@@ -1674,14 +1689,16 @@ where
 {
     let id = command.client_order_id;
 
-    let (order, is_pending_cancel, dispatched, client_id) = {
-        let cache = ExecutionAlgorithmNative::exec_algorithm_core_mut(algo).cache_ref();
+    let (order, is_pending_cancel, dispatched, client_id, is_cancel_all_derived) = {
+        let cache_rc = ExecutionAlgorithmNative::exec_algorithm_core_mut(algo).cache_rc();
+        let mut cache = cache_rc.borrow_mut();
 
         (
             cache.order_owned(&id),
             cache.is_order_pending_cancel_local(&id),
             cache.is_order_dispatched(&id),
             cache.client_id(&id).copied(),
+            cache.take_cancel_all_derived_command(&command.command_id),
         )
     };
 
@@ -1713,7 +1730,7 @@ where
 
     if dispatched {
         // The engine sends derived cancels after calling the client's cancel-all
-        if command.causation_id.is_none() {
+        if !is_cancel_all_derived {
             let mut command = command;
             command.client_id = command.client_id.or(client_id);
             msgbus::send_trading_command(
@@ -1725,7 +1742,8 @@ where
         return Ok(());
     }
 
-    let event = OrderEventAny::Canceled(algo.generate_order_canceled(&order));
+    let canceled = algo.generate_order_canceled(&order, Some(command.command_id));
+    let event = OrderEventAny::Canceled(canceled);
 
     let order = {
         let cache_rc = ExecutionAlgorithmNative::exec_algorithm_core_mut(algo).cache_rc();
@@ -1784,8 +1802,9 @@ fn update_primary_quantity(
     core: &mut ExecutionAlgorithmCore,
     primary: &mut OrderAny,
     new_qty: Quantity,
+    causation_id: Option<UUID4>,
 ) -> anyhow::Result<()> {
-    let event = apply_primary_quantity(core, primary, new_qty)?;
+    let event = apply_primary_quantity(core, primary, new_qty, causation_id)?;
     publish_order_event(&event);
     Ok(())
 }
@@ -1794,6 +1813,7 @@ fn apply_primary_quantity(
     core: &mut ExecutionAlgorithmCore,
     primary: &mut OrderAny,
     new_qty: Quantity,
+    causation_id: Option<UUID4>,
 ) -> anyhow::Result<OrderEventAny> {
     let ts_now = core.clock_mut().timestamp_ns();
 
@@ -1813,6 +1833,7 @@ fn apply_primary_quantity(
         None, // trigger_price
         None, // protection_price
         primary.is_quote_quantity(),
+        causation_id,
     );
 
     let event = OrderEventAny::Updated(updated);
@@ -1941,18 +1962,21 @@ where
         TradingCommand::SubmitOrder(cmd) => {
             algo.subscribe_to_strategy_events(cmd.strategy_id);
             let core = ExecutionAlgorithmNative::exec_algorithm_core_mut(algo);
-            core.remember_submit_params(cmd.client_order_id, cmd.params.clone());
             let order = core.get_order(&cmd.client_order_id)?;
+            core.remember_submit_params(cmd.client_order_id, cmd.params.clone());
+            core.remember_submit_command_id(cmd.client_order_id, cmd.command_id);
             Ok(Some(Primary::Order(order)))
         }
         TradingCommand::SubmitOrderList(cmd) => {
             algo.subscribe_to_strategy_events(cmd.strategy_id);
             let core = ExecutionAlgorithmNative::exec_algorithm_core_mut(algo);
+            let orders = core.get_orders_for_list(&cmd.order_list)?;
+
             for client_order_id in &cmd.order_list.client_order_ids {
                 core.remember_submit_params(*client_order_id, cmd.params.clone());
+                core.remember_submit_command_id(*client_order_id, cmd.command_id);
             }
 
-            let orders = core.get_orders_for_list(&cmd.order_list)?;
             Ok(Some(Primary::List(cmd.order_list, orders)))
         }
         TradingCommand::ModifyOrder(cmd) => algo.handle_modify_order(cmd).map(|()| None),
@@ -2255,6 +2279,7 @@ trait DenialContext: DataActorNative {
 impl DenialContext for ExecutionAlgorithmCore {
     fn discard_submit_params(&mut self, id: ClientOrderId) {
         self.remove_submit_params(&id);
+        self.remove_submit_command_id(&id);
     }
 }
 
@@ -2318,7 +2343,12 @@ fn deny_inactive_command(
             result?;
         }
         TradingCommand::ModifyOrder(cmd) => deny_modify_command(core, &cmd, reason, events)?,
-        TradingCommand::CancelOrder(cmd) => deny_cancel_command(core, &cmd, reason, events)?,
+        TradingCommand::CancelOrder(cmd) => {
+            core.cache_rc()
+                .borrow_mut()
+                .take_cancel_all_derived_command(&cmd.command_id);
+            deny_cancel_command(core, &cmd, reason, events)?;
+        }
         _ => log::warn!("Unhandled command type: {command}"),
     }
 
@@ -2363,7 +2393,7 @@ fn deny_primary(
     registered_trader_id(core)?;
     let ts_now = core.clock_mut().timestamp_ns();
 
-    let mut event = OrderDenied::new(
+    let event = OrderDenied::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -2372,9 +2402,9 @@ fn deny_primary(
         UUID4::new(),
         ts_now,
         ts_now,
+        cause,
     );
 
-    event.causation_id = cause;
     let event = OrderEventAny::Denied(event);
 
     let publish_initialized = {
@@ -2424,7 +2454,7 @@ fn deny_modify_command(
         .order(&command.client_order_id)
         .map(|order| order.clone());
 
-    let mut event = OrderModifyDenied::new(
+    let event = OrderModifyDenied::new(
         order.as_ref().map_or(command.trader_id, Order::trader_id),
         order
             .as_ref()
@@ -2444,8 +2474,9 @@ fn deny_modify_command(
             .and_then(Order::venue_order_id)
             .or(command.venue_order_id),
         order.as_ref().and_then(Order::account_id),
+        Some(command.command_id),
     );
-    event.causation_id = Some(command.command_id);
+
     let event = OrderEventAny::ModifyDenied(event);
     apply_command_denied(core, event, events)
 }
@@ -2463,7 +2494,7 @@ fn deny_cancel_command(
         .order(&command.client_order_id)
         .map(|order| order.clone());
 
-    let mut event = OrderCancelDenied::new(
+    let event = OrderCancelDenied::new(
         order.as_ref().map_or(command.trader_id, Order::trader_id),
         order
             .as_ref()
@@ -2481,8 +2512,9 @@ fn deny_cancel_command(
             .and_then(Order::venue_order_id)
             .or(command.venue_order_id),
         order.as_ref().and_then(Order::account_id),
+        Some(command.command_id),
     );
-    event.causation_id = Some(command.command_id);
+
     apply_command_denied(core, OrderEventAny::CancelDenied(event), events)
 }
 
@@ -4725,6 +4757,7 @@ mod tests {
             UUID4::new(),
             0.into(),
             None,
+            None,
         );
         algo.execute(TradingCommand::SubmitOrder(command)).unwrap();
 
@@ -4925,6 +4958,7 @@ mod tests {
             UUID4::new(),
             0.into(),
             None,
+            None,
         );
         algo.execute(TradingCommand::SubmitOrderList(command))
             .unwrap();
@@ -4975,7 +5009,7 @@ mod tests {
             None,
         ));
 
-        let event = algo.generate_order_canceled(&order);
+        let event = algo.generate_order_canceled(&order, None);
 
         assert_eq!(event.trader_id, TraderId::from("TRADER-001"));
         assert_eq!(event.strategy_id, StrategyId::from("STRAT-001"));
@@ -5040,6 +5074,7 @@ mod tests {
             0.into(),
             None,
             None,
+            None,
         );
         algo.handle_cancel_order(command).unwrap();
 
@@ -5097,6 +5132,7 @@ mod tests {
             order.venue_order_id(),
             cause,
             UnixNanos::from(17),
+            None,
             None,
             None,
         );
@@ -5171,6 +5207,7 @@ mod tests {
             0.into(),
             None,
             None,
+            None,
         );
 
         algo.execute(TradingCommand::ModifyOrder(command)).unwrap();
@@ -5227,8 +5264,13 @@ mod tests {
             0.into(),
             None,
             None,
+            None,
         )))
         .unwrap();
+        algo.core
+            .cache_rc()
+            .borrow_mut()
+            .mark_cancel_all_derived_command(cancel);
         algo.execute(TradingCommand::CancelOrder(CancelOrder::new(
             trader,
             None,
@@ -5240,8 +5282,16 @@ mod tests {
             0.into(),
             None,
             None,
+            None,
         )))
         .unwrap();
+        assert!(
+            !algo
+                .core
+                .cache_rc()
+                .borrow_mut()
+                .take_cancel_all_derived_command(&cancel),
+        );
         algo.execute(TradingCommand::SubmitOrder(SubmitOrder::from_order(
             &single,
             trader,
@@ -5272,6 +5322,7 @@ mod tests {
             None,
             list,
             0.into(),
+            None,
             None,
         )))
         .unwrap();
@@ -5344,6 +5395,7 @@ mod tests {
             None,
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         );

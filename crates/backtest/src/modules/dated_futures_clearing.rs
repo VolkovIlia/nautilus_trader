@@ -1987,7 +1987,12 @@ impl DatedFuturesClearingModule {
             &mut next.reservations,
             order.clone(),
         )?;
-        self.observe(&mut next, &order, at, Transition::Accepted)?;
+        self.observe(
+            &mut next,
+            &order,
+            at,
+            Transition::Accepted(command.command_id),
+        )?;
         self.stage_wallet(&mut state, next, at)
     }
 
@@ -2039,7 +2044,12 @@ impl DatedFuturesClearingModule {
             .context("unknown futures reservation")?
             .clone();
         next.reservations.cancel(&id, at)?;
-        self.observe(&mut next, &order, at, Transition::Canceled)?;
+        self.observe(
+            &mut next,
+            &order,
+            at,
+            Transition::CancelConfirmed(command.command_id),
+        )?;
         self.stage_wallet(&mut state, next, at)
     }
 

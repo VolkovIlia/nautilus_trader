@@ -555,6 +555,7 @@ impl CashBatch {
                         UUID4::new(),
                         at,
                         at,
+                        None,
                     ),
                 };
                 self.sender
@@ -606,6 +607,7 @@ impl CashBatch {
                     UUID4::new(),
                     at,
                     at,
+                    None,
                 );
                 self.sender
                     .send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
@@ -1513,6 +1515,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 at.into(),
+                None,
                 None,
                 None,
             );

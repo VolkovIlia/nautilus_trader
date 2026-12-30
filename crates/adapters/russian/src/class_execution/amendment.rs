@@ -845,8 +845,9 @@ mod tests {
             14.into(),
             None,
             None,
+            None,
         );
-        let mut marker = OrderPendingUpdate::new(
+        let marker = OrderPendingUpdate::new(
             cmd.trader_id,
             cmd.strategy_id,
             id,
@@ -858,8 +859,8 @@ mod tests {
             false,
             cmd.venue_order_id,
             order.pending_update_quantity(cmd.quantity),
+            Some(cmd.command_id),
         );
-        marker.causation_id = Some(cmd.command_id);
         order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
         cache.add_order(order, None, Some(client), false).unwrap();
         let commands = std::slice::from_ref(&cmd);
@@ -977,8 +978,9 @@ mod tests {
                 14.into(),
                 None,
                 None,
+                None,
             );
-            let mut marker = OrderPendingUpdate::new(
+            let marker = OrderPendingUpdate::new(
                 cmd.trader_id,
                 cmd.strategy_id,
                 cmd.instrument_id,
@@ -990,8 +992,8 @@ mod tests {
                 false,
                 cmd.venue_order_id,
                 order.pending_update_quantity(cmd.quantity),
+                Some(cmd.command_id),
             );
-            marker.causation_id = Some(cmd.command_id);
             order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
             cache.add_order(order, None, Some(client), false).unwrap();
             commands.push(cmd);
@@ -1010,6 +1012,7 @@ mod tests {
             commands.clone(),
             UUID4::new(),
             first.ts_init,
+            None,
             None,
             None,
         );

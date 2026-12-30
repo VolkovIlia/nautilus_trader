@@ -342,7 +342,7 @@ impl RiskEngine {
 
                         for order in &orders {
                             if order.status() == OrderStatus::Initialized {
-                                let denied = OrderEventAny::Denied(OrderDenied::new(
+                                let event = OrderDenied::new(
                                     order.trader_id(),
                                     order.strategy_id(),
                                     order.instrument_id(),
@@ -351,7 +351,10 @@ impl RiskEngine {
                                     UUID4::new(),
                                     timestamp,
                                     timestamp,
-                                ));
+                                    Some(submit_order_list.command_id),
+                                );
+
+                                let denied = OrderEventAny::Denied(event);
                                 let endpoint = MessagingSwitchboard::exec_engine_process();
                                 msgbus::send_order_event(endpoint, denied);
                             }
@@ -442,7 +445,7 @@ impl RiskEngine {
     ) -> OrderEventAny {
         let timestamp = clock.borrow().timestamp_ns();
 
-        let mut event = OrderDenied::new(
+        let event = OrderDenied::new(
             submit_order.trader_id,
             submit_order.strategy_id,
             submit_order.instrument_id,
@@ -451,9 +454,9 @@ impl RiskEngine {
             UUID4::new(),
             timestamp,
             timestamp,
+            Some(submit_order.command_id),
         );
 
-        event.causation_id = Some(submit_order.command_id);
         OrderEventAny::Denied(event)
     }
 
@@ -465,7 +468,7 @@ impl RiskEngine {
     ) -> OrderEventAny {
         let timestamp = clock.borrow().timestamp_ns();
 
-        let mut event = OrderModifyDenied::new(
+        let event = OrderModifyDenied::new(
             order.map_or(command.trader_id, Order::trader_id),
             order.map_or(command.strategy_id, Order::strategy_id),
             order.map_or(command.instrument_id, Order::instrument_id),
@@ -476,8 +479,9 @@ impl RiskEngine {
             timestamp,
             order.and_then(Order::venue_order_id),
             order.and_then(Order::account_id),
+            Some(command.command_id),
         );
-        event.causation_id = Some(command.command_id);
+
         OrderEventAny::ModifyDenied(event)
     }
 
@@ -2895,7 +2899,13 @@ impl RiskEngine {
         };
 
         let full_position_exit = self.is_full_position_exit(&command, &instrument, &order);
-        if !self.check_order(&instrument, &order, full_position_exit) {
+
+        if !self.check_order(
+            &instrument,
+            &order,
+            full_position_exit,
+            Some(command.command_id),
+        ) {
             return; // Denied
         }
 
@@ -2903,7 +2913,7 @@ impl RiskEngine {
             &instrument,
             &[order],
             full_position_exit,
-            RiskCheck::Submit,
+            RiskCheck::Submit(command.command_id),
             command.client_id,
         ) else {
             return; // Denied
@@ -3132,7 +3142,7 @@ impl RiskEngine {
                     },
                 "dated list requires independent orders with the same account owner"
             );
-            let mut child = SubmitOrder::new(
+            let child = SubmitOrder::new(
                 command.trader_id,
                 command.client_id,
                 command.strategy_id,
@@ -3145,8 +3155,8 @@ impl RiskEngine {
                 UUID4::new(),
                 command.ts_init,
                 command.correlation_id,
+                Some(command.command_id),
             );
-            child.causation_id = Some(command.command_id);
             orders.push(child);
         }
         Ok(orders)
@@ -3244,6 +3254,7 @@ impl RiskEngine {
                     order_list_id: command.order_list.id,
                 }
                 .to_string(),
+                Some(command.command_id),
             );
             return; // Denied
         }
@@ -3276,18 +3287,19 @@ impl RiskEngine {
                         instrument_id: order.instrument_id(),
                     }
                     .to_string(),
+                    Some(command.command_id),
                 );
                 return; // Denied
             };
 
-            if !self.check_order(instrument, order, false) {
+            if !self.check_order(instrument, order, false, Some(command.command_id)) {
                 let reason = OrderDeniedReason::OrderListDenied {
                     order_list_id: command.order_list.id,
                 }
                 .to_string();
 
-                self.deny_order_list(&orders[..index], &reason);
-                self.deny_order_list(&orders[index + 1..], &reason);
+                self.deny_order_list(&orders[..index], &reason, Some(command.command_id));
+                self.deny_order_list(&orders[index + 1..], &reason, Some(command.command_id));
                 return; // Denied
             }
         }
@@ -3301,6 +3313,7 @@ impl RiskEngine {
                     instrument_id: command.instrument_id,
                 }
                 .to_string(),
+                Some(command.command_id),
             );
             return; // Denied
         };
@@ -3309,7 +3322,7 @@ impl RiskEngine {
             &representative,
             &orders,
             false,
-            RiskCheck::Submit,
+            RiskCheck::Submit(command.command_id),
             command.client_id,
         ) else {
             self.deny_order_list(
@@ -3318,6 +3331,7 @@ impl RiskEngine {
                     order_list_id: command.order_list.id,
                 }
                 .to_string(),
+                Some(command.command_id),
             );
             return; // Denied
         };
@@ -3774,6 +3788,7 @@ impl RiskEngine {
                 }),
                 None,
                 order.is_quote_quantity(),
+                None,
             ));
 
             orders.push(projected);
@@ -3796,21 +3811,30 @@ impl RiskEngine {
         instrument: &InstrumentAny,
         order: &OrderAny,
         full_position_exit: bool,
+        causation_id: Option<UUID4>,
     ) -> bool {
         if instrument.instrument_class() == InstrumentClass::Bond {
-            self.deny_order(order, "Bond order requires dated settlement economics");
+            self.deny_order(
+                order,
+                "Bond order requires dated settlement economics",
+                causation_id,
+            );
             return false;
         }
 
-        if !self.check_order_price(instrument, order)
-            || !self.check_order_quantity(instrument, order, full_position_exit)
+        if !self.check_order_price(instrument, order, causation_id)
+            || !self.check_order_quantity(instrument, order, full_position_exit, causation_id)
         {
             return false; // Denied
         }
 
         if order.time_in_force() == TimeInForce::Gtd {
             let Some(expire_time) = order.expire_time() else {
-                self.deny_order(order, &OrderDeniedReason::MissingExpireTime.to_string());
+                self.deny_order(
+                    order,
+                    &OrderDeniedReason::MissingExpireTime.to_string(),
+                    causation_id,
+                );
                 return false; // Denied
             };
 
@@ -3821,6 +3845,7 @@ impl RiskEngine {
                         expire_time: expire_time.to_rfc3339(),
                     }
                     .to_string(),
+                    causation_id,
                 );
                 return false; // Denied
             }
@@ -3829,11 +3854,16 @@ impl RiskEngine {
         true
     }
 
-    fn check_order_price(&self, instrument: &InstrumentAny, order: &OrderAny) -> bool {
+    fn check_order_price(
+        &self,
+        instrument: &InstrumentAny,
+        order: &OrderAny,
+        causation_id: Option<UUID4>,
+    ) -> bool {
         if order.price().is_some() {
             let reason = Self::check_price(instrument, order.price(), OrderPriceField::Price);
             if let Some(reason) = reason {
-                self.deny_order(order, &reason.to_string());
+                self.deny_order(order, &reason.to_string(), causation_id);
                 return false; // Denied
             }
         }
@@ -3846,7 +3876,7 @@ impl RiskEngine {
             );
 
             if let Some(reason) = reason {
-                self.deny_order(order, &reason.to_string());
+                self.deny_order(order, &reason.to_string(), causation_id);
                 return false; // Denied
             }
         }
@@ -3859,6 +3889,7 @@ impl RiskEngine {
         instrument: &InstrumentAny,
         order: &OrderAny,
         full_position_exit: bool,
+        causation_id: Option<UUID4>,
     ) -> bool {
         let reason = Self::check_quantity(
             instrument,
@@ -3868,7 +3899,7 @@ impl RiskEngine {
         );
 
         if let Some(reason) = reason {
-            self.deny_order(order, &reason.to_string());
+            self.deny_order(order, &reason.to_string(), causation_id);
             return false; // Denied
         }
 
@@ -4740,7 +4771,7 @@ impl RiskEngine {
                 };
 
                 if let Some(ref order) = order {
-                    self.deny_order(order, reason);
+                    self.deny_order(order, reason, Some(command.command_id));
                 } else {
                     log::error!(
                         "Cannot deny order: not found in cache for {}",
@@ -4753,7 +4784,7 @@ impl RiskEngine {
                     .cache
                     .borrow()
                     .orders_for_ids(&command.order_list.client_order_ids, &command);
-                self.deny_order_list(&orders, reason);
+                self.deny_order_list(&orders, reason, Some(command.command_id));
             }
             TradingCommand::ModifyOrder(change) => {
                 let order = Self::get_existing_order(&self.cache, &change);
@@ -4771,7 +4802,7 @@ impl RiskEngine {
         }
     }
 
-    fn deny_order(&self, order: &OrderAny, reason: &str) {
+    fn deny_order(&self, order: &OrderAny, reason: &str, causation_id: Option<UUID4>) {
         log::warn!(
             "SubmitOrder for {} DENIED: {}",
             order.client_order_id(),
@@ -4800,7 +4831,7 @@ impl RiskEngine {
             }
         }
 
-        let denied = OrderEventAny::Denied(OrderDenied::new(
+        let event = OrderDenied::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -4809,16 +4840,19 @@ impl RiskEngine {
             UUID4::new(),
             self.clock.borrow().timestamp_ns(),
             self.clock.borrow().timestamp_ns(),
-        ));
+            causation_id,
+        );
+
+        let denied = OrderEventAny::Denied(event);
 
         let endpoint = MessagingSwitchboard::exec_engine_process();
         msgbus::send_order_event(endpoint, denied);
     }
 
-    fn deny_order_list(&self, orders: &[OrderAny], reason: &str) {
+    fn deny_order_list(&self, orders: &[OrderAny], reason: &str, causation_id: Option<UUID4>) {
         for order in orders {
             if !order.is_closed() {
-                self.deny_order(order, reason);
+                self.deny_order(order, reason, causation_id);
             }
         }
     }
@@ -4841,7 +4875,11 @@ impl RiskEngine {
                     };
 
                     if let Some(order) = order {
-                        self.deny_order(&order, &OrderDeniedReason::TradingHalted.to_string());
+                        self.deny_order(
+                            &order,
+                            &OrderDeniedReason::TradingHalted.to_string(),
+                            Some(submit_order.command_id),
+                        );
                     }
                 }
                 TradingCommand::SubmitOrderList(submit_order_list) => {
@@ -4849,7 +4887,11 @@ impl RiskEngine {
                         &submit_order_list.order_list.client_order_ids,
                         &submit_order_list,
                     );
-                    self.deny_order_list(&orders, &OrderDeniedReason::TradingHalted.to_string());
+                    self.deny_order_list(
+                        &orders,
+                        &OrderDeniedReason::TradingHalted.to_string(),
+                        Some(submit_order_list.command_id),
+                    );
                 }
                 _ => {}
             },
@@ -4877,6 +4919,7 @@ impl RiskEngine {
                                 instrument_id: order.instrument_id(),
                             }
                             .to_string(),
+                            Some(submit_order.command_id),
                         );
                     }
                 }
@@ -4894,6 +4937,7 @@ impl RiskEngine {
                                 instrument_id: order.instrument_id(),
                             }
                             .to_string(),
+                            Some(submit_order_list.command_id),
                         );
                     }
                 }
@@ -4957,7 +5001,7 @@ impl Reservation {
 
 #[derive(Clone, Copy)]
 enum RiskCheck<'a> {
-    Submit,
+    Submit(UUID4),
     Modify(&'a [OrderAny], &'a [ModifyOrder]),
 }
 
@@ -4974,7 +5018,7 @@ impl<'a> RiskCheck<'a> {
 
     fn reject(self, engine: &RiskEngine, order: &OrderAny, reason: &str) {
         match self {
-            Self::Submit => engine.deny_order(order, reason),
+            Self::Submit(command_id) => engine.deny_order(order, reason, Some(command_id)),
             Self::Modify(originals, commands) => {
                 for (index, command) in commands.iter().enumerate() {
                     if commands[..index]
@@ -4995,7 +5039,7 @@ impl<'a> RiskCheck<'a> {
 
     fn original(self, order: &OrderAny) -> Option<&'a OrderAny> {
         match self {
-            Self::Submit => None,
+            Self::Submit(_) => None,
             Self::Modify(originals, _) => originals
                 .iter()
                 .find(|original| original.client_order_id() == order.client_order_id()),
@@ -5913,7 +5957,7 @@ impl AccountRisk<'_> {
             log::debug!("Balance impact: {impact}");
         }
 
-        if matches!(self.check, RiskCheck::Submit)
+        if matches!(self.check, RiskCheck::Submit(_))
             && matches!(self.instrument, InstrumentAny::Equity(_))
             && self.independent_moex_sale(order)
             && !self.check_list_sale(order, quantity, price)
@@ -6048,7 +6092,7 @@ impl AccountRisk<'_> {
             || *cumulative + quantity.raw() <= available;
         *cumulative += reserved;
         let reducing = reducing && !matches!(self.account, AccountAny::Wallet(_));
-        if !matches!(self.check, RiskCheck::Submit)
+        if !matches!(self.check, RiskCheck::Submit(_))
             || matches!(self.account, AccountAny::Wallet(_))
             || !quantity.is_positive()
         {

@@ -120,6 +120,7 @@ fn moex_lot_change_rechecks_amendment(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
     assert_eq!(engine.validate_modify_order(&command), allowed);
     assert_eq!(saved.get_messages().is_empty(), allowed);
@@ -225,7 +226,7 @@ fn test_risk_increase_clamps_credits(
     msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
 
     let increase = engine.check_risk_increase(
-        RiskCheck::Submit,
+        RiskCheck::Submit(UUID4::new()),
         &order,
         Money::from(current),
         Money::from(previous),
@@ -245,11 +246,11 @@ fn test_risk_increase_at_money_bounds(engine: RiskEngine) {
     let maximum = Money::from_raw(MONEY_RAW_MAX, Currency::USD());
 
     assert_eq!(
-        engine.check_risk_increase(RiskCheck::Submit, &order, maximum, -maximum),
+        engine.check_risk_increase(RiskCheck::Submit(UUID4::new()), &order, maximum, -maximum),
         Some(maximum)
     );
     assert_eq!(
-        engine.check_risk_increase(RiskCheck::Submit, &order, -maximum, maximum),
+        engine.check_risk_increase(RiskCheck::Submit(UUID4::new()), &order, -maximum, maximum),
         Some(Money::zero(Currency::USD()))
     );
 }
@@ -272,11 +273,12 @@ fn test_risk_arithmetic_rejects_incompatible_currency(
     let mut total = Some(initial);
     let incoming = Money::from("7 GBP");
 
+    let command_id = UUID4::new();
     let accepted = if cumulative {
-        engine.accumulate_notional(RiskCheck::Submit, &order, &mut total, incoming)
+        engine.accumulate_notional(RiskCheck::Submit(command_id), &order, &mut total, incoming)
     } else {
         engine
-            .check_risk_increase(RiskCheck::Submit, &order, incoming, initial)
+            .check_risk_increase(RiskCheck::Submit(command_id), &order, incoming, initial)
             .is_some()
     };
 
@@ -300,6 +302,7 @@ fn test_risk_arithmetic_rejects_incompatible_currency(
     assert_eq!(event.instrument_id, order.instrument_id());
     assert_eq!(event.ts_event, UnixNanos::default());
     assert_eq!(event.ts_init, UnixNanos::default());
+    assert_eq!(event.causation_id, Some(command_id));
     assert_eq!(events[0].client_order_id(), order.client_order_id());
     assert_eq!(
         events[0].message(),
@@ -327,8 +330,9 @@ fn test_cash_sell_accumulation_rejects_overflow(engine: RiskEngine) {
     let mut total = initial;
     let account = CashAccount::default();
 
+    let command_id = UUID4::new();
     let accepted = engine.check_cash_sell_balance(
-        RiskCheck::Submit,
+        RiskCheck::Submit(command_id),
         &account,
         true,
         &order,
@@ -351,6 +355,7 @@ fn test_cash_sell_accumulation_rejects_overflow(engine: RiskEngine) {
     assert_eq!(event.instrument_id, order.instrument_id());
     assert_eq!(event.ts_event, UnixNanos::default());
     assert_eq!(event.ts_init, UnixNanos::default());
+    assert_eq!(event.causation_id, Some(command_id));
     assert_eq!(events[0].client_order_id(), order.client_order_id());
     assert_eq!(
         events[0].message(),
@@ -386,7 +391,14 @@ fn test_submit_orders_reject_invalid_notional_limit(mut engine: RiskEngine) {
     let (handler, saved) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
     msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
 
-    let accepted = engine.check_orders_risk(&instrument, &orders, false, RiskCheck::Submit, None);
+    let command_id = UUID4::new();
+    let accepted = engine.check_orders_risk(
+        &instrument,
+        &orders,
+        false,
+        RiskCheck::Submit(command_id),
+        None,
+    );
 
     let events = saved.get_messages();
     assert!(accepted.is_none());
@@ -403,6 +415,7 @@ fn test_submit_orders_reject_invalid_notional_limit(mut engine: RiskEngine) {
         assert_eq!(event.client_order_id, order.client_order_id());
         assert_eq!(event.ts_event, UnixNanos::default());
         assert_eq!(event.ts_init, UnixNanos::default());
+        assert_eq!(event.causation_id, Some(command_id));
         assert_eq!(
             event.reason,
             Ustr::from(
@@ -533,6 +546,7 @@ fn test_mixed_batch_routing_is_exclusive(mut engine: RiskEngine, #[case] scenari
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
         engine
             .cache
@@ -555,6 +569,7 @@ fn test_mixed_batch_routing_is_exclusive(mut engine: RiskEngine, #[case] scenari
         changes.clone(),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -684,6 +699,7 @@ fn test_mixed_list_checks_every_leg_before_dispatch(
         None,
         UUID4::new(),
         1.into(),
+        None,
         None,
     );
     let parent = cmd.command_id;
@@ -816,7 +832,7 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
             Some(account_id),
             None,
             false,
-            RiskCheck::Submit,
+            RiskCheck::Submit(UUID4::new()),
         )
     };
     let untargeted = make("UNBOUND", side, 1, true);
@@ -833,7 +849,11 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
         .set_netting_reduction_required(client, true);
     assert!(
         engine
-            .check_moex_derivative_exits(account_id, &[&untargeted], RiskCheck::Submit)
+            .check_moex_derivative_exits(
+                account_id,
+                &[&untargeted],
+                RiskCheck::Submit(UUID4::new())
+            )
             .is_err()
     );
     engine
@@ -842,7 +862,7 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
         .mark_orders_dispatched([first.client_order_id()]);
     assert!(
         engine
-            .check_moex_derivative_exits(account_id, &[&next], RiskCheck::Submit)
+            .check_moex_derivative_exits(account_id, &[&next], RiskCheck::Submit(UUID4::new()))
             .is_err()
     );
     engine
@@ -879,7 +899,11 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
     );
     assert!(
         engine
-            .check_moex_derivative_exits(AccountId::from("OTHER-001"), &[&small], RiskCheck::Submit)
+            .check_moex_derivative_exits(
+                AccountId::from("OTHER-001"),
+                &[&small],
+                RiskCheck::Submit(UUID4::new())
+            )
             .is_err()
     );
 
@@ -918,6 +942,7 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
         false,
         Some(venue),
         None,
+        None,
     ));
     first.apply(pending.clone()).unwrap();
     engine.cache.borrow_mut().update_order(&pending).unwrap();
@@ -945,7 +970,7 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
     }
     let admitted = || {
         engine
-            .check_moex_derivative_exits(account_id, &[&routed], RiskCheck::Submit)
+            .check_moex_derivative_exits(account_id, &[&routed], RiskCheck::Submit(UUID4::new()))
             .is_ok()
     };
     assert_eq!(admitted(), owned_entry);

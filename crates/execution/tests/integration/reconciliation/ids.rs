@@ -113,6 +113,7 @@ fn test_inferred_reconciliation_trade_ids_returns_only_verified_reconciliation_f
             UUID4::new(),
             1.into(),
             1.into(),
+            None,
         );
         order = OrderAny::from_events(vec![
             OrderEventAny::Initialized(held),

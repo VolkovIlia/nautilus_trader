@@ -6003,6 +6003,7 @@ pub(crate) mod tests {
             UUID4::new(),
             10.into(),
             10.into(),
+            None,
         );
         let mut cached = OrderAny::from_events(vec![
             OrderEventAny::Initialized(trigger.init_event().clone()),
@@ -7073,6 +7074,7 @@ pub(crate) mod tests {
                 None,
                 UUID4::new(),
                 14.into(),
+                None,
                 None,
                 None,
             );
@@ -9022,8 +9024,9 @@ pub(crate) mod tests {
             14.into(),
             None,
             None,
+            None,
         );
-        let mut pending = OrderPendingUpdate::new(
+        let pending = OrderPendingUpdate::new(
             trader,
             cached.strategy_id(),
             cached.instrument_id(),
@@ -9035,8 +9038,8 @@ pub(crate) mod tests {
             false,
             cached.venue_order_id(),
             cached.pending_update_quantity(command.quantity),
+            Some(command.command_id),
         );
-        pending.causation_id = Some(command.command_id);
         cached.apply(OrderEventAny::PendingUpdate(pending)).unwrap();
         let revised = original
             .prepare_replacement(&command, cached, &verified[0], &terms, 15.into(), 5)
@@ -9550,6 +9553,7 @@ pub(crate) mod tests {
             UUID4::new(),
             at,
             at,
+            None,
         );
         OrderAny::from_events(vec![
             OrderEventAny::Initialized(trigger.init_event().clone()),

@@ -487,6 +487,7 @@ impl<'a> DerivativeBatch<'a> {
                     UUID4::new(),
                     now,
                     None,
+                    None,
                 )
             });
             command.order_init.order_list_id = None;

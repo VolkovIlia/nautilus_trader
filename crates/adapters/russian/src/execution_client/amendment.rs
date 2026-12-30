@@ -522,7 +522,7 @@ mod tests {
         let order = &mut pair.snapshots[0].1;
         let account = order.account_id().unwrap();
         let command = UUID4::new();
-        let mut marker = OrderPendingUpdate::new(
+        let marker = OrderPendingUpdate::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -534,14 +534,14 @@ mod tests {
             false,
             order.venue_order_id(),
             Some(Quantity::from(30)),
+            Some(command),
         );
-        marker.causation_id = Some(command);
         order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
 
         for (reason, reconciliation, ts) in
             [("INFLIGHT_TIMEOUT", true, 15_u64), ("REJECTED", false, 16)]
         {
-            let mut reject = OrderModifyRejected::new(
+            let reject = OrderModifyRejected::new(
                 order.trader_id(),
                 order.strategy_id(),
                 order.instrument_id(),
@@ -553,8 +553,8 @@ mod tests {
                 reconciliation,
                 order.venue_order_id(),
                 Some(account),
+                Some(command),
             );
-            reject.causation_id = Some(command);
             order.apply(OrderEventAny::ModifyRejected(reject)).unwrap();
             assert_eq!(order.status(), OrderStatus::Accepted);
             assert!(!order.has_pending_update_command());
@@ -599,9 +599,10 @@ mod tests {
                 14.into(),
                 None,
                 None,
+                None,
             );
             assert!(verify_member(&cmd, order).is_err());
-            let mut marker = OrderPendingUpdate::new(
+            let marker = OrderPendingUpdate::new(
                 cmd.trader_id,
                 cmd.strategy_id,
                 cmd.instrument_id,
@@ -613,8 +614,8 @@ mod tests {
                 false,
                 cmd.venue_order_id,
                 order.pending_update_quantity(cmd.quantity),
+                Some(cmd.command_id),
             );
-            marker.causation_id = Some(cmd.command_id);
             order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
             verify_member(&cmd, order).unwrap();
             let mut invalid = cmd.clone();
@@ -660,6 +661,7 @@ mod tests {
             commands.clone(),
             UUID4::new(),
             first.ts_init,
+            None,
             None,
             None,
         );

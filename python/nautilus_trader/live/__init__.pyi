@@ -2108,13 +2108,28 @@ class _ClientOutput:
     def order_submitted_batch(self, events: typing.Sequence[model.OrderSubmitted]) -> None: ...
     def order_accepted_batch(self, events: typing.Sequence[model.OrderAccepted]) -> None: ...
     def order_canceled_batch(self, events: typing.Sequence[model.OrderCanceled]) -> None: ...
-    def order_denied(self, order: typing.Any, reason: str, ts_init: int) -> None: ...
-    def order_submitted(self, order: typing.Any, ts_init: int) -> None: ...
+    def order_denied(
+        self, order: typing.Any, reason: str, ts_init: int, causation_id: core.UUID4 | None = None
+    ) -> None: ...
+    def order_submitted(
+        self, order: typing.Any, ts_init: int, causation_id: core.UUID4 | None = None
+    ) -> None: ...
     def order_rejected(
-        self, order: typing.Any, reason: str, ts_event: int, ts_init: int, due_post_only: bool
+        self,
+        order: typing.Any,
+        reason: str,
+        ts_event: int,
+        ts_init: int,
+        due_post_only: bool,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_accepted(
-        self, order: typing.Any, venue_order_id: model.VenueOrderId, ts_event: int, ts_init: int
+        self,
+        order: typing.Any,
+        venue_order_id: model.VenueOrderId,
+        ts_event: int,
+        ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_modify_denied(
         self,
@@ -2160,6 +2175,7 @@ class _ClientOutput:
         protection_price: model.Price | None,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_canceled(
         self,
@@ -2167,6 +2183,7 @@ class _ClientOutput:
         venue_order_id: model.VenueOrderId | None,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_triggered(
         self,
@@ -2174,6 +2191,7 @@ class _ClientOutput:
         venue_order_id: model.VenueOrderId | None,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_expired(
         self,
@@ -2181,6 +2199,7 @@ class _ClientOutput:
         venue_order_id: model.VenueOrderId | None,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_filled(
         self,
@@ -2195,6 +2214,7 @@ class _ClientOutput:
         liquidity_side: model.LiquiditySide,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
 
 @typing.final

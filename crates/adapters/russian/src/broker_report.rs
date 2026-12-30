@@ -533,6 +533,7 @@ impl TBankProductionExecutionConfig {
             None,
             None,
             None,
+            None,
         );
         let fills = journal.retained_fill_reports_with_opening(&query, &config.instruments)?;
         let (_, history, verified) = client

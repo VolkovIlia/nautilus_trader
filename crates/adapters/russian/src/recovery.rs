@@ -147,6 +147,7 @@ pub(crate) fn original_acceptance(
         prior.ts_accepted.max(submitted.ts_event),
         get_atomic_clock_realtime().get_time_ns(),
         true,
+        None,
     )))
 }
 
@@ -1698,6 +1699,7 @@ pub(crate) mod tests {
                 UUID4::new(),
                 2.into(),
                 2.into(),
+                None,
             )))
             .unwrap();
         cache.build_index();
@@ -2379,6 +2381,7 @@ pub(crate) mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(verify_active_fill(&event, &fact).is_ok());
         event.commission = Some(Money::zero(currency));
@@ -2435,6 +2438,7 @@ pub(crate) mod tests {
             12_u64.into(),
             14_u64.into(),
             true,
+            None,
             None,
             None,
             None,
@@ -2582,6 +2586,7 @@ pub(crate) mod tests {
             true,
             None,
             Some(fee),
+            None,
             None,
         );
         assert!(match_fill(&event, &report).is_ok());

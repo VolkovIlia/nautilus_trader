@@ -133,6 +133,10 @@ pub fn reconstruct(
         );
         let at = record.effective_at;
         let event_id = stable_id(&("bond-native-event-v1", &record.scope, &record.event_id))?;
+        let causation_id = record
+            .event_id
+            .strip_prefix("bond-command:")
+            .and_then(|id| id.parse::<UUID4>().ok());
         let (event, quote, dirty_consideration) = match &record.action {
             FinancialAction::ReserveBondOrder {
                 order_id,
@@ -164,6 +168,7 @@ pub fn reconstruct(
                     at,
                     record.available_at,
                     false,
+                    causation_id,
                 );
                 anyhow::ensure!(
                     open.insert(
@@ -192,12 +197,8 @@ pub fn reconstruct(
                     continue;
                 };
                 let (trader, strategy, _, instrument, client_order) = order.key;
-                let command = record
-                    .event_id
-                    .strip_prefix("bond-command:")
-                    .context("missing native bond replacement identity")?
-                    .parse::<UUID4>()
-                    .map_err(anyhow::Error::msg)?;
+                let command =
+                    causation_id.context("missing or invalid native bond replacement identity")?;
                 let total = order
                     .filled
                     .checked_add(*quantity)
@@ -215,7 +216,7 @@ pub fn reconstruct(
                 } else {
                     *quantity
                 };
-                let mut event = OrderUpdated::new(
+                let event = OrderUpdated::new(
                     trader,
                     strategy,
                     instrument,
@@ -231,8 +232,8 @@ pub fn reconstruct(
                     None,
                     None,
                     false,
+                    Some(command),
                 );
-                event.causation_id = Some(command);
                 (OrderEventAny::Updated(event), None, None)
             }
             FinancialAction::CancelBondOrder { order_id }
@@ -253,6 +254,7 @@ pub fn reconstruct(
                         false,
                         Some(order.venue_order),
                         Some(account),
+                        causation_id,
                     ))
                 } else {
                     OrderEventAny::Canceled(OrderCanceled::new(
@@ -267,6 +269,7 @@ pub fn reconstruct(
                         Some(order.venue_order),
                         Some(account),
                         None,
+                        causation_id,
                     ))
                 };
                 (event, None, None)
@@ -347,6 +350,7 @@ pub fn reconstruct(
                     Some(order.position),
                     Some(money),
                     None,
+                    causation_id,
                 );
 
                 if partial.is_some() {

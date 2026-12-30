@@ -285,7 +285,7 @@ impl ListStop {
             Self::Risk => "T-Bank list production risk denied",
             Self::Recovery => "T-Bank list prior order requires reconciliation",
         };
-        let mut event = OrderDenied::new(
+        OrderDenied::new(
             cmd.trader_id,
             cmd.strategy_id,
             cmd.instrument_id,
@@ -294,9 +294,8 @@ impl ListStop {
             UUID4::new(),
             at,
             at,
-        );
-        event.causation_id = Some(cmd.order_init.event_id);
-        event
+            Some(cmd.order_init.event_id),
+        )
     }
 }
 
@@ -517,7 +516,7 @@ fn checked_commands(
                 },
             "order list leg identity or direction conflict"
         );
-        let mut leg = SubmitOrder::new(
+        let leg = SubmitOrder::new(
             cmd.trader_id,
             Some(client),
             cmd.strategy_id,
@@ -530,8 +529,8 @@ fn checked_commands(
             UUID4::new(),
             cmd.ts_init,
             cmd.correlation_id,
+            Some(cmd.command_id),
         );
-        leg.causation_id = Some(cmd.command_id);
         check_leg(cache, client, &leg)?;
         commands.push(leg);
     }
@@ -604,6 +603,7 @@ pub(crate) mod tests {
             side,
             UUID4::new(),
             11.into(),
+            None,
             None,
             None,
         );
@@ -696,6 +696,7 @@ pub(crate) mod tests {
                         ts,
                         None,
                         None,
+                        None,
                     ),
                 )
                 .unwrap()
@@ -712,6 +713,7 @@ pub(crate) mod tests {
                         None,
                         UUID4::new(),
                         ts,
+                        None,
                         None,
                         None,
                     ),
@@ -763,6 +765,7 @@ pub(crate) mod tests {
                 None,
                 UUID4::new(),
                 12.into(),
+                None,
                 None,
                 None,
             )
@@ -851,6 +854,7 @@ pub(crate) mod tests {
                 None,
                 UUID4::new(),
                 12.into(),
+                None,
                 None,
                 None,
             )
@@ -1002,6 +1006,7 @@ pub(crate) mod tests {
             None,
             UUID4::new(),
             11.into(),
+            None,
             None,
         );
 

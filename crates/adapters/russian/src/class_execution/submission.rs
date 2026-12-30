@@ -1663,6 +1663,7 @@ impl Batch {
                     UUID4::new(),
                     at,
                     at,
+                    None,
                 )
             };
 
@@ -3495,6 +3496,7 @@ mod tests {
                 12.into(),
                 None,
                 None,
+                None,
             )
         };
         assert!(
@@ -3513,6 +3515,7 @@ mod tests {
                     Some(side),
                     UUID4::new(),
                     12.into(),
+                    None,
                     None,
                     None,
                 )
@@ -3778,6 +3781,7 @@ mod tests {
                         12.into(),
                         None,
                         None,
+                        None,
                     ))
                 } else {
                     adapter.cancel_order(CancelOrder::new(
@@ -3789,6 +3793,7 @@ mod tests {
                         None,
                         UUID4::new(),
                         12.into(),
+                        None,
                         None,
                         None,
                     ))
@@ -4542,6 +4547,7 @@ mod tests {
                 clock(),
                 None,
                 None,
+                None,
             );
             assert!(
                 adapter
@@ -5020,6 +5026,7 @@ mod tests {
             12.into(),
             None,
             None,
+            None,
         );
         let dispatch = || crate::order_list::admit(Some(&permit), &cmd, async { Ok(()) });
         if admitted {
@@ -5142,6 +5149,7 @@ mod tests {
             None,
             UUID4::new(),
             11.into(),
+            None,
             None,
         );
 
@@ -6608,13 +6616,14 @@ mod tests {
                 release_id,
                 12.into(),
                 12.into(),
+                None,
             )))
             .unwrap();
         cache.build_index();
         *adapter.interrupted_releases.borrow_mut() =
             InterruptedReleases::capture(&cache, client, trader, |id| id == order.instrument_id());
         assert!(!check(&cache, &peer));
-        let mut submitted = OrderSubmitted::new(
+        let submitted = OrderSubmitted::new(
             trader,
             order.strategy_id(),
             order.instrument_id(),
@@ -6623,8 +6632,8 @@ mod tests {
             UUID4::new(),
             13.into(),
             13.into(),
+            Some(release_id),
         );
-        submitted.causation_id = Some(release_id);
         cache
             .update_order(&OrderEventAny::Submitted(submitted))
             .unwrap();
@@ -6647,6 +6656,7 @@ mod tests {
                 14.into(),
                 false,
                 false,
+                None,
             )))
             .unwrap();
         assert!(check(&cache, &peer));
@@ -7070,6 +7080,7 @@ mod tests {
             UUID4::new(),
             11.into(),
             None,
+            None,
         );
 
         for order in orders {
@@ -7112,6 +7123,7 @@ mod tests {
             12.into(),
             None,
             None,
+            None,
         );
         cache
             .borrow_mut()
@@ -7129,6 +7141,7 @@ mod tests {
             vec![change],
             UUID4::new(),
             12.into(),
+            None,
             None,
             None,
         )));
@@ -7690,6 +7703,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 at.into(),
+                None,
                 None,
                 None,
             );

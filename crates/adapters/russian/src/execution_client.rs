@@ -453,6 +453,7 @@ pub(crate) fn retained_replacement_updates(
             None,
             None,
             false,
+            None,
         );
         // A cache prefix can precede the pending marker. If one is
         // present, only its own successor may consume it. An unscoped
@@ -848,6 +849,7 @@ impl TBankReconciliationConfig {
             None,
             None,
             None,
+            None,
         );
         owner
             .journal()
@@ -991,6 +993,7 @@ pub(crate) fn cancel_all_targets(
             cmd.ts_init,
             None,
             Some(cmd.command_id),
+            None,
         ));
     }
     commands.sort_by_key(|cmd| cmd.client_order_id);
@@ -5387,6 +5390,7 @@ mod tests {
             2.into(),
             None,
             None,
+            None,
         );
         let account = AccountId::from("TBANK_SANDBOX-account");
 
@@ -6133,6 +6137,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let read =
             |anchor| OrderJournal::read_order_status_reports(&path, "account", anchor, &query);
@@ -6352,6 +6357,7 @@ mod tests {
                 20_u64.into(),
                 None,
                 None,
+                None,
             )
         });
         BatchCancelOrders::new(
@@ -6362,6 +6368,7 @@ mod tests {
             cancels.to_vec(),
             UUID4::new(),
             20_u64.into(),
+            None,
             None,
             None,
         )
@@ -6701,6 +6708,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 );
                 applied.apply(OrderEventAny::Filled(fill)).unwrap();
                 assert!(publish(Some(&applied)).unwrap());
@@ -6814,6 +6822,7 @@ mod tests {
             Some(OrderSide::Buy),
             UUID4::new(),
             u64::MAX.into(),
+            None,
             None,
             None,
         );
@@ -7112,6 +7121,7 @@ mod tests {
             Some(history.as_of),
             None,
             None,
+            None,
         );
         let (at, selected) = journal.opening_order_scope(&batch).unwrap();
         assert_eq!(at, history.as_of);
@@ -7181,6 +7191,7 @@ mod tests {
             Some(expected.instrument_id),
             expected.client_order_id,
             Some(expected.venue_order_id),
+            None,
             None,
             None,
         );
@@ -7337,6 +7348,7 @@ mod tests {
             Some(at),
             None,
             None,
+            None,
         );
         let fills = crate::reports::selected_fills(&cmd, client.account, opening).unwrap();
         assert_eq!(fills.len(), 1);
@@ -7364,6 +7376,7 @@ mod tests {
             UUID4::new(),
             at,
             Some(instrument_id),
+            None,
             None,
             None,
             None,

@@ -2500,6 +2500,7 @@ mod tests {
             UUID4::new(),
             at,
             None,
+            None,
         );
         let evidence = &route.evidence;
         assert!(
@@ -2625,6 +2626,7 @@ mod tests {
             None,
             UUID4::new(),
             now,
+            None,
             None,
             None,
         );

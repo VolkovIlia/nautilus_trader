@@ -1792,6 +1792,7 @@ mod tests {
                 12.into(),
                 15.into(),
                 true,
+                None,
             );
             let order = OrderAny::from_events(vec![
                 OrderEventAny::Initialized(init),
@@ -1859,6 +1860,7 @@ mod tests {
             12.into(),
             15.into(),
             reconciled_ack,
+            None,
         );
         let order = OrderAny::from_events(vec![
             OrderEventAny::Initialized(init),

@@ -7359,6 +7359,7 @@ pub(crate) mod tests {
                 UUID4::new(),
                 11.into(),
                 None,
+                None,
             )
         };
         cache
@@ -7485,6 +7486,7 @@ pub(crate) mod tests {
                 None,
                 UUID4::new(),
                 11.into(),
+                None,
                 None,
             )
         };
@@ -7718,7 +7720,7 @@ pub(crate) mod tests {
         let revised = prepare("first", side, OrderInstruction::LimitDay);
         assert!(verify(&journal, &revised, &peers, 6).is_err());
         let mut changing = peers.clone();
-        let mut marker = OrderPendingUpdate::new(
+        let marker = OrderPendingUpdate::new(
             trader,
             peers[0].strategy_id(),
             revised.instrument(),
@@ -7730,8 +7732,8 @@ pub(crate) mod tests {
             false,
             peers[0].venue_order_id(),
             None,
+            Some(revised.request_id()),
         );
-        marker.causation_id = Some(revised.request_id());
         changing[0]
             .apply(OrderEventAny::PendingUpdate(marker))
             .unwrap();
@@ -7968,7 +7970,7 @@ pub(crate) mod tests {
             .unwrap();
         let pending = |command| {
             let mut cached = order.clone();
-            let mut marker = OrderPendingUpdate::new(
+            let marker = OrderPendingUpdate::new(
                 trader,
                 cached.strategy_id(),
                 cached.instrument_id(),
@@ -7980,8 +7982,8 @@ pub(crate) mod tests {
                 false,
                 cached.venue_order_id(),
                 None,
+                Some(command),
             );
-            marker.causation_id = Some(command);
             cached.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
             cached
         };
@@ -8395,6 +8397,7 @@ pub(crate) mod tests {
                 request,
                 11.into(),
                 None,
+                None,
             );
 
             if side == OrderSide::Sell {
@@ -8427,8 +8430,17 @@ pub(crate) mod tests {
         let provider =
             crate::provider::TBankInstrumentUniverse::new(vec![manifest], scope.book.clone())
                 .unwrap();
-        let query =
-            GenerateFillReports::new(UUID4::new(), 15.into(), None, None, None, None, None, None);
+        let query = GenerateFillReports::new(
+            UUID4::new(),
+            15.into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         let offline =
             OrderJournal::read_local_execution_facts(&path, "account", None, &query, &provider)
                 .unwrap();
@@ -8728,8 +8740,17 @@ pub(crate) mod tests {
         drop(journal);
         assert_eq!(std::fs::read(&path).unwrap(), after);
 
-        let query =
-            GenerateFillReports::new(UUID4::new(), 30.into(), None, None, None, None, None, None);
+        let query = GenerateFillReports::new(
+            UUID4::new(),
+            30.into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         let book = TermsBook::new(vec![premium, margin]).unwrap();
         let facts = OrderJournal::read_sandbox_execution_facts(
             &path,
@@ -9857,6 +9878,7 @@ pub(crate) mod tests {
             cut.at,
             false,
             order.venue_order_id(),
+            None,
         );
         order.apply(OrderEventAny::PendingCancel(marker)).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
@@ -10199,6 +10221,7 @@ pub(crate) mod tests {
                 Some(OrderSide::Buy),
                 UUID4::new(),
                 cut.at,
+                None,
                 None,
                 None,
             );
@@ -11088,6 +11111,7 @@ pub(crate) mod tests {
                 UUID4::new(),
                 21.into(),
                 None,
+                None,
             );
             let entry = resolve_class_target(&mut cmd, &cover, &cache, client, account, &[])
                 .unwrap()
@@ -11199,6 +11223,7 @@ pub(crate) mod tests {
                 fact.ts_event,
                 fact.ts_init,
                 true,
+                None,
                 None,
                 None,
                 None,

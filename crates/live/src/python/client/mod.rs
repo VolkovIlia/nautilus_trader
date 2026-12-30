@@ -639,29 +639,40 @@ impl ClientOutput {
         )))
     }
 
-    #[pyo3(name = "order_denied", signature = (order, reason, ts_init))]
+    #[pyo3(name = "order_denied", signature = (order, reason, ts_init, causation_id=None))]
     fn py_order_denied(
         &self,
         py: Python<'_>,
         order: Py<PyAny>,
         reason: &str,
         ts_init: u64,
+        causation_id: Option<UUID4>,
     ) -> PyResult<()> {
         let factory = self.event_factory()?;
         let order = pyobject_to_order_any(py, order)?;
-        let event = factory.generate_order_denied(&order, reason, ts_init.into());
+        let event = factory.generate_order_denied(&order, reason, ts_init.into(), causation_id);
         self.send_exec(ExecutionEvent::Order(event))
     }
 
-    #[pyo3(name = "order_submitted", signature = (order, ts_init))]
-    fn py_order_submitted(&self, py: Python<'_>, order: Py<PyAny>, ts_init: u64) -> PyResult<()> {
+    #[pyo3(name = "order_submitted", signature = (order, ts_init, causation_id=None))]
+    fn py_order_submitted(
+        &self,
+        py: Python<'_>,
+        order: Py<PyAny>,
+        ts_init: u64,
+        causation_id: Option<UUID4>,
+    ) -> PyResult<()> {
         let factory = self.event_factory()?;
         let order = pyobject_to_order_any(py, order)?;
-        let event = factory.generate_order_submitted(&order, ts_init.into());
+        let event = factory.generate_order_submitted(&order, ts_init.into(), causation_id);
         self.send_exec(ExecutionEvent::Order(event))
     }
 
-    #[pyo3(name = "order_rejected", signature = (order, reason, ts_event, ts_init, due_post_only))]
+    #[pyo3(name = "order_rejected", signature = (order, reason, ts_event, ts_init, due_post_only, causation_id=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python event emission retains its optional command correlation"
+    )]
     fn py_order_rejected(
         &self,
         py: Python<'_>,
@@ -670,6 +681,7 @@ impl ClientOutput {
         ts_event: u64,
         ts_init: u64,
         due_post_only: bool,
+        causation_id: Option<UUID4>,
     ) -> PyResult<()> {
         let factory = self.event_factory()?;
         let order = pyobject_to_order_any(py, order)?;
@@ -679,11 +691,12 @@ impl ClientOutput {
             ts_event.into(),
             ts_init.into(),
             due_post_only,
+            causation_id,
         );
         self.send_exec(ExecutionEvent::Order(event))
     }
 
-    #[pyo3(name = "order_accepted", signature = (order, venue_order_id, ts_event, ts_init))]
+    #[pyo3(name = "order_accepted", signature = (order, venue_order_id, ts_event, ts_init, causation_id=None))]
     fn py_order_accepted(
         &self,
         py: Python<'_>,
@@ -691,6 +704,7 @@ impl ClientOutput {
         venue_order_id: VenueOrderId,
         ts_event: u64,
         ts_init: u64,
+        causation_id: Option<UUID4>,
     ) -> PyResult<()> {
         let factory = self.event_factory()?;
         let order = pyobject_to_order_any(py, order)?;
@@ -699,6 +713,7 @@ impl ClientOutput {
             venue_order_id,
             ts_event.into(),
             ts_init.into(),
+            causation_id,
         );
         self.send_exec(ExecutionEvent::Order(event))
     }
@@ -718,9 +733,9 @@ impl ClientOutput {
         let event = factory.generate_order_modify_denied(
             &order,
             reason,
-            causation_id,
             ts_event.into(),
             ts_init.into(),
+            causation_id,
         );
         self.send_exec(ExecutionEvent::Order(event))
     }
@@ -768,9 +783,9 @@ impl ClientOutput {
         let event = factory.generate_order_cancel_denied(
             &order,
             reason,
-            causation_id,
             ts_event.into(),
             ts_init.into(),
+            causation_id,
         );
         self.send_exec(ExecutionEvent::Order(event))
     }
@@ -803,7 +818,7 @@ impl ClientOutput {
         self.send_exec(ExecutionEvent::Order(event))
     }
 
-    #[pyo3(name = "order_updated", signature = (order, venue_order_id, quantity, price, trigger_price, protection_price, ts_event, ts_init))]
+    #[pyo3(name = "order_updated", signature = (order, venue_order_id, quantity, price, trigger_price, protection_price, ts_event, ts_init, causation_id=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "typed event fields cross the PyO3 boundary together"
@@ -819,6 +834,7 @@ impl ClientOutput {
         protection_price: Option<Price>,
         ts_event: u64,
         ts_init: u64,
+        causation_id: Option<UUID4>,
     ) -> PyResult<()> {
         let factory = self.event_factory()?;
         let order = pyobject_to_order_any(py, order)?;
@@ -831,11 +847,12 @@ impl ClientOutput {
             protection_price,
             ts_event.into(),
             ts_init.into(),
+            causation_id,
         );
         self.send_exec(ExecutionEvent::Order(event))
     }
 
-    #[pyo3(name = "order_canceled", signature = (order, venue_order_id, ts_event, ts_init))]
+    #[pyo3(name = "order_canceled", signature = (order, venue_order_id, ts_event, ts_init, causation_id=None))]
     fn py_order_canceled(
         &self,
         py: Python<'_>,
@@ -843,6 +860,7 @@ impl ClientOutput {
         venue_order_id: Option<VenueOrderId>,
         ts_event: u64,
         ts_init: u64,
+        causation_id: Option<UUID4>,
     ) -> PyResult<()> {
         let factory = self.event_factory()?;
         let order = pyobject_to_order_any(py, order)?;
@@ -851,11 +869,12 @@ impl ClientOutput {
             venue_order_id,
             ts_event.into(),
             ts_init.into(),
+            causation_id,
         );
         self.send_exec(ExecutionEvent::Order(event))
     }
 
-    #[pyo3(name = "order_triggered", signature = (order, venue_order_id, ts_event, ts_init))]
+    #[pyo3(name = "order_triggered", signature = (order, venue_order_id, ts_event, ts_init, causation_id=None))]
     fn py_order_triggered(
         &self,
         py: Python<'_>,
@@ -863,6 +882,7 @@ impl ClientOutput {
         venue_order_id: Option<VenueOrderId>,
         ts_event: u64,
         ts_init: u64,
+        causation_id: Option<UUID4>,
     ) -> PyResult<()> {
         let factory = self.event_factory()?;
         let order = pyobject_to_order_any(py, order)?;
@@ -871,11 +891,12 @@ impl ClientOutput {
             venue_order_id,
             ts_event.into(),
             ts_init.into(),
+            causation_id,
         );
         self.send_exec(ExecutionEvent::Order(event))
     }
 
-    #[pyo3(name = "order_expired", signature = (order, venue_order_id, ts_event, ts_init))]
+    #[pyo3(name = "order_expired", signature = (order, venue_order_id, ts_event, ts_init, causation_id=None))]
     fn py_order_expired(
         &self,
         py: Python<'_>,
@@ -883,15 +904,21 @@ impl ClientOutput {
         venue_order_id: Option<VenueOrderId>,
         ts_event: u64,
         ts_init: u64,
+        causation_id: Option<UUID4>,
     ) -> PyResult<()> {
         let factory = self.event_factory()?;
         let order = pyobject_to_order_any(py, order)?;
-        let event =
-            factory.generate_order_expired(&order, venue_order_id, ts_event.into(), ts_init.into());
+        let event = factory.generate_order_expired(
+            &order,
+            venue_order_id,
+            ts_event.into(),
+            ts_init.into(),
+            causation_id,
+        );
         self.send_exec(ExecutionEvent::Order(event))
     }
 
-    #[pyo3(name = "order_filled", signature = (order, venue_order_id, venue_position_id, trade_id, last_qty, last_px, quote_currency, commission, liquidity_side, ts_event, ts_init))]
+    #[pyo3(name = "order_filled", signature = (order, venue_order_id, venue_position_id, trade_id, last_qty, last_px, quote_currency, commission, liquidity_side, ts_event, ts_init, causation_id=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "typed event fields cross the PyO3 boundary together"
@@ -910,6 +937,7 @@ impl ClientOutput {
         liquidity_side: LiquiditySide,
         ts_event: u64,
         ts_init: u64,
+        causation_id: Option<UUID4>,
     ) -> PyResult<()> {
         let factory = self.event_factory()?;
         let order = pyobject_to_order_any(py, order)?;
@@ -925,6 +953,7 @@ impl ClientOutput {
             liquidity_side,
             ts_event.into(),
             ts_init.into(),
+            causation_id,
         );
         self.send_exec(ExecutionEvent::Order(event))
     }
@@ -2682,6 +2711,7 @@ class Runtime:
             Some(VenueOrderId::from("VENUE-173")),
             None,
             Some(nautilus_core::UUID4::new()),
+            None,
         );
 
         Python::attach(|py| {
@@ -3685,7 +3715,7 @@ class Runtime:
         test_order_report_sequences_validate_every_member,
         generate_order_status_reports, GenerateOrderStatusReports, [&],
         GenerateOrderStatusReports::new(nautilus_core::UUID4::new(), 241.into(), true,
-            Some(InstrumentId::from("AUD/USD.SIM")), Some(229.into()), Some(239.into()), None, None),
+            Some(InstrumentId::from("AUD/USD.SIM")), Some(229.into()), Some(239.into()), None, None, None),
         order_report()
     );
 
@@ -3702,7 +3732,8 @@ class Runtime:
             Some(229.into()),
             Some(239.into()),
             None,
-            None
+            None,
+            None,
         ),
         fill_report()
     );
@@ -3711,7 +3742,7 @@ class Runtime:
         test_position_report_sequences_validate_every_member,
         generate_position_status_reports, GeneratePositionStatusReports, [&],
         GeneratePositionStatusReports::new(nautilus_core::UUID4::new(), 241.into(),
-            Some(InstrumentId::from("AUD/USD.SIM")), Some(229.into()), Some(239.into()), None, None),
+            Some(InstrumentId::from("AUD/USD.SIM")), Some(229.into()), Some(239.into()), None, None, None),
         position_report()
     );
 

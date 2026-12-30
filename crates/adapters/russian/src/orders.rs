@@ -1424,6 +1424,7 @@ impl PreparedOrder {
             UUID4::new(),
             at,
             at,
+            None,
         );
 
         if release_id.is_none()
@@ -3614,6 +3615,7 @@ pub(crate) mod tests {
             UUID4::new(),
             0.into(),
             None,
+            None,
         );
         cache
             .borrow_mut()
@@ -3970,6 +3972,7 @@ pub(crate) mod tests {
             UUID4::new(),
             1.into(),
             None,
+            None,
         );
         engine.execute(TradingCommand::SubmitOrderList(list));
 
@@ -4210,6 +4213,7 @@ pub(crate) mod tests {
             UUID4::new(),
             10.into(),
             None,
+            None,
         );
         let resolve_entry = |cmd: &mut SubmitOrder| {
             crate::bracket::resolve_cash_order(
@@ -4293,6 +4297,7 @@ pub(crate) mod tests {
             None,
             UUID4::new(),
             16.into(),
+            None,
             None,
         );
         cache
@@ -4419,6 +4424,7 @@ pub(crate) mod tests {
                 18.into(),
                 None,
                 None,
+                None,
             );
             retained.prepare_replacement(&cmd, &active, &verified, &terms, 19.into(), 10)
         };
@@ -4514,6 +4520,7 @@ pub(crate) mod tests {
                 trigger,
                 None,
                 false,
+                None,
             ))
         };
         let mut prior = BrokerOrderObservation {
@@ -4556,6 +4563,7 @@ pub(crate) mod tests {
                 None,
                 UUID4::new(),
                 13.into(),
+                None,
                 None,
                 None,
             );
@@ -5156,6 +5164,7 @@ pub(crate) mod tests {
             UUID4::new(),
             0.into(),
             None,
+            None,
         );
         cache.borrow_mut().add_order_list(list).unwrap();
 
@@ -5593,6 +5602,7 @@ pub(crate) mod tests {
             UUID4::new(),
             0.into(),
             None,
+            None,
         );
         cache.borrow_mut().add_order_list(list).unwrap();
 
@@ -5793,6 +5803,7 @@ pub(crate) mod tests {
                 release_id,
                 10.into(),
                 10.into(),
+                None,
             )))
             .unwrap();
         let command = SubmitOrder::from_order(
@@ -6258,6 +6269,7 @@ pub(crate) mod tests {
                 UUID4::new(),
                 10.into(),
                 10.into(),
+                None,
             );
             let events = vec![
                 OrderEventAny::Initialized(trigger.init_event().clone()),
@@ -7024,7 +7036,7 @@ pub(crate) mod tests {
         assert!(journal.admit_submit(revised.clone()).is_err());
 
         if direct {
-            let mut event = OrderSubmitted::new(
+            let event = OrderSubmitted::new(
                 "TESTER-001".into(),
                 "S-001".into(),
                 original.instrument,
@@ -7033,8 +7045,8 @@ pub(crate) mod tests {
                 UUID4::new(),
                 12.into(),
                 12.into(),
+                Some(UUID4::new()),
             );
-            event.causation_id = Some(UUID4::new());
             original.direct_submission = Some(Box::new(event));
         }
         journal.admit_submit(original).unwrap();
@@ -7435,6 +7447,7 @@ pub(crate) mod tests {
             12.into(),
             None,
             None,
+            None,
         );
         cache.add_order(native, None, Some(client), false).unwrap();
         let cache = Rc::new(RefCell::new(cache));
@@ -7482,6 +7495,7 @@ pub(crate) mod tests {
                 changes,
                 UUID4::new(),
                 change.ts_init,
+                None,
                 None,
                 None,
             ))
@@ -7621,7 +7635,7 @@ pub(crate) mod tests {
 
         for cmd in [&mut first, &mut second] {
             cmd.command_id = UUID4::new();
-            let mut marker = OrderPendingUpdate::new(
+            let marker = OrderPendingUpdate::new(
                 cmd.trader_id,
                 cmd.strategy_id,
                 cmd.instrument_id,
@@ -7633,8 +7647,8 @@ pub(crate) mod tests {
                 false,
                 cmd.venue_order_id,
                 cmd.quantity,
+                Some(cmd.command_id),
             );
-            marker.causation_id = Some(cmd.command_id);
             cache
                 .borrow_mut()
                 .update_order(&OrderEventAny::PendingUpdate(marker))
@@ -7807,8 +7821,9 @@ pub(crate) mod tests {
                 at.into(),
                 None,
                 None,
+                None,
             );
-            let mut pending = OrderPendingUpdate::new(
+            let pending = OrderPendingUpdate::new(
                 native.trader_id(),
                 native.strategy_id(),
                 instrument,
@@ -7820,8 +7835,8 @@ pub(crate) mod tests {
                 false,
                 native.venue_order_id(),
                 native.pending_update_quantity(cmd.quantity),
+                Some(cmd.command_id),
             );
-            pending.causation_id = Some(cmd.command_id);
             native.apply(OrderEventAny::PendingUpdate(pending)).unwrap();
             let denied =
                 crate::command_outcomes::modification_denial(&journal, account, &cmd, &native)

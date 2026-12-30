@@ -957,7 +957,7 @@ fn mark_pending_cancel(
     trader_id: TraderId,
     ts: UnixNanos,
 ) {
-    let mut event = OrderPendingCancel::new(
+    let event = OrderPendingCancel::new(
         trader_id,
         order.strategy_id(),
         order.instrument_id(),
@@ -968,8 +968,9 @@ fn mark_pending_cancel(
         ts,
         false,
         order.venue_order_id(),
+        Some(UUID4::new()),
     );
-    event.causation_id = Some(UUID4::new());
+
     cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingCancel(event))
@@ -985,7 +986,7 @@ fn mark_pending_update(
     trader_id: TraderId,
     ts: UnixNanos,
 ) {
-    let mut event = OrderPendingUpdate::new(
+    let event = OrderPendingUpdate::new(
         trader_id,
         order.strategy_id(),
         order.instrument_id(),
@@ -997,8 +998,9 @@ fn mark_pending_update(
         false,
         order.venue_order_id(),
         None,
+        Some(UUID4::new()),
     );
-    event.causation_id = Some(UUID4::new());
+
     cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingUpdate(event))
@@ -1349,6 +1351,7 @@ fn modify_command(
         ts,
         None,
         None,
+        None,
     )
 }
 
@@ -1368,6 +1371,7 @@ fn cancel_command(
         order.venue_order_id(),
         UUID4::new(),
         ts,
+        None,
         None,
         None,
     )
@@ -1405,6 +1409,7 @@ fn send_command_through_engine(
             ts,
             None,
             None,
+            None,
         )),
         DeferredCommand::BatchModify => TradingCommand::ModifyOrders(BatchModifyOrders::new(
             trader_id,
@@ -1419,6 +1424,7 @@ fn send_command_through_engine(
             ts,
             None,
             None,
+            None,
         )),
         DeferredCommand::CancelAll => TradingCommand::CancelAllOrders(CancelAllOrders::new(
             trader_id,
@@ -1428,6 +1434,7 @@ fn send_command_through_engine(
             None,
             UUID4::new(),
             ts,
+            None,
             None,
             None,
         )),
@@ -2681,6 +2688,7 @@ async fn test_live_node_sandbox_bond_route(
                     now,
                     None,
                     None,
+                    None,
                 )));
         } else {
             assert_eq!(projection.borrow().revision(), 0);
@@ -2769,6 +2777,7 @@ async fn test_live_node_sandbox_bond_route(
             None,
             UUID4::new(),
             now,
+            None,
             None,
         );
         node.kernel()
@@ -2867,6 +2876,7 @@ async fn test_live_node_sandbox_bond_route(
                 now,
                 None,
                 None,
+                None,
             );
             let batch = |children| {
                 TradingCommand::CancelOrders(BatchCancelOrders::new(
@@ -2877,6 +2887,7 @@ async fn test_live_node_sandbox_bond_route(
                     children,
                     UUID4::new(),
                     now,
+                    None,
                     None,
                     None,
                 ))
@@ -2890,6 +2901,7 @@ async fn test_live_node_sandbox_bond_route(
                     Some(side),
                     UUID4::new(),
                     now,
+                    None,
                     None,
                     None,
                 ))
@@ -3097,6 +3109,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         UUID4::new(),
         now,
         None,
+        None,
     );
     let order = OrderAny::from_events(vec![OrderEventAny::Initialized(command.order_init.clone())])
         .unwrap();
@@ -3290,6 +3303,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
                 Some(VenueOrderId::from("OTHER")),
                 UUID4::new(),
                 at,
+                None,
                 None,
                 None,
             );
@@ -3521,6 +3535,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         UUID4::new(),
         sale_at,
         None,
+        None,
     );
     let sale_quote = PublishedBondQuote {
         trade_at: sale_at,
@@ -3591,7 +3606,17 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
             Some(quantity)
         );
     }
+    let sale_cause = sale_command.command_id;
     risk.execute(TradingCommand::SubmitOrder(sale_command));
+    let last_cause = || {
+        cache
+            .borrow()
+            .order(&sell)
+            .unwrap()
+            .last_event()
+            .causation_id()
+    };
+    assert_eq!(last_cause(), Some(sale_cause));
     let mut projection = ledger.borrow_mut();
     assert_eq!(
         cache.borrow().order(&sell).unwrap().status(),
@@ -3651,7 +3676,9 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
                 Quantity::from(2)
             );
         }
+        let change_cause = change.command_id;
         risk.execute(TradingCommand::ModifyOrder(change));
+        assert_eq!(last_cause(), Some(change_cause));
         assert_eq!(
             cache.borrow().order(&sell).unwrap().quantity(),
             Quantity::from(1)
@@ -3672,6 +3699,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
             sale_at,
             None,
             None,
+            None,
         );
         let mut projection = ledger.borrow_mut();
         let clock = BondCommandClock::next(&projection, sale_at, "c".repeat(64)).unwrap();
@@ -3679,6 +3707,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
             .client
             .cancel_bond_order(&mut projection, &book, &lane, &cancel, &clock)
             .unwrap();
+        assert_eq!(last_cause(), Some(cancel.command_id));
         assert_eq!(cycles(), Some(vec![(expected_position, quantity)]));
         assert_eq!(
             view.available_bond_quantity(&id, &account_id),
@@ -3686,9 +3715,10 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         );
         return;
     }
+    let fill_cause = UUID4::new();
     let sale_fill = lane
         .execution_event(
-            UUID4::new(),
+            fill_cause,
             id,
             sell,
             TradeId::from("T-2"),
@@ -3712,6 +3742,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .execute_bond_limit(&mut projection, &book, sale_fill, 1)
         .unwrap()
         .unwrap();
+    assert_eq!(last_cause(), Some(fill_cause));
     assert!(view.is_net_flat(&id));
     assert!(
         view.is_completely_net_flat_for_account(Some(&account_id))
@@ -4887,6 +4918,7 @@ fn query_sandbox_account(
         account_id,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -8266,6 +8298,7 @@ fn test_cancel_all_orders_routes_by_client_account_and_side(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
     engine.execute(TradingCommand::CancelAllOrders(command));
 
@@ -9128,7 +9161,7 @@ fn test_unsent_commands_emit_correlated_denials(
         let cause = shared_id.unwrap_or_else(UUID4::new);
 
         let event = if cancel {
-            let mut event = OrderPendingCancel::new(
+            let event = OrderPendingCancel::new(
                 trader_id,
                 order.strategy_id(),
                 order.instrument_id(),
@@ -9139,11 +9172,12 @@ fn test_unsent_commands_emit_correlated_denials(
                 ts,
                 false,
                 order.venue_order_id(),
+                Some(cause),
             );
-            event.causation_id = Some(cause);
+
             OrderEventAny::PendingCancel(event)
         } else {
-            let mut event = OrderPendingUpdate::new(
+            let event = OrderPendingUpdate::new(
                 trader_id,
                 order.strategy_id(),
                 order.instrument_id(),
@@ -9155,8 +9189,9 @@ fn test_unsent_commands_emit_correlated_denials(
                 false,
                 order.venue_order_id(),
                 None,
+                Some(cause),
             );
-            event.causation_id = Some(cause);
+
             OrderEventAny::PendingUpdate(event)
         };
 
@@ -9487,6 +9522,7 @@ fn test_stop_terminalizes_only_in_flight_legs_of_a_submit_order_list(
         UUID4::new(),
         ts,
         ts,
+        None,
     ));
     context.cache.borrow_mut().update_order(&denied).unwrap();
 
@@ -10589,6 +10625,7 @@ fn test_batch_reduce_only_modifies_share_pending_position_quantity(
                 UnixNanos::from(1),
                 None,
                 None,
+                None,
             )
         })
         .collect();
@@ -10600,6 +10637,7 @@ fn test_batch_reduce_only_modifies_share_pending_position_quantity(
         modifies,
         UUID4::new(),
         UnixNanos::from(1),
+        None,
         None,
         None,
     )));
@@ -11528,6 +11566,7 @@ fn test_cancel_all_after_first_duplicate_submit_receipt(
             None,
             UUID4::new(),
             UnixNanos::from(*ts + 3_000_000_000),
+            None,
             None,
             None,
         ))

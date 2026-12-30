@@ -22051,6 +22051,7 @@ fn mixed_submission_requires_release_and_immediate_acceptance(audusd_sim: Curren
         UUID4::new(),
         at,
         at,
+        None,
     ));
     let acceptance = |time| {
         OrderEventAny::Accepted(OrderAccepted::new(
@@ -22064,6 +22065,7 @@ fn mixed_submission_requires_release_and_immediate_acceptance(audusd_sim: Curren
             time,
             time,
             false,
+            None,
         ))
     };
     let pair = [submission.clone(), acceptance(at)];
@@ -22081,6 +22083,7 @@ fn mixed_submission_requires_release_and_immediate_acceptance(audusd_sim: Curren
         UUID4::new(),
         at,
         at,
+        None,
     );
     cache
         .update_order(&OrderEventAny::Released(release))
@@ -22181,6 +22184,7 @@ fn mixed_order_observation_batch_validates_all_instruments_before_mutation(
             3_u64.into(),
             3_u64.into(),
             false,
+            None,
         ))
     };
     let events = vec![accept(&a, "MIX-V-A"), accept(&b, "MIX-V-B")];

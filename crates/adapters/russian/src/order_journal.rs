@@ -11277,8 +11277,17 @@ mod tests {
         let id = order.request_id();
         let anchor = Some(order.instrument());
         let at = UnixNanos::from(order.prepared_at().as_u64() + 10);
-        let query =
-            GenerateOrderStatusReports::new(UUID4::new(), at, false, None, None, None, None, None);
+        let query = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            at,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         let reopen = || {
             SandboxOrderClient::reopen_production(
                 path,
@@ -11493,6 +11502,7 @@ mod tests {
             Some(order.instrument()),
             Some(ClientOrderId::from(request.as_str())),
             Some(VenueOrderId::from("external-venue")),
+            None,
             None,
             None,
         );
@@ -12806,6 +12816,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(journal.retained_order_status_reports(&query).is_err());
 
@@ -12973,6 +12984,7 @@ mod tests {
             Some(order.instrument()),
             Some(15.into()),
             Some(15.into()),
+            None,
             None,
             None,
         );
@@ -13227,6 +13239,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(journal.retained_order_status_reports(&query).is_err());
         assert!(journal.complete_execution_prefix(id).is_err());
@@ -13310,6 +13323,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(journal.retained_order_status_reports(&query).is_err());
         assert!(journal.complete_execution_prefix(id).is_err());
@@ -13362,6 +13376,7 @@ mod tests {
             UUID4::new(),
             30.into(),
             true,
+            None,
             None,
             None,
             None,
@@ -13989,6 +14004,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         drop(journal);
         let (verified, terms) = crate::orders::tests::fixture();
@@ -14063,6 +14079,7 @@ mod tests {
             None,
             None,
             Some(13.into()),
+            None,
             None,
             None,
             None,
@@ -14146,6 +14163,7 @@ mod tests {
             UUID4::new(),
             30.into(),
             false,
+            None,
             None,
             None,
             None,

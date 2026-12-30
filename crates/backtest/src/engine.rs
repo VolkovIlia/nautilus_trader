@@ -7433,6 +7433,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
         let message = TradingCommandMessage::new(TURN_COMMAND_ENDPOINT.into(), command);
         SyncTradingCommandSender.execute(message);
@@ -7512,6 +7513,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         )));
     }
@@ -8219,6 +8221,7 @@ mod tests {
                     UUID4::new(),
                     trade,
                     None,
+                    None,
                 );
                 cache
                     .borrow_mut()
@@ -8273,6 +8276,7 @@ mod tests {
                     UUID4::new(),
                     trade,
                     None,
+                    None,
                 );
                 risk.borrow_mut()
                     .execute(TradingCommand::SubmitOrderList(command));
@@ -8297,7 +8301,7 @@ mod tests {
                     for &id in ids.iter().skip(1).take(usize::from(updates)) {
                         let venue = cache.borrow().order(&id).unwrap().venue_order_id();
                         let command_id = UUID4::new();
-                        let mut pending = OrderPendingUpdate::new(
+                        let pending = OrderPendingUpdate::new(
                             lane.trader_id,
                             lane.strategy_id,
                             instrument,
@@ -8309,8 +8313,8 @@ mod tests {
                             false,
                             venue,
                             None,
+                            Some(command_id),
                         );
-                        pending.causation_id = Some(command_id);
                         cache
                             .borrow_mut()
                             .update_order(&OrderEventAny::PendingUpdate(pending))
@@ -8329,6 +8333,7 @@ mod tests {
                             trade,
                             None,
                             None,
+                            None,
                         ));
                     }
                     let command = if batch {
@@ -8340,6 +8345,7 @@ mod tests {
                             changes,
                             UUID4::new(),
                             trade,
+                            None,
                             None,
                             None,
                         ))
@@ -8392,6 +8398,7 @@ mod tests {
                     trade,
                     None,
                     None,
+                    None,
                 )
             };
             let command = if batch {
@@ -8403,6 +8410,7 @@ mod tests {
                     vec![cancel(ids[1]), cancel(ids[2])],
                     UUID4::new(),
                     trade,
+                    None,
                     None,
                     None,
                 ))
@@ -8765,6 +8773,7 @@ mod tests {
                 UUID4::new(),
                 trade,
                 None,
+                None,
             )
         };
         let oversized = make_submit("too-large", "p-large", 2);
@@ -8824,6 +8833,7 @@ mod tests {
                 Some(second.venue_order_id),
                 UUID4::new(),
                 trade,
+                None,
                 None,
                 None,
             );
@@ -11678,6 +11688,7 @@ mod tests {
                     UUID4::new(),
                     at,
                     None,
+                    None,
                 );
                 lane.submit_intent(&command, &book, formula, money(5), at)
                     .unwrap()
@@ -11977,6 +11988,7 @@ mod tests {
                     None,
                     UUID4::new(),
                     at,
+                    None,
                     None,
                 );
                 lane.submit_intent(&command, &book, formula, money(5), at)
@@ -12424,6 +12436,7 @@ mod tests {
                     UUID4::new(),
                     at,
                     None,
+                    None,
                 );
                 (command, order)
             };
@@ -12444,6 +12457,7 @@ mod tests {
             None,
             UUID4::new(),
             3_u64.into(),
+            None,
             None,
             None,
         );
@@ -12640,6 +12654,16 @@ mod tests {
             Some(0),
         );
         let mut previous_notifications = None;
+        let expected_causes = [
+            Some(buy.command_id),
+            Some(expires.command_id),
+            Some(canceled.command_id),
+            Some(cancel.command_id),
+            None, // GTD expiry
+            None, // market data fill
+            Some(sell.command_id),
+            None, // market data fill
+        ];
 
         for _ in 0..2 {
             let buy = buy.clone();
@@ -12780,6 +12804,14 @@ mod tests {
             assert!(depth.best_bid_size().is_none() && depth.best_ask_size().is_none());
             let notifications = module.order_notifications_since(0).unwrap();
             assert_eq!(notifications.len(), 8);
+            assert_eq!(
+                notifications
+                    .iter()
+                    .map(|n| n.event.causation_id())
+                    .collect::<Vec<_>>(),
+                expected_causes
+            );
+
             if mirror {
                 assert_eq!(
                     *published.borrow(),
@@ -13311,6 +13343,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         )));
 
         {
@@ -13370,6 +13403,7 @@ mod tests {
             UnixNanos::from(1),
             None,
             None,
+            None,
         )));
 
         {
@@ -13425,6 +13459,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         )));
         engine.drain_command_queues().unwrap();
 
@@ -13444,6 +13479,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::from(1),
+                None,
                 None,
                 None,
             )));
@@ -13578,6 +13614,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             )));
             engine.drain_command_queues().unwrap();
             exchange.borrow_mut().process(UnixNanos::default());
@@ -13615,6 +13652,7 @@ mod tests {
                     UnixNanos::from(1),
                     None,
                     None,
+                    None,
                 )
             })
             .collect();
@@ -13627,6 +13665,7 @@ mod tests {
             modifies,
             UUID4::new(),
             UnixNanos::from(1),
+            None,
             None,
             None,
         )));
@@ -13683,6 +13722,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         )));
         engine.drain_command_queues().unwrap();
@@ -15290,6 +15330,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         engine
@@ -15360,6 +15401,7 @@ mod tests {
             UUID4::new(),
             0.into(),
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -15856,6 +15898,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 ts_now,
+                None,
                 None,
                 None,
             )));

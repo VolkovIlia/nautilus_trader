@@ -188,6 +188,8 @@ mod tests {
             .unwrap();
         let observed = reconstruct(&projection, &book, account, 0).unwrap();
         assert_eq!(observed.len(), 6);
+        // Legacy ledger keys do not identify native commands.
+        assert!(observed.iter().all(|n| n.event.causation_id().is_none()));
         assert!(matches!(observed[0].event, OrderEventAny::Accepted(_)));
         let OrderEventAny::Filled(fill) = &observed[3].event else {
             panic!("missing fill");

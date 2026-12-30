@@ -457,7 +457,7 @@ impl BondCommandLane {
                     if order.is_pending_cancel() {
                         continue;
                     }
-                    let mut child = CancelOrder::new(
+                    let child = CancelOrder::new(
                         trader,
                         client,
                         self.strategy_id,
@@ -468,8 +468,8 @@ impl BondCommandLane {
                         all.ts_init,
                         None,
                         all.correlation_id.or(Some(all.command_id)),
+                        Some(all.command_id),
                     );
-                    child.causation_id = Some(all.command_id);
                     selected.push(child);
                 }
                 selected.sort_unstable_by_key(|cmd| cmd.client_order_id);
@@ -762,6 +762,7 @@ mod tests {
             UUID4::from("00000000-0000-4000-8000-000000000001"),
             2_u64.into(),
             None,
+            None,
         );
         let limit = PublishedBondQuote {
             instrument,
@@ -815,6 +816,7 @@ mod tests {
             None,
             UUID4::from("00000000-0000-4000-8000-000000000002"),
             4_u64.into(),
+            None,
             None,
             None,
         );

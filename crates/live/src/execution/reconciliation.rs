@@ -589,6 +589,7 @@ fn targeted_fill_command(
         None,
         None,
         Some(query.command.command_id),
+        None,
     );
 
     command.log_receipt_level = LogLevel::Debug;
@@ -1114,6 +1115,7 @@ pub(super) fn create_reconciliation_filled_update(
         None, // trigger_price (preserve existing trigger_price)
         None, // protection_price
         order.is_quote_quantity(),
+        None,
     ))
 }
 
@@ -1135,6 +1137,7 @@ pub(super) fn create_reconciliation_canceled(
         order.venue_order_id(),
         order.account_id(),
         reason.map(Ustr::from),
+        None,
     ))
 }
 
@@ -1160,6 +1163,7 @@ pub(super) fn create_reconciliation_command_rejections(
             true, // reconciliation
             order.venue_order_id(),
             order.account_id(),
+            None,
         );
 
         events.push(OrderEventAny::CancelRejected(rejected));
@@ -1178,6 +1182,7 @@ pub(super) fn create_reconciliation_command_rejections(
             true, // reconciliation
             order.venue_order_id(),
             order.account_id(),
+            None,
         );
 
         events.push(OrderEventAny::ModifyRejected(rejected));
@@ -1387,6 +1392,7 @@ pub(super) mod tests {
                     Some(InstrumentId::from("ETHUSDT-PERP.BINANCE")),
                     Some(ClientOrderId::from("O-TARGETED")),
                     Some(VenueOrderId::from("V-TARGETED")),
+                    None,
                     None,
                     None,
                 ),
@@ -1723,6 +1729,7 @@ pub(super) mod tests {
                 Some(InstrumentId::from("ETHUSDT-PERP.BINANCE")),
                 Some(client_order_id),
                 Some(VenueOrderId::from("V-MISSING-CLIENT")),
+                None,
                 None,
                 None,
             ),
@@ -2627,6 +2634,7 @@ pub(super) mod tests {
             true,
             Some(VenueOrderId::from(venue_order_id)),
             Some(AccountId::from("SIM-001")),
+            None,
         ))
     }
 

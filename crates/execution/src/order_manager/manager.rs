@@ -181,6 +181,7 @@ impl OrderManager {
         position_id: Option<PositionId>,
         client_id: Option<ClientId>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<Vec<OrderManagerAction>> {
         let mut actions = Vec::new();
         let order_exists = self.cache.borrow().order_exists(&order.client_order_id());
@@ -206,6 +207,7 @@ impl OrderManager {
             UUID4::new(),
             self.clock.borrow().timestamp_ns(),
             correlation_id,
+            causation_id,
         );
 
         self.cache_submit_order_command(submit.clone());
@@ -614,6 +616,7 @@ impl OrderManager {
             client_id,
             filled_qty: source.filled_qty,
             parent_closed,
+            causation_id: Some(filled.event_id),
         };
 
         let mut actions = Vec::new();
@@ -690,7 +693,13 @@ impl OrderManager {
             && self.active_local
             && !self.submit_order_commands.contains_key(&client_order_id)
         {
-            match self.create_new_submit_order(&child, position_id, ctx.client_id, None) {
+            match self.create_new_submit_order(
+                &child,
+                position_id,
+                ctx.client_id,
+                None,
+                ctx.causation_id,
+            ) {
                 Ok(new_actions) => actions.extend(new_actions),
                 Err(e) => log::error!("Failed to create new submit order: {e}"),
             }
@@ -1374,4 +1383,5 @@ struct OtoFillContext {
     client_id: Option<ClientId>,
     filled_qty: Quantity,
     parent_closed: bool,
+    causation_id: Option<UUID4>,
 }

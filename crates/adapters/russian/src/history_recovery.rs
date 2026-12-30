@@ -1441,6 +1441,7 @@ impl ReconciledSpotHistory {
                 Some(external_netting_position_id(id, account_id)),
                 Some(fee),
                 None,
+                None,
             );
 
             let futures = self.contract_postings.is_some()
@@ -3680,6 +3681,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
+                None,
             );
             let facts = OrderJournal::read_execution_facts(
                 path,
@@ -4736,8 +4738,17 @@ pub(crate) mod tests {
                 assert_eq!(facts[0].last_px.as_decimal(), Decimal::new(12, 1));
                 drop(journal);
                 let bytes = std::fs::read(path).unwrap();
-                let query =
-                    GenerateFillReports::new(UUID4::new(), at, None, None, None, None, None, None);
+                let query = GenerateFillReports::new(
+                    UUID4::new(),
+                    at,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
                 assert!(OrderJournal::read_fill_reports(path, "account", anchor, &query).is_err());
                 assert_eq!(
                     OrderJournal::read_execution_facts(
@@ -4974,8 +4985,17 @@ pub(crate) mod tests {
             history.executions[0].contract.as_mut().unwrap().fee_id = Some("changed".into());
             assert!(journal.retain_contract_execution(history).is_err());
             drop(journal);
-            let query =
-                GenerateFillReports::new(UUID4::new(), at, None, None, None, None, None, None);
+            let query = GenerateFillReports::new(
+                UUID4::new(),
+                at,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
             let restored =
                 OrderJournal::read_fill_reports(path, "account", anchor, &query).unwrap();
             assert_eq!(restored.len(), fills.len());
@@ -5891,6 +5911,7 @@ pub(crate) mod tests {
             None,
             None,
             None,
+            None,
         );
         let ids = HashSet::from(["buy"]);
         let read = |current: &ReconciledSpotHistory, cmd: &GenerateOrderStatusReports| {
@@ -6079,6 +6100,7 @@ pub(crate) mod tests {
                 Some(end),
                 None,
                 None,
+                None,
             );
             let read = |cmd: &GenerateOrderStatusReports, items: &[VerifiedInstrument]| {
                 OrderJournal::read_opening_order_coverage(&path, "account", Some(id), cmd, items)
@@ -6244,6 +6266,7 @@ pub(crate) mod tests {
                 venue,
                 None,
                 None,
+                None,
             );
             funded.subsequent_order_by_request(current, scope.instruments, scope.account, &cmd)
         };
@@ -6340,6 +6363,7 @@ pub(crate) mod tests {
             Some(id),
             Some(end),
             Some(end),
+            None,
             None,
             None,
         );
