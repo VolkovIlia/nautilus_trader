@@ -292,6 +292,44 @@ impl OrderMatchingEngine {
         }
     }
 
+    /// Initializes a new sandbox engine from the trading state observed before subscription.
+    /// Call before restoring orders, prices or processing the first market data.
+    pub fn restore_cached_trading_state(&mut self) {
+        let id = self.instrument.id();
+        if !matches!(id.venue.as_str(), "MOEX" | "TBANK_DFA") {
+            return;
+        }
+
+        let (session, recovery, grid) = {
+            let cache = self.cache.borrow();
+            self.trading_status_gap = cache.trading_status_gap(&id);
+            self.order_entry = cache.order_entry_permissions(&id);
+            (
+                cache.continuous_trading_session(&id),
+                cache.trading_status_recovery(&id),
+                cache.order_grid_change(&id),
+            )
+        };
+
+        if self.trading_status_gap.is_pending() || session.is_some_and(|s| !s.is_open) {
+            self.market_status = MarketStatus::Paused;
+        }
+
+        if matches!(self.book_type, BookType::L1_MBP | BookType::L2_MBP) {
+            if let Some((event, received)) = recovery {
+                self.advance_book_boundary(event, received);
+            }
+
+            if let Some(session) = session.filter(|s| s.is_open) {
+                self.advance_book_boundary(session.ts_event, session.ts_init);
+            }
+        }
+
+        if let Some((event, received)) = grid {
+            self.advance_book_boundary(event, received);
+        }
+    }
+
     /// Checks whether a simulated account can trade an instrument.
     ///
     /// # Errors
@@ -3006,6 +3044,28 @@ impl OrderMatchingEngine {
                         order.client_order_id()
                     )
                     .into(),
+                );
+            }
+
+            // The submission event can already have replaced Released as the latest event.
+            if matches!(order.instrument_id().venue.as_str(), "MOEX" | "TBANK_DFA")
+                && let Some(at) = order
+                    .events_ref()
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        OrderEventAny::Released(release) => Some(release.ts_init),
+                        _ => None,
+                    })
+                && let Some(id) = crate::engine::ExecutionEngine::unavailable_release(
+                    &cache_borrow,
+                    order.instrument_id(),
+                    order.init_event().trigger_instrument_id,
+                    at,
+                )
+            {
+                break 'validate Some(
+                    format!("Local release expired before arrival for {id}").into(),
                 );
             }
 

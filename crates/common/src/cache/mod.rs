@@ -3001,6 +3001,15 @@ impl Cache {
         self.order_entry_permissions.get(instrument_id).copied()
     }
 
+    /// Returns the gap tracker, including the clocks needed to validate a late recovery.
+    #[must_use]
+    pub fn trading_status_gap(&self, instrument_id: &InstrumentId) -> TradingStatusGap {
+        self.trading_status_gaps
+            .get(instrument_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Returns whether the instrument lost its trading status and awaits confirmation.
     #[must_use]
     pub fn has_trading_status_gap(&self, instrument_id: &InstrumentId) -> bool {

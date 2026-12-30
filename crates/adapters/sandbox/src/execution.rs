@@ -1704,6 +1704,16 @@ impl SandboxInner {
                 continue;
             }
 
+            // The checkpoint carries no timestamp to prove freshness across a boundary.
+            if matches!(instrument_id.venue.as_str(), "MOEX" | "TBANK_DFA")
+                && (cache.continuous_trading_session(instrument_id).is_some()
+                    || cache.has_trading_status_gap(instrument_id)
+                    || cache.trading_status_recovery(instrument_id).is_some()
+                    || cache.order_grid_change(instrument_id).is_some())
+            {
+                continue;
+            }
+
             let key = last_price_key(self.account_id, *instrument_id);
             let data = match cache.get(&key) {
                 Ok(Some(data)) => data,
@@ -1777,6 +1787,7 @@ impl SandboxInner {
                 self.cache.clone(),
                 engine_config,
             );
+            engine.restore_cached_trading_state();
 
             if let Some(handler) = &self.event_handler {
                 engine.set_event_handler(handler.clone());

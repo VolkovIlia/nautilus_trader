@@ -12733,6 +12733,71 @@ def test_provider_equity_emulated_stop_arrival(
         engine.dispose()
 
 
+def test_provider_equity_emulated_stop_cannot_cross_session_in_transit() -> None:
+    """
+    Reject a delayed release even when the new session already has a fresh quote.
+    """
+    equity = _cash_equity("share")
+
+    config = BacktestEngineConfig(
+        bypass_logging=True,
+        settle_on_command_arrival=True,
+        cache=CacheConfig(data_capacity=1),
+    )
+
+    engine = BacktestEngine(config)
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("5000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            latency_model=StaticLatencyModel(insert_latency_nanos=1000),
+        )
+        engine.add_instrument(equity)
+        strategy = _ConditionalEntry(StrategyConfig())
+        strategy.configure(equity, False)
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(100)
+        engine.add_data(
+            [
+                InstrumentStatus(equity.id, MarketStatusAction.PAUSE, 2100, 2100, is_trading=False),
+                InstrumentStatus(
+                    equity.id,
+                    MarketStatusAction.TRADING,
+                    2200,
+                    2200,
+                    is_trading=True,
+                ),
+                InstrumentStatus(equity.id, MarketStatusAction.NEW_PRICE_INDICATION, 2300, 2300),
+            ],
+        )
+        engine.add_data(
+            [
+                QuoteTick(
+                    equity.id,
+                    Price.from_str("99.90"),
+                    Price.from_str(ask),
+                    size,
+                    size,
+                    ts,
+                    ts,
+                )
+                for ts, ask in [(1000, "99.99"), (2000, "100.00"), (2400, "100.10")]
+            ],
+        )
+        engine.run(end=3100)
+        assert strategy.lifecycle == [("held", 1000), ("released", 2000)]
+        (order,) = engine.cache.orders()
+        assert order.status == OrderStatus.REJECTED
+        assert order.ts_last == 3000
+        assert engine.portfolio.is_completely_net_flat()
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("change", ["lot", "tick", "unchanged"])
 def test_provider_equity_emulated_stop_across_order_grid_change(change: str) -> None:
     """

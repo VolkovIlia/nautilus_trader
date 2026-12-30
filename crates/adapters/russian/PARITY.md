@@ -2429,6 +2429,14 @@ For local stops, the trigger source and the traded instrument can differ.
 The emulator checks both time bounds on each and calculates trailing
 offsets in ticks of the current trigger source. A later grid change also
 blocks an earlier release waiting in the risk or execution queue.
+The simulated venue checks both instruments again on arrival. A local
+release from before a halt cannot enter a reopened session, even with
+a fresh quote at the destination.
+
+When a sandbox matching engine starts after the feed, it restores the
+cached trading phase, pending status gap, order type permissions and
+MOEX grid boundary before accepting orders. Untimed last-price checkpoints
+cannot establish freshness across these transitions.
 
 The simulated exchange checks quote, trade, depth and bar quantities
 against that lot before using them for execution. Trade bars and paired

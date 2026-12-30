@@ -95,7 +95,7 @@ use nautilus_model::{
     instruments::{
         BettingInstrument, Bond, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
         stubs::{
-            betting, binary_option, crypto_perpetual_ethusdt, currency_pair_btcusdt,
+            betting, binary_option, crypto_perpetual_ethusdt, currency_pair_btcusdt, equity_aapl,
             futures_contract_es,
         },
     },
@@ -14122,4 +14122,86 @@ fn create_depth(instrument_id: InstrumentId, asks: &[(&str, &str)]) -> OrderBook
         1.into(),
         1.into(),
     )
+}
+
+#[rstest]
+#[case::closed(MarketStatusAction::Pause, Some(false), true, (19, 20), "rejected")]
+#[case::unknown(MarketStatusAction::None, None, true, (19, 20), "rejected")]
+#[case::restricted(MarketStatusAction::Trading, Some(true), false, (20, 20), "rejected")]
+#[case::before_session(MarketStatusAction::Trading, Some(true), true, (9, 20), "accepted")]
+#[case::before_revision(MarketStatusAction::Trading, Some(true), true, (12, 14), "accepted")]
+#[case::fresh(MarketStatusAction::Trading, Some(true), true, (15, 20), "filled")]
+fn test_moex_lazy_engine_restores_cached_session_and_grid(
+    trader_id: TraderId,
+    account_id: AccountId,
+    #[case] action: MarketStatusAction,
+    #[case] trading: Option<bool>,
+    #[case] limit: bool,
+    #[case] times: (u64, u64),
+    #[case] outcome: &str,
+) {
+    let (event, received) = times;
+    let mut equity = equity_aapl();
+    let id = InstrumentId::from("TEST.MOEX");
+    equity.id = id;
+    equity.lot_size = Some(Quantity::from(1));
+    let (context, mut rx) = setup_channel_context(
+        trader_id,
+        account_id,
+        id.venue,
+        &InstrumentAny::Equity(equity.clone()),
+        None,
+    );
+    equity.lot_size = Some(Quantity::from(10));
+    equity.ts_event = 8.into();
+    equity.ts_init = 15.into();
+    let status = InstrumentStatus::new(
+        id,
+        action,
+        10.into(),
+        11.into(),
+        trading.is_none().then(|| "STATUS_UNAVAILABLE".into()),
+        Some(
+            OrderEntryPermissions {
+                limit,
+                market: true,
+            }
+            .trading_event(),
+        ),
+        trading,
+        None,
+        None,
+    );
+    let price = Price::from("100.00");
+    let size = Quantity::from(10);
+    {
+        let mut cache = context.cache.borrow_mut();
+        cache.add_instrument(InstrumentAny::Equity(equity)).unwrap();
+        cache.add_instrument_status(status).unwrap();
+        cache
+            .add_quote(QuoteTick::new(
+                id,
+                Price::from("99.90"),
+                price,
+                size,
+                size,
+                event.into(),
+                received.into(),
+            ))
+            .unwrap();
+    }
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .quantity(size)
+        .price(price)
+        .ts_init(21.into())
+        .build();
+    submit_to_client(&context, trader_id, &order);
+    let events = drain_order_events(&mut rx);
+    assert_eq!(
+        events.last().map(order_event_kind),
+        Some(outcome),
+        "{events:?}"
+    );
 }

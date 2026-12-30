@@ -5380,6 +5380,31 @@ impl ExecutionEngine {
         self.clients.get(&id)
     }
 
+    fn status_unavailable_at(cache: &Cache, id: &InstrumentId, at: UnixNanos) -> bool {
+        cache.has_trading_status_gap(id)
+            || cache
+                .trading_status_recovery(id)
+                .is_some_and(|(event, received)| at < event || at < received)
+    }
+
+    // Recheck the trigger and destination after each queue, including simulated network latency.
+    pub(crate) fn unavailable_release(
+        cache: &Cache,
+        instrument_id: InstrumentId,
+        trigger: Option<InstrumentId>,
+        at: UnixNanos,
+    ) -> Option<InstrumentId> {
+        trigger.into_iter().chain([instrument_id]).find(|id| {
+            Self::status_unavailable_at(cache, id, at)
+                || cache.continuous_trading_session(id).is_some_and(|session| {
+                    !session.is_open || at < session.ts_event || at < session.ts_init
+                })
+                || cache
+                    .order_grid_change(id)
+                    .is_some_and(|(event, received)| at < event || at < received)
+        })
+    }
+
     /// Returns the first instrument whose status was lost or recovered after the decision,
     /// or whose order grid changed after a local release.
     #[must_use]
@@ -5387,18 +5412,13 @@ impl ExecutionEngine {
         cache: &Cache,
         command: &TradingCommand,
     ) -> Option<InstrumentId> {
-        let unavailable = |id: &InstrumentId, at: UnixNanos| {
-            cache.has_trading_status_gap(id)
-                || cache
-                    .trading_status_recovery(id)
-                    .is_some_and(|(event, received)| at < event || at < received)
-        };
+        let unavailable =
+            |id: &InstrumentId, at: UnixNanos| Self::status_unavailable_at(cache, id, at);
 
         match command {
             TradingCommand::SubmitOrder(cmd) => {
                 // A stop can be held through a gap. The emulator keeps the original
                 // command timestamp but decides to release against a fresh price.
-                let mut at = cmd.ts_init;
                 if let Some(order) = cache.order_ref(&cmd.client_order_id)
                     && let OrderEventAny::Released(release) = order.last_event()
                     && order.init_id() == cmd.order_init.event_id
@@ -5406,27 +5426,14 @@ impl ExecutionEngine {
                     && release.trader_id == cmd.trader_id
                     && release.strategy_id == cmd.strategy_id
                 {
-                    at = release.ts_init;
-                    // A release can wait in either queue across a halt or a new session.
-                    let expired = |id: &InstrumentId| {
-                        cache.continuous_trading_session(id).is_some_and(|session| {
-                            !session.is_open || at < session.ts_event || at < session.ts_init
-                        }) || cache
-                            .order_grid_change(id)
-                            .is_some_and(|(event, received)| at < event || at < received)
-                    };
-
-                    if let Some(trigger) = order.init_event().trigger_instrument_id
-                        && (unavailable(&trigger, at) || expired(&trigger))
-                    {
-                        return Some(trigger);
-                    }
-
-                    if expired(&cmd.instrument_id) {
-                        return Some(cmd.instrument_id);
-                    }
+                    return Self::unavailable_release(
+                        cache,
+                        cmd.instrument_id,
+                        order.init_event().trigger_instrument_id,
+                        release.ts_init,
+                    );
                 }
-                unavailable(&cmd.instrument_id, at).then_some(cmd.instrument_id)
+                unavailable(&cmd.instrument_id, cmd.ts_init).then_some(cmd.instrument_id)
             }
             TradingCommand::ModifyOrder(cmd) => {
                 unavailable(&cmd.instrument_id, cmd.ts_init).then_some(cmd.instrument_id)

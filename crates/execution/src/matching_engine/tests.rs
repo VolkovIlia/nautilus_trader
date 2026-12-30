@@ -10477,3 +10477,68 @@ mod spread_price_allocator {
         value * value
     }
 }
+
+#[rstest]
+#[case::before_release(8, true)]
+#[case::at_release(9, true)]
+#[case::after_release(10, false)]
+fn moex_delayed_submission_rechecks_release_after_submitted_event(
+    #[case] session: u64,
+    #[case] accepted: bool,
+    #[values(false, true)] cross: bool,
+) {
+    let mut equity = equity_aapl();
+    let id = InstrumentId::from("TEST.MOEX");
+    equity.id = id;
+    equity.lot_size = Some(Quantity::from(1));
+    let source = if cross {
+        InstrumentId::from("SOURCE.MOEX")
+    } else {
+        id
+    };
+    let (mut engine, cache) = get_queue_engine(InstrumentAny::Equity(equity), BookType::L1_MBP);
+    let account = AccountId::from("SIM-001");
+    let price = Price::from("100.00");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(10))
+        .price(price)
+        .trigger_instrument_id(source)
+        .build();
+    order
+        .apply(OrderEventAny::Released(OrderReleased::new(
+            order.trader_id(),
+            order.strategy_id(),
+            id,
+            order.client_order_id(),
+            price,
+            UUID4::new(),
+            10.into(),
+            10.into(),
+            None,
+        )))
+        .unwrap();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, account))
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_instrument_status(entry_status(source, true, session))
+        .unwrap();
+    process_cached_order(&mut engine, &mut order, account);
+
+    assert_eq!(engine.order_exists(order.client_order_id()), accepted);
+    let cached = cache
+        .borrow()
+        .order_owned(&order.client_order_id())
+        .unwrap();
+    assert_eq!(
+        cached.status(),
+        if accepted {
+            OrderStatus::Accepted
+        } else {
+            OrderStatus::Rejected
+        }
+    );
+}
