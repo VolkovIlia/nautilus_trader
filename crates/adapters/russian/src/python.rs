@@ -3442,21 +3442,35 @@ impl PyTBankHistoryClient {
 
     /// Compare exact RUB amounts from the reference, settlement calendar and ISS.
     /// Returns decimal strings for diagnosis only. No prices or routes are published.
+    /// Optionally compare the following calendar day at unchanged principal.
+    #[pyo3(signature=(board,instrument_id,*,include_next_day=false))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, str]]", imports = ("typing",)))]
     fn compare_bond_accrual<'py>(
         &self,
         py: Python<'py>,
         board: &PyMoexBondBoard,
         instrument_id: InstrumentId,
+        include_next_day: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let board = board.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let comparison = client
-                .compare_bond_accrual(board, instrument_id)
-                .await
-                .map_err(to_pyruntime_err)?;
-            Ok(BTreeMap::from([
+            let mut fields = BTreeMap::new();
+            let comparison = if include_next_day {
+                let (comparison, date, amount) = client
+                    .compare_bond_accrual_with_next_day(board, instrument_id)
+                    .await
+                    .map_err(to_pyruntime_err)?;
+                fields.insert("next_day", date.to_string());
+                fields.insert("next_day_rub", amount.normalize().to_string());
+                comparison
+            } else {
+                client
+                    .compare_bond_accrual(board, instrument_id)
+                    .await
+                    .map_err(to_pyruntime_err)?
+            };
+            fields.extend([
                 ("instrument_id", comparison.instrument_id.to_string()),
                 ("uid", comparison.uid),
                 ("lot", comparison.lot.to_string()),
@@ -3475,7 +3489,8 @@ impl PyTBankHistoryClient {
                     "available_at_ns",
                     comparison.available_at.as_u64().to_string(),
                 ),
-            ]))
+            ]);
+            Ok(fields)
         })
     }
 

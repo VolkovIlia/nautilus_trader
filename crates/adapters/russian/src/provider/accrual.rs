@@ -579,9 +579,34 @@ impl TBankClient {
     /// Returns an error if identity, dates, currency, nominal or evidence are invalid.
     pub async fn compare_bond_accrual(
         &self,
-        mut board: IssBondBoard,
+        board: IssBondBoard,
         id: InstrumentId,
     ) -> anyhow::Result<BondAccrualComparison> {
+        let (comparison, _) = self.read_bond_accrual(board, id, false).await?;
+        Ok(comparison)
+    }
+
+    /// Also read the next calendar day after ISS settlement at the same principal.
+    /// A matching amount cannot establish the date of the undated broker reference.
+    ///
+    /// # Errors
+    /// Returns an error if either observation is invalid or the principal changes.
+    pub async fn compare_bond_accrual_with_next_day(
+        &self,
+        board: IssBondBoard,
+        id: InstrumentId,
+    ) -> anyhow::Result<(BondAccrualComparison, Date, Decimal)> {
+        let (comparison, next) = self.read_bond_accrual(board, id, true).await?;
+        let (date, amount) = next.context("missing next accrual day")?;
+        Ok((comparison, date, amount))
+    }
+
+    async fn read_bond_accrual(
+        &self,
+        mut board: IssBondBoard,
+        id: InstrumentId,
+        include_next_day: bool,
+    ) -> anyhow::Result<(BondAccrualComparison, Option<(Date, Decimal)>)> {
         let clock = get_atomic_clock_realtime();
         let start = clock.get_time_ns();
         board.check_refresh_time(start)?;
@@ -608,9 +633,25 @@ impl TBankClient {
                     .await?,
             );
         }
+        let next = if include_next_day {
+            let date = board.listing(id)?.settlement.tomorrow()?;
+            Some(self.accrual_calendar(uid, date).await?)
+        } else {
+            None
+        };
         let at = clock.get_time_ns();
         anyhow::ensure!(at >= observed, "bond calendar clock regression");
-        provider.compare_rub_accrual(&board, id, source, calendars.as_ref(), at)
+        let comparison =
+            provider.compare_rub_accrual(&board, id, source, calendars.as_ref(), at)?;
+        let following = next
+            .as_ref()
+            .map(|calendar| {
+                let date = comparison.settlement.tomorrow()?;
+                let amount = provider.rub_calendar_amount(id, at, date, calendar)?;
+                anyhow::Ok((date, amount))
+            })
+            .transpose()?;
+        Ok((comparison, following))
     }
 
     async fn assess_bond_board(
@@ -1571,23 +1612,12 @@ impl TBankInstrumentUniverse {
             Ok(value) => Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?,
             Err(e) => e.downcast::<AccrualConflict>()?.broker,
         };
-        // Use the verified settlement principal, including indexed or amortizing issues.
-        let QuoteConvention::CleanPercent { nominal, .. } =
-            book.resolve(id, at, at)?.money.quotation
-        else {
-            anyhow::bail!("bond terms required");
-        };
-        let row = accrual_day(
-            calendars.accrual.context("missing settlement calendar")?,
+        let calendar_rub = self.rub_calendar_amount(
+            id,
+            at,
             listing.settlement,
-            rub,
-            nominal,
+            calendars.accrual.context("missing settlement calendar")?,
         )?;
-        let calendar_rub = explicit_amount(&row["value"])?;
-        anyhow::ensure!(
-            matches_currency(&row["value"], rub) && calendar_rub >= Decimal::ZERO,
-            "invalid RUB calendar accrual"
-        );
         Ok(BondAccrualComparison {
             instrument_id: id,
             uid: self.manifest(&id)?.mapping.uid.clone(),
@@ -1599,6 +1629,29 @@ impl TBankInstrumentUniverse {
             iss_rub: listing.accrued,
             available_at: at,
         })
+    }
+
+    fn rub_calendar_amount(
+        &self,
+        id: InstrumentId,
+        at: UnixNanos,
+        date: Date,
+        calendar: &Value,
+    ) -> anyhow::Result<Decimal> {
+        let rub = Currency::RUB();
+        // Use the verified settlement principal, including indexed or amortizing issues.
+        let QuoteConvention::CleanPercent { nominal, .. } =
+            self.current_book().resolve(id, at, at)?.money.quotation
+        else {
+            anyhow::bail!("bond terms required");
+        };
+        let row = accrual_day(calendar, date, rub, nominal)?;
+        let calendar_rub = explicit_amount(&row["value"])?;
+        anyhow::ensure!(
+            matches_currency(&row["value"], rub) && calendar_rub >= Decimal::ZERO,
+            "invalid RUB calendar accrual"
+        );
+        Ok(calendar_rub)
     }
 
     fn check_board_bond(
@@ -2039,6 +2092,32 @@ mod tests {
             "data":rows
         }});
         IssBondBoard::from_response(&serde_json::to_vec(&data).unwrap(), received, "TQBR").unwrap()
+    }
+
+    #[rstest::rstest]
+    fn following_accrual_requires_exact_day_currency_and_unchanged_principal() {
+        let (provider, id, snapshot) = bond_snapshot();
+        let at = snapshot.available_at;
+        let next = Date::new(1970, 1, 3).unwrap();
+        let read = |calendar: &Value| provider.rub_calendar_amount(id, at, next, calendar);
+        assert!(read(&snapshot.calendar).is_err());
+        let mut calendar = snapshot.calendar;
+        calendar["accruedInterests"][0]["date"] = json!("1970-01-03T00:00:00Z");
+        calendar["accruedInterests"][0]["value"]["nano"] = json!(1);
+        assert_eq!(read(&calendar).unwrap(), Decimal::new(1, 9));
+
+        for (field, key, wrong) in [
+            ("value", "nano", json!(-1)),
+            ("value", "currency", json!("usd")),
+            ("nominal", "units", json!("999")),
+            ("nominal", "currency", json!("usd")),
+        ] {
+            let mut changed = calendar.clone();
+            changed["accruedInterests"][0][field][key] = wrong;
+            assert!(read(&changed).is_err());
+        }
+        let row = calendar["accruedInterests"][0].clone();
+        assert!(read(&json!({"accruedInterests":[row, row]})).is_err());
     }
 
     #[rstest::rstest]

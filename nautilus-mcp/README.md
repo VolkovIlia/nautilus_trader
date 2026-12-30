@@ -248,6 +248,9 @@ To diagnose a discrepancy, call `instruments.accrual_sources` with the
 bond UID. Compare `reference_rub` from the undated broker reference,
 `calendar_rub` from the broker calendar on the ISS settlement date and
 `iss_rub` from the board. These are decimal RUB strings per bond.
+Set `include_next_day=true` to compare the next calendar day at unchanged
+principal. Check `next_day`, `next_day_rub` and `reference_matches_next_day`.
+A match cannot date the reference and has no effect on `sources_agree`.
 The tool checks the listing and returns `authorizes_trading=false` even
 if the amounts agree. Keep the affected instrument out of trading until
 strict discovery and account reconciliation succeed.

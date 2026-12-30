@@ -232,9 +232,12 @@ with Rust `TBankClient::compare_bond_accrual` or Python
 `TBankHistoryClient`. Supply a fresh ISS board. Python returns the UID,
 native ID, lot, tick, settlement date, observation time in nanoseconds
 and exact decimal strings `reference_rub`, `calendar_rub` and `iss_rub`.
-The broker reference has no settlement date. Only the calendar is
-queried for the board's settlement date. The result cannot publish a
-mark, authorize trading or replace strict discovery.
+The broker reference has no settlement date. To investigate a possible
+date shift, use Rust `compare_bond_accrual_with_next_day` or pass
+`include_next_day=True` in Python. This also reads the calendar day
+after ISS settlement and requires the same principal on both days.
+Python adds `next_day` and `next_day_rub`. A match cannot establish
+the reference date, publish a mark or replace strict discovery.
 
 For production accounts with indexed bond fills or unequal commissions
 within an order, pass the saved, account-bound broker report descriptors.

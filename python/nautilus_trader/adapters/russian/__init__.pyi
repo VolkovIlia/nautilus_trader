@@ -969,7 +969,11 @@ class TBankHistoryClient:
         tuple[TBankInstrumentProvider | None, MoexBondBoard, dict[model.InstrumentId, str]]
     ]: ...
     def compare_bond_accrual(
-        self, board: MoexBondBoard, instrument_id: model.InstrumentId
+        self,
+        board: MoexBondBoard,
+        instrument_id: model.InstrumentId,
+        *,
+        include_next_day: bool = False,
     ) -> typing.Awaitable[dict[str, str]]: ...
     def bond_accrual_snapshot(
         self,

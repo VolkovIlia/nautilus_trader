@@ -332,6 +332,31 @@ async def test_accrual_sources_preserve_conflicts_and_reject_identity_drift(
         assert data.reference_rub == "2.000000001"
         assert data.calendar_rub == data.iss_rub == "2"
         broker.compare_bond_accrual.assert_awaited_once_with(board, KEY)
+        assert data.next_day is data.next_day_rub is data.reference_matches_next_day is None
+
+        following = row | {"next_day": "1970-01-03", "next_day_rub": "2.000000001"}
+        broker.compare_bond_accrual.return_value = following
+        request = {"uid": "bond", "include_next_day": True}
+        result = await client.call_tool(name, request)
+        broker.compare_bond_accrual.assert_awaited_with(board, KEY, include_next_day=True)
+        data = accrual.AccrualSources.model_validate(result.structuredContent)
+        assert data.next_day == "1970-01-03"
+        assert data.reference_matches_next_day
+        assert data.next_day_rub == data.reference_rub
+        assert not data.sources_agree
+        assert not data.authorizes_trading
+
+        for invalid in ({"next_day": "1970-01-04"}, {"next_day_rub": "-0.01"}):
+            broker.compare_bond_accrual.return_value = following | invalid
+            assert (await client.call_tool(name, request)).isError
+
+        broker.compare_bond_accrual.return_value = following | {"next_day_rub": "2"}
+        result = await client.call_tool(name, request)
+        data = accrual.AccrualSources.model_validate(result.structuredContent)
+        assert data.reference_matches_next_day is False
+        assert not data.sources_agree
+        assert not data.authorizes_trading
+
         broker.compare_bond_accrual.return_value = row | {"reference_rub": "2.00"}
         result = await client.call_tool(name, {"uid": "bond"})
         data = accrual.AccrualSources.model_validate(result.structuredContent)

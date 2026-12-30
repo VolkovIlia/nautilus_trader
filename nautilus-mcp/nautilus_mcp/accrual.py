@@ -21,6 +21,8 @@ import json
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import date
+from datetime import timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 from typing import Literal
@@ -61,6 +63,9 @@ class AccrualSources(BaseModel):
     calendar_rub: str
     iss_rub: str
     sources_agree: bool
+    next_day: str | None = None
+    next_day_rub: str | None = None
+    reference_matches_next_day: bool | None = None
     available_at_ns: str
     authorizes_trading: Literal[False] = False
 
@@ -233,10 +238,26 @@ async def _read_sources(
     client: TBankHistoryClient,
     row: "Reference",
     native_id: str,
+    *,
+    include_next_day: bool,
 ) -> AccrualSources:
     key = InstrumentId.from_str(native_id)
     board = await MoexHistoryClient(12).bond_board(row.board, instrument_ids=[key])
-    result = await client.with_direct_lookups().compare_bond_accrual(board, key)
+    broker = client.with_direct_lookups()
+    next_day = None
+    next_day_rub = None
+    matches_next_day = None
+
+    if include_next_day:
+        result = await broker.compare_bond_accrual(board, key, include_next_day=True)
+        next_day = result["next_day"]
+        next_day_rub = result["next_day_rub"]
+        expected = date.fromisoformat(result["settlement"]) + timedelta(days=1)
+        if next_day != expected.isoformat() or not 0 <= Decimal(next_day_rub) < Decimal("Infinity"):
+            raise ValueError("Invalid next calendar observation")
+        matches_next_day = Decimal(next_day_rub) == Decimal(result["reference_rub"])
+    else:
+        result = await broker.compare_bond_accrual(board, key)
 
     if (
         result["uid"] != row.uid
@@ -255,6 +276,9 @@ async def _read_sources(
         reference_rub=result["reference_rub"],
         calendar_rub=result["calendar_rub"],
         iss_rub=result["iss_rub"],
+        next_day=next_day,
+        next_day_rub=next_day_rub,
+        reference_matches_next_day=matches_next_day,
         sources_agree=(
             Decimal(result["reference_rub"])
             == Decimal(result["calendar_rub"])
@@ -303,18 +327,19 @@ def register_accrual(
         return Amortization(**observation.model_dump(), intervals=intervals)
 
     @server.tool(name="instruments.accrual_sources", annotations=READ)
-    async def accrual_sources(uid: Uid) -> AccrualSources:
+    async def accrual_sources(uid: Uid, *, include_next_day: bool = False) -> AccrualSources:
         """
         Compare RUB interest per bond from T-Bank and ISS, including conflicts.
 
-        The broker reference is undated. The calendar uses the ISS settlement date. This
-        diagnostic cannot authorize trading or supply a mark for valuation.
+        The broker reference is undated. Set include_next_day to also compare the
+        calendar day after ISS settlement. A match cannot date the reference or
+        authorize trading. Only settlement amounts enter sources_agree.
 
         """
         row, native_id = _resolve_bond(catalog, uid)
 
         async with _observation_window(lock):
-            return await _read_sources(client, row, native_id)
+            return await _read_sources(client, row, native_id, include_next_day=include_next_day)
 
     @server.tool(name="instruments.accrual", annotations=READ)
     async def accrual(uid: Uid, basis: Basis = "moscow_day") -> Accrual:
