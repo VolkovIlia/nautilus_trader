@@ -50,7 +50,7 @@ use nautilus_model::{
         PositionAdjusted, PositionChanged, PositionClosed, PositionOpened,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId},
-    instruments::InstrumentAny,
+    instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     position::{Position, PositionFillOutcome, PositionReplayEvent},
     reports::FillReport,
@@ -83,19 +83,19 @@ use crate::{
     backend::{EventStore, ScanDirection},
     capture::builtins::{
         PAYLOAD_TYPE_ACCOUNT_STATE, PAYLOAD_TYPE_BARS_RESPONSE, PAYLOAD_TYPE_FILL_REPORT,
-        PAYLOAD_TYPE_FUNDING_RATES_RESPONSE, PAYLOAD_TYPE_INSTRUMENT_CLOSE,
-        PAYLOAD_TYPE_INSTRUMENT_RESPONSE, PAYLOAD_TYPE_INSTRUMENT_STATUS,
-        PAYLOAD_TYPE_INSTRUMENTS_RESPONSE, PAYLOAD_TYPE_ORDER_ACCEPTED,
-        PAYLOAD_TYPE_ORDER_CANCEL_DENIED, PAYLOAD_TYPE_ORDER_CANCEL_REJECTED,
-        PAYLOAD_TYPE_ORDER_CANCELED, PAYLOAD_TYPE_ORDER_DENIED, PAYLOAD_TYPE_ORDER_EMULATED,
-        PAYLOAD_TYPE_ORDER_EXPIRED, PAYLOAD_TYPE_ORDER_FILL_VOIDED, PAYLOAD_TYPE_ORDER_FILLED,
-        PAYLOAD_TYPE_ORDER_INITIALIZED, PAYLOAD_TYPE_ORDER_MODIFY_DENIED,
-        PAYLOAD_TYPE_ORDER_MODIFY_REJECTED, PAYLOAD_TYPE_ORDER_PENDING_CANCEL,
-        PAYLOAD_TYPE_ORDER_PENDING_UPDATE, PAYLOAD_TYPE_ORDER_REJECTED,
-        PAYLOAD_TYPE_ORDER_RELEASED, PAYLOAD_TYPE_ORDER_SUBMITTED, PAYLOAD_TYPE_ORDER_TRIGGERED,
-        PAYLOAD_TYPE_ORDER_UPDATED, PAYLOAD_TYPE_POSITION_ADJUSTED, PAYLOAD_TYPE_POSITION_CHANGED,
-        PAYLOAD_TYPE_POSITION_CLOSED, PAYLOAD_TYPE_POSITION_OPENED, PAYLOAD_TYPE_QUOTES_RESPONSE,
-        PAYLOAD_TYPE_SUBMIT_ORDER_LIST, PAYLOAD_TYPE_TRADES_RESPONSE,
+        PAYLOAD_TYPE_FUNDING_RATES_RESPONSE, PAYLOAD_TYPE_INSTRUMENT,
+        PAYLOAD_TYPE_INSTRUMENT_CLOSE, PAYLOAD_TYPE_INSTRUMENT_RESPONSE,
+        PAYLOAD_TYPE_INSTRUMENT_STATUS, PAYLOAD_TYPE_INSTRUMENTS_RESPONSE,
+        PAYLOAD_TYPE_ORDER_ACCEPTED, PAYLOAD_TYPE_ORDER_CANCEL_DENIED,
+        PAYLOAD_TYPE_ORDER_CANCEL_REJECTED, PAYLOAD_TYPE_ORDER_CANCELED, PAYLOAD_TYPE_ORDER_DENIED,
+        PAYLOAD_TYPE_ORDER_EMULATED, PAYLOAD_TYPE_ORDER_EXPIRED, PAYLOAD_TYPE_ORDER_FILL_VOIDED,
+        PAYLOAD_TYPE_ORDER_FILLED, PAYLOAD_TYPE_ORDER_INITIALIZED,
+        PAYLOAD_TYPE_ORDER_MODIFY_DENIED, PAYLOAD_TYPE_ORDER_MODIFY_REJECTED,
+        PAYLOAD_TYPE_ORDER_PENDING_CANCEL, PAYLOAD_TYPE_ORDER_PENDING_UPDATE,
+        PAYLOAD_TYPE_ORDER_REJECTED, PAYLOAD_TYPE_ORDER_RELEASED, PAYLOAD_TYPE_ORDER_SUBMITTED,
+        PAYLOAD_TYPE_ORDER_TRIGGERED, PAYLOAD_TYPE_ORDER_UPDATED, PAYLOAD_TYPE_POSITION_ADJUSTED,
+        PAYLOAD_TYPE_POSITION_CHANGED, PAYLOAD_TYPE_POSITION_CLOSED, PAYLOAD_TYPE_POSITION_OPENED,
+        PAYLOAD_TYPE_QUOTES_RESPONSE, PAYLOAD_TYPE_SUBMIT_ORDER_LIST, PAYLOAD_TYPE_TRADES_RESPONSE,
     },
     entry::EventStoreEntry,
     error::EventStoreError,
@@ -137,6 +137,7 @@ pub(crate) const CACHE_REPLAY_CAPTURE_PAYLOAD_TYPES: &[&str] = &[
     PAYLOAD_TYPE_ACCOUNT_STATE,
     PAYLOAD_TYPE_INSTRUMENT_CLOSE,
     PAYLOAD_TYPE_INSTRUMENT_STATUS,
+    PAYLOAD_TYPE_INSTRUMENT,
     PAYLOAD_TYPE_INSTRUMENT_RESPONSE,
     PAYLOAD_TYPE_INSTRUMENTS_RESPONSE,
     PAYLOAD_TYPE_QUOTES_RESPONSE,
@@ -170,6 +171,7 @@ pub(crate) const CACHE_REPLAY_CAPTURE_PAYLOAD_TYPES: &[&str] = &[
 
 #[cfg(test)]
 pub(crate) const FORENSIC_ONLY_CAPTURE_PAYLOAD_TYPES: &[&str] = &[
+    crate::capture::builtins::PAYLOAD_TYPE_INBOUND_FILL,
     PAYLOAD_TYPE_SUBMIT_ORDER,
     PAYLOAD_TYPE_MODIFY_ORDER,
     PAYLOAD_TYPE_BATCH_MODIFY_ORDERS,
@@ -1547,6 +1549,28 @@ pub fn apply_cache_replay_entry(
     Ok(applied)
 }
 
+fn apply_published_instrument(
+    cache: &mut Cache,
+    entry: &EventStoreEntry,
+    context: &mut CacheReplayContext,
+) -> Result<bool, CacheReplayError> {
+    let instrument = decode_payload::<InstrumentAny>(entry)?;
+
+    if !entry.topic.starts_with("data.instrument.") {
+        return Ok(false);
+    }
+    let topics = context.status_topics.get_or_insert_default();
+
+    if entry.topic != topics.get_instrument_topic(instrument.id()) {
+        return Err(apply_error(
+            entry,
+            "instrument topic does not match payload",
+        ));
+    }
+    apply_result(entry, cache.add_instrument(instrument))?;
+    Ok(true)
+}
+
 fn apply_instrument_status(
     cache: &mut Cache,
     entry: &EventStoreEntry,
@@ -1585,6 +1609,7 @@ fn apply_cache_replay_entry_with_context(
             let state = decode_payload::<AccountState>(entry)?;
             apply_result(entry, cache.update_account_state(&state))?;
         }
+        PAYLOAD_TYPE_INSTRUMENT => return apply_published_instrument(cache, entry, context),
         PAYLOAD_TYPE_INSTRUMENT_STATUS => return apply_instrument_status(cache, entry, context),
         PAYLOAD_TYPE_INSTRUMENT_CLOSE => {
             let close = decode_payload::<InstrumentClose>(entry)?;
@@ -3396,6 +3421,7 @@ mod tests {
             "add_instrument",
             CacheMutationRecoveryClass::EventStoreCapturedAndReplayed,
             &[
+                PAYLOAD_TYPE_INSTRUMENT,
                 PAYLOAD_TYPE_INSTRUMENT_RESPONSE,
                 PAYLOAD_TYPE_INSTRUMENTS_RESPONSE,
             ],
@@ -5259,6 +5285,40 @@ mod tests {
         assert_eq!(restored.price(), Some(Price::from("0.90000")));
         assert_eq!(restored.filled_qty(), Quantity::from(0));
         assert_eq!(restored.last_event(), &second);
+    }
+
+    #[rstest]
+    fn published_instrument_replay_supplies_missing_fill_definition() {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let registry = crate::capture::builtins::default_registry();
+        let (tag, encoded) = registry.encode(&instrument).unwrap().unwrap();
+        assert_eq!(tag.as_str(), PAYLOAD_TYPE_INSTRUMENT);
+        let mut topics = MessagingSwitchboard::default();
+        let mut cache = Cache::default();
+        let definition =
+            |topic| append_on_topic(1, 1, tag.as_str(), encoded.payload.clone(), topic);
+        let unrelated = definition("custom.instrument".into());
+        assert!(!apply_cache_replay_entry(&mut cache, &unrelated.entry).unwrap());
+        let wrong = definition(topics.get_instrument_topic(InstrumentId::from("OTHER.SIM")));
+        assert!(apply_cache_replay_entry(&mut cache, &wrong.entry).is_err());
+        assert!(cache.instrument(&instrument.id()).is_none());
+
+        let position_id = PositionId::from("P-PUBLISHED");
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(position_id)
+            .build();
+        let mut entries = vec![definition(topics.get_instrument_topic(instrument.id()))];
+        for (seq, event) in (2..).zip(filled_order_events(&fill)) {
+            entries.push(append_order_event(seq, &event));
+        }
+        let reader = reader_with_entries("run-instrument-publish", &entries);
+        let report = replay_cache_snapshot_tail(&mut cache, &reader).unwrap();
+        assert_eq!((report.applied_entries, report.ignored_entries), (5, 0));
+        assert_eq!(
+            cache.position_owned(&position_id).unwrap().quantity,
+            fill.last_qty
+        );
     }
 
     #[rstest]

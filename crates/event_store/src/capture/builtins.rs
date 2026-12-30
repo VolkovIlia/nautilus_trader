@@ -62,6 +62,7 @@ use nautilus_model::{
         PositionOpened,
     },
     identifiers::{ClientId, InstrumentId, Venue},
+    instruments::InstrumentAny,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
 };
 use serde::Serialize;
@@ -132,6 +133,11 @@ pub const PAYLOAD_TYPE_ORDER_CANCEL_REJECTED: &str = "OrderCancelRejected";
 
 /// The canonical `payload_type` tag for [`OrderUpdated`].
 pub const PAYLOAD_TYPE_ORDER_UPDATED: &str = "OrderUpdated";
+/// A fill received before the execution engine associates it with a position.
+pub const PAYLOAD_TYPE_INBOUND_FILL: &str = "InboundFill";
+
+pub(crate) struct InboundFill(pub OrderFilled);
+
 /// The canonical `payload_type` tag for [`OrderFilled`].
 pub const PAYLOAD_TYPE_ORDER_FILLED: &str = "OrderFilled";
 /// The canonical `payload_type` tag for [`OrderFillVoided`].
@@ -159,6 +165,8 @@ pub const PAYLOAD_TYPE_POSITION_ADJUSTED: &str = "PositionAdjusted";
 pub const PAYLOAD_TYPE_ACCOUNT_STATE: &str = "AccountState";
 /// The canonical `payload_type` tag for [`InstrumentClose`].
 pub const PAYLOAD_TYPE_INSTRUMENT_CLOSE: &str = "InstrumentClose";
+/// A standalone instrument definition published by the data engine.
+pub const PAYLOAD_TYPE_INSTRUMENT: &str = "InstrumentAny";
 /// The canonical `payload_type` tag for [`InstrumentStatus`].
 pub const PAYLOAD_TYPE_INSTRUMENT_STATUS: &str = "InstrumentStatus";
 /// The canonical `payload_type` tag for [`TimeEvent`].
@@ -250,6 +258,7 @@ pub(crate) const DEFAULT_CAPTURE_PAYLOAD_TYPES: &[&str] = &[
     PAYLOAD_TYPE_ORDER_CANCEL_DENIED,
     PAYLOAD_TYPE_ORDER_CANCEL_REJECTED,
     PAYLOAD_TYPE_ORDER_UPDATED,
+    PAYLOAD_TYPE_INBOUND_FILL,
     PAYLOAD_TYPE_ORDER_FILLED,
     PAYLOAD_TYPE_ORDER_FILL_VOIDED,
     PAYLOAD_TYPE_ORDER_STATUS_REPORT,
@@ -264,6 +273,7 @@ pub(crate) const DEFAULT_CAPTURE_PAYLOAD_TYPES: &[&str] = &[
     PAYLOAD_TYPE_POSITION_ADJUSTED,
     PAYLOAD_TYPE_ACCOUNT_STATE,
     PAYLOAD_TYPE_INSTRUMENT_CLOSE,
+    PAYLOAD_TYPE_INSTRUMENT,
     PAYLOAD_TYPE_INSTRUMENT_STATUS,
     PAYLOAD_TYPE_TIME_EVENT,
     PAYLOAD_TYPE_REQUEST_COMMAND,
@@ -338,6 +348,9 @@ pub fn register_default(registry: &mut EncoderRegistry) {
         payload_type(PAYLOAD_TYPE_TRADING_COMMAND),
         encode_trading_command,
     );
+    registry.register::<InboundFill, _>(payload_type(PAYLOAD_TYPE_INBOUND_FILL), |fill| {
+        encode_order_filled(&fill.0)
+    });
     registry.register::<OrderEventAny, _>(
         payload_type(PAYLOAD_TYPE_ORDER_EVENT_ANY),
         encode_order_event_any,
@@ -358,6 +371,9 @@ pub fn register_default(registry: &mut EncoderRegistry) {
         payload_type(PAYLOAD_TYPE_INSTRUMENT_CLOSE),
         encode_instrument_close,
     );
+    registry.register::<InstrumentAny, _>(payload_type(PAYLOAD_TYPE_INSTRUMENT), |instrument| {
+        Ok(EncodedPayload::new(encode_serde(instrument)?, Vec::new()))
+    });
     registry
         .register::<InstrumentStatus, _>(payload_type(PAYLOAD_TYPE_INSTRUMENT_STATUS), |status| {
             Ok(EncodedPayload::new(encode_serde(status)?, Vec::new()))
@@ -1802,6 +1818,10 @@ mod tests {
                 registry.contains::<SubmitOrder>(),
             ),
             (
+                "ExecEngine.process / InboundFill",
+                registry.contains::<InboundFill>(),
+            ),
+            (
                 "publish_order_event(OrderFilled) / bare OrderFilled",
                 registry.contains::<OrderFilled>(),
             ),
@@ -1836,6 +1856,10 @@ mod tests {
             (
                 "publish_account_state and send_account_state / AccountState",
                 registry.contains::<AccountState>(),
+            ),
+            (
+                "data.instrument.* publish_instrument / InstrumentAny",
+                registry.contains::<InstrumentAny>(),
             ),
             (
                 "data.status.* publish_any / InstrumentStatus",

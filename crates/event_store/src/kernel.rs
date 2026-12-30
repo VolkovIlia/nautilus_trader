@@ -52,6 +52,7 @@ use nautilus_core::{
     time::{AtomicTime, get_atomic_clock_static},
 };
 use nautilus_execution::engine::SnapshotAnchorer;
+use nautilus_model::events::OrderEventAny;
 use nautilus_system::{
     KernelEventStore as KernelEventStoreTrait, RegisteredComponents,
     event_store::{DataMarkerClass, DataMarkerConfig, EventStoreConfig, RetentionMode},
@@ -63,6 +64,7 @@ use crate::{
     BusCaptureAdapter, CacheReplayError, CacheReplayReport, CaptureError, EncoderRegistry,
     EntryDraft, EventStore, EventStoreError, EventStoreWriter, HaltCallback, HaltReason, Headers,
     RedbBackend, RunId, RunManifest, RunStatus, ScanDirection, Topic, WriterConfig,
+    capture::builtins::InboundFill,
     compute_snapshot_content_hash, default_registry,
     markers::{
         DataClass, DataMarkerCapture, DataMarkerExtractorRegistry, MarkerBackend, MarkerManifest,
@@ -1454,6 +1456,17 @@ impl BusTap for EventStoreBusTap {
         // Reuse the endpoint string as the captured topic. The MStr markers differ but
         // the underlying interned string is the same; offline scans match either way.
         let topic = Topic::from(*endpoint);
+        // Keep the input for forensics without consuming the event identity. The
+        // engine publishes the same UUID after resolving the position for replay.
+        if endpoint == MessagingSwitchboard::exec_engine_process()
+            && let Some(OrderEventAny::Filled(fill)) = message.downcast_ref::<OrderEventAny>()
+            && fill.position_id.is_none()
+            && self.adapter.registry().contains::<InboundFill>()
+        {
+            self.capture(topic, &InboundFill(fill.clone()), ts_init);
+            return;
+        }
+
         self.capture(topic, message, ts_init);
     }
 
@@ -4003,6 +4016,55 @@ mod tests {
         let decoded: SubmitOrder =
             rmp_serde::from_slice(&captured.payload).expect("decode captured SubmitOrder");
         assert_eq!(decoded, submit_order);
+    }
+
+    #[rstest]
+    fn inbound_fill_preserves_the_resolved_position_for_replay() {
+        use nautilus_model::{events::order::stubs::order_filled, identifiers::PositionId};
+
+        let tmp = TempDir::new().unwrap();
+        let instance_id = UUID4::new();
+        let mut store = EventStoreLifecycle::boot(
+            Some(make_config(tmp.path().to_path_buf())),
+            instance_id,
+            Rc::new(RefCell::new(VirtualClock::new())),
+        )
+        .unwrap();
+        store
+            .open(
+                instance_id,
+                &RegisteredComponents::default(),
+                Environment::Backtest,
+            )
+            .unwrap();
+        let run_id = store.run_id().unwrap().to_string();
+
+        let mut fill = order_filled::default();
+        fill.position_id = None;
+        msgbus::send_order_event(
+            MessagingSwitchboard::exec_engine_process(),
+            OrderEventAny::Filled(fill.clone()),
+        );
+        fill.position_id = Some(PositionId::from("P-001"));
+        let event = OrderEventAny::Filled(fill.clone());
+        let topic = MStr::from("events.order.S-001");
+        msgbus::publish_order_event(topic, &event);
+        msgbus::publish_order_event(topic, &event);
+        store.seal(UnixNanos::from(0));
+
+        let sealed =
+            RedbBackend::open_sealed(tmp.path(), &instance_id.to_string(), &run_id).unwrap();
+        let input = sealed.scan_seq(2).unwrap().unwrap();
+        assert_eq!(input.payload_type.as_str(), "InboundFill");
+        let applied = sealed.scan_seq(3).unwrap().unwrap();
+        assert_eq!(applied.payload_type.as_str(), "OrderFilled");
+        let decoded: OrderFilled = rmp_serde::from_slice(&applied.payload).unwrap();
+        assert_eq!(decoded.position_id, fill.position_id);
+        assert_eq!(decoded.event_id, fill.event_id);
+        assert_eq!(
+            sealed.scan_seq(4).unwrap().unwrap().payload_type.as_str(),
+            "RunEnded"
+        );
     }
 
     /// `publish_order_event` reaches the bus tap with `OrderEventAny::Filled(...)`; the
