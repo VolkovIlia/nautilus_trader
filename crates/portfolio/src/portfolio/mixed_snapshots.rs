@@ -493,12 +493,16 @@ impl Portfolio {
         account: Option<&AccountId>,
     ) -> Option<Vec<AccountId>> {
         let state = self.inner.borrow();
+        let cache = self.cache.borrow();
         let mut ids: Vec<_> = state
             .mixed_snapshot_accounts
             .iter()
             .chain(&state.bond_snapshot_accounts)
             .chain(&state.unvalued_bond_accounts)
-            .filter(|id| id.get_issuer() == venue && account.is_none_or(|filter| filter == *id))
+            .filter(|id| {
+                (id.get_issuer() == venue || cache.sandbox_bond_venue(**id) == Some(venue))
+                    && account.is_none_or(|filter| filter == *id)
+            })
             .copied()
             .collect();
         ids.sort_unstable();
@@ -508,13 +512,18 @@ impl Portfolio {
     #[cfg(feature = "python")]
     pub(crate) fn dated_valuation_venues(&self, account: Option<&AccountId>) -> Vec<Venue> {
         let state = self.inner.borrow();
+        let cache = self.cache.borrow();
         let mut venues: Vec<_> = state
             .mixed_snapshot_accounts
             .iter()
             .chain(&state.bond_snapshot_accounts)
             .chain(&state.unvalued_bond_accounts)
             .filter(|id| account.is_none_or(|filter| filter == *id))
-            .map(AccountId::get_issuer)
+            .map(|id| {
+                cache
+                    .sandbox_bond_venue(*id)
+                    .unwrap_or_else(|| id.get_issuer())
+            })
             .collect();
         venues.sort_unstable();
         venues

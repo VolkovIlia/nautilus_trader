@@ -21,7 +21,7 @@ use indexmap::{IndexMap, IndexSet};
 use nautilus_analysis::{
     python::statistic::statistic_from_pyobject, snapshot::PortfolioStatistics,
 };
-use nautilus_common::python::config_error_to_pyvalue_err;
+use nautilus_common::python::{PySandboxBondRoutes, config_error_to_pyvalue_err};
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::{
     accounts::AccountAny,
@@ -30,6 +30,7 @@ use nautilus_model::{
     events::PortfolioSnapshot,
     financial::TermsBook,
     identifiers::{AccountId, InstrumentId, PositionId, Venue},
+    instruments::Bond,
     python::account::account_any_to_pyobject,
     types::{Currency, Money, Price},
 };
@@ -37,7 +38,9 @@ use pyo3::{prelude::*, types::PyDict};
 use rust_decimal::Decimal;
 
 use crate::{
+    bond::{BondAccountSnapshot, BondExposure, BondMark},
     config::PortfolioConfig,
+    mixed::MixedBondValues,
     portfolio::{Portfolio, resolve_account},
 };
 
@@ -134,6 +137,57 @@ impl PortfolioConfig {
     #[getter]
     fn debug(&self) -> bool {
         self.debug
+    }
+}
+
+/// Detached wallet valuation. Monetary amounts are signed currency nanounits.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.portfolio")]
+#[pyclass(
+    name = "BondAccountSnapshot",
+    module = "nautilus_trader.portfolio",
+    frozen,
+    get_all
+)]
+#[derive(Debug)]
+struct PyBondAccountSnapshot {
+    account: AccountId,
+    currency: Currency,
+    revision: u64,
+    at_ns: u64,
+    cash_nanos: i128,
+    order_reserve_nanos: i128,
+    settlement_reserve_nanos: i128,
+    available_cash_nanos: i128,
+    coupon_receivable_nanos: i128,
+    coupon_realized_nanos: i128,
+    coupon_unrealized_nanos: i128,
+    equity_nanos: i128,
+    realized_nanos: i128,
+    unrealized_nanos: i128,
+    exposures: Vec<BondExposure>,
+    bond_values: MixedBondValues,
+}
+
+impl From<BondAccountSnapshot> for PyBondAccountSnapshot {
+    fn from(value: BondAccountSnapshot) -> Self {
+        Self {
+            account: value.account,
+            currency: value.currency,
+            revision: value.revision,
+            at_ns: value.at.as_u64(),
+            cash_nanos: value.cash_nanos,
+            order_reserve_nanos: value.order_reserve_nanos,
+            settlement_reserve_nanos: value.settlement_reserve_nanos,
+            available_cash_nanos: value.available_cash_nanos,
+            coupon_receivable_nanos: value.coupon_receivable_nanos,
+            coupon_realized_nanos: value.coupon_realized_nanos,
+            coupon_unrealized_nanos: value.coupon_unrealized_nanos,
+            equity_nanos: value.equity_nanos,
+            realized_nanos: value.realized_nanos,
+            unrealized_nanos: value.unrealized_nanos,
+            exposures: value.exposures,
+            bond_values: value.bond_values,
+        }
     }
 }
 
@@ -399,6 +453,45 @@ impl PyPortfolio {
             value.accrued.amount_nanos,
             dirty.amount_nanos,
         ))
+    }
+
+    /// Reconcile an isolated sandbox bond wallet at the portfolio clock.
+    /// Pass authenticated (Bond, quote JSON) pairs from the provider's `bond_mark`
+    /// for each open or unsettled issue. Future settlement quotes cannot serve
+    /// as current marks. Empty marks are sufficient for cash and open orders.
+    /// Set record to append a checked sample to native portfolio history.
+    #[pyo3(name = "bond_account_snapshot",signature=(routes,marks,max_age_ns,*,record=false))]
+    fn py_bond_account_snapshot(
+        &self,
+        routes: &PySandboxBondRoutes,
+        marks: Vec<(Bond, String)>,
+        max_age_ns: u64,
+        record: bool,
+    ) -> PyResult<PyBondAccountSnapshot> {
+        let route = routes
+            .0
+            .first()
+            .ok_or_else(|| to_pyvalue_err("empty sandbox bond routes"))?;
+        if max_age_ns == 0 || max_age_ns > route.max_age_ns {
+            return Err(to_pyvalue_err("invalid sandbox bond mark freshness limit"));
+        }
+        let marks = marks
+            .into_iter()
+            .map(|(bond, data)| {
+                let quote = serde_json::from_str(&data).map_err(to_pyvalue_err)?;
+                Ok(BondMark { bond, quote })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let ledger = route.projection.try_borrow().map_err(to_pyvalue_err)?;
+        let portfolio = self.0.try_borrow().map_err(to_pyvalue_err)?;
+        let sample = if record {
+            portfolio.record_bond_snapshot(route.account, &ledger, &route.book, &marks, max_age_ns)
+        } else {
+            portfolio.bond_account_snapshot(route.account, &ledger, &route.book, &marks, max_age_ns)
+        };
+        sample
+            .map(PyBondAccountSnapshot::from)
+            .map_err(to_pyvalue_err)
     }
 
     /// Return clean bond value and accrued interest, or None without a complete valuation.
@@ -680,6 +773,9 @@ impl PyPortfolio {
 pub fn portfolio(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PortfolioConfig>()?;
     m.add_class::<PyPortfolio>()?;
+    m.add_class::<PyBondAccountSnapshot>()?;
+    m.add_class::<BondExposure>()?;
+    m.add_class::<MixedBondValues>()?;
     Ok(())
 }
 
@@ -723,6 +819,7 @@ impl PyPortfolio {
 
         if account_exists
             && (account_issued_under_venue
+                || cache.sandbox_bond_venue(*account_id) == Some(*venue)
                 || account_has_venue_position
                 || portfolio
                     .income_venues(Some(account_id))
@@ -1336,6 +1433,89 @@ mod tests {
                 .py_posted_variation_margin(AccountId::from("OTHER-001"), None)
                 .is_none()
         );
+    }
+
+    #[rstest]
+    fn test_python_bond_snapshot_preserves_pending_cash_and_exact_exposure() {
+        use nautilus_model::identifiers::InstrumentId;
+        use rust_decimal::Decimal;
+
+        use super::{BondAccountSnapshot, BondExposure, MixedBondValues, PyBondAccountSnapshot};
+
+        Python::initialize();
+        let cash = 10_000_000_000_000_001_i128;
+        let reserve = 505_110_000_001_i128;
+        let values = MixedBondValues {
+            pending_clean_nanos: 498_390_000_000,
+            pending_accrued_nanos: 6_420_000_000,
+            ..Default::default()
+        };
+        let exposure = BondExposure {
+            bond_values: values,
+            instrument: InstrumentId::from("OFZ.MOEX"),
+            settled_quantity: Decimal::ZERO,
+            unsettled_delta: Decimal::ONE,
+            settled_value_nanos: 0,
+            unsettled_value_nanos: 504_810_000_000,
+            settlement_cash_nanos: -reserve,
+            realized_nanos: 0,
+            unrealized_nanos: -300_000_001,
+        };
+        let snapshot = BondAccountSnapshot {
+            account: AccountId::from("MOEX-001"),
+            currency: Currency::RUB(),
+            revision: 2,
+            at: UnixNanos::from(42),
+            cash_nanos: cash,
+            order_reserve_nanos: 0,
+            settlement_reserve_nanos: reserve,
+            available_cash_nanos: cash - reserve,
+            coupon_receivable_nanos: 0,
+            coupon_realized_nanos: 0,
+            coupon_unrealized_nanos: 0,
+            equity_nanos: cash + exposure.unrealized_nanos,
+            realized_nanos: 0,
+            unrealized_nanos: exposure.unrealized_nanos,
+            exposures: vec![exposure],
+            bond_values: values,
+        };
+        Python::attach(|py| {
+            let value = Py::new(py, PyBondAccountSnapshot::from(snapshot)).unwrap();
+            let view = value.bind(py);
+            assert_eq!(
+                view.getattr("available_cash_nanos")
+                    .unwrap()
+                    .extract::<i128>()
+                    .unwrap(),
+                cash - reserve
+            );
+            assert!(view.setattr("revision", 7).is_err());
+            let rows = view.getattr("exposures").unwrap();
+            let row = rows.get_item(0).unwrap();
+            assert_eq!(
+                row.getattr("unsettled_delta")
+                    .unwrap()
+                    .extract::<Decimal>()
+                    .unwrap(),
+                Decimal::ONE
+            );
+            assert_eq!(
+                row.getattr("settlement_cash_nanos")
+                    .unwrap()
+                    .extract::<i128>()
+                    .unwrap(),
+                -reserve
+            );
+            assert_eq!(
+                row.getattr("bond_values")
+                    .unwrap()
+                    .getattr("pending_accrued_nanos")
+                    .unwrap()
+                    .extract::<i128>()
+                    .unwrap(),
+                values.pending_accrued_nanos
+            );
+        });
     }
 
     #[rstest]

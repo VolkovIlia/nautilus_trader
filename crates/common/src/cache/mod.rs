@@ -667,6 +667,14 @@ impl Cache {
         self.sandbox_bond_accounts.contains_key(&account)
     }
 
+    /// Venue of the bound sandbox wallet, which can differ from its account issuer.
+    #[must_use]
+    pub fn sandbox_bond_venue(&self, account: AccountId) -> Option<Venue> {
+        self.sandbox_bond_accounts
+            .get(&account)
+            .map(|owner| owner.venue)
+    }
+
     /// Reconcile the current client registration, financial scope and native wallet.
     ///
     /// # Errors

@@ -787,6 +787,12 @@ pub trait ExecutionClient {
         None
     }
 
+    /// Whether a simulated client owns an isolated dated bond ledger.
+    /// Portfolio must know this before the first account event arrives.
+    fn has_sandbox_bond_routes(&self) -> bool {
+        false
+    }
+
     /// Bind simulated bond wallets once clients and accounts are ready.
     ///
     /// # Errors

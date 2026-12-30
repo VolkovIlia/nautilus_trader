@@ -47,6 +47,14 @@ pub enum MixedMark {
 /// Pending sales carry negative clean and accrued components.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.portfolio")
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.portfolio", frozen, get_all, from_py_object)
+)]
 pub struct MixedBondValues {
     pub settled_clean_nanos: i128,
     pub settled_accrued_nanos: i128,

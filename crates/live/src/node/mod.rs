@@ -2573,7 +2573,21 @@ impl LiveNode {
 
     fn activate_sandbox_bond_routes(&self) -> anyhow::Result<()> {
         for client in &self.exec_clients {
-            for route in client.activate_sandbox_bond_routes()? {
+            let routes = client.activate_sandbox_bond_routes()?;
+            if let Some(first) = routes.first() {
+                let ledger = first.projection.try_borrow()?;
+                if ledger.revision() == 0 {
+                    self.kernel.portfolio().record_bond_snapshot(
+                        first.account,
+                        &ledger,
+                        &first.book,
+                        &[],
+                        first.max_age_ns,
+                    )?;
+                }
+            }
+
+            for route in routes {
                 let instrument = route.instrument;
                 let mut execution = self.kernel.exec_engine.borrow_mut();
                 anyhow::ensure!(

@@ -889,7 +889,15 @@ impl ExecutionClientFactoryEntry {
                 kernel.cache().into(),
                 kernel.clock(),
             ),
-            Self::Simulated(factory) => factory.create(trader_id, name, config, kernel.cache()),
+            Self::Simulated(factory) => {
+                let client = factory.create(trader_id, name, config, kernel.cache())?;
+                if client.has_sandbox_bond_routes() {
+                    kernel
+                        .portfolio()
+                        .register_bond_snapshot_account(client.account_id())?;
+                }
+                Ok(client)
+            }
         }
     }
 }

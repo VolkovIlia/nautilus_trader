@@ -39,6 +39,14 @@ pub struct BondMark {
 
 /// Exact per-instrument values; unsettled trades are separate from title.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.portfolio")
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.portfolio", frozen, get_all, from_py_object)
+)]
 pub struct BondExposure {
     /// Components of the settled and unsettled marks for this issue.
     pub bond_values: crate::mixed::MixedBondValues,

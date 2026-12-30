@@ -15,6 +15,8 @@
 
 //! Sandbox bond fills and settlement on the native client clock.
 
+use std::ops::DerefMut;
+
 use nautilus_common::messages::execution::bond::BondExecutionCandidate;
 
 use super::*;
@@ -68,11 +70,12 @@ impl BondSession {
     /// Returns an error if the account, reservation, market data or financial evidence is invalid.
     pub(super) fn execute_bond_limit(
         &self,
-        projection: &mut FinancialProjection,
+        mut wallet: impl DerefMut<Target = FinancialProjection>,
         book: &TermsBook,
         event: FinancialEvent,
         max_age_ns: u64,
     ) -> anyhow::Result<Option<(BondFillPreview, FinancialReceipt)>> {
+        let projection = &mut *wallet;
         let instrument = match &event.action {
             FinancialAction::ExecuteReservedBondOrder { quote, .. }
             | FinancialAction::PartiallyExecuteReservedBondOrder { quote, .. } => quote.instrument,
@@ -114,6 +117,7 @@ impl BondSession {
             self.cache
                 .borrow_mut()
                 .apply_bond_order_observations(account, &events)?;
+            drop(wallet);
             publish_bond_observations(&events);
         }
         Ok(result)
@@ -128,9 +132,10 @@ impl BondSession {
     /// cash cannot be represented exactly or the account handler diverges.
     pub(super) fn advance_bond_deadline(
         &self,
-        projection: &mut FinancialProjection,
+        mut wallet: impl DerefMut<Target = FinancialProjection>,
         book: &TermsBook,
     ) -> anyhow::Result<Vec<FinancialReceipt>> {
+        let projection = &mut *wallet;
         let account = self.account_id();
         let owner = (self.client_id(), self.venue());
         let Some(at) = projection.next_bond_deadline() else {
@@ -201,6 +206,7 @@ impl BondSession {
         self.cache
             .borrow_mut()
             .apply_bond_order_observations(account, &events)?;
+        drop(wallet);
         publish_bond_observations(&events);
         Ok(receipts)
     }
@@ -247,8 +253,6 @@ impl BondSession {
                     let Some(session) = session.upgrade() else {
                         return;
                     };
-                    // The admission callback still owns the projection. The order mirror
-                    // already carries the GTD deadline and the final client identity.
                     let expiry = session
                         .cache
                         .borrow()
@@ -302,14 +306,17 @@ impl BondSession {
     }
 
     pub(super) fn advance_due(self: &Rc<Self>, route: &SandboxBondRoute) -> anyhow::Result<()> {
-        let mut ledger = route.projection.try_borrow_mut()?;
-        while let Some(at) = ledger.next_bond_deadline() {
+        loop {
+            let ledger = route.projection.try_borrow_mut()?;
+            let Some(at) = ledger.next_bond_deadline() else {
+                return Ok(());
+            };
+
             if at > self.clock.borrow().timestamp_ns() {
                 return self.arm(route, at);
             }
-            self.advance_bond_deadline(&mut ledger, &route.book)?;
+            self.advance_bond_deadline(ledger, &route.book)?;
         }
-        Ok(())
     }
 
     pub(super) fn on_quote(self: &Rc<Self>, route: &SandboxBondRoute, tick: &QuoteTick) {
@@ -348,9 +355,9 @@ impl BondSession {
         {
             return Ok(());
         }
-        let mut ledger = route.projection.try_borrow_mut()?;
         let mut orders = Vec::new();
         {
+            let ledger = route.projection.try_borrow()?;
             let cache = self.cache.borrow();
 
             for order in cache.orders_open(
@@ -388,9 +395,18 @@ impl BondSession {
             if blocked == Some(buy) {
                 continue;
             }
-            let reservation = ledger
-                .reserved_bond_order(&key)
-                .ok_or_else(|| anyhow::anyhow!("missing sandbox bond reservation"))?;
+            // An earlier fill callback can cancel a later order in this price-time queue.
+            let ledger = route.projection.try_borrow_mut()?;
+            let Some(reservation) = ledger.reserved_bond_order(&key) else {
+                anyhow::ensure!(
+                    self.cache
+                        .borrow()
+                        .order(&id)
+                        .is_some_and(|order| order.is_closed()),
+                    "missing sandbox bond reservation"
+                );
+                continue;
+            };
             let candidate = BondExecutionCandidate {
                 instrument: route.instrument,
                 client_order_id: id,
@@ -422,14 +438,14 @@ impl BondSession {
             )?;
 
             if self
-                .execute_bond_limit(&mut ledger, &route.book, event, fill.max_age_ns)?
+                .execute_bond_limit(ledger, &route.book, event, fill.max_age_ns)?
                 .is_none()
             {
                 blocked = Some(buy);
             }
         }
 
-        if let Some(at) = ledger.next_bond_deadline() {
+        if let Some(at) = route.projection.try_borrow()?.next_bond_deadline() {
             self.arm(route, at)?;
         }
         Ok(())

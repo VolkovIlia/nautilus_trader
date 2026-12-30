@@ -736,6 +736,10 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().startup_account()
     }
 
+    fn has_sandbox_bond_routes(&self) -> bool {
+        self.client.borrow().has_sandbox_bond_routes()
+    }
+
     fn activate_sandbox_bond_routes(&self) -> anyhow::Result<Vec<SandboxBondRoute>> {
         self.client.borrow().activate_sandbox_bond_routes()
     }

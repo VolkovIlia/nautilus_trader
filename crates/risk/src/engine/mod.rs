@@ -1142,7 +1142,7 @@ impl RiskEngine {
                 let input = evidence.submission(cmd, now)?;
                 let mut ledger = projection.try_borrow_mut()?;
                 let clock = BondCommandClock::next(&ledger, now, input.source_sha256)?;
-                risk.reserve_sandbox_bond_order(
+                let (_, events) = risk.commit_reserve_sandbox_bond_order(
                     account,
                     &mut ledger,
                     &lane,
@@ -1153,6 +1153,8 @@ impl RiskEngine {
                     &clock,
                     max_age_ns,
                 )?;
+                drop(ledger);
+                publish_bond_observations(&events);
                 Ok(())
             }),
         )
@@ -1177,6 +1179,26 @@ impl RiskEngine {
         clock: &BondCommandClock,
         max_age_ns: u64,
     ) -> anyhow::Result<FinancialReceipt> {
+        let (receipt, events) = self.commit_reserve_sandbox_bond_order(
+            account, projection, lane, command, book, quote, fee_bound, clock, max_age_ns,
+        )?;
+        publish_bond_observations(&events);
+        Ok(receipt)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn commit_reserve_sandbox_bond_order(
+        &mut self,
+        account: AccountId,
+        projection: &mut FinancialProjection,
+        lane: &BondCommandLane,
+        command: &SubmitOrder,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        fee_bound: ExactMoney,
+        clock: &BondCommandClock,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(FinancialReceipt, Vec<OrderEventAny>)> {
         let now = self.clock.borrow().timestamp_ns();
         let (bond, resolved) = {
             let cache = self.cache.borrow();
@@ -1263,8 +1285,7 @@ impl RiskEngine {
             }
         }
         *projection = staged;
-        publish_bond_observations(&events);
-        Ok(receipt)
+        Ok((receipt, events))
     }
 
     /// Admit a staged, explicit bond command to the isolated financial lane.

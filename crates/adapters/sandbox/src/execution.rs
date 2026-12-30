@@ -615,6 +615,20 @@ impl SandboxExecutionClient {
         command: &CancelOrder,
         clock: &BondCommandClock,
     ) -> anyhow::Result<FinancialReceipt> {
+        let (receipt, events) =
+            self.commit_cancel_bond_order(projection, book, lane, command, clock)?;
+        publish_bond_observations(&events);
+        Ok(receipt)
+    }
+
+    fn commit_cancel_bond_order(
+        &self,
+        projection: &mut FinancialProjection,
+        book: &TermsBook,
+        lane: &BondCommandLane,
+        command: &CancelOrder,
+        clock: &BondCommandClock,
+    ) -> anyhow::Result<(FinancialReceipt, Vec<OrderEventAny>)> {
         let account = self.account_id();
         let now = self.clock.borrow().timestamp_ns();
         anyhow::ensure!(
@@ -667,8 +681,7 @@ impl SandboxExecutionClient {
             .borrow_mut()
             .apply_bond_order_observations(account, &events)?;
         *projection = staged;
-        publish_bond_observations(&events);
-        Ok(receipt)
+        Ok((receipt, events))
     }
 
     /// Apply one reserved execution against the client's observed quote.
@@ -990,6 +1003,10 @@ impl ExecutionClient for SandboxExecutionClient {
         self.core.borrow().session_established()
     }
 
+    fn has_sandbox_bond_routes(&self) -> bool {
+        !self.bond_routes.is_empty()
+    }
+
     fn activate_sandbox_bond_routes(&self) -> anyhow::Result<Vec<SandboxBondRoute>> {
         if let Some(first) = self.bond_routes.first() {
             self.bind_bond_account(&first.projection)?;
@@ -1280,7 +1297,15 @@ impl ExecutionClient for SandboxExecutionClient {
             let source = route.evidence.cancellation(&cmd)?;
             let mut projection = route.projection.try_borrow_mut()?;
             let clock = BondCommandClock::next(&projection, at, source)?;
-            self.cancel_bond_order(&mut projection, &route.book, &route.lane, &cmd, &clock)?;
+            let (_, events) = self.commit_cancel_bond_order(
+                &mut projection,
+                &route.book,
+                &route.lane,
+                &cmd,
+                &clock,
+            )?;
+            drop(projection);
+            publish_bond_observations(&events);
             return Ok(());
         }
         let mut inner = self.inner.borrow_mut();

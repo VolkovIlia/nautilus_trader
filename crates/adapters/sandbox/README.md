@@ -78,7 +78,32 @@ result to `LiveNode.builder(...).add_simulated_exec_client`. Use the same
 provider for market data. Match the strategy, trader, execution client,
 account and opening RUB cash to the node configuration. The route handle's
 `cash_rub_nanos()` returns settled cash, order reserves and pending settlement
-reserves. Read it outside synchronous order callbacks.
+reserves. The configured route commits the ledger and cached order before
+calling the strategy's acceptance, fill, cancellation and expiration handlers.
+Those handlers can read the committed wallet.
+
+Use `strategy.portfolio.bond_account_snapshot(routes, marks, max_age_ns)`
+to reconcile the wallet with the native account. Supply an empty list for
+cash and open orders. For settled or unsettled holdings, supply one
+authenticated `(Bond, quote_json)` pair per issue from
+`provider.bond_mark(instrument_id, snapshot_json, clean_percent)`.
+Obtain the current accrual snapshot without a settlement board and use a
+fresh clean price. The caller must authenticate the inputs. A mark for a
+pending trade must be observed at or after execution. Portfolio rejects
+future settlement valuations and missing, stale or unused marks.
+
+The returned snapshot separates settled quantity, unsettled delta, clean
+value, accrued interest and signed settlement obligations. Monetary fields
+use integer nanounits. Open orders reserve cash without reducing equity.
+The node registers the wallet before account events start. It records
+the opening valuation for a new ledger before starting strategies.
+The call above is read-only by default. Pass `record=True` to append
+a checked native `PortfolioSnapshot` to `portfolio.snapshots(account_id)`.
+Samples require increasing timestamps, an opening observation and exact
+conversion to native money. Without a sample at the current clock,
+generic equity and snapshot queries cannot substitute a cash-only value.
+Use the returned valuation for the current observation and the snapshot
+history for previously recorded timestamps.
 
 For example, given a loaded provider, a strategy and a sandbox client
 configuration with a 2,000 RUB starting balance, use the same fee as

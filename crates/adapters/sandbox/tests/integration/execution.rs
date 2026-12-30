@@ -2551,6 +2551,34 @@ async fn test_live_node_sandbox_bond_route(
     cache.borrow_mut().add_bond_definition(bond, &book).unwrap();
     node.start().await.unwrap();
 
+    let mut portfolio = node.kernel().portfolio().clone_shallow();
+    let snapshots = portfolio.snapshots(&account_id);
+    assert_eq!(snapshots.len(), 1);
+    assert!(snapshots[0].is_registration);
+    assert_eq!(snapshots[0].total_equity, [Money::from("2000 RUB")]);
+
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let updates = observed.clone();
+    let wallet = projection.clone();
+    msgbus::subscribe_order_events(
+        msgbus::switchboard::get_event_order_topic(strategy_id).into(),
+        TypedHandler::from(move |event: &OrderEventAny| {
+            if matches!(
+                event,
+                OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_) | OrderEventAny::Filled(_)
+            ) {
+                let ledger = wallet
+                    .try_borrow()
+                    .expect("strategy can read the committed wallet");
+                updates.borrow_mut().push((
+                    ledger.reserved_bond_orders().count(),
+                    ledger.pending_bond_fills().count(),
+                ));
+            }
+        }),
+        None,
+    );
+
     for (name, execute) in [("BUY-CANCEL", false), ("BUY-FILL", true)] {
         let now = node.kernel().clock().borrow().timestamp_ns();
         let order_id = ClientOrderId::from(name);
@@ -2615,6 +2643,9 @@ async fn test_live_node_sandbox_bond_route(
                 cache.borrow().order(&order_id).unwrap().status(),
                 OrderStatus::Filled
             );
+            assert!(portfolio.build_snapshot(&account_id).is_none());
+            assert!(portfolio.equity(&id.venue, Some(&account_id)).is_empty());
+            assert_eq!(portfolio.snapshots(&account_id).len(), 1);
             assert!(projection.borrow().next_bond_deadline().is_some());
         } else {
             let cancel = CancelOrder::new(
@@ -2644,6 +2675,7 @@ async fn test_live_node_sandbox_bond_route(
             Some(cash.amount_nanos)
         );
     }
+    assert_eq!(*observed.borrow(), [(1, 0), (0, 0), (1, 0), (0, 1)]);
     node.stop().await.unwrap();
 }
 
