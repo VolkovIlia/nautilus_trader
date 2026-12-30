@@ -2850,6 +2850,22 @@ class ExitStrategy(MixedStrategy):
             except RuntimeError as err:
                 assert "explicit reduce-only limit orders" in str(err)
                 self.blocked_market_closes.append(instrument)
+        if native_exit:
+            for account, position in [(other_account, positions[0]), (mixed_account, wrong_position)]:
+                try:
+                    self.close_position_limit(account, position, prices[0], **duration(10))
+                except RuntimeError as err:
+                    assert "position account mismatch" in str(err) or "unknown position" in str(err)
+                else:
+                    raise AssertionError("unowned target accepted")
+            self.exit_ids = []
+            for price, cycle in zip(prices, positions):
+                key = self.close_position_limit(mixed_account, cycle, price, **duration(10))
+                order = self.cache.order(key)
+                assert order.is_reduce_only and order.side == sell and order.quantity == quantity
+                assert order.price == price and self.cache.position_id(key) == cycle
+                self.exit_ids.append(key)
+            return
         self.submit_limit(0, buy, quantity, positions[0], True)
         self.submit_limit(0, sell, twice, positions[0], True)
         self.submit_limit(0, sell, quantity, wrong_position, True)
@@ -2864,7 +2880,13 @@ class ExitStrategy(MixedStrategy):
             )
             .unwrap();
 
-            for state in [TradingState::Reducing, TradingState::Halted] {
+            for (state, native_exit) in [
+                (TradingState::Reducing, false),
+                (TradingState::Halted, false),
+                (TradingState::Reducing, true),
+                (TradingState::Halted, true),
+            ] {
+                globals.set_item("native_exit", native_exit).unwrap();
                 let mut exit = super::PyBacktestEngine(
                     BacktestEngine::new(BacktestEngineConfig::default()).unwrap(),
                 );
@@ -2903,7 +2925,13 @@ class ExitStrategy(MixedStrategy):
                 } else {
                     0
                 };
-                assert_eq!(denied.len(), 9 - count, "{denied:?}");
+                let attempts = if native_exit {
+                    assert_eq!(closer.getattr("exit_ids").unwrap().len().unwrap(), 4);
+                    4
+                } else {
+                    9
+                };
+                assert_eq!(denied.len(), attempts - count, "{denied:?}");
                 assert_eq!(
                     closer
                         .getattr("blocked_market_closes")
@@ -3531,6 +3559,13 @@ class ShortStrategy(MixedStrategy):
             oversized = self.order_factory.limit(instruments[2], buy, twice, close_limit,
                 reduce_only=True, **duration(10))
             self.submit_order(oversized)
+        if closing and self.use_limit_close:
+            (account, instrument, cycle, units), = self.before_cover
+            key = self.close_position_limit(account, cycle, close_limit, **duration(10))
+            order = self.cache.order(key)
+            assert order.side == buy and order.is_reduce_only and order.quantity == quantity
+            self.cover_id = key
+            return
         order = self.order_factory.limit(instruments[2], buy if closing else sell, quantity,
             close_limit if closing else prices[2], reduce_only=closing,
             **duration(10 if closing else 7))
@@ -3539,7 +3574,7 @@ class ShortStrategy(MixedStrategy):
         else:
             self.submit_order(order, position_id=positions[2])
 
-def run_short(start, implicit=False, **kwargs):
+def run_short(start, implicit=False, use_limit_close=False, **kwargs):
     config = BacktestRunConfig(
         id="short", venues=[], data=[], start=start, end=10, raise_exception=True,
         mixed_strategy=(short_json, definitions), dispose_on_completion=False, **kwargs,
@@ -3550,6 +3585,7 @@ def run_short(start, implicit=False, **kwargs):
         node.set_trading_state("short", reducing)
     strategy = ShortStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
     strategy.implicit = implicit
+    strategy.use_limit_close = use_limit_close
     node.add_strategy("short", strategy)
     result, = node.run()
     assert len(strategy.accepted) == len(strategy.fills) == 2
@@ -3578,6 +3614,11 @@ for implicit in (False, True):
     assert covered.fill_quantities == [0]
     assert covered.fills == short.fills
     assert replayed == expected_short
+    node.dispose()
+    node, closed, report = run_short(4, implicit=implicit, use_limit_close=True,
+        mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+    assert closed.cache.position_id(closed.cover_id) == closed.before_cover[0][2]
+    assert closed.fill_quantities == [0] and report == expected_short
     node.dispose()
 
 class CancelStrategy(MixedStrategy):

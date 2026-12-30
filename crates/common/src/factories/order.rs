@@ -274,29 +274,34 @@ impl OrderFactory {
         tags: Option<Vec<Ustr>>,
         client_order_id: Option<ClientOrderId>,
     ) -> OrderAny {
-        self.try_limit(
-            instrument_id,
-            order_side,
-            quantity,
-            price,
-            time_in_force,
-            expire_time,
-            post_only,
-            reduce_only,
-            quote_quantity,
-            display_qty,
-            emulation_trigger,
-            trigger_instrument_id,
-            exec_algorithm_id,
-            exec_algorithm_params,
-            tags,
-            client_order_id,
-        )
-        .unwrap_or_else(|e| panic!("{e}"))
+        self.try_limit()
+            .instrument_id(instrument_id)
+            .order_side(order_side)
+            .quantity(quantity)
+            .price(price)
+            .maybe_time_in_force(time_in_force)
+            .maybe_expire_time(expire_time)
+            .maybe_post_only(post_only)
+            .maybe_reduce_only(reduce_only)
+            .maybe_quote_quantity(quote_quantity)
+            .maybe_display_qty(display_qty)
+            .maybe_emulation_trigger(emulation_trigger)
+            .maybe_trigger_instrument_id(trigger_instrument_id)
+            .maybe_exec_algorithm_id(exec_algorithm_id)
+            .maybe_exec_algorithm_params(exec_algorithm_params)
+            .maybe_tags(tags)
+            .maybe_client_order_id(client_order_id)
+            .call()
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn try_limit(
+    /// Creates a checked limit order with the same defaults as [`Self::limit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the parameters fail [`LimitOrder::new_checked`] validation.
+    #[builder]
+    pub fn try_limit(
         &mut self,
         instrument_id: InstrumentId,
         order_side: OrderSide,

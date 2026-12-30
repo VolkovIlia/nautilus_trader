@@ -36,8 +36,9 @@ pub use api::{OrderApi, PortfolioApi, SubmitOrderBuilder, SubmitOrderListBuilder
 use binding::{
     StrategyBatchModifyBinding, StrategyBinding, StrategyCancelBinding,
     StrategyExternalOrderBinding, StrategyGtdBinding, StrategyIdentityBinding,
-    StrategyMarketExitBinding, StrategyOrderFactoryBinding, StrategyOrderListBinding,
-    StrategyPortfolioBinding, StrategyPositionBinding, StrategyQueryBinding,
+    StrategyLimitCloseBinding, StrategyMarketExitBinding, StrategyOrderFactoryBinding,
+    StrategyOrderListBinding, StrategyPortfolioBinding, StrategyPositionBinding,
+    StrategyQueryBinding,
 };
 pub use config::{ImportableStrategyConfig, StrategyConfig};
 use nautilus_common::{
@@ -56,7 +57,7 @@ use nautilus_common::{
     msgbus::{self, MessagingSwitchboard},
     timer::TimeEvent,
 };
-use nautilus_core::{DurationNanos, Params, UUID4};
+use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos};
 use nautilus_execution::order_manager::OrderManagerAction;
 use nautilus_model::{
     enums::{
@@ -550,6 +551,36 @@ pub trait Strategy: DataActor {
         Self: StrategyCancelBinding,
     {
         self.binding_cancel_all_orders(instrument_id, order_side, client_id, strategy_only, params)
+    }
+
+    /// Submits a reduce-only limit close for one owned position on its original route.
+    ///
+    /// The position may be an ordinary cache position or a native dated position.
+    /// The full remaining quantity must be tradable and bond title must be free.
+    /// A returned ID identifies the submission. Check order events for acceptance and fills.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if ownership is ambiguous or unknown, the position has active orders,
+    /// title is unavailable, the price, size or expiry is invalid, or submission fails.
+    fn close_position_limit(
+        &mut self,
+        account_id: AccountId,
+        position_id: PositionId,
+        price: Price,
+        time_in_force: TimeInForce,
+        expire_time: Option<UnixNanos>,
+    ) -> anyhow::Result<ClientOrderId>
+    where
+        Self: StrategyLimitCloseBinding,
+    {
+        self.binding_close_position_limit(
+            account_id,
+            position_id,
+            price,
+            time_in_force,
+            expire_time,
+        )
     }
 
     /// Closes a position by submitting a market order for the opposite side.
@@ -2225,6 +2256,172 @@ where
 
         error.map_or(Ok(()), Err)
     }
+}
+
+impl<T> StrategyLimitCloseBinding for T
+where
+    T: Strategy + StrategyNative + ?Sized,
+{
+    fn binding_close_position_limit(
+        &mut self,
+        account_id: AccountId,
+        position_id: PositionId,
+        price: Price,
+        time_in_force: TimeInForce,
+        expire_time: Option<UnixNanos>,
+    ) -> anyhow::Result<ClientOrderId> {
+        let core = StrategyNative::strategy_core_mut(self);
+        let strategy_id = registered_strategy_id(core)?;
+        let trader_id = registered_trader_id(core)?;
+        let now = core.clock_mut().timestamp_ns();
+        anyhow::ensure!(
+            (time_in_force == TimeInForce::Gtd) == expire_time.is_some()
+                && expire_time.is_none_or(|at| at > now),
+            "only GTD requires a future expiry"
+        );
+        let (instrument_id, side, quantity, client_id) =
+            limit_close_target(core, trader_id, strategy_id, account_id, position_id, price)?;
+        let order = core
+            .order_factory()
+            .try_limit()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(quantity)
+            .price(price)
+            .time_in_force(time_in_force)
+            .maybe_expire_time(expire_time)
+            .reduce_only(true)
+            .call()?;
+        anyhow::ensure!(
+            core.cache_ref().can_release_order(client_id, &order),
+            "execution client is not ready to release the close order"
+        );
+        let id = order.client_order_id();
+        self.submit_order(order, Some(position_id), client_id, None)?;
+        Ok(id)
+    }
+}
+
+fn limit_close_target(
+    core: &StrategyCore,
+    trader_id: TraderId,
+    strategy_id: StrategyId,
+    account_id: AccountId,
+    position_id: PositionId,
+    price: Price,
+) -> anyhow::Result<(InstrumentId, OrderSide, Quantity, Option<ClientId>)> {
+    let cache = core.cache_ref();
+    let portfolio = core.portfolio_api();
+    let mut dated = portfolio
+        .dated_positions(&strategy_id)
+        .into_iter()
+        .filter(|(_, _, id, _)| *id == position_id);
+    let target = dated.next();
+    let native = cache.position(&position_id);
+    anyhow::ensure!(
+        dated.next().is_none() && !(target.is_some() && native.is_some()),
+        "ambiguous position identity"
+    );
+    let (instrument_id, side, units) = if let Some((owner, instrument, _, units)) = target {
+        anyhow::ensure!(owner == account_id, "position account mismatch");
+        let side = if units.is_sign_positive() {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        (instrument, side, units.abs())
+    } else {
+        let position = native.ok_or_else(|| anyhow::anyhow!("unknown position"))?;
+        anyhow::ensure!(
+            position.is_open()
+                && position.account_id == account_id
+                && position.strategy_id == strategy_id
+                && position.trader_id == trader_id,
+            "position is closed or belongs to another owner"
+        );
+        let side = position
+            .closing_order_side()
+            .ok_or_else(|| anyhow::anyhow!("flat position"))?;
+        (position.instrument_id, side, position.quantity.as_decimal())
+    };
+    let instrument = cache
+        .instrument(&instrument_id)
+        .ok_or_else(|| anyhow::anyhow!("missing close instrument"))?;
+
+    if instrument.instrument_class() == InstrumentClass::Bond {
+        anyhow::ensure!(
+            side == OrderSide::Sell
+                && portfolio
+                    .closable_bond_positions(&instrument_id, &account_id, &strategy_id)
+                    .is_some_and(|rows| rows.contains(&(position_id, units))),
+            "bond position requires fully settled available title"
+        );
+    }
+    let quantity = Quantity::from_decimal_dp(units, instrument.size_precision())?;
+    anyhow::ensure!(
+        quantity.is_positive()
+            && quantity.as_decimal() == units
+            && quantity.checked_floor_to_increment(instrument.size_increment()) == Some(quantity),
+        "position quantity is off the size grid"
+    );
+    let tick = instrument.price_increment();
+    anyhow::ensure!(
+        !price.is_undefined()
+            && !price.is_error()
+            && tick.is_positive()
+            && price.raw() % tick.raw() == 0
+            && price.precision <= instrument.price_precision(),
+        "limit price is off the price grid"
+    );
+    let client_id = limit_close_route(
+        &cache,
+        trader_id,
+        strategy_id,
+        account_id,
+        instrument_id,
+        position_id,
+    )?;
+    Ok((instrument_id, side, quantity, client_id))
+}
+
+fn limit_close_route(
+    cache: &Cache,
+    trader: TraderId,
+    strategy: StrategyId,
+    account: AccountId,
+    instrument: InstrumentId,
+    position: PositionId,
+) -> anyhow::Result<Option<ClientId>> {
+    let mut route = None;
+
+    for order in cache.orders_for_position(&position) {
+        anyhow::ensure!(order.is_closed(), "position has an unfinished order");
+
+        if order.filled_qty().is_zero() {
+            continue;
+        }
+        let client = cache.client_id(&order.client_order_id()).copied();
+        anyhow::ensure!(
+            order.trader_id() == trader
+                && order.strategy_id() == strategy
+                && order.instrument_id() == instrument
+                && order.account_id() == Some(account)
+                && route.is_none_or(|previous| previous == client),
+            "inconsistent position execution history"
+        );
+        route = Some(client);
+    }
+    let client = route.ok_or_else(|| anyhow::anyhow!("missing position execution history"))?;
+    let resolved = client.or_else(|| cache.client_id_for_venue(&instrument.venue).copied());
+    let routed_account = match resolved {
+        Some(id) => cache.account_id_for_client(&id),
+        None => cache.account_id(&instrument.venue),
+    };
+    anyhow::ensure!(
+        routed_account == Some(&account),
+        "position route no longer resolves to its account"
+    );
+    Ok(client)
 }
 
 impl<T> StrategyPositionBinding for T
@@ -5398,6 +5595,126 @@ mod tests {
             OrderEventAny::Initialized(order.init_event().clone())
         );
         assert_eq!(timeline.borrow().as_slice(), &["init", "command"]);
+    }
+
+    #[rstest]
+    #[case(OrderSide::Buy, OrderSide::Sell)]
+    #[case(OrderSide::Sell, OrderSide::Buy)]
+    fn test_close_position_limit_preserves_owner_and_refuses_duplicate(
+        #[case] opening: OrderSide,
+        #[case] closing: OrderSide,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let trader = TraderId::from("TRADER-001");
+        let sid = strategy.core.strategy_id().unwrap();
+        let client = ClientId::from("BROKER");
+        let account = AccountId::from("BROKER-001");
+        let other = AccountId::from("BROKER-002");
+        let target = PositionId::from("P-CLOSE");
+        let venue_order = VenueOrderId::from("ENTRY");
+        let price = Price::from("10000.00");
+        let entry = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader)
+            .strategy_id(sid)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("ENTRY"))
+            .side(opening)
+            .quantity(Quantity::from(2))
+            .price(price)
+            .submit(true)
+            .build();
+        let fill = OrderFilledSpec::builder()
+            .trader_id(trader)
+            .strategy_id(sid)
+            .instrument_id(instrument.id())
+            .client_order_id(entry.client_order_id())
+            .venue_order_id(venue_order)
+            .account_id(account)
+            .position_id(target)
+            .order_side(opening)
+            .order_type(OrderType::Limit)
+            .last_qty(entry.quantity())
+            .last_px(price)
+            .build();
+        let position = Position::new(&instrument, fill.clone());
+        let cache_rc = strategy.core.cache_rc();
+        {
+            let mut cache = cache_rc.borrow_mut();
+            cache.add_instrument(instrument).unwrap();
+            cache.add_client_account(client, account);
+            let accepted = TestOrderEventStubs::accepted(&entry, account, venue_order);
+            cache
+                .add_order(entry, Some(target), Some(client), false)
+                .unwrap();
+            cache.update_order(&accepted).unwrap();
+            cache.update_order(&OrderEventAny::Filled(fill)).unwrap();
+            cache.add_position(&position, OmsType::Hedging).unwrap();
+        }
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            handler,
+        );
+        let day = TimeInForce::Day;
+
+        for (owner, limit, tif, expiry) in [
+            (other, price, day, None),
+            (account, Price::from("10000.001"), day, None),
+            (account, price, TimeInForce::Gtd, None),
+            (account, price, TimeInForce::Gtd, Some(0.into())),
+            (account, price, day, Some(42.into())),
+        ] {
+            assert!(
+                strategy
+                    .close_position_limit(owner, target, limit, tif, expiry)
+                    .is_err()
+            );
+        }
+        cache_rc.borrow_mut().remove_client_account(&client);
+        assert!(
+            strategy
+                .close_position_limit(account, target, price, day, None)
+                .is_err()
+        );
+        cache_rc.borrow_mut().add_client_account(client, account);
+        cache_rc
+            .borrow_mut()
+            .set_execution_stream_check(client, Some(Box::new(|| false)));
+        assert!(
+            strategy
+                .close_position_limit(account, target, price, day, None)
+                .unwrap_err()
+                .to_string()
+                .contains("not ready")
+        );
+        cache_rc
+            .borrow_mut()
+            .set_execution_stream_check(client, None);
+        assert!(messages.get_messages().is_empty());
+        let key = strategy
+            .close_position_limit(account, target, price, day, None)
+            .unwrap();
+        assert!(
+            strategy
+                .close_position_limit(account, target, price, day, None)
+                .is_err()
+        );
+        let commands = messages.get_messages();
+        let [TradingCommand::SubmitOrder(command)] = commands.as_slice() else {
+            panic!("expected exactly one close");
+        };
+        assert_eq!(command.client_order_id, key);
+        assert_eq!(command.position_id, Some(target));
+        assert_eq!(command.client_id, Some(client));
+        let cache = cache_rc.borrow();
+        let order = cache.order(&key).unwrap();
+        assert_eq!(order.order_side(), closing);
+        assert_eq!(order.price(), Some(price));
+        assert_eq!(order.quantity(), position.quantity);
+        assert!(order.is_reduce_only());
     }
 
     #[rstest]

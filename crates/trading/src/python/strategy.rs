@@ -1939,6 +1939,28 @@ impl PyStrategy {
         .map_err(to_pyruntime_err)
     }
 
+    /// Submit a reduce-only limit close on the original route. Returns the client order ID.
+    /// GTD requires a future expiry in Unix nanoseconds. Other durations omit expiry.
+    #[pyo3(name = "close_position_limit", signature = (account_id, position_id, price, time_in_force, expire_time=None))]
+    fn py_close_position_limit(
+        &mut self,
+        account_id: AccountId,
+        position_id: PositionId,
+        price: Price,
+        time_in_force: TimeInForce,
+        expire_time: Option<u64>,
+    ) -> PyResult<ClientOrderId> {
+        Strategy::close_position_limit(
+            &mut *self.inner_mut()?,
+            account_id,
+            position_id,
+            price,
+            time_in_force,
+            expire_time.map(UnixNanos::from),
+        )
+        .map_err(to_pyruntime_err)
+    }
+
     #[pyo3(name = "close_position")]
     #[pyo3(signature = (position, client_id=None, tags=None, time_in_force=None, reduce_only=None, quote_quantity=None, params=None))]
     #[expect(clippy::too_many_arguments)]

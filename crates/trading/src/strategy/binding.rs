@@ -167,6 +167,21 @@ pub trait StrategyCancelBinding {
 
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
+    message = "this Strategy method requires a StrategyLimitCloseBinding implementation"
+)]
+pub trait StrategyLimitCloseBinding {
+    fn binding_close_position_limit(
+        &mut self,
+        account_id: AccountId,
+        position_id: PositionId,
+        price: Price,
+        time_in_force: TimeInForce,
+        expire_time: Option<nautilus_core::UnixNanos>,
+    ) -> anyhow::Result<ClientOrderId>;
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
     message = "this Strategy method requires a StrategyPositionBinding implementation"
 )]
 pub trait StrategyPositionBinding {

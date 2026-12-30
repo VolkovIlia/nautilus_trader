@@ -696,8 +696,11 @@ For one open position on the prepared instrument, check
 `sample.position.signed_units` and pass `sample.position.version` as
 `position_version` to `positions.close`. The version changes with the
 position and after dispatch. The actor requires active risk, no unfinished
-orders and a valid quote at most five seconds old. It requests a DAY
-reduce-only market order via the strategy and the native RiskEngine.
+orders and a valid quote at most five seconds old. Supply an optional
+`limit_price` as a positive decimal string aligned to `sample.position.tick`
+to request a DAY reduce-only limit through `Strategy.close_position_limit`.
+A limit can remain open. Omitting the price requests a DAY reduce-only
+market order. The idempotency key binds the price and position version.
 Check the observed outcome and subsequent inventory. The strategy can
 enter again. A halt blocks even a new closing order.
 

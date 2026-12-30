@@ -130,21 +130,25 @@ and all risk checks still apply at submission.
 cycles = self.portfolio.closable_bond_positions(instrument_id, account_id, self.strategy_id)
 if cycles:
     position_id, units = cycles[0]
-    sale = self.order_factory.limit(
-        instrument_id,
-        OrderSide.SELL,
-        Quantity.from_str(str(units)),
+    client_order_id = self.close_position_limit(
+        account_id,
+        position_id,
         clean_limit,
         time_in_force=TimeInForce.GTD,
         expire_time=expiry_ns,
-        reduce_only=True,
     )
-    self.submit_order(sale, position_id)
 ```
 
 Rust strategies use `self.portfolio().closable_bond_positions(&instrument_id,
 &account_id, &strategy_id)`. Both APIs return position IDs in deterministic
-order. A working order or pending settlement occupies its cycle, even if
+order. For a full close use
+`self.close_position_limit(account_id, position_id, clean_limit, TimeInForce::Gtd, Some(expiry))?`
+in Rust, with a `UnixNanos` deadline. The helper requires the entire position to be
+available, including any title withheld for issuer offers. For a smaller sale,
+use a reduce-only limit with `submit_order` and the selected ID. A returned
+client order ID identifies the submission. Check order events for execution.
+
+A working order or pending settlement occupies its cycle, even if
 some units remain free. The dated ledger owns GTD expiry for individual
 bond orders and list members, including after strategy restart.
 

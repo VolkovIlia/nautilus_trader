@@ -25,6 +25,7 @@ from collections.abc import Generator
 from contextlib import closing
 from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from threading import Event
 from threading import Thread
@@ -82,6 +83,7 @@ Command = Literal[
     "pause",
     "resume",
     "close",
+    "close_limit",
 ]
 Key = Annotated[str, Field(strict=True, pattern=r"^[a-zA-Z0-9._:-]{1,96}$")]
 Deployment = Annotated[str, Field(strict=True, pattern=r"^[a-f0-9]{32}$")]
@@ -123,6 +125,15 @@ class Report(BaseModel):
     sample: Observation
     stale: bool
     pending_ns: str | None
+
+
+class LimitClose(BaseModel, frozen=True, extra="forbid", strict=True):
+    """
+    Bind an explicit DAY limit to a single native paper position revision.
+    """
+
+    position_version: Deployment
+    limit_price: LimitPrice
 
 
 class Receipt(BaseModel):
@@ -216,6 +227,7 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
 
     if action in {
         "close",
+        "close_limit",
         "resume",
         "modify",
         "limit",
@@ -248,6 +260,15 @@ def _check_target(sample: Observation, action: Command, version: str | None) -> 
         if current is None:
             raise ValueError("Paper order changed or unavailable")
         amendment.project(current)
+
+    if action == "close_limit":
+        request = LimitClose.model_validate_json(version or "")
+        position = sample.position
+        if position is None or position.version != request.position_version or not position.tick:
+            raise ValueError("Paper position changed or missing tick")
+        value = Decimal(request.limit_price)
+        if value <= 0 or value % Decimal(position.tick):
+            raise ValueError("Invalid close limit price")
 
     if action == "close" and (sample.position is None or sample.position.version != version):
         raise ValueError("Paper position changed")
@@ -420,6 +441,11 @@ def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
     name, _, version = payload.partition(":")
     if name == "close":
         mailbox.commands.put((ClosePosition(version), accepted))
+    elif name == "close_limit":
+        request = LimitClose.model_validate_json(version)
+        mailbox.commands.put(
+            (ClosePosition(request.position_version, request.limit_price), accepted),
+        )
     elif name in {"stop_loss", "take_profit", "trailing_stop"}:
         mailbox.commands.put((_protection(name, version), accepted))
     elif name in {"limit", "stop_limit", "linked"}:
@@ -680,13 +706,18 @@ def register_paper(
         deployment_id: Deployment,
         idempotency_key: Key,
         position_version: Deployment,
+        limit_price: LimitPrice | None = None,
     ) -> Receipt:
         """
-        Request a reduce-only paper market exit for the version in reports.strategy.
+        Request a reduce-only paper exit for the version in reports.strategy.
 
-        A receipt does not imply a fill. The strategy can enter again.
+        Supply a decimal string aligned to position.tick for a DAY limit. Omitting the
+        price requests a market order. Check fills and re-entry.
 
         """
+        if limit_price is not None:
+            request = LimitClose(position_version=position_version, limit_price=limit_price)
+            return command(deployment_id, idempotency_key, "close_limit", request.model_dump_json())
         return command(deployment_id, idempotency_key, "close", position_version)
 
     if queue is not None and instruments is not None:

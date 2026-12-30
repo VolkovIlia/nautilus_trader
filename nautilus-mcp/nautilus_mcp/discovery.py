@@ -195,7 +195,10 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "orders.cancel_all": "Supply all current paper order versions. Recheck after dispatch.",
         "risk.cancel_owned": "Request paper cancellations. Verify remaining orders separately.",
         "strategy.pause": "Use paused=true when flat. Only resume with explicit authorization.",
-        "positions.close": "Use the current paper position version. Verify fills and re-entry.",
+        "positions.close": (
+            "Use the current paper position version. Supply limit_price for a DAY limit. "
+            "Omitting it requests a market exit. Verify fills and re-entry."
+        ),
         "strategy.stop": "Stop the paper strategy permanently when flat with no working orders.",
         "node.stop": "Stop the node. Stopping does not close positions.",
     },

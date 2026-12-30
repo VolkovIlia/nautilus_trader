@@ -682,6 +682,14 @@ class Strategy:
         strategy_only: bool = True,
         params: dict | None = None,
     ) -> None: ...
+    def close_position_limit(
+        self,
+        account_id: model.AccountId,
+        position_id: model.PositionId,
+        price: model.Price,
+        time_in_force: model.TimeInForce,
+        expire_time: int | None = None,
+    ) -> model.ClientOrderId: ...
     def close_position(
         self,
         position: model.Position,

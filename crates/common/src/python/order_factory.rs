@@ -217,24 +217,26 @@ impl PyOrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> PyResult<Py<PyAny>> {
         py_order_from_factory(py, || {
-            self.0.borrow_mut().try_limit(
-                instrument_id,
-                order_side,
-                quantity,
-                price,
-                time_in_force,
-                expire_time.map(UnixNanos::from),
-                post_only,
-                reduce_only,
-                quote_quantity,
-                display_qty,
-                emulation_trigger,
-                trigger_instrument_id,
-                exec_algorithm_id,
-                exec_algorithm_params.map(str_indexmap_to_ustr),
-                tags.map(strings_to_ustrs),
-                client_order_id,
-            )
+            self.0
+                .borrow_mut()
+                .try_limit()
+                .instrument_id(instrument_id)
+                .order_side(order_side)
+                .quantity(quantity)
+                .price(price)
+                .maybe_time_in_force(time_in_force)
+                .maybe_expire_time(expire_time.map(UnixNanos::from))
+                .maybe_post_only(post_only)
+                .maybe_reduce_only(reduce_only)
+                .maybe_quote_quantity(quote_quantity)
+                .maybe_display_qty(display_qty)
+                .maybe_emulation_trigger(emulation_trigger)
+                .maybe_trigger_instrument_id(trigger_instrument_id)
+                .maybe_exec_algorithm_id(exec_algorithm_id)
+                .maybe_exec_algorithm_params(exec_algorithm_params.map(str_indexmap_to_ustr))
+                .maybe_tags(tags.map(strings_to_ustrs))
+                .maybe_client_order_id(client_order_id)
+                .call()
         })
     }
 

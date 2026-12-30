@@ -2583,7 +2583,14 @@ owner. Use `closable_bond_positions` to check settled title before a sale.
 
 The market-only helper `close_all_positions` rejects matching dated positions
 before sending orders. Submit explicit reduce-only limits with their position
-IDs and the route's supported time in force. Wait for execution before
+IDs and the route's supported time in force. For a full close, Rust and
+Python strategies can call `close_position_limit` with the account, position
+ID, limit price and time in force. Supply a future expiry only for GTD.
+This helper resolves the side and exact size from the portfolio or native
+cache, checks the original execution route and submits through the usual
+risk path. It rejects active orders on the same position, mismatched ownership,
+missing fill history, unavailable bond title and quantities that need rounding.
+The resulting order can still be denied. Wait for execution before
 starting a managed stop, which cancels working orders. The market exit timer
 counts open dated positions even when there are no generic cache positions.
 The configured attempt limit still ends the exit and reports the remaining

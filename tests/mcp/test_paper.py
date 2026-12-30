@@ -572,6 +572,89 @@ def _paper_server(tmp_path: Path, instrument_id: InstrumentId) -> tuple[FastMCP,
     return server, deployment, path
 
 
+async def _request_limit_close(server: FastMCP, deployment: str, price: str) -> None:
+    async with create_connected_server_and_client_session(server) as client:
+        report = await client.call_tool("reports.strategy", {})
+        position = report.structuredContent["sample"]["position"]
+        assert position["tick"] == "0.01"
+
+        args = {
+            "deployment_id": deployment,
+            "idempotency_key": "close-limit",
+            "position_version": position["version"],
+        }
+
+        for invalid in ("0", "249.999", "-10"):
+            result = await client.call_tool("positions.close", args | {"limit_price": invalid})
+            assert result.isError
+        request = args | {"limit_price": price}
+        result = await client.call_tool("positions.close", request)
+        assert not result.isError, result
+        assert result.structuredContent["action"] == "close_limit"
+        retry = await client.call_tool("positions.close", request)
+        assert retry.structuredContent == result.structuredContent
+        assert (await client.call_tool("positions.close", args)).isError
+        assert (await client.call_tool("positions.close", args | {"limit_price": "249"})).isError
+
+
+@pytest.mark.parametrize("price", ["250.00", "251.00"])
+def test_paper_limit_close_uses_native_position(
+    share_definition: dict,
+    tmp_path: Path,
+    price: str,
+) -> None:
+    """
+    A price above the bid must rest even when a market exit could fill.
+    """
+    from nautilus_mcp.paper import _observe
+
+    base = 1_700_000_000_000_000_000
+    _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), base)
+    actor = PaperActor()
+    server, deployment, path = _paper_server(tmp_path, instrument.id)
+
+    class Passive(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(instrument.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == base:
+                self.submit_order(
+                    self.order_factory.market(
+                        instrument.id,
+                        OrderSide.BUY,
+                        Quantity.from_str("10"),
+                    ),
+                )
+            elif quote.ts_init == base + 1_000_000_000:
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                asyncio.run(_request_limit_close(server, deployment, price))
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+
+    owner = Passive()
+    actor.target = owner
+    actor.instrument = instrument.id
+    engine = _simulation(base, instrument, actor, owner)
+    try:
+        engine.run()
+        sample = actor.mailbox.latest()
+        assert sample is not None
+        assert sample.outcome == "close_requested"
+        resting = int(price == "251.00")
+        assert sample.positions_open == resting
+        assert sample.orders_open == resting
+        assert sample.orders_closed == 2 - resting
+        orders = owner.cache.orders(strategy_id=owner.strategy_id)
+        (exit_order,) = (order for order in orders if order.is_sell)
+        assert exit_order.is_reduce_only
+        assert exit_order.price == Price.from_str(price)
+        assert exit_order.quantity == Quantity.from_str("10")
+        assert str(exit_order.time_in_force) == "DAY"
+        assert len({owner.cache.position_id(order.client_order_id) for order in orders}) == 1
+    finally:
+        engine.dispose()
+
+
 async def _request_cancel(server: FastMCP, deployment: str, mode: str, count: int) -> None:
     async with create_connected_server_and_client_session(server) as client:
         response = await client.call_tool("reports.strategy", {})

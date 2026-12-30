@@ -20,6 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
+from decimal import Decimal
 from queue import Empty
 from queue import SimpleQueue
 from threading import Event
@@ -40,6 +41,7 @@ from nautilus_mcp.exits import Protection
 from nautilus_mcp.exits import exit_terms
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_trader.common import DataActor
+from nautilus_trader.model import Price
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TradingState
 
@@ -59,6 +61,7 @@ class ClosePosition:
     """
 
     version: str
+    limit_price: str | None = None
 
 
 MAX_CANCEL = 32
@@ -129,6 +132,7 @@ class Exposure(BaseModel):
 
     version: str
     protection: ExitTerms | None = None
+    tick: str | None = None
     signed_units: str
     updated_ns: str
 
@@ -276,8 +280,11 @@ class PaperActor(DataActor):
         if isinstance(self.target, DirectedCash) and not self._restricted():
             protection = exit_terms(self.target, position)
 
+        instrument = self.cache.instrument(self.instrument)
+
         return Exposure(
             protection=protection,
+            tick=str(instrument.price_increment) if instrument is not None else None,
             version=self._version,
             signed_units=format(position.signed_qty, "f"),
             updated_ns=str(position.ts_last),
@@ -549,5 +556,26 @@ class PaperActor(DataActor):
             return "no_quote"
         # Invalidate the version even if native admission later rejects the order.
         self._identity = None
-        self.target.close_position(position, time_in_force=TimeInForce.DAY, reduce_only=True)
+
+        if action.limit_price is None:
+            self.target.close_position(position, time_in_force=TimeInForce.DAY, reduce_only=True)
+        else:
+            instrument = self.cache.instrument(self.instrument)
+            if instrument is None:
+                return "changed"
+            value = Decimal(action.limit_price)
+            price = Price.from_decimal_dp(value, instrument.price_precision)
+
+            if (
+                value <= 0
+                or price.as_decimal() != value
+                or value % instrument.price_increment.as_decimal()
+            ):
+                return "changed"
+            self.target.close_position_limit(
+                position.account_id,
+                position.id,
+                price,
+                TimeInForce.DAY,
+            )
         return "close_requested"
