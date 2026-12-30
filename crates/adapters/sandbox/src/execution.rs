@@ -65,8 +65,11 @@ use nautilus_model::{
         Bar, InstrumentClose, InstrumentStatus, OrderBookDeltas, OrderBookDepth, QuoteTick,
         TradeTick,
     },
-    enums::{AccountType, BookType, OmsType, PriceType, TriggerType},
-    events::{OrderCancelDenied, OrderEventAny, OrderModifyDenied, OrderRejected, PositionEvent},
+    enums::{AccountType, BookType, OmsType, OrderStatus, PriceType, TriggerType},
+    events::{
+        OrderCancelDenied, OrderEventAny, OrderModifyDenied, OrderRejected, OrderSubmitted,
+        PositionEvent,
+    },
     financial::{
         FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, TermsBook,
         bond_order_notifications::native_venue_order_id,
@@ -276,6 +279,25 @@ impl SandboxExecutionClient {
 
     fn dispatch_order_event(&self, event: OrderEventAny) {
         self.inner.borrow().dispatch_order_event(event);
+    }
+
+    fn dispatch_submission(
+        &self,
+        order: &OrderAny,
+        ts_init: UnixNanos,
+        command_id: UUID4,
+    ) -> Option<OrderSubmitted> {
+        let event = self
+            .factory
+            .generate_order_submitted(order, ts_init, Some(command_id));
+        let pending = match &event {
+            OrderEventAny::Submitted(submitted) if order.status() == OrderStatus::Released => {
+                Some(*submitted)
+            }
+            _ => None,
+        };
+        self.dispatch_order_event(event);
+        pending
     }
 
     fn register_message_handlers(&self) {
@@ -1254,16 +1276,16 @@ impl ExecutionClient for SandboxExecutionClient {
         }
 
         let ts_init = self.clock.borrow().timestamp_ns();
-        let event = self
-            .factory
-            .generate_order_submitted(&order, ts_init, Some(cmd.command_id));
-        self.dispatch_order_event(event);
+        let pending = self.dispatch_submission(&order, ts_init, cmd.command_id);
 
         let mut inner = self.inner.borrow_mut();
         if inner.config.latency_model.is_none() {
-            inner.apply_submit_order(&cmd)?;
+            inner.apply_submit_order(&cmd, pending.as_slice())?;
         } else {
-            inner.defer_or_apply(TradingCommand::SubmitOrder(cmd));
+            inner.defer_or_apply_with_submissions(
+                TradingCommand::SubmitOrder(cmd),
+                pending.into_iter().collect(),
+            );
         }
         Ok(())
     }
@@ -1283,23 +1305,22 @@ impl ExecutionClient for SandboxExecutionClient {
             .borrow()
             .orders_for_ids(&cmd.order_list.client_order_ids, &cmd);
 
+        let mut pending = Vec::new();
+
         for order in &orders {
             if order.is_closed() {
                 log::warn!("Cannot submit closed order {}", order.client_order_id());
                 continue;
             }
 
-            let event = self
-                .factory
-                .generate_order_submitted(order, ts_init, Some(cmd.command_id));
-            self.dispatch_order_event(event);
+            pending.extend(self.dispatch_submission(order, ts_init, cmd.command_id));
         }
 
         let mut inner = self.inner.borrow_mut();
         if inner.config.latency_model.is_none() {
-            let _ = inner.apply_submit_order_list(&cmd);
+            let _ = inner.apply_submit_order_list(&cmd, &pending);
         } else {
-            inner.defer_or_apply(TradingCommand::SubmitOrderList(cmd));
+            inner.defer_or_apply_with_submissions(TradingCommand::SubmitOrderList(cmd), pending);
         }
         Ok(())
     }
@@ -1557,6 +1578,28 @@ struct DelayedCommand {
     due_ns: UnixNanos,
     seq: u64,
     command: TradingCommand,
+    pending: Vec<OrderSubmitted>,
+}
+
+// The async execution queue can leave the cached order Released until after matching.
+// Advance only the venue snapshot with the exact event already sent to the engine.
+fn apply_pending_submission(
+    order: &mut OrderAny,
+    pending: &[OrderSubmitted],
+) -> anyhow::Result<()> {
+    if order.status() == OrderStatus::Released {
+        let submitted = pending
+            .iter()
+            .find(|event| event.client_order_id == order.client_order_id())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Missing submission for released order {}",
+                    order.client_order_id()
+                )
+            })?;
+        order.apply(OrderEventAny::Submitted(*submitted))?;
+    }
+    Ok(())
 }
 
 impl Ord for DelayedCommand {
@@ -1971,7 +2014,11 @@ impl SandboxInner {
     }
 
     /// Routes a deferred [`TradingCommand`] to its venue-side apply helper.
-    fn apply_trading_command(&mut self, cmd: &TradingCommand) -> anyhow::Result<()> {
+    fn apply_trading_command(
+        &mut self,
+        cmd: &TradingCommand,
+        pending: &[OrderSubmitted],
+    ) -> anyhow::Result<()> {
         self.inflight_orders.remove(cmd);
 
         // Only a deferred command can overtake the submit that would have created the engine, so
@@ -1989,10 +2036,10 @@ impl SandboxInner {
         }
 
         match cmd {
-            TradingCommand::SubmitOrder(cmd) => self.apply_submit_order(cmd)?,
+            TradingCommand::SubmitOrder(cmd) => self.apply_submit_order(cmd, pending)?,
             TradingCommand::SubmitOrderList(cmd) => {
                 // Only a deferred leg has an `OrderSubmitted` out that nothing else would resolve
-                for order in self.apply_submit_order_list(cmd) {
+                for order in self.apply_submit_order_list(cmd, pending) {
                     self.reject_submit_leg(cmd, &order, "No instrument for order");
                 }
             }
@@ -2160,8 +2207,13 @@ impl SandboxInner {
         self.matching_engines.contains_key(&instrument_id)
     }
 
-    fn apply_submit_order(&mut self, cmd: &SubmitOrder) -> anyhow::Result<()> {
+    fn apply_submit_order(
+        &mut self,
+        cmd: &SubmitOrder,
+        pending: &[OrderSubmitted],
+    ) -> anyhow::Result<()> {
         let mut order = self.cache.borrow().try_order_owned(&cmd.client_order_id)?;
+        apply_pending_submission(&mut order, pending)?;
 
         let instrument_id = order.instrument_id();
         let instrument = self.cache.borrow().try_instrument(&instrument_id)?.clone();
@@ -2182,7 +2234,11 @@ impl SandboxInner {
     /// Applies a submit-order-list command to the matching engines (venue-side), less the per-order
     /// `OrderSubmitted` dispatch kept by the client handler, returning the legs that could not
     /// reach a matching engine.
-    fn apply_submit_order_list(&mut self, cmd: &SubmitOrderList) -> Vec<OrderAny> {
+    fn apply_submit_order_list(
+        &mut self,
+        cmd: &SubmitOrderList,
+        pending: &[OrderSubmitted],
+    ) -> Vec<OrderAny> {
         let orders: Vec<OrderAny> = self
             .cache
             .borrow()
@@ -2215,6 +2271,10 @@ impl SandboxInner {
 
             if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
                 let mut order_clone = order.clone();
+                if let Err(e) = apply_pending_submission(&mut order_clone, pending) {
+                    self.reject_submit_leg(cmd, order, &e.to_string());
+                    continue;
+                }
                 engine.process_order_with_causation(
                     &mut order_clone,
                     self.account_id,
@@ -2389,7 +2449,13 @@ impl SandboxInner {
 
     /// Enqueues a trading command to be applied after its inbound latency elapses, as backtest
     /// `generate_inflight_command` does, but keyed off arrival rather than `command.ts_init()`.
-    fn enqueue(&mut self, command: TradingCommand, now_ns: UnixNanos, due_ns: UnixNanos) {
+    fn enqueue(
+        &mut self,
+        command: TradingCommand,
+        now_ns: UnixNanos,
+        due_ns: UnixNanos,
+        pending: Vec<OrderSubmitted>,
+    ) {
         let seq = self.inbound_seq;
         self.inbound_seq += 1;
 
@@ -2398,6 +2464,7 @@ impl SandboxInner {
             due_ns,
             seq,
             command,
+            pending,
         });
 
         self.arm_inbound_alert(now_ns);
@@ -2408,6 +2475,14 @@ impl SandboxInner {
     /// A zero-leg command is still queued behind a head already due, so the two apply in
     /// `(due_ns, seq)` order.
     fn defer_or_apply(&mut self, command: TradingCommand) {
+        self.defer_or_apply_with_submissions(command, Vec::new());
+    }
+
+    fn defer_or_apply_with_submissions(
+        &mut self,
+        command: TradingCommand,
+        pending: Vec<OrderSubmitted>,
+    ) {
         let now_ns = self.clock.borrow().timestamp_ns();
 
         let leg_latency = match self.command_leg_latency(&command, now_ns) {
@@ -2432,11 +2507,11 @@ impl SandboxInner {
             .peek()
             .is_some_and(|delayed| delayed.due_ns <= now_ns);
         if head_is_due || leg_latency > DurationNanos::ZERO {
-            self.enqueue(command, now_ns, due_ns);
+            self.enqueue(command, now_ns, due_ns, pending);
             return;
         }
 
-        if let Err(e) = self.apply_trading_command(&command) {
+        if let Err(e) = self.apply_trading_command(&command, &pending) {
             log::error!("Error applying command: {e}");
             self.refuse_command(&command, "Command could not be applied at the venue");
         }
@@ -2569,7 +2644,7 @@ impl SandboxInner {
         let now_ns = this.clock.borrow().timestamp_ns();
 
         while let Some(delayed) = this.pop_due(now_ns) {
-            if let Err(e) = this.apply_trading_command(&delayed.command) {
+            if let Err(e) = this.apply_trading_command(&delayed.command, &delayed.pending) {
                 log::error!("Error applying deferred command: {e}");
                 this.refuse_command(
                     &delayed.command,
@@ -2792,4 +2867,73 @@ fn bar_matches_instrument_precision(bar: &Bar, instrument: &InstrumentAny) -> bo
         && bar.low.precision == price_precision
         && bar.close.precision == price_precision
         && bar.volume.precision == size_precision
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::{
+        enums::{OrderSide, OrderType},
+        events::OrderReleased,
+        identifiers::VenueOrderId,
+        orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+        types::Quantity,
+    };
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::before_dispatch(false)]
+    #[case::after_dispatch(true)]
+    fn test_released_snapshot_applies_original_submission_once(#[case] cache_updated: bool) {
+        let account_id = AccountId::from("SANDBOX-001");
+        let mut cached = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("SBER-TQBR.MOEX"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1"))
+            .price(Price::from("100.00"))
+            .build();
+        cached
+            .apply(OrderEventAny::Released(OrderReleased::new(
+                cached.trader_id(),
+                cached.strategy_id(),
+                cached.instrument_id(),
+                cached.client_order_id(),
+                Price::from("100.00"),
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                None,
+            )))
+            .unwrap();
+        let event = TestOrderEventStubs::submitted(&cached, account_id);
+        let OrderEventAny::Submitted(submitted) = &event else {
+            unreachable!()
+        };
+        let mut other = *submitted;
+        other.client_order_id = ClientOrderId::from("OTHER");
+
+        if cache_updated {
+            cached.apply(event.clone()).unwrap();
+        } else {
+            assert!(apply_pending_submission(&mut cached.clone(), &[other]).is_err());
+        }
+
+        let mut snapshot = cached.clone();
+        apply_pending_submission(&mut snapshot, &[other, *submitted]).unwrap();
+        assert_eq!(snapshot.last_event(), &event);
+        assert_eq!(snapshot.events().len(), 3);
+        assert_eq!(
+            cached.status(),
+            if cache_updated {
+                OrderStatus::Submitted
+            } else {
+                OrderStatus::Released
+            }
+        );
+        let accepted =
+            TestOrderEventStubs::accepted(&snapshot, account_id, VenueOrderId::from("V-1"));
+        snapshot.apply(accepted).unwrap();
+        assert_eq!(snapshot.status(), OrderStatus::Accepted);
+    }
 }
