@@ -244,6 +244,14 @@ inclusive. Intervals retain broker type and RFC 3339 times. The schedule and
 its response digest describe a prospective publication. Verify actual session
 coverage separately before using a calendar for historical gap analysis.
 
+To diagnose a discrepancy, call `instruments.accrual_sources` with the
+bond UID. Compare `reference_rub` from the undated broker reference,
+`calendar_rub` from the broker calendar on the ISS settlement date and
+`iss_rub` from the board. These are decimal RUB strings per bond.
+The tool checks the listing and returns `authorizes_trading=false` even
+if the amounts agree. Keep the affected instrument out of trading until
+strict discovery and account reconciliation succeed.
+
 For a RUB bond, call `instruments.accrual` with its `uid`. The default
 `moscow_day` basis is indicative. The `settlement` basis also checks ISS
 and can represent a later date. Principal and accrued interest are RUB

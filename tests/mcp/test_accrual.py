@@ -172,6 +172,7 @@ async def test_reject_unknown_uid_family_grid_and_basis_before_network(
         for uid in ["unknown", "invalid", "share"]:
             for tool in [
                 "instruments.accrual",
+                "instruments.accrual_sources",
                 "corporate_actions.amortization",
                 "corporate_actions.redemption",
             ]:
@@ -293,6 +294,58 @@ def _board(*, split: bool = False, trailing: bool = False) -> MoexBondBoard:
 
     response = json.dumps({"amortizations": {"columns": columns, "data": payments}}).encode()
     return board.with_amortization(KEY, response, 90)
+
+
+@pytest.mark.asyncio
+async def test_accrual_sources_preserve_conflicts_and_reject_identity_drift(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Keep a one-nanoruble discrepancy visible without authorizing a trade.
+    """
+    server, broker = feed
+    board = _board()
+    iss = Mock()
+    iss.bond_board = AsyncMock(return_value=board)
+    monkeypatch.setattr(accrual, "MoexHistoryClient", Mock(return_value=iss))
+
+    row = {
+        "uid": "bond",
+        "instrument_id": str(KEY),
+        "lot": "10",
+        "tick": "0.01",
+        "settlement": "1970-01-02",
+        "reference_rub": "2.000000001",
+        "calendar_rub": "2",
+        "iss_rub": "2",
+        "available_at_ns": "102",
+    }
+
+    broker.compare_bond_accrual = AsyncMock(return_value=row)
+    name = "instruments.accrual_sources"
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool(name, {"uid": "bond"})
+        data = accrual.AccrualSources.model_validate(result.structuredContent)
+        assert not data.sources_agree
+        assert not data.authorizes_trading
+        assert data.reference_rub == "2.000000001"
+        assert data.calendar_rub == data.iss_rub == "2"
+        broker.compare_bond_accrual.assert_awaited_once_with(board, KEY)
+        broker.compare_bond_accrual.return_value = row | {"reference_rub": "2.00"}
+        result = await client.call_tool(name, {"uid": "bond"})
+        data = accrual.AccrualSources.model_validate(result.structuredContent)
+        assert data.sources_agree
+        assert not data.authorizes_trading
+
+        for field in ("uid", "instrument_id", "lot", "tick", "available_at_ns"):
+            broker.compare_bond_accrual.return_value = row | {field: "999"}
+            assert (await client.call_tool(name, {"uid": "bond"})).isError
+
+        broker.compare_bond_accrual.side_effect = RuntimeError("private diagnostics")
+        failure = await client.call_tool(name, {"uid": "bond"})
+        assert failure.isError
+        assert "private diagnostics" not in str(failure.content)
 
 
 @pytest.mark.asyncio

@@ -19,6 +19,8 @@ Expose reconciled bond interest and principal schedules.
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import TYPE_CHECKING
 from typing import Literal
@@ -45,6 +47,22 @@ if TYPE_CHECKING:
 TIMEOUT_SECONDS = 30
 MAX_AGE_NS = TIMEOUT_SECONDS * 1_000_000_000
 Basis = Literal["moscow_day", "settlement"]
+
+
+class AccrualSources(BaseModel):
+    """
+    Distinguish the undated broker reference from settlement observations.
+    """
+
+    uid: str
+    instrument_id: str
+    settlement: str
+    reference_rub: str
+    calendar_rub: str
+    iss_rub: str
+    sources_agree: bool
+    available_at_ns: str
+    authorizes_trading: Literal[False] = False
 
 
 class Accrual(BaseModel):
@@ -211,6 +229,41 @@ def _resolve_bond(catalog: "Catalog", uid: str) -> tuple["Reference", str]:
     return row, row.native_id
 
 
+async def _read_sources(
+    client: TBankHistoryClient,
+    row: "Reference",
+    native_id: str,
+) -> AccrualSources:
+    key = InstrumentId.from_str(native_id)
+    board = await MoexHistoryClient(12).bond_board(row.board, instrument_ids=[key])
+    result = await client.with_direct_lookups().compare_bond_accrual(board, key)
+
+    if (
+        result["uid"] != row.uid
+        or result["instrument_id"] != native_id
+        or int(result["lot"]) != row.broker_lot
+        or not row.broker_tick
+        or Decimal(result["tick"]) != Decimal(row.broker_tick)
+        or not 0 <= time.time_ns() - int(result["available_at_ns"]) <= MAX_AGE_NS
+    ):
+        raise ValueError("Bond reference changed")
+
+    return AccrualSources(
+        uid=row.uid,
+        instrument_id=native_id,
+        settlement=result["settlement"],
+        reference_rub=result["reference_rub"],
+        calendar_rub=result["calendar_rub"],
+        iss_rub=result["iss_rub"],
+        sources_agree=(
+            Decimal(result["reference_rub"])
+            == Decimal(result["calendar_rub"])
+            == Decimal(result["iss_rub"])
+        ),
+        available_at_ns=result["available_at_ns"],
+    )
+
+
 def register_accrual(
     server: FastMCP,
     catalog: "Catalog",
@@ -249,6 +302,20 @@ def register_accrual(
             raise ValueError("No verified amortization intervals for this bond")
         return Amortization(**observation.model_dump(), intervals=intervals)
 
+    @server.tool(name="instruments.accrual_sources", annotations=READ)
+    async def accrual_sources(uid: Uid) -> AccrualSources:
+        """
+        Compare RUB interest per bond from T-Bank and ISS, including conflicts.
+
+        The broker reference is undated. The calendar uses the ISS settlement date. This
+        diagnostic cannot authorize trading or supply a mark for valuation.
+
+        """
+        row, native_id = _resolve_bond(catalog, uid)
+
+        async with _observation_window(lock):
+            return await _read_sources(client, row, native_id)
+
     @server.tool(name="instruments.accrual", annotations=READ)
     async def accrual(uid: Uid, basis: Basis = "moscow_day") -> Accrual:
         """
@@ -267,36 +334,35 @@ def register_accrual(
     ) -> tuple[Accrual, list[PrincipalInterval], Redemption | None]:
         row, native_id = _resolve_bond(catalog, uid)
 
-        if lock.locked():
-            raise ValueError("Bond observation in progress")
+        async with _observation_window(lock):
+            lookup = client.with_direct_lookups()
+            board = None
 
-        async with lock:
-            try:
-                async with asyncio.timeout(TIMEOUT_SECONDS):
-                    lookup = client.with_direct_lookups()
-                    board = None
+            if basis == "settlement":
+                key = InstrumentId.from_str(native_id)
+                board = await MoexHistoryClient(12).bond_board(
+                    row.board,
+                    instrument_ids=[key],
+                )
+                provider, board = await lookup.discover_bond_board(board, [key])
+            else:
+                provider = await lookup.moex_instruments_by_uid([uid])
+            (key,) = _instrument_ids(provider, [row])
+            snapshot = await client.bond_accrual_snapshot(provider, key, board=board)
+            return _reconcile(row, provider, key, snapshot, board)
 
-                    if basis == "settlement":
-                        key = InstrumentId.from_str(native_id)
-                        board = await MoexHistoryClient(12).bond_board(
-                            row.board,
-                            instrument_ids=[key],
-                        )
-                        provider, board = await lookup.discover_bond_board(board, [key])
-                    else:
-                        provider = await lookup.moex_instruments_by_uid([uid])
-                    (key,) = _instrument_ids(provider, [row])
-                    snapshot = await client.bond_accrual_snapshot(provider, key, board=board)
-                    return _reconcile(row, provider, key, snapshot, board)
-            except (
-                OSError,
-                ValueError,
-                RuntimeError,
-                ArithmeticError,
-                LookupError,
-                TypeError,
-            ) as exc:
-                raise _observation_error(exc) from None
+
+@asynccontextmanager
+async def _observation_window(lock: asyncio.Lock) -> AsyncIterator[None]:
+    if lock.locked():
+        raise ValueError("Bond observation in progress")
+
+    async with lock:
+        try:
+            async with asyncio.timeout(TIMEOUT_SECONDS):
+                yield
+        except (OSError, ValueError, RuntimeError, ArithmeticError, LookupError, TypeError) as e:
+            raise _observation_error(e) from None
 
 
 def _observation_error(exc: Exception) -> ValueError:

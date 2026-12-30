@@ -87,6 +87,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "derivatives.chain": "Prefer a position UID and check expiry and underlying.",
         "market.index": "Check the index constituents and broker weight units.",
         "instruments.schedule": "Check dated trading intervals for the exchange.",
+        "instruments.accrual_sources": "Compare reference and settlement accruals without trading.",
         "instruments.accrual": "Verify the basis, accrual date and RUB interest per bond.",
         "corporate_actions.redemption": "Verify final scheduled principal and payment date.",
         "corporate_actions.amortization": "Check nominal intervals. Verify payments separately.",

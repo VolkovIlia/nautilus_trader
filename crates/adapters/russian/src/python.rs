@@ -3440,6 +3440,45 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Compare exact RUB amounts from the reference, settlement calendar and ISS.
+    /// Returns decimal strings for diagnosis only. No prices or routes are published.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, str]]", imports = ("typing",)))]
+    fn compare_bond_accrual<'py>(
+        &self,
+        py: Python<'py>,
+        board: &PyMoexBondBoard,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let board = board.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let comparison = client
+                .compare_bond_accrual(board, instrument_id)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(BTreeMap::from([
+                ("instrument_id", comparison.instrument_id.to_string()),
+                ("uid", comparison.uid),
+                ("lot", comparison.lot.to_string()),
+                ("tick", comparison.tick.normalize().to_string()),
+                ("settlement", comparison.settlement.to_string()),
+                (
+                    "reference_rub",
+                    comparison.reference_rub.normalize().to_string(),
+                ),
+                (
+                    "calendar_rub",
+                    comparison.calendar_rub.normalize().to_string(),
+                ),
+                ("iss_rub", comparison.iss_rub.normalize().to_string()),
+                (
+                    "available_at_ns",
+                    comparison.available_at.as_u64().to_string(),
+                ),
+            ]))
+        })
+    }
+
     /// Capture broker accrual for the ISS settlement date or the current Moscow day.
     #[pyo3(signature=(provider,instrument_id,*,board=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]

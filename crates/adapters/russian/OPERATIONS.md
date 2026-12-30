@@ -226,6 +226,16 @@ and both amounts in the error. Refresh the ISS board, broker catalog and
 accrual calendar together before retrying. Keep the affected instrument
 out of trading until all sources agree, including after a date change.
 
+For a RUB-denominated bond settling in RUB, compare the three sources
+with Rust `TBankClient::compare_bond_accrual` or Python
+`await client.compare_bond_accrual(board, instrument_id)` on
+`TBankHistoryClient`. Supply a fresh ISS board. Python returns the UID,
+native ID, lot, tick, settlement date, observation time in nanoseconds
+and exact decimal strings `reference_rub`, `calendar_rub` and `iss_rub`.
+The broker reference has no settlement date. Only the calendar is
+queried for the board's settlement date. The result cannot publish a
+mark, authorize trading or replace strict discovery.
+
 For production accounts with indexed bond fills or unequal commissions
 within an order, pass the saved, account-bound broker report descriptors.
 Use the same provider and tasks as for `spot_account_state`. Rust exposes

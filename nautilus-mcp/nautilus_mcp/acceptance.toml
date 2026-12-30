@@ -83,7 +83,14 @@ python_exports = [
 [workflow]
 archives = ["list"]
 system = ["guide", "version", "capabilities", "configuration"]
-instruments = ["search", "resolve", "specification", "schedule", "accrual"]
+instruments = [
+  "search",
+  "resolve",
+  "specification",
+  "schedule",
+  "accrual",
+  "accrual_sources"
+]
 market = [
   "current_quotes",
   "current_depth",
@@ -182,6 +189,10 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "instruments.resolve" = [
   "TBankClient.moex_instruments_by_uid",
   "GetInstrumentBy"
+]
+"instruments.accrual_sources" = [
+  "TBankClient.compare_bond_accrual",
+  "GetAccruedInterests",
 ]
 "instruments.accrual" = [
   "TBankClient.bond_accrual_snapshot",
@@ -383,6 +394,7 @@ accounts = [
 streams = ["market.subscriptions"]
 snapshots = [
   "instruments.accrual",
+  "instruments.accrual_sources",
   "corporate_actions.amortization",
   "corporate_actions.redemption",
   "market.last_price",

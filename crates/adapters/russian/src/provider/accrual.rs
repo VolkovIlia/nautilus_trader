@@ -78,6 +78,21 @@ pub struct BondAccrualSnapshot {
     redemption: Option<Value>,
 }
 
+/// Read-only RUB accrual observations. The undated broker reference cannot
+/// identify a settlement day or authorize a trading route.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondAccrualComparison {
+    pub instrument_id: InstrumentId,
+    pub uid: String,
+    pub lot: u64,
+    pub tick: Decimal,
+    pub settlement: Date,
+    pub reference_rub: Decimal,
+    pub calendar_rub: Decimal,
+    pub iss_rub: Decimal,
+    pub available_at: UnixNanos,
+}
+
 /// Settlement screening results for a requested ISS bond selection.
 /// Only the provider is filtered. The board retains the original ISS evidence.
 #[derive(Debug)]
@@ -555,6 +570,47 @@ impl TBankClient {
     ) -> anyhow::Result<BondBoardScreen> {
         let (provider, assessment) = self.assess_bond_board(board, ids, terms).await?;
         assessment.screen(provider)
+    }
+
+    /// Compare a RUB bond reference with ISS and the broker calendar on the
+    /// ISS settlement date. This diagnostic never publishes a provider or mark.
+    ///
+    /// # Errors
+    /// Returns an error if identity, dates, currency, nominal or evidence are invalid.
+    pub async fn compare_bond_accrual(
+        &self,
+        mut board: IssBondBoard,
+        id: InstrumentId,
+    ) -> anyhow::Result<BondAccrualComparison> {
+        let clock = get_atomic_clock_realtime();
+        let start = clock.get_time_ns();
+        board.check_refresh_time(start)?;
+        let selection = board.bond_selection(&[id], start)?;
+        let rows = self.moex_listings(&selection, true).await?;
+        let [(InstrumentFamily::Bond, source)] = rows.as_slice() else {
+            anyhow::bail!("expected a single bond reference");
+        };
+        let observed = clock.get_time_ns();
+        anyhow::ensure!(observed >= start, "bond discovery clock regression");
+        let provider = TBankInstrumentUniverse::from_listings(&rows, observed)?;
+        let uid = &provider.manifest(&id)?.mapping.uid;
+        if board.needs_schedule(id, source)? {
+            board = self
+                .iss_client()
+                .await?
+                .bond_amortization(board, id)
+                .await?;
+        }
+        let mut calendars = self.board_calendars(uid, &board, id, source).await?;
+        if calendars.accrual.is_none() {
+            calendars.accrual = Some(
+                self.accrual_calendar(uid, board.listing(id)?.settlement)
+                    .await?,
+            );
+        }
+        let at = clock.get_time_ns();
+        anyhow::ensure!(at >= observed, "bond calendar clock regression");
+        provider.compare_rub_accrual(&board, id, source, calendars.as_ref(), at)
     }
 
     async fn assess_bond_board(
@@ -1495,6 +1551,56 @@ impl TBankInstrumentUniverse {
         Ok(())
     }
 
+    fn compare_rub_accrual(
+        &self,
+        board: &IssBondBoard,
+        id: InstrumentId,
+        source: &Value,
+        calendars: BoardCalendars<&Value>,
+        at: UnixNanos,
+    ) -> anyhow::Result<BondAccrualComparison> {
+        board.check_refresh_time(at)?;
+        let listing = board.listing(id)?;
+        let rub = Currency::RUB();
+        anyhow::ensure!(
+            listing.currency == rub && listing.nominal_currency == rub,
+            "accrual comparison requires RUB settlement and nominal"
+        );
+        let book = self.current_book();
+        let reference_rub = match self.check_board_bond(board, id, source, at, &book, calendars) {
+            Ok(value) => Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?,
+            Err(e) => e.downcast::<AccrualConflict>()?.broker,
+        };
+        // Use the verified settlement principal, including indexed or amortizing issues.
+        let QuoteConvention::CleanPercent { nominal, .. } =
+            book.resolve(id, at, at)?.money.quotation
+        else {
+            anyhow::bail!("bond terms required");
+        };
+        let row = accrual_day(
+            calendars.accrual.context("missing settlement calendar")?,
+            listing.settlement,
+            rub,
+            nominal,
+        )?;
+        let calendar_rub = explicit_amount(&row["value"])?;
+        anyhow::ensure!(
+            matches_currency(&row["value"], rub) && calendar_rub >= Decimal::ZERO,
+            "invalid RUB calendar accrual"
+        );
+        Ok(BondAccrualComparison {
+            instrument_id: id,
+            uid: self.manifest(&id)?.mapping.uid.clone(),
+            lot: listing.lot,
+            tick: listing.tick,
+            settlement: listing.settlement,
+            reference_rub,
+            calendar_rub,
+            iss_rub: listing.accrued,
+            available_at: at,
+        })
+    }
+
     fn check_board_bond(
         &self,
         board: &IssBondBoard,
@@ -1933,6 +2039,97 @@ mod tests {
             "data":rows
         }});
         IssBondBoard::from_response(&serde_json::to_vec(&data).unwrap(), received, "TQBR").unwrap()
+    }
+
+    #[rstest::rstest]
+    fn compare_rub_accrual_keeps_three_sources_separate_without_publication() {
+        let (provider, id, mut snapshot) = bond_snapshot();
+        let at = snapshot.available_at;
+        let data = json!([
+            "SBER",
+            "TQBR",
+            "RU0009029540",
+            "3",
+            10,
+            0.01,
+            "A",
+            1000,
+            "SUR",
+            0,
+            "1970-01-02",
+            "SUR"
+        ]);
+        let original = board(&data, at);
+        let source = &mut snapshot.reference["instrument"];
+        source["aciValue"]["nano"] = json!(1);
+        let compare = |board: &IssBondBoard, calendar: &Value, now| {
+            provider.compare_rub_accrual(
+                board,
+                id,
+                source,
+                BoardCalendars {
+                    accrual: Some(calendar),
+                    redemption: None,
+                },
+                now,
+            )
+        };
+        let observed = compare(&original, &snapshot.calendar, at).unwrap();
+        assert_eq!(observed.reference_rub, Decimal::new(1, 9));
+        assert_eq!(observed.calendar_rub, Decimal::ZERO);
+        assert_eq!(observed.iss_rub, Decimal::ZERO);
+        assert_eq!(observed.settlement.to_string(), "1970-01-02");
+        assert!(provider.iss_rub_bonds.is_empty());
+        assert!(
+            provider
+                .check_board_bond(
+                    &original,
+                    id,
+                    source,
+                    at,
+                    &provider.current_book(),
+                    BoardCalendars {
+                        accrual: None,
+                        redemption: None
+                    },
+                )
+                .unwrap_err()
+                .is::<AccrualConflict>()
+        );
+
+        let mut changed = snapshot.calendar.clone();
+        changed["accruedInterests"][0]["value"]["nano"] = json!(2);
+        let observed = compare(&original, &changed, at).unwrap();
+        assert_eq!(observed.calendar_rub, Decimal::new(2, 9));
+        assert_eq!(observed.reference_rub, Decimal::new(1, 9));
+        assert_eq!(observed.iss_rub, Decimal::ZERO);
+
+        for (key, value) in [
+            ("date", json!("1970-01-03T00:00:00Z")),
+            ("nominal", json!({"units":"999"})),
+            ("value", json!({"nano":-1})),
+            ("value", json!({"currency":"usd","nano":1})),
+            ("value", json!({})),
+        ] {
+            let mut invalid = snapshot.calendar.clone();
+            invalid["accruedInterests"][0][key] = value;
+            assert!(compare(&original, &invalid, at).is_err());
+        }
+        let mut invalid = data;
+        invalid[7] = json!(999);
+        assert!(
+            compare(&board(&invalid, at), &snapshot.calendar, at)
+                .unwrap_err()
+                .is::<NominalConflict>()
+        );
+        assert!(
+            compare(
+                &original,
+                &snapshot.calendar,
+                (at.as_u64() + 120_000_000_001).into()
+            )
+            .is_err()
+        );
     }
 
     #[rstest::rstest]
