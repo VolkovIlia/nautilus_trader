@@ -458,6 +458,8 @@ async def test_all_configured_tools_match_workflow(
             archives=archive,
             broker_reports=_report_config(tmp_path, provider_snapshot),
             production_accounts=_production_config(tmp_path),
+            catalog_write=True,
+            repair_delay_ns=1_000_000_000,
             stream_token_file=tmp_path / "secret",
             paper_control=tmp_path / "paper.db",
         ),
@@ -475,7 +477,9 @@ async def test_all_configured_tools_match_workflow(
         capabilities = await client.call_tool("system.capabilities", {})
         result = capabilities.structuredContent
         assert result is not None
-        enabled = set(result["read"] + result["research"] + result["paper"])
+        enabled = set(
+            result["read"] + result["research"] + result["paper"] + result["catalog_write"],
+        )
         assert enabled == set(expected)
         targets = {
             f"{group}.{action}"
@@ -783,3 +787,75 @@ async def test_production_risk_scopes(
         assert not disabled["enabled"]
         assert disabled["components"] is None
         assert (await call("accounts.margin", query))["isError"]
+
+
+@pytest.mark.asyncio
+async def test_catalog_grants(
+    discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
+    tmp_path: Path,
+) -> None:
+    """
+    Require both catalog writer membership and the separate write scope.
+    """
+    settings, key = discovery_settings
+    settings.parquet = tmp_path
+    settings.catalog_writers = {"operator"}
+    app = build_server(settings).streamable_http_app()
+    now = int(time.time())
+
+    claims = {
+        "iss": settings.issuer,
+        "aud": settings.resource,
+        "exp": now + 120,
+        "iat": now,
+        "client_id": "test",
+    }
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+        for subject, scope, allowed in [
+            ("operator", "read accounts paper strategy research", False),
+            ("reader", "read catalog_write", False),
+            ("operator", "read catalog_write", True),
+        ]:
+            token = jwt.encode(
+                claims | {"sub": subject, "scope": scope},
+                key,
+                algorithm="RS256",
+                headers={"typ": "at+jwt"},
+            )
+
+            args = {
+                "instrument_id": "ABC-TQBR.MOEX",
+                "interval": "1-MINUTE",
+                "idempotency_key": "example",
+                "artifact": {"jsonl": "invalid", "count": 1, "sha256": "0" * 64},
+            }
+
+            for name, params in [("system.capabilities", {}), ("catalog.import", args)]:
+                response = await client.post(
+                    settings.resource,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": params},
+                    },
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert response.status_code == 200
+                result = response.json()["result"]
+                if name == "system.capabilities":
+                    assert result["structuredContent"]["catalog_write"] == (
+                        ["catalog.import"] if allowed else []
+                    )
+                else:
+                    assert result["isError"]
+                    assert (
+                        "conflicting catalog import" if allowed else "Catalog write access required"
+                    ) in response.text

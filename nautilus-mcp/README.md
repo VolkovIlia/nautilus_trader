@@ -90,6 +90,42 @@ basic asset name when the broker omits a position UID. Labels may cover differen
 assets. Results include expired contracts and page by offset in groups of 50.
 A reference match never grants trading permission.
 
+## Staging historical bars
+
+Point `--parquet` at a private, existing local staging directory and enable
+`--catalog-write` for stdio. For HTTP set `parquet`, include each writer in
+both `readers` and `catalog_writers`, and grant both `read` and `catalog_write`
+OAuth scopes. Check `system.capabilities.catalog_write` before writing.
+Use a separate immutable snapshot for research workers. Only these MCP servers
+may write to the staging directory. The filesystem must support hard links,
+atomic replacement and durable flushes. Preserve the private
+`.bar-publications.sqlite` journal with the data for recovery and source evidence.
+
+Call `catalog.import` with a unique MOEX `instrument_id`, `interval`
+(`1-MINUTE` or `1-HOUR`), `artifact` and `idempotency_key`. Pass the complete
+result of a trusted `catalog.export` as the artifact. SHA-256 checks integrity.
+The operator must establish source authenticity. Each export covers at most
+one day, 1,440 bars and 524,288 characters. Each staging series holds at most
+250,000 bars. Retry the same request with the same key to recover its receipt.
+Keys belong to the HTTP issuer, subject and client together, or the local
+stdio service. Never pass filesystem paths or tokens in a tool call.
+
+To fetch share history directly, configure `--sandbox-data-token-file` and
+`--repair-delay-ns 1000000000` (HTTP keys `sandbox_data_token_file` and
+`repair_delay_ns`). This example models one second of replay latency.
+Use a delay from zero up to but excluding one minute. Actual receipt times
+are unknown. Supply an artifact with `first_close_ns` and `last_close_ns`
+as inclusive UTC event times in nanosecond strings spanning at most one
+day of candles. The server verifies the listing, lot and tick before replay.
+
+For `market.gap_repair`, replace the artifact with `left_ns` and `right_ns`
+from two stored boundary candles. Use `ts_event` for both. The source must
+confirm the boundaries and existing observations, including `ts_init`.
+Imports add disjoint ranges. Repair can also fill a gap within one canonical
+Parquet file. Split larger requests at file boundaries. Review `market.bars`
+and `research.data` afterwards. Missing trading intervals can remain empty
+when the broker supplies no observations.
+
 ## Archived events
 
 With a Parquet catalog configured, use `market.quotes`, `market.trades`,

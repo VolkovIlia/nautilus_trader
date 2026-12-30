@@ -96,6 +96,8 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "market.current_depth": "Inspect the timestamp and available depth on both sides.",
         "market.last_price": "Distinguish a last trade from an executable quote.",
         "market.session_close": "Identify the session associated with the closing price.",
+        "catalog.import": "Stage an export or a sandbox history window with a new key.",
+        "market.gap_repair": "Compare both boundary bars before replaying sandbox share data.",
         "catalog.coverage": "Check file ranges for the native ID and interval. Gaps can remain.",
         "market.bars": "Use UTC nanosecond strings and an exclusive end for historical bars.",
         "market.quotes": "Inspect historical bid and ask observations.",
@@ -183,7 +185,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
 
 def _guide(topic: Topic, capabilities: dict[str, list[str]]) -> Guide:
     # Select only known positive grants. Missing targets and future metadata are not grants.
-    groups = ("read", "research", "paper")
+    groups = ("read", "research", "paper", "catalog_write")
     allowed = {name for group in groups for name in capabilities.get(group, ())}
     steps = {name: hint for name, hint in _STEPS[topic].items() if name in allowed}
 

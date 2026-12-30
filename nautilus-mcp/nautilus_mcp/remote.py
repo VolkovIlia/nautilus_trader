@@ -54,6 +54,8 @@ class Settings(BaseModel):
     private_key: Path
     catalog: Path
     parquet: Path | None = None
+    catalog_writers: set[str] = set()
+    repair_delay_ns: int | None = None
     sandbox_data_token_file: Path | None = None
     sandbox_accounts: Path | None = None
     archives: Path | None = None
@@ -111,6 +113,12 @@ class Verifier:
             scopes = ["read"]
             if claims["sub"] in self.settings.researchers and "research" in claims["scope"].split():
                 scopes.append("research")
+
+            if (
+                claims["sub"] in self.settings.catalog_writers
+                and "catalog_write" in claims["scope"].split()
+            ):
+                scopes.append("catalog_write")
 
             for scope, source in [
                 ("production_accounts", self.settings.production_accounts),
@@ -177,6 +185,9 @@ def build_server(settings: Settings) -> FastMCP:
         ),
     )
 
+    if not settings.catalog_writers <= settings.readers:
+        raise ValueError("Catalog writers must be configured readers")
+
     if (settings.paper_control or settings.paper_operators) and not (
         settings.paper_control
         and settings.paper_operators
@@ -208,6 +219,8 @@ def build_server(settings: Settings) -> FastMCP:
             stream_token_file=settings.sandbox_data_token_file,
             broker_reports=settings.broker_reports,
             production_accounts=settings.production_accounts,
+            catalog_write=bool(settings.catalog_writers),
+            repair_delay_ns=settings.repair_delay_ns,
         ),
     )
     return server

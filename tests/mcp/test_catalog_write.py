@@ -1,0 +1,295 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Exercise catalog publication, source reconciliation and restart recovery.
+"""
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
+
+import pytest
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import catalog_write
+from nautilus_mcp.server import Catalog
+from nautilus_mcp.server import ServerSources
+from nautilus_mcp.server import register
+
+from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.model import Bar
+from nautilus_trader.model import BarType
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.persistence import ParquetDataCatalog
+
+
+SERIES = "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL"
+START = 1_700_000_040_000_000_000
+STEP = 60_000_000_000
+DELAY = 1_000_000_000
+QUERY = {"instrument_id": "SBER-TQBR.MOEX", "interval": "1-MINUTE"}
+
+
+def _bar(index: int, value: str = "201.30") -> Bar:
+    price = Price.from_str(value)
+    event = START + index * STEP
+
+    return Bar(
+        BarType.from_str(SERIES),
+        price,
+        price,
+        price,
+        price,
+        Quantity.from_int(20),
+        event,
+        event + DELAY,
+    )
+
+
+@pytest.fixture
+def reference(tmp_path: Path) -> Catalog:
+    """
+    Prepare a uniquely mapped cash listing.
+    """
+    path = tmp_path / "catalog.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "family": "Shares",
+                "uid": "share-uid",
+                "ticker": "SBER",
+                "board": "TQBR",
+                "figi": None,
+                "native_id": QUERY["instrument_id"],
+                "broker_lot": 10,
+                "broker_tick": "0.01",
+                "api_trade_available": True,
+                "exact_native_grid": True,
+            },
+        ),
+        encoding="utf-8",
+    )
+    return Catalog(path)
+
+
+def _server(path: Path, reference: Catalog, market: TBankHistoryClient | None = None) -> FastMCP:
+    path.mkdir(exist_ok=True)
+    server = FastMCP("staging")
+    register(
+        server,
+        reference,
+        path,
+        sandbox=ServerSources(
+            catalog_write=True,
+            market=market,
+            repair_delay_ns=DELAY if market else None,
+        ),
+    )
+    return server
+
+
+async def _export(path: Path, reference: Catalog) -> dict:
+    await asyncio.to_thread(path.mkdir)
+    ParquetDataCatalog(str(path)).write_bars([_bar(0), _bar(2)])
+    server = FastMCP("source")
+    register(server, reference, path)
+    async with create_connected_server_and_client_session(server) as client:
+        request = QUERY | {"start_ns": str(START), "end_ns": str(START + STEP * 3)}
+        response = await client.call_tool("catalog.export", request)
+        assert response.structuredContent is not None
+        return response.structuredContent
+
+
+@pytest.mark.asyncio
+async def test_two_writers_and_retry(tmp_path: Path, reference: Catalog) -> None:
+    """
+    Race independent servers against the same directory and verify both receipts.
+    """
+    target = tmp_path / "stage"
+    artifact = await _export(tmp_path / "source", reference)
+    args = QUERY | {"artifact": artifact, "idempotency_key": "one"}
+    async with (
+        create_connected_server_and_client_session(_server(target, reference)) as first,
+        create_connected_server_and_client_session(_server(target, reference)) as second,
+    ):
+        a, b = await asyncio.gather(
+            first.call_tool("catalog.import", args),
+            second.call_tool("catalog.import", args),
+        )
+        assert not a.isError
+        assert a.structuredContent == b.structuredContent
+        assert a.structuredContent is not None
+        assert a.structuredContent["inserted"] == 2
+        repeat = await first.call_tool("catalog.import", args | {"idempotency_key": "two"})
+        assert repeat.structuredContent is not None
+        assert repeat.structuredContent["inserted"] == 0
+        changed = artifact["jsonl"].replace("201.30", "201.31")
+        altered = artifact | {
+            "jsonl": changed,
+            "sha256": hashlib.sha256(changed.encode()).hexdigest(),
+        }
+
+        for key in ["one", "three"]:
+            assert (
+                await second.call_tool(
+                    "catalog.import",
+                    args | {"idempotency_key": key, "artifact": altered},
+                )
+            ).isError
+    assert ParquetDataCatalog(str(target)).query_bars([SERIES]) == [_bar(0), _bar(2)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after", [False, True])
+async def test_interrupted_publication(
+    tmp_path: Path,
+    reference: Catalog,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    after: bool,
+) -> None:
+    """
+    Restore pending bytes or recognize an already installed file after a crash.
+    """
+    target = tmp_path / "stage"
+    args = QUERY | {
+        "artifact": await _export(tmp_path / "source", reference),
+        "idempotency_key": "retry",
+    }
+    install = catalog_write._install
+
+    def interrupt(target: Path, content: bytes, *, replace: bool) -> None:
+        if after:
+            install(target, content, replace=replace)
+        raise OSError("private publication failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(catalog_write, "_install", interrupt)
+        async with create_connected_server_and_client_session(_server(target, reference)) as client:
+            response = await client.call_tool("catalog.import", args)
+            assert response.isError
+            assert "private publication" not in str(response.content)
+    async with create_connected_server_and_client_session(_server(target, reference)) as client:
+        result = await client.call_tool("catalog.import", args)
+        assert result.structuredContent is not None
+        assert result.structuredContent["inserted"] == 2
+    assert ParquetDataCatalog(str(target)).query_bars([SERIES]) == [_bar(0), _bar(2)]
+
+
+@pytest.mark.asyncio
+async def test_malformed_bar_import(tmp_path: Path, reference: Catalog) -> None:
+    """
+    Reject tampering, malformed clocks and prices without touching market data.
+    """
+    target = tmp_path / "stage"
+    artifact = await _export(tmp_path / "source", reference)
+    original = artifact["jsonl"]
+    async with create_connected_server_and_client_session(_server(target, reference)) as client:
+        for text in [
+            original.replace("201.30", "201.301"),
+            original.replace(str(START + DELAY), str(START - 1)),
+            original.replace(str(START + STEP * 2), str(START)),
+            original.replace("SBER", "OTHER"),
+            original.replace('"high":"201.30"', '"high":"201.20"'),
+            original.replace("201.30", "0.00"),
+            original.rstrip(),
+        ]:
+            assert text != original
+            item = artifact | {"jsonl": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}
+            result = await client.call_tool(
+                "catalog.import",
+                QUERY | {"artifact": item, "idempotency_key": "bad"},
+            )
+            assert result.isError
+        wrong = artifact | {"sha256": "0" * 64}
+        assert (
+            await client.call_tool(
+                "catalog.import",
+                QUERY | {"artifact": wrong, "idempotency_key": "bad"},
+            )
+        ).isError
+    assert not list(target.rglob("*.parquet"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    ["download", "omission", "inside", "between", "conflict", "changed_lot", "missing"],
+)
+async def test_gap_repair(
+    tmp_path: Path,
+    reference: Catalog,
+    share_definition: dict,
+    mode: str,
+) -> None:
+    """
+    Fill only missing bars with price, lot and receipt evidence from the source.
+    """
+    if mode == "changed_lot":
+        share_definition = share_definition | {"lot": 100}
+    provider, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 100)
+    market = Mock(spec=TBankHistoryClient)
+    market.moex_shares = AsyncMock(return_value=(provider, shares))
+    snapshot = Mock()
+    source = [_bar(0), _bar(1), _bar(2)]
+    if mode == "conflict":
+        source[0] = _bar(0, "201.31")
+
+    if mode == "omission":
+        source.pop(1)
+    snapshot.replay.return_value = source
+    snapshot.to_archive.return_value = (hashlib.sha256(b"native").hexdigest(), b"native")
+    market.history = AsyncMock(return_value=snapshot)
+    target = tmp_path / "stage"
+    server = _server(target, reference, market)
+    catalog = ParquetDataCatalog(str(target))
+    if mode == "between":
+        catalog.write_bars([_bar(0)])
+        catalog.write_bars([_bar(2)])
+    elif mode == "omission":
+        catalog.write_bars([_bar(0), _bar(1), _bar(2)])
+    elif mode != "download":
+        catalog.write_bars([_bar(0), _bar(2)] if mode != "missing" else [_bar(0)])
+    before = catalog.query_bars([SERIES])
+    args = QUERY | {
+        "left_ns": str(START),
+        "right_ns": str(START + 2 * STEP),
+        "idempotency_key": "repair",
+    }
+    tool = "market.gap_repair"
+
+    if mode == "download":
+        tool = "catalog.import"
+        args = QUERY | {
+            "artifact": {"first_close_ns": str(START), "last_close_ns": str(START + 2 * STEP)},
+            "idempotency_key": "import",
+        }
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool(tool, args)
+        if mode in {"conflict", "changed_lot", "missing", "omission"}:
+            assert result.isError
+            assert catalog.query_bars([SERIES]) == before
+            return
+        assert result.structuredContent is not None
+        assert result.structuredContent["inserted"] == (3 if mode == "download" else 1)
+        assert (await client.call_tool(tool, args)).structuredContent == result.structuredContent
+        market.history.assert_awaited_once()
+        snapshot.replay.assert_called_once_with(assumed_delay_ns=DELAY)
+    assert catalog.query_bars([SERIES]) == source

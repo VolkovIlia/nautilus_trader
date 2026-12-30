@@ -44,6 +44,9 @@ from nautilus_mcp.accounts import register_accounts
 from nautilus_mcp.accrual import register_accrual
 from nautilus_mcp.archives import register_archives
 from nautilus_mcp.broker_reports import register_reports
+from nautilus_mcp.catalog_write import MINUTE
+from nautilus_mcp.catalog_write import principal as catalog_principal
+from nautilus_mcp.catalog_write import register_publications
 from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.discovery import register_discovery
 from nautilus_mcp.history import register_history
@@ -261,6 +264,8 @@ class ServerSources(SandboxReads):
     stream_token_file: Path | None = None
     broker_reports: Path | None = None
     production_accounts: Path | None = None
+    catalog_write: bool = False
+    repair_delay_ns: int | None = None
 
 
 def _register_sandbox(
@@ -299,6 +304,36 @@ def _register_sandbox(
             if stream is not None:
                 enabled.extend(MATRIX["mcp"]["streams"])
         return enabled
+
+    return visible
+
+
+def _register_publications(
+    server: FastMCP,
+    catalog: Catalog,
+    parquet: Path | None,
+    sources: SandboxReads,
+) -> Callable[[], list[str]]:
+    if not isinstance(sources, ServerSources):
+        return list
+    delay = sources.repair_delay_ns
+    if delay is not None and (
+        not sources.catalog_write or sources.market is None or not 0 <= delay < MINUTE
+    ):
+        raise ValueError("Expected sandbox history, catalog writes and a sub-minute replay delay")
+
+    if not sources.catalog_write:
+        return list
+
+    if parquet is None:
+        raise ValueError("Catalog writes require a Parquet directory")
+    register_publications(server, parquet, catalog, sources.market, delay)
+    operations = MATRIX["mcp"]["imports"].copy()
+    if delay is not None:
+        operations.extend(MATRIX["mcp"]["repair"])
+
+    def visible() -> list[str]:
+        return operations if catalog_principal(remote=server.settings.auth is not None) else []
 
     return visible
 
@@ -414,6 +449,7 @@ def register(
         )
         available.extend(MATRIX["mcp"]["parquet"])
 
+    publications = _register_publications(server, catalog, parquet, sandbox)
     production = _register_production(server, sandbox)
     visible = _register_sources(server, catalog, sandbox, production)
     reports = (
@@ -467,6 +503,7 @@ def register(
             for action in actions
         }
 
+        writes = publications()
         reads = available + visible()
         if reports and reports():
             reads.extend(MATRIX["mcp"]["broker_reports"])
@@ -479,7 +516,8 @@ def register(
             "read": reads,
             "research": experiments,
             "paper": control,
-            "missing": sorted(targets.difference(reads, experiments, control)),
+            "catalog_write": writes,
+            "missing": sorted(targets.difference(reads, experiments, control, writes)),
         }
 
     register_discovery(server, capabilities)
@@ -593,6 +631,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("catalog", type=Path)
     parser.add_argument("--parquet", type=Path)
+    parser.add_argument("--catalog-write", action="store_true")
+    parser.add_argument("--repair-delay-ns", type=int)
     parser.add_argument("--jobs", type=Path)
     parser.add_argument("--paper-control", type=Path)
     parser.add_argument("--archives", type=Path)
@@ -619,6 +659,8 @@ def main() -> None:
             stream_token_file=args.sandbox_data_token_file,
             broker_reports=args.broker_reports,
             production_accounts=args.production_accounts,
+            catalog_write=args.catalog_write,
+            repair_delay_ns=args.repair_delay_ns,
         ),
     )
     server.run(transport="stdio")
