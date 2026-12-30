@@ -29,6 +29,9 @@ from typing import Literal
 from pydantic import BaseModel
 from pydantic import Field
 
+from nautilus_mcp.amendments import Amendment
+from nautilus_mcp.amendments import Terms
+from nautilus_mcp.amendments import terms
 from nautilus_trader.common import DataActor
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TradingState
@@ -86,7 +89,12 @@ class CancelOrders:
         return len(selected) == 1 if self.mode == "cancel" else len(selected) > 1
 
 
-Action = Literal["cancel_owned", "stop_strategy", "pause", "resume"] | ClosePosition | CancelOrders
+Action = (
+    Literal["cancel_owned", "stop_strategy", "pause", "resume"]
+    | ClosePosition
+    | CancelOrders
+    | Amendment
+)
 
 
 Outcome = Literal[
@@ -103,6 +111,7 @@ Outcome = Literal[
     "changed",
     "no_quote",
     "close_requested",
+    "modify_requested",
 ]
 
 
@@ -128,6 +137,7 @@ class RestingOrder(BaseModel):
     trigger_price: str | None
     remaining_units: str
     updated_ns: str
+    amendment: Terms | None = None
 
 
 class Observation(BaseModel):
@@ -150,6 +160,16 @@ class Observation(BaseModel):
     positions_closed: int
     processed_ns: str | None
     outcome: Outcome | None
+
+
+def amendment_terms(sample: Observation, action: Amendment) -> Terms | None:
+    """
+    Resolve only standalone orders included in the observed strategy sample.
+    """
+    return next(
+        (row.amendment for row in sample.cancelable if row.version == action.order_version),
+        None,
+    )
 
 
 class Mailbox:
@@ -251,7 +271,9 @@ class PaperActor(DataActor):
         current = {}
         rows = []
         sid = self.target.strategy_id
+
         if 0 < count <= MAX_CANCEL:
+            instrument = self.cache.instrument(self.instrument)
             for order in self.cache.orders_open(strategy_id=sid, instrument_id=self.instrument):
                 if (
                     order.strategy_id != sid
@@ -269,8 +291,11 @@ class PaperActor(DataActor):
                 ):
                     continue
 
+                limits = terms(instrument, order)
+
                 identity = (
                     order.client_order_id,
+                    limits,
                     order.init_id,
                     order.venue_order_id,
                     order.event_count,
@@ -285,6 +310,7 @@ class PaperActor(DataActor):
                 trigger = getattr(order, "trigger_price", None)
                 rows.append(
                     RestingOrder(
+                        amendment=limits,
                         version=version,
                         side=str(order.side),
                         order_type=str(order.order_type),
@@ -363,7 +389,9 @@ class PaperActor(DataActor):
             sample.orders_open or sample.orders_emulated or sample.orders_inflight,
         )
 
-        if self._restricted() and (action == "resume" or isinstance(action, ClosePosition)):
+        if self._restricted() and (
+            action == "resume" or isinstance(action, (ClosePosition, Amendment))
+        ):
             return "restricted"
 
         if self.target.is_exiting():
@@ -390,15 +418,34 @@ class PaperActor(DataActor):
             )
         )
 
+    def _cancel_owned(self, *, working: bool) -> Outcome:
+        if not working:
+            return "no_orders"
+        self._orders.clear()
+        self.target.cancel_all_orders(self.instrument, strategy_only=True)
+        return "cancel_requested"
+
+    def _modify(self, action: Amendment, sample: Observation) -> Outcome:
+        current = amendment_terms(sample, action)
+        if current is None:
+            return "changed"
+        quantity, price = action.project(current)
+        identity = next(
+            key for key, version in self._orders.items() if version == action.order_version
+        )
+        del self._orders[identity]
+        self.target.modify_order(identity[0], quantity=quantity, price=price)
+        return "modify_requested"
+
     def _running(self, action: Action, sample: Observation, *, working: bool) -> Outcome:
+        if isinstance(action, Amendment):
+            return self._modify(action, sample)
+
         if isinstance(action, CancelOrders):
             return self._cancel(action, sample)
 
         if action == "cancel_owned":
-            if working:
-                self._orders.clear()
-                self.target.cancel_all_orders(self.instrument, strategy_only=True)
-            return "cancel_requested" if working else "no_orders"
+            return self._cancel_owned(working=working)
 
         if working:
             return "busy"
@@ -406,9 +453,8 @@ class PaperActor(DataActor):
         if isinstance(action, ClosePosition):
             return self._close(action)
 
-        if action not in {"pause", "stop_strategy"} or sample.positions_open:
-            return "busy"
-        return self._stop(action)
+        can_stop = action in {"pause", "stop_strategy"} and not sample.positions_open
+        return self._stop(action) if can_stop else "busy"
 
     def _stop(self, action: Action) -> Outcome:
         self.target.stop()

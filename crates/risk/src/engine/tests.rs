@@ -40,6 +40,8 @@ fn engine() -> RiskEngine {
 #[case::odd_leaves("MOEX", 10, None, true, false)]
 #[case::odd_leaves_resize("MOEX", 10, Some(60), true, false)]
 #[case::valid_leaves("MOEX", 20, Some(60), true, true)]
+#[case::no_leaves("MOEX", 20, Some(20), true, false)]
+#[case::below_filled("MOEX", 30, Some(20), true, false)]
 #[case::other_venue("NASDAQ", 10, Some(60), true, true)]
 #[case::stale_price("MOEX", 20, Some(60), false, false)]
 #[case::other_venue_retained("NASDAQ", 20, Some(60), false, true)]

@@ -2938,14 +2938,12 @@ impl RiskEngine {
             false,
         )
         .or_else(|| {
-            instrument.required_order_lot()?;
-            let quantity = command.quantity.unwrap_or(order.quantity());
-            let remaining = quantity
-                .saturating_sub(order.filled_qty())
-                .saturating_sub(order.non_reopened_voided_qty());
-            instrument
-                .order_lot_rejection(quantity, order.is_quote_quantity())
-                .or_else(|| instrument.order_lot_rejection(remaining, false))
+            instrument.amendment_lot_rejection(
+                command.quantity.unwrap_or(order.quantity()),
+                order.is_quote_quantity(),
+                order.filled_qty(),
+                order.non_reopened_voided_qty(),
+            )
         });
 
         if let Some(reason) = reason {

@@ -301,6 +301,7 @@ paper = [
   "strategy.stop",
   "strategy.pause",
   "positions.close",
+  "orders.modify",
   "orders.cancel",
   "orders.batch_cancel",
   "orders.cancel_all",

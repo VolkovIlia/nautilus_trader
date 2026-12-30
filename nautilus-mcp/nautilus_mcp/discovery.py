@@ -159,6 +159,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "strategy.start": "Start only the prepared paper strategy once when authorized.",
         "risk.halt": "Halt new orders. This deployment cannot resume after a halt.",
         "reports.strategy": "Match processed_ns to accepted_ns. Check cache age and counts.",
+        "orders.modify": "Use the observed version and amendment terms. Verify the result.",
         "orders.cancel": "Use a current order version from reports.strategy.",
         "orders.batch_cancel": "Select distinct resting paper orders. Verify each outcome.",
         "orders.cancel_all": "Supply all current paper order versions. Recheck after dispatch.",

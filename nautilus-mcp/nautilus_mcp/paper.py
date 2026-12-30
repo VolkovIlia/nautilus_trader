@@ -39,6 +39,7 @@ from pydantic import Field
 from pydantic import StrictBool
 
 from nautilus_mcp import registry
+from nautilus_mcp.amendments import Amendment
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import Signal
 from nautilus_mcp.jobs import research_principal
@@ -49,6 +50,7 @@ from nautilus_mcp.paper_actor import ClosePosition
 from nautilus_mcp.paper_actor import Mailbox
 from nautilus_mcp.paper_actor import Observation
 from nautilus_mcp.paper_actor import PaperActor
+from nautilus_mcp.paper_actor import amendment_terms
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import InstrumentId
@@ -62,6 +64,7 @@ Command = Literal[
     "stop",
     "stop_strategy",
     "cancel_owned",
+    "modify",
     "cancel",
     "batch_cancel",
     "cancel_all",
@@ -182,11 +185,6 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
     if report.stale or report.pending_ns:
         raise ValueError("Paper strategy unavailable or busy")
 
-    if action in {"cancel", "batch_cancel", "cancel_all"} and (
-        not version or not CancelOrders(action, tuple(version.split(","))).matches(sample)
-    ):
-        raise ValueError("Paper orders changed or unavailable")
-
     if action == "resume" and sample.pause_id != version:
         raise ValueError("Paper pause changed")
 
@@ -196,10 +194,26 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
     elif sample.state != "RUNNING" or action == "resume":
         raise ValueError("Invalid paper strategy state")
 
-    if action in {"close", "resume"} and (
+    if action in {"close", "resume", "modify"} and (
         report.node.requested != "start" or report.node.trading_state != "ACTIVE"
     ):
         raise ValueError("Paper trading restricted")
+
+    _check_target(sample, action, version)
+
+
+def _check_target(sample: Observation, action: Command, version: str | None) -> None:
+    if action in {"cancel", "batch_cancel", "cancel_all"} and (
+        not version or not CancelOrders(action, tuple(version.split(","))).matches(sample)
+    ):
+        raise ValueError("Paper orders changed or unavailable")
+
+    if action == "modify":
+        amendment = Amendment.model_validate_json(version or "")
+        current = amendment_terms(sample, amendment)
+        if current is None:
+            raise ValueError("Paper order changed or unavailable")
+        amendment.project(current)
 
     if action == "close" and (sample.position is None or sample.position.version != version):
         raise ValueError("Paper position changed")
@@ -341,6 +355,8 @@ def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
     name, _, version = payload.partition(":")
     if name == "close":
         mailbox.commands.put((ClosePosition(version), accepted))
+    elif name == "modify":
+        mailbox.commands.put((Amendment.model_validate_json(version), accepted))
     elif name in {"cancel", "batch_cancel", "cancel_all"}:
         mailbox.commands.put((CancelOrders(name, tuple(version.split(","))), accepted))
     elif name in {"cancel_owned", "stop_strategy", "pause", "resume"}:
@@ -610,13 +626,24 @@ def register_paper(
     _register_start(server, path, principal, queue)
     _register_observations(server, path, principal)
     _register_commands(server, command)
-    _register_cancellations(server, command)
+    _register_order_commands(server, command)
 
 
-def _register_cancellations(
+def _register_order_commands(
     server: FastMCP,
     command: Callable[[str, str, Command, str], Receipt],
 ) -> None:
+    @server.tool(name="orders.modify", annotations=WRITE)
+    def modify(deployment_id: Deployment, idempotency_key: Key, amendment: Amendment) -> Receipt:
+        """
+        Reduce size or make a paper limit less aggressive using reports.strategy.
+
+        Use decimal strings. The total includes prior fills. Verify the resulting order
+        separately.
+
+        """
+        return command(deployment_id, idempotency_key, "modify", amendment.model_dump_json())
+
     @server.tool(name="orders.cancel", annotations=WRITE)
     def cancel(
         deployment_id: Deployment,

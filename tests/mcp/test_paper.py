@@ -524,6 +524,28 @@ async def test_halt_prevents_resume_of_paused_strategy(tmp_path: Path) -> None:
             await worker
 
 
+def _paper_server(tmp_path: Path, instrument_id: InstrumentId) -> tuple[FastMCP, str, Path]:
+    path = tmp_path / "paper.sqlite"
+    deployment = "a" * 32
+    server = FastMCP("paper")
+    register_paper(server, path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE control(sample TEXT,action TEXT,accepted INTEGER,sent INTEGER)")
+        db.execute("INSERT INTO control DEFAULT VALUES")
+        db.execute(
+            "CREATE TABLE requests(principal TEXT,key TEXT,action TEXT,accepted INTEGER,PRIMARY KEY(principal,key))",
+        )
+        db.execute(
+            "CREATE TABLE deployment(id TEXT, strategy TEXT, instrument TEXT, phase TEXT, requested TEXT, risk TEXT, observed INTEGER)",
+        )
+        db.execute(
+            "INSERT INTO deployment VALUES(?,?,?,'running','start','ACTIVE',?)",
+            (deployment, "Passive", str(instrument_id), time.time_ns()),
+        )
+
+    return server, deployment, path
+
+
 async def _request_cancel(server: FastMCP, deployment: str, mode: str, count: int) -> None:
     async with create_connected_server_and_client_session(server) as client:
         response = await client.call_tool("reports.strategy", {})
@@ -585,23 +607,7 @@ def test_versioned_paper_cancel(
     base = 1_700_000_000_000_000_000
     _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), base)
     actor = PaperActor()
-    path = tmp_path / "paper.sqlite"
-    deployment = "a" * 32
-    server = FastMCP("paper")
-    register_paper(server, path)
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("CREATE TABLE control(sample TEXT,action TEXT,accepted INTEGER,sent INTEGER)")
-        db.execute("INSERT INTO control DEFAULT VALUES")
-        db.execute(
-            "CREATE TABLE requests(principal TEXT,key TEXT,action TEXT,accepted INTEGER,PRIMARY KEY(principal,key))",
-        )
-        db.execute(
-            "CREATE TABLE deployment(id TEXT, strategy TEXT, instrument TEXT, phase TEXT, requested TEXT, risk TEXT, observed INTEGER)",
-        )
-        db.execute(
-            "INSERT INTO deployment VALUES(?,?,?,'running','start','ACTIVE',?)",
-            (deployment, "Passive", str(instrument.id), time.time_ns()),
-        )
+    server, deployment, path = _paper_server(tmp_path, instrument.id)
 
     class Passive(Strategy):
         def on_start(self) -> None:
@@ -653,5 +659,143 @@ def test_versioned_paper_cancel(
         )
         assert all(order.is_canceled for order in closed)
         assert other.cache.orders_open_count(strategy_id=other.strategy_id) == 3
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_amendment_retains_positive_lot_after_fills(side: str) -> None:
+    """
+    Reject a zero or odd remainder and a worse price for either side.
+    """
+    from nautilus_mcp.amendments import Amendment
+    from nautilus_mcp.amendments import Terms
+
+    terms = Terms.model_validate(
+        {
+            "side": side,
+            "limit_price": "245.00",
+            "total_units": "40",
+            "remaining_units": "20",
+            "lot": "10",
+            "tick": "0.05",
+            "price_precision": 2,
+            "size_precision": 0,
+        },
+    )
+    version = "a" * 32
+
+    for units in ["10", "20", "25", "40", "50"]:
+        with pytest.raises(ValueError, match=r"whole-lot|No paper"):
+            Amendment(order_version=version, total_units=units).project(terms)
+    better, worse = ("244.95", "245.05") if side == "buy" else ("245.05", "244.95")
+    for price in ["0", "245.001", worse]:
+        with pytest.raises(ValueError, match=r"price|aggressive"):
+            Amendment(order_version=version, limit_price=price).project(terms)
+    size, limit = Amendment(order_version=version, total_units="30", limit_price=better).project(
+        terms,
+    )
+    assert size == Quantity.from_str("30")
+    assert limit == Price.from_str(better)
+
+
+@pytest.mark.parametrize("mode", ["modify", "halt", "stale"])
+def test_modify_through_native_strategy(share_definition: dict, tmp_path: Path, mode: str) -> None:
+    """
+    Recheck risk restrictions and revisions after admission and before dispatch.
+    """
+    from nautilus_mcp.paper import _observe
+
+    base = 1_700_000_000_000_000_000
+    _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), base)
+    actor = PaperActor()
+    server, deployment, path = _paper_server(tmp_path, instrument.id)
+    versions = []
+
+    async def request() -> None:
+        async with create_connected_server_and_client_session(server) as client:
+            response = await client.call_tool("reports.strategy", {})
+            assert response.structuredContent is not None
+            (row,) = response.structuredContent["sample"]["cancelable"]
+            assert row["amendment"]["total_units"] == "30"
+            versions.append(row["version"])
+
+            amendment = {
+                "order_version": row["version"],
+                "total_units": "20",
+                "limit_price": "245.00",
+            }
+
+            args = {
+                "deployment_id": deployment,
+                "idempotency_key": "modify",
+                "amendment": amendment,
+            }
+
+            for invalid in [
+                {"order_version": "0" * 32},
+                {"total_units": "15"},
+                {"limit_price": "247.00"},
+            ]:
+                assert (
+                    await client.call_tool(
+                        "orders.modify",
+                        args | {"amendment": amendment | invalid},
+                    )
+                ).isError
+            receipt = await client.call_tool("orders.modify", args)
+            assert not receipt.isError, receipt
+            assert (
+                await client.call_tool("orders.modify", args)
+            ).structuredContent == receipt.structuredContent
+            conflict = amendment | {"total_units": "10"}
+            assert (await client.call_tool("orders.modify", args | {"amendment": conflict})).isError
+
+    class Passive(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(instrument.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == base:
+                self.submit_order(
+                    self.order_factory.limit(
+                        instrument.id,
+                        OrderSide.BUY,
+                        Quantity.from_str("30"),
+                        Price.from_str("246.00"),
+                    ),
+                )
+            elif quote.ts_init == base + 1_000_000_000:
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                asyncio.run(request())
+
+                if mode == "stale":
+                    (order,) = self.cache.orders_open(strategy_id=self.strategy_id)
+                    self.modify_order(order.client_order_id, price=Price.from_str("244.00"))
+                _observe(
+                    path,
+                    deployment,
+                    "running",
+                    "HALTED" if mode == "halt" else "ACTIVE",
+                    actor.mailbox,
+                )
+
+    owner = Passive()
+    actor.target = owner
+    actor.instrument = instrument.id
+    engine = _simulation(base, instrument, actor, owner)
+    try:
+        engine.run()
+        sample = actor.mailbox.latest()
+        assert sample is not None
+        assert (
+            sample.outcome
+            == {"modify": "modify_requested", "halt": "restricted", "stale": "changed"}[mode]
+        )
+        (row,) = sample.cancelable
+        assert (row.version == versions[0]) == (mode == "halt")
+        (order,) = owner.cache.orders_open(strategy_id=owner.strategy_id)
+        assert str(order.price) == {"modify": "245.00", "halt": "246.00", "stale": "244.00"}[mode]
+        assert str(order.quantity) == ("20" if mode == "modify" else "30")
     finally:
         engine.dispose()

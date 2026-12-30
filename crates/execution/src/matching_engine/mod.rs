@@ -7251,14 +7251,12 @@ impl OrderMatchingEngine {
         // count because the passive order in the core may still be unfilled.
         let filled_qty = self.engine_filled_qty(order);
 
-        if let Some(reason) = self
-            .instrument
-            .order_lot_rejection(quantity, order.is_quote_quantity())
-            .or_else(|| {
-                self.instrument
-                    .order_lot_rejection(quantity.saturating_sub(filled_qty), false)
-            })
-        {
+        if let Some(reason) = self.instrument.amendment_lot_rejection(
+            quantity,
+            order.is_quote_quantity(),
+            filled_qty,
+            order.non_reopened_voided_qty(),
+        ) {
             self.generate_order_modify_rejected(
                 order.trader_id(),
                 order.strategy_id(),

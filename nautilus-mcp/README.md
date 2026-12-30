@@ -410,6 +410,20 @@ the request as a whole. Batch execution can still have partial outcomes.
 Check the sample after dispatch and reconcile fills separately. During a
 risk halt cancellations remain available.
 
+Use `orders.modify` only when the selected row has `amendment` terms.
+Supply the deployment ID, an idempotency key and an `amendment` object
+with `order_version` and at least one of `total_units` or `limit_price`.
+Both amounts are decimal strings. The total includes prior fills.
+The remaining quantity must be positive and divisible by the listing lot.
+To remove all remaining units, cancel the order.
+
+Paper amendments support standalone RUB equity limits on MOEX. They may
+reduce size, lower a buy limit or raise a sell limit. The worker excludes
+reduce-only exits and rechecks the order revision and listing grid before
+calling the native strategy. A risk halt blocks amendments. Verify the
+resulting version, price and size after `modify_requested`. The production
+spot adapter has separate restrictions on partially filled orders.
+
 To pause a flat strategy with no unfinished orders, call `strategy.pause`
 with `paused=true`. The node remains up. To resume, use a fresh key,
 `paused=false` and the current `sample.pause_id` from `reports.strategy`.

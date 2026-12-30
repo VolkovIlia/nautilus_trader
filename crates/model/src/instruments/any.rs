@@ -152,6 +152,31 @@ impl InstrumentAny {
         None
     }
 
+    /// Checks a replacement against both the current lot and the quantity
+    /// still eligible for execution. A zero remainder requires cancellation.
+    #[must_use]
+    pub fn amendment_lot_rejection(
+        &self,
+        quantity: Quantity,
+        is_quote_quantity: bool,
+        filled: Quantity,
+        non_reopened_voided: Quantity,
+    ) -> Option<OrderDeniedReason> {
+        let lot_size = self.required_order_lot()?;
+        let remaining = quantity
+            .saturating_sub(filled)
+            .saturating_sub(non_reopened_voided);
+
+        if remaining.is_zero() {
+            return Some(OrderDeniedReason::QuantityBelowMinimum {
+                effective_quantity: remaining,
+                min_quantity: lot_size,
+            });
+        }
+        self.order_lot_rejection(quantity, is_quote_quantity)
+            .or_else(|| self.order_lot_rejection(remaining, false))
+    }
+
     /// Returns the asset reserved and delivered in a multi-currency cash account.
     /// Commodity delivery units are local to the venue and do not define an FX rate.
     ///

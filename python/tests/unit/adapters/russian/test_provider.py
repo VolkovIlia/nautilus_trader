@@ -18032,3 +18032,87 @@ def test_indexed_bond_position_reprices_without_principal_income() -> None:
         assert json.loads(result.summary["mixed_run_reports_json"])["accounts"][0] == report
     finally:
         node.dispose()
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+@pytest.mark.parametrize("total", [10, 20, 30])
+def test_native_moex_amend_after_fill(bypass: bool, total: int) -> None:
+    """
+    Reject a replacement with no tradable remainder without canceling the order.
+    """
+    from nautilus_trader.risk import RiskEngineConfig
+
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    denied = []
+    rejected = []
+
+    class Partial(Strategy):
+        def on_start(self) -> None:
+            self.clock.set_time_alert_ns("buy", 103)
+            self.clock.set_time_alert_ns("amend", 105)
+
+        def on_time_event(self, event) -> None:
+            if event.name == "buy":
+                self.order = self.order_factory.limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(40),
+                    Price.from_str("10.00"),
+                )
+                self.submit_order(self.order)
+            else:
+                self.modify_order(self.order.client_order_id, quantity=Quantity.from_int(total))
+
+        def on_order_modify_denied(self, event) -> None:
+            denied.append(str(event.reason))
+
+        def on_order_modify_rejected(self, event) -> None:
+            rejected.append(str(event.reason))
+
+    strategy = Partial(StrategyConfig(strategy_id=StrategyId("LOTS-001")))
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            risk_engine=RiskEngineConfig(bypass=bypass),
+        ),
+    )
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            liquidity_consumption=True,
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(20)
+        engine.add_data(
+            [
+                QuoteTick(
+                    equity.id,
+                    Price.from_str("9.95"),
+                    Price.from_str(ask),
+                    size,
+                    size,
+                    ts,
+                    ts,
+                )
+                for ts, ask in [(104, "10.00"), (106, "10.05")]
+            ],
+        )
+        engine.run(start=100, end=110)
+        order = engine.cache.order(strategy.order.client_order_id)
+        assert order.filled_qty == Quantity.from_int(20)
+        assert order.is_open
+        assert order.quantity == Quantity.from_int(30 if total == 30 else 40)
+        assert order.leaves_qty == Quantity.from_int(10 if total == 30 else 20)
+        errors = [] if total == 30 else ["QUANTITY_BELOW_MINIMUM: effective=0, min=10"]
+        assert denied == ([] if bypass else errors)
+        assert rejected == (errors if bypass else [])
+    finally:
+        engine.dispose()
