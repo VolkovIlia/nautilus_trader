@@ -104,7 +104,20 @@ impl ProductionCashHistoryAudit {
                 .filter(|row| prior(row.at))
                 .collect::<Vec<_>>(),
         ))?;
-        Ok(evidence_digest(&bytes))
+        let principal = self
+            .bond_principal
+            .iter()
+            .filter(|row| prior(row.at))
+            .collect::<Vec<_>>();
+        // Preserve the digest of historical archives without principal returns.
+        if principal.is_empty() {
+            return Ok(evidence_digest(&bytes));
+        }
+        Ok(evidence_digest(&serde_json::to_vec(&(
+            2,
+            evidence_digest(&bytes),
+            principal,
+        ))?))
     }
 
     /// Prepare a private profile from paired midnight audits and return its digest and archive.

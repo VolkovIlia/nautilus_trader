@@ -9502,6 +9502,7 @@ pub(crate) mod tests {
                 executions: vec![],
                 orders: HashMap::new(),
                 contract_postings: Some(std::collections::BTreeMap::new()),
+                bond_principal: vec![],
                 bond_coupons: vec![],
                 dividends: vec![],
                 transfers: Some(vec![CashTransferPosting {

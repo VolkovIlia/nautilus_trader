@@ -6562,6 +6562,37 @@ reconstruct historical face values. Use `audit_production_cash_day_with_reports`
 Ordinary cash history and journal recovery still reject indexed trades
 without report evidence.
 
+For amortizing RUB issues, use a provider discovered with `moex_board_bonds`.
+Reported execution replay checks each clean amount against its percentage
+quote and the historical face from the verified ISS repayment schedule.
+A trade on a repayment date has ambiguous title and stops replay.
+
+Read principal credits through the reported cash audit.
+
+```python
+audit, coverage = await history_client.audit_production_broker_reports(
+    provider, broker_account, tasks, max_age_ns=90_000_000_000, max_pages=10
+)
+for credit in audit.bond_principal:
+    print(credit.instrument_id, credit.units, credit.amount_nanos)
+    print(credit.nominal_before, credit.nominal_after)
+```
+
+Rust exposes `ProductionCashHistoryAudit.bond_principal`. The corresponding
+Python type is `TBankBondPrincipalPosting`. A reported account event stores
+the credits under `tbank.bond_principal.v1`. Amounts are RUB nanounits and
+nominals are decimal strings in RUB per bond. The broker payment must match
+the change in nominal times the independently reconstructed quantity.
+Partial repayment preserves the quantity and releases proportional clean
+basis. Final repayment closes the position without adding a sell execution.
+
+This path requires an executed cash credit, matching Moscow payment date,
+complete trade reports and verified terms. Fixed-face redemption requires
+the original unchanged RUB nominal and contractual maturity. Final portfolio
+valuation requires zero attached accrued basis. Late payments, unsupported
+matured listings and principal credits in a live order journal stop recovery.
+This audit cannot grant permission to trade.
+
 With the production node stopped, use the account and original header
 instrument to read the last confirmed postings without a token.
 

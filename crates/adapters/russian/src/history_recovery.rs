@@ -3,6 +3,7 @@
 mod cash_audit;
 mod clearing;
 mod opening;
+mod principal;
 mod settlement;
 
 use std::{
@@ -34,6 +35,7 @@ use nautilus_model::{
 };
 pub(crate) use opening::OpeningOrderEvidence;
 use opening::OpeningTerms;
+pub use principal::{BOND_PRINCIPAL_INFO, BondPrincipalPosting};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -408,6 +410,8 @@ pub struct ReconciledSpotHistory {
     pub orders: HashMap<String, HistoricalSpotOrder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) bond_coupons: Vec<BondCouponPosting>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) bond_principal: Vec<BondPrincipalPosting>,
     // A contract ledger is distinct from a spot ledger even before the first clearing.
     // The operation ID keys preserve corrections which leave net cash unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,6 +470,7 @@ impl ReconciledSpotHistory {
                 && self.positions == prior.positions
                 && self.same_executions(&prior)
                 && prior.bond_coupons.is_empty()
+                && prior.bond_principal.is_empty()
                 && prior.contract_postings.is_none(),
             "reported history does not reproduce the legacy spot opening"
         );
@@ -496,7 +501,11 @@ impl ReconciledSpotHistory {
     }
 
     pub(crate) fn attach_cash_postings(&self, event: &mut AccountState) -> anyhow::Result<()> {
-        if self.bond_coupons.is_empty() && self.dividends.is_empty() && self.transfers.is_none() {
+        if self.bond_coupons.is_empty()
+            && self.bond_principal.is_empty()
+            && self.dividends.is_empty()
+            && self.transfers.is_none()
+        {
             return Ok(());
         }
         anyhow::ensure!(
@@ -517,6 +526,28 @@ impl ReconciledSpotHistory {
             })?;
             let value = ReportedCashTransfers::encode(event, net)?;
             info.insert(ReportedCashTransfers::KEY.to_owned(), value.into());
+        }
+
+        if !self.bond_principal.is_empty() {
+            let payments = self
+                .bond_principal
+                .iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "operation_id":row.operation_id,
+                        "instrument_id":row.instrument_id,
+                        "ts_event":row.at,
+                        "units":row.units,
+                        "amount_nanos":row.amount_nanos.to_string(),
+                        "nominal_before":row.nominal_before.to_string(),
+                        "nominal_after":row.nominal_after.to_string(),
+                    })
+                })
+                .collect();
+            info.insert(
+                BOND_PRINCIPAL_INFO.to_owned(),
+                Value::Array(payments).into(),
+            );
         }
 
         if !self.bond_coupons.is_empty() {
@@ -608,6 +639,7 @@ impl ReconciledSpotHistory {
                 && self.positions == next.positions
                 && self.same_executions(next)
                 && self.contract_postings == next.contract_postings
+                && self.bond_principal == next.bond_principal
                 && self.bond_coupons == next.bond_coupons
                 && self.dividends == next.dividends
                 && self.transfers == next.transfers,
@@ -649,6 +681,7 @@ impl ReconciledSpotHistory {
                 && self.transfers == next.transfers
                 && facts.iter().all(|fact| account == fact.account_id)
                 && self.dividends == next.dividends
+                && self.bond_principal == next.bond_principal
                 && self.bond_coupons == next.bond_coupons
                 && !instruments.is_empty()
                 && instruments
@@ -670,6 +703,7 @@ impl ReconciledSpotHistory {
             self.account == next.account
                 && self.opened_at == next.opened_at
                 && self.as_of <= next.as_of
+                && self.bond_principal == next.bond_principal
                 && self.contract_postings.is_none()
                 && next.contract_postings.is_none(),
             "sandbox opening history scope changed"
@@ -2329,6 +2363,7 @@ fn spot_ledger(
     );
     let mut executions = Vec::new();
     let mut bond_coupons = Vec::new();
+    let mut bond_principal = Vec::new();
     let mut dividends = Vec::new();
     let mut transfers = Vec::new();
     let mut cash_nanos = 0_i128;
@@ -2406,6 +2441,17 @@ fn spot_ledger(
                     at,
                     amount_nanos: payment,
                 });
+                continue;
+            }
+            "OPERATION_TYPE_BOND_REPAYMENT" | "OPERATION_TYPE_BOND_REPAYMENT_FULL" => {
+                let ReplayScope::Reported(quotes) = scope else {
+                    anyhow::bail!("principal repayment requires reported bond history");
+                };
+                let issue = crate::accounts::income_instrument(&raw, &instruments)?
+                    .context("principal repayment requires a verified bond")?;
+                bond_principal.push(BondPrincipalPosting::from_operation(
+                    operation, issue, at, payment, quotes,
+                )?);
                 continue;
             }
             "OPERATION_TYPE_COUPON" if production => {
@@ -2664,6 +2710,7 @@ fn spot_ledger(
         let id = row["id"].as_str().context("missing margin operation ID")?;
         postings.insert(id.to_owned(), posting.evidence);
     }
+    principal::reconcile(&mut bond_principal, &executions, &mut positions)?;
     positions.retain(|_, units| !units.is_zero());
 
     executions.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
@@ -2681,6 +2728,7 @@ fn spot_ledger(
         executions,
         orders: HashMap::new(),
         bond_coupons,
+        bond_principal,
         contract_postings: contract_ledger.then_some(postings),
         dividends,
         transfers: production.then_some(transfers),
@@ -5057,6 +5105,7 @@ pub(crate) mod tests {
             executions: vec![],
             orders: HashMap::new(),
             contract_postings: None,
+            bond_principal: vec![],
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,
@@ -5241,6 +5290,7 @@ pub(crate) mod tests {
         let confirmed = verify_order(&execution, &instrument, raw, true, true).unwrap();
         let baseline = ReconciledSpotHistory {
             contract_postings: None,
+            bond_principal: vec![],
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,
@@ -7503,6 +7553,7 @@ pub(crate) mod tests {
             trades: history.executions[0].trades.len(),
             bond_coupon_postings: history.bond_coupons.len(),
             bond_coupons: history.bond_coupons,
+            bond_principal: history.bond_principal,
             dividends: history.dividends,
             transfers: history.transfers.unwrap(),
         };
@@ -7863,6 +7914,7 @@ pub(crate) mod tests {
             executions: vec![],
             orders: HashMap::new(),
             contract_postings: None,
+            bond_principal: vec![],
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,
@@ -8060,6 +8112,7 @@ pub(crate) mod tests {
             executions: vec![],
             orders: HashMap::new(),
             contract_postings: None,
+            bond_principal: vec![],
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,
@@ -8214,6 +8267,7 @@ pub(crate) mod tests {
             executions: vec![],
             orders: HashMap::new(),
             contract_postings: None,
+            bond_principal: vec![],
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,

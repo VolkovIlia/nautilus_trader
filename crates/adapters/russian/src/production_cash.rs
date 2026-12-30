@@ -70,6 +70,8 @@ pub struct ProductionCashHistoryAudit {
     pub bond_coupon_postings: usize,
     /// Executed coupon credits in broker operation ID order.
     pub bond_coupons: Vec<history_recovery::BondCouponPosting>,
+    /// Confirmed principal returns, separate from coupons and trade proceeds.
+    pub bond_principal: Vec<history_recovery::BondPrincipalPosting>,
     pub dividends: Vec<history_recovery::DividendPosting>,
     pub transfers: Vec<history_recovery::CashTransferPosting>,
 }
@@ -144,6 +146,7 @@ impl ProductionCashHistoryAudit {
                 && previous.executions == self.executions
                 && previous.bond_coupon_postings == self.bond_coupon_postings
                 && previous.bond_coupons == self.bond_coupons
+                && previous.bond_principal == self.bond_principal
                 && previous.dividends == self.dividends
                 && previous.transfers == self.transfers
                 && previous.account.balance == self.account.balance,
@@ -356,6 +359,7 @@ impl CashHistoryCut {
                 .sum(),
             bond_coupon_postings: history.bond_coupons.len(),
             bond_coupons: history.bond_coupons.clone(),
+            bond_principal: history.bond_principal.clone(),
             dividends: history.dividends.clone(),
             transfers: history
                 .transfers

@@ -2121,6 +2121,7 @@ pub(crate) mod tests {
         journal
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                 contract_postings: None,
+                bond_principal: vec![],
                 bond_coupons: vec![],
                 dividends: vec![],
                 transfers: Some(vec![]),

@@ -22,7 +22,10 @@ use serde_json::json;
 
 use crate::{
     accounts::AccountObservation,
-    history_recovery::{BOND_COUPON_INFO, DIVIDEND_INFO, ReconciledSpotHistory},
+    history_recovery::{
+        BOND_COUPON_INFO, BOND_PRINCIPAL_INFO, BondPrincipalPosting, DIVIDEND_INFO,
+        ReconciledSpotHistory,
+    },
     provider::{InstrumentFamily, VerifiedInstrument},
 };
 
@@ -115,9 +118,48 @@ pub(crate) fn settled_basis<'a>(
                     amount_nanos: fee.mantissa(),
                 },
             )?;
-            Ok((next, fill.trade_id, fill.ts_event))
+            Ok((next, Some(fill.trade_id), fill.ts_event))
         },
     )
+}
+
+enum ReportedLeg<'a> {
+    Fill(TradeId, Decimal, BondConsideration, ExactMoney),
+    Principal(&'a BondPrincipalPosting),
+}
+
+fn apply_principal(
+    position: &FinancialPosition,
+    posting: &BondPrincipalPosting,
+    tick: Decimal,
+) -> anyhow::Result<FinancialPosition> {
+    anyhow::ensure!(
+        position.quantity() == Decimal::from(posting.units),
+        "repayment quantity differs from settled bond position"
+    );
+    let currency = Currency::RUB();
+    let terms = |nominal| MoneyTerms {
+        currency,
+        lot_size: Decimal::ONE,
+        quantity_increment: Decimal::ONE,
+        price_increment: tick,
+        margin: MarginRates::default(),
+        quotation: QuoteConvention::CleanPercent {
+            nominal,
+            nominal_currency: currency,
+            nominal_fx: None,
+        },
+    };
+    let (position, _) = position.prepare_principal(
+        terms(posting.nominal_before),
+        terms(posting.nominal_after),
+        posting.at,
+        ExactMoney {
+            currency,
+            amount_nanos: posting.amount_nanos,
+        },
+    )?;
+    Ok(position)
 }
 
 fn replay_basis<T>(
@@ -126,7 +168,7 @@ fn replay_basis<T>(
     apply: impl Fn(
         Option<FinancialPosition>,
         T,
-    ) -> anyhow::Result<(FinancialPosition, TradeId, UnixNanos)>,
+    ) -> anyhow::Result<(FinancialPosition, Option<TradeId>, UnixNanos)>,
 ) -> anyhow::Result<BondBasis> {
     let mut history = ReportedBondHistory {
         income: posted_income,
@@ -138,7 +180,7 @@ fn replay_basis<T>(
     for trade in trades {
         let (next, id, at) = apply(position.take(), trade)?;
         anyhow::ensure!(next.quantity() >= Decimal::ZERO, "short bond inventory");
-        ids.push(id);
+        ids.extend(id);
 
         if next.quantity().is_zero() {
             history
@@ -257,6 +299,7 @@ pub(crate) fn renew_marks(
     info.retain(|key, _| {
         key == ReportedBondIncome::KEY
             || key == BOND_COUPON_INFO
+            || key == BOND_PRINCIPAL_INFO
             || key == DIVIDEND_INFO
             || key == ReportedDividendIncome::KEY
     });
@@ -583,10 +626,31 @@ impl ReconciledSpotHistory {
                     "ambiguous simultaneous bond settlements"
                 );
                 let &(at, id, ..) = confirmed.last().context("missing bond settlement")?;
-                let basis = replay_basis(
-                    confirmed,
-                    income,
-                    |position, (at, id, delta, amounts, fee)| {
+                let mut events = confirmed
+                    .into_iter()
+                    .map(|(at, id, delta, amounts, fee)| {
+                        (at, ReportedLeg::Fill(id, delta, amounts, fee))
+                    })
+                    .collect::<Vec<_>>();
+
+                for payment in self
+                    .bond_principal
+                    .iter()
+                    .filter(|p| p.instrument_id == instrument)
+                {
+                    net = net
+                        .checked_add(payment.amount_nanos)
+                        .context("principal credit overflow")?;
+
+                    if payment.nominal_after.is_zero() {
+                        quantity = Decimal::ZERO;
+                    }
+                    events.push((payment.at, ReportedLeg::Principal(payment)));
+                }
+                // Preserve the deterministic fill ordering at equal timestamps.
+                events.sort_by_key(|(at, _)| *at);
+                let basis = replay_basis(events, income, |position, (at, event)| match event {
+                    ReportedLeg::Fill(id, delta, amounts, fee) => {
                         let prior = position.unwrap_or_else(|| {
                             FinancialPosition::empty(instrument, PositionTreatment::Bond, currency)
                         });
@@ -597,9 +661,14 @@ impl ReconciledSpotHistory {
                             amounts,
                             fee,
                         )?;
-                        Ok((next, id, at))
-                    },
-                )?;
+                        Ok((next, Some(id), at))
+                    }
+                    ReportedLeg::Principal(payment) => {
+                        let prior = position.context("missing principal position")?;
+                        let next = apply_principal(&prior, payment, issue.min_price_increment)?;
+                        Ok((next, None, at))
+                    }
+                })?;
                 (at, id, basis)
             };
             let BondBasis {

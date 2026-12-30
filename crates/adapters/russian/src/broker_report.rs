@@ -707,6 +707,15 @@ impl<'a> ReportedBondQuotes<'a> {
         }
     }
 
+    pub(crate) fn repayment_board(
+        &self,
+        issue: &VerifiedInstrument,
+    ) -> anyhow::Result<&crate::moex::IssBondBoard> {
+        self.boards
+            .and_then(|boards| boards.get(&issue.manifest.class_code))
+            .context("missing verified amortization board for historical fill")
+    }
+
     fn trade(
         &self,
         issue: &VerifiedInstrument,
@@ -722,10 +731,7 @@ impl<'a> ReportedBondQuotes<'a> {
             .context("missing bond trade in broker reports")?;
 
         if issue.source["instrument"]["amortizationFlag"] == true {
-            let board = self
-                .boards
-                .and_then(|boards| boards.get(&issue.manifest.class_code))
-                .context("missing verified amortization board for historical fill")?;
+            let board = self.repayment_board(issue)?;
             let face =
                 board.historical_principal(issue.manifest.mapping.instrument, row.at_seconds)?;
             let units = i128::from(row.units);
@@ -933,6 +939,11 @@ fn verify_replayed_coverage(
     let mut commissions = HashMap::with_capacity(rows.len());
     let mut matched_orders = HashSet::new();
     let mut order_scopes = HashMap::new();
+    let principal_issues: HashSet<_> = history
+        .bond_principal
+        .iter()
+        .map(|p| p.instrument_id)
+        .collect();
 
     for execution in &history.executions {
         let instrument = instruments
@@ -999,7 +1010,8 @@ fn verify_replayed_coverage(
         anyhow::ensure!(
             missing == 0
                 || instrument.manifest.family != InstrumentFamily::Bond
-                || !instrument.requires_reported_bond_quote(),
+                || (!instrument.requires_reported_bond_quote()
+                    && !principal_issues.contains(&execution.instrument_id)),
             "incomplete bond report coverage"
         );
         anyhow::ensure!(
@@ -1170,6 +1182,7 @@ mod tests {
         };
         let history = ReconciledSpotHistory {
             contract_postings: None,
+            bond_principal: vec![],
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,
@@ -1427,6 +1440,257 @@ mod tests {
             .with_amortization(id, &serde_json::to_vec(&data).unwrap(), at)
             .unwrap();
         HashMap::from([("TQOB".to_owned(), board)])
+    }
+
+    #[rstest::rstest]
+    fn principal_returns_reconcile_cash_and_basis_without_a_sale(
+        #[values(false, true)] full: bool,
+    ) {
+        use nautilus_model::financial::ReportedBondValuation;
+
+        use crate::history_recovery::{
+            BOND_PRINCIPAL_INFO, replay_reported_production, tests::spot_fixture,
+        };
+
+        let (start, end, mut issue, mut inventory, mut operations) = spot_fixture();
+        let rub = |units: i64| json!({"currency":"rub","units":units.to_string(),"nano":0});
+        let id = InstrumentId::from("SU46020RMFS2-TQOB.MOEX");
+        issue.manifest.family = InstrumentFamily::Bond;
+        issue.manifest.mapping.instrument = id;
+        issue.manifest.mapping.lot_size = 1;
+        issue.manifest.class_code = "TQOB".into();
+        issue.manifest.ticker = "SU46020RMFS2".into();
+        issue.source = json!({"instrument":{
+            "figi":"BBG000000000","indexedNominalFlag":false,"perpetualFlag":false,
+            "amortizationFlag":!full,"floatingCouponFlag":false,
+            "placementDate":"2021-01-01T00:00:00Z",
+            "maturityDate":if full {"2026-01-03T00:00:00Z"} else {"2032-01-01T00:00:00Z"},
+            "initialNominal":rub(if full {1500} else {2000}),
+            "nominal":rub(if full {1500} else {1000})
+        }});
+        let instruments = [issue];
+        let boards = if full {
+            HashMap::new()
+        } else {
+            historical_board("2026-01-03")
+        };
+        let payment = if full { 4500 } else { 1500 };
+        inventory.money[0].amount_nanos = i128::from(7117 + payment) * 1_000_000_000;
+
+        if full {
+            inventory.holdings.clear();
+        } else {
+            inventory.holdings[0].instrument = id;
+            inventory.holdings[0].quantity = 3;
+            inventory.holdings[0].unblocked = 3;
+        }
+        operations[0]["payment"] = rub(10000);
+        let buy = &mut operations[1];
+        buy["quantity"] = json!("3");
+        buy["quantityDone"] = json!("3");
+        buy["payment"] = rub(-2880);
+        buy["accruedInt"] = rub(0);
+        let trade = &mut buy["tradesInfo"]["trades"][0];
+        trade["quantity"] = json!("3");
+        trade["price"] = rub(960);
+        trade["num"] = json!("trade-1");
+        let kind = if full {
+            "OPERATION_TYPE_BOND_REPAYMENT_FULL"
+        } else {
+            "OPERATION_TYPE_BOND_REPAYMENT"
+        };
+        let posting = json!({
+            "id":"return","brokerAccountId":"account","date":"2026-01-03T00:00:00Z",
+            "type":kind,"state":"OPERATION_STATE_EXECUTED","instrumentUid":"share",
+            "positionUid":"position","quantity":"3","payment":rub(payment)
+        });
+        // The broker can return a credit before the operations that established title.
+        operations.insert(0, posting.clone());
+        let mut row = report_trade();
+        row["ticker"] = json!("SU46020RMFS2");
+        row["classCode"] = json!("TQOB");
+        row["quantity"] = json!("3");
+        row["price"] = json!({"currency":"%","units":"64","nano":0});
+        row["orderAmount"] = rub(2880);
+        row["aciValue"] = json!({"units":"0"});
+        row["totalOrderAmount"] = rub(2880);
+        row["brokerCommission"] = rub(3);
+        let mut rows = ReportRows::new();
+        add_page(
+            &task(),
+            1,
+            report_page(&[row]),
+            &mut HashSet::new(),
+            &mut rows,
+        )
+        .unwrap();
+        let quotes = ReportedBondQuotes::new(&rows).with_boards(&boards);
+        let replay =
+            |ops| replay_reported_production(start, end, ops, &inventory, &instruments, quotes);
+        let mut duplicate = operations.clone();
+        let mut second = posting;
+        second["id"] = json!("other");
+        duplicate.push(second);
+        assert!(
+            replay(duplicate)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate bond repayment")
+        );
+
+        for (field, value) in [
+            ("quantity", json!("2")),
+            ("positionUid", json!("other")),
+            ("date", json!("2026-01-02T11:00:00Z")),
+            ("commission", rub(-1)),
+            (
+                "payment",
+                json!({"currency":"rub","units":payment.to_string(),"nano":1}),
+            ),
+        ] {
+            let mut changed = operations.clone();
+            changed[0][field] = value;
+            assert!(replay(changed).is_err(), "{field}");
+        }
+        let mut history = replay(operations.clone()).unwrap();
+        operations.reverse();
+        history.verify_replay(&replay(operations).unwrap()).unwrap();
+        history.orders.insert(
+            "buy".into(),
+            crate::history_recovery::HistoricalSpotOrder {
+                venue_order_id: VenueOrderId::from("order-1"),
+                request_id: "request".into(),
+                order_type: OrderType::Limit,
+                placed_at: start,
+            },
+        );
+        assert_eq!(history.executions.len(), 1);
+        assert!(history.bond_coupons.is_empty());
+        assert_eq!(history.bond_principal.len(), 1);
+        assert_eq!(
+            history.bond_principal[0].nominal_before,
+            Decimal::from(1500)
+        );
+        assert_eq!(history.positions.is_empty(), full);
+        let mut coverage = BrokerReportCoverage::default();
+        let settlements =
+            verify_replayed_coverage(&history, &instruments, &mut rows, &mut coverage).unwrap();
+        let mut state = inventory
+            .spot_state(
+                Environment::Production
+                    .account_id(&inventory.account)
+                    .unwrap(),
+                inventory.recovery_cash_balance(history.cash_nanos).unwrap(),
+                inventory.portfolio_window,
+                end,
+            )
+            .unwrap();
+        history.attach_cash_postings(&mut state).unwrap();
+        history
+            .attach_reported_bond_values(&mut state, &instruments, &inventory, 10, settlements)
+            .unwrap();
+        let info = state.info.as_ref().unwrap();
+        assert_eq!(
+            info.get(BOND_PRINCIPAL_INFO).unwrap()[0]["operation_id"],
+            "return"
+        );
+        let value = &info.get(ReportedBondValuation::KEY).unwrap()["instruments"][id.to_string()];
+        assert_eq!(
+            value["remaining_dirty_basis"],
+            if full { "0" } else { "1920000000000" }
+        );
+        assert_eq!(
+            value["realized_net"],
+            if full {
+                "1617000000000"
+            } else {
+                "537000000000"
+            }
+        );
+        assert_eq!(value["quantity"], if full { "0" } else { "3" });
+
+        #[cfg(feature = "python")]
+        {
+            use pyo3::prelude::*;
+
+            use crate::{production_risk::tests::boundary_audit, python::PyTBankCashHistoryAudit};
+
+            let mut audit = boundary_audit(0, true);
+            audit.bond_principal.clone_from(&history.bond_principal);
+            Python::initialize();
+            Python::attach(|py| {
+                let audit = Py::new(py, PyTBankCashHistoryAudit::from(audit)).unwrap();
+                let payments = audit.bind(py).getattr("bond_principal").unwrap();
+                let credit = payments.get_item(0).unwrap();
+                assert_eq!(
+                    credit
+                        .getattr("nominal_after")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    if full { "0" } else { "1000" }
+                );
+                assert_eq!(
+                    credit
+                        .getattr("amount_nanos")
+                        .unwrap()
+                        .extract::<i128>()
+                        .unwrap(),
+                    i128::from(payment) * 1_000_000_000
+                );
+            });
+        }
+
+        if !full {
+            use std::{cell::RefCell, rc::Rc};
+
+            use nautilus_common::{cache::Cache, clock::VirtualClock};
+            use nautilus_model::{
+                accounts::{AccountAny, CashAccount},
+                enums::OmsType,
+                identifiers::{Symbol, TraderId},
+                instruments::{Bond, InstrumentAny},
+                types::Money,
+            };
+            use nautilus_portfolio::portfolio::Portfolio;
+
+            let (_, mut terms) = crate::orders::tests::bond_fixture();
+            terms.instrument = id;
+            let book = TermsBook::new(vec![terms]).unwrap();
+            let bond = Bond::new(
+                id,
+                Symbol::from("SU46020RMFS2"),
+                1.into(),
+                (end.as_u64() + 1_000_000_000).into(),
+                2.into(),
+                2.into(),
+                2,
+                &book,
+            )
+            .unwrap();
+            let definitions = HashMap::from([(id, InstrumentAny::Bond(bond))]);
+            let positions = history
+                .native_positions_for_account(
+                    state.account_id,
+                    TraderId::from("TEST-001"),
+                    &definitions,
+                )
+                .unwrap();
+            assert_eq!(positions.len(), 1);
+            let restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            let mut cache = Cache::new(None, None);
+            cache
+                .add_account(AccountAny::Cash(CashAccount::new(restored, false, false)))
+                .unwrap();
+            cache.add_instrument(definitions[&id].clone()).unwrap();
+            cache
+                .add_position_without_order(&positions[0], OmsType::Netting)
+                .unwrap();
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            clock.borrow_mut().set_time(end);
+            let mut portfolio = Portfolio::new(clock, Rc::new(RefCell::new(cache)), None);
+            assert_eq!(portfolio.realized_pnl(&id), Some(Money::from("537 RUB")));
+        }
     }
 
     #[rstest::rstest]

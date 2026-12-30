@@ -6148,6 +6148,17 @@ impl PyTBankCashHistoryAudit {
             .collect()
     }
 
+    /// Executed RUB principal credits in broker operation ID order.
+    #[getter]
+    fn bond_principal(&self) -> Vec<PyTBankBondPrincipalPosting> {
+        self.inner
+            .bond_principal
+            .iter()
+            .cloned()
+            .map(|inner| PyTBankBondPrincipalPosting { inner })
+            .collect()
+    }
+
     /// Includes signed tax debits even when no instrument was reported.
     #[getter]
     fn dividends(&self) -> Vec<PyTBankDividendPosting> {
@@ -6218,6 +6229,57 @@ impl PyTBankBondCouponPosting {
     #[getter]
     fn ts_event(&self) -> u64 {
         self.inner.at.as_u64()
+    }
+
+    /// Positive payment, in billionths of a ruble.
+    #[getter]
+    fn amount_nanos(&self) -> i128 {
+        self.inner.amount_nanos
+    }
+}
+
+/// A confirmed RUB bond principal credit.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankBondPrincipalPosting",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankBondPrincipalPosting {
+    inner: crate::history_recovery::BondPrincipalPosting,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankBondPrincipalPosting {
+    #[getter]
+    fn operation_id(&self) -> &str {
+        &self.inner.operation_id
+    }
+
+    #[getter]
+    fn instrument_id(&self) -> InstrumentId {
+        self.inner.instrument_id
+    }
+
+    #[getter]
+    fn ts_event(&self) -> u64 {
+        self.inner.at.as_u64()
+    }
+
+    #[getter]
+    fn units(&self) -> i64 {
+        self.inner.units
+    }
+
+    #[getter]
+    fn nominal_before(&self) -> String {
+        self.inner.nominal_before.to_string()
+    }
+
+    #[getter]
+    fn nominal_after(&self) -> String {
+        self.inner.nominal_after.to_string()
     }
 
     /// Positive payment, in billionths of a ruble.
@@ -9542,6 +9604,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankDailyCashEquity>()?;
     m.add_class::<PyTBankCashTransferPosting>()?;
     m.add_class::<PyTBankBondCouponPosting>()?;
+    m.add_class::<PyTBankBondPrincipalPosting>()?;
     m.add_class::<PyTBankDividendPosting>()?;
     m.add_class::<PyTBankOptionExpirationPosting>()?;
     m.add_class::<PyTBankVariationMarginPosting>()?;

@@ -2864,6 +2864,7 @@ pub(super) mod tests {
                 },
             )]),
             contract_postings: Some(evidence),
+            bond_principal: vec![],
             bond_coupons: vec![],
             dividends: vec![],
             transfers: Some(vec![]),
@@ -3409,6 +3410,7 @@ pub(super) mod tests {
                 },
             )]),
             contract_postings: None,
+            bond_principal: vec![],
             bond_coupons: Vec::new(),
             dividends: vec![DividendPosting {
                 operation_id: "income".into(),

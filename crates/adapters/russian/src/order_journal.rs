@@ -2075,6 +2075,10 @@ impl OrderJournal {
     }
 
     pub(crate) fn verify_spot_income(&self, history: &ReconciledSpotHistory) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            history.bond_principal.is_empty(),
+            "principal returns require a reported snapshot"
+        );
         let Some(prior) = self.confirmed_income() else {
             return Ok(());
         };
@@ -7637,6 +7641,7 @@ impl OrderJournal {
                 anyhow::ensure!(
                     self.rest_spot_baseline.is_none()
                         && self.entries.is_empty()
+                        && history.bond_principal.is_empty()
                         && history.account == self.account
                         && history.opened_at < history.as_of,
                     "invalid broker history baseline"
@@ -9610,6 +9615,7 @@ mod tests {
                 },
             )]),
             contract_postings: None,
+            bond_principal: vec![],
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,
@@ -12452,6 +12458,7 @@ mod tests {
         journal
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                 contract_postings: None,
+                bond_principal: vec![],
                 bond_coupons: vec![],
                 dividends: vec![],
                 transfers: None,
@@ -12586,6 +12593,7 @@ mod tests {
         journal
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                 contract_postings: None,
+                bond_principal: vec![],
                 bond_coupons: vec![],
                 dividends: vec![],
                 transfers: None,
@@ -12729,6 +12737,7 @@ mod tests {
             journal
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                     contract_postings: None,
+                    bond_principal: vec![],
                     bond_coupons: vec![],
                     dividends: vec![],
                     transfers: None,
@@ -12943,6 +12952,7 @@ mod tests {
             journal
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                     contract_postings: None,
+                    bond_principal: vec![],
                     bond_coupons: vec![],
                     dividends: vec![],
                     transfers: None,

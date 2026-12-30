@@ -760,6 +760,7 @@ pub(crate) mod tests {
             spot_executions: 0,
             trades: 0,
             bond_coupon_postings: 0,
+            bond_principal: vec![],
             bond_coupons: vec![],
             dividends: vec![],
             transfers: vec![

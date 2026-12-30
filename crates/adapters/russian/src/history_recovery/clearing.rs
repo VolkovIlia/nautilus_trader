@@ -211,6 +211,7 @@ impl ReconciledSpotHistory {
                     .is_some_and(BTreeMap::is_empty)
                 && self.dividends.is_empty()
                 && self.bond_coupons.is_empty()
+                && self.bond_principal.is_empty()
                 && self
                     .transfers
                     .as_ref()

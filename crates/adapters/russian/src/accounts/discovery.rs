@@ -102,11 +102,16 @@ impl OperationIdentity {
         instruments: &HashMap<&str, &'a VerifiedInstrument>,
     ) -> anyhow::Result<Option<&'a VerifiedInstrument>> {
         let issue = self.income_instrument(instruments)?;
-        let coupon = self.kind == "OPERATION_TYPE_COUPON";
+        let bond = matches!(
+            self.kind.as_str(),
+            "OPERATION_TYPE_COUPON"
+                | "OPERATION_TYPE_BOND_REPAYMENT"
+                | "OPERATION_TYPE_BOND_REPAYMENT_FULL"
+        );
         let supplied = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
         let Some(item) = issue else {
             anyhow::ensure!(
-                !coupon
+                !bond
                     && !supplied(&self.listing.figi)
                     && !supplied(&self.listing.ticker)
                     && !supplied(&self.listing.class_code),
@@ -115,7 +120,7 @@ impl OperationIdentity {
             return Ok(None);
         };
         let manifest = &item.manifest;
-        let allowed = if coupon {
+        let allowed = if bond {
             manifest.family == InstrumentFamily::Bond
         } else {
             matches!(
@@ -238,7 +243,11 @@ fn account_history(
 
         if matches!(
             op.kind.as_str(),
-            "OPERATION_TYPE_COUPON" | "OPERATION_TYPE_DIVIDEND" | "OPERATION_TYPE_DIVIDEND_TAX"
+            "OPERATION_TYPE_COUPON"
+                | "OPERATION_TYPE_BOND_REPAYMENT"
+                | "OPERATION_TYPE_BOND_REPAYMENT_FULL"
+                | "OPERATION_TYPE_DIVIDEND"
+                | "OPERATION_TYPE_DIVIDEND_TAX"
         ) {
             history.income.push(op);
             continue;

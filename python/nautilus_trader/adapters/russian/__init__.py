@@ -38,6 +38,7 @@ __all__ = [
     "TBankAccountAccess",
     "TBankAccountMargin",
     "TBankBondCouponPosting",
+    "TBankBondPrincipalPosting",
     "TBankBrokerReportCoverage",
     "TBankCandleHistory",
     "TBankCashHistoryAudit",
