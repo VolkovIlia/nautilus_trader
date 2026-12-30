@@ -29,7 +29,7 @@ use nautilus_common::{
     cache::Cache,
     clock::Clock,
     messages::execution::{
-        CancelOrder, SubmitOrder,
+        CancelOrder, ModifyOrder, SubmitOrder,
         bond::{BondCommandClock, BondCommandLane},
     },
     msgbus,
@@ -1200,7 +1200,7 @@ impl DynamicBondSettlementModule {
         let allow_partial = evidence.partial_execution_enabled();
         // Bound per-order work at a timestamp. Every successful slice consumes
         // a price level or completes the order. Residual orders remain open.
-        for (key, client_order_id, _, _, _) in candidates {
+        for (key, client_order_id, _, _, sequence) in candidates {
             for _ in 0..MAX_SLICES_PER_ORDER {
                 let Some(order) = self
                     .state
@@ -1211,6 +1211,10 @@ impl DynamicBondSettlementModule {
                 else {
                     break;
                 };
+                // Replacements made by a fill callback lose this queue slot.
+                if order.reservation_sequence != sequence {
+                    break;
+                }
                 let (price, quantity): (Price, Decimal) = {
                     let slot = self.replay_depth.borrow();
                     let depth = slot
@@ -1439,6 +1443,38 @@ impl DynamicBondSettlementModule {
             Self::publish_native_notifications(std::slice::from_ref(&notification));
         }
         Ok(notification)
+    }
+
+    pub(crate) fn modify_native_orders(
+        &self,
+        risk: &mut RiskEngine,
+        lane: &BondCommandLane,
+        evidence: &dyn super::bond_strategy_route::BondStrategyEvidence,
+        changes: &[ModifyOrder],
+    ) -> anyhow::Result<()> {
+        let mut state = self.state.try_borrow_mut()?;
+        anyhow::ensure!(
+            Rc::ptr_eq(risk.clock(), &self.clock)
+                && lane.scope == self.scope
+                && !state.failed
+                && state.pending.is_none()
+                && changes
+                    .iter()
+                    .all(|change| change.instrument_id.venue == self.venue),
+            "native bond modification outside active venue"
+        );
+        self.check_sampling_command_clock(self.clock.borrow().timestamp_ns())?;
+        let events = risk.modify_bond_reservations(
+            self.account,
+            &mut state.projection,
+            lane,
+            &self.book,
+            evidence,
+            changes,
+        )?;
+        drop(state);
+        nautilus_common::messages::execution::bond::publish_bond_observations(&events);
+        Ok(())
     }
 
     /// Cancel a reserved native bond order, including when trading is halted.

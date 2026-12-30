@@ -33,7 +33,8 @@ use nautilus_common::{
             BatchModifyOrders, ModifyOrder, PARAMS_CLOSE_POSITION, SubmitOrder, SubmitOrderList,
             TradingCommand,
             bond::{
-                BondCommandClock, BondCommandLane, SandboxBondRoute, publish_bond_observations,
+                BondCommandClock, BondCommandLane, BondStrategyEvidence, SandboxBondRoute,
+                publish_bond_observations,
             },
         },
         system::trading::TradingStateChanged,
@@ -147,7 +148,7 @@ pub struct RiskEngine {
     reported_bond_routes: AHashMap<InstrumentId, AHashMap<ClientId, ReportedBondRoute>>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     mixed_submit_routes: AHashMap<InstrumentId, MixedSubmissionsRoute>,
-    mixed_modify_routes: AHashMap<InstrumentId, MixedModificationsRoute>,
+    dated_modify_routes: AHashMap<InstrumentId, MixedModificationsRoute>,
     command_count: u64,
     event_count: u64,
 }
@@ -211,7 +212,7 @@ impl RiskEngine {
             reported_bond_routes: AHashMap::new(),
             futures_submit_routes: AHashMap::new(),
             mixed_submit_routes: AHashMap::new(),
-            mixed_modify_routes: AHashMap::new(),
+            dated_modify_routes: AHashMap::new(),
             command_count: 0,
             event_count: 0,
         }
@@ -804,6 +805,24 @@ impl RiskEngine {
         Ok(())
     }
 
+    /// Bind changes to the same simulated instrument as its submission owner.
+    ///
+    /// # Errors
+    /// Returns an error if the simulated submission route is missing or already bound.
+    pub fn register_bond_modifications_route(
+        &mut self,
+        instrument: InstrumentId,
+        route: MixedModificationsRoute,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.bond_submit_routes.contains_key(&instrument)
+                && !self.dated_modify_routes.contains_key(&instrument),
+            "missing or conflicting bond modification route"
+        );
+        self.dated_modify_routes.insert(instrument, route);
+        Ok(())
+    }
+
     #[must_use]
     pub fn has_bond_submit_route(&self, instrument: InstrumentId) -> bool {
         self.bond_submit_routes.contains_key(&instrument)
@@ -1077,10 +1096,10 @@ impl RiskEngine {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.has_mixed_submit_route(instrument)
-                && !self.mixed_modify_routes.contains_key(&instrument),
+                && !self.dated_modify_routes.contains_key(&instrument),
             "missing or conflicting mixed modification route"
         );
-        self.mixed_modify_routes.insert(instrument, route);
+        self.dated_modify_routes.insert(instrument, route);
         Ok(())
     }
 
@@ -1129,6 +1148,26 @@ impl RiskEngine {
                 "invalid sandbox bond strategy route"
             );
         }
+        let modify = {
+            let lane = lane.clone();
+            let projection = Rc::clone(&projection);
+            let book = Rc::clone(&book);
+            let evidence = Rc::clone(&evidence);
+            Rc::new(move |risk: &mut Self, commands: &[ModifyOrder]| {
+                let mut ledger = projection.try_borrow_mut()?;
+                let events = risk.modify_bond_reservations(
+                    account,
+                    &mut ledger,
+                    &lane,
+                    &book,
+                    evidence.as_ref(),
+                    commands,
+                )?;
+                drop(ledger);
+                publish_bond_observations(&events);
+                Ok(())
+            })
+        };
         self.register_bond_submit_route(
             instrument,
             Rc::new(move |risk, cmd| {
@@ -1157,7 +1196,8 @@ impl RiskEngine {
                 publish_bond_observations(&events);
                 Ok(())
             }),
-        )
+        )?;
+        self.register_bond_modifications_route(instrument, modify)
     }
 
     /// Reserve a sandbox GTD order against the bound simulated cash ledger.
@@ -1350,13 +1390,37 @@ impl RiskEngine {
                 && projection.is_single_currency_bond_book(bond.currency()),
             "bond risk scope, instrument or clock mismatch"
         );
-        let economics = bond.order_economics(
+        self.check_bond_wallet(
+            account_id,
+            projection,
+            bond,
             book,
             quote,
             command.order_init.order_side,
             command.order_init.quantity.as_decimal(),
             fee_bound,
         )?;
+        // Never bypass the dated-lane risk budget, even in a bypass-enabled engine.
+        anyhow::ensure!(
+            self.throttler_submit.try_reserve(1),
+            "exceeded bond order submission rate"
+        );
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn check_bond_wallet(
+        &self,
+        account_id: AccountId,
+        projection: &FinancialProjection,
+        bond: &Bond,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        side: OrderSide,
+        quantity: Decimal,
+        fee_bound: ExactMoney,
+    ) -> anyhow::Result<()> {
+        let economics = bond.order_economics(book, quote, side, quantity, fee_bound)?;
         let value = economics.consideration.dirty()?;
         anyhow::ensure!(
             value.currency == bond.currency() && value.amount_nanos > 0,
@@ -1396,12 +1460,137 @@ impl RiskEngine {
                 "bond risk wallet diverges from projection"
             );
         }
-        // Never bypass the dated-lane risk budget, even in a bypass-enabled engine.
-        anyhow::ensure!(
-            self.throttler_submit.try_reserve(1),
-            "exceeded bond order submission rate"
-        );
         Ok(())
+    }
+
+    fn bond_modification_target(
+        &self,
+        account: AccountId,
+        projection: &FinancialProjection,
+        command: &mut ModifyOrder,
+    ) -> anyhow::Result<OrderAny> {
+        let id = command.client_order_id;
+        let cache = self.cache.borrow();
+
+        if projection.scope().environment == "sandbox" {
+            let (client, venue) = cache.sandbox_bond_owner(account, projection)?;
+            anyhow::ensure!(
+                command.instrument_id.venue == venue && cache.client_id(&id) == Some(&client),
+                "unowned sandbox modification"
+            );
+            command.client_id.get_or_insert(client);
+        }
+        cache.order_owned(&id).context("missing native bond order")
+    }
+
+    /// Atomically re-reserve a native batch and mirror its updates. The caller
+    /// publishes the returned observations after releasing its ledger borrow.
+    ///
+    /// # Errors
+    /// Returns an error if commands are stale or unowned, evidence is missing,
+    /// transitions are invalid, funding is insufficient or risk limits are exceeded.
+    pub fn modify_bond_reservations(
+        &mut self,
+        account: AccountId,
+        projection: &mut FinancialProjection,
+        lane: &BondCommandLane,
+        book: &TermsBook,
+        evidence: &dyn BondStrategyEvidence,
+        commands: &[ModifyOrder],
+    ) -> anyhow::Result<Vec<OrderEventAny>> {
+        let now = self.clock.borrow().timestamp_ns();
+        let sandbox = projection.scope().environment == "sandbox";
+        anyhow::ensure!(
+            !commands.is_empty()
+                && !self.persistence_restricted()
+                && self.trading_state == TradingState::Active
+                && projection.scope() == &lane.scope
+                && lane.scope.account == account.to_string()
+                && projection.cash_authority() == CashAuthority::Calculated,
+            "invalid bond modification scope or trading state"
+        );
+        let mut staged = projection.clone();
+        let mut ids = AHashSet::new();
+
+        for change in commands {
+            let mut command = change.clone();
+            let id = command.client_order_id;
+            let order = self.bond_modification_target(account, projection, &mut command)?;
+            let key = lane.financial_order_id(command.instrument_id, id)?;
+            let prior = staged
+                .reserved_bond_order(&key)
+                .context("missing bond reservation")?;
+            let price = command
+                .price
+                .or_else(|| order.price())
+                .context("missing bond limit")?;
+            let total = command.quantity.unwrap_or(order.quantity());
+            anyhow::ensure!(
+                ids.insert(id)
+                    && order.instrument_id() == command.instrument_id
+                    && order.trader_id() == command.trader_id
+                    && order.strategy_id() == command.strategy_id
+                    && order.account_id() == Some(account)
+                    && command
+                        .venue_order_id
+                        .is_none_or(|v| Some(v) == order.venue_order_id())
+                    && matches!(order.last_event(), OrderEventAny::PendingUpdate(p) if p.causation_id == Some(command.command_id))
+                    && order.leaves_qty().as_decimal() == prior.delta.abs()
+                    && order.is_buy() == prior.delta.is_sign_positive()
+                    && order
+                        .price()
+                        .is_some_and(|p| p.as_decimal() == prior.limit.clean_percent)
+                    && (total != order.quantity() || Some(price) != order.price())
+                    && total > order.filled_qty()
+                    && (!order.is_reduce_only() || total <= order.quantity())
+                    && projection.is_single_currency_bond_book(prior.bond.currency()),
+                "invalid native bond modification target"
+            );
+            let remaining = total
+                .as_decimal()
+                .checked_sub(order.filled_qty().as_decimal())
+                .context("bond quantity overflow")?;
+            let limit = evidence.replacement(prior, price, remaining, now)?;
+            self.check_bond_wallet(
+                account,
+                projection,
+                &prior.bond,
+                book,
+                &limit,
+                order.order_side(),
+                total.as_decimal(),
+                prior.fee_bound,
+            )?;
+            let event = lane.replacement_event(&staged, &command, limit, remaining, now)?;
+            staged.apply(book, event)?;
+        }
+        let events = if sandbox {
+            self.cache
+                .borrow()
+                .sandbox_bond_observations(account, projection, &staged, book)?
+        } else {
+            nautilus_model::financial::bond_order_notifications::reconstruct(
+                &staged,
+                book,
+                account,
+                projection.revision(),
+            )?
+            .into_iter()
+            .map(|n| n.event)
+            .collect()
+        };
+        anyhow::ensure!(events.len() == commands.len() && events.iter().zip(commands).all(|(event, cmd)|
+            matches!(event, OrderEventAny::Updated(update) if update.causation_id == Some(cmd.command_id))),
+            "missing native bond update");
+        anyhow::ensure!(
+            self.throttler_modify.try_reserve(commands.len()),
+            "exceeded bond modification rate"
+        );
+        self.cache
+            .borrow_mut()
+            .apply_bond_order_observations(account, &events)?;
+        *projection = staged;
+        Ok(events)
     }
 
     /// Validate and route an order with independently supplied broker bond consideration.
@@ -2840,7 +3029,7 @@ impl RiskEngine {
         }
 
         if let Some(route) = self
-            .mixed_modify_routes
+            .dated_modify_routes
             .get(&command.instrument_id)
             .cloned()
         {
@@ -2851,7 +3040,14 @@ impl RiskEngine {
                 self.deny_modify_order(
                     order.as_ref(),
                     &command,
-                    &format!("Mixed modification failed: {e:#}"),
+                    &format!(
+                        "{} modification failed: {e:#}",
+                        if self.bond_submit_routes.contains_key(&command.instrument_id) {
+                            "Bond"
+                        } else {
+                            "Mixed"
+                        }
+                    ),
                 );
             }
             return;
@@ -2881,7 +3077,7 @@ impl RiskEngine {
         self.throttler_modify.send(command);
     }
 
-    fn handle_mixed_modifications(
+    fn handle_dated_modifications(
         &mut self,
         command: &BatchModifyOrders,
         route: &MixedModificationsRoute,
@@ -2907,9 +3103,14 @@ impl RiskEngine {
             let Err(e) = route(self, &command.modifies) else {
                 return;
             };
-            format!("Mixed batch modification failed: {e:#}")
+            let kind = if self.bond_submit_routes.contains_key(&command.instrument_id) {
+                "Bond"
+            } else {
+                "Mixed"
+            };
+            format!("{kind} batch modification failed: {e:#}")
         } else {
-            "Invalid mixed modification batch".to_string()
+            "Invalid dated modification batch".to_string()
         };
 
         for change in &command.modifies {
@@ -2958,11 +3159,11 @@ impl RiskEngine {
         }
 
         if let Some(route) = self
-            .mixed_modify_routes
+            .dated_modify_routes
             .get(&command.instrument_id)
             .cloned()
         {
-            self.handle_mixed_modifications(&command, &route);
+            self.handle_dated_modifications(&command, &route);
             return;
         }
 
@@ -3098,9 +3299,10 @@ impl RiskEngine {
         reason.map(|reason| {
             // Preserve the mixed route's replacement diagnostic when the lot
             // check rejects a fully consumed quantity before dispatch.
-            if self
-                .mixed_modify_routes
-                .contains_key(&command.instrument_id)
+            if self.has_mixed_submit_route(command.instrument_id)
+                && self
+                    .dated_modify_routes
+                    .contains_key(&command.instrument_id)
                 && order.filled_qty().is_positive()
                 && command
                     .quantity

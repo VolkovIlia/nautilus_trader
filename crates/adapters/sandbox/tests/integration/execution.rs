@@ -2433,6 +2433,7 @@ async fn test_live_node_sandbox_bond_route(
         events::OrderInitialized,
         financial::{
             CashAuthority, ExactMoney, FinancialProjection, FinancialScope, PublishedBondQuote,
+            ReservedBondOrder,
         },
         identifiers::Symbol,
     };
@@ -2461,6 +2462,28 @@ async fn test_live_node_sandbox_bond_route(
                     amount_nanos: 1_000_000_000,
                 },
                 source_sha256: "c".repeat(64),
+            })
+        }
+
+        fn replacement(
+            &self,
+            order: &ReservedBondOrder,
+            price: Price,
+            remaining: Decimal,
+            now: UnixNanos,
+        ) -> anyhow::Result<PublishedBondQuote> {
+            anyhow::ensure!(
+                remaining == Decimal::ONE,
+                "unexpected unfilled bond quantity"
+            );
+            anyhow::ensure!(
+                order.fee_bound.amount_nanos == 0,
+                "fixed fee already charged"
+            );
+            Ok(PublishedBondQuote {
+                clean_percent: price.as_decimal(),
+                trade_at: now,
+                ..order.limit.clone()
             })
         }
 
@@ -2691,6 +2714,33 @@ async fn test_live_node_sandbox_bond_route(
                     OrderStatus::Accepted
                 };
                 assert_eq!(cache.borrow().order(&order_id).unwrap().status(), status);
+                if allow_partial && group != "single" {
+                    let ts = node.kernel().clock().borrow().timestamp_ns();
+                    let order = cache.borrow().order_owned(&order_id).unwrap();
+                    mark_pending_update(&cache, &order, trader_id, ts);
+                    let pending = cache.borrow().order_owned(&order_id).unwrap();
+                    let OrderEventAny::PendingUpdate(request) = pending.last_event() else {
+                        panic!("expected pending update");
+                    };
+                    let mut change = modify_command(client_id, trader_id, &order, ts);
+                    change.client_id = None;
+                    change.command_id = request.causation_id.unwrap();
+                    change.price = Some(Price::from("98.00"));
+                    node.kernel()
+                        .risk_engine()
+                        .borrow_mut()
+                        .execute(TradingCommand::ModifyOrder(change));
+                    let updated = cache.borrow().order_owned(&order_id).unwrap();
+                    assert_eq!(updated.status(), OrderStatus::PartiallyFilled);
+                    assert_eq!(updated.price(), Some(Price::from("98.00")));
+                    assert_eq!(updated.quantity(), Quantity::from(2));
+                    assert_eq!(updated.leaves_qty(), Quantity::from(1));
+                    let ledger = projection.borrow();
+                    let (_, reservation) = ledger.reserved_bond_orders().next().unwrap();
+                    assert_eq!(reservation.delta, Decimal::ONE);
+                    assert_eq!(reservation.fee_bound.amount_nanos, 0);
+                    assert_eq!(reservation.reserved_cash.amount_nanos, 982_000_000_000);
+                }
                 let mut next = tick;
                 next.ts_event = node.kernel().clock().borrow().timestamp_ns();
                 next.ts_init = next.ts_event;

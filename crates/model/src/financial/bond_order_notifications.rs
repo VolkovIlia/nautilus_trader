@@ -25,7 +25,9 @@ use rust_decimal::Decimal;
 
 use crate::{
     enums::{LiquiditySide, OrderSide, OrderType},
-    events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled},
+    events::{
+        OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled, OrderUpdated,
+    },
     financial::{
         CashAuthority, ExactMoney, FinancialAction, FinancialProjection, FinancialScope,
         PublishedBondQuote, QuantityUnit, TermsBook,
@@ -69,6 +71,7 @@ struct OpenOrder {
     position: PositionId,
     venue_order: VenueOrderId,
     delta: Decimal,
+    filled: Decimal,
     precision: u8,
 }
 
@@ -170,6 +173,7 @@ pub fn reconstruct(
                             position: position.4,
                             venue_order,
                             delta: *delta,
+                            filled: Decimal::ZERO,
                             precision: bond.price_increment().precision,
                         }
                     )
@@ -177,6 +181,59 @@ pub fn reconstruct(
                     "duplicate native bond acceptance"
                 );
                 (OrderEventAny::Accepted(event), None, None)
+            }
+            FinancialAction::ReplaceBondOrder {
+                order_id,
+                limit,
+                quantity,
+                ..
+            } => {
+                let Some(order) = open.get_mut(order_id) else {
+                    continue;
+                };
+                let (trader, strategy, _, instrument, client_order) = order.key;
+                let command = record
+                    .event_id
+                    .strip_prefix("bond-command:")
+                    .context("missing native bond replacement identity")?
+                    .parse::<UUID4>()
+                    .map_err(anyhow::Error::msg)?;
+                let total = order
+                    .filled
+                    .checked_add(*quantity)
+                    .context("bond quantity overflow")?;
+                let qty = Quantity::from_decimal_dp(total, 0)?;
+                let price = Price::from_decimal_dp(limit.clean_percent, order.precision)?;
+                anyhow::ensure!(
+                    limit.instrument == instrument
+                        && qty.as_decimal() == total
+                        && price.as_decimal() == limit.clean_percent,
+                    "invalid native bond replacement"
+                );
+                order.delta = if order.delta.is_sign_negative() {
+                    -*quantity
+                } else {
+                    *quantity
+                };
+                let mut event = OrderUpdated::new(
+                    trader,
+                    strategy,
+                    instrument,
+                    client_order,
+                    qty,
+                    event_id,
+                    at,
+                    record.available_at,
+                    false,
+                    Some(order.venue_order),
+                    Some(account),
+                    Some(price),
+                    None,
+                    None,
+                    false,
+                );
+                event.causation_id = Some(command);
+                (OrderEventAny::Updated(event), None, None)
             }
             FinancialAction::CancelBondOrder { order_id }
             | FinancialAction::ExpireBondOrder { order_id } => {
@@ -293,6 +350,10 @@ pub fn reconstruct(
                 );
 
                 if partial.is_some() {
+                    order.filled = order
+                        .filled
+                        .checked_add(quantity)
+                        .context("bond fill overflow")?;
                     let signed = if order.delta > Decimal::ZERO {
                         quantity
                     } else {

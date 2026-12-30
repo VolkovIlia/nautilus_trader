@@ -398,7 +398,7 @@ impl BondSession {
         // A resting order without full executable evidence holds its price-time priority.
         let mut blocked = None;
 
-        for (buy, _, _, id, key, price) in orders {
+        for (buy, _, sequence, id, key, price) in orders {
             if blocked == Some(buy) {
                 continue;
             }
@@ -414,6 +414,11 @@ impl BondSession {
                 );
                 continue;
             };
+            // A fill callback may have replaced a later order. Its new priority
+            // and price only apply to the next quote.
+            if reservation.reservation_sequence != sequence {
+                continue;
+            }
             let remaining = reservation.delta.abs();
             let side = if buy { OrderSide::Buy } else { OrderSide::Sell };
             let Some(available) = self

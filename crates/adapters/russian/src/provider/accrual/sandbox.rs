@@ -17,7 +17,10 @@ use nautilus_common::messages::execution::{
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    financial::{CashAuthority, ExactMoney, FinancialProjection, PublishedBondQuote, TermsBook},
+    financial::{
+        CashAuthority, ExactMoney, FinancialProjection, PublishedBondQuote, ReservedBondOrder,
+        TermsBook,
+    },
     identifiers::{AccountId, InstrumentId, TradeId},
     types::{Currency, Price},
 };
@@ -89,6 +92,22 @@ impl BondStrategyEvidence for PublishedEvidence {
             fee_bound: self.fee,
             source_sha256,
         })
+    }
+
+    fn replacement(
+        &self,
+        order: &ReservedBondOrder,
+        price: Price,
+        _remaining: Decimal,
+        now: UnixNanos,
+    ) -> anyhow::Result<PublishedBondQuote> {
+        anyhow::ensure!(
+            order.fee_bound.currency == self.fee.currency
+                && (order.fee_bound == self.fee || order.fee_bound.amount_nanos == 0),
+            "unexpected sandbox bond replacement fee"
+        );
+        self.quote(order.limit.instrument, price, now)?
+            .context("stale sandbox bond publication")
     }
 
     fn automatic_execution_enabled(&self) -> bool {

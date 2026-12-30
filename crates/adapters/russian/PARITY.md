@@ -3433,7 +3433,13 @@ The reservation covers the revised leaves and their fee ceiling. Prior fills
 keep their original accrued interest, commission and settlement. Unsettled
 sales still consume settled title. If a batch exceeds available cash or title,
 all its changes are denied and the original reservations retain priority.
-Partial-fill amendments and GTD changes are restricted to mixed replay.
+Dedicated bond replay and local sandbox routes also support changes to
+partially filled GTD limits when the evidence provider implements
+`BondStrategyEvidence::replacement`. The T-Bank simulated route refreshes
+settlement evidence and retains the remaining fixed commission. A change
+preserves the original expiry. Orders replaced during a fill callback
+wait for the next matching cycle. This local batch guarantee applies
+only to simulated execution.
 
 Use distinct order IDs for one instrument and one client per batch. For example,
 a Python strategy can reprice one limit and resize a second limit together.

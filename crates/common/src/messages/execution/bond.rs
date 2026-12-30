@@ -155,6 +155,20 @@ pub trait BondStrategyEvidence {
         now: UnixNanos,
     ) -> anyhow::Result<BondSubmissionEvidence>;
 
+    /// Reprice an existing reservation with its remaining commission budget.
+    ///
+    /// # Errors
+    /// Returns an error if the provider cannot verify the new terms or fee.
+    fn replacement(
+        &self,
+        _order: &ReservedBondOrder,
+        _price: Price,
+        _remaining: Decimal,
+        _now: UnixNanos,
+    ) -> anyhow::Result<PublishedBondQuote> {
+        anyhow::bail!("bond replacement evidence unavailable")
+    }
+
     /// Explicit opt-in; existing manual providers are not inspected by the
     /// automatic scheduler, even when registered on an L3 venue.
     fn automatic_execution_enabled(&self) -> bool {
@@ -227,6 +241,50 @@ impl BondCommandLane {
         ))?;
         anyhow::ensure!(value.len() <= 512, "bond position identity too long");
         Ok(value)
+    }
+
+    /// Re-reserve the unfilled balance with the original order provenance and deadline.
+    ///
+    /// # Errors
+    /// Returns an error if the order is unknown, a deadline is due or the clock is invalid.
+    pub fn replacement_event(
+        &self,
+        projection: &FinancialProjection,
+        command: &super::ModifyOrder,
+        limit: PublishedBondQuote,
+        remaining: Decimal,
+        now: UnixNanos,
+    ) -> anyhow::Result<FinancialEvent> {
+        self.check_owner(command.trader_id, command.strategy_id, command.client_id)?;
+        let order_id = self.order_key(command.instrument_id, command.client_order_id)?;
+        let order = projection
+            .reserved_bond_order(&order_id)
+            .context("unknown bond replacement")?;
+        let clock = BondCommandClock::next(projection, now, order.source_sha256.clone())?;
+        anyhow::ensure!(
+            &self.scope == projection.scope()
+                && command.ts_init <= now
+                && command.params.is_none()
+                && command.trigger_price.is_none()
+                && limit.trade_at == now
+                && limit.instrument == command.instrument_id
+                && command
+                    .price
+                    .map_or(order.limit.clean_percent, |p| p.as_decimal())
+                    == limit.clean_percent,
+            "invalid bond replacement terms"
+        );
+        self.event(
+            command.command_id,
+            &clock,
+            FinancialAction::ReplaceBondOrder {
+                order_id,
+                expected_sequence: order.reservation_sequence,
+                limit,
+                quantity: remaining,
+                fee_bound: order.fee_bound,
+            },
+        )
     }
 
     fn event(

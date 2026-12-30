@@ -2439,6 +2439,23 @@ impl BacktestEngine {
                     Ok(())
                 }),
             )?;
+        let modify_module = Rc::clone(&module);
+        let modify_lane = lane.clone();
+        let modify_evidence = Rc::clone(&evidence);
+        self.kernel
+            .risk_engine
+            .borrow_mut()
+            .register_bond_modifications_route(
+                id,
+                Rc::new(move |risk, changes| {
+                    modify_module.modify_native_orders(
+                        risk,
+                        &modify_lane,
+                        modify_evidence.as_ref(),
+                        changes,
+                    )
+                }),
+            )?;
         self.kernel
             .exec_engine
             .borrow_mut()
@@ -7680,20 +7697,22 @@ mod tests {
     #[case(2)]
     fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions(
         #[case] mode: u8,
+        #[values(false, true)] amend: bool,
         #[values(false, true)] batch: bool,
         #[values(None, Some("O-FILL"), Some("O-CANCEL"), Some("O-EXPIRE"))] implicit: Option<
             &'static str,
         >,
     ) {
         use nautilus_common::messages::execution::{
-            BatchCancelOrders, CancelOrder, SubmitOrder, TradingCommand, bond::BondCommandLane,
+            BatchCancelOrders, BatchModifyOrders, CancelOrder, ModifyOrder, SubmitOrder,
+            TradingCommand, bond::BondCommandLane,
         };
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
             enums::BookAction,
             financial::{
                 DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms,
-                PublishedBondQuote, QuoteConvention, TermsBook,
+                PublishedBondQuote, QuoteConvention, ReservedBondOrder, TermsBook,
             },
             identifiers::{Symbol, TradeId},
             instruments::Bond,
@@ -7729,6 +7748,19 @@ mod tests {
                         ..self.fee
                     },
                     source_sha256: "c".repeat(64),
+                })
+            }
+            fn replacement(
+                &self,
+                _: &ReservedBondOrder,
+                price: Price,
+                _: Decimal,
+                now: UnixNanos,
+            ) -> anyhow::Result<PublishedBondQuote> {
+                Ok(PublishedBondQuote {
+                    clean_percent: price.as_decimal(),
+                    trade_at: now,
+                    ..self.quote.clone()
                 })
             }
             fn automatic_execution_enabled(&self) -> bool {
@@ -7969,6 +8001,11 @@ mod tests {
         let exec = engine.kernel.exec_engine.clone();
         let cache = engine.kernel.cache.clone();
         let handle = module.clone();
+        let updates = if amend {
+            if batch { 2_u8 } else { 1 }
+        } else {
+            0
+        };
         let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
             let mut ids = Vec::new();
 
@@ -8044,6 +8081,98 @@ mod tests {
                 assert_eq!(cache.borrow().position_id(&id), Some(&expected));
                 ids.push(id);
             }
+
+            if amend {
+                use nautilus_model::events::{OrderEventAny, OrderPendingUpdate};
+                let replace = |oversized: bool| {
+                    let mut changes = Vec::new();
+
+                    for &id in ids.iter().skip(1).take(usize::from(updates)) {
+                        let venue = cache.borrow().order(&id).unwrap().venue_order_id();
+                        let command_id = UUID4::new();
+                        let mut pending = OrderPendingUpdate::new(
+                            lane.trader_id,
+                            lane.strategy_id,
+                            instrument,
+                            id,
+                            Some(account),
+                            UUID4::new(),
+                            trade,
+                            trade,
+                            false,
+                            venue,
+                            None,
+                        );
+                        pending.causation_id = Some(command_id);
+                        cache
+                            .borrow_mut()
+                            .update_order(&OrderEventAny::PendingUpdate(pending))
+                            .unwrap();
+                        changes.push(ModifyOrder::new(
+                            lane.trader_id,
+                            None,
+                            lane.strategy_id,
+                            instrument,
+                            id,
+                            venue,
+                            (oversized && id == ids[2]).then_some(Quantity::from(100)),
+                            Some(Price::from("97.00")),
+                            None,
+                            command_id,
+                            trade,
+                            None,
+                            None,
+                        ));
+                    }
+                    let command = if batch {
+                        TradingCommand::ModifyOrders(BatchModifyOrders::new(
+                            lane.trader_id,
+                            None,
+                            lane.strategy_id,
+                            instrument,
+                            changes,
+                            UUID4::new(),
+                            trade,
+                            None,
+                            None,
+                        ))
+                    } else {
+                        TradingCommand::ModifyOrder(changes.pop().unwrap())
+                    };
+                    risk.borrow_mut().execute(command);
+                };
+
+                if batch {
+                    let before = handle.projection().revision();
+                    replace(true);
+                    assert_eq!(handle.projection().revision(), before);
+
+                    for id in &ids[1..] {
+                        let order = cache.borrow().order_owned(id).unwrap();
+                        assert!(matches!(order.last_event(), OrderEventAny::ModifyDenied(_)));
+                        assert_eq!(order.status(), OrderStatus::Accepted);
+                        assert_eq!(order.price(), Some(Price::from("99.00")));
+                        assert_eq!(order.quantity(), Quantity::from(1));
+                    }
+                }
+                replace(false);
+
+                for id in ids.iter().skip(1).take(usize::from(updates)) {
+                    let order = cache.borrow().order_owned(id).unwrap();
+                    assert_eq!(order.status(), OrderStatus::Accepted);
+                    assert_eq!(order.price(), Some(Price::from("97.00")));
+                    let key = lane.financial_order_id(instrument, *id).unwrap();
+                    assert_eq!(
+                        handle
+                            .projection()
+                            .reserved_bond_order(&key)
+                            .unwrap()
+                            .limit
+                            .clean_percent,
+                        Decimal::from(97)
+                    );
+                }
+            }
             let cancel = |id| {
                 CancelOrder::new(
                     lane.trader_id,
@@ -8100,7 +8229,10 @@ mod tests {
                     OrderStatus::Accepted
                 }
             );
-            assert_eq!(handle.projection().revision(), if batch { 5 } else { 4 });
+            assert_eq!(
+                handle.projection().revision(),
+                u64::from(updates) + if batch { 5 } else { 4 }
+            );
         });
         engine
             .kernel
@@ -8191,11 +8323,11 @@ mod tests {
         );
         assert_eq!(
             module.projection().revision(),
-            if mode == 0 { 7 } else { 9 }
+            u64::from(updates) + if mode == 0 { 7 } else { 9 }
         );
         assert_eq!(
             module.order_notifications_since(0).unwrap().len(),
-            if mode == 0 { 6 } else { 7 }
+            usize::from(updates) + if mode == 0 { 6 } else { 7 }
         );
     }
 

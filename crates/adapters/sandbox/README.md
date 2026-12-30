@@ -69,6 +69,16 @@ whole-lot fill. Other providers require enough volume for the entire order.
 A same-price update only makes volume above the consumed size available.
 Order lists are unsupported on this route.
 
+Use `strategy.modify_order(client_order_id, quantity=quantity, price=price)`
+to change the total quantity or clean limit. The quantity includes fills.
+Use `strategy.modify_orders(updates)` for atomic changes on the same issue.
+Each update is a tuple of client order ID, total quantity, clean limit and
+`None` for the trigger price. Pass `None` for an unchanged field.
+The provider verifies the new limit against current settlement evidence.
+A replacement loses time priority and keeps its original expiry.
+Only the unfilled quantity and remaining fee are reserved. A rejected
+batch leaves every reservation unchanged.
+
 Use `strategy.cancel_orders(client_order_ids)` to cancel selected orders
 on the same issue. The financial owner validates the full batch before
 releasing any reserve, then processes each cancellation separately.
@@ -97,7 +107,7 @@ Match the strategy, trader, execution client,
 account and opening RUB cash to the node configuration. The route handle's
 `cash_rub_nanos()` returns settled cash, order reserves and pending settlement
 reserves. The configured route commits the ledger and cached order before
-calling the strategy's acceptance, fill, cancellation and expiration handlers.
+calling the strategy's acceptance, update, fill, cancellation and expiration handlers.
 Those handlers can read the committed wallet. LiveNode also updates
 `strategy.portfolio.net_position(instrument_id, account_id)` before each
 callback. Fills change exposure immediately. Settlement transfers title

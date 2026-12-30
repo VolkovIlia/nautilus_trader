@@ -4974,12 +4974,18 @@ impl Cache {
         class: InstrumentClass,
         instrument_id: Option<InstrumentId>,
     ) -> anyhow::Result<()> {
-        self.validate_order_observation_batch(account, events, false, |id| {
-            self.instrument(&id).is_some_and(|instrument| {
-                instrument.instrument_class() == class
-                    && instrument_id.is_none_or(|id| id == instrument.id())
-            })
-        })
+        self.validate_order_observation_batch(
+            account,
+            events,
+            false,
+            class == InstrumentClass::Bond,
+            |id| {
+                self.instrument(&id).is_some_and(|instrument| {
+                    instrument.instrument_class() == class
+                        && instrument_id.is_none_or(|id| id == instrument.id())
+                })
+            },
+        )
     }
 
     /// Check that only registered instruments have native order mirrors on
@@ -5117,7 +5123,9 @@ impl Cache {
             self.is_isolated_mixed_account(&account, instruments),
             "mixed order cache is not isolated"
         );
-        self.validate_order_observation_batch(account, events, true, |id| instruments.contains(&id))
+        self.validate_order_observation_batch(account, events, true, true, |id| {
+            instruments.contains(&id)
+        })
     }
 
     /// Apply a preflighted batch without dispatching generic financial effects.
@@ -5139,6 +5147,7 @@ impl Cache {
         account: AccountId,
         events: &[OrderEventAny],
         mixed: bool,
+        allow_updates: bool,
         accepts: impl Fn(InstrumentId) -> bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -5168,11 +5177,8 @@ impl Cache {
                         | OrderEventAny::Canceled(_)
                         | OrderEventAny::Expired(_)
                         | OrderEventAny::Filled(_)
-                ) || (mixed
-                    && matches!(
-                        event,
-                        OrderEventAny::Updated(_) | OrderEventAny::Submitted(_)
-                    )),
+                ) || (mixed && matches!(event, OrderEventAny::Submitted(_)))
+                    || (allow_updates && matches!(event, OrderEventAny::Updated(_))),
                 "unsupported dated observation"
             );
             let mut snapshot = match snapshots.remove(&id) {
