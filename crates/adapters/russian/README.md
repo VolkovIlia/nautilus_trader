@@ -249,6 +249,24 @@ The execution crate exposes `matching_engine::bond::preview_limit_execution`, us
 
 `matching_engine::bond::execute_reserved_limit` consumes exact FIFO depth from an exclusively owned simulated L3 order book and converts a reserved full-fill single-price order into the existing pending financial execution. Book mutations are staged; rejected financial events leave depth untouched. Source sequence and timestamp are preserved; the native update counter advances. Retry of an already executed order cannot consume more depth. `DynamicBondSettlementModule::execute_from_book` connects this operation to the existing simulation-clock settlement path. This API requires a caller-owned simulation book, not the authoritative feed book; replay update ownership and native MatchingEngine command/event routing are not integrated. L2 consumption, multi-price or partial fills, native account locks and Portfolio remain unsupported. Regression coverage extends the native matching preview fixture to test rollback, FIFO reduction, retry and final cash settlement.
 
+### Simulated RUB bond execution with live publications
+
+In Rust, load the selected ISS-backed bonds together through
+`TBankInstrumentProvider`. Call `provider.universe().sandbox_bond_routes`
+with their IDs, simulated account, calculated projection, command lane,
+fixed commission per completed order in RUB nanounits and freshness limit.
+Pass the routes to `SandboxExecutionClientFactory::with_bond_routes`.
+Use the same universe for data refreshes. The routes share one dated terms
+book and one wallet. They cannot submit broker orders.
+
+Admission reserves the full GTD limit amount including accrued interest
+and the configured fee for purchases. Sales require settled title.
+A stale publication blocks admission and leaves resting orders waiting
+for fresh evidence. Cancellation does not require a current publication.
+Changed terms, settlement date or accrued interest during matching stop
+the simulated session. Fills use the executable L1 price and charge the
+fixed fee once. This fee models the simulation only.
+
 ### Native bond order notifications (PR #2)
 
 `DynamicBondSettlementModule::order_notifications_since` reconstructs native OrderAccepted, OrderCanceled, OrderExpired and OrderFilled observations from committed financial events for BondCommandLane reservations. It retains revision/event provenance, deterministic IDs, scoped account/strategy/order/position identity and the explicit clean-price/dirty-cash quote on fills. The generic execution bus is intentionally not called: it would duplicate trade-time cash/position effects and misinterpret percent prices. The typed notification is an observation, not an ordinary accounting fill. Liquidity side is unknown unless separately sourced; no maker/taker status is invented. Historical raw-key imports do not produce native notifications. Cursor export is replay-based (sorts all retained receipts), not a durable delivery queue. Native strategy dispatch and Portfolio accounting remain unfinished.

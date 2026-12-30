@@ -14,6 +14,7 @@ use nautilus_common::{
         GeneratePositionStatusReports,
     },
     providers::InstrumentProvider,
+    python::PySandboxBondRoutes,
 };
 use nautilus_core::{
     UUID4,
@@ -4727,6 +4728,65 @@ impl PyTBankInstrumentProvider {
             value.accrued.amount_nanos,
             value.dirty().map_err(to_pyvalue_err)?.amount_nanos,
         ))
+    }
+
+    /// Configure an isolated simulated RUB wallet from one live provider load.
+    /// The fixed commission applies to each fully executed order.
+    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned sequence"
+    )]
+    #[pyo3(signature=(instrument_ids, *, account_id,trader_id,strategy_id,client_id,dataset,opening_rub_nanos,commission_rub_nanos,max_age_ns))]
+    fn sandbox_bond_routes(
+        &self,
+        instrument_ids: Vec<InstrumentId>,
+        account_id: AccountId,
+        trader_id: TraderId,
+        strategy_id: StrategyId,
+        client_id: ClientId,
+        dataset: String,
+        opening_rub_nanos: i128,
+        commission_rub_nanos: i128,
+        max_age_ns: u64,
+    ) -> PyResult<PySandboxBondRoutes> {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::messages::execution::bond::BondCommandLane;
+        use nautilus_model::financial::{CashAuthority, FinancialProjection, FinancialScope};
+
+        let scope = FinancialScope {
+            dataset,
+            environment: "sandbox".into(),
+            account: account_id.to_string(),
+        };
+        let rub = |amount_nanos| ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos,
+        };
+        let wallet = FinancialProjection::new(
+            scope.clone(),
+            CashAuthority::Calculated,
+            vec![rub(opening_rub_nanos)],
+        )
+        .map_err(to_pyvalue_err)?;
+        let lane = BondCommandLane {
+            scope,
+            trader_id,
+            strategy_id,
+            client_id: Some(client_id),
+        };
+        self.universe
+            .sandbox_bond_routes(
+                &instrument_ids,
+                account_id,
+                &Rc::new(RefCell::new(wallet)),
+                &lane,
+                rub(commission_rub_nanos),
+                max_age_ns,
+            )
+            .map(PySandboxBondRoutes)
+            .map_err(to_pyvalue_err)
     }
 
     /// Preview a fully marketable RUB bond limit using a cached ISS publication.

@@ -17536,6 +17536,23 @@ def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -
     with pytest.raises(ValueError, match="missing live RUB bond publication"):
         provider.published_bond_valuation_nanos(bond, Decimal(99), Decimal(10), 1_000_000_000)
 
+    for opening, error in [
+        (-1, "invalid sandbox bond wallet"),
+        (10_000_000_000_000, "missing live RUB bond publication"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            provider.sandbox_bond_routes(
+                [item],
+                account_id=AccountId("MOEX-001"),
+                trader_id=TraderId("TRADER-001"),
+                strategy_id=StrategyId("BOND-001"),
+                client_id=ClientId("MOEX"),
+                dataset="simulation",
+                opening_rub_nanos=opening,
+                commission_rub_nanos=1,
+                max_age_ns=1_000_000_000,
+            )
+
     tick = QuoteTick(
         item,
         Price.from_str("98.00"),

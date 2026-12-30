@@ -7,6 +7,7 @@ import os
 import pathlib
 import typing
 
+from nautilus_trader import common
 from nautilus_trader import core
 from nautilus_trader import model
 
@@ -1217,6 +1218,19 @@ class TBankInstrumentProvider:
         positions: typing.Sequence[tuple[model.Bond, decimal.Decimal, decimal.Decimal]],
         max_age_ns: int,
     ) -> tuple[int, int, int]: ...
+    def sandbox_bond_routes(
+        self,
+        instrument_ids: typing.Sequence[model.InstrumentId],
+        *,
+        account_id: model.AccountId,
+        trader_id: model.TraderId,
+        strategy_id: model.StrategyId,
+        client_id: model.ClientId,
+        dataset: str,
+        opening_rub_nanos: int,
+        commission_rub_nanos: int,
+        max_age_ns: int,
+    ) -> common.SandboxBondRoutes: ...
     def preview_bond_limit(
         self,
         bond: model.Bond,

@@ -1,5 +1,7 @@
 //! Reconcile one day's broker accrual with the independently denominated bond reference.
 
+mod sandbox;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
@@ -1128,6 +1130,14 @@ impl BondPublication {
         Ok(value)
     }
 
+    fn is_fresh(&self, at: UnixNanos, max_age_ns: u64) -> anyhow::Result<bool> {
+        Ok(max_age_ns > 0
+            && at >= self.bond.ts_init()
+            && at >= self.received
+            && at.as_u64() - self.received.as_u64() <= max_age_ns.min(120_000_000_000)
+            && day(at)? == day(self.received)?)
+    }
+
     fn published_quote(
         &self,
         bond: &Bond,
@@ -1136,12 +1146,7 @@ impl BondPublication {
         max_age_ns: u64,
     ) -> anyhow::Result<PublishedBondQuote> {
         anyhow::ensure!(
-            &self.bond == bond
-                && max_age_ns > 0
-                && at >= bond.ts_init()
-                && at >= self.received
-                && at.as_u64() - self.received.as_u64() <= max_age_ns.min(120_000_000_000)
-                && day(at)? == day(self.received)?,
+            &self.bond == bond && self.is_fresh(at, max_age_ns)?,
             "stale or mismatched bond publication"
         );
         let settlement_at = settlement_time(self.settlement, at)?;
@@ -2361,8 +2366,12 @@ mod tests {
         check(&listing, &dated).unwrap();
     }
 
-    #[rstest::rstest]
-    fn settlement_accrual_matches_all_three_sources_without_relabeling_today() {
+    fn settlement_fixture() -> (
+        TBankInstrumentUniverse,
+        InstrumentId,
+        BondAccrualSnapshot,
+        Value,
+    ) {
         let (universe, id, mut snapshot) = bond_snapshot();
         let at = snapshot.available_at;
         snapshot.started_at = at;
@@ -2384,6 +2393,213 @@ mod tests {
             "1970-01-04",
             "SUR"
         ]);
+        (universe, id, snapshot, row)
+    }
+
+    #[rstest::rstest]
+    fn published_routes_reserve_execute_and_settle_exact_cash() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::messages::execution::{
+            CancelOrder, SubmitOrder,
+            bond::{BondCommandClock, BondCommandLane, BondExecutionCandidate},
+        };
+        use nautilus_core::UUID4;
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            events::OrderInitialized,
+            financial::{CashAuthority, FinancialProjection, FinancialScope},
+            identifiers::{AccountId, ClientId, ClientOrderId, PositionId, StrategyId, TraderId},
+        };
+
+        let (universe, id, snapshot, row) = settlement_fixture();
+        let at = snapshot.available_at;
+        let board = board(&row, at);
+        let (bond, _) = universe
+            .bond_settlement_mark(id, &snapshot, Decimal::from(99), &board)
+            .unwrap();
+        let publication = BondPublication::new(
+            &bond,
+            &board,
+            &universe.current_book(),
+            &snapshot.reference,
+            Arc::new(()),
+        )
+        .unwrap();
+        let account = AccountId::from("MOEX-001");
+        let lane = BondCommandLane {
+            scope: FinancialScope {
+                dataset: "session".into(),
+                environment: "sandbox".into(),
+                account: account.to_string(),
+            },
+            trader_id: TraderId::from("TRADER-001"),
+            strategy_id: StrategyId::from("BOND-001"),
+            client_id: Some(ClientId::from("MOEX")),
+        };
+        let rub = Currency::RUB();
+        let fee = ExactMoney {
+            currency: rub,
+            amount_nanos: 5,
+        };
+        let cash = ExactMoney {
+            currency: rub,
+            amount_nanos: 11_000_000_000_000,
+        };
+        let ledger = Rc::new(RefCell::new(
+            FinancialProjection::new(lane.scope.clone(), CashAuthority::Calculated, vec![cash])
+                .unwrap(),
+        ));
+        let routes = |ids: &[InstrumentId], fee| {
+            universe.sandbox_bond_routes(ids, account, &ledger, &lane, fee, 10)
+        };
+        assert!(routes(&[id], fee).is_err());
+        universe
+            .bond_publications
+            .lock()
+            .unwrap()
+            .insert(id, publication);
+        assert!(routes(&[id, id], fee).is_err());
+        assert!(
+            routes(
+                &[id],
+                ExactMoney {
+                    amount_nanos: -1,
+                    ..fee
+                }
+            )
+            .is_err()
+        );
+        let route = routes(&[id], fee).unwrap().pop().unwrap();
+        let client_order_id = ClientOrderId::from("O-001");
+        let init = OrderInitialized {
+            trader_id: lane.trader_id,
+            strategy_id: lane.strategy_id,
+            instrument_id: id,
+            client_order_id,
+            order_side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: Quantity::from(10),
+            price: Some(Price::from("100.00")),
+            time_in_force: TimeInForce::Gtd,
+            expire_time: Some((at.as_u64() + 100).into()),
+            ts_event: at,
+            ts_init: at,
+            ..Default::default()
+        };
+        let submit = SubmitOrder::new(
+            lane.trader_id,
+            lane.client_id,
+            lane.strategy_id,
+            id,
+            client_order_id,
+            init,
+            None,
+            Some(PositionId::from("P-001")),
+            None,
+            UUID4::new(),
+            at,
+            None,
+        );
+        let evidence = &route.evidence;
+        assert!(
+            evidence
+                .submission(&submit, (at.as_u64() - 1).into())
+                .is_err()
+        );
+        let accepted = evidence.submission(&submit, at).unwrap();
+        let mut projection = ledger.borrow_mut();
+        let clock = BondCommandClock::next(&projection, at, accepted.source_sha256).unwrap();
+        let reserve = lane
+            .submit_event(
+                &submit,
+                &bond,
+                &route.book,
+                accepted.quote,
+                accepted.fee_bound,
+                &clock,
+            )
+            .unwrap();
+        projection.apply(&route.book, reserve).unwrap();
+        assert_eq!(
+            projection.reserved_bond_order_cash(rub).unwrap(),
+            10_002_500_000_005
+        );
+        let key = lane.financial_order_id(id, client_order_id).unwrap();
+        let reservation = projection.reserved_bond_order(&key).unwrap();
+        let now = UnixNanos::from(at.as_u64() + 1);
+        let execute = |now, quantity| {
+            evidence.execution(&BondExecutionCandidate {
+                instrument: id,
+                client_order_id,
+                reservation,
+                clean_price: Price::from("99.00"),
+                quantity,
+                now,
+            })
+        };
+        assert!(execute(now, Decimal::ONE).is_err());
+        assert!(
+            execute((at.as_u64() + 11).into(), Decimal::TEN)
+                .unwrap()
+                .is_none()
+        );
+        let fill = execute(now, Decimal::TEN).unwrap().unwrap();
+        assert_eq!(
+            execute(now, Decimal::TEN).unwrap().unwrap().trade_id,
+            fill.trade_id
+        );
+        let mut publication = universe
+            .bond_publications
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .unwrap();
+        let cancel = CancelOrder::new(
+            lane.trader_id,
+            lane.client_id,
+            lane.strategy_id,
+            id,
+            client_order_id,
+            None,
+            UUID4::new(),
+            now,
+            None,
+            None,
+        );
+        assert!(evidence.cancellation(&cancel).is_ok());
+        assert!(execute(now, Decimal::TEN).is_err());
+        publication.accrued = Decimal::ONE;
+        universe
+            .bond_publications
+            .lock()
+            .unwrap()
+            .insert(id, publication);
+        assert!(execute(now, Decimal::TEN).is_err());
+        let settlement = fill.quote.settlement_at;
+        let clock = BondCommandClock::next(&projection, now, fill.source_sha256).unwrap();
+        let event = lane
+            .execution_event(
+                fill.command_id,
+                id,
+                client_order_id,
+                fill.trade_id,
+                fill.quote,
+                fill.commission,
+                &clock,
+            )
+            .unwrap();
+        projection.apply(&route.book, event).unwrap();
+        projection
+            .advance_bond_deadline(&route.book, settlement)
+            .unwrap();
+        assert_eq!(projection.balance(rub), Some(1_097_499_999_995));
+    }
+
+    #[rstest::rstest]
+    fn settlement_accrual_matches_all_three_sources_without_relabeling_today() {
+        let (universe, id, snapshot, row) = settlement_fixture();
+        let at = snapshot.available_at;
         let price = Decimal::from(99);
         let mark =
             |listing: &IssBondBoard| universe.bond_settlement_mark(id, &snapshot, price, listing);

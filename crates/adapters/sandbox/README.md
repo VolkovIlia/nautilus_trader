@@ -69,7 +69,38 @@ order lists are unsupported on this route.
 The client clock processes expiry and settlement even between quotes.
 Read reserves, pending settlement and settled title through
 `Portfolio::bond_account_snapshot`. The wallet is exclusive to dated
-orders. The Rust route configuration is currently unavailable in Python.
+orders.
+
+In Python, call `TBankInstrumentProvider.load` for the ISS-backed RUB bonds,
+then pass `provider.sandbox_bond_routes(...)` to
+`SandboxExecutionClientFactory().with_bond_routes(routes)`. Supply the
+result to `LiveNode.builder(...).add_simulated_exec_client`. Use the same
+provider for market data. Match the strategy, trader, execution client,
+account and opening RUB cash to the node configuration. The route handle's
+`cash_rub_nanos()` returns settled cash, order reserves and pending settlement
+reserves. Read it outside synchronous order callbacks.
+
+For example, given a loaded provider, a strategy and a sandbox client
+configuration with a 2,000 RUB starting balance, use the same fee as
+`FixedFeeModel(Money.from_str("0.30 RUB"))` in that configuration.
+The dated route charges its own explicit commission once. The generic
+fee model is required by the client and does not add a second charge.
+
+```python
+routes = provider.sandbox_bond_routes(
+    [instrument_id],
+    account_id=config.account_id,
+    trader_id=trader_id,
+    strategy_id=strategy.strategy_id,
+    client_id=ClientId("MOEX"),
+    dataset="paper",
+    opening_rub_nanos=2_000_000_000_000,
+    commission_rub_nanos=300_000_000,
+    max_age_ns=120_000_000_000,
+)
+factory = SandboxExecutionClientFactory().with_bond_routes(routes)
+builder = builder.add_simulated_exec_client("MOEX", factory, config)
+```
 
 ## Feature flags
 

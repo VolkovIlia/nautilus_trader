@@ -30,6 +30,15 @@ fn extract_sandbox_exec_factory(
     py: Python<'_>,
     factory: Py<PyAny>,
 ) -> PyResult<Box<dyn SimulatedExecutionClientFactory>> {
+    if factory
+        .bind(py)
+        .is_instance_of::<crate::factory::ConfiguredSandboxExecutionClientFactory>()
+    {
+        return Ok(Box::new(
+            factory.extract::<crate::factory::ConfiguredSandboxExecutionClientFactory>(py)?,
+        ));
+    }
+
     match factory.extract::<SandboxExecutionClientFactory>(py) {
         Ok(f) => Ok(Box::new(f)),
         Err(e) => Err(to_pyvalue_err(format!(
@@ -60,6 +69,7 @@ fn extract_sandbox_exec_config(
 pub fn sandbox(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::config::SandboxExecutionClientConfig>()?;
     m.add_class::<crate::factory::SandboxExecutionClientFactory>()?;
+    m.add_class::<crate::factory::ConfiguredSandboxExecutionClientFactory>()?;
 
     let registry = get_global_pyo3_registry();
 

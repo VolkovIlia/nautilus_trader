@@ -1,0 +1,229 @@
+//! Native simulated bond execution backed by the live provider's dated publications.
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
+
+use anyhow::Context;
+use nautilus_common::messages::execution::{
+    CancelOrder, SubmitOrder,
+    bond::{
+        BondCommandLane, BondExecutionCandidate, BondStrategyEvidence, BondSubmissionEvidence,
+        NativeBondExecution, SandboxBondRoute,
+    },
+};
+use nautilus_core::{UUID4, UnixNanos};
+use nautilus_model::{
+    financial::{CashAuthority, ExactMoney, FinancialProjection, PublishedBondQuote, TermsBook},
+    identifiers::{AccountId, InstrumentId, TradeId},
+    types::{Currency, Price},
+};
+use sha2::{Digest, Sha256};
+
+use super::{BondPublication, TBankInstrumentUniverse, evidence_digest};
+
+struct PublishedEvidence {
+    publications: Arc<Mutex<HashMap<InstrumentId, BondPublication>>>,
+    instrument: InstrumentId,
+    book: Rc<TermsBook>,
+    fee: ExactMoney,
+    max_age_ns: u64,
+}
+
+impl PublishedEvidence {
+    fn quote(
+        &self,
+        id: InstrumentId,
+        price: Price,
+        now: UnixNanos,
+    ) -> anyhow::Result<Option<PublishedBondQuote>> {
+        anyhow::ensure!(id == self.instrument, "wrong sandbox bond issue");
+        let publications = self
+            .publications
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bond publication lock poisoned"))?;
+        let current = publications
+            .get(&id)
+            .context("missing live RUB bond publication")?;
+        anyhow::ensure!(
+            current.book.publications(id).eq(self.book.publications(id))
+                && current.bond.currency() == Currency::RUB()
+                && current.bond.nominal_currency() == Currency::RUB(),
+            "sandbox bond terms changed"
+        );
+        current.bond.validate_observation_price(price)?;
+        if !current.is_fresh(now, self.max_age_ns)? {
+            return Ok(None);
+        }
+        current
+            .published_quote(&current.bond, price.as_decimal(), now, self.max_age_ns)
+            .map(Some)
+    }
+}
+
+impl BondStrategyEvidence for PublishedEvidence {
+    fn submission(
+        &self,
+        command: &SubmitOrder,
+        now: UnixNanos,
+    ) -> anyhow::Result<BondSubmissionEvidence> {
+        let price = command
+            .order_init
+            .price
+            .context("missing simulated bond limit")?;
+        let quote = self
+            .quote(command.instrument_id, price, now)?
+            .context("stale sandbox bond publication")?;
+        let source_sha256 = evidence_digest(&serde_json::to_vec(&(
+            "sandbox-bond-submit",
+            command,
+            &quote,
+            self.fee,
+        ))?);
+        Ok(BondSubmissionEvidence {
+            quote,
+            fee_bound: self.fee,
+            source_sha256,
+        })
+    }
+
+    fn automatic_execution_enabled(&self) -> bool {
+        true
+    }
+
+    fn execution(
+        &self,
+        candidate: &BondExecutionCandidate<'_>,
+    ) -> anyhow::Result<Option<NativeBondExecution>> {
+        let order = candidate.reservation;
+        anyhow::ensure!(
+            candidate.quantity == order.delta.abs()
+                && order.fee_bound == self.fee
+                && order.bond.id() == candidate.instrument,
+            "invalid simulated bond reservation"
+        );
+        let Some(quote) = self.quote(candidate.instrument, candidate.clean_price, candidate.now)?
+        else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            quote.settlement_at == order.limit.settlement_at
+                && quote.terms_id == order.limit.terms_id
+                && quote.accrued_per_bond == order.limit.accrued_per_bond,
+            "sandbox bond settlement changed"
+        );
+        let digest = Sha256::digest(serde_json::to_vec(&(
+            "sandbox-bond-fill",
+            &order.source_sha256,
+            order.reservation_sequence,
+            candidate.client_order_id,
+            candidate.quantity,
+            &quote,
+            self.fee,
+        ))?);
+        let source_sha256 = format!("{digest:x}");
+        Ok(Some(NativeBondExecution {
+            command_id: UUID4::from_bytes(digest[..16].try_into()?),
+            instrument: candidate.instrument,
+            client_order_id: candidate.client_order_id,
+            trade_id: TradeId::new_checked(&source_sha256[..32])?,
+            quote,
+            commission: self.fee,
+            source_sha256,
+            max_age_ns: self.max_age_ns,
+        }))
+    }
+
+    fn cancellation(&self, command: &CancelOrder) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            command.instrument_id == self.instrument,
+            "wrong sandbox bond cancellation"
+        );
+        Ok(evidence_digest(&serde_json::to_vec(&(
+            "sandbox-bond-cancel",
+            command,
+        ))?))
+    }
+}
+
+impl TBankInstrumentUniverse {
+    /// Build native sandbox routes from one ISS-backed provider load.
+    /// The fixed RUB commission is charged once per complete simulated order.
+    /// Refreshes must preserve the wallet's dated terms. The latest publication
+    /// must be fresh at both reservation and execution. Cancellation needs no quote.
+    ///
+    /// # Errors
+    /// Returns an error if wallet ownership or fees are invalid, publications
+    /// are missing or mixed, issues repeat or principal is not in RUB.
+    pub fn sandbox_bond_routes(
+        &self,
+        instruments: &[InstrumentId],
+        account: AccountId,
+        projection: &Rc<RefCell<FinancialProjection>>,
+        lane: &BondCommandLane,
+        commission: ExactMoney,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<SandboxBondRoute>> {
+        let ledger = projection.try_borrow()?;
+        anyhow::ensure!(
+            !instruments.is_empty()
+                && lane.scope.environment == "sandbox"
+                && lane.scope.account == account.to_string()
+                && lane.client_id.is_some()
+                && ledger.scope() == &lane.scope
+                && ledger.cash_authority() == CashAuthority::Calculated
+                && ledger.is_single_currency_bond_book(Currency::RUB())
+                && ledger
+                    .balance(Currency::RUB())
+                    .is_some_and(|cash| cash >= 0)
+                && commission.currency == Currency::RUB()
+                && commission.amount_nanos >= 0
+                && (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid sandbox bond wallet, fee or freshness limit"
+        );
+        let publications = self
+            .bond_publications
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bond publication lock poisoned"))?;
+        let mut seen = HashSet::new();
+        let mut load = None;
+        let mut versions = Vec::new();
+
+        for &id in instruments {
+            let publication = publications
+                .get(&id)
+                .with_context(|| format!("missing live RUB bond publication for {id}"))?;
+            let first = load.get_or_insert(&publication.load);
+            anyhow::ensure!(
+                seen.insert(id)
+                    && Arc::ptr_eq(first, &publication.load)
+                    && publication.bond.currency() == Currency::RUB()
+                    && publication.bond.nominal_currency() == Currency::RUB(),
+                "expected distinct RUB bonds from one provider load"
+            );
+            versions.extend(publication.book.publications(id).cloned());
+        }
+        let book = Rc::new(TermsBook::new(versions)?);
+        Ok(instruments
+            .iter()
+            .map(|&instrument| SandboxBondRoute {
+                instrument,
+                account,
+                projection: projection.clone(),
+                lane: lane.clone(),
+                book: book.clone(),
+                evidence: Rc::new(PublishedEvidence {
+                    publications: self.bond_publications.clone(),
+                    instrument,
+                    book: book.clone(),
+                    fee: commission,
+                    max_age_ns,
+                }),
+                max_age_ns,
+            })
+            .collect())
+    }
+}

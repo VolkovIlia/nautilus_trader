@@ -23,6 +23,7 @@ from nautilus_trader._libnautilus.sandbox import *  # noqa: F403 (undefined-loca
 
 
 __all__ = [
+    "ConfiguredSandboxExecutionClientFactory",
     "SandboxExecutionClientConfig",
     "SandboxExecutionClientFactory",
 ]

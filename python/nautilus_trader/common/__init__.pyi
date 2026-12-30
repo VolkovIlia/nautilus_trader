@@ -41,6 +41,7 @@ __all__ = [
     "QueueState",
     "QueueStateChanged",
     "ReconnectSocket",
+    "SandboxBondRoutes",
     "SerializationEncoding",
     "Signal",
     "SocketState",
@@ -1740,6 +1741,10 @@ class ReconnectSocket:
     def __new__(
         cls, trader_id: model.TraderId, client_id: model.ClientId, endpoint: str, ts_init: int
     ) -> ReconnectSocket: ...
+
+@typing.final
+class SandboxBondRoutes:
+    def cash_rub_nanos(self) -> tuple[int, int, int]: ...
 
 @typing.final
 class Signal:

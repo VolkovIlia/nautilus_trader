@@ -15,9 +15,10 @@
 
 //! Python bindings for sandbox factories.
 
+use nautilus_common::python::PySandboxBondRoutes;
 use pyo3::prelude::*;
 
-use crate::factory::SandboxExecutionClientFactory;
+use crate::factory::{ConfiguredSandboxExecutionClientFactory, SandboxExecutionClientFactory};
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
@@ -28,6 +29,24 @@ impl SandboxExecutionClientFactory {
         Self
     }
 
+    /// Configure an isolated simulated bond wallet for native strategy commands.
+    #[pyo3(name = "with_bond_routes")]
+    fn py_with_bond_routes(
+        &self,
+        routes: PySandboxBondRoutes,
+    ) -> ConfiguredSandboxExecutionClientFactory {
+        ConfiguredSandboxExecutionClientFactory::for_bonds(routes.0)
+    }
+
+    #[pyo3(name = "name")]
+    fn py_name(&self) -> &'static str {
+        "SANDBOX"
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl ConfiguredSandboxExecutionClientFactory {
     #[pyo3(name = "name")]
     fn py_name(&self) -> &'static str {
         "SANDBOX"

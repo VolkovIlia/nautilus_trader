@@ -51,9 +51,47 @@ pub mod wrappers;
 pub mod xrate;
 
 use nautilus_core::python::to_pyvalue_err;
+use nautilus_model::types::Currency;
 use pyo3::{PyErr, prelude::*};
 
 use crate::config::ConfigError;
+
+/// Native sandbox bond routes and the shared calculated RUB wallet.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
+#[pyclass(
+    name = "SandboxBondRoutes",
+    module = "nautilus_trader.common",
+    unsendable,
+    frozen,
+    from_py_object
+)]
+pub struct PySandboxBondRoutes(pub Vec<crate::messages::execution::bond::SandboxBondRoute>);
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PySandboxBondRoutes {
+    /// Settled cash, open-order reserves and pending settlement reserves in RUB nanounits.
+    fn cash_rub_nanos(&self) -> PyResult<(i128, i128, i128)> {
+        let route = self
+            .0
+            .first()
+            .ok_or_else(|| to_pyvalue_err("empty sandbox bond routes"))?;
+        let ledger = route.projection.try_borrow().map_err(to_pyvalue_err)?;
+        let currency = Currency::RUB();
+        Ok((
+            ledger
+                .balance(currency)
+                .ok_or_else(|| to_pyvalue_err("missing sandbox RUB balance"))?,
+            ledger
+                .reserved_bond_order_cash(currency)
+                .map_err(to_pyvalue_err)?,
+            ledger
+                .reserved_bond_cash(currency)
+                .map_err(to_pyvalue_err)?,
+        ))
+    }
+}
 
 /// Converts a config validation failure to a Python `ValueError`.
 #[must_use]
@@ -73,6 +111,7 @@ pub fn config_error_to_pyvalue_err(e: ConfigError) -> PyErr {
 #[rustfmt::skip]
 #[pymodule]
 pub fn common(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PySandboxBondRoutes>()?;
     m.add_class::<crate::custom::CustomData>()?;
     m.add_class::<crate::python::response::PyDataResponse>()?;
     m.add_class::<crate::signal::Signal>()?;

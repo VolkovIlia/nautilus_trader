@@ -65,10 +65,7 @@ impl SandboxExecutionClientFactory {
         self,
         routes: Vec<SandboxBondRoute>,
     ) -> impl SimulatedExecutionClientFactory + Clone {
-        ConfiguredSandboxExecutionClientFactory {
-            fee_model_factory: None,
-            bond_routes: routes,
-        }
+        ConfiguredSandboxExecutionClientFactory::for_bonds(routes)
     }
 
     /// Returns a factory using the runtime fee model factory, overriding `config.fee_model`.
@@ -112,9 +109,30 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
 }
 
 #[derive(Clone, Debug)]
-struct ConfiguredSandboxExecutionClientFactory {
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.sandbox",
+        unsendable,
+        from_py_object
+    )
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.sandbox")
+)]
+pub(crate) struct ConfiguredSandboxExecutionClientFactory {
     fee_model_factory: Option<fn() -> FeeModelHandle>,
     bond_routes: Vec<SandboxBondRoute>,
+}
+
+impl ConfiguredSandboxExecutionClientFactory {
+    pub(crate) fn for_bonds(routes: Vec<SandboxBondRoute>) -> Self {
+        Self {
+            fee_model_factory: None,
+            bond_routes: routes,
+        }
+    }
 }
 
 impl SimulatedExecutionClientFactory for ConfiguredSandboxExecutionClientFactory {

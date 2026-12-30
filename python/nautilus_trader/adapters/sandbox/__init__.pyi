@@ -4,13 +4,19 @@
 import decimal
 import typing
 
+from nautilus_trader import common
 from nautilus_trader import execution
 from nautilus_trader import model
 
 __all__ = [
+    "ConfiguredSandboxExecutionClientFactory",
     "SandboxExecutionClientConfig",
     "SandboxExecutionClientFactory",
 ]
+
+@typing.final
+class ConfiguredSandboxExecutionClientFactory:
+    def name(self) -> str: ...
 
 @typing.final
 class SandboxExecutionClientConfig:
@@ -105,4 +111,7 @@ class SandboxExecutionClientConfig:
 @typing.final
 class SandboxExecutionClientFactory:
     def __new__(cls) -> SandboxExecutionClientFactory: ...
+    def with_bond_routes(
+        self, routes: common.SandboxBondRoutes
+    ) -> ConfiguredSandboxExecutionClientFactory: ...
     def name(self) -> str: ...
