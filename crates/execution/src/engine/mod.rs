@@ -1783,7 +1783,7 @@ impl ExecutionEngine {
             None,
         ) {
             for fill in position.fill_fragments(id, fact.trade_id) {
-                let slot = if fill.causation_id.is_none() {
+                let slot = if original.is_none() {
                     &mut original
                 } else {
                     &mut opening
@@ -1817,12 +1817,14 @@ impl ExecutionEngine {
             }
         }
 
+        // A reconciled root points to a report. Only a link to the other
+        // fragment identifies an opening, regardless of cache iteration order.
+        if let (Some((_, first)), Some((_, second))) = (&original, &opening)
+            && first.causation_id == Some(second.event_id)
+        {
+            std::mem::swap(&mut original, &mut opening);
+        }
         let Some((source_id, mut source)) = original else {
-            anyhow::ensure!(
-                opening.is_none(),
-                "missing closing fragment for {}",
-                fact.trade_id
-            );
             return Ok(None);
         };
         let FillCommission::Final(fee) = fact.commission else {
@@ -1847,7 +1849,8 @@ impl ExecutionEngine {
             );
         } else {
             anyhow::ensure!(
-                cache.position_id(&id) == Some(&source_id)
+                is_retained_execution_root(&source)
+                    && cache.position_id(&id) == Some(&source_id)
                     && source.last_qty == fact.last_qty
                     && source.commission == Some(fee),
                 "conflicting position evidence for missing order execution {}",
@@ -1865,7 +1868,9 @@ impl ExecutionEngine {
         opening: &OrderFilled,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            closing.event_id != opening.event_id
+            is_retained_execution_root(closing)
+                && closing.event_id != opening.event_id
+                && closing.causation_id != Some(opening.event_id)
                 && opening.causation_id == Some(closing.event_id)
                 && cache.position_id(&closing.client_order_id) == Some(&destination),
             "conflicting flip provenance for {}",
@@ -2580,7 +2585,7 @@ impl ExecutionEngine {
                 };
 
                 if source.commission == Some(fee)
-                    && source.causation_id.is_none()
+                    && is_retained_execution_root(source)
                     && cache.position_id(&order_id) == Some(&position_id)
                 {
                     by_position
@@ -3289,7 +3294,10 @@ impl ExecutionEngine {
         };
         // Only this path may apply a quantity-only fill: it has already
         // checked the deferred-fee instrument, account and position constraints.
-        self.handle_event_with_fact_authority(&OrderEventAny::Filled(fill), true);
+        self.handle_event_with_fact_authority(
+            &OrderEventAny::Filled(fill),
+            FillAuthority::QuantityOnly,
+        );
     }
 
     // Prepare both HEDGING fragments before updating either position. Reuse
@@ -6208,12 +6216,16 @@ impl ExecutionEngine {
     }
 
     fn handle_event(&mut self, event: &OrderEventAny) {
-        self.handle_event_with_fact_authority(event, false);
+        self.handle_event_with_fact_authority(event, FillAuthority::Native);
     }
 
-    fn handle_event_with_fact_authority(&mut self, event: &OrderEventAny, allow_nonfinal: bool) {
+    fn handle_event_with_fact_authority(
+        &mut self,
+        event: &OrderEventAny,
+        authority: FillAuthority,
+    ) {
         let application = self.position_application(event);
-        self.handle_event_with_position_application_authority(event, application, allow_nonfinal);
+        self.handle_event_with_position_application_authority(event, application, authority);
     }
 
     fn position_application(&self, event: &OrderEventAny) -> PositionApplication {
@@ -6281,9 +6293,14 @@ impl ExecutionEngine {
         &mut self,
         event: &OrderEventAny,
         application: &PositionApplication,
-        allow_nonfinal: bool,
+        authority: FillAuthority,
     ) -> anyhow::Result<()> {
         use nautilus_model::reports::FillCommission;
+        let allow_nonfinal = matches!(authority, FillAuthority::QuantityOnly);
+        let report_id = match authority {
+            FillAuthority::VerifiedReport(id) => Some(id),
+            FillAuthority::Native | FillAuthority::QuantityOnly => None,
+        };
         let fill = match event {
             OrderEventAny::Filled(fill) => fill,
             OrderEventAny::FillVoided(voided) => {
@@ -6329,7 +6346,8 @@ impl ExecutionEngine {
                     && fill.order_type == order.order_type()
                     && order.venue_order_id() == Some(fill.venue_order_id)
                     && fill.currency == instrument.quote_currency()
-                    && fill.causation_id.is_none()
+                    && fill.causation_id == report_id
+                    && (report_id.is_none() || fill.reconciliation)
                     && if allow_nonfinal {
                         fill.info.as_ref().is_some_and(|info| {
                             info.len() == 1
@@ -6405,16 +6423,20 @@ impl ExecutionEngine {
         event: &OrderEventAny,
         application: PositionApplication,
     ) -> bool {
-        self.handle_event_with_position_application_authority(event, application, false)
+        self.handle_event_with_position_application_authority(
+            event,
+            application,
+            FillAuthority::Native,
+        )
     }
 
     fn handle_event_with_position_application_authority(
         &mut self,
         event: &OrderEventAny,
         application: PositionApplication,
-        allow_nonfinal: bool,
+        authority: FillAuthority,
     ) -> bool {
-        let applied = match self.verify_fact_gated_event(event, &application, allow_nonfinal) {
+        let applied = match self.verify_fact_gated_event(event, &application, authority) {
             Ok(()) => self.apply_order_event(event, application),
             Err(e) => {
                 log::warn!("Fact-gated native event rejected: {e:#}");
@@ -8911,6 +8933,19 @@ fn is_fill_price_restatement(order: &OrderAny, fill: &OrderFilled) -> bool {
     previous_fill(order, fill).is_some()
 }
 
+// A root can retain its originating reconciliation report ID. For a flip
+// the caller also verifies both event IDs and the direction of their link.
+fn is_retained_execution_root(fill: &OrderFilled) -> bool {
+    fill.causation_id.is_none() || (fill.reconciliation && fill.causation_id != Some(fill.event_id))
+}
+
+#[derive(Clone, Copy)]
+enum FillAuthority {
+    Native,
+    QuantityOnly,
+    VerifiedReport(UUID4),
+}
+
 #[derive(Clone, Copy)]
 enum PositionApplication {
     Apply,
@@ -10177,6 +10212,10 @@ mod tests {
         let mut marked = fill.clone();
         marked.info = Some([(DEFERRED_COMMISSION_KEY.into(), "true".into())].into());
         engine.process(&OrderEventAny::Filled(marked));
+        let mut forged_report = fill.clone();
+        forged_report.reconciliation = true;
+        forged_report.causation_id = Some(UUID4::new());
+        engine.process(&OrderEventAny::Filled(forged_report));
         let mut forged = fill.clone();
         forged.last_px = Price::from("1.10000");
         engine.process(&OrderEventAny::Filled(forged));
@@ -10209,7 +10248,7 @@ mod tests {
     }
 
     #[rstest]
-    fn fact_gated_legacy_reports_cannot_bypass_admission() {
+    fn fact_gated_legacy_reports_cannot_bypass_admission(#[values(false, true)] bundled: bool) {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
         let (mut engine, instrument, _) = nack_engine();
         let client_id = ClientId::from("SIM");
@@ -10331,7 +10370,16 @@ mod tests {
                 .filled_qty()
                 .is_zero()
         );
-        engine.reconcile_order_with_fills(&status, std::slice::from_ref(&report));
+
+        if bundled {
+            engine.reconcile_order_with_fills(&status, std::slice::from_ref(&report));
+        } else {
+            engine.reconcile_fill_report(&report);
+        }
+        assert!(matches!(
+            engine.cache.borrow().order(&order_id).unwrap().last_event(),
+            OrderEventAny::Filled(fill) if fill.causation_id == Some(report.report_id)
+        ));
         assert_eq!(
             engine.cache.borrow().order(&order_id).unwrap().filled_qty(),
             Quantity::from(40)
@@ -11313,6 +11361,7 @@ mod tests {
     fn retained_missing_order_fill_preserves_position(
         #[case] quantity: u64,
         #[case] wrong_fee: bool,
+        #[values(false, true)] reconciled: bool,
     ) {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
 
@@ -11333,6 +11382,10 @@ mod tests {
         let mut fill = nack_order_fill(&instrument, "T-RECOVERY", Quantity::from(quantity));
         let fee = Money::from("0.12 USD");
         fill.position_id = Some(position_id);
+        if reconciled {
+            fill.reconciliation = true;
+            fill.causation_id = Some(UUID4::new());
+        }
         fill.commission = Some(fee);
         {
             let mut cache = engine.cache.borrow_mut();
@@ -11402,6 +11455,7 @@ mod tests {
         #[case] oms: OmsType,
         #[case] shift_fee: bool,
         #[case] break_link: bool,
+        #[values(false, true)] reconciled: bool,
     ) {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
 
@@ -11427,6 +11481,10 @@ mod tests {
         let mut fill = nack_order_fill(&instrument, "T-FLIP", Quantity::from(100));
         let fee = Money::from("0.17 USD");
         fill.position_id = Some(source);
+        if reconciled {
+            fill.reconciliation = true;
+            fill.causation_id = Some(UUID4::new());
+        }
         fill.commission = Some(fee);
         {
             let mut cache = engine.cache.borrow_mut();

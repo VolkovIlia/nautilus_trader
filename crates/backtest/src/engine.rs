@@ -2502,7 +2502,7 @@ impl BacktestEngine {
                 && !self.kernel.exec_engine.borrow().has_bond_cancel_route(id),
             "duplicate bond strategy route"
         );
-        module.attach_native_order_cache(&lane, &bond, self.kernel.cache.clone())?;
+        let account = module.attach_native_order_cache(&lane, &bond, self.kernel.cache.clone())?;
         let kind = exchange.borrow().book_type();
         if kind == BookType::L3_MBO
             || (kind == BookType::L1_MBP && evidence.automatic_execution_enabled())
@@ -2570,6 +2570,8 @@ impl BacktestEngine {
                     )
                 }),
             )?;
+        let strategy = lane.strategy_id;
+        let preview_evidence = Rc::clone(&evidence);
         self.kernel
             .exec_engine
             .borrow_mut()
@@ -2582,6 +2584,9 @@ impl BacktestEngine {
                     Ok(())
                 }),
             )?;
+        self.kernel
+            .portfolio()
+            .bind_bond_order_evidence(account, id, strategy, &preview_evidence);
         Ok(())
     }
 
@@ -7847,27 +7852,44 @@ mod tests {
         };
 
         struct Evidence {
+            book: TermsBook,
             quote: PublishedBondQuote,
             fee: ExactMoney,
             mode: u8,
             l1: bool,
         }
         impl BondStrategyEvidence for Evidence {
+            fn limit_terms(
+                &self,
+                instrument: InstrumentId,
+                price: Price,
+                now: UnixNanos,
+            ) -> anyhow::Result<(&TermsBook, PublishedBondQuote, ExactMoney)> {
+                anyhow::ensure!(
+                    instrument == self.quote.instrument
+                        && now == self.quote.trade_at
+                        && price.as_decimal() == self.quote.clean_percent,
+                    "test limit terms unavailable"
+                );
+                let fee = ExactMoney {
+                    amount_nanos: self.fee.amount_nanos * if self.mode == 0 { 1 } else { 2 },
+                    ..self.fee
+                };
+                Ok((&self.book, self.quote.clone(), fee))
+            }
             fn submission(
                 &self,
                 command: &SubmitOrder,
                 now: UnixNanos,
             ) -> anyhow::Result<BondSubmissionEvidence> {
-                anyhow::ensure!(
-                    now == self.quote.trade_at && command.instrument_id == self.quote.instrument,
-                    "test evidence unavailable"
-                );
+                let (_, quote, fee_bound) = self.limit_terms(
+                    command.instrument_id,
+                    command.order_init.price.unwrap(),
+                    now,
+                )?;
                 Ok(BondSubmissionEvidence {
-                    quote: self.quote.clone(),
-                    fee_bound: ExactMoney {
-                        amount_nanos: self.fee.amount_nanos * if self.mode == 0 { 1 } else { 2 },
-                        ..self.fee
-                    },
+                    quote,
+                    fee_bound,
                     source_sha256: "c".repeat(64),
                 })
             }
@@ -8062,6 +8084,7 @@ mod tests {
                 lane.clone(),
                 bond,
                 Rc::new(Evidence {
+                    book,
                     quote,
                     fee,
                     mode,
@@ -8159,12 +8182,35 @@ mod tests {
         let exec = engine.kernel.exec_engine.clone();
         let cache = engine.kernel.cache.clone();
         let handle = module.clone();
+        let portfolio = engine.kernel.portfolio.clone();
         let updates = if amend {
             if batch { 2_u8 } else { 1 }
         } else {
             0
         };
         let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+            let requirements = portfolio
+                .borrow()
+                .bond_order_requirements(
+                    instrument,
+                    account,
+                    lane.strategy_id,
+                    OrderSide::Buy,
+                    Quantity::from(1),
+                    Price::from("99.00"),
+                )
+                .unwrap();
+            assert_eq!(requirements.settlement_ns, settlement.as_u64());
+            assert_eq!(requirements.dirty_nanos, 804_340_000_000);
+            assert_eq!(
+                requirements.cash_required_nanos,
+                804_340_000_000
+                    + if mode == 0 {
+                        1_000_000_000
+                    } else {
+                        2_000_000_000
+                    }
+            );
             let mut ids = Vec::new();
             let listed = implicit == Some("LIST");
             let mut members = Vec::new();

@@ -2509,6 +2509,59 @@ mod tests {
                 .is_err()
         );
         let accepted = evidence.submission(&submit, at).unwrap();
+        let preview = {
+            use nautilus_common::{cache::Cache, clock::VirtualClock};
+            use nautilus_model::{data::QuoteTick, enums::PriceType, instruments::InstrumentAny};
+            use nautilus_portfolio::Portfolio;
+            use nautilus_trading::strategy::PortfolioApi;
+
+            let mut cache = Cache::default();
+            cache
+                .add_instrument(InstrumentAny::Bond(bond.clone()))
+                .unwrap();
+            let price = Price::from("100.00");
+            let size = Quantity::from(10);
+            cache
+                .add_quote(QuoteTick::new(
+                    id,
+                    Price::from("99.00"),
+                    price,
+                    size,
+                    size,
+                    at,
+                    at,
+                ))
+                .unwrap();
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            clock.borrow_mut().set_time(at);
+            let portfolio = RefCell::new(Portfolio::new(
+                clock.clone(),
+                Rc::new(RefCell::new(cache)),
+                None,
+            ));
+            portfolio
+                .borrow()
+                .bind_bond_order_evidence(account, id, lane.strategy_id, evidence);
+            let handler = |operation: &mut dyn FnMut(&RefCell<Portfolio>)| operation(&portfolio);
+            let api = PortfolioApi::from_handler(&handler);
+            let ask = api.bond_clean_price(&id, PriceType::Ask, 10).unwrap();
+            assert_eq!(ask, price);
+            let preview = |strategy| {
+                api.bond_order_requirements(id, account, strategy, OrderSide::Buy, size, ask)
+            };
+            assert!(preview(StrategyId::from("OTHER-001")).is_none());
+            let expected = preview(lane.strategy_id).unwrap();
+            assert_eq!(
+                expected.settlement_ns,
+                accepted.quote.settlement_at.as_u64()
+            );
+            assert_eq!(expected.fee_bound_nanos, fee.amount_nanos);
+            assert_eq!(ledger.borrow().revision(), 0);
+            clock.borrow_mut().set_time((at.as_u64() + 11).into());
+            assert!(api.bond_clean_price(&id, PriceType::Ask, 10).is_none());
+            assert!(preview(lane.strategy_id).is_none());
+            expected
+        };
         let mut projection = ledger.borrow_mut();
         let clock = BondCommandClock::next(&projection, at, accepted.source_sha256).unwrap();
         let reserve = lane
@@ -2525,6 +2578,10 @@ mod tests {
         assert_eq!(
             projection.reserved_bond_order_cash(rub).unwrap(),
             10_002_500_000_005
+        );
+        assert_eq!(
+            preview.cash_required_nanos,
+            projection.reserved_bond_order_cash(rub).unwrap()
         );
         let key = lane.financial_order_id(id, client_order_id).unwrap();
         let reservation = projection.reserved_bond_order(&key).unwrap();

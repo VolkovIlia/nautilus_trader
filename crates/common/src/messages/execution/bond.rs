@@ -145,6 +145,20 @@ pub struct BondSubmissionEvidence {
 /// Implementations must not use future publications or synthesize missing
 /// settlement terms. No broker interaction is authorized by this trait.
 pub trait BondStrategyEvidence {
+    /// Resolve terms for an indicative limit without constructing an order.
+    /// Only published evidence at the supplied simulation time is eligible.
+    ///
+    /// # Errors
+    /// Returns an error if the source cannot price this issue at this time.
+    fn limit_terms(
+        &self,
+        _instrument: InstrumentId,
+        _price: Price,
+        _now: UnixNanos,
+    ) -> anyhow::Result<(&TermsBook, PublishedBondQuote, ExactMoney)> {
+        anyhow::bail!("bond limit preview unavailable")
+    }
+
     /// Resolve quote and fee evidence visible when `RiskEngine` handles a submit.
     ///
     /// # Errors

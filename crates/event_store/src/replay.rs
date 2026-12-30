@@ -3120,6 +3120,18 @@ mod tests {
             &[],
         ),
         cache_mutation(
+            // The sandbox client binds its calculated ledger when registering the route.
+            "bind_sandbox_bond_account",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
+            // LiveNode reattaches the portfolio callback and publishes initial quantities.
+            "bind_sandbox_bond_positions",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
             // Execution client registration restores the reduction policy.
             "set_netting_reduction_required",
             CacheMutationRecoveryClass::SnapshotOwned,

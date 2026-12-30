@@ -57,8 +57,9 @@ from nautilus_trader.model import TraderId
 async def _listing(token: str, instrument: InstrumentId) -> TBankInstrumentProvider:
     client = TBankHistoryClient("sandbox", token, 12)
 
-    if str(instrument).endswith("-TQOB.MOEX"):
-        board = await MoexHistoryClient().bond_board("TQOB", instrument_ids=[instrument])
+    board_code = str(instrument.symbol).rsplit("-", 1)[-1]
+    if board_code in {"TQOB", "TQCB"}:
+        board = await MoexHistoryClient().bond_board(board_code, instrument_ids=[instrument])
         provider = await client.moex_board_bonds(board, [instrument])
         await provider.load("sandbox", token, [instrument], timeout_secs=12)
         return provider
@@ -97,7 +98,6 @@ def _prepare(profile: EntryProfile, token_file: Path) -> tuple[LiveNode, Directe
             data_client=TBANK_CLIENT_ID,
             strategy_id=StrategyId("DirectedCash-001") if bond else None,
             order_id_tag="001" if bond else None,
-            provider=provider if bond else None,
         ),
     )
 

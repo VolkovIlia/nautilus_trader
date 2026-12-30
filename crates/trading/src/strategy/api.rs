@@ -23,7 +23,11 @@ use nautilus_analysis::snapshot::PortfolioStatistics;
 use nautilus_common::factories::OrderFactory;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
-    enums::{ContingencyType, OrderSide, OrderType, TimeInForce, TrailingOffsetType, TriggerType},
+    data::InstrumentClose,
+    enums::{
+        ContingencyType, OrderSide, OrderType, PriceType, TimeInForce, TrailingOffsetType,
+        TriggerType,
+    },
     events::PortfolioSnapshot,
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId, PositionId,
@@ -32,7 +36,7 @@ use nautilus_model::{
     orders::{OrderAny, OrderList},
     types::{Currency, Money, Price, Quantity},
 };
-use nautilus_portfolio::Portfolio;
+use nautilus_portfolio::{Portfolio, bond::BondOrderRequirements};
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
@@ -1175,6 +1179,64 @@ impl<'a> PortfolioApi<'a> {
         self.read(|portfolio| portfolio.net_exposure(instrument_id, None, account_id, None))
     }
 
+    /// Returns a fresh clean percentage from the requested quote side or last trade.
+    #[must_use]
+    pub fn bond_clean_price(
+        &self,
+        instrument_id: &InstrumentId,
+        price_type: PriceType,
+        max_age_ns: u64,
+    ) -> Option<Price> {
+        self.read(|portfolio| portfolio.bond_clean_price(instrument_id, price_type, max_age_ns))
+    }
+
+    /// Returns the clean session close with its original timestamps.
+    #[must_use]
+    pub fn bond_session_close(
+        &self,
+        instrument_id: &InstrumentId,
+        max_age_ns: u64,
+    ) -> Option<InstrumentClose> {
+        self.read(|portfolio| portfolio.bond_session_close(instrument_id, max_age_ns))
+    }
+
+    /// Returns the clean value and accrued interest for the account or one issue.
+    #[must_use]
+    pub fn bond_mark_values(
+        &self,
+        account_id: &AccountId,
+        instrument_id: Option<&InstrumentId>,
+    ) -> Option<(Money, Money)> {
+        self.read(|portfolio| match instrument_id {
+            Some(id) => portfolio.bond_mark_values_for_instrument(account_id, id),
+            None => portfolio.bond_mark_values(account_id),
+        })
+    }
+
+    /// Previews cash and title requirements for a clean-percentage limit.
+    /// Requires a matching simulation route and does not reserve funds or authorize trading.
+    #[must_use]
+    pub fn bond_order_requirements(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+        strategy_id: StrategyId,
+        side: OrderSide,
+        quantity: Quantity,
+        limit: Price,
+    ) -> Option<BondOrderRequirements> {
+        self.read(|portfolio| {
+            portfolio.bond_order_requirements(
+                instrument_id,
+                account_id,
+                strategy_id,
+                side,
+                quantity,
+                limit,
+            )
+        })
+    }
+
     /// Returns settled bond units free of tenders and sale commitments.
     #[must_use]
     pub fn available_bond_quantity(
@@ -1605,6 +1667,27 @@ mod tests {
         assert!(
             api.dated_positions(&StrategyId::from("TEST-001"))
                 .is_empty()
+        );
+        assert_eq!(
+            api.bond_clean_price(&instrument_id, PriceType::Ask, 10),
+            None
+        );
+        assert!(api.bond_session_close(&instrument_id, 10).is_none());
+        assert_eq!(api.bond_mark_values(&account_id, None), None);
+        assert_eq!(
+            api.bond_mark_values(&account_id, Some(&instrument_id)),
+            None
+        );
+        assert!(
+            api.bond_order_requirements(
+                instrument_id,
+                account_id,
+                StrategyId::from("TEST-001"),
+                OrderSide::Buy,
+                Quantity::from(1),
+                Price::from("99.00"),
+            )
+            .is_none()
         );
         assert_eq!(
             api.available_bond_quantity(&instrument_id, &account_id),

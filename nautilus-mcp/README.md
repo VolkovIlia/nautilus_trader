@@ -692,8 +692,10 @@ For this exit, call `positions.close` with `sample.bond_exit.version` as
 `position_version`, an explicit `limit_price` in clean percentage points
 aligned to `sample.bond_exit.clean_percent_tick`, and `expire_time_ns` as a
 decimal string of Unix nanoseconds. Choose a future time no later than
-`sample.bond_exit.latest_expiry_ns`. The native route also enforces its
-settlement window. The request covers all reported units with a reduce-only
+`sample.bond_exit.latest_expiry_ns`, bounded by the native settlement time,
+deployment stop and maturity. Review `settlement_ns`, `fee_bound_rub` and
+`accrued_rub` for the whole holding. Changes to these values invalidate
+the version before submission. The request covers all reported units with a reduce-only
 GTD limit. The idempotency key binds the version, price and expiry.
 Check subsequent reports for acceptance, fills or expiry before pausing.
 
@@ -980,7 +982,10 @@ timestamps with UTC nanoseconds for the intended window, at most 24 hours.
 }
 ```
 
-For a RUB government bond use a TQOB listing such as `SU26238RMFS4-TQOB.MOEX`.
+For RUB bonds use a TQOB listing such as `SU26238RMFS4-TQOB.MOEX` or a TQCB
+listing such as `RU000A105RF6-TQCB.MOEX`. Amortizing issues require a
+complete ISS payment schedule verified by the provider. Both nominal and
+settlement currency must be RUB. The worker rejects foreign principal.
 Set `max_position_units` to the exact purchase size in securities, a multiple
 of the listing lot. Add a `bond` object with a fixed simulated `fee_rub` string
 such as `"0.30"` and an integer `stop_at_ns` after delivery and the planned exit.
@@ -992,12 +997,14 @@ When `sample.entry.bond` is present, use only `orders.limit` with that version,
 `units` equal to `sample.entry.max_units` and `limit_price` equal to
 `sample.entry.ask` in clean percent. Review the RUB cash reserve including
 accrued interest and the fixed fee, settlement time and GTD expiry first.
-The worker repeats the provider preview before submission and rejects a changed
-reservation. The same cash and loss budget applies. Wait for
+The strategy checks the native portfolio requirements again before submission.
+If the opportunity disappears or its reservation changes, the outcome is
+`changed`. Read a new sample before deciding whether to submit another request.
+A risk halt returns `restricted`. The same cash and loss budget applies. Wait for
 `sample.bond_exit` after delivery to request a covered GTD sale.
 Stop orders, brackets and amendments are unavailable for this entry.
 
-On 30 December 2026 three independent paper workers used live T-Bank
+On 30 December 2026 six independent paper workers used live T-Bank
 sandbox quotes and ISS terms. Each accepted one GTD buy through MCP and
 reported a native fill for one security with a fixed simulated fee of
 0.30 RUB. The workers stopped before delivery. This exercise covers the
@@ -1008,6 +1015,9 @@ entry path only. The settlement and exit tests use replay data.
 | SU26238RMFS4 | 49.900         | 6.42          | 505.72                  |
 | SU26243RMFS4 | 65.912         | 8.86          | 668.28                  |
 | SU26240RMFS0 | 55.850         | 27.80         | 586.60                  |
+| RU000A10FA72 | 87.55          | 2.88          | 878.68                  |
+| RU000A1082Y8 | 95.28          | 6.85          | 959.95                  |
+| RU000A10C634 | 79.58          | 8.85          | 804.95                  |
 
 Run the installed worker with a new control file. Point the MCP server at
 that same file via `--paper-control`. Keep the token and profile local.
@@ -1053,7 +1063,9 @@ not force liquidation. A fresh worker has a new simulated balance.
 The native per-order notional cap also applies to exits. Verify any
 rejection and the remaining position before shutdown. Halting new
 orders or stopping the node does not guarantee cancellation or a flat
-account.
+account. On orderly shutdown the directed bond strategy requests cancellation
+of its own working orders for the configured instrument. It leaves filled
+positions intact.
 
 ### Directed paper exits
 

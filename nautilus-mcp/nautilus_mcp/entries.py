@@ -29,7 +29,6 @@ from pydantic import model_validator
 
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import PAPER_FEE
-from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import Bond
 from nautilus_trader.model import ClientId
@@ -39,6 +38,7 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderType
 from nautilus_trader.model import Price
+from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import StrategyId
@@ -84,7 +84,7 @@ class EntryProfile(BaseModel, frozen=True, extra="forbid", strict=True):
     Limit one virtual cash deployment to one listing and one bounded window.
     """
 
-    instrument_id: Annotated[str, Field(pattern=r"^[A-Z0-9]{1,16}-(?:TQBR|TQOB)[.]MOEX$")]
+    instrument_id: Annotated[str, Field(pattern=r"^[A-Z0-9]{1,16}-(?:TQBR|TQOB|TQCB)[.]MOEX$")]
     bond: BondWindow | None = None
     starting_cash_rub: Rub
     max_order_rub: Rub
@@ -110,8 +110,8 @@ class EntryProfile(BaseModel, frozen=True, extra="forbid", strict=True):
         if not 0 < self.close_ns - self.open_ns <= DAY_NS:
             raise ValueError("Invalid deployment window")
 
-        if self.instrument_id.endswith("-TQOB.MOEX") != (self.bond is not None):
-            raise ValueError("TQOB requires a dedicated bond window")
+        if self.instrument_id.endswith(("-TQOB.MOEX", "-TQCB.MOEX")) != (self.bond is not None):
+            raise ValueError("Only TQOB and TQCB require a dedicated bond window")
 
         if self.bond and self.bond.stop_at_ns <= self.close_ns:
             raise ValueError("Expected a post-expiry delivery window")
@@ -242,7 +242,6 @@ class DirectedConfig(StrategyConfig):
         *,
         profile: EntryProfile,
         data_client: ClientId | None = None,
-        provider: TBankInstrumentProvider | None = None,
         strategy_id: StrategyId | None = None,
         order_id_tag: str | None = None,
     ) -> None:
@@ -255,7 +254,6 @@ class DirectedConfig(StrategyConfig):
             raise ValueError("Bond routes require a fixed strategy identity")
         self.data_client = data_client
         self.profile = profile
-        self.provider = provider
 
 
 class DirectedCash(Strategy):
@@ -270,9 +268,6 @@ class DirectedCash(Strategy):
         super().__init__(config)
         self.data_client = config.data_client
         self.profile = config.profile
-        self.provider = config.provider
-        if self.profile.bond and self.provider is None:
-            raise ValueError("Expected the bond route's instrument provider")
         self.instrument_id = InstrumentId.from_str(self.profile.instrument_id)
         self.remaining = self.profile.max_entries
         self._grid: tuple[object, ...] | None = None
@@ -288,11 +283,17 @@ class DirectedCash(Strategy):
 
     def on_stop(self) -> None:
         """
-        Revoke outstanding entry versions and release the subscription.
+        Revoke entries, request cancellation of working bond orders and unsubscribe.
         """
         self.version = uuid.uuid4().hex
 
         if self.profile.bond:
+            if self.cache.orders_open_count(
+                instrument_id=self.instrument_id,
+                strategy_id=self.strategy_id,
+            ):
+                self.cancel_all_orders(self.instrument_id, strategy_only=True)
+
             self.unsubscribe_instrument(self.instrument_id, client_id=self.data_client)
         self.unsubscribe_quotes(self.instrument_id, client_id=self.data_client)
 
@@ -391,7 +392,6 @@ class DirectedCash(Strategy):
 
     def _bond_window(self) -> EntryWindow | None:
         terms = self.profile.bond
-        provider = self.provider
         now = self.clock.timestamp_ns()
         issue = self.cache.instrument(self.instrument_id)
         quote = self.cache.quote(self.instrument_id)
@@ -399,7 +399,6 @@ class DirectedCash(Strategy):
 
         if (
             terms is None
-            or provider is None
             or not self.remaining
             or not self.is_running()
             or not self.profile.open_ns <= now < self.profile.close_ns
@@ -410,33 +409,29 @@ class DirectedCash(Strategy):
             or issue.lot_size <= 0
             or units % issue.lot_size
             or quote is None
-            or not 0 <= now - quote.ts_event <= MAX_AGE_NS
+            or self.portfolio.bond_clean_price(issue.id, PriceType.ASK, MAX_AGE_NS)
+            != quote.ask_price
+            or quote.ask_size.as_decimal() < units
             or not 0 < quote.bid_price.as_decimal() <= quote.ask_price.as_decimal()
             or quote.bid_size.as_decimal() <= 0
         ):
             return None
         budget = self._budget()
-        try:
-            preview = provider.preview_bond_limit(
-                issue,
-                quote,
-                OrderSide.BUY,
-                Quantity.from_decimal_dp(Decimal(units), issue.size_precision),
-                quote.ask_price,
-                terms.fee_nanos,
-                120_000_000_000,
-            )
-        except ValueError:
-            return None
-
-        if preview is None:
-            return None
-        price, settlement, _, accrued, _, cash, _ = preview
+        preview = self.portfolio.bond_order_requirements(
+            issue.id,
+            ACCOUNT,
+            self.strategy_id,
+            OrderSide.BUY,
+            Quantity.from_decimal_dp(Decimal(units), issue.size_precision),
+            quote.ask_price,
+        )
 
         if (
-            price != quote.ask_price
-            or not self.profile.close_ns <= settlement < terms.stop_at_ns
-            or not 0 < cash <= budget * 10**9
+            preview is None
+            or preview.currency != RUB
+            or preview.fee_bound_nanos != terms.fee_nanos
+            or not self.profile.close_ns <= preview.settlement_ns < terms.stop_at_ns
+            or not 0 < preview.cash_required_nanos <= budget * 10**9
         ):
             return None
 
@@ -452,10 +447,10 @@ class DirectedCash(Strategy):
             ask=str(quote.ask_price),
             quote_ns=str(quote.ts_event),
             bond=BondReservation(
-                cash_rub=format(Decimal(cash).scaleb(-9), "f"),
-                accrued_rub=format(Decimal(accrued).scaleb(-9), "f"),
+                cash_rub=format(Decimal(preview.cash_required_nanos).scaleb(-9), "f"),
+                accrued_rub=format(Decimal(preview.accrued_nanos).scaleb(-9), "f"),
                 fee_rub=terms.fee_rub,
-                settlement_ns=str(settlement),
+                settlement_ns=str(preview.settlement_ns),
                 expire_time_ns=str(self.profile.close_ns),
             ),
         )

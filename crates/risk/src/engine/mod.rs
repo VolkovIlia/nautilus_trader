@@ -1217,6 +1217,8 @@ impl RiskEngine {
                 Ok(())
             })
         };
+        let source = Rc::clone(&evidence);
+        let strategy = lane.strategy_id;
         self.register_bond_submit_route(
             instrument,
             Rc::new(move |risk, cmd| {
@@ -1247,7 +1249,10 @@ impl RiskEngine {
             }),
         )?;
         self.register_bond_list_route(instrument, list)?;
-        self.register_bond_modifications_route(instrument, modify)
+        self.register_bond_modifications_route(instrument, modify)?;
+        self.portfolio
+            .bind_bond_order_evidence(account, instrument, strategy, &source);
+        Ok(())
     }
 
     /// Reserve a sandbox GTD order against the bound simulated cash ledger.

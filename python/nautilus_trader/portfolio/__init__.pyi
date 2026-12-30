@@ -11,6 +11,7 @@ from nautilus_trader import model
 __all__ = [
     "BondAccountSnapshot",
     "BondExposure",
+    "BondOrderRequirements",
     "MixedBondValues",
     "Portfolio",
     "PortfolioConfig",
@@ -73,6 +74,25 @@ class BondExposure:
     def realized_nanos(self) -> int: ...
     @property
     def unrealized_nanos(self) -> int: ...
+
+@typing.final
+class BondOrderRequirements:
+    @property
+    def currency(self) -> model.Currency: ...
+    @property
+    def settlement_ns(self) -> int: ...
+    @property
+    def clean_nanos(self) -> int: ...
+    @property
+    def accrued_nanos(self) -> int: ...
+    @property
+    def dirty_nanos(self) -> int: ...
+    @property
+    def fee_bound_nanos(self) -> int: ...
+    @property
+    def cash_required_nanos(self) -> int: ...
+    @property
+    def title_required(self) -> decimal.Decimal: ...
 
 @typing.final
 class MixedBondValues:
@@ -197,6 +217,15 @@ class Portfolio:
     def dated_positions(
         self, strategy_id: model.StrategyId
     ) -> list[tuple[model.AccountId, model.InstrumentId, model.PositionId, decimal.Decimal]]: ...
+    def bond_order_requirements(
+        self,
+        instrument_id: model.InstrumentId,
+        account_id: model.AccountId,
+        strategy_id: model.StrategyId,
+        side: model.OrderSide,
+        quantity: model.Quantity,
+        limit: model.Price,
+    ) -> BondOrderRequirements | None: ...
     def closable_bond_positions(
         self,
         instrument_id: model.InstrumentId,

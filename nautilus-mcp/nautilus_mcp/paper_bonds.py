@@ -32,6 +32,7 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import PositionId
 from nautilus_trader.model import PriceType
+from nautilus_trader.model import Quantity
 from nautilus_trader.trading import Strategy
 
 
@@ -48,6 +49,9 @@ class BondExit(BaseModel):
     units: str
     clean_percent_tick: str
     latest_expiry_ns: str
+    settlement_ns: str
+    fee_bound_rub: str
+    accrued_rub: str
 
 
 class BondClose(BaseModel, frozen=True, extra="forbid", strict=True):
@@ -84,6 +88,9 @@ class BondCycle:
     tick: str
     precision: int
     latest_expiry_ns: int
+    settlement_ns: int
+    fee_bound_nanos: int
+    accrued_nanos: int
 
 
 def _history(strategy: Strategy, holding: Dated) -> frozenset[tuple] | None:
@@ -154,8 +161,23 @@ def bond_cycle(
         or portfolio.available_bond_quantity(issue, account) != units
         or portfolio.closable_bond_positions(issue, account, strategy.strategy_id)
         != [(position, units)]
-        or portfolio.bond_clean_price(issue, PriceType.BID, MAX_AGE_NS) is None
     ):
+        return None
+
+    bid = portfolio.bond_clean_price(issue, PriceType.BID, MAX_AGE_NS)
+    if bid is None:
+        return None
+
+    preview = portfolio.bond_order_requirements(
+        issue,
+        account,
+        strategy.strategy_id,
+        OrderSide.SELL,
+        Quantity.from_decimal_dp(units, bond.size_precision),
+        bid,
+    )
+
+    if preview is None or preview.currency != RUB or preview.title_required != units:
         return None
 
     history = _history(strategy, holding)
@@ -164,4 +186,14 @@ def bond_cycle(
 
     if bond.maturity_at is not None:
         stop_at_ns = min(stop_at_ns, bond.maturity_at - 1)
-    return BondCycle(holding, history, str(bond.price_increment), bond.price_precision, stop_at_ns)
+
+    return BondCycle(
+        holding=holding,
+        history=history,
+        tick=str(bond.price_increment),
+        precision=bond.price_precision,
+        latest_expiry_ns=min(stop_at_ns, preview.settlement_ns),
+        settlement_ns=preview.settlement_ns,
+        fee_bound_nanos=preview.fee_bound_nanos,
+        accrued_nanos=preview.accrued_nanos,
+    )

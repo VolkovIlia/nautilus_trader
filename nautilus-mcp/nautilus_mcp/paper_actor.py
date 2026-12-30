@@ -407,6 +407,9 @@ class PaperActor(DataActor):
             units=format(cycle.holding[3], "f"),
             clean_percent_tick=cycle.tick,
             latest_expiry_ns=str(cycle.latest_expiry_ns),
+            settlement_ns=str(cycle.settlement_ns),
+            fee_bound_rub=format(Decimal(cycle.fee_bound_nanos).scaleb(-9), "f"),
+            accrued_rub=format(Decimal(cycle.accrued_nanos).scaleb(-9), "f"),
         )
 
     def _sample(self) -> Observation:
@@ -536,9 +539,13 @@ class PaperActor(DataActor):
 
     def _idle(self, action: Action, sample: Observation) -> Outcome:
         if isinstance(action, BuyLimit):
-            if not isinstance(self.target, DirectedCash) or sample.entry is None:
+            if (
+                not isinstance(self.target, DirectedCash)
+                or self.target.instrument_id != self.instrument
+            ):
                 return "restricted"
-            return self.target.enter(action)
+
+            return self.target.enter(action) if sample.entry is not None else "changed"
 
         if isinstance(action, (Protection, ClosePosition)) and sample.position is None:
             return "changed"

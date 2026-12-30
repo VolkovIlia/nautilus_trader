@@ -34,7 +34,7 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 
-use super::{ExecutionEngine, PositionApplication, previous_fill};
+use super::{ExecutionEngine, FillAuthority, PositionApplication, previous_fill};
 use crate::reconciliation::{
     SnapshotFills, fill_precedes_snapshot_reconciled_position,
     generate_external_order_status_events, generate_reconciliation_order_events,
@@ -87,10 +87,15 @@ impl<'a> ReportReconciler<'a> {
     /// Returns whether the engine applied and published the event, projecting historical fills onto the order alone.
     pub fn process(&mut self, event: &OrderEventAny) -> bool {
         let application = self.engine.position_application(event);
-        self.apply(event, application)
+        self.apply(event, application, FillAuthority::Native)
     }
 
-    fn apply(&mut self, event: &OrderEventAny, application: PositionApplication) -> bool {
+    fn apply(
+        &mut self,
+        event: &OrderEventAny,
+        application: PositionApplication,
+        authority: FillAuthority,
+    ) -> bool {
         if let (Some(snapshot), OrderEventAny::Filled(fill)) = (self.snapshot.as_deref_mut(), event)
             && fill.reconciliation
             && !snapshot.is_empty()
@@ -99,7 +104,7 @@ impl<'a> ReportReconciler<'a> {
         {
             let applied = self
                 .engine
-                .handle_event_with_position_application(event, application);
+                .handle_event_with_position_application_authority(event, application, authority);
 
             if applied {
                 snapshot.apply(id, fill, previous_px);
@@ -109,7 +114,7 @@ impl<'a> ReportReconciler<'a> {
         }
 
         self.engine
-            .handle_event_with_position_application(event, application)
+            .handle_event_with_position_application_authority(event, application, authority)
     }
 
     fn snapshot_order(
@@ -301,6 +306,7 @@ impl<'a> ReportReconciler<'a> {
             if !self.apply(
                 &fill,
                 PositionApplication::SnapshotCovered { replacement: None },
+                FillAuthority::Native,
             ) {
                 return;
             }
@@ -420,7 +426,11 @@ impl<'a> ReportReconciler<'a> {
                 PositionApplication::Apply
             };
 
-            self.apply(&event, application);
+            self.apply(
+                &event,
+                application,
+                FillAuthority::VerifiedReport(report.report_id),
+            );
         }
     }
 
@@ -550,7 +560,12 @@ impl<'a> ReportReconciler<'a> {
                 ts_now,
                 self.engine.config.allow_overfills,
             ) {
-                self.process(&event);
+                let application = self.engine.position_application(&event);
+                self.apply(
+                    &event,
+                    application,
+                    FillAuthority::VerifiedReport(fill.report_id),
+                );
             }
 
             order = self

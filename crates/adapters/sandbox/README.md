@@ -110,6 +110,42 @@ limit can leave gaps even with a healthy quote stream. Wait for fresh
 definitions before retrying a stale preview. A change to the route's
 pinned terms requires a new route.
 
+On a registered T-Bank simulated bond route or a dedicated
+`BondStrategyReplayConfig` replay, call the same read-only portfolio method
+from a strategy before sending an order.
+
+```python
+requirements = self.portfolio.bond_order_requirements(
+    instrument_id, account_id, self.strategy_id, OrderSide.BUY, units, clean_limit
+)
+if requirements is not None:
+    self.log.info(f"Cash required in nanounits: {requirements.cash_required_nanos}")
+```
+
+Pass a native `Quantity` in individual securities and a `Price` in clean
+percent. A Rust strategy reads the same requirements through its
+`PortfolioApi`. Use the registered strategy ID for the route.
+
+```rust
+let requirements = self.strategy_id().and_then(|strategy_id| {
+    self.portfolio().bond_order_requirements(
+        instrument_id,
+        account_id,
+        strategy_id,
+        OrderSide::Buy,
+        units,
+        clean_limit,
+    )
+});
+```
+
+The result includes the settlement timestamp in nanoseconds, clean amount,
+accrued interest, dirty amount, fee bound, required cash and required title.
+Amounts use the returned currency. A sale requires title and cash for fees.
+Missing, stale or mismatched evidence returns `None`. Historical evidence
+must match the portfolio clock exactly. The query checks neither available
+depth nor wallet capacity and leaves reservations unchanged.
+
 Match the strategy, trader, execution client,
 account and opening RUB cash to the node configuration. The route handle's
 `cash_rub_nanos()` returns settled cash, order reserves and pending settlement

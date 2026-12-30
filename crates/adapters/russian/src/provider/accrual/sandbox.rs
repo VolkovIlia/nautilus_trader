@@ -69,6 +69,18 @@ impl PublishedEvidence {
 }
 
 impl BondStrategyEvidence for PublishedEvidence {
+    fn limit_terms(
+        &self,
+        instrument: InstrumentId,
+        price: Price,
+        now: UnixNanos,
+    ) -> anyhow::Result<(&TermsBook, PublishedBondQuote, ExactMoney)> {
+        let quote = self
+            .quote(instrument, price, now)?
+            .context("stale sandbox bond publication")?;
+        Ok((&self.book, quote, self.fee))
+    }
+
     fn submission(
         &self,
         command: &SubmitOrder,
@@ -78,9 +90,7 @@ impl BondStrategyEvidence for PublishedEvidence {
             .order_init
             .price
             .context("missing simulated bond limit")?;
-        let quote = self
-            .quote(command.instrument_id, price, now)?
-            .context("stale sandbox bond publication")?;
+        let (_, quote, _) = self.limit_terms(command.instrument_id, price, now)?;
         let source_sha256 = evidence_digest(&serde_json::to_vec(&(
             "sandbox-bond-submit",
             command,

@@ -1112,7 +1112,7 @@ impl DynamicBondSettlementModule {
         lane: &BondCommandLane,
         bond: &Bond,
         cache: Rc<RefCell<Cache>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<AccountId> {
         anyhow::ensure!(
             lane.scope == self.scope
                 && bond.id().venue == self.venue
@@ -1137,7 +1137,7 @@ impl DynamicBondSettlementModule {
         }
         *self.native_order_cache.borrow_mut() = Some(cache);
 
-        Ok(())
+        Ok(self.account)
     }
 
     pub(crate) fn enable_registered_replay(

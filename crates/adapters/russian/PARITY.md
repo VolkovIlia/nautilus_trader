@@ -1838,8 +1838,11 @@ clean, accrued, dirty = provider.published_bond_basket_valuation_nanos(
 )
 ```
 
-For an observed clean price, Rust and Python strategies can use
-`Portfolio.bond_clean_price(instrument_id, price_type, max_age_ns)`.
+A Rust strategy reads an observed clean price with
+`self.portfolio().bond_clean_price(&instrument_id, PriceType::Bid, max_age_ns)`.
+The same interface exposes `bond_session_close`, `bond_mark_values` and
+[simulated order requirements](../sandbox/README.md).
+In Python use `self.portfolio.bond_clean_price(instrument_id, price_type, max_age_ns)`.
 BID and ASK require both sides on tick in whole lots with a positive spread.
 LAST requires a trade. The portfolio clock must reach the observation's
 availability time and the definition must have been available by then.
@@ -9539,3 +9542,50 @@ sandbox archive grant. It distinguishes a reported zero settlement from
 missing evidence. Exercise and physical delivery use synthetic BacktestEngine
 inputs. Production expiry, delivery and broker-side recovery still require
 separate evidence for each account and instrument.
+
+The exposure cap permits sales that reduce an existing long. A separate
+read-only production reconciliation matched the broker reports for 20 trades
+and identified seven holdings. Four of 13 retained opening orders had different
+client request IDs on repeated broker reads. None of the four belonged to
+the local order journal. The startup identity check remains mandatory.
+No production order was submitted during these checks.
+
+After the upstream merge, simulated LiveNode and BacktestEngine used the
+same strategy on two consecutive T-Bank sandbox quotes for each issue below.
+An isolated account started with 2,000 RUB per run. Each bought one security
+on the second quote and charged a fixed simulated fee of 0.30 RUB. BacktestNode
+read the saved ticks through Parquet both in one batch and one row per chunk.
+Both modes matched the execution and published one available unit after
+replayed settlement. The MCP worker separately submitted one simulated GTD
+purchase per issue using fresh quotes.
+
+| TQOB issue   | Clean fill (%) | Accrued RUB | Settled RUB balance |
+| ------------ | -------------: | ----------: | ------------------: |
+| SU26238RMFS4 |         49.908 |        6.42 |            1,494.20 |
+| SU26243RMFS4 |         65.912 |        8.86 |            1,331.72 |
+| SU26240RMFS0 |         55.850 |       27.80 |            1,413.40 |
+
+These runs establish simulated entry and replay parity. Broker-side
+settlement, real fees and production exits require independent evidence.
+
+The same LiveNode to BacktestEngine and BacktestNode comparison covered
+three TQCB issues. The first limit was 87.60. The ask moved from 87.55 to
+87.56 before the simulated fill. Both replay paths used the later price.
+
+| TQCB issue   | Clean fill (%) | Accrued RUB | Settled RUB balance |
+| ------------ | -------------: | ----------: | ------------------: |
+| RU000A10FA72 |          87.56 |        2.88 |            1,121.22 |
+| RU000A1082Y8 |          95.28 |        6.85 |            1,040.05 |
+| RU000A10C634 |          79.49 |        8.85 |            1,195.95 |
+
+The directed paper worker obtained its clean limit requirements through
+Portfolio, with no separate MCP valuation. It filled RU000A10FA72 and
+RU000A1082Y8 on independent streams. A request on RU000A10C634 returned
+`restricted` before submission. RU000A105RF6 produced no fresh opportunity
+in its window. A separate depth read was 272 seconds old while status
+permitted limit orders. RU000A10C3M0 required foreign principal terms.
+
+In a separate replay, directed entry reserves matched all three TQOB runs
+and the last two TQCB runs. After delivery, synthetic next-session bids
+exercised the covered exit and returned each wallet to zero securities.
+The synthetic exit prices provide no evidence about future returns.

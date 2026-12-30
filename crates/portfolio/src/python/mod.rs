@@ -26,19 +26,19 @@ use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::{
     accounts::AccountAny,
     data::InstrumentClose,
-    enums::PriceType,
+    enums::{OrderSide, PriceType},
     events::PortfolioSnapshot,
     financial::TermsBook,
     identifiers::{AccountId, InstrumentId, PositionId, StrategyId, Venue},
     instruments::Bond,
     python::account::account_any_to_pyobject,
-    types::{Currency, Money, Price},
+    types::{Currency, Money, Price, Quantity},
 };
 use pyo3::{prelude::*, types::PyDict};
 use rust_decimal::Decimal;
 
 use crate::{
-    bond::{BondAccountSnapshot, BondExposure, BondMark},
+    bond::{BondAccountSnapshot, BondExposure, BondMark, BondOrderRequirements},
     config::PortfolioConfig,
     mixed::MixedBondValues,
     portfolio::{Portfolio, resolve_account},
@@ -701,6 +701,27 @@ impl PyPortfolio {
         self.0.borrow().dated_positions(&strategy_id)
     }
 
+    /// Read native limit requirements on the current strategy clock without reserving funds.
+    #[pyo3(name = "bond_order_requirements")]
+    fn py_bond_order_requirements(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+        strategy_id: StrategyId,
+        side: OrderSide,
+        quantity: Quantity,
+        limit: Price,
+    ) -> Option<BondOrderRequirements> {
+        self.0.borrow().bond_order_requirements(
+            instrument_id,
+            account_id,
+            strategy_id,
+            side,
+            quantity,
+            limit,
+        )
+    }
+
     /// Settled bond position IDs with free quantities and no active order or pending fill.
     #[pyo3(name = "closable_bond_positions")]
     fn py_closable_bond_positions(
@@ -809,6 +830,7 @@ pub fn portfolio(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PortfolioConfig>()?;
     m.add_class::<PyPortfolio>()?;
     m.add_class::<PyBondAccountSnapshot>()?;
+    m.add_class::<BondOrderRequirements>()?;
     m.add_class::<BondExposure>()?;
     m.add_class::<MixedBondValues>()?;
     Ok(())

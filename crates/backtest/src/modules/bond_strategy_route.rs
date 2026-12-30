@@ -66,6 +66,7 @@ pub struct BondStrategySamplingConfig {
 }
 
 pub(crate) struct ReplayEvidence {
+    book: TermsBook,
     instrument: InstrumentId,
     settlements: BTreeMap<UnixNanos, MixedBondSettlementEvidence>,
     fee: ExactMoney,
@@ -120,6 +121,7 @@ impl BondStrategyReplayConfig {
             );
         }
         Ok(ReplayEvidence {
+            book,
             instrument: bond.id(),
             settlements,
             fee: self.order_fee,
@@ -141,6 +143,16 @@ impl ReplayEvidence {
 }
 
 impl BondStrategyEvidence for ReplayEvidence {
+    fn limit_terms(
+        &self,
+        instrument: InstrumentId,
+        price: Price,
+        now: UnixNanos,
+    ) -> anyhow::Result<(&TermsBook, PublishedBondQuote, ExactMoney)> {
+        anyhow::ensure!(instrument == self.instrument, "wrong bond issue");
+        Ok((&self.book, self.quote(now, price)?, self.fee))
+    }
+
     fn submission(
         &self,
         command: &SubmitOrder,

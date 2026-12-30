@@ -37,6 +37,28 @@ pub struct BondMark {
     pub quote: PublishedBondQuote,
 }
 
+/// Limit-order requirements in settlement currency nanounits and individual
+/// securities. No cash, title or market liquidity has been reserved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.portfolio")
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.portfolio", frozen, get_all, from_py_object)
+)]
+pub struct BondOrderRequirements {
+    pub currency: Currency,
+    pub settlement_ns: u64,
+    pub clean_nanos: i128,
+    pub accrued_nanos: i128,
+    pub dirty_nanos: i128,
+    pub fee_bound_nanos: i128,
+    pub cash_required_nanos: i128,
+    pub title_required: Decimal,
+}
+
 /// Exact per-instrument values; unsettled trades are separate from title.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(

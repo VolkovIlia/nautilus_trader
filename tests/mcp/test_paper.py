@@ -20,6 +20,7 @@ import asyncio
 import json
 import sqlite3
 import time
+import traceback
 from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
@@ -51,6 +52,7 @@ from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import PositionId
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
@@ -85,8 +87,16 @@ def _worker(path: Path) -> bool:
 
 def _expect_worker_failure(path: Path, error_type: type[Exception], message: str) -> None:
     # Consume the traceback on the node thread. Native nodes are thread-affine.
-    with pytest.raises(error_type, match=message):
+    with pytest.raises(error_type, match=message) as raised:
         _worker(path)
+
+    # A failed final observation can chain the original supervision failure.
+    # Release both sets of native references before this thread returns.
+    error: BaseException | None = raised.value
+    while error is not None:
+        if error.__traceback__ is not None:
+            traceback.clear_frames(error.__traceback__)
+        error = error.__context__
 
 
 async def _wait(client, key: str, expected: str) -> dict:
@@ -1408,6 +1418,7 @@ def bond_actor() -> PaperActor:
         nominal_currency=rub,
         quote_currency=rub,
         lot_size=Decimal(10),
+        size_precision=0,
         price_precision=2,
         price_increment=Price.from_str("0.05"),
         maturity_at=None,
@@ -1443,6 +1454,15 @@ def bond_actor() -> PaperActor:
     portfolio.closable_bond_positions.return_value = [(position, units)]
     portfolio.available_bond_quantity.return_value = units
     portfolio.bond_clean_price.return_value = Price.from_str("99.05")
+
+    portfolio.bond_order_requirements.return_value = Mock(
+        currency=rub,
+        title_required=units,
+        settlement_ns=actor.stop_at_ns + 1,
+        fee_bound_nanos=300_000_000,
+        accrued_nanos=20_000_000_000,
+    )
+
     return actor
 
 
@@ -1622,12 +1642,51 @@ def test_bond_exit_rechecks_at_dispatch(bond_actor, change: str) -> None:
         assert opportunity is None
 
 
+@pytest.mark.parametrize("change", ["settlement_ns", "fee_bound_nanos", "accrued_nanos", "missing"])
+def test_bond_exit_requires_current_settlement(bond_actor, change: str) -> None:
+    """
+    Expiry cannot exceed settlement and the queued version binds settlement economics.
+    """
+    from nautilus_mcp.paper_bonds import BondClose
+
+    actor = bond_actor
+    preview = actor.target.portfolio.bond_order_requirements
+    terms = preview.return_value
+    terms.settlement_ns = actor.stop_at_ns - 10_000_000_000
+    actor.poll(None)
+    offer = actor.mailbox.latest().bond_exit
+    assert offer.latest_expiry_ns == offer.settlement_ns == str(terms.settlement_ns)
+
+    request = BondClose(
+        position_version=offer.version,
+        limit_price="99.05",
+        expire_time_ns=offer.latest_expiry_ns,
+    )
+
+    now = time.time_ns()
+    assert request.matches(offer, now)
+    late = request.model_copy(update={"expire_time_ns": str(terms.settlement_ns + 1)})
+    assert not late.matches(offer, now)
+    actor.mailbox.commands.put((request, now))
+
+    if change == "missing":
+        preview.return_value = None
+    else:
+        setattr(terms, change, getattr(terms, change) + 1)
+    actor.poll(None)
+    assert actor.outcome == "changed"
+    actor.target.close_position_limit.assert_not_called()
+
+
 async def _close_paper_bond(server: FastMCP, deployment: str, expiry: int) -> None:
     async with create_connected_server_and_client_session(server) as client:
         report = await client.call_tool("reports.strategy", {})
         assert report.structuredContent is not None
         opportunity = report.structuredContent["sample"]["bond_exit"]
         assert opportunity["units"] == "10"
+        assert Decimal(opportunity["fee_bound_rub"]) == Decimal("0.30")
+        assert Decimal(opportunity["accrued_rub"]) == Decimal(20)
+        assert int(opportunity["settlement_ns"]) == expiry + 30_000_000_000
         result = await client.call_tool(
             "positions.close",
             {
@@ -1784,11 +1843,16 @@ async def _buy_paper_bond(server: FastMCP, deployment: str) -> None:
         assert not result.isError
 
 
-@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("board", ["TQOB", "TQCB"])
+@pytest.mark.parametrize(
+    "revision",
+    ["same", "accrual", "gap", "stop", "over_budget", "halt", "expiry"],
+)
 def test_directed_bond_rechecks_reservation(
     share_definition: dict,
     tmp_path: Path,
-    changed: bool,
+    board: str,
+    revision: str,
 ) -> None:
     """
     Reject late accrual changes and reconcile the native GTD purchase at settlement.
@@ -1801,7 +1865,7 @@ def test_directed_bond_rechecks_reservation(
 
     base = time.time_ns()
     second = 1_000_000_000
-    bond, config = _paper_bond_replay(share_definition, base, "TQOB")
+    bond, config = _paper_bond_replay(share_definition, base, board)
     server, deployment, path = _paper_server(tmp_path, bond.id)
     actor = PaperActor()
     actor.instrument = bond.id
@@ -1820,41 +1884,67 @@ def test_directed_bond_rechecks_reservation(
         bond=BondWindow(fee_rub="0.30", stop_at_ns=base + 80 * second),
     )
 
-    provider = Mock(spec=TBankInstrumentProvider)
-
-    def preview(accrued: int) -> tuple:
-        dirty = (4900 + accrued) * second
-
-        return (
-            Price.from_str("98.00"),
-            base + 10 * second,
-            4900 * second,
-            accrued * second,
-            dirty,
-            dirty + 300_000_000,
-            Decimal(0),
+    replay = json.loads(config)
+    template = replay["settlements"][0]
+    # The control timer samples at 250 ms intervals. A missed publication
+    # invalidates the version even if the next quote is unchanged.
+    revised_accrual = {"accrual": "2.1", "over_budget": "10"}.get(revision, "2")
+    replay["settlements"] = [
+        template
+        | {
+            "trade_at": base + offset * second,
+            "accrued_per_bond": accrued,
+        }
+        for offset, accrued in enumerate(
+            ("10", "2", revised_accrual, "2"),
+            start=1,
         )
+    ]
+
+    if revision != "gap":
+        replay["settlements"].extend(
+            template | {"trade_at": base + 2 * second + step * 250_000_000} for step in (1, 2, 3)
+        )
+    observed = []
 
     class Passive(DirectedCash):
         def on_quote(self, quote: QuoteTick) -> None:
+            def requirements(account: str, side: OrderSide, units: str):
+                return self.portfolio.bond_order_requirements(
+                    bond.id,
+                    AccountId(account),
+                    self.strategy_id,
+                    side,
+                    Quantity.from_str(units),
+                    quote.ask_price,
+                )
+
             if quote.ts_init == base + second:
-                provider.preview_bond_limit.return_value = preview(100)
                 assert self.entry_window() is None
-                provider.preview_bond_limit.return_value = preview(20)
+                assert requirements("MOEX-002", OrderSide.BUY, "10") is None
+                assert requirements("MOEX-001", OrderSide.BUY, "1") is None
+                sale = requirements("MOEX-001", OrderSide.SELL, "10")
+                assert sale is not None
+                assert sale.cash_required_nanos == 300_000_000
+                assert sale.title_required == Decimal(10)
+                assert sale.dirty_nanos == 5000 * 10**9
+                observed.append("over budget")
+            elif quote.ts_init == base + 2 * second:
                 assert self.entry_window() is not None
                 actor.poll(None)
                 _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
                 asyncio.run(_buy_paper_bond(server, deployment))
+                observed.append("queued")
+            elif quote.ts_init == base + 3 * second:
                 _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
-
-                if changed:
-                    provider.preview_bond_limit.return_value = preview(21)
+                if revision == "halt":
+                    actor.mailbox.restricted.set()
                 actor.poll(None)
+                observed.append("revalidated")
 
     owner = Passive(
         DirectedConfig(
             profile=profile,
-            provider=provider,
             strategy_id=StrategyId("Passive-001"),
             order_id_tag="001",
         ),
@@ -1863,7 +1953,7 @@ def test_directed_bond_rechecks_reservation(
     actor.target = owner
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
     try:
-        engine.add_bond_strategy_replay_json(config, bond)
+        engine.add_bond_strategy_replay_json(json.dumps(replay), bond)
         engine.add_actor(actor)
         engine.add_strategy(owner)
         engine.add_data(
@@ -1871,22 +1961,33 @@ def test_directed_bond_rechecks_reservation(
                 QuoteTick(
                     bond.id,
                     Price.from_str("97.99"),
-                    Price.from_str("98.00"),
+                    Price.from_str("98.01" if revision == "expiry" and offset == 4 else "98.00"),
                     Quantity.from_str("10"),
                     Quantity.from_str("10"),
                     base + offset * second,
                     base + offset * second,
                 )
-                for offset in (1, 2)
+                for offset in (1, 2, 3, 4)
+                if revision != "stop" or offset < 4
             ],
         )
-        engine.run(start=base, end=base + 11 * second)
+        end = 4 if revision == "stop" else 11
+        engine.run(start=base, end=base + end * second)
+        assert observed == ["over budget", "queued", "revalidated"]
         orders = owner.cache.orders(strategy_id=owner.strategy_id)
         wallet = owner.cache.account(AccountId("MOEX-001"))
         assert wallet is not None
 
-        if changed:
-            assert actor.outcome == "changed"
+        if revision in {"stop", "expiry"}:
+            assert actor.outcome == "submit_requested"
+            (order,) = orders
+            expected = OrderStatus.CANCELED if revision == "stop" else OrderStatus.EXPIRED
+            assert order.status == expected
+            assert order.filled_qty == Quantity.from_str("0")
+            assert owner.portfolio.is_completely_net_flat()
+            assert wallet.balance_free(Currency.from_str("RUB")) == Money.from_str("10000 RUB")
+        elif revision != "same":
+            assert actor.outcome == ("restricted" if revision == "halt" else "changed")
             assert not orders
             assert owner.remaining == 1
             assert wallet.balance_total(Currency.from_str("RUB")) == Money.from_str("10000 RUB")
@@ -1899,3 +2000,38 @@ def test_directed_bond_rechecks_reservation(
             assert wallet.balance_total(Currency.from_str("RUB")) == Money.from_str("5079.70 RUB")
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("instrument", "stop_at_ns"),
+    [
+        ("SBER-TQBR.MOEX", 30),
+        ("SU26238RMFS4-TQOB.MOEX", None),
+        ("RU000A105RF6-TQCB.MOEX", None),
+        ("RU000A105RF6-TQCB.MOEX", 20),
+        ("SU26238RMFS4-TQOB.MOEX", 19),
+    ],
+)
+def test_directed_profile_rejects_mismatched_settlement_window(
+    instrument: str,
+    stop_at_ns: int | None,
+) -> None:
+    """
+    Reject a board mismatch or a worker deadline before delivery can occur.
+    """
+    from nautilus_mcp.entries import BondWindow
+    from nautilus_mcp.entries import EntryProfile
+
+    bond = BondWindow(fee_rub="0.30", stop_at_ns=stop_at_ns) if stop_at_ns else None
+    with pytest.raises(ValueError, match=r"bond window|delivery window"):
+        EntryProfile(
+            instrument_id=instrument,
+            starting_cash_rub="2000.00",
+            max_order_rub="1000.00",
+            max_position_units=1,
+            max_loss_rub="1000.00",
+            max_entries=1,
+            open_ns=10,
+            close_ns=20,
+            bond=bond,
+        )

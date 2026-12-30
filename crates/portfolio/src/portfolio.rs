@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     convert::Infallible,
     fmt::Debug,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -38,7 +38,7 @@ use nautilus_common::{
     },
     clock::Clock,
     enums::LogColor,
-    messages::execution::bond::BondCommandLane,
+    messages::execution::bond::{BondCommandLane, BondStrategyEvidence},
     msgbus::{self, MessagingSwitchboard, TypedHandler, TypedIntoHandler},
     timer::{TimeEvent, TimeEventCallback},
 };
@@ -61,12 +61,15 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     position::{Position, PositionReplayEvent},
-    types::{AccountBalance, Currency, MarginBalance, Money, Price},
+    types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
 
 use self::mixed_snapshots::DatedMetric;
-use crate::{config::PortfolioConfig, manager::AccountsManager, mixed::MixedInstrumentValue};
+use crate::{
+    bond::BondOrderRequirements, config::PortfolioConfig, manager::AccountsManager,
+    mixed::MixedInstrumentValue,
+};
 
 // Sized for post-run backtest analysis (e.g. ~11 days at 1s cadence, or years
 // at per-minute cadence), long-lived live deployments should consume snapshots
@@ -164,7 +167,12 @@ impl DatedPositions {
     }
 }
 
+type BondEvidence = Weak<dyn BondStrategyEvidence>;
+
 struct PortfolioState {
+    // Configured routes survive a portfolio reset. Only the execution and
+    // risk components retain the evidence source for the route's lifetime.
+    bond_evidence: AHashMap<(AccountId, InstrumentId, StrategyId), BondEvidence>,
     accounts: AccountsManager,
     analyzer: PortfolioAnalyzer,
     unrealized_pnls: IndexMap<InstrumentId, Money>,
@@ -453,6 +461,7 @@ impl PortfolioState {
             net_positions: IndexMap::new(),
             mixed_net_positions: IndexMap::new(),
             mixed_position_revisions: AHashMap::new(),
+            bond_evidence: AHashMap::new(),
             dated_positions: AHashMap::new(),
             pending_calcs: AHashSet::new(),
             bar_close_prices: AHashMap::new(),
@@ -3454,6 +3463,72 @@ impl Portfolio {
                 None
             }
         }
+    }
+
+    /// Share a registered simulation route's pricing source with strategy readers.
+    /// Dropping the route also disables future previews.
+    pub fn bind_bond_order_evidence(
+        &self,
+        account: AccountId,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        source: &Rc<dyn BondStrategyEvidence>,
+    ) {
+        self.inner
+            .borrow_mut()
+            .bond_evidence
+            .insert((account, instrument, strategy), Rc::downgrade(source));
+    }
+
+    /// Price a clean-percentage limit on the portfolio clock using the same
+    /// settlement terms and fee bound as the registered simulation route.
+    /// Returns None without applicable evidence. Does not check liquidity,
+    /// authorize an order or change wallet reservations.
+    #[must_use]
+    pub fn bond_order_requirements(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+        strategy_id: StrategyId,
+        side: OrderSide,
+        quantity: Quantity,
+        limit: Price,
+    ) -> Option<BondOrderRequirements> {
+        let source = self
+            .inner
+            .try_borrow()
+            .ok()?
+            .bond_evidence
+            .get(&(account_id, instrument_id, strategy_id))?
+            .upgrade()?;
+        let now = self.clock.try_borrow().ok()?.timestamp_ns();
+        let cache = self.cache.try_borrow().ok()?;
+        let InstrumentAny::Bond(bond) = cache.instrument(&instrument_id)? else {
+            return None;
+        };
+        bond.validate_observation_size(quantity).ok()?;
+        bond.validate_observation_price(limit).ok()?;
+        let (book, quote, fee) = source.limit_terms(instrument_id, limit, now).ok()?;
+        if quote.trade_at != now
+            || quote.clean_percent != limit.as_decimal()
+            || quote.settlement_at <= now
+            || bond.ts_init() > now
+        {
+            return None;
+        }
+        let cost = bond
+            .order_economics(book, &quote, side, quantity.as_decimal(), fee)
+            .ok()?;
+        Some(BondOrderRequirements {
+            currency: fee.currency,
+            settlement_ns: quote.settlement_at.as_u64(),
+            clean_nanos: cost.consideration.clean.amount_nanos,
+            accrued_nanos: cost.consideration.accrued.amount_nanos,
+            dirty_nanos: cost.consideration.dirty().ok()?.amount_nanos,
+            fee_bound_nanos: fee.amount_nanos,
+            cash_required_nanos: cost.cash_required.amount_nanos,
+            title_required: cost.title_required,
+        })
     }
 
     /// Track a bound simulated bond wallet through order and settlement transitions.

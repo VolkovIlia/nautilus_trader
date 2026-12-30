@@ -4408,13 +4408,18 @@ for boundary in (3, 4):
             globals.set_item("limit", Price::from("99.00")).unwrap();
             py.run(c_str!(r#"
 class BondRoundTrip(Strategy):
+    def requirements(self):
+        return self.portfolio.bond_order_requirements(instrument, account, self.strategy_id, buy, size, limit)
+
     def on_start(self):
+        self.early = self.requirements()
         self.fills = []
         self.clock.set_time_alert_ns("entry", 2)
         self.clock.set_time_alert_ns("exit", 7)
 
     def on_time_event(self, event):
         if event.name == "entry":
+            self.preview = self.requirements()
             self.submit_order(self.order_factory.limit(instrument, buy, size, limit, time_in_force=gtd, expire_time=5))
         elif event.name == "exit":
             self.close_position_limit(account, self.pid, limit, gtd, 9)
@@ -4422,6 +4427,18 @@ class BondRoundTrip(Strategy):
     def on_order_filled(self, event):
         self.pid = event.position_id
         self.fills.append((event.ts_event, str(event.last_qty), str(event.commission)))
+
+def check_preview(owner):
+    assert owner.early is None
+    row = owner.preview
+    assert row.currency == rub and row.settlement_ns == 6
+    assert row.clean_nanos == 1_584_000_000_000
+    assert row.accrued_nanos == 24_680_000_000
+    assert row.dirty_nanos == 1_608_680_000_000
+    assert row.fee_bound_nanos == 1_000_000_000
+    assert row.cash_required_nanos == 1_609_680_000_000
+    assert row.title_required == 0
+    assert owner.requirements() is None
 
 cfg = type("Cfg", (), {"strategy_id": "PY-BOND-001"})()
 strategy = BondRoundTrip(cfg)
@@ -4466,6 +4483,7 @@ expected = [(3, "1", "1.00 RUB"), (4, "1", "0.00 RUB"), (8, "2", "1.00 RUB")]
             py.run(
                 c_str!(
                     r#"
+check_preview(strategy)
 assert strategy.fills == expected, strategy.fills
 assert strategy.cache.account(account).balance_total(rub).as_decimal() == 4030
 assert strategy.portfolio.is_completely_net_flat()
@@ -4515,6 +4533,7 @@ for chunk, sampled, skip in ((None, False, False), (1, False, False), (None, Tru
     routed = BondRoundTrip(cfg)
     node.add_strategy("bond", routed)
     result, = node.run()
+    check_preview(routed)
     if skip:
         assert routed.fills == [(4, "2", "1.00 RUB"), (8, "2", "1.00 RUB")], routed.fills
     else:
