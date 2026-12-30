@@ -97,6 +97,12 @@ pub enum ClientConnectionIssue {
     /// The broker reported an account operation that the client cannot reconcile.
     #[error("unrecognized account operation during reconciliation")]
     UnrecognizedAccountOperation,
+    /// The broker changed the placement timestamp of an identified order.
+    #[error("broker order date changed")]
+    BrokerOrderDateChanged,
+    /// Order identities changed between two otherwise reconciled opening histories.
+    #[error("baseline broker order identities changed")]
+    OpeningOrderIdentityChanged,
     /// A retained execution has no corresponding broker operation.
     #[error("broker operation missing for executed order")]
     MissingExecutionOperation,

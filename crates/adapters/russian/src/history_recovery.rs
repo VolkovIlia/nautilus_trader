@@ -15,7 +15,7 @@ pub use cash_audit::SandboxCashAudit;
 pub(crate) use clearing::ContractCashUpdate;
 pub use clearing::{OptionExpirationPosting, VariationMarginPosting};
 use jiff::Timestamp;
-use nautilus_common::cache::external_netting_position_id;
+use nautilus_common::{cache::external_netting_position_id, clients::ClientConnectionIssue};
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -695,10 +695,13 @@ impl ReconciledSpotHistory {
         for execution in &next.executions {
             if let Some(prior) = baseline.remove(execution.operation_id.as_str()) {
                 anyhow::ensure!(
-                    prior.matches_opening(execution, true)
-                        && self.orders.get(&execution.operation_id)
-                            == next.orders.get(&execution.operation_id),
+                    prior.matches_opening(execution, true),
                     "confirmed opening execution changed"
+                );
+                anyhow::ensure!(
+                    self.orders.get(&execution.operation_id)
+                        == next.orders.get(&execution.operation_id),
+                    ClientConnectionIssue::OpeningOrderIdentityChanged
                 );
                 continue;
             }
@@ -8426,6 +8429,23 @@ pub(crate) mod tests {
         let len = path.metadata().unwrap().len();
         let mut journal = crate::order_journal::OrderJournal::reopen(&path, "account").unwrap();
         journal.retain_rest_spot_baseline(result.clone()).unwrap();
+        assert_eq!(path.metadata().unwrap().len(), len);
+        let mut changed_request = result.clone();
+        changed_request.orders.get_mut("buy").unwrap().request_id = "private-request".into();
+
+        for error in [
+            result
+                .verify_retained_extension(&changed_request, &[], &HashSet::new())
+                .unwrap_err(),
+            journal
+                .retain_rest_spot_baseline(changed_request)
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                error.downcast_ref::<ClientConnectionIssue>(),
+                Some(&ClientConnectionIssue::OpeningOrderIdentityChanged)
+            );
+        }
         assert_eq!(path.metadata().unwrap().len(), len);
         let mut conflict = result.clone();
         conflict.executions[0].trades[0].id = TradeId::from("different-trade");

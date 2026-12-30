@@ -11,6 +11,7 @@ use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_common::{
     cache::Cache,
+    clients::ClientConnectionIssue,
     messages::execution::{ModifyOrder, SubmitOrder},
 };
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
@@ -3288,7 +3289,7 @@ impl BrokerOrderObservation {
             prior.order_date.is_none()
                 || self.order_date.is_none()
                 || self.order_date == prior.order_date,
-            "broker order date changed"
+            ClientConnectionIssue::BrokerOrderDateChanged
         );
 
         for old in &prior.stages {

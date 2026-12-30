@@ -314,6 +314,14 @@ request IDs for older orders, the snapshot fails with a count of the
 conflicts. Matching venue IDs and cash amounts cannot establish that the
 client request identities are interchangeable.
 
+During live reconciliation, an order date change on the same request and
+exchange order stops startup with `broker order date changed`. A conflicting
+order in a retained opening can produce `baseline broker order identities
+changed`. Both diagnostics omit broker IDs and response text. Preserve the
+journal and compare the original placement timestamp, exchange order ID and
+request ID against broker evidence before retrying. A later response without
+a placement timestamp does not clear a previously confirmed date.
+
 For private investigation, downcast the Rust error to
 `history_recovery::LegacyRequestConflict` and inspect `venue_order_ids()` and
 `orders_checked()`. In Python, the corresponding `RuntimeError` exposes

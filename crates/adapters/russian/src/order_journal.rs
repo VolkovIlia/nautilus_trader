@@ -15,7 +15,7 @@ use std::{
 use anyhow::Context;
 use nautilus_common::{
     cache::Cache,
-    clients::UndispatchedOrderList,
+    clients::{ClientConnectionIssue, UndispatchedOrderList},
     messages::execution::{
         GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports, SubmitOrder,
     },
@@ -2135,7 +2135,7 @@ impl OrderJournal {
             prior.verify_replay(&history)?;
             anyhow::ensure!(
                 prior.orders == history.orders,
-                "baseline broker order identities changed"
+                ClientConnectionIssue::OpeningOrderIdentityChanged
             );
             return Ok(());
         }
@@ -13631,6 +13631,61 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[rstest::rstest]
+    fn changed_broker_order_date_after_sparse_restart_is_redacted_and_rejected() {
+        use crate::orders::BrokerOrderStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dated.jsonl");
+        let order = prepared();
+        let id = order.request_id();
+        let mut journal = OrderJournal::create(&path, order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        let original = BrokerOrderObservation {
+            request_id: id,
+            venue_order_id: "private-venue-id".into(),
+            status: BrokerOrderStatus::Cancelled,
+            lots_requested: order.lots(),
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 13.into(),
+            order_date: Some(11.into()),
+        };
+        journal.observe(original.clone()).unwrap();
+        journal
+            .observe(BrokerOrderObservation {
+                order_date: None,
+                observed_at: 14.into(),
+                ..original.clone()
+            })
+            .unwrap();
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(&path, order.account()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let error = journal
+            .observe(BrokerOrderObservation {
+                order_date: Some(12.into()),
+                observed_at: 15.into(),
+                ..original.clone()
+            })
+            .unwrap_err()
+            .context("private broker response");
+        assert_eq!(
+            ClientConnectionIssue::describe_failure(ClientId::from("TBANK"), &error),
+            "TBANK (broker order date changed)"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(journal.latest(id).unwrap().order_date, original.order_date);
+        journal
+            .observe(BrokerOrderObservation {
+                observed_at: 16.into(),
+                ..original
+            })
+            .unwrap();
     }
 
     #[rstest::rstest]

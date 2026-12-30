@@ -86,8 +86,12 @@ impl ReconciledSpotHistory {
                 .get(id)
                 .context("missing refreshed opening order")?;
             anyhow::ensure!(
-                baseline.orders.get(id) == Some(order) && prior.matches_opening(fresh, false),
-                "retained opening execution or order changed"
+                prior.matches_opening(fresh, false),
+                "retained opening execution changed"
+            );
+            anyhow::ensure!(
+                baseline.orders.get(id) == Some(order),
+                ClientConnectionIssue::OpeningOrderIdentityChanged
             );
             let Some(saved) = prior
                 .opening
