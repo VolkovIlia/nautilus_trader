@@ -628,6 +628,12 @@ impl VerifiedInstrument {
         ))
     }
 
+    pub(crate) fn requires_reported_bond_quote(&self) -> bool {
+        let row = &self.source["instrument"];
+        self.manifest.family == InstrumentFamily::Bond
+            && (row["indexedNominalFlag"] == true || row["amortizationFlag"] == true)
+    }
+
     // Historical accrual and coupon credits come from executed operations.
     // Floating coupons need explicit evidence that principal is not indexed.
     pub(crate) fn production_bond_history_nominal(&self) -> anyhow::Result<Decimal> {
@@ -2170,15 +2176,19 @@ impl TBankInstrumentUniverse {
         );
         self.check_position_scope()?;
         self.check_fx_environment(client)?;
-        let indexed = self
+        let dated = self
             .manifests
             .iter()
             .filter(|m| {
-                self.iss_rub_bonds.get(&m.mapping.instrument)
-                    == Some(&accrual::RubPrincipal::Indexed)
+                matches!(
+                    self.iss_rub_bonds.get(&m.mapping.instrument),
+                    Some(
+                        accrual::RubPrincipal::Indexed | accrual::RubPrincipal::Amortization { .. }
+                    )
+                )
             })
             .collect::<Vec<_>>();
-        let boards = self.refresh_boards(client, &indexed).await?;
+        let boards = self.refresh_boards(client, &dated).await?;
         let book = self.current_book();
         let verified = client
             .verify_history_inventory(&self.manifests, &book)
@@ -2192,7 +2202,7 @@ impl TBankInstrumentUniverse {
                     .await?;
             }
         }
-        let cut = client
+        let mut cut = client
             .production_cash_history_cut(account, verified, max_age_ns, max_pages)
             .await?;
         let end = get_atomic_clock_realtime().get_time_ns();
@@ -2201,6 +2211,7 @@ impl TBankInstrumentUniverse {
         for board in boards.values() {
             board.check_refresh_time(end)?;
         }
+        cut.boards = boards;
         Ok(cut)
     }
 
@@ -2213,6 +2224,16 @@ impl TBankInstrumentUniverse {
         client: &TBankClient,
     ) -> anyhow::Result<Vec<VerifiedInstrument>> {
         self.verify_manifests(client, self.manifests.iter()).await
+    }
+
+    pub(crate) async fn verify_history_with_boards(
+        &self,
+        client: &TBankClient,
+    ) -> anyhow::Result<(
+        Vec<VerifiedInstrument>,
+        HashMap<String, crate::moex::IssBondBoard>,
+    )> {
+        self.verify_with_boards(client, self.manifests.iter()).await
     }
 
     async fn verify_manifests<'a>(

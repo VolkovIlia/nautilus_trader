@@ -15,6 +15,8 @@
 
 //! Read-only production account reconciliation and limit order previews.
 
+use std::collections::HashMap;
+
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
@@ -38,6 +40,7 @@ use crate::{
     financial_inventory::PositionInventory,
     financial_stream::{FinancialObservation, MissingInitialSnapshot},
     history_recovery,
+    moex::IssBondBoard,
     orders::{OrderInstruction, PreparedOrder},
     provider::{InstrumentFamily, InstrumentManifest, VerifiedInstrument},
     reconciliation, risk,
@@ -238,6 +241,7 @@ impl ProductionCashHistoryAudit {
 }
 
 pub(crate) struct CashHistoryCut {
+    pub(crate) boards: HashMap<String, IssBondBoard>,
     window: ObservationWindow,
     after: ProductionCashAudit,
     opened_at: UnixNanos,
@@ -269,7 +273,7 @@ impl CashHistoryCut {
             &self.operations,
             &self.after.inventory,
             &self.verified,
-            Some(quotes),
+            Some(quotes.with_boards(&self.boards)),
         )?;
         self.check_opening_window(&opening)?;
         Ok(opening)
@@ -311,6 +315,7 @@ impl CashHistoryCut {
         Vec<VerifiedInstrument>,
     )> {
         let Self {
+            boards,
             window,
             after,
             opened_at,
@@ -326,7 +331,7 @@ impl CashHistoryCut {
                 operations,
                 &after.inventory,
                 &verified,
-                quotes,
+                quotes.with_boards(&boards),
             )?
         } else {
             history_recovery::replay_production(
@@ -926,6 +931,7 @@ impl TBankClient {
             "production history account changed"
         );
         Ok(CashHistoryCut {
+            boards: HashMap::new(),
             window,
             after,
             opened_at,

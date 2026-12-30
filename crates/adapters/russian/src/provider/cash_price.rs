@@ -41,8 +41,23 @@ struct CashPreviewRisk<'a> {
 }
 
 impl TBankInstrumentUniverse {
-    // Current settlement evidence admits an indexed listing to a read-only
-    // audit. Indexed fills require independent broker report quotes during replay.
+    // Current settlement evidence admits a listing to an audit only.
+    // Variable principal requires independent broker reports for every fill.
+    fn dated_price_board<'a>(
+        &self,
+        boards: &'a HashMap<String, IssBondBoard>,
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<Option<&'a IssBondBoard>> {
+        let id = item.manifest.mapping.instrument;
+        match self.iss_rub_bonds.get(&id) {
+            Some(RubPrincipal::Amortization { .. }) => boards
+                .get(ticker_and_board(&id)?.1)
+                .map(Some)
+                .context("missing amortization board"),
+            _ => self.indexed_price_board(boards, item),
+        }
+    }
+
     pub(super) async fn check_history_bond(
         &self,
         client: &TBankClient,
@@ -50,7 +65,7 @@ impl TBankInstrumentUniverse {
         item: &VerifiedInstrument,
         book: &TermsBook,
     ) -> anyhow::Result<()> {
-        if let Some(board) = self.indexed_price_board(boards, item)? {
+        if let Some(board) = self.dated_price_board(boards, item)? {
             self.check_publication_accrual(client, boards, item, book)
                 .await?;
             let at = get_atomic_clock_realtime().get_time_ns();
@@ -123,16 +138,7 @@ impl TBankClient {
             let item = self.verify_instrument(manifest, &book).await?;
             provider.check_listing(&item)?;
             let observed_at = item.observed_at;
-            // Only a standalone estimate can use today's repayment schedule.
-            // Account replay still requires historical execution evidence.
-            let settlement_board = match provider.iss_rub_bonds.get(&request.instrument_id) {
-                Some(RubPrincipal::Amortization { .. }) => Some(
-                    boards
-                        .get(ticker_and_board(&request.instrument_id)?.1)
-                        .context("missing amortization board")?,
-                ),
-                _ => provider.indexed_price_board(&boards, &item)?,
-            };
+            let settlement_board = provider.dated_price_board(&boards, &item)?;
 
             if settlement_board.is_some() {
                 provider

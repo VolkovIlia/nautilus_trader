@@ -316,13 +316,13 @@ impl OpeningTerms {
                 let wire = Money::deserialize(&state["initialSecurityPrice"])?;
 
                 if execution.bond_cash.is_some()
-                    && verified.source["instrument"]["indexedNominalFlag"] == true
+                    && verified.requires_reported_bond_quote()
                     && wire.currency.eq_ignore_ascii_case("rub")
                 {
                     // A cash bound can be verified without inventing a percentage limit.
                     quotes
-                        .context("missing indexed limit reports")?
-                        .check_indexed_limit(verified, execution, wire.rub_nanos(false)?)?;
+                        .context("missing reported limit reports")?
+                        .check_reported_limit(verified, execution, wire.rub_nanos(false)?)?;
                     None
                 } else {
                     let nanos = if verified.manifest.family == InstrumentFamily::Future {

@@ -29,7 +29,7 @@ pub(crate) use self::{
 };
 use crate::{
     bond_valuation::BondSettlements,
-    broker_report::{BrokerReportCoverage, BrokerReportTask, ExecutionReports, validate_tasks},
+    broker_report::{BrokerReportCoverage, BrokerReportTask, validate_tasks},
     class_recovery::{ClassReservation, WorkingReservations},
     common::segment,
     history_recovery,
@@ -2090,10 +2090,14 @@ impl TBankClient {
                 } => Some(self.execution_reports(account, tasks).await?),
                 _ => None,
             };
-            let quotes = reports.as_ref().map(ExecutionReports::quotes);
             let access = self.account_access(account).await?;
             let opened = access.opened_at.context("missing account opening time")?;
-            let verified = universe.verify_all(self).await?;
+            let (verified, boards) = universe.verify_history_with_boards(self).await?;
+            // Pin the same verified schedules for the opening, both reads of
+            // operations, individual order stages and the original limit.
+            let quotes = reports
+                .as_ref()
+                .map(|pages| pages.quotes().with_boards(&boards));
 
             if matches!(scope, HistoryScope::Delivery) {
                 anyhow::ensure!(
@@ -2231,6 +2235,10 @@ impl TBankClient {
                 "account access or chronology changed"
             );
             universe.check_inventory_terms(&verified, as_of)?;
+            for board in boards.values() {
+                board.check_refresh_time(as_of)?;
+            }
+
             if let Some(left) = left {
                 unencumbered_cash_balance(&before, &left, &after, &withdrawal, as_of, max_age_ns)?;
             } else {

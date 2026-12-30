@@ -401,7 +401,7 @@ impl TBankClient {
     ) -> anyhow::Result<(ProductionCashHistoryAudit, BrokerReportCoverage)> {
         let (mut coverage, mut rows) = self.load_broker_reports(cut.account(), tasks).await?;
         let (audit, history, verified) =
-            cut.reconcile_with_quotes(Some(ReportedBondQuotes(&rows)))?;
+            cut.reconcile_with_quotes(Some(ReportedBondQuotes::new(&rows)))?;
         verify_replayed_coverage(&history, &verified, &mut rows, &mut coverage)?;
         Ok((audit, coverage))
     }
@@ -418,7 +418,7 @@ impl TBankClient {
     )> {
         let (mut coverage, mut rows) = self.load_broker_reports(cut.account(), tasks).await?;
         let (audit, history, verified) =
-            cut.reconcile_with_quotes(Some(ReportedBondQuotes(&rows)))?;
+            cut.reconcile_with_quotes(Some(ReportedBondQuotes::new(&rows)))?;
         let settlements = verify_replayed_coverage(&history, &verified, &mut rows, &mut coverage)?;
         coverage.require_complete()?;
         Ok((audit, history, verified, settlements))
@@ -436,7 +436,7 @@ impl TBankClient {
         let (mut coverage, mut rows) = self.load_broker_reports(cut.account(), tasks).await?;
         // Never publish the prefix until the entire ledger agrees with the
         // same report pages, custody and current RUB balance.
-        let quotes = ReportedBondQuotes(&rows);
+        let quotes = ReportedBondQuotes::new(&rows);
         let opening = cut.reported_opening(quotes)?;
         let (audit, history, verified) = cut.reconcile_with_quotes(Some(quotes))?;
         verify_replayed_coverage(&history, &verified, &mut rows, &mut coverage)?;
@@ -668,7 +668,7 @@ pub(crate) struct ExecutionReports {
 
 impl ExecutionReports {
     pub(crate) fn quotes(&self) -> ReportedBondQuotes<'_> {
-        ReportedBondQuotes(&self.rows)
+        ReportedBondQuotes::new(&self.rows)
     }
 
     pub(crate) fn verify(
@@ -685,11 +685,28 @@ impl ExecutionReports {
 }
 
 // Borrow only the account-bound report pages used for the final coverage
-// check. A current nominal cannot convert an indexed historical execution.
+// check. A current nominal cannot convert a variable-principal execution.
 #[derive(Clone, Copy)]
-pub(crate) struct ReportedBondQuotes<'a>(&'a ReportRows);
+pub(crate) struct ReportedBondQuotes<'a> {
+    rows: &'a ReportRows,
+    boards: Option<&'a HashMap<String, crate::moex::IssBondBoard>>,
+}
 
-impl ReportedBondQuotes<'_> {
+impl<'a> ReportedBondQuotes<'a> {
+    fn new(rows: &'a ReportRows) -> Self {
+        Self { rows, boards: None }
+    }
+
+    pub(crate) fn with_boards(
+        self,
+        boards: &'a HashMap<String, crate::moex::IssBondBoard>,
+    ) -> Self {
+        Self {
+            boards: Some(boards),
+            ..self
+        }
+    }
+
     fn trade(
         &self,
         issue: &VerifiedInstrument,
@@ -698,13 +715,37 @@ impl ReportedBondQuotes<'_> {
         let figi = issue.source["instrument"]["figi"]
             .as_str()
             .filter(|figi| !figi.is_empty())
-            .context("missing indexed bond FIGI")?;
-        self.0
+            .context("missing reported bond FIGI")?;
+        let row = self
+            .rows
             .get(&(id, figi.to_owned()))
-            .context("missing indexed bond trade in broker reports")
+            .context("missing bond trade in broker reports")?;
+
+        if issue.source["instrument"]["amortizationFlag"] == true {
+            let board = self
+                .boards
+                .and_then(|boards| boards.get(&issue.manifest.class_code))
+                .context("missing verified amortization board for historical fill")?;
+            let face =
+                board.historical_principal(issue.manifest.mapping.instrument, row.at_seconds)?;
+            let units = i128::from(row.units);
+            let clean = row
+                .bond_cash
+                .context("missing amortizing trade cash")?
+                .clean_nanos;
+            anyhow::ensure!(
+                issue.source["instrument"]["indexedNominalFlag"] == false
+                    && units > 0
+                    && clean % units == 0
+                    && crate::history_recovery::clean_bond_quote(clean / units, face)?
+                        == row.price_nanos,
+                "historical principal disagrees with reported clean quote"
+            );
+        }
+        Ok(row)
     }
 
-    pub(crate) fn check_indexed_limit(
+    pub(crate) fn check_reported_limit(
         self,
         issue: &VerifiedInstrument,
         execution: &HistoricalSpotExecution,
@@ -712,18 +753,18 @@ impl ReportedBondQuotes<'_> {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             unit_limit > 0 && !execution.trades.is_empty(),
-            "invalid indexed cash limit"
+            "invalid reported cash limit"
         );
 
         for trade in &execution.trades {
             let row = self.trade(issue, trade.id)?;
             let clean = row
                 .bond_cash
-                .context("missing indexed settlement")?
+                .context("missing reported settlement")?
                 .clean_nanos;
             let limit = unit_limit
                 .checked_mul(i128::from(trade.units))
-                .context("indexed limit overflow")?;
+                .context("reported limit overflow")?;
             anyhow::ensure!(
                 row.units == trade.units
                     && row.price_nanos == trade.price_nanos
@@ -732,13 +773,13 @@ impl ReportedBondQuotes<'_> {
                         OrderSide::Buy => clean <= limit,
                         OrderSide::Sell => clean >= limit,
                     },
-                "indexed cash limit disagrees with reported trade"
+                "reported cash limit disagrees with reported trade"
             );
         }
         Ok(())
     }
 
-    pub(crate) fn indexed_quote(
+    pub(crate) fn reported_quote(
         self,
         issue: &VerifiedInstrument,
         id: TradeId,
@@ -748,7 +789,7 @@ impl ReportedBondQuotes<'_> {
         let row = self.trade(issue, id)?;
         let cash = row
             .bond_cash
-            .context("missing indexed bond percentage quote")?;
+            .context("missing reported bond percentage quote")?;
         let price = Decimal::try_from_i128_with_scale(row.price_nanos, 9)?;
         anyhow::ensure!(
             issue.manifest.mapping.lot_size == 1
@@ -756,7 +797,7 @@ impl ReportedBondQuotes<'_> {
                 && cash.clean_nanos == clean_nanos
                 && issue.min_price_increment > Decimal::ZERO
                 && price.checked_rem(issue.min_price_increment) == Some(Decimal::ZERO),
-            "indexed report quantity, clean amount or quote grid mismatch"
+            "bond report quantity, clean amount or quote grid mismatch"
         );
         Ok(row.price_nanos)
     }
@@ -834,9 +875,9 @@ fn reconcile_bond_trade(
 ) -> anyhow::Result<()> {
     match (instrument.manifest.family, row.bond_cash, remaining) {
         (InstrumentFamily::Bond, Some(cash), Some(balance)) => {
-            // Indexed amounts were matched per fill to the independent
+            // Variable principal amounts were matched per fill to the independent
             // operation price during replay. Fixed faces also allow inversion.
-            if instrument.source["instrument"]["indexedNominalFlag"] != true {
+            if !instrument.requires_reported_bond_quote() {
                 let units = i128::from(row.units);
                 let nominal = instrument.production_bond_history_nominal()?;
                 anyhow::ensure!(
@@ -869,7 +910,7 @@ fn verify_coverage(
     coverage: &mut BrokerReportCoverage,
 ) -> anyhow::Result<()> {
     // Retained journals and manifest-only audits have no per-trade
-    // comparison of indexed clean cash against the report during replay.
+    // comparison of variable-principal clean cash against the report during replay.
     for item in instruments {
         if item.manifest.family == InstrumentFamily::Bond {
             item.production_bond_history_nominal()?;
@@ -958,8 +999,8 @@ fn verify_replayed_coverage(
         anyhow::ensure!(
             missing == 0
                 || instrument.manifest.family != InstrumentFamily::Bond
-                || instrument.source["instrument"]["indexedNominalFlag"] != true,
-            "incomplete indexed bond report coverage"
+                || !instrument.requires_reported_bond_quote(),
+            "incomplete bond report coverage"
         );
         anyhow::ensure!(
             fee_nanos <= execution.commission_nanos
@@ -1345,6 +1386,49 @@ mod tests {
         assert_eq!(result.is_ok(), valid, "{result:?}");
     }
 
+    fn historical_board(payment: &str) -> HashMap<String, crate::moex::IssBondBoard> {
+        let listing = json!({"securities":{
+            "columns":["SECID","BOARDID","ISIN","SECTYPE","LOTSIZE","MINSTEP","STATUS",
+                "FACEVALUE","FACEUNIT","ACCRUEDINT","SETTLEDATE","CURRENCYID"],
+            "data":[["SU46020RMFS2","TQOB","RU000A0GN9A7","3",1,0.001,"A",1000,"SUR",
+                2,"2026-01-08","SUR"]]
+        }});
+        let leg = |date: &str, percent: i64| {
+            json!([
+                "RU000A0GN9A7",
+                "fixture",
+                10000,
+                date,
+                1000,
+                2000,
+                "RUB",
+                percent,
+                percent * 20,
+                percent * 20,
+                "amortization",
+                "SU46020RMFS2",
+                "TQOB"
+            ])
+        };
+        let data = json!({"amortizations":{
+            "columns":["isin","name","issuevalue","amortdate","facevalue","initialfacevalue",
+                "faceunit","valueprc","value","value_rub","data_source","secid","primary_boardid"],
+            "data":[leg("2025-01-01",25),leg(payment,25),leg("2032-01-01",50)]
+        }});
+        let at = nautilus_core::UnixNanos::from(1_767_744_000_000_000_000_u64);
+        let board = crate::moex::IssBondBoard::from_response(
+            &serde_json::to_vec(&listing).unwrap(),
+            at,
+            "TQOB",
+        )
+        .unwrap();
+        let id = board.listings()[0].id;
+        let board = board
+            .with_amortization(id, &serde_json::to_vec(&data).unwrap(), at)
+            .unwrap();
+        HashMap::from([("TQOB".to_owned(), board)])
+    }
+
     #[rstest::rstest]
     #[case("valid", true)]
     #[case("closed", true)]
@@ -1361,9 +1445,10 @@ mod tests {
     #[case("wrong FIGI", false)]
     #[case("different order", false)]
     #[case("before placement", false)]
-    fn indexed_history_uses_report_quotes_and_independent_operation_cash(
+    fn variable_principal_history_uses_report_quotes_and_independent_operation_cash(
         #[case] change: &str,
         #[case] valid: bool,
+        #[values(false, true)] amortizing: bool,
     ) {
         use nautilus_model::financial::ReportedBondValuation;
 
@@ -1372,18 +1457,33 @@ mod tests {
         let (start, end, mut issue, mut inventory, mut operations) = spot_fixture();
         let money =
             |units: i64, nano: i32| json!({"currency":"rub","units":units.to_string(),"nano":nano});
-        let id = InstrumentId::from("SU52004RMFS7-TQOB.MOEX");
+        let ticker = if amortizing {
+            "SU46020RMFS2"
+        } else {
+            "SU52004RMFS7"
+        };
+        let id = InstrumentId::from(format!("{ticker}-TQOB.MOEX").as_str());
         issue.manifest.family = InstrumentFamily::Bond;
         issue.manifest.mapping.instrument = id;
         issue.manifest.mapping.lot_size = 1;
         issue.manifest.class_code = "TQOB".into();
-        issue.manifest.ticker = "SU52004RMFS7".into();
+        issue.manifest.ticker = ticker.into();
         issue.source = json!({"instrument":{
             "figi":"BBG000000000","indexedNominalFlag":true,"perpetualFlag":false,
             "amortizationFlag":false,"floatingCouponFlag":false,
             "placementDate":"2021-01-01T00:00:00Z","maturityDate":"2032-01-01T00:00:00Z",
             "initialNominal":money(1000,0),"nominal":money(1527,230_000_000)
         }});
+        let mut boards = HashMap::new();
+
+        if amortizing {
+            let row = &mut issue.source["instrument"];
+            row["amortizationFlag"] = json!(true);
+            row["indexedNominalFlag"] = json!(false);
+            row["initialNominal"] = money(2000, 0);
+            row["nominal"] = money(1000, 0);
+            boards = historical_board("2026-01-05");
+        }
         inventory.holdings[0].instrument = id;
         inventory.holdings[0].quantity = 3;
         inventory.holdings[0].unblocked = 3;
@@ -1400,7 +1500,7 @@ mod tests {
         ]);
         let leg = |n: i64, clean: i64, nano: i32| {
             let mut row = report_trade();
-            row["ticker"] = json!("SU52004RMFS7");
+            row["ticker"] = json!(ticker);
             row["classCode"] = json!("TQOB");
             row["tradeId"] = json!(format!("trade-{n}"));
             row["quantity"] = json!(n.to_string());
@@ -1478,13 +1578,35 @@ mod tests {
         .unwrap();
         let mut coverage = BrokerReportCoverage::default();
         let instruments = [issue];
+        let raw_quotes = ReportedBondQuotes::new(&rows);
+        let quotes = raw_quotes.with_boards(&boards);
+
+        if amortizing && change == "valid" {
+            let replay = |quotes| {
+                replay_reported_production(
+                    start,
+                    end,
+                    operations.clone(),
+                    &inventory,
+                    &instruments,
+                    quotes,
+                )
+            };
+            assert!(replay(raw_quotes).is_err());
+            // The same trade would be ambiguous on payment day, or at the
+            // wrong percentage after a repayment already reduced the face.
+            let alternatives = ["2026-01-02", "2026-01-01"].map(historical_board);
+            for changed in &alternatives {
+                assert!(replay(raw_quotes.with_boards(changed)).is_err());
+            }
+        }
         let opening = crate::history_recovery::cash_opening_with_quotes(
             start,
             end,
             &operations,
             &inventory,
             &instruments,
-            Some(ReportedBondQuotes(&rows)),
+            Some(quotes),
         );
 
         if valid {
@@ -1504,11 +1626,12 @@ mod tests {
             operations,
             &inventory,
             &instruments,
-            ReportedBondQuotes(&rows),
+            quotes,
         )
         .and_then(|history| {
             if change == "valid" {
                 let execution = &history.executions[0];
+                let quotes = ReportedBondQuotes::new(&rows).with_boards(&boards);
                 let date = "2026-01-02T10:00:00Z";
                 let mut state = json!({
                     "orderId":execution.operation_id, "orderRequestId":"request",
@@ -1523,12 +1646,12 @@ mod tests {
                     ]
                 });
                 let check = |raw| crate::history_recovery::verify_reported_order(
-                    execution, &instruments[0], raw, ReportedBondQuotes(&rows));
+                    execution, &instruments[0], raw, quotes);
                 state["orderType"] = json!("ORDER_TYPE_LIMIT");
                 state["initialSecurityPrice"] = money(1201,500_000_000);
                 let order = check(state.clone()).unwrap();
                 let confirm = |raw: &Value| execution.clone().confirm_opening_with_quotes(
-                    &order, &instruments[0], raw, Some(ReportedBondQuotes(&rows)));
+                    &order, &instruments[0], raw, Some(quotes));
                 confirm(&state).unwrap();
                 state["initialSecurityPrice"] = money(1201,499_999_999);
                 assert!(confirm(&state).is_err());
@@ -1791,7 +1914,7 @@ mod tests {
                 start,
                 operations,
                 &instruments,
-                ReportedBondQuotes(&reports),
+                ReportedBondQuotes::new(&reports),
             )
         };
         rows.push(json!({
@@ -1819,7 +1942,7 @@ mod tests {
                 &precise.executions[0],
                 &instruments[0],
                 raw,
-                ReportedBondQuotes(&reports),
+                ReportedBondQuotes::new(&reports),
             )
         };
         confirm(state.clone()).unwrap();

@@ -929,7 +929,7 @@ impl IssBondBoard {
         Ok(face)
     }
 
-    pub(super) fn check_refresh_time(&self, now: UnixNanos) -> anyhow::Result<()> {
+    pub(crate) fn check_refresh_time(&self, now: UnixNanos) -> anyhow::Result<()> {
         let at = self.received_at();
         anyhow::ensure!(
             now >= at && now.as_u64() - at.as_u64() <= 120_000_000_000 && day(now)? == day(at)?,

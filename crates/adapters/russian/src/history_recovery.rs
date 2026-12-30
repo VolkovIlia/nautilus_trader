@@ -1667,15 +1667,15 @@ fn verify_order_totals(
             } else if execution.bond_cash.is_some() {
                 if stage.price.currency.eq_ignore_ascii_case("pt.") {
                     stage.price.value.decimal()?.mantissa()
-                } else if verified.source["instrument"]["indexedNominalFlag"] == true {
+                } else if verified.requires_reported_bond_quote() {
                     let amount = stage
                         .price
                         .rub_nanos(false)?
                         .checked_mul(i128::from(trade.units))
-                        .context("indexed order stage amount overflow")?;
+                        .context("reported order stage amount overflow")?;
                     quotes
-                        .context("missing indexed order stage reports")?
-                        .indexed_quote(verified, trade.id, trade.units, amount)?
+                        .context("missing reported order stage reports")?
+                        .reported_quote(verified, trade.id, trade.units, amount)?
                 } else {
                     clean_bond_quote(
                         stage.price.rub_nanos(false)?,
@@ -2456,15 +2456,13 @@ fn spot_ledger(
         traded_contract |= contract.is_some();
         let bond = verified.manifest.family == InstrumentFamily::Bond
             && (production || matches!(scope, ReplayScope::Spot));
-        let indexed = match scope {
-            ReplayScope::Reported(quotes)
-                if bond && verified.source["instrument"]["indexedNominalFlag"] == true =>
-            {
+        let reported = match scope {
+            ReplayScope::Reported(quotes) if bond && verified.requires_reported_bond_quote() => {
                 Some(quotes)
             }
             _ => None,
         };
-        let bond_nominal = if bond && indexed.is_none() {
+        let bond_nominal = if bond && reported.is_none() {
             Some(verified.production_bond_history_nominal()?)
         } else {
             None
@@ -2527,9 +2525,9 @@ fn spot_ledger(
                 id,
                 at,
                 units: qty,
-                price_nanos: if let Some(quotes) = indexed {
+                price_nanos: if let Some(quotes) = reported {
                     verified.require_bond_window(at, at)?;
-                    quotes.indexed_quote(verified, id, qty, amount)?
+                    quotes.reported_quote(verified, id, qty, amount)?
                 } else if let Some(nominal) = bond_nominal {
                     clean_bond_quote(price, nominal)?
                 } else {

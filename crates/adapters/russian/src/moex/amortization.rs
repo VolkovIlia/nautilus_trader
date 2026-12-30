@@ -456,6 +456,40 @@ impl IssBondBoard {
         self.schedules.get(&id)?.trailing_dates
     }
 
+    // A trade timestamp alone cannot resolve the principal on a repayment
+    // date. Do not select either side of the transition without evidence.
+    pub(crate) fn historical_principal(
+        &self,
+        id: InstrumentId,
+        trade_seconds: u64,
+    ) -> anyhow::Result<Decimal> {
+        let date = Timestamp::from_second(i64::try_from(trade_seconds)?)?
+            .to_zoned(TimeZone::get("Europe/Moscow")?)
+            .date();
+        let schedule = self
+            .schedules
+            .get(&id)
+            .context("missing historical repayments")?;
+        anyhow::ensure!(
+            trade_seconds <= self.received_at().as_u64() / 1_000_000_000,
+            "execution postdates principal evidence"
+        );
+        let mut face = schedule.initial;
+
+        for &(payment, amount) in &schedule.repayments {
+            anyhow::ensure!(payment != date, "ambiguous principal on repayment date");
+
+            if payment > date {
+                break;
+            }
+            face = face
+                .checked_sub(amount)
+                .context("historical principal overflow")?;
+        }
+        anyhow::ensure!(face > Decimal::ZERO, "execution after final repayment");
+        Ok(face)
+    }
+
     pub(crate) fn repayments(&self, id: InstrumentId) -> anyhow::Result<&[(Date, Decimal)]> {
         self.schedules
             .get(&id)
@@ -598,6 +632,13 @@ mod tests {
         };
         let rows = json!([previous, current, final_payment]);
         let verified = attach(rows.clone()).unwrap();
+        // Midnight in Moscow follows the first payment day.
+        assert!(verified.historical_principal(id, 75_599).is_err());
+        assert_eq!(
+            verified.historical_principal(id, 75_600).unwrap(),
+            Decimal::from(600)
+        );
+        assert!(verified.historical_principal(id, 100_001).is_err());
         let mut renamed = rows.clone();
         renamed[1][1] = json!("renamed");
         let same = attach(renamed).unwrap();
