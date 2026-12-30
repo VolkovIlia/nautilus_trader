@@ -116,11 +116,16 @@ def _fresh(event: int, received: int, now: int, age: int) -> None:
         raise ValueError("Stale or inconsistent market observation")
 
 
-def register_market(server: FastMCP, catalog: "Catalog", client: TBankHistoryClient) -> None:
+def register_market(
+    server: FastMCP,
+    catalog: "Catalog",
+    client: TBankHistoryClient,
+    lock: asyncio.Lock,
+) -> None:
     """
     Restrict broker reads to unique catalog listings with matching native lot sizes.
     """
-    reader = _MarketReader(catalog, client)
+    reader = _MarketReader(catalog, client, lock)
     server.add_tool(reader.current_quotes, name="market.current_quotes", annotations=READ)
     server.add_tool(reader.current_depth, name="market.current_depth", annotations=READ)
     server.add_tool(reader.batch_status, name="market.batch_status", annotations=READ)
@@ -144,10 +149,10 @@ def _instrument_ids(
 
 
 class _MarketReader:
-    def __init__(self, catalog: "Catalog", client: TBankHistoryClient) -> None:
+    def __init__(self, catalog: "Catalog", client: TBankHistoryClient, lock: asyncio.Lock) -> None:
         self.catalog = catalog
         self.client = client
-        self.lock = asyncio.Lock()
+        self.lock = lock
 
     @asynccontextmanager
     async def _selection(

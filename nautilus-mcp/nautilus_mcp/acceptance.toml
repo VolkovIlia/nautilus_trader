@@ -283,7 +283,9 @@ archives = [
   "orders.status",
   "orders.fills",
   "reports.commissions",
+  "reconciliation.orders",
 ]
+replay = ["reconciliation.fills", "reconciliation.replay"]
 postings = [
   "accounts.transfers",
   "corporate_actions.coupon",
@@ -291,7 +293,15 @@ postings = [
   "corporate_actions.tax",
   "derivatives.variation_margin",
 ]
-paper = ["node.status", "strategy.start", "risk.halt", "node.stop"]
+paper = [
+  "node.status",
+  "strategy.start",
+  "reports.strategy",
+  "strategy.stop",
+  "risk.cancel_owned",
+  "risk.halt",
+  "node.stop",
+]
 monitoring = [
   "node.diagnostics",
   "monitoring.metrics",
@@ -306,8 +316,12 @@ accounts = [
   "portfolio.exposure",
   "portfolio.allocation",
   "orders.preview",
+  "risk.margin",
+  "risk.limits",
 ]
 snapshots = [
+  "instruments.accrual",
+  "corporate_actions.amortization",
   "market.last_price",
   "instruments.schedule",
   "market.current_quotes",

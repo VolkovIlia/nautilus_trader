@@ -1,0 +1,255 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Expose reconciled per-bond accrued interest without account access.
+"""
+
+import asyncio
+import json
+import time
+from decimal import Decimal
+from typing import TYPE_CHECKING
+from typing import Literal
+
+from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel
+
+from nautilus_mcp.market import _instrument_ids
+from nautilus_mcp.snapshots import READ
+from nautilus_mcp.snapshots import Uid
+from nautilus_mcp.snapshots import _resolve
+from nautilus_trader.adapters.russian import MoexBondBoard
+from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.model import InstrumentId
+
+
+if TYPE_CHECKING:
+    from nautilus_mcp.server import Catalog
+    from nautilus_mcp.server import Reference
+
+
+TIMEOUT_SECONDS = 30
+MAX_AGE_NS = TIMEOUT_SECONDS * 1_000_000_000
+Basis = Literal["moscow_day", "settlement"]
+
+
+class Accrual(BaseModel):
+    """
+    Return exact RUB nanounits per bond and UTC observation timestamps in nanoseconds.
+    """
+
+    uid: str
+    instrument_id: str
+    basis: Basis
+    accrual_date: str
+    nominal_per_bond_nanos: str
+    accrued_per_bond_nanos: str
+    currency: Literal["RUB"]
+    lot_size: int
+    reference_at_ns: str
+    available_at_ns: str
+    effective_at_ns: str
+    source_sha256: str
+
+
+class PrincipalInterval(BaseModel):
+    """
+    Preserve the verified face amount in RUB per bond over a half-open interval.
+    """
+
+    effective_from_ns: str
+    effective_to_ns: str
+    nominal_per_bond_rub: str
+    source_sha256: str
+
+
+class Amortization(Accrual):
+    """
+    Show principal through settlement without assuming a cash entitlement.
+    """
+
+    intervals: list[PrincipalInterval]
+
+
+def _reconcile(
+    row: "Reference",
+    provider: TBankInstrumentProvider,
+    key: InstrumentId,
+    snapshot: str,
+    board: MoexBondBoard | None,
+) -> tuple[Accrual, list[PrincipalInterval]]:
+    evidence = json.loads(snapshot)
+    if evidence["environment"] != "Sandbox":
+        raise ValueError("Unexpected environment")
+
+    # Native consideration at par for one unit gives the dated principal and
+    # accrued interest separately. No market price is inferred or returned.
+    bond, quote = provider.bond_mark(key, snapshot, Decimal(100), board=board)
+    mark = json.loads(quote)
+    now = time.time_ns()
+    spec = row.specification
+
+    if (
+        bond.id != key
+        or (row.figi is not None and provider.figi(key) != row.figi)
+        or (spec is not None and spec.isin is not None and bond.isin != spec.isin)
+        or (
+            spec is not None
+            and spec.position_uid is not None
+            and provider.position_uid(key) != spec.position_uid
+        )
+        or not row.broker_lot
+        or bond.lot_size != row.broker_lot
+        or not row.broker_tick
+        or bond.price_increment.as_decimal() != Decimal(row.broker_tick)
+        or str(bond.nominal_currency) != "RUB"
+        or str(bond.quote_currency) != "RUB"
+        or not 0 <= now - evidence["started_at"] <= MAX_AGE_NS
+        or mark["available_at"] > now
+        or (board is not None and not 0 <= now - board.received_ns <= MAX_AGE_NS)
+    ):
+        raise ValueError("Inconsistent bond observation")
+
+    terms = provider.bond_terms_json
+    intervals = []
+
+    if board is not None:
+        if board.settlement_nominal(key)[0]:
+            terms = board.indexed_terms_json(key)
+        elif schedule := board.amortization_terms_json(key):
+            terms = schedule
+            intervals = [
+                PrincipalInterval(
+                    effective_from_ns=str(term["effective_from"]),
+                    effective_to_ns=str(term["effective_to"]),
+                    nominal_per_bond_rub=term["money"]["quotation"]["CleanPercent"]["nominal"],
+                    source_sha256=term["source_sha256"],
+                )
+                for term in json.loads(schedule)
+            ]
+
+    nominal, accrued, _ = bond.consideration_nanos(terms, quote, Decimal(1))
+
+    observation = Accrual(
+        uid=row.uid,
+        instrument_id=str(key),
+        basis="settlement" if board is not None else "moscow_day",
+        accrual_date=evidence["calendar"]["accruedInterests"][0]["date"][:10],
+        nominal_per_bond_nanos=str(nominal),
+        accrued_per_bond_nanos=str(accrued),
+        currency="RUB",
+        lot_size=row.broker_lot,
+        reference_at_ns=str(bond.ts_init),
+        available_at_ns=str(mark["available_at"]),
+        effective_at_ns=str(mark["settlement_at"]),
+        source_sha256=mark["accrual_source_sha256"],
+    )
+
+    return observation, intervals
+
+
+def register_accrual(
+    server: FastMCP,
+    catalog: "Catalog",
+    client: TBankHistoryClient,
+    lock: asyncio.Lock,
+) -> None:
+    """
+    Enable bounded sandbox reads for single operator-selected RUB bonds.
+    """
+
+    @server.tool(name="corporate_actions.amortization", annotations=READ)
+    async def amortization(uid: Uid) -> Amortization:
+        """
+        Read RUB principal intervals through ISS settlement for one sandbox bond.
+
+        End timestamps are exclusive. Cash receipts require separate evidence.
+
+        """
+        observation, intervals = await observe(uid, "settlement")
+
+        if not intervals:
+            raise ValueError("No verified amortization intervals for this bond")
+        return Amortization(**observation.model_dump(), intervals=intervals)
+
+    @server.tool(name="instruments.accrual", annotations=READ)
+    async def accrual(uid: Uid, basis: Basis = "moscow_day") -> Accrual:
+        """
+        Reconcile one sandbox bond's accrued interest in RUB nanounits per security.
+
+        Moscow day is indicative. Settlement additionally requires matching ISS data.
+        Neither observation proves a coupon credit.
+
+        """
+        observation, _ = await observe(uid, basis)
+        return observation
+
+    async def observe(uid: str, basis: Basis) -> tuple[Accrual, list[PrincipalInterval]]:
+        row = _resolve(catalog, uid)
+
+        if (
+            row.family != "Bonds"
+            or not row.exact_native_grid
+            or row.broker_lot is None
+            or row.broker_lot <= 0
+            or not row.broker_tick
+            or row.native_id != f"{row.ticker}-{row.board}.MOEX"
+        ):
+            raise ValueError("Expected a unique bond with a native grid")
+
+        if lock.locked():
+            raise ValueError("Bond observation in progress")
+
+        async with lock:
+            try:
+                async with asyncio.timeout(TIMEOUT_SECONDS):
+                    lookup = client.with_direct_lookups()
+                    board = None
+
+                    if basis == "settlement":
+                        key = InstrumentId.from_str(row.native_id)
+                        board = await MoexHistoryClient(12).bond_board(
+                            row.board,
+                            instrument_ids=[key],
+                        )
+                        provider, board = await lookup.discover_bond_board(board, [key])
+                    else:
+                        provider = await lookup.moex_instruments_by_uid([uid])
+                    (key,) = _instrument_ids(provider, [row])
+                    snapshot = await client.bond_accrual_snapshot(provider, key, board=board)
+                    return _reconcile(row, provider, key, snapshot, board)
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                ArithmeticError,
+                LookupError,
+                TypeError,
+            ) as exc:
+                raise _observation_error(exc) from None
+
+
+def _observation_error(exc: Exception) -> ValueError:
+    # Native conflicts are textual. Keep every failure closed and never pass through
+    # provider diagnostics, even for known conflicts.
+    message = "Bond observation unavailable or inconsistent"
+    detail = str(exc)
+    if detail == "calendar and converted bond accrual disagree" or detail.startswith(
+        "broker accrual conflicts with ISS bond ",
+    ):
+        message += ". Accrual sources disagree"
+    return ValueError(message)

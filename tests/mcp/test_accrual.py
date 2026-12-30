@@ -1,0 +1,382 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Exercise native bond valuation through MCP with deterministic sandbox and ISS data.
+"""
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
+
+import pytest
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import accrual
+from nautilus_mcp.server import Catalog
+from nautilus_mcp.server import SandboxReads
+from nautilus_mcp.server import _register_sandbox
+
+from nautilus_trader.adapters.russian import MoexBondBoard
+from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.model import InstrumentId
+
+
+CODE = "RU000A105RF6"
+KEY = InstrumentId.from_str(f"{CODE}-TQCB.MOEX")
+
+BOND = {
+    "ticker": CODE,
+    "isin": CODE,
+    "classCode": "TQCB",
+    "bondType": "BOND_TYPE_UNSPECIFIED",
+    "nominal": {"currency": "rub", "units": "500"},
+    "placementDate": "1970-01-01T00:00:00.000000001Z",
+    "maturityDate": "1971-01-01T00:00:00Z",
+    "minPriceIncrement": {"nano": 10_000_000},
+    "uid": "bond",
+    "positionUid": "position-uid",
+    "realExchange": "REAL_EXCHANGE_MOEX",
+    "exchange": "moex",
+    "currency": "rub",
+    "lot": 10,
+}
+
+
+def _snapshot(*, settlement: bool = False) -> dict:
+    amount = {"units": "0"} if settlement else {"units": "2", "nano": 1}
+    day = "1970-01-02" if settlement else "1970-01-01"
+    row = BOND | {"aciValue": {"currency": "rub", **amount}}
+    if settlement:
+        row.update(amortizationFlag=True, initialNominal={"currency": "rub", "units": "1000"})
+
+    return {
+        "environment": "Sandbox",
+        "uid": "bond",
+        "started_at": 100,
+        "reference_at": 101,
+        "available_at": 102,
+        "reference": {"instrument": row},
+        "calendar": {
+            "accruedInterests": [
+                {"date": f"{day}T00:00:00Z", "nominal": {"units": "500"}, "value": amount},
+            ],
+        },
+    }
+
+
+@pytest.fixture
+def feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[FastMCP, Mock]:
+    """
+    Attach a native instrument provider to sandbox transport doubles.
+    """
+    monkeypatch.setattr(accrual, "time", SimpleNamespace(time_ns=lambda: 103))
+
+    row = {
+        "family": "Bonds",
+        "uid": "bond",
+        "ticker": CODE,
+        "board": "TQCB",
+        "figi": None,
+        "native_id": str(KEY),
+        "specification": {"isin": CODE, "position_uid": "position-uid"},
+        "broker_lot": 10,
+        "broker_tick": "0.01",
+        "api_trade_available": True,
+        "exact_native_grid": True,
+    }
+
+    invalid = row | {
+        "uid": "invalid",
+        "native_id": "OTHER-TQCB.MOEX",
+        "ticker": "OTHER",
+        "exact_native_grid": False,
+    }
+    share = row | {
+        "uid": "share",
+        "family": "Shares",
+        "native_id": "SHARE-TQCB.MOEX",
+        "ticker": "SHARE",
+    }
+    path = tmp_path / "catalog.jsonl"
+    path.write_text("\n".join(map(json.dumps, [row, invalid, share])), encoding="utf-8")
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", BOND]]), 100)
+    broker = Mock(spec=TBankHistoryClient)
+    broker.with_direct_lookups.return_value = broker
+    broker.moex_instruments_by_uid = AsyncMock(return_value=provider)
+    broker.bond_accrual_snapshot = AsyncMock(return_value=json.dumps(_snapshot()))
+    server = FastMCP("sandbox")
+    _register_sandbox(server, Catalog(path), sandbox=SandboxReads(market=broker))
+    return server, broker
+
+
+@pytest.mark.asyncio
+async def test_daily_accrual_per_bond_preserves_one_nanoruble(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Distinguish the unit accrual from a full lot, and expose no broker payload.
+    """
+    server, broker = feed
+    async with create_connected_server_and_client_session(server) as client:
+        for tool in (await client.list_tools()).tools:
+            assert tool.annotations is not None
+            assert tool.annotations.readOnlyHint
+            assert tool.annotations.openWorldHint
+            assert tool.outputSchema
+
+        result = await client.call_tool("instruments.accrual", {"uid": "bond"})
+        data = accrual.Accrual.model_validate(result.structuredContent)
+        assert data.instrument_id == str(KEY)
+        assert data.accrued_per_bond_nanos == "2000000001"
+        assert data.nominal_per_bond_nanos == "500000000000"
+        assert data.lot_size == 10
+        assert data.currency == "RUB"
+        assert data.accrual_date == "1970-01-01"
+        assert data.basis == "moscow_day"
+        assert data.reference_at_ns == "101"
+        assert data.available_at_ns == data.effective_at_ns == "102"
+        assert len(data.source_sha256) == 64
+        assert "position-uid" not in str(result.content)
+        broker.moex_instruments_by_uid.assert_awaited_once_with(["bond"])
+        broker.bond_accrual_snapshot.assert_awaited_once_with(
+            broker.moex_instruments_by_uid.return_value,
+            KEY,
+            board=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_reject_unknown_uid_family_grid_and_basis_before_network(
+    feed: tuple[FastMCP, Mock],
+) -> None:
+    """
+    Reject instruments outside the operator's bond selection before discovery.
+    """
+    server, broker = feed
+
+    async with create_connected_server_and_client_session(server) as client:
+        for uid in ["unknown", "invalid", "share"]:
+            for tool in ["instruments.accrual", "corporate_actions.amortization"]:
+                assert (await client.call_tool(tool, {"uid": uid})).isError
+
+        assert (
+            await client.call_tool("instruments.accrual", {"uid": "bond", "basis": "invalid"})
+        ).isError
+        broker.with_direct_lookups.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    ["calendar", "uid", "production", "future", "grid", "position", "transport"],
+)
+async def test_inconsistent_observation_fails_without_exposing_provider_details(
+    feed: tuple[FastMCP, Mock],
+    failure: str,
+) -> None:
+    """
+    Reject conflicting and stale evidence and sanitize transport errors.
+    """
+    server, broker = feed
+    snapshot = _snapshot()
+    if failure == "uid":
+        snapshot["uid"] = "private-uid"
+    elif failure == "production":
+        snapshot["environment"] = "Production"
+    elif failure == "future":
+        snapshot["available_at"] = 104
+    elif failure in {"grid", "position"}:
+        change = (
+            {"positionUid": "private-uid"}
+            if failure == "position"
+            else {"minPriceIncrement": {"nano": 20_000_000}}
+        )
+        row = BOND | change
+        broker.moex_instruments_by_uid.return_value = TBankInstrumentProvider.from_listings(
+            json.dumps([["bond", row]]),
+            100,
+        )
+        snapshot["reference"]["instrument"].update(change)
+    elif failure == "calendar":
+        snapshot["calendar"]["accruedInterests"][0]["value"]["nano"] = 2
+    else:
+        broker.bond_accrual_snapshot.side_effect = RuntimeError("private-uid")
+
+    broker.bond_accrual_snapshot.return_value = json.dumps(snapshot)
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool("instruments.accrual", {"uid": "bond"})
+        assert result.isError
+        assert "private-uid" not in str(result.content)
+        assert "unavailable or inconsistent" in str(result.content)
+        assert ("Accrual sources disagree" in str(result.content)) == (failure == "calendar")
+
+
+def _board() -> MoexBondBoard:
+    columns = [
+        "SECID",
+        "BOARDID",
+        "ISIN",
+        "SECTYPE",
+        "LOTSIZE",
+        "MINSTEP",
+        "STATUS",
+        "FACEVALUE",
+        "FACEUNIT",
+        "ACCRUEDINT",
+        "SETTLEDATE",
+        "CURRENCYID",
+    ]
+
+    listing = [CODE, "TQCB", CODE, "8", 10, 0.01, "A", 600, "SUR", 0, "1970-01-02", "SUR"]
+    payload = json.dumps({"securities": {"columns": columns, "data": [listing]}}).encode()
+    board = MoexBondBoard.from_response(payload, 80, "TQCB")
+    payments = [
+        [
+            CODE,
+            "example",
+            10000,
+            day,
+            600,
+            1000,
+            "RUB",
+            pct,
+            pct * 10,
+            pct * 10,
+            "amortization",
+            CODE,
+            "TQCB",
+        ]
+        for day, pct in [("1970-01-01", 40), ("1970-01-02", 10), ("1971-01-01", 50)]
+    ]
+
+    columns = [
+        "isin",
+        "name",
+        "issuevalue",
+        "amortdate",
+        "facevalue",
+        "initialfacevalue",
+        "faceunit",
+        "valueprc",
+        "value",
+        "value_rub",
+        "data_source",
+        "secid",
+        "primary_boardid",
+    ]
+
+    response = json.dumps({"amortizations": {"columns": columns, "data": payments}}).encode()
+    return board.with_amortization(KEY, response, 90)
+
+
+@pytest.mark.asyncio
+async def test_amortization_reconciles_principal_at_settlement(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Retain the principal reduction at Moscow midnight and exact settlement accrual.
+    """
+    server, broker = feed
+    board = _board()
+    iss = Mock()
+    iss.bond_board = AsyncMock(return_value=board)
+    monkeypatch.setattr(accrual, "MoexHistoryClient", Mock(return_value=iss))
+    snapshot = _snapshot(settlement=True)
+    row = snapshot["reference"]["instrument"]
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
+    broker.discover_bond_board = AsyncMock(return_value=(provider, board))
+    broker.bond_accrual_snapshot.return_value = json.dumps(snapshot)
+
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool("corporate_actions.amortization", {"uid": "bond"})
+        schedule = accrual.Amortization.model_validate(result.structuredContent)
+        assert schedule.basis == "settlement"
+        assert schedule.accrual_date == "1970-01-02"
+        assert schedule.nominal_per_bond_nanos == "500000000000"
+        assert schedule.accrued_per_bond_nanos == "0"
+        first, second = schedule.intervals
+        assert first.nominal_per_bond_rub == "600"
+        assert second.nominal_per_bond_rub == "500"
+        assert first.effective_to_ns == second.effective_from_ns == schedule.effective_at_ns
+        iss.bond_board.assert_awaited_once_with("TQCB", instrument_ids=[KEY])
+        broker.bond_accrual_snapshot.assert_awaited_once_with(provider, KEY, board=board)
+        result = await client.call_tool(
+            "instruments.accrual",
+            {"uid": "bond", "basis": "settlement"},
+        )
+        assert result.structuredContent == schedule.model_dump(exclude={"intervals"})
+
+
+@pytest.mark.asyncio
+async def test_snapshot_age_limit(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Enforce the capture budget even if the source returns an old response immediately.
+    """
+    server, _ = feed
+    clock = SimpleNamespace(time_ns=lambda: 100 + accrual.MAX_AGE_NS)
+    monkeypatch.setattr(accrual, "time", clock)
+
+    async with create_connected_server_and_client_session(server) as client:
+        fresh = await client.call_tool("instruments.accrual", {"uid": "bond"})
+        clock.time_ns = lambda: 101 + accrual.MAX_AGE_NS
+        stale = await client.call_tool("instruments.accrual", {"uid": "bond"})
+
+        assert not fresh.isError
+        assert stale.isError
+
+
+@pytest.mark.asyncio
+async def test_bond_requests_share_one_inflight_limit(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Prevent overlapping broker and ISS calls and release the lock after a failure.
+    """
+    server, broker = feed
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def block(*_args: object, **_kwargs: object) -> None:
+        started.set()
+        await release.wait()
+        raise TimeoutError("private diagnostic")
+
+    broker.bond_accrual_snapshot.side_effect = block
+
+    async with (
+        asyncio.timeout(5),
+        create_connected_server_and_client_session(server) as client,
+    ):
+        task = asyncio.create_task(client.call_tool("instruments.accrual", {"uid": "bond"}))
+        await started.wait()
+        try:
+            for tool in ("market.last_price", "market.current_depth"):
+                concurrent = await client.call_tool(tool, {"uid": "bond"})
+                assert concurrent.isError
+                assert "in progress" in str(concurrent.content)
+            blocked = await client.call_tool("corporate_actions.amortization", {"uid": "bond"})
+        finally:
+            release.set()
+        failed = await task
+        assert blocked.isError
+        assert "in progress" in str(blocked.content)
+        assert failed.isError
+        assert "private diagnostic" not in str(failed.content)
+        broker.with_direct_lookups.assert_called_once()
+        broker.bond_accrual_snapshot.side_effect = None
+        assert not (await client.call_tool("instruments.accrual", {"uid": "bond"})).isError

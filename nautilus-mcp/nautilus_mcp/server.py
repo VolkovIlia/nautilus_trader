@@ -17,6 +17,7 @@ Serve an immutable native catalog audit through the MCP Python SDK.
 """
 
 import argparse
+import asyncio
 import hashlib
 import json
 import tomllib
@@ -37,6 +38,7 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from nautilus_mcp.accounts import register_accounts
+from nautilus_mcp.accrual import register_accrual
 from nautilus_mcp.archives import register_archives
 from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.discovery import register_discovery
@@ -259,8 +261,10 @@ def _register_sandbox(
 ) -> Callable[[], list[str]]:
     access = register_accounts(server, sandbox.accounts) if sandbox.accounts is not None else None
     if sandbox.market is not None:
-        register_snapshots(server, catalog, sandbox.market)
-        register_market(server, catalog, sandbox.market)
+        lock = asyncio.Lock()
+        register_snapshots(server, catalog, sandbox.market, lock)
+        register_market(server, catalog, sandbox.market, lock)
+        register_accrual(server, catalog, sandbox.market, lock)
 
     def visible() -> list[str]:
         enabled = []
@@ -292,9 +296,12 @@ def _register_sources(
 
     def visible() -> list[str]:
         enabled = sandbox()
-        archives, postings = authorized()
+        archives, postings, replay = authorized()
         if archives:
             enabled.extend(MATRIX["mcp"]["archives"])
+
+        if replay:
+            enabled.extend(MATRIX["mcp"]["replay"])
 
         if postings:
             enabled.extend(MATRIX["mcp"]["postings"])

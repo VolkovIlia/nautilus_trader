@@ -36,7 +36,9 @@ from pydantic import model_validator
 from nautilus_mcp.journal import register_journal
 from nautilus_mcp.monitoring import Alias
 from nautilus_mcp.postings import register_postings
+from nautilus_mcp.replay import register_replay
 from nautilus_mcp.snapshots import READ
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.adapters.russian import TBankOrderJournal
 from nautilus_trader.model import InstrumentId
 
@@ -61,6 +63,7 @@ class Archive(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     environment: Literal["sandbox", "production"]
     path: Path
+    provider_snapshot: Path | None = None
     broker_account: SecretStr
     production_instrument: str | None = None
     local: bool = False
@@ -73,6 +76,9 @@ class Archive(BaseModel):
         """
         if not self.path.is_absolute() or not self.broker_account.get_secret_value().strip():
             raise ValueError("Expected absolute journal path and account")
+
+        if self.provider_snapshot is not None and not self.provider_snapshot.is_absolute():
+            raise ValueError("Expected absolute provider snapshot path")
 
         if (self.environment == "production") != (self.production_instrument is not None):
             raise ValueError("Only production archives require a header instrument")
@@ -104,6 +110,12 @@ class Source:
         self.lock = asyncio.Lock()
         self.environment = config.environment
         self.config = config
+        self.provider: TBankInstrumentProvider | None = None
+
+        if config.provider_snapshot is not None:
+            self.provider = TBankInstrumentProvider.from_snapshot_json(
+                config.provider_snapshot.read_text(encoding="utf-8"),
+            )
         self.instrument = None
 
         if config.production_instrument is not None:
@@ -154,7 +166,7 @@ def _sources(path: Path) -> dict[str, Source]:
         raise ValueError("Invalid private archive settings") from None
 
 
-def register_archives(server: FastMCP, path: Path) -> Callable[[], tuple[bool, bool]]:
+def register_archives(server: FastMCP, path: Path) -> Callable[[], tuple[bool, bool, bool]]:
     """
     Recheck read permissions for each request and separate production postings.
     """
@@ -184,10 +196,17 @@ def register_archives(server: FastMCP, path: Path) -> Callable[[], tuple[bool, b
         return [ArchiveInfo(alias=k, environment=sources[k].environment) for k in accounts()]
 
     register_journal(server, sources, accounts)
+    register_replay(server, sources, accounts)
     if production:
         register_postings(server, production, posting_accounts)
 
-    def visible() -> tuple[bool, bool]:
-        return bool(accounts()), bool(posting_accounts())
+    def visible() -> tuple[bool, bool, bool]:
+        allowed = accounts()
+
+        return (
+            bool(allowed),
+            any(k in production for k in allowed),
+            any(sources[k].provider is not None for k in allowed),
+        )
 
     return visible

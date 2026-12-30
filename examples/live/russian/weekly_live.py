@@ -224,7 +224,7 @@ def _run_node(node: LiveNode, args, strategy: WeeklyCash, start, stop_at) -> boo
             ns(now + timedelta(seconds=150)) if args.smoke else ns(stop_at),
         )
 
-        return paper.run_paper_node(node, deployment)
+        return paper.run_paper_node(node, deployment, strategy)
 
     timeout = 150 if args.smoke else (stop_at - datetime.now(tz=MOSCOW)).total_seconds()
     timer = threading.Timer(timeout, node.handle().stop)

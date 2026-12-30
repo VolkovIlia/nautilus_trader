@@ -47,6 +47,7 @@ from nautilus_mcp.server import register
 from pydantic import AnyUrl
 
 from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
 
 
 @pytest.mark.asyncio
@@ -296,8 +297,20 @@ async def test_http_guidance_uses_current_oauth_grants(
     assert not settings.paper_control.exists()
 
 
+@pytest.fixture
+def provider_snapshot(tmp_path: Path, share_definition: dict) -> Path:
+    """
+    Save a native snapshot for this test's private archive.
+    """
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 100)
+    snapshot = tmp_path / "provider.json"
+    snapshot.write_text(provider.snapshot_json(), encoding="utf-8")
+    return snapshot
+
+
 @pytest.mark.asyncio
 async def test_http_archives_require_scope_and_per_alias_access(
+    provider_snapshot: Path,
     discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
     tmp_path: Path,
 ) -> None:
@@ -314,6 +327,7 @@ async def test_http_archives_require_scope_and_per_alias_access(
         f'alias_key = "{bytes(range(32)).hex()}"\n'
         "[archives.offline]\n"
         f"path = {json.dumps(str(path))}\n"
+        f"provider_snapshot = {json.dumps(str(provider_snapshot))}\n"
         'broker_account = "private-account"\n'
         'environment = "sandbox"\n'
         'readers = ["operator"]\n'
@@ -360,6 +374,7 @@ async def test_http_archives_require_scope_and_per_alias_access(
                 ("archives.list", {}),
                 ("system.capabilities", {}),
                 ("orders.list", {"account": "offline"}),
+                ("reconciliation.replay", {"account": "offline"}),
                 ("corporate_actions.coupon", {"account": "settled"}),
             ]:
                 payload = {"name": name, "arguments": args}
@@ -371,6 +386,7 @@ async def test_http_archives_require_scope_and_per_alias_access(
                 assert response.status_code == 200
                 assert "private-account" not in response.text
                 assert "offline.jsonl" not in response.text
+                assert "provider.json" not in response.text
                 assert "missing.jsonl" not in response.text
                 result = response.json()["result"]
                 if name == "archives.list":
@@ -379,8 +395,10 @@ async def test_http_archives_require_scope_and_per_alias_access(
                 elif name == "system.capabilities":
                     granted = result["structuredContent"]["read"]
                     assert ("orders.list" in granted) is bool(visible)
+                    assert ("reconciliation.orders" in granted) is bool(visible)
+                    assert ("reconciliation.replay" in granted) is (visible == "offline")
                     assert ("corporate_actions.coupon" in granted) is (visible == "settled")
-                elif name == "orders.list":
+                elif name in {"orders.list", "reconciliation.replay"}:
                     assert result["isError"] is (visible != "offline")
                 else:
                     assert result["isError"]
@@ -390,6 +408,7 @@ async def test_http_archives_require_scope_and_per_alias_access(
 
 @pytest.mark.asyncio
 async def test_all_configured_tools_match_workflow(
+    provider_snapshot: Path,
     discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
     tmp_path: Path,
 ) -> None:
@@ -406,11 +425,13 @@ async def test_all_configured_tools_match_workflow(
         stream.write('broker_account="test"\nreaders=[]\ninstruments=[]\n')
         stream.write(f"token_file={json.dumps(str(tmp_path / 'secret'))}\n")
         stream.write(f"soak_log={json.dumps(str(tmp_path / 'node.log'))}\n")
+
     archive = tmp_path / "archives.toml"
     archive.write_text(
         f'alias_key="{bytes(range(32)).hex()}"\n'
         '[archives.history]\nenvironment="production"\nlocal=true\n'
         'broker_account="test"\nproduction_instrument="ABC-A.MOEX"\n'
+        f"provider_snapshot={json.dumps(str(provider_snapshot))}\n"
         f"path={json.dumps(str(tmp_path / 'closed.jsonl'))}\n",
         encoding="utf-8",
     )

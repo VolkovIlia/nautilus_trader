@@ -149,10 +149,10 @@ tools before upgrading. Roll back the worker, server and backup together.
 ## Optional sandbox market data
 
 Provide `--sandbox-data-token-file` for stdio or `sandbox_data_token_file` in
-the HTTPS operator settings to enable two outbound read tools for readers.
+the HTTPS operator settings to enable outbound market data reads for readers.
 Keep the sandbox token in a private file on the server. Use a separate service
-from the research worker. The tools accept a catalog UID. Only one broker
-request can run at a time per server.
+from the research worker. The tools accept a catalog UID. Market data requests
+share one in-flight limit per server. Account reads have separate locks.
 
 `market.last_price` returns the last exchange price in the broker's published
 units with separate UTC nanosecond event and receipt times. It may be stale.
@@ -161,6 +161,14 @@ variants. The request starts today in UTC and covers two to seven calendar days
 inclusive. Intervals retain broker type and RFC 3339 times. The schedule and
 its response digest describe a prospective publication. Verify actual session
 coverage separately before using a calendar for historical gap analysis.
+
+For a RUB bond, call `instruments.accrual` with its `uid`. The default
+`moscow_day` basis is indicative. The `settlement` basis also checks ISS
+and can represent a later date. Principal and accrued interest are RUB
+nanounits per bond. Conflicting sources block the result. For amortizing
+issues, `corporate_actions.amortization` gives verified principal intervals
+with exclusive end times through the settlement interval. Neither operation
+proves an account credit or predicts all future payments.
 
 ## Scoped sandbox account reads
 
@@ -302,6 +310,16 @@ Bond prices are clean percentages. The funded preview checks the current
 account and trading conditions. Selecting `estimate` for a security skips
 coverage and session checks. Neither mode reserves cash or sends an order.
 
+Use the same account and order fields with `risk.margin` for opening
+futures margin or premium-style option estimates without checking funding.
+Use exchange points for futures and RUB for options. For a joint DAY
+preview pass `account` and an `orders` list of one to eight distinct
+contracts to `risk.limits`. This requires full sandbox token access and a
+quiet RUB wallet without active orders or currency instruments in inventory.
+Read the per-contract trading flags separately. Cash coverage excludes
+sale proceeds and released collateral. Neither tool reserves funds,
+submits orders or grants trading permission.
+
 ## Paired research
 
 Call `research.hypothesis` with a candidate and a baseline using the trial
@@ -338,6 +356,18 @@ Local stdio clients with file access share the local identity.
    to request shutdown. Use a different key for each action. Previously
    admitted orders may still execute. Neither command guarantees order
    cancellation or flat positions. Check the final paper reports.
+
+Use `reports.strategy` while the node runs. Verify freshness of both
+the node heartbeat and the strategy sample. The cache counts are scoped
+to the strategy. Open, emulated and in-flight groups can overlap.
+Use `risk.cancel_owned` to request cancellation on the prepared instrument.
+The strategy can place new orders until halted. A flat strategy with no
+unfinished orders can be stopped permanently with `strategy.stop` while
+the node stays up. Both commands take the deployment ID and a fresh
+idempotency key and leave any risk halt in effect. Match the receipt's
+`accepted_ns` to `sample.processed_ns` and check `sample.outcome`.
+Only one strategy command may be pending. A cancellation request still
+requires verification of the resulting orders and positions.
 
 The worker polls every 250 ms. A pre-start halt prevents startup. There is
 no resume command. After a crash, inspect the last observation and reconcile
@@ -393,3 +423,11 @@ Production journals can also expose `accounts.transfers`,
 selected interval, including records beyond the current page. Results
 cover retained postings only. Missing verification may produce an error,
 and old archives can lack postings present at the broker.
+
+Use `reconciliation.orders` to check local submissions against the last
+retained order states. To enable `reconciliation.fills` and
+`reconciliation.replay`, set `provider_snapshot` in the archive entry
+to the absolute path of the original provider's `snapshot_json()` output.
+Each check takes only `account`. Fills are compared to final reports
+when commissions are resolved. Replay compares two local reads without
+restoring node state. Neither check establishes live broker agreement.

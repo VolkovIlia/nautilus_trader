@@ -35,13 +35,18 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from pydantic import Field
 
+from nautilus_mcp.paper_actor import MAX_AGE_NS
+from nautilus_mcp.paper_actor import Mailbox
+from nautilus_mcp.paper_actor import Observation
+from nautilus_mcp.paper_actor import PaperActor
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import TradingState
+from nautilus_trader.trading import Strategy
 
 
-MAX_AGE_NS = 5_000_000_000
-Command = Literal["start", "halt", "stop"]
+Command = Literal["start", "halt", "stop", "stop_strategy", "cancel_owned"]
 Key = Annotated[str, Field(strict=True, pattern=r"^[a-zA-Z0-9._:-]{1,96}$")]
 Deployment = Annotated[str, Field(strict=True, pattern=r"^[a-f0-9]{32}$")]
 
@@ -69,6 +74,17 @@ class Status(BaseModel):
     trading_state: str
     observed_ns: str
     stale: bool
+
+
+class Report(BaseModel):
+    """
+    Return the last cache observation alongside the control worker heartbeat.
+    """
+
+    node: Status
+    sample: Observation
+    stale: bool
+    pending_ns: str | None
 
 
 class Receipt(BaseModel):
@@ -105,6 +121,23 @@ def _status(db: sqlite3.Connection) -> Status:
     )
 
 
+def _report(db: sqlite3.Connection) -> Report:
+    status = _status(db)
+    raw, pending = db.execute("SELECT sample,accepted FROM control").fetchone()
+    if not raw:
+        raise ValueError("No paper strategy observation")
+    sample = Observation.model_validate_json(raw)
+
+    return Report(
+        node=status,
+        sample=sample,
+        stale=status.stale
+        or status.phase != "running"
+        or not 0 <= time.time_ns() - int(sample.observed_ns) <= MAX_AGE_NS,
+        pending_ns=None if pending is None else str(pending),
+    )
+
+
 def _request(path: Path, principal: str, deployment: str, key: str, action: Command) -> Receipt:
     with closing(_connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -133,7 +166,16 @@ def _request(path: Path, principal: str, deployment: str, key: str, action: Comm
             raise ValueError("Halt already requested")
         now = time.time_ns()
         db.execute("INSERT INTO requests VALUES(?,?,?,?)", (principal, key, action, now))
-        db.execute("UPDATE deployment SET requested=?", (action,))
+        if action in {"cancel_owned", "stop_strategy"}:
+            report = _report(db)
+            if report.stale or report.pending_ns or report.sample.state != "RUNNING":
+                raise ValueError("Paper strategy unavailable or busy")
+
+            if report.sample.processed_ns is not None and now <= int(report.sample.processed_ns):
+                raise ValueError("Non-monotonic action timestamp")
+            db.execute("UPDATE control SET action=?,accepted=?,sent=0", (action, now))
+        else:
+            db.execute("UPDATE deployment SET requested=?", (action,))
         return Receipt(deployment_id=deployment, action=action, accepted_ns=str(now))
 
 
@@ -150,7 +192,24 @@ class PaperDeployment:
     stop_at_ns: int
 
 
-def _observe(path: Path, deployment: str, phase: str, risk: str) -> str:
+def _exchange(db: sqlite3.Connection, mailbox: Mailbox) -> None:
+    sample = mailbox.latest()
+    if sample is not None:
+        db.execute("UPDATE control SET sample=?", (sample.model_dump_json(),))
+        db.execute(
+            "UPDATE control SET action=NULL,accepted=NULL WHERE accepted=? AND sent=1",
+            (sample.processed_ns,),
+        )
+    row = db.execute(
+        "SELECT action,accepted FROM control WHERE accepted IS NOT NULL AND sent=0",
+    ).fetchone()
+
+    if row:
+        db.execute("UPDATE control SET sent=1")
+        mailbox.commands.put((row[0], row[1]))
+
+
+def _observe(path: Path, deployment: str, phase: str, risk: str, mailbox: Mailbox) -> str:
     try:
         with closing(_connect(path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -167,12 +226,15 @@ def _observe(path: Path, deployment: str, phase: str, risk: str) -> str:
                 "UPDATE deployment SET phase=?,risk=?,observed=? WHERE id=?",
                 (phase, risk, time.time_ns(), deployment),
             )
+
+            if phase == "running" and status.requested != "stop":
+                _exchange(db, mailbox)
             return status.requested
     except (sqlite3.Error, OSError, ValueError):
         raise RuntimeError("Paper control lost") from None
 
 
-def run_paper_node(node: LiveNode, config: PaperDeployment) -> bool:
+def run_paper_node(node: LiveNode, config: PaperDeployment, strategy: Strategy) -> bool:
     """
     Start the operator-prepared paper node at most once.
 
@@ -186,10 +248,20 @@ def run_paper_node(node: LiveNode, config: PaperDeployment) -> bool:
 
     if node.environment != Environment.SANDBOX or node.is_running:
         raise ValueError("Expected an idle sandbox node")
+
+    if type(strategy).__name__ != config.strategy:
+        raise ValueError("Unexpected paper strategy")
+    actor = PaperActor()
+    actor.target = strategy
+    actor.instrument = InstrumentId.from_str(config.instrument)
+    mailbox = actor.mailbox
+    node.add_actor(actor)
     handle = node.handle()
     deployment = uuid.uuid4().hex
     path.touch(mode=0o600, exist_ok=False)
     with closing(_connect(path)) as db, db:
+        db.execute("CREATE TABLE control(sample TEXT,action TEXT,accepted INTEGER,sent INTEGER)")
+        db.execute("INSERT INTO control DEFAULT VALUES")
         db.execute(
             "CREATE TABLE deployment(id TEXT PRIMARY KEY, strategy TEXT, instrument TEXT, "
             "phase TEXT, requested TEXT, risk TEXT, observed INTEGER)",
@@ -210,7 +282,7 @@ def run_paper_node(node: LiveNode, config: PaperDeployment) -> bool:
         )
 
     def observe(phase: str) -> str:
-        return _observe(path, deployment, phase, str(handle.trading_state))
+        return _observe(path, deployment, phase, str(handle.trading_state), mailbox)
 
     final = "failed"
     try:
@@ -308,6 +380,11 @@ def register_paper(server: FastMCP, path: Path) -> None:
         except (sqlite3.Error, OSError):
             raise ValueError("Paper control unavailable") from None
 
+    _register_observations(server, path, principal)
+    _register_commands(server, command)
+
+
+def _register_observations(server: FastMCP, path: Path, principal: Callable[[], str]) -> None:
     @server.tool(name="node.status", annotations=READ)
     def status() -> Status:
         """
@@ -320,6 +397,21 @@ def register_paper(server: FastMCP, path: Path) -> None:
         except (sqlite3.Error, OSError):
             raise ValueError("Paper control unavailable") from None
 
+    @server.tool(name="reports.strategy", annotations=READ)
+    def report() -> Report:
+        """
+        Read strategy-scoped native cache counts and the last processed paper action.
+        """
+        principal()
+        try:
+            with closing(_connect(path)) as db:
+                db.execute("BEGIN")
+                return _report(db)
+        except (sqlite3.Error, OSError):
+            raise ValueError("Paper control unavailable") from None
+
+
+def _register_commands(server: FastMCP, command: Callable[[str, str, Command], Receipt]) -> None:
     @server.tool(name="strategy.start", annotations=WRITE)
     def start(deployment_id: Deployment, idempotency_key: Key) -> Receipt:
         """
@@ -329,6 +421,20 @@ def register_paper(server: FastMCP, path: Path) -> None:
 
         """
         return command(deployment_id, idempotency_key, "start")
+
+    @server.tool(name="strategy.stop", annotations=WRITE)
+    def stop_strategy(deployment_id: Deployment, idempotency_key: Key) -> Receipt:
+        """
+        Request a terminal paper strategy stop only when flat with no working orders.
+        """
+        return command(deployment_id, idempotency_key, "stop_strategy")
+
+    @server.tool(name="risk.cancel_owned", annotations=WRITE)
+    def cancel_owned(deployment_id: Deployment, idempotency_key: Key) -> Receipt:
+        """
+        Request cancellation for the paper strategy and configured instrument only.
+        """
+        return command(deployment_id, idempotency_key, "cancel_owned")
 
     @server.tool(name="risk.halt", annotations=WRITE)
     def halt(deployment_id: Deployment, idempotency_key: Key) -> Receipt:

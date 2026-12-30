@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import SecretStr
 
+from nautilus_mcp.derivative_risk import register_derivative_risk
 from nautilus_mcp.monitoring import Alias
 from nautilus_mcp.monitoring import register_monitoring
 from nautilus_mcp.portfolio import CurrencyRow
@@ -245,6 +246,7 @@ def register_accounts(server: FastMCP, path: Path) -> Callable[[], tuple[bool, b
 
     register_portfolio(server, observe)
     register_previews(server, sources, accounts)
+    register_derivative_risk(server, sources, accounts)
 
     _register_monitors(server, sources, accounts)
 

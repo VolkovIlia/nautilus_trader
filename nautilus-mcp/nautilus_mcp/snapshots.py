@@ -109,11 +109,15 @@ def _resolve(catalog: "Catalog", uid: str) -> "Reference":
     return row
 
 
-def register_snapshots(server: FastMCP, catalog: "Catalog", client: TBankHistoryClient) -> None:
+def register_snapshots(
+    server: FastMCP,
+    catalog: "Catalog",
+    client: TBankHistoryClient,
+    lock: asyncio.Lock,
+) -> None:
     """
     Resolve broker UIDs exclusively from the operator snapshot.
     """
-    lock = asyncio.Lock()
 
     @server.tool(name="market.last_price", annotations=READ)
     async def last_price(uid: Uid) -> LastPrice:

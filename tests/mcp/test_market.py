@@ -100,7 +100,7 @@ def feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[FastMCP, Mock
     broker.with_direct_lookups.return_value = broker
     broker.moex_instruments_by_uid = AsyncMock(return_value=provider)
     server = FastMCP("sandbox")
-    market.register_market(server, Catalog(path), broker)
+    market.register_market(server, Catalog(path), broker, asyncio.Lock())
     return server, broker
 
 
