@@ -2,7 +2,7 @@
 
 This server loads a local Russian adapter catalog audit. It defaults to read-only
 access. Operators can enable research jobs, sandbox observations,
-read-only production report audits and one preconfigured paper strategy.
+read-only production account checks and one preconfigured paper strategy.
 Execution uses a local simulated venue.
 The server cannot submit orders to a broker. The workflow inventory in `acceptance.toml` separates native entry
 points, current MCP tools and pending real-world events. A missing operation is an
@@ -471,6 +471,45 @@ current deployment ID. The server never accepts module names or code.
    `strategy.start`. Check the applied ID and running phase in `node.status`.
    The worker writes `selection.json` with the job provenance and candidate
    before starting the native node. The same key cannot launch a new selection.
+
+## Withdrawal limits and production margin
+
+Use `accounts.limits` with an explicit `environment` and an `account`
+alias. For `sandbox`, use the existing sandbox account settings and
+permissions. For `production`, provide a separate file through
+`--production-accounts /private/production.toml` for stdio or the
+`production_accounts` HTTP setting. Use absolute paths and a private
+read-only production token. The production file has its own allowlist.
+
+```toml
+[accounts.main]
+broker_account = "<production account>"
+token_file = "/private/read-token"
+local = true
+readers = ["operator"]
+```
+
+Stdio requires `local = true`. HTTP requires both `read` and
+`production_accounts` scopes and the subject in both reader lists.
+Check `system.configuration` for comma-separated
+`production_account_aliases`. The server never grants production
+order submission through these settings.
+
+- `accounts.limits` returns the broker's money, blocked amounts and
+  blocked guarantees separately as integer nanounit strings per
+  currency. Totals can include reservations. Do not infer buying
+  power or subtract overlapping reservations.
+- `accounts.margin` takes the production account alias and returns
+  liquid portfolio value, initial and maintenance margin, margin
+  including orders and the reported funds shortfall in exact RUB.
+  An explicit disabled response returns `enabled=false` and null
+  components. Transport or authorization failure returns an error.
+  For contract-specific futures estimates use `risk.margin` in sandbox.
+
+Each observation includes the request window in Unix nanoseconds.
+The underlying Python methods are `TBankHistoryClient.account_withdrawal`
+and `TBankHistoryClient.audit_production_margin`. Rust exposes the same
+methods on `TBankClient`.
 
 ## Read-only production report audits
 

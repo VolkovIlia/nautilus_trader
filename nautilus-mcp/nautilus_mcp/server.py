@@ -37,6 +37,9 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from pydantic import Field
 
+from nautilus_mcp.account_risk import ProductionReads
+from nautilus_mcp.account_risk import register_limits
+from nautilus_mcp.account_risk import register_margin
 from nautilus_mcp.accounts import register_accounts
 from nautilus_mcp.accrual import register_accrual
 from nautilus_mcp.archives import register_archives
@@ -257,14 +260,20 @@ class ServerSources(SandboxReads):
     archives: Path | None = None
     stream_token_file: Path | None = None
     broker_reports: Path | None = None
+    production_accounts: Path | None = None
 
 
 def _register_sandbox(
     server: FastMCP,
     catalog: Catalog,
     sandbox: SandboxReads,
+    production: ProductionReads | None = None,
 ) -> Callable[[], list[str]]:
-    access = register_accounts(server, sandbox.accounts) if sandbox.accounts is not None else None
+    access = (
+        register_accounts(server, sandbox.accounts, production)
+        if sandbox.accounts is not None
+        else None
+    )
     stream = sandbox.stream_token_file if isinstance(sandbox, ServerSources) else None
     if sandbox.market is not None:
         lock = asyncio.Lock()
@@ -294,18 +303,43 @@ def _register_sandbox(
     return visible
 
 
+def _register_production(server: FastMCP, sandbox: SandboxReads) -> ProductionReads | None:
+    production = None
+
+    if isinstance(sandbox, ServerSources) and sandbox.production_accounts is not None:
+        production = ProductionReads(
+            sandbox.production_accounts,
+            remote=server.settings.auth is not None,
+        )
+
+        register_margin(server, production)
+        if sandbox.accounts is None:
+            register_limits(server, production, {}, list)
+    return production
+
+
 def _register_sources(
     server: FastMCP,
     catalog: Catalog,
     sources: SandboxReads,
+    production: ProductionReads | None,
 ) -> Callable[[], list[str]]:
-    sandbox = _register_sandbox(server, catalog, sources)
-    if not isinstance(sources, ServerSources) or sources.archives is None:
-        return sandbox
-    authorized = register_archives(server, sources.archives)
+    sandbox = _register_sandbox(server, catalog, sources, production)
+    authorized = (
+        register_archives(server, sources.archives)
+        if isinstance(sources, ServerSources) and sources.archives is not None
+        else None
+    )
 
     def visible() -> list[str]:
         enabled = sandbox()
+        if production and production.allowed():
+            enabled.extend(MATRIX["mcp"]["production_accounts"])
+            if "accounts.limits" not in enabled:
+                enabled.append("accounts.limits")
+
+        if authorized is None:
+            return enabled
         archives, postings, replay = authorized()
         if archives:
             enabled.extend(MATRIX["mcp"]["archives"])
@@ -380,7 +414,8 @@ def register(
         )
         available.extend(MATRIX["mcp"]["parquet"])
 
-    visible = _register_sources(server, catalog, sandbox)
+    production = _register_production(server, sandbox)
+    visible = _register_sources(server, catalog, sandbox, production)
     reports = (
         register_reports(server, sandbox.broker_reports)
         if isinstance(sandbox, ServerSources) and sandbox.broker_reports is not None
@@ -402,6 +437,7 @@ def register(
         aliases = reports() if reports else []
 
         return {
+            "production_account_aliases": ",".join(production.allowed()) if production else "",
             "broker_reports": "production" if aliases else "disabled",
             "broker_report_aliases": ",".join(aliases),
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
@@ -561,6 +597,7 @@ def main() -> None:
     parser.add_argument("--paper-control", type=Path)
     parser.add_argument("--archives", type=Path)
     parser.add_argument("--broker-reports", type=Path)
+    parser.add_argument("--production-accounts", type=Path)
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
     parser.add_argument("--sandbox-accounts", type=Path)
@@ -581,6 +618,7 @@ def main() -> None:
             args.archives,
             stream_token_file=args.sandbox_data_token_file,
             broker_reports=args.broker_reports,
+            production_accounts=args.production_accounts,
         ),
     )
     server.run(transport="stdio")

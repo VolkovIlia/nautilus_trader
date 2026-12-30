@@ -457,6 +457,7 @@ async def test_all_configured_tools_match_workflow(
             accounts=account_config,
             archives=archive,
             broker_reports=_report_config(tmp_path, provider_snapshot),
+            production_accounts=_production_config(tmp_path),
             stream_token_file=tmp_path / "secret",
             paper_control=tmp_path / "paper.db",
         ),
@@ -648,3 +649,137 @@ async def test_reports_reject_invalid_native_task(
             assert "private-account" not in str(result.content)
             assert "test-only" not in str(result.content)
         assert "audit unavailable" in str(result.content)
+
+
+def _production_config(root: Path) -> Path:
+    config = root / "production.toml"
+    token = root / "direct.token"
+    token.write_text("test-only", encoding="utf-8")
+    config.write_text(
+        '[accounts.verified]\nlocal=true\nreaders=["operator"]\n'
+        'broker_account="private-account"\n'
+        f"token_file={json.dumps(str(token))}\n",
+        encoding="utf-8",
+    )
+    return config
+
+
+@pytest.mark.asyncio
+async def test_production_risk_scopes(
+    discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Require separate read permission and distinguish disabled margin from faults.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from unittest.mock import Mock
+
+    from nautilus_mcp import account_risk
+
+    from nautilus_trader.model import MarginBalance
+    from nautilus_trader.model import Money
+
+    settings, key = discovery_settings
+    settings.production_accounts = _production_config(tmp_path)
+    factory = Mock(spec=TBankHistoryClient)
+
+    factory.return_value.account_withdrawal = AsyncMock(
+        return_value=SimpleNamespace(
+            window_ns=(10, 20),
+            money_nanos=[("RUB", 2**65 + 1)],
+            blocked_nanos=[("RUB", 1)],
+            guarantee_nanos=[("CNY", 3_000_000_007)],
+        ),
+    )
+
+    factory.return_value.audit_production_margin = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                liquid_portfolio=Money.from_str("-10.01 RUB"),
+                margin=MarginBalance(Money.from_str("45.00 RUB"), Money.from_str("30.00 RUB")),
+                margin_with_orders=Money.from_str("52.02 RUB"),
+                funds_shortfall=Money.from_str("55.01 RUB"),
+            ),
+            None,
+            RuntimeError("private-account test-only"),
+        ],
+    )
+
+    monkeypatch.setattr(account_risk, "TBankHistoryClient", factory)
+    app = build_server(settings).streamable_http_app()
+    now = int(time.time())
+
+    claims = {
+        "iss": settings.issuer,
+        "aud": settings.resource,
+        "exp": now + 120,
+        "iat": now,
+        "client_id": "test",
+    }
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+
+        async def call(name, args, subject="operator", scope="read production_accounts"):
+            token = jwt.encode(
+                claims | {"sub": subject, "scope": scope},
+                key,
+                algorithm="RS256",
+                headers={"typ": "at+jwt"},
+            )
+            payload = {"name": name, "arguments": args}
+            response = await client.post(
+                settings.resource,
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": payload},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 200
+            assert "private-account" not in response.text
+            assert "test-only" not in response.text
+            return response.json()["result"]
+
+        query = {"account": "verified"}
+        limits = query | {"environment": "production"}
+        for subject, scope in [
+            ("reader", "read production_accounts"),
+            ("operator", "read accounts reports archive paper"),
+        ]:
+            for tool, args in [("accounts.margin", query), ("accounts.limits", limits)]:
+                assert (await call(tool, args, subject, scope))["isError"]
+            info = await call("system.configuration", {}, subject, scope)
+            assert not info["structuredContent"]["production_account_aliases"]
+        assert (await call("accounts.limits", query | {"environment": "sandbox"}))["isError"]
+        assert (await call("accounts.limits", query))["isError"]
+        assert (await call("accounts.margin", {"account": "unknown"}))["isError"]
+        factory.assert_not_called()
+        enabled = (await call("system.capabilities", {}))["structuredContent"]["read"]
+        assert "accounts.margin" in enabled
+        assert "accounts.limits" in enabled
+        assert "accounts.balance" not in enabled
+        result = (await call("accounts.limits", limits))["structuredContent"]
+        assert result["money"] == [{"currency": "RUB", "nanos": str(2**65 + 1)}]
+        assert result["blocked"][0]["nanos"] == "1"
+        assert result["blocked_guarantee"] == [{"currency": "CNY", "nanos": "3000000007"}]
+        factory.assert_called_once_with("production", "test-only", 12)
+        factory.return_value.account_withdrawal.assert_awaited_once_with("private-account")
+        margin = (await call("accounts.margin", query))["structuredContent"]
+        assert margin["enabled"]
+        assert margin["components"] == {
+            "liquid_portfolio_rub": "-10.01",
+            "initial_rub": "45.00",
+            "maintenance_rub": "30.00",
+            "with_orders_rub": "52.02",
+            "shortfall_rub": "55.01",
+        }
+        disabled = (await call("accounts.margin", query))["structuredContent"]
+        assert not disabled["enabled"]
+        assert disabled["components"] is None
+        assert (await call("accounts.margin", query))["isError"]

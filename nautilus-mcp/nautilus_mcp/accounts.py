@@ -30,6 +30,9 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import SecretStr
 
+from nautilus_mcp.account_risk import Amount
+from nautilus_mcp.account_risk import ProductionReads
+from nautilus_mcp.account_risk import register_limits
 from nautilus_mcp.derivative_risk import register_derivative_risk
 from nautilus_mcp.monitoring import Alias
 from nautilus_mcp.monitoring import register_monitoring
@@ -70,15 +73,6 @@ class Accounts(BaseModel, extra="forbid"):
     """
 
     accounts: dict[Alias, AccountFiles]
-
-
-class Amount(BaseModel):
-    """
-    Report a broker monetary amount in exact currency nanounits.
-    """
-
-    currency: str
-    nanos: str
 
 
 class Wallet(Observation):
@@ -277,7 +271,11 @@ def _amount(row: tuple[str, int]) -> Amount:
     return Amount(currency=row[0], nanos=str(row[1]))
 
 
-def register_accounts(server: FastMCP, path: Path) -> Callable[[], tuple[bool, bool]]:
+def register_accounts(
+    server: FastMCP,
+    path: Path,
+    production: ProductionReads | None = None,
+) -> Callable[[], tuple[bool, bool]]:
     """
     Register sandbox tools only for explicitly configured account sources.
     """
@@ -381,6 +379,7 @@ def register_accounts(server: FastMCP, path: Path) -> Callable[[], tuple[bool, b
         raw = data.portfolio_value_nanos
         return Valuation(**windows, value=_amount(raw) if raw is not None else None)
 
+    register_limits(server, production, sources, accounts)
     register_portfolio(server, observe)
     register_previews(server, sources, accounts)
     register_derivative_risk(server, sources, accounts)

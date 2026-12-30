@@ -58,6 +58,7 @@ class Settings(BaseModel):
     sandbox_accounts: Path | None = None
     archives: Path | None = None
     broker_reports: Path | None = None
+    production_accounts: Path | None = None
     bind: str = "127.0.0.1"
     readers: set[str]
     researchers: set[str] = set()
@@ -111,14 +112,14 @@ class Verifier:
             if claims["sub"] in self.settings.researchers and "research" in claims["scope"].split():
                 scopes.append("research")
 
-            if self.settings.broker_reports and "reports" in claims["scope"].split():
-                scopes.append("reports")
-
-            if self.settings.archives and "archive" in claims["scope"].split():
-                scopes.append("archive")
-
-            if self.settings.sandbox_accounts and "accounts" in claims["scope"].split():
-                scopes.append("accounts")
+            for scope, source in [
+                ("production_accounts", self.settings.production_accounts),
+                ("reports", self.settings.broker_reports),
+                ("archive", self.settings.archives),
+                ("accounts", self.settings.sandbox_accounts),
+            ]:
+                if source and scope in claims["scope"].split():
+                    scopes.append(scope)
 
             if (
                 self.settings.paper_control
@@ -206,6 +207,7 @@ def build_server(settings: Settings) -> FastMCP:
             settings.archives,
             stream_token_file=settings.sandbox_data_token_file,
             broker_reports=settings.broker_reports,
+            production_accounts=settings.production_accounts,
         ),
     )
     return server

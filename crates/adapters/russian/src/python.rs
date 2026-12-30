@@ -35,7 +35,7 @@ use nautilus_model::{
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
-    types::{AccountBalance, Currency, Money, Price},
+    types::{AccountBalance, Currency, MarginBalance, Money, Price},
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*, types::PyBytes};
@@ -44,6 +44,7 @@ use rust_decimal::Decimal;
 pub use self::{PyMoexSecurity as PySecurity, PyRussianBarMapping as PyBarMapping};
 use crate::{
     BarMapping,
+    accounts::WithdrawalObservation,
     broker_report::{BrokerReportCoverage, BrokerReportPeriod, BrokerReportTask},
     calendar::{CoverageReport, HistoricalCalendar, TradingSession},
     catalog::{
@@ -69,8 +70,8 @@ use crate::{
     moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
     order_journal::{OpeningOrderCoverage, OrderJournal, OrderSubmission, SubmissionSource},
     production_cash::{
-        CashOrderPrice, OrderFunding, ProductionCashHistoryAudit, ProductionOrderPreview,
-        ProductionOrderPreviewRequest,
+        CashOrderPrice, OrderFunding, ProductionCashHistoryAudit, ProductionMarginAudit,
+        ProductionOrderPreview, ProductionOrderPreviewRequest,
     },
     production_risk::{CashExposureLimits, ProductionCashRisk},
     provider::{
@@ -1634,6 +1635,91 @@ impl PyTBankDerivativeOrderPreview {
     }
 }
 
+/// Independent withdrawal amounts in exact currency nanounits.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankWithdrawal",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankWithdrawal {
+    inner: WithdrawalObservation,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankWithdrawal {
+    #[getter]
+    fn window_ns(&self) -> (u64, u64) {
+        (
+            self.inner.window.started_at.as_u64(),
+            self.inner.window.received_at.as_u64(),
+        )
+    }
+
+    #[getter]
+    fn money_nanos(&self) -> Vec<(String, i128)> {
+        self.inner
+            .money
+            .iter()
+            .map(|m| (m.currency.to_string(), m.amount_nanos))
+            .collect()
+    }
+
+    #[getter]
+    fn blocked_nanos(&self) -> Vec<(String, i128)> {
+        self.inner
+            .blocked
+            .iter()
+            .map(|m| (m.currency.to_string(), m.amount_nanos))
+            .collect()
+    }
+
+    #[getter]
+    fn guarantee_nanos(&self) -> Vec<(String, i128)> {
+        self.inner
+            .guarantee
+            .iter()
+            .map(|m| (m.currency.to_string(), m.amount_nanos))
+            .collect()
+    }
+}
+
+/// Account-wide production margin components in exact RUB.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankAccountMargin",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankAccountMargin {
+    inner: ProductionMarginAudit,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankAccountMargin {
+    #[getter]
+    fn liquid_portfolio(&self) -> Money {
+        self.inner.liquid_portfolio
+    }
+
+    #[getter]
+    fn margin(&self) -> MarginBalance {
+        self.inner.margin
+    }
+
+    #[getter]
+    fn margin_with_orders(&self) -> Money {
+        self.inner.margin_with_orders
+    }
+
+    #[getter]
+    fn funds_shortfall(&self) -> Money {
+        self.inner.funds_shortfall
+    }
+}
+
 /// Futures collateral and commission in RUB for the full order quantity.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -2218,6 +2304,40 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             serde_json::to_string(&task).map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Read broker withdrawal limits separately from tradable cash.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankWithdrawal]", imports = ("typing",)))]
+    fn account_withdrawal<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .account_withdrawal(&account)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankWithdrawal { inner })
+        })
+    }
+
+    /// Read exact account margin components. Only an explicit disabled response returns None.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankAccountMargin | None]", imports = ("typing",)))]
+    fn audit_production_margin<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let audit = client
+                .audit_production_margin(&account)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(audit.map(|inner| PyTBankAccountMargin { inner }))
         })
     }
 
@@ -8896,6 +9016,8 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankStructuredNotePrice>()?;
     m.add_class::<PyTBankTradingStatus>()?;
     m.add_class::<PyTBankDerivativeOrderPreview>()?;
+    m.add_class::<PyTBankWithdrawal>()?;
+    m.add_class::<PyTBankAccountMargin>()?;
     m.add_class::<PyTBankFuturesOrderMargin>()?;
     m.add_class::<PyTBankCashOrderPrice>()?;
     m.add_class::<PyTBankOptionOrderPremium>()?;

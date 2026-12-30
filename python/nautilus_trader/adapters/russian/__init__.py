@@ -36,6 +36,7 @@ __all__ = [
     "RussianBarMapping",
     "RussianTradingCalendar",
     "TBankAccountAccess",
+    "TBankAccountMargin",
     "TBankBondCouponPosting",
     "TBankBrokerReportCoverage",
     "TBankCandleHistory",
@@ -68,6 +69,7 @@ __all__ = [
     "TBankTradingStatus",
     "TBankVariationMarginPosting",
     "TBankVerifiedInstrument",
+    "TBankWithdrawal",
     "verify_tbank_sandbox_instrument",
 ]
 

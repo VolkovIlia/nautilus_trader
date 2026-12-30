@@ -18116,3 +18116,20 @@ def test_native_moex_amend_after_fill(bypass: bool, total: int) -> None:
         assert rejected == (errors if bypass else [])
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_account_risk_rejects_misrouted_requests_before_io() -> None:
+    """
+    Reject malformed accounts and sandbox requests for production margin.
+    """
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+    production = TBankHistoryClient("production", "test-token")
+    with pytest.raises(RuntimeError, match="production endpoint required"):
+        await sandbox.audit_production_margin("account")
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await production.audit_production_margin("")
+
+    for client in (sandbox, production):
+        with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+            await client.account_withdrawal("../account")

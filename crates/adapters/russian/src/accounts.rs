@@ -1535,11 +1535,11 @@ impl AccountObservation {
 /// Independent withdrawal observation. These amounts are not assumed to be
 /// interchangeable with tradable cash when any encumbrance exists.
 #[derive(Clone, Debug)]
-pub(crate) struct WithdrawalObservation {
-    pub(crate) window: ObservationWindow,
-    money: Vec<ExactMoney>,
-    blocked: Vec<ExactMoney>,
-    guarantee: Vec<ExactMoney>,
+pub struct WithdrawalObservation {
+    pub window: ObservationWindow,
+    pub money: Vec<ExactMoney>,
+    pub blocked: Vec<ExactMoney>,
+    pub guarantee: Vec<ExactMoney>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1896,10 +1896,11 @@ impl TBankClient {
         ))
     }
 
-    pub(crate) async fn account_withdrawal(
-        &self,
-        account: &str,
-    ) -> anyhow::Result<WithdrawalObservation> {
+    /// Reads the broker withdrawal limits, including blocked cash and guarantees.
+    ///
+    /// # Errors
+    /// Returns an error if the account is invalid, money rows are malformed or the request fails.
+    pub async fn account_withdrawal(&self, account: &str) -> anyhow::Result<WithdrawalObservation> {
         segment(account)?;
         let started_at = now();
         let (service, method) = match self.environment() {
@@ -2355,6 +2356,29 @@ mod tests {
             started_at: a.into(),
             received_at: b.into(),
         }
+    }
+
+    #[rstest::rstest]
+    fn withdrawal_preserves_reservations_in_independent_currency_rows() {
+        let stamp = window(1, 3);
+        let mut response = json!({
+            "money": [{"currency":"rub","units":"100","nano":1}],
+            "blocked": [{"currency":"rub","units":"2"}],
+            "blockedGuarantee": [{"currency":"cny","units":"3","nano":7}]
+        });
+        let result = WithdrawalObservation::decode(response.clone(), stamp).unwrap();
+        assert_eq!(result.money[0].amount_nanos, 100_000_000_001);
+        assert_eq!(result.blocked[0].amount_nanos, 2_000_000_000);
+        assert_eq!(result.guarantee[0].currency.code.as_str(), "CNY");
+        assert_eq!(result.guarantee[0].amount_nanos, 3_000_000_007);
+        assert_eq!(result.window.received_at, stamp.received_at);
+
+        response["blockedGuarantee"] = json!([{"currency":"rub","units":"-1"}]);
+        assert!(WithdrawalObservation::decode(response.clone(), stamp).is_err());
+        response["blockedGuarantee"] = json!([
+            {"currency":"rub","units":"1"}, {"currency":"rub","units":"2"}
+        ]);
+        assert!(WithdrawalObservation::decode(response, stamp).is_err());
     }
 
     #[rstest::rstest]

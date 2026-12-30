@@ -137,6 +137,8 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "corporate_actions.dividend": "Review archived dividend postings.",
         "corporate_actions.tax": "Check recorded dividend withholding only.",
         "derivatives.variation_margin": "Review recorded variation margin by clearing time.",
+        "accounts.margin": "Check account-wide production margin and shortfall in RUB.",
+        "accounts.limits": "Choose the environment. Withdrawal totals include reservations.",
         "accounts.list": "Use only an alias returned for this caller.",
         "accounts.balance": "Keep total and blocked money separate in currency nanounits.",
         "positions.list": "Check holdings, blocked quantities and observation windows.",

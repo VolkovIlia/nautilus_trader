@@ -36,6 +36,7 @@ python_exports = [
   "TBANK_CLIENT_ID",
   "TBANK_VENUE",
   "TBankAccountAccess",
+  "TBankAccountMargin",
   "TBankBondCouponPosting",
   "TBankBrokerReportCoverage",
   "TBankCandleHistory",
@@ -68,6 +69,7 @@ python_exports = [
   "TBankTradingStatus",
   "TBankVariationMarginPosting",
   "TBankVerifiedInstrument",
+  "TBankWithdrawal",
   "verify_tbank_sandbox_instrument"
 ]
 
@@ -277,6 +279,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.delivery" = "Real delivery settlement"
 
 [mcp]
+production_accounts = ["accounts.margin"]
 broker_reports = ["reports.broker"]
 archives = [
   "archives.list",
@@ -324,6 +327,7 @@ monitoring = [
 ]
 accounts = [
   "accounts.list",
+  "accounts.limits",
   "accounts.balance",
   "positions.list",
   "reconciliation.cash",

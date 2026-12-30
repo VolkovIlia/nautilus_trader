@@ -26,6 +26,7 @@ __all__ = [
     "RussianBarMapping",
     "RussianTradingCalendar",
     "TBankAccountAccess",
+    "TBankAccountMargin",
     "TBankBondCouponPosting",
     "TBankBrokerReportCoverage",
     "TBankCandleHistory",
@@ -58,6 +59,7 @@ __all__ = [
     "TBankTradingStatus",
     "TBankVariationMarginPosting",
     "TBankVerifiedInstrument",
+    "TBankWithdrawal",
     "verify_tbank_sandbox_instrument",
 ]
 
@@ -289,6 +291,17 @@ class TBankAccountAccess:
     def opened_at_ns(self) -> int | None: ...
     @property
     def window_ns(self) -> tuple[int, int]: ...
+
+@typing.final
+class TBankAccountMargin:
+    @property
+    def liquid_portfolio(self) -> model.Money: ...
+    @property
+    def margin(self) -> model.MarginBalance: ...
+    @property
+    def margin_with_orders(self) -> model.Money: ...
+    @property
+    def funds_shortfall(self) -> model.Money: ...
 
 @typing.final
 class TBankBondCouponPosting:
@@ -619,6 +632,10 @@ class TBankHistoryClient:
     def request_broker_report(
         self, account: str, start: datetime.datetime, end: datetime.datetime
     ) -> typing.Awaitable[str]: ...
+    def account_withdrawal(self, account: str) -> typing.Awaitable[TBankWithdrawal]: ...
+    def audit_production_margin(
+        self, account: str
+    ) -> typing.Awaitable[TBankAccountMargin | None]: ...
     def audit_production_broker_reports(
         self,
         provider: TBankInstrumentProvider,
@@ -1930,6 +1947,17 @@ class TBankVariationMarginPosting:
 class TBankVerifiedInstrument:
     @property
     def instrument_id(self) -> model.InstrumentId: ...
+
+@typing.final
+class TBankWithdrawal:
+    @property
+    def window_ns(self) -> tuple[int, int]: ...
+    @property
+    def money_nanos(self) -> list[tuple[str, int]]: ...
+    @property
+    def blocked_nanos(self) -> list[tuple[str, int]]: ...
+    @property
+    def guarantee_nanos(self) -> list[tuple[str, int]]: ...
 
 def verify_tbank_sandbox_instrument(
     token: str, manifest_json: str, terms_json: str, timeout_secs: int = 30
