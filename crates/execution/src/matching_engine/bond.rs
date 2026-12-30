@@ -781,7 +781,8 @@ fn execute_futures_quantity(
     let order = reservations
         .order(order_id)
         .context("unknown futures reservation")?;
-    let Some(preview) = preview_futures_quantity(depth, order, now, max_age_ns, partial)? else {
+    let Some(preview) = preview_futures_quantity(depth, order, now, max_age_ns, partial, None)?
+    else {
         return Ok(None);
     };
     let FinancialAction::Fill {
@@ -821,7 +822,7 @@ pub fn preview_reserved_futures_limit(
     now: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<Option<FuturesFillPreview>> {
-    preview_futures_quantity(depth, order, now, max_age_ns, false)
+    preview_futures_quantity(depth, order, now, max_age_ns, false, None)
 }
 
 /// Best-level marketable slice, without requiring full order liquidity.
@@ -835,7 +836,7 @@ pub fn preview_reserved_futures_slice(
     now: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<Option<FuturesFillPreview>> {
-    preview_futures_quantity(depth, order, now, max_age_ns, true)
+    preview_futures_quantity(depth, order, now, max_age_ns, true, None)
 }
 
 fn preview_futures_quantity(
@@ -844,6 +845,7 @@ fn preview_futures_quantity(
     now: UnixNanos,
     max_age_ns: u64,
     partial: bool,
+    require_full_lots: Option<Decimal>,
 ) -> anyhow::Result<Option<FuturesFillPreview>> {
     use nautilus_model::financial::Side;
     anyhow::ensure!(
@@ -890,6 +892,32 @@ fn preview_futures_quantity(
     let fills = depth.simulate_fills(&BookOrder::new(side, limit, quantity, 1));
     if fills.is_empty() || (!partial && fills.iter().any(|(px, _)| *px != price)) {
         return Ok(None);
+    }
+
+    if let Some(lot) = require_full_lots {
+        // Depth is consumed FIFO at one price at a time. A fractional lot
+        // left at a better price cannot be skipped to reach a worse price.
+        let mut available = Decimal::ZERO;
+
+        for level in fills.chunk_by(|a, b| a.0 == b.0) {
+            for (_, size) in level {
+                available = available
+                    .checked_add(size.as_decimal())
+                    .context("bond FOK depth overflow")?;
+            }
+
+            if !available
+                .checked_rem(lot)
+                .context("invalid bond lot size")?
+                .is_zero()
+            {
+                return Ok(None);
+            }
+        }
+
+        if available != order.quantity {
+            return Ok(None);
+        }
     }
     let total = fills.iter().take_while(|(px, _)| *px == price).try_fold(
         Decimal::ZERO,
@@ -1451,6 +1479,31 @@ impl BondReplayDepth {
         now: UnixNanos,
         max_age_ns: u64,
     ) -> anyhow::Result<Option<FuturesFillPreview>> {
+        self.preview_bond_level(order, now, max_age_ns, false)
+    }
+
+    /// Return the first executable level only if all remaining units can
+    /// trade at the limit or better in whole lots. Does not consume depth.
+    /// The caller must commit every subsequent slice in the same transaction.
+    ///
+    /// # Errors
+    /// Returns an error if the depth, clock or lot size is inconsistent.
+    pub fn preview_bond_fok_slice(
+        &self,
+        order: &ReservedBondOrder,
+        now: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<FuturesFillPreview>> {
+        self.preview_bond_level(order, now, max_age_ns, true)
+    }
+
+    fn preview_bond_level(
+        &self,
+        order: &ReservedBondOrder,
+        now: UnixNanos,
+        max_age_ns: u64,
+        fok: bool,
+    ) -> anyhow::Result<Option<FuturesFillPreview>> {
         use nautilus_model::financial::{FuturesOrderIntent, Side, VariationFormula};
         let limit = FuturesOrderIntent {
             id: String::new(),
@@ -1470,12 +1523,18 @@ impl BondReplayDepth {
             at: order.limit.trade_at,
             expires_at: order.expires_at.unwrap_or(order.limit.settlement_at),
         };
-        let Some(mut preview) =
-            preview_reserved_futures_slice(&self.depth, &limit, now, max_age_ns)?
+        let lot = order.bond.lot_size();
+        let Some(mut preview) = preview_futures_quantity(
+            &self.depth,
+            &limit,
+            now,
+            max_age_ns,
+            true,
+            fok.then_some(lot),
+        )?
         else {
             return Ok(None);
         };
-        let lot = order.bond.lot_size();
         let qty = preview.quantity.as_decimal();
         let aligned = qty
             .checked_sub(qty.checked_rem(lot).context("invalid bond lot size")?)
@@ -2417,6 +2476,44 @@ mod tests {
             )
             .unwrap();
         (bond, terms, projection)
+    }
+
+    #[rstest::rstest]
+    #[case("99.00", true)]
+    #[case("99.01", false)]
+    fn bond_fok_requires_every_level_inside_limit(
+        #[case] second_price: &str,
+        #[case] executable: bool,
+    ) {
+        let (bond, _, projection) = reserved_buy("backtest");
+        let order = projection.reserved_bond_order("o").unwrap();
+        let now = UnixNanos::from(3_u64);
+        let mut depth = BondReplayDepth::new(bond.id());
+
+        for (sequence, price) in [(1, "98.00"), (2, second_price)] {
+            let delta = OrderBookDelta::new(
+                bond.id(),
+                BookAction::Add,
+                BookOrder::new(
+                    OrderSide::Sell,
+                    Price::from(price),
+                    Quantity::from(1),
+                    sequence,
+                ),
+                0,
+                sequence,
+                now,
+                now,
+            );
+            depth.apply_delta(&delta, now).unwrap();
+            let preview = depth.preview_bond_fok_slice(order, now, 0).unwrap();
+            assert_eq!(preview.is_some(), sequence == 2 && executable);
+            assert_eq!(depth.book().best_ask_price(), Some(Price::from("98.00")));
+            assert_eq!(depth.book().best_ask_size(), Some(Quantity::from(1)));
+        }
+        let slice = depth.preview_bond_slice(order, now, 0).unwrap().unwrap();
+        assert_eq!(slice.quantity, Quantity::from(1));
+        assert_eq!(slice.price, Price::from("98.00"));
     }
 
     #[rstest::rstest]

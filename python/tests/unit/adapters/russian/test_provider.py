@@ -8283,9 +8283,10 @@ class _MixedStop(Strategy):
 
 
 @pytest.mark.parametrize("stale", [False, True])
-def test_mixed_bond_buy_ioc_requires_executable_depth_at_release(stale: bool) -> None:
+@pytest.mark.parametrize("tif", [TimeInForce.IOC, TimeInForce.FOK])
+def test_mixed_bond_buy_requires_executable_depth_at_release(stale: bool, tif: TimeInForce) -> None:
     """
-    Cancel a buy IOC before the first ask or after the last ask has gone stale.
+    Cancel an immediate buy before the first ask or after the last ask has gone stale.
     """
     bond, equity, wire = _mixed_bond_stop_portfolio(True)
     replay = json.loads(wire)
@@ -8307,7 +8308,7 @@ def test_mixed_bond_buy_ioc_requires_executable_depth_at_release(stale: bool) ->
     strategy.bond_id = bond.id
     strategy.equity_id = equity.id
     strategy.observed = []
-    strategy.bond_tif = TimeInForce.IOC
+    strategy.bond_tif = tif
     strategy.execution_client = ClientId("MOEX")
 
     quote = QuoteTick(
@@ -8336,17 +8337,208 @@ def test_mixed_bond_buy_ioc_requires_executable_depth_at_release(stale: bool) ->
         ("accepted", 102, equity.id),
         ("released", at),
         ("accepted", at, bond.id),
-        ("canceled", at, TimeInForce.IOC, Quantity.from_int(20)),
+        ("canceled", at, tif, Quantity.from_int(20)),
         ("expired", 107, equity.id),
     ]
 
 
-def _ioc_bond_depth(wire: str, immediate_units: int) -> str:
+@pytest.mark.parametrize(
+    ("best_units", "next_price", "profit"),
+    [(5, "65.00", 201), (10, "65.05", 206)],
+)
+def test_mixed_bond_fok_preserves_depth_and_cash_for_retry(
+    best_units: int,
+    next_price: str,
+    profit: int,
+) -> None:
+    """
+    Reject split lots or out-of-limit depth, then fill using the original best ask.
+    """
+    bond, equity, wire = _mixed_bond_stop_portfolio(True)
+    replay = json.loads(wire)
+    actions = replay["historical"]["actions"]
+
+    for action in actions:
+        delta = action.get("market_delta")
+        if delta and delta["ts_init"] in (104, 105):
+            best = delta["ts_init"] == 104
+            delta["order"]["price"] = "64.95" if best else next_price
+            delta["order"]["size"] = str(best_units if best else 20 - best_units)
+            delta["ts_init"] = delta["ts_event"] = 103
+
+    # Only the initial and additional orders together supply a complete level.
+    offer = BookOrder(OrderSide.SELL, Price.from_str("64.95"), Quantity.from_int(best_units), 106)
+    extra = OrderBookDelta(bond.id, BookAction.ADD, offer, 0, 106, 104, 104)
+    index = next(
+        i
+        for i, action in enumerate(actions)
+        if action.get("market_delta", {}).get("sequence") == 105
+    )
+    actions.insert(index + 1, {"market_delta": extra.to_dict()})
+
+    original = BookOrder(
+        OrderSide.SELL,
+        Price.from_str(next_price),
+        Quantity.from_int(20 - best_units),
+        105,
+    )
+
+    withdraw = OrderBookDelta(bond.id, BookAction.DELETE, original, 0, 107, 106, 106)
+    actions.insert(index + 2, {"market_delta": withdraw.to_dict()})
+
+    class RetryBuy(_MixedStop):
+        def on_start(self) -> None:
+            super().on_start()
+            self.clock.set_time_alert_ns("retry", 105)
+
+        def on_time_event(self, event) -> None:
+            if event.name != "retry":
+                super().on_time_event(event)
+                return
+            self.submit_order(
+                self.order_factory.limit(
+                    bond.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(20),
+                    Price.from_str("65.00"),
+                    time_in_force=TimeInForce.FOK,
+                ),
+            )
+
+    strategy = RetryBuy(StrategyConfig(strategy_id=StrategyId("BONDS-001")))
+    strategy.bond_id = bond.id
+    strategy.equity_id = equity.id
+    strategy.observed = []
+    strategy.bond_tif = TimeInForce.FOK
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(json.dumps(replay), [bond, equity])
+        engine.add_strategy(strategy)
+        engine.add_data(
+            [
+                QuoteTick(
+                    bond.id,
+                    Price.from_str(bid),
+                    Price.from_str("65.00"),
+                    Quantity.from_int(20),
+                    Quantity.from_int(20),
+                    ts,
+                    ts,
+                )
+                for ts, bid in [(103, "64.95"), (113, "64.90")]
+            ],
+        )
+        engine.run(start=100, end=120)
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+    finally:
+        engine.dispose()
+
+    assert strategy.observed[1:5] == [
+        ("released", 103),
+        ("accepted", 103, bond.id),
+        ("canceled", 103, TimeInForce.FOK, Quantity.from_int(20)),
+        ("accepted", 105, bond.id),
+    ]
+    assert [row[1] for row in strategy.observed if row[0] == "filled"] == (
+        [105, 105, 113] if best_units == 5 else [105, 113]
+    )
+    assert report["complete"]
+    assert int(report["performance"]["pnl_nanos"]) == profit * 1_000_000_000
+
+
+@pytest.mark.parametrize(
+    ("second_price", "second_size", "winner"),
+    [("65.00", 20, 0), ("65.05", 20, 1), ("65.05", 40, 0)],
+)
+def test_mixed_bond_fok_uses_remaining_depth_in_price_time_order(
+    second_price: str,
+    second_size: int,
+    winner: int,
+) -> None:
+    """
+    Two independent FOK limits compete for thirty units in one matching pass.
+    """
+    bond, equity, wire = _mixed_bond_stop_portfolio(True)
+    replay = json.loads(wire)
+    replay["historical"]["opening_cash_nanos"] = str(60_000_000_000_000)
+
+    for action in replay["historical"]["actions"]:
+        delta = action.get("market_delta")
+        if not delta:
+            continue
+
+        if delta["ts_init"] in (104, 105):
+            delta["order"]["size"] = "20" if delta["ts_init"] == 104 else "10"
+            delta["ts_init"] = delta["ts_event"] = 103
+        elif delta["ts_init"] in (111, 112):
+            delta["order"]["price"] = "64.95"
+
+    owner = StrategyId("BONDS-001")
+    observed = []
+
+    class CompetingLimits(Strategy):
+        def on_start(self) -> None:
+            self.clock.set_time_alert_ns("buy", 103)
+            self.clock.set_time_alert_ns("sell", 113)
+
+        def on_time_event(self, event) -> None:
+            if event.name == "buy":
+                orders = [
+                    self.order_factory.limit(
+                        bond.id,
+                        OrderSide.BUY,
+                        Quantity.from_int(size),
+                        Price.from_str(price),
+                        time_in_force=TimeInForce.FOK,
+                    )
+                    for price, size in [("65.00", 20), (second_price, second_size)]
+                ]
+                self.members = [order.client_order_id for order in orders]
+                self.submit_order_list(orders)
+                return
+
+            observed.extend(self.cache.order(key).status for key in self.members)
+            ((position, units),) = self.portfolio.closable_bond_positions(
+                bond.id,
+                AccountId("MOEX-001"),
+                owner,
+            )
+            assert units == 20
+            self.submit_order(
+                self.order_factory.limit(
+                    bond.id,
+                    OrderSide.SELL,
+                    Quantity.from_int(20),
+                    Price.from_str("64.90"),
+                    time_in_force=TimeInForce.FOK,
+                    reduce_only=True,
+                ),
+                position_id=position,
+            )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(json.dumps(replay), [bond, equity])
+        engine.add_strategy(CompetingLimits(StrategyConfig(strategy_id=owner)))
+        engine.run(start=100, end=120)
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+    finally:
+        engine.dispose()
+
+    assert observed[winner] == OrderStatus.FILLED
+    assert observed[1 - winner] == OrderStatus.CANCELED
+    assert report["complete"]
+    assert int(report["performance"]["pnl_nanos"]) == -14_000_000_000
+
+
+def _immediate_bond_depth(wire: str, immediate_units: int, split: bool) -> str:
     replay = json.loads(wire)
     for action in replay["historical"]["actions"]:
         delta = action.get("market_delta")
         if delta and delta["ts_init"] in (111, 112):
             original = delta["ts_init"]
+            if split and original == 112:
+                delta["order"]["price"] = "65.90"
             at = 111 if (original - 110) * 10 <= immediate_units else 112
             delta["ts_event"] = delta["ts_init"] = at
     # A partially sold position can be reserved again after settlement at 115.
@@ -8369,6 +8561,8 @@ def _ioc_bond_depth(wire: str, immediate_units: int) -> str:
 
 
 class _MixedImmediateExit(_MixedStop):
+    exit_tif: TimeInForce
+
     def on_start(self) -> None:
         super().on_start()
 
@@ -8377,7 +8571,7 @@ class _MixedImmediateExit(_MixedStop):
 
     def on_time_event(self, event) -> None:
         if event.name == "exit":
-            self.bond_tif = TimeInForce.IOC
+            self.bond_tif = self.exit_tif
 
         if event.name != "retry":
             super().on_time_event(event)
@@ -8391,26 +8585,41 @@ class _MixedImmediateExit(_MixedStop):
                     OrderSide.SELL,
                     Quantity.from_int(int(remaining)),
                     Price.from_str("64.90"),
-                    time_in_force=TimeInForce.IOC,
+                    time_in_force=self.exit_tif,
                     reduce_only=True,
                 ),
             )
 
 
 @pytest.mark.parametrize("checkpoint_at", [104, 110, 111, 117])
-@pytest.mark.parametrize("immediate_units", [0, 10, 20])
-def test_mixed_bond_ioc_cancels_remainder_across_restart(
+@pytest.mark.parametrize(
+    ("tif", "immediate_units", "filled", "split"),
+    [
+        (TimeInForce.IOC, 0, 0, False),
+        (TimeInForce.IOC, 10, 10, False),
+        (TimeInForce.IOC, 20, 20, False),
+        (TimeInForce.FOK, 0, 0, False),
+        (TimeInForce.FOK, 10, 0, True),
+        (TimeInForce.FOK, 20, 20, True),
+        (TimeInForce.FOK, 20, 20, False),
+    ],
+)
+def test_mixed_bond_immediate_limit_across_restart(
+    tif: TimeInForce,
     immediate_units: int,
+    filled: int,
+    split: bool,
     checkpoint_at: int,
 ) -> None:
     """
-    Release a sell stop, then submit a fresh IOC for any unfilled title after recovery.
+    Recover immediate sell stops and retry any unfilled quantity.
     """
     bond, equity, wire = _mixed_bond_stop_portfolio(True)
-    wire = _ioc_bond_depth(wire, immediate_units)
+    wire = _immediate_bond_depth(wire, immediate_units, split)
 
     def probe() -> _MixedImmediateExit:
         strategy = _MixedImmediateExit(StrategyConfig(strategy_id=StrategyId("BONDS-001")))
+        strategy.exit_tif = tif
         strategy.bond_id = bond.id
         strategy.equity_id = equity.id
         strategy.observed = []
@@ -8443,20 +8652,23 @@ def test_mixed_bond_ioc_cancels_remainder_across_restart(
     finally:
         engine.dispose()
 
-    left = 20 - immediate_units
+    left = 20 - filled
+    levels = 2 if split else 1
     expected = [("released", 111), ("accepted", 111, bond.id)]
-    if immediate_units:
-        expected.append(("filled", 111, bond.id))
+    if filled:
+        expected.extend([("filled", 111, bond.id)] * levels)
 
     if left:
-        expected.append(("canceled", 111, TimeInForce.IOC, Quantity.from_int(left)))
+        expected.append(("canceled", 111, tif, Quantity.from_int(left)))
     retry = [("available", 117, left)]
     if left:
         retry.append(("accepted", 117, bond.id))
-        retry.append(("filled", 117, bond.id))
+        retry.extend([("filled", 117, bond.id)] * levels)
     assert first.observed[6:] == expected + retry
     assert report["complete"]
-    assert int(report["performance"]["pnl_nanos"]) == 196_000_000_000
+    assert int(report["performance"]["pnl_nanos"]) == (
+        186_000_000_000 if split else 196_000_000_000
+    )
 
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
     try:

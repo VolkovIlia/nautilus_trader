@@ -702,6 +702,17 @@ impl Cache {
             .insert((instrument, strategy, client, TimeInForce::Ioc));
     }
 
+    /// Enable FOK releases only on a route with atomic full-depth matching.
+    pub fn bind_fok_bond_route(
+        &mut self,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        client: Option<ClientId>,
+    ) {
+        self.calculated_bond_routes
+            .insert((instrument, strategy, client, TimeInForce::Fok));
+    }
+
     /// Check the exact strategy and client registered for a simulated bond stop.
     #[must_use]
     pub fn has_calculated_bond_route(

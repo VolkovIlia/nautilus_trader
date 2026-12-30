@@ -11426,6 +11426,11 @@ fn test_calculated_bond_day_requires_scheduled_owner(mut cache: Cache) {
     assert!(!immediate(other, strategy, Some(client)));
     assert!(!immediate(id, strategy, None));
     assert!(!immediate(id, StrategyId::from("BONDS-002"), Some(client)));
+    assert!(!cache.supports_calculated_bond_tif(id, strategy, Some(client), TimeInForce::Fok));
+    cache.bind_fok_bond_route(id, strategy, Some(client));
+    assert!(cache.supports_calculated_bond_tif(id, strategy, Some(client), TimeInForce::Fok));
+    assert!(!cache.supports_calculated_bond_tif(other, strategy, Some(client), TimeInForce::Fok));
+    assert!(!cache.supports_calculated_bond_tif(id, strategy, None, TimeInForce::Fok));
     assert!(!cache.has_guarded_bond_route(client, id));
 }
 

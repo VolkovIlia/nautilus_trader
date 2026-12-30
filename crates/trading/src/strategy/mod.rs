@@ -3517,7 +3517,7 @@ where
                             client_id,
                         )
                 }
-                tif @ (TimeInForce::Day | TimeInForce::Ioc)
+                tif @ (TimeInForce::Day | TimeInForce::Ioc | TimeInForce::Fok)
                     if core.cache_ref().supports_calculated_bond_tif(
                         order.instrument_id(),
                         strategy_id,

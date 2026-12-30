@@ -1279,7 +1279,7 @@ struct Ledger {
     // Submissions and replacements can become marketable between L3 updates.
     // These same-clock matches must drain before any checkpoint can be captured.
     pending_matches: BTreeSet<(UnixNanos, InstrumentId)>,
-    pending_bond_ioc: BTreeSet<String>,
+    immediate_bonds: BTreeMap<String, TimeInForce>,
     pending_depth: BTreeMap<InstrumentId, BondReplayDepth>,
     runtime_orders: BTreeMap<String, FuturesOrderIntent>,
     notifications: Vec<FuturesOrderNotification>,
@@ -2447,7 +2447,7 @@ impl DatedMixedModule {
             auto_match: BTreeMap::new(),
             bond_evidence: BTreeMap::new(),
             pending_matches: BTreeSet::new(),
-            pending_bond_ioc: BTreeSet::new(),
+            immediate_bonds: BTreeMap::new(),
             pending_depth: BTreeMap::new(),
             runtime_orders: BTreeMap::new(),
             notifications: Vec::new(),
@@ -2606,7 +2606,7 @@ impl DatedMixedModule {
         anyhow::ensure!(
             ledger.pending_depth.is_empty()
                 && ledger.pending_matches.is_empty()
-                && ledger.pending_bond_ioc.is_empty()
+                && ledger.immediate_bonds.is_empty()
                 && state.opened
                 && !state.failed
                 && state.pending.is_none()
@@ -3034,7 +3034,7 @@ impl DatedMixedModule {
             auto_match: checkpoint.auto_match,
             bond_evidence: checkpoint.bond_evidence,
             pending_matches: BTreeSet::new(),
-            pending_bond_ioc: BTreeSet::new(),
+            immediate_bonds: BTreeMap::new(),
             pending_depth: BTreeMap::new(),
             runtime_orders: checkpoint.runtime_orders,
             notifications: checkpoint.notifications,
@@ -4747,20 +4747,21 @@ impl DatedMixedModule {
             .last()
             .context("missing mixed final sample")?
             .at;
-        let immediate = command.order_init.time_in_force == TimeInForce::Ioc;
+        let tif = command.order_init.time_in_force;
+        let immediate = matches!(tif, TimeInForce::Ioc | TimeInForce::Fok);
         let expiry = if immediate {
             anyhow::ensure!(
                 modification.is_none()
                     && matches!(treatment, MixedRuntimeTreatment::Bond { .. })
                     && command.order_init.expire_time.is_none(),
-                "mixed IOC requires a new bond limit without expiry"
+                "mixed IOC or FOK requires a new bond limit without expiry"
             );
             // Bound the internal reservation to this clock tick. The native
-            // order stays IOC and its remainder is canceled in the same match.
+            // order retains its time in force through the same-clock match.
             UnixNanos::from(
                 at.as_u64()
                     .checked_add(1)
-                    .context("mixed IOC clock overflow")?,
+                    .context("mixed immediate order clock overflow")?,
             )
         } else {
             self.runtime_expiry(
@@ -5068,8 +5069,10 @@ impl DatedMixedModule {
 
         if immediate {
             anyhow::ensure!(
-                next.pending_bond_ioc.insert(observed.id.clone()),
-                "duplicate pending mixed IOC"
+                next.immediate_bonds
+                    .insert(observed.id.clone(), tif)
+                    .is_none(),
+                "duplicate pending immediate bond order"
             );
         }
 
@@ -5563,6 +5566,9 @@ impl DatedMixedModule {
         let mut slices = 0_usize;
 
         for (id, _, _, _) in candidates {
+            let fok = ledger.immediate_bonds.get(&id) == Some(&TimeInForce::Fok);
+            let before = slices;
+
             while let Some(order) = ledger.projection.reserved_bond_order(&id).cloned() {
                 if order.expires_at.is_some_and(|end| at >= end)
                     || evidence.settlement_at != order.limit.settlement_at
@@ -5574,7 +5580,12 @@ impl DatedMixedModule {
                     .depth
                     .get_mut(&instrument)
                     .context("missing automatic bond book")?;
-                let Some(preview) = depth.preview_bond_slice(&order, at, policy.max_age_ns)? else {
+                let preview = if fok && slices == before {
+                    depth.preview_bond_fok_slice(&order, at, policy.max_age_ns)?
+                } else {
+                    depth.preview_bond_slice(&order, at, policy.max_age_ns)?
+                };
+                let Some(preview) = preview else {
                     break;
                 };
                 anyhow::ensure!(slices < 4096, "automatic bond slice budget exceeded");
@@ -5674,6 +5685,13 @@ impl DatedMixedModule {
                     ledger.runtime_orders.remove(&id);
                 }
             }
+
+            // Fail the whole staged ledger if execution ever diverges from
+            // the full-depth preview. No partial FOK may reach the cache.
+            anyhow::ensure!(
+                !fok || slices == before || ledger.projection.reserved_bond_order(&id).is_none(),
+                "mixed bond FOK left a partial execution"
+            );
         }
         Ok(())
     }
@@ -7846,12 +7864,17 @@ impl DatedMixedModule {
             self.match_automatic(&mut next, instrument, at)?;
         }
 
-        // Even a missing, stale or non-marketable book consumes the IOC
+        // Even a missing, stale or non-marketable book consumes the immediate
         // opportunity. Never carry the remaining cash or title lock forward.
-        for id in std::mem::take(&mut next.pending_bond_ioc) {
+        for (id, tif) in std::mem::take(&mut next.immediate_bonds) {
             if let Some(order) = next.projection.reserved_bond_order(&id) {
                 let source = order.source_sha256.clone();
-                self.cancel_reserved_bond(&mut next, &id, at, source, "mixed-ioc-cancel")?;
+                let prefix = if tif == TimeInForce::Fok {
+                    "mixed-fok-cancel"
+                } else {
+                    "mixed-ioc-cancel"
+                };
+                self.cancel_reserved_bond(&mut next, &id, at, source, prefix)?;
             }
         }
         anyhow::ensure!(

@@ -154,17 +154,12 @@ impl MixedLocalTrigger {
         let id = order.instrument_id();
         let valid_tif = match order.time_in_force() {
             TimeInForce::Day | TimeInForce::Gtd => true,
-            TimeInForce::Ioc => {
+            tif @ (TimeInForce::Ioc | TimeInForce::Fok) => {
                 order.order_type() == OrderType::StopLimit
                     && order.emulation_trigger() == Some(TriggerType::BidAsk)
                     && order.expire_time().is_none()
                     && matches!(cache.instrument(&id), Some(InstrumentAny::Bond(_)))
-                    && cache.supports_calculated_bond_tif(
-                        id,
-                        lane.strategy_id,
-                        lane.client_id,
-                        TimeInForce::Ioc,
-                    )
+                    && cache.supports_calculated_bond_tif(id, lane.strategy_id, lane.client_id, tif)
             }
             _ => false,
         };
@@ -2025,6 +2020,7 @@ impl BacktestEngine {
                 let strategy = runtime.lane.strategy_id;
                 let client = runtime.lane.client_id;
                 cache.bind_immediate_bond_route(id, strategy, client);
+                cache.bind_fok_bond_route(id, strategy, client);
                 if runtime.module.has_day_sessions(id) {
                     cache.bind_scheduled_bond_route(id, strategy, client);
                 } else {
