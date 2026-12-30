@@ -1878,6 +1878,29 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    fn above_gross_limit_allows_sale_only_budget_with_reconciled_marks() {
+        let (_, mut snapshot, _) = setup();
+        let limits = CashExposureLimits {
+            max_purchase_rub_nanos: 1_000_000_000_000,
+            max_gross_exposure_rub_nanos: 3_000_000_000_000,
+        };
+        let purchase = PurchaseCost {
+            request: UUID4::new(),
+            debit: 1_000_000_000,
+            fee: 1_000_000,
+        };
+        snapshot.reported_cash_exposure_rub_nanos = Some(limits.max_gross_exposure_rub_nanos + 1);
+        limits.check_purchases(&snapshot, []).unwrap();
+        assert!(limits.check_purchases(&snapshot, [&purchase]).is_err());
+
+        snapshot.bond_exposure_adjustment = None;
+        assert!(limits.check_purchases(&snapshot, []).is_err());
+        snapshot.bond_exposure_adjustment = Some(0);
+        snapshot.reported_cash_exposure_rub_nanos = None;
+        assert!(limits.check_purchases(&snapshot, []).is_err());
+    }
+
+    #[rstest::rstest]
     fn delivery_purchases_share_marked_exposure_and_charge_fees_per_debit() {
         let (_, mut snapshot, _) = setup();
         let cost = |debit, fee| PurchaseCost {

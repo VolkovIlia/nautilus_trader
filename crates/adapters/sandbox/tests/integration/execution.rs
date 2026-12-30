@@ -2559,6 +2559,7 @@ async fn test_live_node_sandbox_bond_route(
 
     let observed = Rc::new(RefCell::new(Vec::new()));
     let updates = observed.clone();
+    let view = portfolio.clone_shallow();
     let wallet = projection.clone();
     msgbus::subscribe_order_events(
         msgbus::switchboard::get_event_order_topic(strategy_id).into(),
@@ -2567,6 +2568,18 @@ async fn test_live_node_sandbox_bond_route(
                 event,
                 OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_) | OrderEventAny::Filled(_)
             ) {
+                let expected = if matches!(event, OrderEventAny::Filled(_)) {
+                    Decimal::ONE
+                } else {
+                    Decimal::ZERO
+                };
+                assert_eq!(view.net_position(&id), expected);
+                assert_eq!(
+                    view.net_position_for_account(&id, Some(&account_id))
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(view.is_completely_net_flat(), expected.is_zero());
                 let ledger = wallet
                     .try_borrow()
                     .expect("strategy can read the committed wallet");
@@ -2870,6 +2883,11 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     };
     assert!(reserve(&mut risk, &mut projection).is_err());
     context.client.bind_bond_account(&ledger).unwrap();
+    let view = risk.portfolio_mut().clone_shallow();
+    view.register_bond_snapshot_account(account_id).unwrap();
+    view.bind_sandbox_bond_positions(account_id).unwrap();
+    assert!(view.bind_sandbox_bond_positions(account_id).is_err());
+    assert!(view.is_net_flat(&id));
     assert!(reserve(&mut risk, &mut projection).is_err());
     assert!(
         cache
@@ -2907,6 +2925,28 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         requested_client
     );
     risk.set_max_notional_per_order(id, Decimal::from(992));
+
+    if !implicit {
+        let event = lane
+            .submit_event(&command, &bond, &book, quote.clone(), fee, &clock)
+            .unwrap();
+        let mut staged = ledger.borrow().clone();
+        staged.apply(&book, event).unwrap();
+        let check = || {
+            cache
+                .borrow()
+                .sandbox_bond_observations(account_id, &ledger.borrow(), &staged, &book)
+        };
+        let busy = context.test_clock.borrow_mut();
+        assert!(check().is_err());
+        drop(busy);
+        assert!(check().is_ok());
+        assert_eq!(ledger.borrow().revision(), 0);
+        assert_eq!(
+            cache.borrow().order(&order_id).unwrap().status(),
+            OrderStatus::Initialized
+        );
+    }
     let observed = Rc::new(RefCell::new(Vec::new()));
     let updates = observed.clone();
     let order_cache = cache.clone();
@@ -3036,6 +3076,18 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .execute_bond_limit(&mut ledger.borrow_mut(), &book, fill, 1)
         .unwrap()
         .unwrap();
+    assert!(view.is_net_long(&id));
+    assert_eq!(view.net_position(&id), Decimal::ONE);
+    assert!(
+        !view
+            .is_completely_net_flat_for_account(Some(&account_id))
+            .unwrap()
+    );
+    assert_eq!(
+        view.net_position_for_account(&id, Some(&AccountId::from("OTHER-001")))
+            .unwrap(),
+        Decimal::ZERO
+    );
     assert_eq!(matched.dirty_consideration.amount_nanos, 982_000_000_000);
     assert_eq!(
         cache.borrow().order(&order_id).unwrap().status(),
@@ -3097,6 +3149,12 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .portfolio_mut()
         .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
         .unwrap();
+    assert_eq!(view.net_position(&id), Decimal::ONE);
+    assert_eq!(
+        view.net_position_for_account(&id, Some(&account_id))
+            .unwrap(),
+        Decimal::ONE
+    );
     assert_eq!(settled.cash_nanos, 1_017_000_000_000);
     assert_eq!(settled.settlement_reserve_nanos, 0);
     assert_eq!(settled.equity_nanos, pending.equity_nanos);
@@ -3184,6 +3242,11 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .execute_bond_limit(&mut projection, &book, sale_fill, 1)
         .unwrap()
         .unwrap();
+    assert!(view.is_net_flat(&id));
+    assert!(
+        view.is_completely_net_flat_for_account(Some(&account_id))
+            .unwrap()
+    );
     assert_eq!(projection.balance(currency), Some(settled.cash_nanos));
     context
         .test_clock
@@ -3197,6 +3260,8 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .portfolio_mut()
         .bond_account_snapshot(account_id, &projection, &book, &[], 1)
         .unwrap();
+    assert!(view.is_completely_net_flat());
+    assert!(!view.is_net_short(&id));
     assert_eq!(flat.cash_nanos, 1_988_000_000_000);
     assert_eq!(flat.available_cash_nanos, flat.cash_nanos);
     assert_eq!(flat.equity_nanos, flat.cash_nanos);

@@ -2575,6 +2575,9 @@ impl LiveNode {
         for client in &self.exec_clients {
             let routes = client.activate_sandbox_bond_routes()?;
             if let Some(first) = routes.first() {
+                self.kernel
+                    .portfolio()
+                    .bind_sandbox_bond_positions(first.account)?;
                 let ledger = first.projection.try_borrow()?;
                 if ledger.revision() == 0 {
                     self.kernel.portfolio().record_bond_snapshot(

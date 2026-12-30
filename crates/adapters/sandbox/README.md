@@ -80,7 +80,13 @@ account and opening RUB cash to the node configuration. The route handle's
 `cash_rub_nanos()` returns settled cash, order reserves and pending settlement
 reserves. The configured route commits the ledger and cached order before
 calling the strategy's acceptance, fill, cancellation and expiration handlers.
-Those handlers can read the committed wallet.
+Those handlers can read the committed wallet. LiveNode also updates
+`strategy.portfolio.net_position(instrument_id, account_id)` before each
+callback. Fills change exposure immediately. Settlement transfers title
+without counting the fill twice. Use the wallet snapshot to check settled
+title and available cash before selling or spending proceeds. Rust callers
+assembling the components manually must register the snapshot account and
+call `Portfolio::bind_sandbox_bond_positions` after binding the wallet.
 
 Use `strategy.portfolio.bond_account_snapshot(routes, marks, max_age_ns)`
 to reconcile the wallet with the native account. Supply an empty list for

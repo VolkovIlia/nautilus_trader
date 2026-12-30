@@ -283,7 +283,21 @@ impl TradingStatusGap {
     }
 }
 
+/// Controls publication of trade-date quantities around a wallet transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BondPositionSyncPhase {
+    /// Check the staged wallet without changing published quantities.
+    Validate,
+    /// Publish the committed wallet before notifying strategies.
+    Publish,
+}
+
+/// Synchronizes a sandbox bond ledger with its portfolio before order delivery.
+pub type SandboxBondPositionSync =
+    Box<dyn Fn(&Cache, &FinancialProjection, BondPositionSyncPhase) -> anyhow::Result<()>>;
+
 struct SandboxBondBinding {
+    position_sync: Option<SandboxBondPositionSync>,
     client: ClientId,
     venue: Venue,
     scope: FinancialScope,
@@ -652,12 +666,62 @@ impl Cache {
         self.sandbox_bond_accounts.insert(
             account,
             SandboxBondBinding {
+                position_sync: None,
                 client,
                 venue,
                 scope: projection.scope().clone(),
                 ledger: ledger.clone(),
             },
         );
+        Ok(())
+    }
+
+    /// Install a single portfolio owner and publish the initial quantities.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is unbound, already tracked or inconsistent.
+    pub fn bind_sandbox_bond_positions(
+        &mut self,
+        account: AccountId,
+        sync: SandboxBondPositionSync,
+    ) -> anyhow::Result<()> {
+        let binding = self
+            .sandbox_bond_accounts
+            .get(&account)
+            .ok_or_else(|| anyhow::anyhow!("missing sandbox bond account binding"))?;
+        anyhow::ensure!(
+            binding.position_sync.is_none(),
+            "sandbox bond positions already bound"
+        );
+        let ledger = binding.ledger.try_borrow()?;
+        self.sandbox_bond_owner(account, &ledger)?;
+        sync(self, &ledger, BondPositionSyncPhase::Publish)?;
+        drop(ledger);
+        self.sandbox_bond_accounts
+            .get_mut(&account)
+            .ok_or_else(|| anyhow::anyhow!("missing sandbox bond account binding"))?
+            .position_sync = Some(sync);
+        Ok(())
+    }
+
+    /// Update the portfolio from the original financial owner, before notifying strategies.
+    ///
+    /// # Errors
+    /// Returns an error if wallet identity, position quantities or revision checks fail.
+    pub fn sync_sandbox_bond_positions(
+        &self,
+        account: AccountId,
+        projection: &FinancialProjection,
+    ) -> anyhow::Result<()> {
+        let binding = self
+            .sandbox_bond_accounts
+            .get(&account)
+            .ok_or_else(|| anyhow::anyhow!("missing sandbox bond account binding"))?;
+
+        if let Some(sync) = &binding.position_sync {
+            self.sandbox_bond_owner(account, projection)?;
+            sync(self, projection, BondPositionSyncPhase::Publish)?;
+        }
         Ok(())
     }
 
@@ -4810,6 +4874,14 @@ impl Cache {
             events.push(event);
         }
         self.validate_dated_order_observations(account, &events, InstrumentClass::Bond, None)?;
+
+        if let Some(sync) = self
+            .sandbox_bond_accounts
+            .get(&account)
+            .and_then(|binding| binding.position_sync.as_ref())
+        {
+            sync(self, staged, BondPositionSyncPhase::Validate)?;
+        }
         Ok(events)
     }
 

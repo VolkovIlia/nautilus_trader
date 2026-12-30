@@ -117,6 +117,9 @@ impl BondSession {
             self.cache
                 .borrow_mut()
                 .apply_bond_order_observations(account, &events)?;
+            self.cache
+                .borrow()
+                .sync_sandbox_bond_positions(account, projection)?;
             drop(wallet);
             publish_bond_observations(&events);
         }
@@ -206,6 +209,9 @@ impl BondSession {
         self.cache
             .borrow_mut()
             .apply_bond_order_observations(account, &events)?;
+        self.cache
+            .borrow()
+            .sync_sandbox_bond_positions(account, projection)?;
         drop(wallet);
         publish_bond_observations(&events);
         Ok(receipts)

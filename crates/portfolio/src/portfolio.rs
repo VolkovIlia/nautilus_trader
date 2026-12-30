@@ -33,7 +33,7 @@ use nautilus_analysis::{
     snapshot::PortfolioStatistics,
 };
 use nautilus_common::{
-    cache::{AccountLookupError, AccountRef, Cache, OrderRef},
+    cache::{AccountLookupError, AccountRef, BondPositionSyncPhase, Cache, OrderRef},
     clock::Clock,
     enums::LogColor,
     msgbus::{self, MessagingSwitchboard, TypedHandler, TypedIntoHandler},
@@ -3361,6 +3361,39 @@ impl Portfolio {
         }
     }
 
+    /// Track a bound simulated bond wallet through order and settlement transitions.
+    /// The cache holds only weak references to the portfolio and clock.
+    ///
+    /// # Errors
+    /// Returns an error if registration, ownership or opening quantities are invalid.
+    pub fn bind_sandbox_bond_positions(&self, account: AccountId) -> anyhow::Result<()> {
+        let state = Rc::downgrade(&self.inner);
+        let clock = Rc::downgrade(&self.clock);
+        self.cache.try_borrow_mut()?.bind_sandbox_bond_positions(
+            account,
+            Box::new(move |cache, ledger, phase| {
+                let inner = state
+                    .upgrade()
+                    .ok_or_else(|| anyhow::anyhow!("sandbox bond portfolio unavailable"))?;
+                let clock = clock
+                    .upgrade()
+                    .ok_or_else(|| anyhow::anyhow!("sandbox bond clock unavailable"))?;
+                let now = clock.try_borrow()?.timestamp_ns();
+                let venue = cache
+                    .sandbox_bond_venue(account)
+                    .ok_or_else(|| anyhow::anyhow!("sandbox bond venue unavailable"))?;
+                let mut state = inner.try_borrow_mut()?;
+                anyhow::ensure!(
+                    state.owns_bond_positions(account) && ledger.scope().environment == "sandbox",
+                    "sandbox bond portfolio not registered"
+                );
+                Self::sync_position_quantities(
+                    &mut state, cache, account, venue, ledger, now, phase,
+                )
+            }),
+        )
+    }
+
     /// Update trade-date net quantities from an acknowledged mixed or isolated bond account.
     /// Pending bond trades affect exposure until title moves at settlement.
     /// The financial ledger remains the sole writer of balances and collateral.
@@ -3372,10 +3405,35 @@ impl Portfolio {
         account: AccountId,
         projection: &FinancialProjection,
     ) -> anyhow::Result<()> {
-        let now = self.clock.borrow().timestamp_ns();
         anyhow::ensure!(
-            projection.scope().environment == "backtest"
-                && projection.scope().account == account.to_string()
+            projection.scope().environment == "backtest",
+            "invalid mixed position scope or clock"
+        );
+        let now = self.clock.try_borrow()?.timestamp_ns();
+        let cache = self.cache.try_borrow()?;
+        let mut state = self.inner.try_borrow_mut()?;
+        Self::sync_position_quantities(
+            &mut state,
+            &cache,
+            account,
+            account.get_issuer(),
+            projection,
+            now,
+            BondPositionSyncPhase::Publish,
+        )
+    }
+
+    fn sync_position_quantities(
+        state: &mut PortfolioState,
+        cache: &Cache,
+        account: AccountId,
+        venue: Venue,
+        projection: &FinancialProjection,
+        now: UnixNanos,
+        phase: BondPositionSyncPhase,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            projection.scope().account == account.to_string()
                 && projection.cash_authority() == CashAuthority::Calculated
                 && projection.last_effective().is_none_or(|at| at <= now),
             "invalid mixed position scope or clock"
@@ -3389,16 +3447,12 @@ impl Portfolio {
             .map(|fill| (fill.quote.instrument, fill.delta));
 
         for (instrument, quantity) in settled.chain(pending) {
-            anyhow::ensure!(
-                instrument.venue == account.get_issuer(),
-                "mixed position venue mismatch"
-            );
+            anyhow::ensure!(instrument.venue == venue, "mixed position venue mismatch");
             let total = next.entry(instrument).or_insert(Decimal::ZERO);
             *total = total
                 .checked_add(quantity)
                 .ok_or_else(|| anyhow::anyhow!("mixed net position overflow"))?;
         }
-        let mut state = self.inner.borrow_mut();
         anyhow::ensure!(
             (state.mixed_snapshot_accounts.contains(&account)
                 || (state.owns_bond_positions(account)
@@ -3410,7 +3464,6 @@ impl Portfolio {
                 ),
             "mixed position ownership or revision mismatch"
         );
-        let cache = self.cache.try_borrow()?;
         anyhow::ensure!(
             cache
                 .positions_open(None, None, None, Some(&account), None)
@@ -3447,6 +3500,10 @@ impl Portfolio {
                     .ok_or_else(|| anyhow::anyhow!("net position exceeds Decimal bounds"))?;
             }
             totals.insert(instrument, total);
+        }
+
+        if phase == BondPositionSyncPhase::Validate {
+            return Ok(());
         }
         state.mixed_position_revisions.insert(
             account,

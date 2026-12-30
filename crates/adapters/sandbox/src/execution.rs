@@ -681,6 +681,9 @@ impl SandboxExecutionClient {
             .borrow_mut()
             .apply_bond_order_observations(account, &events)?;
         *projection = staged;
+        self.cache
+            .borrow()
+            .sync_sandbox_bond_positions(account, projection)?;
         Ok((receipt, events))
     }
 

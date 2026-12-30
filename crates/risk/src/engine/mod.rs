@@ -1285,6 +1285,9 @@ impl RiskEngine {
             }
         }
         *projection = staged;
+        self.cache
+            .borrow()
+            .sync_sandbox_bond_positions(account, projection)?;
         Ok((receipt, events))
     }
 
