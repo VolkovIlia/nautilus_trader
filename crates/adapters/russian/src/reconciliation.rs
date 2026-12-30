@@ -712,6 +712,39 @@ pub(crate) async fn account_operations(
     to: nautilus_core::UnixNanos,
     max_pages: usize,
 ) -> anyhow::Result<Vec<Value>> {
+    operations_by_state(
+        client,
+        account,
+        from,
+        to,
+        max_pages,
+        "OPERATION_STATE_EXECUTED",
+    )
+    .await
+}
+
+/// Read only cancelled sandbox operations for the stopped-journal date comparison.
+pub(crate) async fn sandbox_cancellations(
+    client: &TBankClient,
+    account: &str,
+    from: UnixNanos,
+    to: UnixNanos,
+) -> anyhow::Result<Vec<Value>> {
+    anyhow::ensure!(
+        client.environment() == crate::tbank::Environment::Sandbox,
+        "sandbox account required"
+    );
+    operations_by_state(client, account, from, to, 100, "OPERATION_STATE_CANCELED").await
+}
+
+async fn operations_by_state(
+    client: &TBankClient,
+    account: &str,
+    from: UnixNanos,
+    to: UnixNanos,
+    max_pages: usize,
+    state: &str,
+) -> anyhow::Result<Vec<Value>> {
     anyhow::ensure!(
         (1..=100).contains(&max_pages),
         "invalid operation page budget"
@@ -723,7 +756,7 @@ pub(crate) async fn account_operations(
         "from": from.to_datetime_utc().to_string(),
         "to": to.to_datetime_utc().to_string(),
         "limit": PAGE_SIZE,
-        "state": "OPERATION_STATE_EXECUTED",
+        "state": state,
         "withoutCommissions": false,
         "withoutTrades": false,
     });

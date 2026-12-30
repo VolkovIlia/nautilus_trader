@@ -2509,6 +2509,15 @@ impl OrderJournal {
         self.entries.get(&id).and_then(|e| e.latest.as_ref())
     }
 
+    // Include superseded requests. The client index only names the final replacement.
+    pub(crate) fn terminal_observations(
+        &self,
+    ) -> impl Iterator<Item = (&PreparedOrder, &BrokerOrderObservation, UnixNanos)> {
+        self.entries
+            .values()
+            .filter_map(|entry| Some((&entry.order, entry.latest.as_ref()?, entry.terminal_at?)))
+    }
+
     fn report_account(&self) -> anyhow::Result<AccountId> {
         let environment = if self.production_instrument.is_some() {
             crate::tbank::Environment::Production

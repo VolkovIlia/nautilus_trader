@@ -12,9 +12,147 @@ use nautilus_model::{
 };
 
 use super::*;
-use crate::order_journal::{OpeningOrderCoverage, OrderJournal};
+use crate::{
+    order_journal::{OpeningOrderCoverage, OrderJournal},
+    orders::{BrokerOrderObservation, BrokerOrderStatus},
+};
+
+fn compare_order_date(
+    prior: &BrokerOrderObservation,
+    mut current: BrokerOrderObservation,
+    cancel: Option<UnixNanos>,
+    terminal: UnixNanos,
+) -> anyhow::Result<(bool, bool)> {
+    let saved = prior.order_date.context("missing retained order date")?;
+    let observed = current.order_date.context("missing broker order date")?;
+    anyhow::ensure!(
+        current.observed_at >= prior.observed_at && prior.status.is_terminal(),
+        "invalid terminal observation window"
+    );
+    // Compare every other normalized field, including the exact commission and stages.
+    current.observed_at = prior.observed_at;
+    current.order_date = prior.order_date;
+    anyhow::ensure!(
+        &current == prior,
+        "terminal broker evidence changed beyond order date"
+    );
+    let changed = saved != observed;
+    Ok((
+        changed,
+        changed
+            && prior.status == BrokerOrderStatus::Cancelled
+            && cancel.is_some_and(|at| at <= observed && observed <= terminal),
+    ))
+}
+
+fn cancellation_date_matches(
+    order: &crate::orders::PreparedOrder,
+    observation: &BrokerOrderObservation,
+    operations: &[serde_json::Value],
+) -> anyhow::Result<bool> {
+    use nautilus_model::enums::OrderSide;
+
+    let mut matching = operations
+        .iter()
+        .filter(|row| row["id"] == observation.venue_order_id);
+    let Some(row) = matching.next() else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        matching.next().is_none()
+            && row["brokerAccountId"] == order.account()
+            && row["instrumentUid"] == order.uid()
+            && row["state"] == "OPERATION_STATE_CANCELED"
+            && crate::tbank::integer(&row["quantity"])?
+                == order.native_units(observation.lots_requested)?
+            && crate::tbank::integer(&row["quantityDone"])?
+                == order.native_units(observation.lots_executed)?
+            && crate::tbank::integer(&row["quantityRest"])?
+                == order.native_units(observation.lots_requested - observation.lots_executed)?
+            && row["type"]
+                == match order.side() {
+                    OrderSide::Buy => "OPERATION_TYPE_BUY",
+                    OrderSide::Sell => "OPERATION_TYPE_SELL",
+                },
+        "ambiguous or inconsistent sandbox cancellation identity"
+    );
+    Ok(Some(crate::lifecycle::timestamp(&row["date"])?) == observation.order_date)
+}
 
 impl TBankClient {
+    /// Compare terminal sandbox observations by request and exchange ID, including replacements.
+    /// Returns counts of checked orders, changed dates, changes within cancellation windows
+    /// and changes matching a cancelled operation timestamp. The last two counts can overlap.
+    /// This read-only diagnostic cannot resolve a conflict or authorize trading.
+    ///
+    /// # Errors
+    /// Returns an error if the sandbox scope is invalid, evidence is incomplete or divergent,
+    /// other observation fields change or the comparison window expires.
+    pub async fn compare_sandbox_order_dates(
+        &self,
+        account: &str,
+        path: &Path,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(usize, usize, usize, usize)> {
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox
+                && (1..=240_000_000_000).contains(&max_age_ns),
+            "sandbox account and bounded comparison window required"
+        );
+        Environment::Sandbox.account_id(account)?;
+        let journal = OrderJournal::read_terminal_sandbox(path, account)?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let mut counts = (0, 0, 0, 0);
+            let mut cancellations = Vec::new();
+
+            for (order, prior, terminal) in journal.terminal_observations() {
+                let request = order.query_body();
+                let mut exchange = request.clone();
+                exchange["orderId"] = json!(prior.venue_order_id);
+                exchange["orderIdType"] = json!("ORDER_ID_TYPE_EXCHANGE");
+                let (left, right) =
+                    tokio::try_join!(self.order_state(request), self.order_state(exchange))?;
+                let at = now();
+                let current = BrokerOrderObservation::decode(order, left, at)?;
+                anyhow::ensure!(
+                    current == BrokerOrderObservation::decode(order, right, at)?,
+                    "sandbox order lookups disagree"
+                );
+                let (changed, within) = compare_order_date(
+                    prior,
+                    current.clone(),
+                    journal.cancel_intent_at(prior.request_id),
+                    terminal,
+                )?;
+                counts.0 += 1;
+                counts.1 += usize::from(changed);
+                counts.2 += usize::from(within);
+
+                if changed && current.status == BrokerOrderStatus::Cancelled {
+                    cancellations.push((order, current));
+                }
+            }
+
+            if let Some(from) = cancellations
+                .iter()
+                .filter_map(|(_, obs)| obs.order_date)
+                .min()
+            {
+                let start = from.as_u64().saturating_sub(1_000_000_000).into();
+                let operations =
+                    crate::reconciliation::sandbox_cancellations(self, account, start, now())
+                        .await?;
+
+                for (order, obs) in cancellations {
+                    counts.3 += usize::from(cancellation_date_matches(order, &obs, &operations)?);
+                }
+            }
+            Ok(counts)
+        })
+        .await
+        .context("sandbox order date comparison timed out")?
+    }
+
     /// Compare legacy request keys against two authenticated lookups per exchange order.
     /// Returns (checked, changed) only. This cannot reconcile inventory or authorize trading.
     ///
@@ -580,6 +718,92 @@ impl AccountObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn cancelled_operation_date_requires_unique_identity_and_native_units() {
+        let order = crate::orders::tests::prepared();
+        let obs = BrokerOrderObservation {
+            request_id: order.request_id(),
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Cancelled,
+            lots_requested: order.lots(),
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 20.into(),
+            order_date: Some(15.into()),
+        };
+        let row = json!({
+            "id":"venue", "brokerAccountId":order.account(), "instrumentUid":order.uid(),
+            "state":"OPERATION_STATE_CANCELED", "type":"OPERATION_TYPE_BUY",
+            "quantity":"20", "quantityDone":0, "quantityRest":"20",
+            "date":"1970-01-01T00:00:00.000000015Z",
+        });
+        let matches = |rows: &[serde_json::Value]| cancellation_date_matches(&order, &obs, rows);
+        assert!(matches(std::slice::from_ref(&row)).unwrap());
+        assert!(!matches(&[]).unwrap());
+        assert!(matches(&[row.clone(), row.clone()]).is_err());
+
+        for field in [
+            "brokerAccountId",
+            "instrumentUid",
+            "state",
+            "type",
+            "quantity",
+            "quantityDone",
+            "quantityRest",
+            "date",
+        ] {
+            let mut other = row.clone();
+            other[field] = json!("invalid");
+            assert!(matches(&[other]).is_err());
+        }
+        let mut later = row;
+        later["date"] = json!("1970-01-01T00:00:00.000000016Z");
+        assert!(!matches(&[later]).unwrap());
+    }
+
+    #[rstest::rstest]
+    #[case(10, false, false)]
+    #[case(11, true, false)]
+    #[case(12, true, true)]
+    #[case(15, true, true)]
+    #[case(16, true, false)]
+    fn sandbox_order_date_comparison_retains_terminal_evidence(
+        #[case] date: u64,
+        #[case] changed: bool,
+        #[case] within: bool,
+    ) {
+        let saved = BrokerOrderObservation {
+            request_id: UUID4::new(),
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Cancelled,
+            lots_requested: 1,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 20.into(),
+            order_date: Some(10.into()),
+        };
+        let mut current = saved.clone();
+        current.observed_at = 30.into();
+        current.order_date = Some(date.into());
+        let compare = |obs| compare_order_date(&saved, obs, Some(12.into()), 15.into());
+        assert_eq!(compare(current.clone()).unwrap(), (changed, within));
+        assert_eq!(
+            compare_order_date(&saved, current.clone(), None, 15.into()).unwrap(),
+            (changed, false)
+        );
+        let mut other = current.clone();
+        other.venue_order_id = "different".into();
+        assert!(compare(other).is_err());
+        let mut filled = current.clone();
+        filled.lots_executed = 1;
+        assert!(compare(filled).is_err());
+        current.order_date = None;
+        assert!(compare(current).is_err());
+        assert_eq!(saved.order_date, Some(10.into()));
+    }
 
     #[rstest::rstest]
     fn retained_opening_requires_identical_execution_and_never_guesses_order_terms() {

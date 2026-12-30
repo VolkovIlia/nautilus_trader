@@ -44,6 +44,8 @@ from nautilus_mcp.previews import _inventory as preview_inventory
 from nautilus_mcp.previews import register_previews
 from nautilus_mcp.scenarios import register_scenarios
 from nautilus_mcp.snapshots import READ
+from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankOrderJournal
 from nautilus_trader.adapters.russian import TBankSandboxAccount
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
@@ -70,6 +72,7 @@ class AccountFiles(BaseModel, extra="forbid"):
     local: bool = False
     soak_log: Path | None = None
     cash_journal: Path | None = None
+    order_date_journal: Path | None = None
     bond_estimate_snapshot: Path | None = None
 
 
@@ -158,6 +161,19 @@ class JournalCash(BaseModel):
     disputed_by_instrument: dict[str, int]
     posted_fee_excess_rub_nanos: dict[str, str]
     posted_fee_shortfall_rub_nanos: dict[str, str]
+
+
+class OrderDateComparison(BaseModel):
+    """
+    Summarize terminal sandbox requests without disclosing broker identifiers.
+    """
+
+    account: Alias
+    checked: int
+    changed: int
+    changed_within_cancel_window: int
+    changed_matching_cancelled_operation: int
+    authorizes_trading: Literal[False] = False
 
 
 class CashComparison(Comparison):
@@ -344,6 +360,53 @@ async def _journal_cash(source: Source, path: Path, snapshot: Wallet) -> Journal
     )
 
 
+def _register_order_dates(
+    server: FastMCP,
+    sources: dict[str, Source],
+    accounts: Callable[[], list[str]],
+) -> None:
+    @server.tool(name="reconciliation.order_dates", annotations=READ)
+    async def order_dates(account: Alias) -> OrderDateComparison:
+        """
+        Compare terminal sandbox order dates by request and exchange ID.
+
+        A date inside a cancellation window still counts as a conflict. This cannot
+        authorize trading, rewrite history or reconcile the account.
+
+        """
+        if account not in accounts():
+            raise ValueError("Unknown sandbox account")
+        return await _compare_order_dates(sources[account], account)
+
+
+async def _compare_order_dates(source: Source, account: Alias) -> OrderDateComparison:
+    path = source.account.order_date_journal
+    if path is None or source.lock.locked():
+        raise ValueError("Sandbox order date comparison unavailable")
+    broker = source.account.broker_account.get_secret_value()
+    try:
+        async with source.lock, asyncio.timeout(190):
+            client = TBankHistoryClient("sandbox", source.token.get_secret_value(), 40)
+            checked, changed, within, matched = await client.compare_sandbox_order_dates(
+                broker,
+                TBankOrderJournal(path, broker),
+                max_age_ns=180_000_000_000,
+            )
+    except (OSError, RuntimeError, ValueError, TypeError, OverflowError):
+        raise ValueError("Sandbox order date comparison unavailable") from None
+
+    if checked <= 0 or not 0 <= within <= changed <= checked or not 0 <= matched <= changed:
+        raise ValueError("Invalid comparison counts")
+
+    return OrderDateComparison(
+        account=account,
+        checked=checked,
+        changed=changed,
+        changed_within_cancel_window=within,
+        changed_matching_cancelled_operation=matched,
+    )
+
+
 async def _cash_comparison(
     source: Source,
     result: Comparison,
@@ -455,6 +518,8 @@ def register_accounts(
                 CurrencyRow(uid=uid, quantity=quantity) for uid, quantity in data.currency_rows
             ],
         )
+
+    _register_order_dates(server, sources, accounts)
 
     @server.tool(name="reconciliation.cash", annotations=READ)
     async def cash(expected: Wallet) -> CashComparison:

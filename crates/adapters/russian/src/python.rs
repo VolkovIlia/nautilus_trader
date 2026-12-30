@@ -3598,6 +3598,35 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Compare terminal sandbox dates. Return counts checked, changed, within cancellation
+    /// windows and matching cancelled operations. Both subsets of changes can overlap.
+    /// This diagnostic does not reconcile the account or authorize orders.
+    #[pyo3(signature = (account, journal, *, max_age_ns=60_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[int, int, int, int]]", imports = ("typing",)))]
+    fn compare_sandbox_order_dates<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        journal: &PyTBankOrderJournal,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if journal.account != account {
+            return Err(to_pyvalue_err("journal account mismatch"));
+        }
+
+        if journal.production_instrument.is_some() {
+            return Err(to_pyvalue_err("sandbox journal required"));
+        }
+        let path = journal.path.clone();
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .compare_sandbox_order_dates(&account, &path, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Compare request IDs on a stopped production journal. Returns (checked, changed).
     /// This diagnostic does not reconcile the account or authorize orders.
     #[pyo3(signature = (account, journal, *, max_age_ns=60_000_000_000))]

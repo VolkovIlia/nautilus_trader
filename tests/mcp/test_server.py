@@ -1223,6 +1223,56 @@ def journal_config(account_config: Path) -> Path:
 
 
 @pytest.mark.asyncio
+async def test_sandbox_order_dates_keep_conflicts_and_redact_errors(
+    account_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Keep cancellation-window changes visible and deny access to other aliases.
+    """
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp import accounts
+
+    text = (await asyncio.to_thread(account_config.read_text, encoding="utf-8")).replace(
+        "local=true",
+        'local=true\norder_date_journal="private.journal"',
+    )
+    await asyncio.to_thread(account_config.write_text, text, encoding="utf-8")
+    compare = AsyncMock(return_value=(41, 32, 19, 32))
+    monkeypatch.setattr(
+        accounts,
+        "TBankHistoryClient",
+        lambda *_: SimpleNamespace(compare_sandbox_order_dates=compare),
+    )
+    server = FastMCP("sandbox")
+    accounts.register_accounts(server, account_config)
+    async with create_connected_server_and_client_session(server) as client:
+        tool = "reconciliation.order_dates"
+        assert (await client.call_tool(tool, {"account": "other"})).isError
+        compare.assert_not_awaited()
+        reply = await client.call_tool(tool, {"account": "paper"})
+        assert reply.structuredContent == {
+            "account": "paper",
+            "checked": 41,
+            "changed": 32,
+            "changed_within_cancel_window": 19,
+            "changed_matching_cancelled_operation": 32,
+            "authorizes_trading": False,
+        }
+        compare.side_effect = [(1, 0, 1, 0), (1, 0, 0, 1), RuntimeError("private account")]
+
+        for _ in range(3):
+            failed = await client.call_tool(tool, {"account": "paper"})
+            assert failed.isError
+            assert "private" not in str(failed.content)
+
+
+@pytest.mark.asyncio
 async def test_sandbox_journal_cash_requires_independent_agreement(
     journal_config: Path,
     monkeypatch: pytest.MonkeyPatch,

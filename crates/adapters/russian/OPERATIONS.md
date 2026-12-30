@@ -407,6 +407,20 @@ journal and compare the original placement timestamp, exchange order ID and
 request ID against broker evidence before retrying. A later response without
 a placement timestamp does not clear a previously confirmed date.
 
+For a stopped sandbox journal with terminal orders, use
+`TBankClient::compare_sandbox_order_dates` in Rust or await
+`TBankHistoryClient.compare_sandbox_order_dates(account, journal)` in Python.
+Each retained terminal observation, including a superseded request, is checked
+by request ID and exchange ID. Both reads must agree on the decoded observation.
+Missing dates or other changes such as fees or fills fail the comparison.
+The first two counts are observations checked and dates changed. The third
+counts changes within the interval from local cancellation intent through the
+first terminal report. The fourth counts changed dates that match the timestamp
+of a cancelled operation with the same account, venue ID, instrument UID, side
+and quantities. Both subsets can overlap. Cancelled operations never enter
+the executed cash ledger. The method leaves the journal unchanged and does
+not clear a startup conflict.
+
 When a legacy request ID differs, the reported spot snapshot reads the
 exchange order again using the original placement timestamp. Both responses
 must agree in full before the snapshot reports a persistent request conflict.

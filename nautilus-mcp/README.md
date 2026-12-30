@@ -298,6 +298,15 @@ data. Differences distinguish missing rows from zero and keep blocked amounts
 separate. The client supplies the baseline. By default a match confirms equal
 amounts across the compared snapshots.
 
+To investigate a sandbox date conflict, set
+`order_date_journal = "/private/orders.journal"` in the account table.
+Stop the node and call `reconciliation.order_dates` with the authorized alias.
+The result counts terminal observations and changed dates. Two overlapping
+subsets count changes within local cancellation windows and changes matching
+a cancelled broker operation timestamp. It excludes broker IDs and paths.
+Even changes inside these windows are conflicts. This tool cannot update the
+journal, authorize trading or establish that a cancellation caused the change.
+
 For stopped sandbox share and fund accounts the operator can set
 `cash_journal = "/private/orders.journal"` in the account table. Use the same
 verified listings and terms as the execution client. With this setting

@@ -18557,6 +18557,37 @@ async def test_sandbox_admin_rejects_invalid_funding_and_identity() -> None:
 
 
 @pytest.mark.asyncio
+async def test_sandbox_date_comparison_requires_stopped_sandbox_scope(tmp_path: Path) -> None:
+    """
+    Reject other accounts, production and invalid windows without creating a journal.
+    """
+    path = tmp_path / "orders.journal"
+    journal = TBankOrderJournal(path, "account")
+
+    production = TBankOrderJournal(
+        path,
+        "account",
+        production_instrument=InstrumentId.from_str("SBER-TQBR.MOEX"),
+    )
+
+    client = TBankHistoryClient("sandbox", "test-token")
+    live = TBankHistoryClient("production", "test-token")
+    with pytest.raises(ValueError, match="journal account mismatch"):
+        await client.compare_sandbox_order_dates("other", journal)
+    with pytest.raises(ValueError, match="sandbox journal required"):
+        await client.compare_sandbox_order_dates("account", production)
+    with pytest.raises(RuntimeError, match="sandbox account"):
+        await live.compare_sandbox_order_dates("account", journal)
+
+    for window in (0, 240_000_000_001):
+        with pytest.raises(RuntimeError, match="bounded comparison"):
+            await client.compare_sandbox_order_dates("account", journal, max_age_ns=window)
+    with pytest.raises(RuntimeError):
+        await client.compare_sandbox_order_dates("account", journal)
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
 async def test_legacy_request_comparison_requires_stopped_production_scope(tmp_path: Path) -> None:
     """
     Reject invalid scope or timeout before network access.
