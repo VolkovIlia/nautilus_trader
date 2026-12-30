@@ -325,6 +325,32 @@ def _research_access(*, remote: bool) -> bool:
     return bool(token and token.subject and "research" in token.scopes)
 
 
+def _register_workflows(
+    server: FastMCP,
+    catalog: Catalog,
+    queue: Queue | None,
+    sandbox: SandboxReads,
+) -> None:
+    instruments: set[str] = set()
+
+    if queue is not None:
+        instruments = {
+            r.native_id
+            for r in catalog.rows
+            if r.family == "Shares"
+            and r.exact_native_grid
+            and r.native_id
+            and catalog.ids[r.native_id] == 1
+        }
+        register_jobs(server, queue, instruments, remote=server.settings.auth is not None)
+        register_research(server, queue, instruments)
+        register_pnl(server, queue)
+
+    paper = sandbox.paper_control
+    if paper is not None:
+        register_paper(server, paper, queue=queue, instruments=instruments)
+
+
 def register(
     server: FastMCP,
     catalog: Catalog,
@@ -353,25 +379,10 @@ def register(
         available.extend(MATRIX["mcp"]["parquet"])
 
     visible = _register_sources(server, catalog, sandbox)
-    research = []
-
-    if queue is not None:
-        instruments = {
-            r.native_id
-            for r in catalog.rows
-            if r.family == "Shares"
-            and r.exact_native_grid
-            and r.native_id
-            and catalog.ids[r.native_id] == 1
-        }
-        register_jobs(server, queue, instruments, remote=server.settings.auth is not None)
-        register_research(server, queue, instruments)
-        register_pnl(server, queue)
-        research = MATRIX["mcp"]["research"]
+    _register_workflows(server, catalog, queue, sandbox)
+    research = MATRIX["mcp"]["research"] if queue is not None else []
     remote = server.settings.auth is not None
     paper = sandbox.paper_control
-    if paper is not None:
-        register_paper(server, paper)
 
     _register_instruments(server, catalog)
     _register_reference(server, catalog)
@@ -412,6 +423,8 @@ def register(
         reads = available + visible()
         experiments = research if _research_access(remote=remote) else []
         control = MATRIX["mcp"]["paper"] if paper and paper_principal(remote=remote) else []
+        if control and experiments:
+            control = control + MATRIX["mcp"]["registry"]
 
         return {
             "read": reads,

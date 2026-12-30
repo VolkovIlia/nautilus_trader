@@ -404,6 +404,33 @@ The worker polls every 250 ms. A pre-start halt prevents startup. After a crash,
 the run before provisioning a fresh deployment. An old request cannot start
 a different deployment. Never restore a control database over a running one.
 
+### Select a tested strategy through MCP
+
+By default the worker uses a frozen candidate and rejects a configuration ID.
+To enable selection, run the weekly worker with `--paper-control` and
+`--paper-dataset "$REVISION"` using the same immutable dataset revision
+as the MCP server and research worker. Supply an instrument-only JSON file
+such as `{"instrument":"SBER-TQBR.MOEX"}` in the candidate argument.
+This mode excludes `--smoke`. Keep the code, capture and revision together.
+The operator still chooses the instrument, trading window and risk settings.
+
+Use the same client identity for every step. HTTP requires both researcher
+and paper operator membership plus `read`, `research`, `strategy` and
+`paper` scopes. Each change needs a separate idempotency key and the
+current deployment ID. The server never accepts module names or code.
+
+1. Check `node.status` for the expected `dataset`, instrument and ready phase.
+2. Call `strategy.register` with a built-in WeeklyCash `signal`.
+3. Call `strategy.configure` with the returned `registration_id` and a
+   completed historical `job_id` from the same revision. The trial must
+   match the instrument and signal, use the paper fee fraction `0.0005`
+   and finish without denied orders. Review the returned trial. Completion
+   alone does not establish profitability.
+4. Only when authorized, pass the returned `configuration_id` to
+   `strategy.start`. Check the applied ID and running phase in `node.status`.
+   The worker writes `selection.json` with the job provenance and candidate
+   before starting the native node. The same key cannot launch a new selection.
+
 ## Offline order and income archives
 
 Set `--archives /private/archives.toml` for stdio or the `archives` path

@@ -192,6 +192,13 @@ cash matches the signed fill cash flows and commissions, with a flat position
 and no working orders. The T-Bank sandbox execution and restart procedures are
 documented in the [adapter guide](../../../crates/adapters/russian/README.md).
 
+For agent-controlled selection, pass `--paper-control /private/run.sqlite`
+and `--paper-dataset "$REVISION"` to the weekly process. Replace the
+frozen candidate file with a JSON object containing only `instrument`.
+The [MCP selection workflow](../../../nautilus-mcp/README.md#select-a-tested-strategy-through-mcp)
+binds the tested signal and indicator periods to this deployment. The
+normal weekly checks and simulated account remain in effect.
+
 ## T-Bank sandbox execution and restart checks
 
 `weekly_tbank.py` runs the same frozen strategy against the T-Bank sandbox using

@@ -285,6 +285,12 @@ async def test_http_guidance_uses_current_oauth_grants(
                     "strategy.start",
                     paper,
                 ),
+                (
+                    "tools/call",
+                    {"name": "system.guide", "arguments": {"topic": "execution"}},
+                    "strategy.configure",
+                    paper and research,
+                ),
                 ("resources/read", {"uri": "nautilus://guide/research"}, "backtest.run", research),
                 ("prompts/get", {"name": "plan_execution"}, "risk.halt", paper),
             ]:

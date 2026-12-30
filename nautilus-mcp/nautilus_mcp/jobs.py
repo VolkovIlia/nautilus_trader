@@ -38,6 +38,7 @@ from nautilus_mcp.history import READ
 
 
 MAX_TRIALS = 64
+Signal = Literal["passive", "trend", "reversion", "breakout"]
 Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9._-]{1,128}$")]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 
@@ -55,7 +56,7 @@ class Trial(BaseModel, extra="forbid"):
     """
 
     instrument_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]+\.MOEX$")]
-    signal: Literal["passive", "trend", "reversion", "breakout"]
+    signal: Signal
     fast: Annotated[int, Field(ge=2, le=32, strict=True)]
     slow: Annotated[int, Field(ge=3, le=64, strict=True)]
     monday: date

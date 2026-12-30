@@ -21,7 +21,9 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable
+from collections.abc import Generator
 from contextlib import closing
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
@@ -36,6 +38,10 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import StrictBool
 
+from nautilus_mcp import registry
+from nautilus_mcp.jobs import Queue
+from nautilus_mcp.jobs import Signal
+from nautilus_mcp.jobs import research_principal
 from nautilus_mcp.paper_actor import MAX_AGE_NS
 from nautilus_mcp.paper_actor import ClosePosition
 from nautilus_mcp.paper_actor import Mailbox
@@ -79,6 +85,8 @@ class Status(BaseModel):
     deployment_id: str
     strategy: str
     instrument: str
+    dataset: str | None = None
+    configuration_id: str | None = None
     mode: Literal["paper"] = "paper"
     phase: Literal["ready", "starting", "running", "stopping", "stopped", "failed"]
     requested: Literal["wait", "start", "halt", "stop"]
@@ -113,22 +121,26 @@ def _connect(path: Path) -> sqlite3.Connection:
 
 
 def _status(db: sqlite3.Connection) -> Status:
-    row = db.execute(
-        "SELECT id,strategy,instrument,phase,requested,risk,observed FROM deployment",
-    ).fetchone()
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    row = cursor.execute("SELECT * FROM deployment").fetchone()
 
     if not row:
         raise ValueError("No paper deployment")
 
+    fields = dict(row)
+
     return Status(
-        deployment_id=row[0],
-        strategy=row[1],
-        instrument=row[2],
-        phase=row[3],
-        requested=row[4],
-        trading_state=row[5],
-        observed_ns=str(row[6]),
-        stale=not 0 <= time.time_ns() - row[6] <= MAX_AGE_NS,
+        dataset=fields.get("dataset"),
+        configuration_id=fields.get("configuration"),
+        deployment_id=row["id"],
+        strategy=row["strategy"],
+        instrument=row["instrument"],
+        phase=row["phase"],
+        requested=row["requested"],
+        trading_state=row["risk"],
+        observed_ns=str(row["observed"]),
+        stale=not 0 <= time.time_ns() - row["observed"] <= MAX_AGE_NS,
     )
 
 
@@ -157,6 +169,7 @@ class Intent:
 
     action: Command
     version: str | None
+    dataset: str | None = None
 
 
 def _admit(report: Report, action: Command, version: str | None) -> None:
@@ -180,6 +193,21 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
 
     if action == "close" and (sample.position is None or sample.position.version != version):
         raise ValueError("Paper position changed")
+
+
+def _select_start(db: sqlite3.Connection, owner: str, status: Status, intent: Intent) -> None:
+    if status.dataset is None:
+        if intent.version is not None:
+            raise ValueError("This worker uses a fixed strategy")
+        return
+
+    if not intent.version or intent.dataset != status.dataset:
+        raise ValueError("Expected an authorized strategy configuration")
+    registry.select(db, owner, intent.version, status.dataset)
+    db.execute(
+        "UPDATE deployment SET configuration=?,owner=?",
+        (intent.version, owner),
+    )
 
 
 def _request(
@@ -213,6 +241,9 @@ def _request(
             status.stale or status.phase != "ready" or status.requested != "wait"
         ):
             raise ValueError("Deployment is not ready")
+
+        if action == "start":
+            _select_start(db, principal, status, intent)
 
         if action == "halt" and status.requested == "halt":
             raise ValueError("Halt already requested")
@@ -306,13 +337,15 @@ def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
         raise RuntimeError("Unexpected paper command")
 
 
-def _attach(node: LiveNode, config: PaperDeployment, strategy: Strategy) -> Mailbox:
+def _validate_node(node: LiveNode, config: PaperDeployment) -> None:
     if config.start_before_ns > config.stop_at_ns:
         raise ValueError("Invalid paper deployment window")
 
     if node.environment != Environment.SANDBOX or node.is_running:
         raise ValueError("Expected an idle sandbox node")
 
+
+def _attach(node: LiveNode, config: PaperDeployment, strategy: Strategy, mailbox: Mailbox) -> None:
     if type(strategy).__name__ != config.strategy:
         raise ValueError("Unexpected paper strategy")
 
@@ -321,11 +354,10 @@ def _attach(node: LiveNode, config: PaperDeployment, strategy: Strategy) -> Mail
     actor = PaperActor()
     actor.target = strategy
     actor.instrument = InstrumentId.from_str(config.instrument)
-    mailbox = actor.mailbox
+    actor.mailbox = mailbox
     actor.handle = node.handle()
     actor.stop_at_ns = config.stop_at_ns
     node.add_actor(actor)
-    return mailbox
 
 
 def run_paper_node(node: LiveNode, config: PaperDeployment, strategy: Strategy) -> bool:
@@ -336,30 +368,82 @@ def run_paper_node(node: LiveNode, config: PaperDeployment, strategy: Strategy) 
     of the control store stops the node. Never restart a crashed deployment.
 
     """
+    _validate_node(node, config)
+    mailbox = Mailbox()
+    _attach(node, config, strategy, mailbox)
+    return _run(node, config, mailbox, None, None)
+
+
+def run_configured_paper_node(
+    node: LiveNode,
+    config: PaperDeployment,
+    *,
+    dataset: str,
+    factory: Callable[[registry.Configuration], Strategy],
+) -> Strategy | None:
+    """
+    Build one registered WeeklyCash instance on the node thread after authorization.
+    """
+    _validate_node(node, config)
+    if not dataset.strip() or config.strategy != "WeeklyCash":
+        raise ValueError("Expected the operator's WeeklyCash dataset")
+    mailbox = Mailbox()
+    strategy = None
+
+    def prepare(deployment: str) -> None:
+        nonlocal strategy
+        with closing(_connect(config.path)) as db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT owner,configuration FROM deployment WHERE id=? AND requested='start'",
+                (deployment,),
+            ).fetchone()
+
+            if row is None:
+                raise RuntimeError("Paper selection withdrawn")
+            choice = registry.select(db, row[0], row[1], dataset)
+        strategy = factory(choice)
+        _attach(node, config, strategy, mailbox)
+        node.add_strategy(strategy)
+
+    if _run(node, config, mailbox, dataset, prepare):
+        return strategy
+    return None
+
+
+def _run(
+    node: LiveNode,
+    config: PaperDeployment,
+    mailbox: Mailbox,
+    dataset: str | None,
+    prepare: Callable[[str], None] | None,
+) -> bool:
     path = config.path
-    mailbox = _attach(node, config, strategy)
     handle = node.handle()
     deployment = uuid.uuid4().hex
     path.touch(mode=0o600, exist_ok=False)
     with closing(_connect(path)) as db, db:
+        registry.initialize(db)
         db.execute("CREATE TABLE control(sample TEXT,action TEXT,accepted INTEGER,sent INTEGER)")
         db.execute("INSERT INTO control DEFAULT VALUES")
         db.execute(
             "CREATE TABLE deployment(id TEXT PRIMARY KEY, strategy TEXT, instrument TEXT, "
-            "phase TEXT, requested TEXT, risk TEXT, observed INTEGER)",
+            "phase TEXT, requested TEXT, risk TEXT, observed INTEGER, "
+            "dataset TEXT, configuration TEXT, owner TEXT)",
         )
         db.execute(
             "CREATE TABLE requests(principal TEXT,key TEXT,action TEXT,accepted INTEGER,"
             "PRIMARY KEY(principal,key))",
         )
         db.execute(
-            "INSERT INTO deployment VALUES(?,?,?,'ready','wait',?,?)",
+            "INSERT INTO deployment VALUES(?,?,?,'ready','wait',?,?,?,NULL,NULL)",
             (
                 deployment,
                 config.strategy,
                 config.instrument,
                 str(handle.trading_state),
                 time.time_ns(),
+                dataset,
             ),
         )
 
@@ -383,6 +467,13 @@ def run_paper_node(node: LiveNode, config: PaperDeployment, strategy: Strategy) 
         if observe("starting") != "start" or time.time_ns() >= config.start_before_ns:
             final = "stopped"
             return False
+
+        if prepare is not None:
+            prepare(deployment)
+
+            if observe("starting") != "start" or time.time_ns() >= config.start_before_ns:
+                final = "stopped"
+                return False
         _run_supervised(node, config.stop_at_ns, observe)
         final = "stopped"
         return True
@@ -443,7 +534,13 @@ def paper_principal(*, remote: bool) -> str | None:
     return None
 
 
-def register_paper(server: FastMCP, path: Path) -> None:
+def register_paper(
+    server: FastMCP,
+    path: Path,
+    *,
+    queue: Queue | None = None,
+    instruments: set[str] | None = None,
+) -> None:
     """
     Expose one preconfigured paper deployment.
 
@@ -495,11 +592,55 @@ def register_paper(server: FastMCP, path: Path) -> None:
         """
         return command(deployment_id, idempotency_key, "close", position_version)
 
+    if queue is not None and instruments is not None:
+        _register_choices(server, path, principal, queue, instruments)
+
+    _register_start(server, path, principal, queue)
     _register_observations(server, path, principal)
     _register_commands(server, command)
 
 
+def _register_start(
+    server: FastMCP,
+    path: Path,
+    principal: Callable[[], str],
+    queue: Queue | None,
+) -> None:
+    remote = server.settings.auth is not None
+
+    @server.tool(name="strategy.start", annotations=WRITE)
+    def start(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        configuration_id: Deployment | None = None,
+    ) -> Receipt:
+        """
+        Start the prepared strategy or one owned configuration on a research worker.
+        """
+        owner = principal()
+        dataset = None
+
+        if configuration_id is not None:
+            research_principal(remote=remote)
+
+            if queue is None:
+                raise ValueError("No research dataset")
+            dataset = queue.dataset
+        try:
+            intent = Intent("start", configuration_id, dataset)
+            return _request(path, owner, deployment_id, idempotency_key, intent)
+        except (sqlite3.Error, OSError):
+            raise ValueError("Paper control unavailable") from None
+
+
 def _register_observations(server: FastMCP, path: Path, principal: Callable[[], str]) -> None:
+    def scoped(status: Status) -> Status:
+        token = get_access_token()
+        if server.settings.auth is not None and (not token or "research" not in token.scopes):
+            status.dataset = None
+            status.configuration_id = None
+        return status
+
     @server.tool(name="node.status", annotations=READ)
     def status() -> Status:
         """
@@ -508,7 +649,7 @@ def _register_observations(server: FastMCP, path: Path, principal: Callable[[], 
         principal()
         try:
             with closing(_connect(path)) as db:
-                return _status(db)
+                return scoped(_status(db))
         except (sqlite3.Error, OSError):
             raise ValueError("Paper control unavailable") from None
 
@@ -521,22 +662,14 @@ def _register_observations(server: FastMCP, path: Path, principal: Callable[[], 
         try:
             with closing(_connect(path)) as db:
                 db.execute("BEGIN")
-                return _report(db)
+                result = _report(db)
+                result.node = scoped(result.node)
+                return result
         except (sqlite3.Error, OSError):
             raise ValueError("Paper control unavailable") from None
 
 
 def _register_commands(server: FastMCP, command: Callable[[str, str, Command], Receipt]) -> None:
-    @server.tool(name="strategy.start", annotations=WRITE)
-    def start(deployment_id: Deployment, idempotency_key: Key) -> Receipt:
-        """
-        Request one prepared paper strategy start.
-
-        Check node.status for actual startup.
-
-        """
-        return command(deployment_id, idempotency_key, "start")
-
     @server.tool(name="strategy.stop", annotations=WRITE)
     def stop_strategy(deployment_id: Deployment, idempotency_key: Key) -> Receipt:
         """
@@ -567,3 +700,68 @@ def _register_commands(server: FastMCP, command: Callable[[str, str, Command], R
         Request shutdown without claiming that positions are flat.
         """
         return command(deployment_id, idempotency_key, "stop")
+
+
+def _register_choices(
+    server: FastMCP,
+    path: Path,
+    principal: Callable[[], str],
+    queue: Queue,
+    instruments: set[str],
+) -> None:
+    remote = server.settings.auth is not None
+
+    @contextmanager
+    def transaction(deployment: str) -> Generator[tuple[sqlite3.Connection, Status]]:
+        try:
+            with closing(_connect(path)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                status = _status(db)
+
+                if (
+                    status.deployment_id != deployment
+                    or status.strategy != "WeeklyCash"
+                    or status.dataset != queue.dataset
+                    or status.instrument not in instruments
+                ):
+                    raise ValueError("No matching research-enabled deployment")
+                yield db, status
+        except (sqlite3.Error, OSError):
+            raise ValueError("Paper control unavailable") from None
+
+    @server.tool(name="strategy.register", annotations=WRITE)
+    def register(
+        deployment_id: Deployment,
+        signal: Signal,
+        idempotency_key: Key,
+    ) -> registry.Registration:
+        """
+        Register a built-in WeeklyCash signal on the prepared paper instrument.
+        """
+        owner = principal()
+        research_principal(remote=remote)
+        with transaction(deployment_id) as (db, status):
+            entry = registry.Registration(
+                deployment_id=deployment_id,
+                registration_id=uuid.uuid4().hex,
+                dataset=queue.dataset,
+                instrument_id=status.instrument,
+                signal=signal,
+            )
+
+            return registry.register(db, owner, idempotency_key, entry)
+
+    @server.tool(name="strategy.configure", annotations=WRITE)
+    def configure(
+        deployment_id: Deployment,
+        registration_id: Deployment,
+        job_id: Deployment,
+        idempotency_key: Key,
+    ) -> registry.Configuration:
+        """
+        Freeze a completed historical trial with matching signal, fee and instrument.
+        """
+        owner = principal()
+        job = queue.get(research_principal(remote=remote), job_id)
+        with transaction(deployment_id) as (db, _):
+            return registry.configure(db, owner, idempotency_key, registration_id, job)

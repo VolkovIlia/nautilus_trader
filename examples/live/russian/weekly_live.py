@@ -154,7 +154,7 @@ def reconcile_cash(orders) -> tuple[Decimal, Decimal]:
 
 
 def _paper_execution(venue: Venue) -> SandboxExecutionClientConfig:
-    fee = Decimal("0.0005")
+    fee = Decimal("0.0005") if paper is None else paper.registry.PAPER_FEE
 
     return SandboxExecutionClientConfig(
         venue=venue,
@@ -237,6 +237,80 @@ def _run_node(node: LiveNode, args, strategy: WeeklyCash, start, stop_at) -> boo
         timer.cancel()
 
 
+def _strategy(node: LiveNode, selection, bars, start, end, *, smoke: bool) -> WeeklyCash:
+    config = WeeklyCashConfig.from_candidate(
+        selection | {"limit_offset_ticks": None} if smoke else selection,
+        bars,
+        first_trade=ns(start),
+        final_exit=ns(end),
+        live=True,
+        data_client=TBANK_CLIENT_ID,
+    )
+
+    if smoke:
+        strategy = WeeklyPaper(config)
+        strategy.smoke = True
+    else:
+        strategy = WeeklyCash(config)
+    strategy.stop_node = node.handle().stop
+    return strategy
+
+
+def _run_selected(
+    node: LiveNode,
+    args,
+    bars,
+    start,
+    end,
+    stop_at,
+) -> tuple[WeeklyCash | None, dict]:
+    if paper is None:
+        raise RuntimeError("Install nautilus-mcp for paper control")
+
+    deployment = paper.PaperDeployment(
+        args.paper_control,
+        "WeeklyCash",
+        str(bars.instrument_id),
+        ns(start),
+        ns(stop_at),
+    )
+
+    candidate = {}
+
+    def build(choice) -> WeeklyCash:
+        nonlocal candidate
+        candidate = choice.candidate()
+        strategy = _strategy(node, candidate, bars, start, end, smoke=False)
+        write(
+            args.output / "selection.json",
+            {"candidate": candidate, "configuration": choice.model_dump(mode="json")},
+        )
+        return strategy
+
+    result = paper.run_configured_paper_node(
+        node,
+        deployment,
+        dataset=args.paper_dataset,
+        factory=build,
+    )
+
+    if result is not None and not isinstance(result, WeeklyCash):
+        raise RuntimeError("Unexpected paper strategy")
+    return result, candidate
+
+
+def _selection(args) -> tuple[dict, str | None]:
+    selection = json.loads(args.candidate.read_bytes())
+    dataset = getattr(args, "paper_dataset", None)
+    if dataset is not None:
+        if not dataset.strip() or args.smoke or not args.paper_control or paper is None:
+            raise ValueError("Research selection requires a non-smoke MCP paper deployment")
+
+        if set(selection) != {"instrument"}:
+            raise ValueError("Supply only the operator-selected instrument for research selection")
+    return selection, dataset
+
+
 def run(args) -> None:
     """
     Run the paper node and verify the resulting execution reports.
@@ -249,8 +323,8 @@ def run(args) -> None:
     now = datetime.now(tz=MOSCOW)
     if not args.smoke and not now < start:
         raise ValueError("start before the selected week to avoid a partial forward test")
+    selection, dataset = _selection(args)
     args.output.mkdir(mode=0o700)
-    selection = json.loads(args.candidate.read_bytes())
     write(
         args.output / "run.json",
         {
@@ -284,30 +358,16 @@ def run(args) -> None:
         )
         .build()
     )
-    handle = node.handle()
-
-    config = WeeklyCashConfig.from_candidate(
-        selection | {"limit_offset_ticks": None} if args.smoke else selection,
-        bars,
-        first_trade=ns(start),
-        final_exit=ns(end),
-        live=True,
-        data_client=TBANK_CLIENT_ID,
-    )
-
-    strategy: WeeklyCash
-
-    if args.smoke:
-        probe = WeeklyPaper(config)
-        probe.smoke = True
-        strategy = probe
-    else:
-        strategy = WeeklyCash(config)
-    strategy.stop_node = handle.stop
-    node.add_strategy(strategy)
     try:
-        if not _run_node(node, args, strategy, start, stop_at):
-            return
+        if dataset is not None:
+            strategy, selection = _run_selected(node, args, bars, start, end, stop_at)
+            if strategy is None:
+                return
+        else:
+            strategy = _strategy(node, selection, bars, start, end, smoke=args.smoke)
+            node.add_strategy(strategy)
+            if not _run_node(node, args, strategy, start, stop_at):
+                return
         account = node.portfolio.account(instrument.id.venue)
         orders = node.cache.orders(instrument_id=instrument.id)
         positions = node.cache.positions(instrument_id=instrument.id)
@@ -371,5 +431,9 @@ if __name__ == "__main__":
     parser.add_argument("--token-file", required=True, type=Path)
     parser.add_argument("--monday", required=True)
     parser.add_argument("--paper-control", type=Path, help="Wait for MCP paper authorization")
+    parser.add_argument(
+        "--paper-dataset",
+        help="Allow a completed WeeklyCash trial from this dataset revision",
+    )
     parser.add_argument("--smoke", action="store_true", help="trade one virtual lot immediately")
     run(parser.parse_args())
