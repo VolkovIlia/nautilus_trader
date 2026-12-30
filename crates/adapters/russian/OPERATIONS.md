@@ -330,10 +330,22 @@ even if the total commission on the order agrees. Preserve both records
 for investigation. Conflicting terms or unconfirmed submissions also
 prevent recovery. Terms missing from both sources remain incomplete.
 
-For a quarantined sandbox execution with a fee discrepancy only, use
-`SandboxOrderClient::refresh_verified_fee_correction` to check two fresh
-order and operation snapshots. Preserve the journal and the original
-final execution fact. PostgreSQL staging requires a closed order and
+For a quarantined sandbox execution with a fee discrepancy only, stop
+the node and preserve the original journal and final execution fact.
+Use `TBankSandboxExecutionConfig::refresh_fee_correction` in Rust or
+`await config.refresh_fee_correction(client_id)` on a Python
+`TBankSandboxExecutionClientConfig`. Supply the registered execution
+client ID. The method checks the terminal order and posted costs twice.
+It appends the first verified proof to the journal. Repeating the call
+checks fresh evidence against the same proof and preserves its identity.
+After a timeout, inspect the journal before retrying.
+
+Python returns a `TBankSandboxFeeCorrection`. Its `changes` entries
+contain the trade ID, original commission and proposed commission as
+native values. A private stream contradiction or missing final allocation
+requires separate reconciliation. Keep the node stopped.
+
+PostgreSQL staging requires a closed order and
 the complete position history for that execution. A reconciliation fill
 can carry the source report ID. For a position reversal, the opening
 fragment must reference the closing event, and both allocations must

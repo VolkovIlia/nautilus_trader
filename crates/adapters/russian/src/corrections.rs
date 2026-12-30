@@ -169,8 +169,8 @@ impl VerifiedFeeCorrection {
     ) -> anyhow::Result<()> {
         validate_fee_only_cut(&self.review, cut)?;
         anyhow::ensure!(
-            cut.observed_at >= self.verified_at,
-            "stale correction reconfirmation"
+            cut.observed_at > self.verified_at && cut.order_date == self.second.order_date,
+            "stale correction reconfirmation or changed order date"
         );
         cut.follows(&self.second)?;
         anyhow::ensure!(
@@ -329,7 +329,10 @@ pub(crate) fn validate_fee_only_cut(
             && prior.lots_executed > 0
             && cut.status == prior.status
             && cut.lots_executed == prior.lots_executed
-            && cut.observed_at >= prior.observed_at,
+            && cut.observed_at > prior.observed_at
+            && prior
+                .order_date
+                .is_none_or(|date| cut.order_date == Some(date)),
         "fee-only correction requires an unchanged terminal execution"
     );
     cut.follows(prior)?;
@@ -365,13 +368,20 @@ fn check_costs(
         .iter()
         .map(|stage| (stage.trade_id.as_str(), stage))
         .collect();
+    let weights: Vec<_> = costs
+        .costs
+        .iter()
+        .map(|cost| (cost.stage.trade_id.as_str(), cost.stage.lots))
+        .collect();
+    let expected = crate::reports::allocate_execution_commission(actual.amount_nanos, &weights)?;
     let mut total = 0_i128;
 
-    for cost in &costs.costs {
+    for (cost, allocated) in costs.costs.iter().zip(expected) {
         anyhow::ensure!(
             remaining.remove(cost.stage.trade_id.as_str()) == Some(&cost.stage)
-                && cost.commission.currency == actual.currency,
-            "correction cost identity or currency mismatch"
+                && cost.commission.currency == actual.currency
+                && cost.commission.amount_nanos == allocated,
+            "correction cost identity, currency or allocation mismatch"
         );
         total = total
             .checked_add(cost.commission.amount_nanos)
@@ -395,13 +405,14 @@ pub(crate) fn verify_fee_correction(
     validate_fee_only_cut(&review, &first)?;
     validate_fee_only_cut(&review, &second)?;
     anyhow::ensure!(
-        first.observed_at <= second.observed_at && second.observed_at <= verified_at,
+        first.observed_at < second.observed_at && second.observed_at <= verified_at,
         "correction verification clock regressed"
     );
     second.follows(&first)?;
     anyhow::ensure!(
-        first.actual_commission == second.actual_commission,
-        "actual commission changed between verification cuts"
+        first.actual_commission == second.actual_commission
+            && first.order_date == second.order_date,
+        "commission or order date changed between verification cuts"
     );
     normalize_costs(&mut first_costs);
     normalize_costs(&mut second_costs);
@@ -418,8 +429,9 @@ pub(crate) fn verify_fee_correction(
     check_costs(&review, &first, &first_costs)?;
     check_costs(&review, &second, &second_costs)?;
     anyhow::ensure!(
-        original.operation_id == second_costs.operation_id,
-        "different broker operation requires explicit correction authority"
+        original.operation_id == second_costs.operation_id
+            && original.bond_cash == second_costs.bond_cash,
+        "fee correction cannot change broker operation or bond cash"
     );
 
     match &review.contradiction {
@@ -430,7 +442,10 @@ pub(crate) fn verify_fee_correction(
                     && candidate.status == second.status
                     && candidate.lots_executed == second.lots_executed
                     && candidate.actual_commission == second.actual_commission
-                    && candidate.observed_at <= first.observed_at,
+                    && candidate.observed_at < first.observed_at
+                    && candidate
+                        .order_date
+                        .is_none_or(|date| second.order_date == Some(date)),
                 "fresh cuts do not corroborate the quarantined fee candidate"
             );
             verify_execution_prefix_extension(&candidate.stages, &review.retained_stages)?;
@@ -592,7 +607,10 @@ mod tests {
             retained_costs: Some(original),
             retained_private_trades: vec![],
             retained_private_state: None,
-            contradiction: ExecutionConflictEvidence::Observation(next.clone()),
+            contradiction: ExecutionConflictEvidence::Observation(BrokerOrderObservation {
+                observed_at: 15_u64.into(),
+                ..next.clone()
+            }),
         };
         (review, next, costs, TermsBook::new(vec![terms]).unwrap())
     }
@@ -617,7 +635,10 @@ mod tests {
             .retain_costs(review.request_id, review.retained_costs.clone().unwrap())
             .unwrap();
         assert!(journal.verified_fee_correction().unwrap().is_none());
-        assert!(journal.observe(first.clone()).is_err());
+        let ExecutionConflictEvidence::Observation(candidate) = review.contradiction.clone() else {
+            unreachable!()
+        };
+        assert!(journal.observe(candidate).is_err());
         let original_review = journal.execution_conflict_review().unwrap().unwrap();
         let plan = verify_fee_correction(
             original_review.clone(),
@@ -714,6 +735,65 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[tokio::test]
+    async fn fee_correction_requires_unique_listing_even_with_retained_proof() {
+        use crate::{execution::SandboxOrderClient, order_journal::OrderJournal};
+
+        let (review, first, costs, _) = evidence();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = OrderJournal::create(&path, &review.account).unwrap();
+        journal.admit_submit(review.original_order.clone()).unwrap();
+        journal
+            .observe(review.retained_observation.clone())
+            .unwrap();
+        journal
+            .retain_costs(review.request_id, review.retained_costs.unwrap())
+            .unwrap();
+        let ExecutionConflictEvidence::Observation(candidate) = review.contradiction else {
+            unreachable!()
+        };
+        assert!(journal.observe(candidate).is_err());
+        let second = BrokerOrderObservation {
+            observed_at: 17_u64.into(),
+            ..first.clone()
+        };
+        let proof = verify_fee_correction(
+            journal.execution_conflict_review().unwrap().unwrap(),
+            first,
+            costs.clone(),
+            second,
+            costs,
+            18_u64.into(),
+        )
+        .unwrap();
+        journal.retain_verified_fee_correction(&proof).unwrap();
+        drop(journal);
+
+        let original = std::fs::read(&path).unwrap();
+        let mut owner =
+            SandboxOrderClient::reopen(&path, &review.account, "fixture".into(), 1).unwrap();
+        let (verified, _) = fixture();
+        let mut other = verified.clone();
+        other.manifest.mapping.uid = "other".into();
+        assert!(owner.verify_fee_correction(&other, 1).await.is_err());
+        assert!(owner.verify_fee_correction(&verified, 0).await.is_err());
+        let id = ClientId::from("TBANK");
+        let error = owner
+            .refresh_fee_correction_draft(&[verified.clone(), verified.clone()], id, 1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ambiguous sandbox listing"));
+        let restored = owner.verify_fee_correction(&verified, 1).await.unwrap();
+        assert_eq!(
+            restored.native_draft(id).unwrap(),
+            proof.native_draft(id).unwrap()
+        );
+        assert!(owner.journal().require_consistent_executions().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[rstest::rstest]
     fn retained_fee_correction_reconfirmation_does_not_change_identity() {
         use nautilus_model::identifiers::ClientId;
         let (review, first, costs, _) = evidence();
@@ -754,6 +834,50 @@ mod tests {
         assert!(proof.reconfirm_cut(&changed_price, costs.clone()).is_err());
         proof.reconfirm_cut(&fresh, costs).unwrap();
         assert_eq!(proof.native_draft(ClientId::from("TBANK")).unwrap(), draft);
+    }
+
+    #[rstest::rstest]
+    fn fee_correction_rejects_repeated_cuts_and_changed_non_fee_economics() {
+        let (review, first, costs, _) = evidence();
+        let second = BrokerOrderObservation {
+            observed_at: 17_u64.into(),
+            ..first.clone()
+        };
+        let verify =
+            |a: &BrokerOrderObservation, b: &BrokerOrderObservation, fees: &MatchedCosts| {
+                verify_fee_correction(
+                    review.clone(),
+                    a.clone(),
+                    fees.clone(),
+                    b.clone(),
+                    fees.clone(),
+                    18_u64.into(),
+                )
+            };
+        let proof = verify(&first, &second, &costs).unwrap();
+        assert!(verify(&first, &first, &costs).is_err());
+        let ExecutionConflictEvidence::Observation(candidate) = &review.contradiction else {
+            unreachable!()
+        };
+        assert!(verify(candidate, &second, &costs).is_err());
+        let mut missing_date = second.clone();
+        missing_date.order_date = None;
+        assert!(verify(&first, &missing_date, &costs).is_err());
+        let mut stale = second.clone();
+        stale.observed_at = proof.verified_at();
+        assert!(proof.reconfirm_cut(&stale, costs.clone()).is_err());
+
+        let mut redistributed = costs.clone();
+        redistributed.costs[0].commission.amount_nanos += 1;
+        redistributed.costs[1].commission.amount_nanos -= 1;
+        assert!(verify(&first, &second, &redistributed).is_err());
+
+        let mut changed = costs;
+        changed.bond_cash = Some(crate::reports::BondTradeCash {
+            clean_nanos: 100_000_000_000,
+            accrued_nanos: 1,
+        });
+        assert!(verify(&first, &second, &changed).is_err());
     }
 
     #[rstest::rstest]

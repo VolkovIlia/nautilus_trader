@@ -55,8 +55,11 @@ __all__ = [
     "TBankProductionExecutionClientConfig",
     "TBankProductionExecutionClientFactory",
     "TBankSandboxAccount",
+    "TBankSandboxCashAudit",
+    "TBankSandboxCommissionAudit",
     "TBankSandboxExecutionClientConfig",
     "TBankSandboxExecutionClientFactory",
+    "TBankSandboxFeeCorrection",
     "TBankStructuredNote",
     "TBankStructuredNotePrice",
     "TBankTradeHistory",
@@ -1913,6 +1916,9 @@ class TBankSandboxExecutionClientConfig:
         include_opening: bool = False,
     ) -> list[model.OrderStatusReport]: ...
     def audit_cash_balance(self) -> typing.Awaitable[TBankSandboxCashAudit]: ...
+    def refresh_fee_correction(
+        self, client_id: model.ClientId
+    ) -> typing.Awaitable[TBankSandboxFeeCorrection]: ...
     def audit_order_commission(
         self, client_order_id: model.ClientOrderId | None = None
     ) -> typing.Awaitable[TBankSandboxCommissionAudit]: ...
@@ -1940,6 +1946,23 @@ class TBankSandboxExecutionClientConfig:
 class TBankSandboxExecutionClientFactory:
     def __new__(cls) -> TBankSandboxExecutionClientFactory: ...
     def name(self) -> str: ...
+
+@typing.final
+class TBankSandboxFeeCorrection:
+    @property
+    def client_id(self) -> model.ClientId: ...
+    @property
+    def account_id(self) -> model.AccountId: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId: ...
+    @property
+    def client_order_id(self) -> model.ClientOrderId: ...
+    @property
+    def evidence_sha256(self) -> str: ...
+    @property
+    def verified_at_ns(self) -> int: ...
+    @property
+    def changes(self) -> list[tuple[model.TradeId, model.Money, model.Money]]: ...
 
 @typing.final
 class TBankStructuredNote:

@@ -35,7 +35,7 @@ use nautilus_model::{
     },
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
-    reports::{ExecutionFillFact, FillReport, OrderStatusReport},
+    reports::{ExecutionFeeCorrectionDraft, ExecutionFillFact, FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use nautilus_system::get_global_pyo3_registry;
@@ -5747,6 +5747,43 @@ impl PyTBankSandboxCashAudit {
     }
 }
 
+/// A verified proposal. Each change contains a trade ID and the original and corrected fees.
+/// The original account, positions and execution facts remain unchanged.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankSandboxFeeCorrection",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    get_all
+)]
+struct PyTBankSandboxFeeCorrection {
+    client_id: ClientId,
+    account_id: AccountId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    evidence_sha256: String,
+    verified_at_ns: u64,
+    changes: Vec<(TradeId, Money, Money)>,
+}
+
+impl From<ExecutionFeeCorrectionDraft> for PyTBankSandboxFeeCorrection {
+    fn from(draft: ExecutionFeeCorrectionDraft) -> Self {
+        Self {
+            client_id: draft.client_id,
+            account_id: draft.account_id,
+            instrument_id: draft.instrument_id,
+            client_order_id: draft.client_order_id,
+            evidence_sha256: draft.evidence_sha256,
+            verified_at_ns: draft.verified_at.as_u64(),
+            changes: draft
+                .changes
+                .into_iter()
+                .map(|change| (change.trade_id, change.previous, change.corrected))
+                .collect(),
+        }
+    }
+}
+
 /// Order and posted sandbox fee amounts in billionths of a ruble.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -7975,6 +8012,24 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
+    /// Recheck a sandbox fee correction twice, retaining the initial proof in the stopped journal.
+    /// This does not clear quarantine, post commissions or authorize trading.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankSandboxFeeCorrection]", imports = ("typing",)))]
+    fn refresh_fee_correction<'py>(
+        &self,
+        py: Python<'py>,
+        client_id: ClientId,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let config = self.settlement_config();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .refresh_fee_correction(client_id)
+                .await
+                .map(PyTBankSandboxFeeCorrection::from)
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Compare a terminal sandbox share or fund execution with its posted commission.
     /// Omit the client order ID to audit the quarantined request. Stop the node first.
     /// The audit does not change the journal, resolve a conflict or post any fees.
@@ -9701,6 +9756,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankDataClientFactory>()?;
     m.add_class::<PyTBankOpeningOrderCoverage>()?;
     m.add_class::<PyTBankSandboxCashAudit>()?;
+    m.add_class::<PyTBankSandboxFeeCorrection>()?;
     m.add_class::<PyTBankSandboxCommissionAudit>()?;
     m.add_class::<PyTBankBrokerReportCoverage>()?;
     m.add_class::<PyTBankCashHistoryAudit>()?;

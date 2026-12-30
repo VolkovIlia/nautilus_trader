@@ -25,10 +25,14 @@ use nautilus_model::{
     events::{AccountState, OrderSubmitted},
     financial::{DatedTerms, FinancialProjection, FinancialReceipt, TermsBook},
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId,
+        VenueOrderId,
     },
     orders::OrderAny,
-    reports::{ExecutionFillFact, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{
+        ExecutionFeeCorrectionDraft, ExecutionFillFact, FillReport, OrderStatusReport,
+        PositionStatusReport,
+    },
     types::{AccountBalance, Currency, Money},
 };
 use serde::Deserialize;
@@ -1074,6 +1078,86 @@ impl SandboxOrderClient {
         Ok(([first, second], costs))
     }
 
+    pub(crate) async fn refresh_fee_correction_draft(
+        &mut self,
+        instruments: &[crate::provider::VerifiedInstrument],
+        client_id: ClientId,
+        max_pages: usize,
+    ) -> anyhow::Result<Option<ExecutionFeeCorrectionDraft>> {
+        let Some(review) = self.journal.execution_conflict_review()? else {
+            return Ok(None);
+        };
+        let mut listings = instruments
+            .iter()
+            .filter(|v| review.original_order.matches_listing(v));
+        let verified = listings
+            .next()
+            .context("missing verified correction instrument")?;
+        anyhow::ensure!(listings.next().is_none(), "ambiguous sandbox listing");
+        let proof = self
+            .refresh_verified_fee_correction(verified, max_pages)
+            .await?;
+        let draft = proof.native_draft(client_id)?;
+        anyhow::ensure!(
+            draft.account_id == self.account_id()?,
+            "correction journal account mismatch"
+        );
+        Ok(Some(draft))
+    }
+
+    fn fee_correction_review(
+        &self,
+        verified: &crate::provider::VerifiedInstrument,
+        max_pages: usize,
+    ) -> anyhow::Result<crate::order_journal::ExecutionConflictReview> {
+        use crate::order_journal::ExecutionConflictEvidence;
+
+        let review = self
+            .journal
+            .execution_conflict_review()?
+            .context("no quarantined execution conflict")?;
+        anyhow::ensure!(
+            self.client.environment() == Environment::Sandbox
+                && self.journal.production_instrument().is_none()
+                && review.original_order.matches_listing(verified)
+                && (1..=100).contains(&max_pages),
+            "invalid sandbox fee correction scope"
+        );
+        anyhow::ensure!(
+            matches!(
+                review.contradiction,
+                ExecutionConflictEvidence::Observation(_) | ExecutionConflictEvidence::Costs { .. }
+            ) && review.retained_costs.is_some(),
+            "fee correction requires original final costs and a broker order or costs discrepancy"
+        );
+        Ok(review)
+    }
+
+    async fn read_fee_correction_cut(
+        &self,
+        review: &crate::order_journal::ExecutionConflictReview,
+        verified: &crate::provider::VerifiedInstrument,
+        max_pages: usize,
+    ) -> anyhow::Result<(BrokerOrderObservation, crate::reports::MatchedCosts)> {
+        let order = &review.original_order;
+        let raw = self.client.order_state(order.query_body()).await?;
+        if order.is_cash_immediate_limit() {
+            order.verify_immediate_limit(&raw, self.client.environment())?;
+        }
+        let observation = BrokerOrderObservation::decode(order, raw, now())?;
+        crate::corrections::validate_fee_only_cut(review, &observation)?;
+        let costs = crate::reconciliation::terminal_costs(
+            &self.client,
+            order,
+            &observation,
+            &observation.stages,
+            verified,
+            max_pages,
+        )
+        .await?;
+        Ok((observation, costs))
+    }
+
     /// Restore the retained correction proof, or independently reread terminal
     /// order state and complete executed-operation costs twice and fsync the
     /// resulting proof. Only fee-only contradictions are supported. This does
@@ -1087,44 +1171,17 @@ impl SandboxOrderClient {
         verified: &crate::provider::VerifiedInstrument,
         max_pages: usize,
     ) -> anyhow::Result<crate::corrections::VerifiedFeeCorrection> {
+        let review = self.fee_correction_review(verified, max_pages)?;
+
         if let Some(retained) = self.journal.verified_fee_correction()? {
             return Ok(retained);
         }
-        let review = self
-            .journal
-            .execution_conflict_review()?
-            .context("no quarantined execution conflict")?;
-        let order = &review.original_order;
-        let first = BrokerOrderObservation::decode(
-            order,
-            self.client.order_state(order.query_body()).await?,
-            now(),
-        )?;
-        crate::corrections::validate_fee_only_cut(&review, &first)?;
-        let first_costs = crate::reconciliation::terminal_costs(
-            &self.client,
-            order,
-            &first,
-            &first.stages,
-            verified,
-            max_pages,
-        )
-        .await?;
-        let second = BrokerOrderObservation::decode(
-            order,
-            self.client.order_state(order.query_body()).await?,
-            now(),
-        )?;
-        crate::corrections::validate_fee_only_cut(&review, &second)?;
-        let second_costs = crate::reconciliation::terminal_costs(
-            &self.client,
-            order,
-            &second,
-            &second.stages,
-            verified,
-            max_pages,
-        )
-        .await?;
+        let (first, first_costs) = self
+            .read_fee_correction_cut(&review, verified, max_pages)
+            .await?;
+        let (second, second_costs) = self
+            .read_fee_correction_cut(&review, verified, max_pages)
+            .await?;
         let correction = crate::corrections::verify_fee_correction(
             review,
             first,
@@ -1152,41 +1209,19 @@ impl SandboxOrderClient {
         let Some(proof) = self.journal.verified_fee_correction()? else {
             return self.verify_fee_correction(verified, max_pages).await;
         };
-        let review = self
-            .journal
-            .execution_conflict_review()?
-            .context("missing original correction conflict")?;
-        let order = &review.original_order;
-        let first = BrokerOrderObservation::decode(
-            order,
-            self.client.order_state(order.query_body()).await?,
-            now(),
-        )?;
-        let first_costs = crate::reconciliation::terminal_costs(
-            &self.client,
-            order,
-            &first,
-            &first.stages,
-            verified,
-            max_pages,
-        )
-        .await?;
+        let review = self.fee_correction_review(verified, max_pages)?;
+        let (first, first_costs) = self
+            .read_fee_correction_cut(&review, verified, max_pages)
+            .await?;
         proof.reconfirm_cut(&first, first_costs)?;
-        let second = BrokerOrderObservation::decode(
-            order,
-            self.client.order_state(order.query_body()).await?,
-            now(),
-        )?;
+        let (second, second_costs) = self
+            .read_fee_correction_cut(&review, verified, max_pages)
+            .await?;
         second.follows(&first)?;
-        let second_costs = crate::reconciliation::terminal_costs(
-            &self.client,
-            order,
-            &second,
-            &second.stages,
-            verified,
-            max_pages,
-        )
-        .await?;
+        anyhow::ensure!(
+            second.observed_at > first.observed_at,
+            "repeated correction observation"
+        );
         proof.reconfirm_cut(&second, second_costs)?;
         Ok(proof)
     }

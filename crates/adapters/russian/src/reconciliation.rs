@@ -5,7 +5,11 @@ use std::{collections::HashSet, time::Duration};
 
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_model::{financial::TermsBook, identifiers::ClientOrderId};
+use nautilus_model::{
+    financial::TermsBook,
+    identifiers::{ClientId, ClientOrderId},
+    reports::ExecutionFeeCorrectionDraft,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -161,6 +165,40 @@ pub(crate) async fn bounded_sandbox_audit<T>(
 }
 
 impl crate::execution_client::TBankSandboxExecutionConfig {
+    /// Recheck a sandbox fee discrepancy against two fresh broker observations.
+    /// The first verified proof is appended to the stopped journal. This leaves
+    /// the account quarantined and does not apply the proposed changes.
+    ///
+    /// # Errors
+    /// Returns an error if the journal, listing or broker evidence is unavailable,
+    /// ambiguous, stale or inconsistent with a fee-only correction.
+    pub async fn refresh_fee_correction(
+        &self,
+        client_id: ClientId,
+    ) -> anyhow::Result<ExecutionFeeCorrectionDraft> {
+        bounded_sandbox_audit(
+            self.max_age_ns,
+            Box::pin(async {
+                let config = &self.reconciliation;
+                let mut owner = crate::execution::SandboxOrderClient::reopen(
+                    &config.journal_path,
+                    &config.broker_account,
+                    config.token.clone(),
+                    config.timeout_secs,
+                )?;
+                owner
+                    .refresh_fee_correction_draft(
+                        &config.instruments,
+                        client_id,
+                        config.max_operation_pages,
+                    )
+                    .await?
+                    .context("no quarantined execution conflict")
+            }),
+        )
+        .await
+    }
+
     /// Compare a terminal share or fund order with its posted operation and fee debit.
     /// Without an order ID, inspect the quarantined request. Requires a stopped node.
     /// The audit holds a read-only journal lock and never promotes either fee to final.

@@ -2631,23 +2631,13 @@ impl ExecutionClient for TBankReconciliationClient {
         // Explicit recovery is permitted with the locked journal even when
         // normal startup is blocked. No trading command or event is dispatched.
         let mut owner = self.owner()?.lock().await;
-        let Some(review) = owner.journal().execution_conflict_review()? else {
-            return Ok(None);
-        };
-        let verified = self
-            .instruments
-            .iter()
-            .find(|v| review.original_order.matches_listing(v))
-            .context("missing verified correction instrument")?;
-        let proof = owner
-            .refresh_verified_fee_correction(verified, self.max_pages)
-            .await?;
-        let draft = proof.native_draft(self.id)?;
         anyhow::ensure!(
-            draft.account_id == self.account,
+            owner.account_id()? == self.account,
             "correction journal account mismatch"
         );
-        Ok(Some(draft))
+        owner
+            .refresh_fee_correction_draft(&self.instruments, self.id, self.max_pages)
+            .await
     }
     async fn generate_retained_execution_facts(
         &self,

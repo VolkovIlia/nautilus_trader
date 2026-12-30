@@ -16938,6 +16938,8 @@ async def test_sandbox_commission_audit_requires_retained_order(tmp_path: Path) 
     original = path.read_bytes()
     with pytest.raises(RuntimeError, match="no quarantined execution"):
         await config.audit_order_commission()
+    with pytest.raises(RuntimeError, match="no quarantined execution"):
+        await config.refresh_fee_correction(ClientId("TBANK_SANDBOX_EXECUTION"))
     with pytest.raises(RuntimeError, match="unknown sandbox client order"):
         await config.audit_order_commission(ClientOrderId("UNKNOWN"))
     with pytest.raises(RuntimeError, match="missing sandbox opening history"):
