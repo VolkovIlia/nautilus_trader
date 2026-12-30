@@ -764,6 +764,15 @@ class TBankHistoryClient:
     ) -> typing.Awaitable[
         tuple[TBankCashHistoryAudit, TBankCashHistoryAudit, TBankCashOpening, int]
     ]: ...
+    def production_cash_rollover_plan_json(
+        self,
+        provider: TBankInstrumentProvider,
+        limits_json: str,
+        *,
+        max_span_ns: int = ...,
+        max_pages: int = 10,
+        broker_report_tasks: typing.Sequence[str] | None = None,
+    ) -> str: ...
     def archive_production_cash_rollover(
         self,
         provider: TBankInstrumentProvider,

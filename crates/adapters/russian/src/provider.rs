@@ -30,6 +30,7 @@ use async_trait::async_trait;
 pub use capabilities::{
     InstrumentCapabilities, OrderCapability, OrderConstraint, ReadVerification,
 };
+pub use cash_rollover::{CashLotLimits, CashRolloverPlan};
 pub(crate) use derivative_preview::DerivativeBatch;
 pub use derivative_preview::DerivativeOrderPreview;
 pub use futures::FuturesOrderMargin;

@@ -2614,6 +2614,32 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Return the audit windows and whole-lot caps without waiting or broker I/O.
+    #[pyo3(signature = (provider, limits_json, *, max_span_ns=120_000_000_000, max_pages=10, broker_report_tasks=None))]
+    fn production_cash_rollover_plan_json(
+        &self,
+        provider: &PyTBankInstrumentProvider,
+        limits_json: &str,
+        max_span_ns: u64,
+        max_pages: usize,
+        broker_report_tasks: Option<Vec<String>>,
+    ) -> PyResult<String> {
+        let limits = serde_json::from_str::<CashTradingLimits>(limits_json)
+            .map_err(|_| to_pyvalue_err("invalid production cash trading limits"))?;
+        let tasks = broker_report_tasks.map(parse_broker_tasks).transpose()?;
+        let plan = provider
+            .universe
+            .production_cash_rollover_plan(
+                &self.inner,
+                &limits,
+                max_span_ns,
+                max_pages,
+                tasks.as_deref(),
+            )
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&plan).map_err(to_pyvalue_err)
+    }
+
     /// Reconcile Moscow midnight and retain the opening valuation and cash order limits.
     /// On Unix, optionally publish the archive before returning the digest and bytes.
     #[pyo3(signature = (provider, limits_json, *, max_span_ns=120_000_000_000, max_pages=10, broker_report_tasks=None, directory=None))]

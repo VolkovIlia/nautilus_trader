@@ -7459,6 +7459,78 @@ def test_cash_preview_value_limit_only_tightens(environment: str) -> None:
             tighter.with_cash_preview_value_limit(invalid)
 
 
+def test_cash_rollover_plan_checks_lot_capacity_without_waiting() -> None:
+    """
+    Report whole lots in provider order without changing unit limits.
+    """
+    second = SHARE | {
+        "ticker": "GAZP",
+        "uid": "second",
+        "positionUid": "other-position",
+        "isin": "RU0007661625",
+        "lot": 1,
+    }
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, second]), 100)
+    client = TBankHistoryClient("production", "test-token")
+
+    day = {
+        "broker_account": "account",
+        "strategy_id": "CASH-001",
+        "max_daily_loss_rub_nanos": 100_000_000_000,
+        "limits": {
+            "GAZP-TQBR.MOEX": {"max_order_units": 2, "max_position_units": 1},
+            "SBER-TQBR.MOEX": {"max_order_units": 9, "max_position_units": 21},
+        },
+    }
+
+    orders = {
+        "max_order_value_rub_nanos": 1_000_000_000_000,
+        "max_working_orders": 1,
+        "max_working_orders_per_instrument": 1,
+        "exposure": {
+            "max_purchase_rub_nanos": 1_000_000_000_000,
+            "max_gross_exposure_rub_nanos": 3_000_000_000_000,
+        },
+    }
+
+    preview = client.production_cash_rollover_plan_json
+    now = time.time_ns() // 1_000_000_000
+    midnight = now - (now + 10_800) % 86_400 + 86_400
+    day["day_start_secs"] = midnight
+    policy = json.dumps({"day": day, "orders": orders})
+    plan = json.loads(preview(provider, policy, max_span_ns=11))
+    assert plan == {
+        "start_ns": midnight * 1_000_000_000 - 5,
+        "midnight_ns": midnight * 1_000_000_000,
+        "end_ns": midnight * 1_000_000_000 + 6,
+        "instruments": [
+            {
+                "instrument_id": "SBER-TQBR.MOEX",
+                "lot_size": 10,
+                "max_order_lots": 0,
+                "max_position_lots": 2,
+            },
+            {
+                "instrument_id": "GAZP-TQBR.MOEX",
+                "lot_size": 1,
+                "max_order_lots": 2,
+                "max_position_lots": 1,
+            },
+        ],
+    }
+    with pytest.raises(ValueError, match="invalid cash rollover trading scope"):
+        preview(provider, policy.replace("GAZP", "OTHER"))
+    with pytest.raises(ValueError, match="invalid cash audit limits"):
+        preview(provider, policy, max_pages=0)
+    with pytest.raises(ValueError, match="task count"):
+        preview(provider, policy, broker_report_tasks=[])
+    with pytest.raises(ValueError, match="production endpoint required"):
+        TBankHistoryClient("sandbox", "test-token").production_cash_rollover_plan_json(
+            provider,
+            policy,
+        )
+
+
 @pytest.mark.asyncio
 async def test_production_cash_rollover_archive_validates_limits_before_waiting(
     tmp_path: Path,

@@ -4,6 +4,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_model::{identifiers::InstrumentId, types::Currency};
+use rust_decimal::Decimal;
+use serde::Serialize;
 
 use super::TBankInstrumentUniverse;
 use crate::{
@@ -16,6 +19,25 @@ use crate::{
 
 const SECOND: u64 = 1_000_000_000;
 const DAY: u64 = 86_400;
+
+/// Static whole-lot ceilings before cash, inventory, fee and price checks.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CashLotLimits {
+    pub instrument_id: InstrumentId,
+    pub lot_size: u32,
+    pub max_order_lots: i64,
+    pub max_position_lots: i64,
+}
+
+/// Local preparation for two half-open audit windows in UTC Unix nanoseconds.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CashRolloverPlan {
+    pub start_ns: u64,
+    pub midnight_ns: u64,
+    pub end_ns: u64,
+    /// Operator selections in provider order, excluding reconciliation-only listings.
+    pub instruments: Vec<CashLotLimits>,
+}
 
 struct CashRollover {
     start: u64,
@@ -143,20 +165,34 @@ impl TBankInstrumentUniverse {
         .await
     }
 
-    /// Reconcile both sides of Moscow midnight and encode the complete DAY risk archive.
-    /// The caller retains the returned digest independently of the private account data.
-    ///
-    /// # Errors
-    /// Returns an error if the requested limits or scope are invalid, either read
-    /// misses its window or the two audits cannot establish the opening.
-    pub async fn archive_production_cash_rollover(
+    fn rollover_window(
         &self,
         client: &TBankClient,
-        limits: CashTradingLimits,
+        account: &str,
+        day_start_secs: u64,
         max_span_ns: u64,
         max_pages: usize,
+    ) -> anyhow::Result<CashRollover> {
+        anyhow::ensure!(
+            client.environment() == Environment::Production,
+            "production endpoint required"
+        );
+        Environment::Production.account_id(account)?;
+        anyhow::ensure!((1..=100).contains(&max_pages), "invalid cash audit limits");
+        let now = || get_atomic_clock_realtime().get_time_ns().as_u64();
+        let window = CashRollover::new(day_start_secs, max_span_ns, now())?;
+        self.check_position_scope()?;
+        self.check_fx_environment(client)?;
+        self.check_spot_inventory()?;
+        Ok(window)
+    }
+
+    fn check_rollover_limits(
+        &self,
+        client: &TBankClient,
+        limits: &CashTradingLimits,
         tasks: Option<&[BrokerReportTask]>,
-    ) -> anyhow::Result<(String, Vec<u8>)> {
+    ) -> anyhow::Result<()> {
         limits.orders.validate()?;
         let day = &limits.day;
         anyhow::ensure!(
@@ -175,6 +211,94 @@ impl TBankInstrumentUniverse {
         if let Some(tasks) = tasks {
             validate_tasks(client.environment(), &day.broker_account, tasks)?;
         }
+        Ok(())
+    }
+
+    fn check_rollover_terms(&self, window: &CashRollover, now: u64) -> anyhow::Result<()> {
+        let book = self.current_book();
+        let start = window.start.max(now);
+        window.remaining(start, true)?;
+
+        for mapping in self.mappings() {
+            let terms = book.require_coverage(
+                mapping.instrument,
+                start.into(),
+                window.end.into(),
+                now.into(),
+            )?;
+            anyhow::ensure!(
+                mapping.lot_size > 0
+                    && terms.iter().all(|row| {
+                        row.money.currency == Currency::RUB()
+                            && row.money.lot_size == Decimal::from(mapping.lot_size)
+                    }),
+                "cash rollover lot or settlement currency conflicts with published terms"
+            );
+        }
+        Ok(())
+    }
+
+    /// Check the next Moscow rollover locally without waiting or contacting the broker.
+    /// A zero whole-lot ceiling is reported explicitly. Unit limits remain unchanged.
+    ///
+    /// # Errors
+    /// Returns an error if the policy, report scope, inventory or audit bounds are invalid.
+    pub fn production_cash_rollover_plan(
+        &self,
+        client: &TBankClient,
+        limits: &CashTradingLimits,
+        max_span_ns: u64,
+        max_pages: usize,
+        tasks: Option<&[BrokerReportTask]>,
+    ) -> anyhow::Result<CashRolloverPlan> {
+        self.check_rollover_limits(client, limits, tasks)?;
+        let day = &limits.day;
+        let window = self.rollover_window(
+            client,
+            &day.broker_account,
+            day.day_start_secs,
+            max_span_ns,
+            max_pages,
+        )?;
+        self.check_rollover_terms(&window, get_atomic_clock_realtime().get_time_ns().as_u64())?;
+        let mut instruments = Vec::with_capacity(day.limits.len());
+
+        for mapping in self.mappings() {
+            let Some(limit) = day.limits.get(&mapping.instrument) else {
+                continue;
+            };
+            let lot = i64::from(mapping.lot_size);
+            instruments.push(CashLotLimits {
+                instrument_id: mapping.instrument,
+                lot_size: mapping.lot_size,
+                max_order_lots: limit.max_order_units / lot,
+                max_position_lots: limit.max_position_units / lot,
+            });
+        }
+        Ok(CashRolloverPlan {
+            start_ns: window.start,
+            midnight_ns: window.midnight,
+            end_ns: window.end,
+            instruments,
+        })
+    }
+
+    /// Reconcile both sides of Moscow midnight and encode the complete DAY risk archive.
+    /// The caller retains the returned digest independently of the private account data.
+    ///
+    /// # Errors
+    /// Returns an error if the requested limits or scope are invalid, either read
+    /// misses its window or the two audits cannot establish the opening.
+    pub async fn archive_production_cash_rollover(
+        &self,
+        client: &TBankClient,
+        limits: CashTradingLimits,
+        max_span_ns: u64,
+        max_pages: usize,
+        tasks: Option<&[BrokerReportTask]>,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        self.check_rollover_limits(client, &limits, tasks)?;
+        let day = &limits.day;
         let (previous, current, opening, _) = self
             .cash_rollover(
                 client,
@@ -202,17 +326,9 @@ impl TBankInstrumentUniverse {
         ProductionCashOpening,
         i128,
     )> {
-        anyhow::ensure!(
-            client.environment() == Environment::Production,
-            "production endpoint required"
-        );
-        Environment::Production.account_id(account)?;
-        anyhow::ensure!((1..=100).contains(&max_pages), "invalid cash audit limits");
+        let window =
+            self.rollover_window(client, account, day_start_secs, max_span_ns, max_pages)?;
         let now = || get_atomic_clock_realtime().get_time_ns().as_u64();
-        let window = CashRollover::new(day_start_secs, max_span_ns, now())?;
-        self.check_position_scope()?;
-        self.check_fx_environment(client)?;
-        self.check_spot_inventory()?;
 
         // Use the wall clock again after each monotonic timer. Never carry a
         // missed read to another day or infer a valuation from the later cut.
@@ -273,6 +389,47 @@ impl TBankInstrumentUniverse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn rollover_plan_uses_only_visible_terms_across_both_reads() {
+        use std::sync::Arc;
+
+        use nautilus_model::financial::{DatedTerms, TermsBook};
+
+        use crate::provider::{InstrumentFamily, tests::listing};
+
+        let mut provider = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Share, listing())],
+            10_u64.into(),
+        )
+        .unwrap();
+        let window = CashRollover {
+            start: 20,
+            midnight: 30,
+            end: 40,
+        };
+        let mut prior = provider.book.ordered_versions().remove(0);
+        provider.check_rollover_terms(&window, 10).unwrap();
+        assert!(provider.check_rollover_terms(&window, 30).is_err());
+        let mut next = prior.clone();
+        prior.effective_to = Some(30_u64.into());
+        next.id = "next".into();
+        next.effective_from = 30_u64.into();
+        next.available_at = 15_u64.into();
+        let install = |provider: &mut TBankInstrumentUniverse, next: &DatedTerms| {
+            provider.book = Arc::new(TermsBook::new(vec![prior.clone(), next.clone()]).unwrap());
+        };
+        install(&mut provider, &next);
+        assert!(provider.check_rollover_terms(&window, 14).is_err());
+        provider.check_rollover_terms(&window, 15).unwrap();
+        next.money.lot_size = Decimal::ONE;
+        install(&mut provider, &next);
+        assert!(provider.check_rollover_terms(&window, 15).is_err());
+        next.money = prior.money;
+        next.money.currency = Currency::USD();
+        install(&mut provider, &next);
+        assert!(provider.check_rollover_terms(&window, 15).is_err());
+    }
 
     #[rstest::rstest]
     fn cash_rollover_requires_complete_unchanged_trade_evidence() {

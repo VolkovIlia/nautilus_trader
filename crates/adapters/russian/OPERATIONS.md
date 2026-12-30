@@ -419,6 +419,25 @@ This read does not install state into a running node, change strategy
 ownership or permit trading. Keep the node's journal and normal startup
 reconciliation for live recovery.
 
+### Prepare a multi-instrument cash rollover
+
+Use `TBankInstrumentUniverse::production_cash_rollover_plan` or
+`TBankHistoryClient.production_cash_rollover_plan_json(provider, limits_json)`
+before scheduling `archive_production_cash_rollover`. Pass the same page and
+time bounds and optional broker report descriptors to both calls. The plan
+reads no broker data, waits for no timer and creates no trading policy.
+It checks visible terms for the remaining window across the entire provider
+inventory. Refresh the provider and repeat the plan if terms expire or
+published lot sizes change. Broker reports still require live verification.
+
+The two UTC nanosecond windows are `[start_ns, midnight_ns)` and
+`[midnight_ns, end_ns)`. Only explicitly selected instruments appear in
+`instruments`. Divide each unit cap by its lot size, rounding down, to obtain
+the reported static ceilings. A zero `max_order_lots` means no whole lot fits.
+A zero `max_position_lots` may still allow a covered sale. The ceilings omit
+cash, price, commissions, reservations and current holdings. Never use them
+as order approval. Keep the original unit limits for capture and restoration.
+
 ### Check the daily cash floor before starting a node
 
 For a complete version 2 trading archive, call
