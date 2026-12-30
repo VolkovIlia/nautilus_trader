@@ -456,6 +456,7 @@ async def test_all_configured_tools_match_workflow(
             market=TBankHistoryClient("sandbox", "test-only", 12),
             accounts=account_config,
             archives=archive,
+            recovery=_recovery_config(tmp_path),
             broker_reports=_report_config(tmp_path, provider_snapshot),
             production_accounts=_production_config(tmp_path),
             sandbox_admin=_admin_config(tmp_path),
@@ -486,6 +487,14 @@ async def test_all_configured_tools_match_workflow(
             + result["sandbox_admin"],
         )
         assert enabled == set(expected)
+        assert set(result["synthetic_only"]) == {
+            "orders.algorithm",
+            "orders.concurrent",
+            "orders.market",
+            "positions.long",
+            "positions.short",
+        }
+        assert set(result["synthetic_only"]) <= set(result["read"])
         targets = {
             f"{group}.{action}"
             for group, actions in MATRIX["workflow"].items()
@@ -494,6 +503,117 @@ async def test_all_configured_tools_match_workflow(
         assert set(result["missing"]) == targets - enabled
         assert not (tmp_path / "paper.db").exists()
         assert not (tmp_path / "closed.jsonl").exists()
+
+
+def _recovery_config(root: Path) -> Path:
+    config = root / "recovery.toml"
+    config.write_text(
+        "[runs.demo]\n"
+        f"base_dir={json.dumps(str(root / 'private-snapshot'))}\n"
+        'instance_id="11111111-2222-4333-8444-555555555555"\n'
+        'trader_id="RECOVERY-001"\n'
+        'run_id="1798590000000000000-1a2b3c4d"\n'
+        'instruments=["SBER-TQBR.MOEX"]\n'
+        'local=true\nreaders=["operator"]\n',
+        encoding="utf-8",
+    )
+    return config
+
+
+@pytest.mark.asyncio
+async def test_http_recovery_and_scenario_grants(
+    discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
+    tmp_path: Path,
+) -> None:
+    """
+    Keep sandbox previews and offline recovery separate across signed requests.
+    """
+    settings, key = discovery_settings
+    settings.recovery = _recovery_config(tmp_path)
+    secret = tmp_path / "secret"
+    secret.write_text("test-only", encoding="utf-8")
+    settings.sandbox_accounts = tmp_path / "sandbox.toml"
+    settings.sandbox_accounts.write_text(
+        '[accounts.demo]\nreaders=["operator"]\nbroker_account="private-account"\n'
+        f"token_file={json.dumps(str(secret))}\ninstruments=[]\n",
+        encoding="utf-8",
+    )
+    app = build_server(settings).streamable_http_app()
+    now = int(time.time())
+
+    claims = {
+        "iss": settings.issuer,
+        "aud": settings.resource,
+        "exp": now + 120,
+        "iat": now,
+        "client_id": "test",
+    }
+
+    tools = {"node.recovery", "reconciliation.restart"}
+    order = {"uid": "unknown", "side": "BUY", "lots": 1, "price": "250.00"}
+    preview = {"account": "demo", "scenarios": [{"name": "one", "orders": [order]}]}
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+        for subject, scope, allowed, scenarios in [
+            ("operator", "read archive accounts strategy paper", False, True),
+            ("operator", "read recovery", True, False),
+            ("reader", "read recovery accounts", False, False),
+        ]:
+            token = jwt.encode(
+                claims | {"sub": subject, "scope": scope},
+                key,
+                algorithm="RS256",
+                headers={"typ": "at+jwt"},
+            )
+
+            for name, args in [
+                ("system.configuration", {}),
+                ("system.capabilities", {}),
+                ("system.guide", {"topic": "accounts"}),
+                ("sandbox.scenarios", preview),
+                ("node.recovery", {"alias": "demo"}),
+                ("reconciliation.restart", {"alias": "demo"}),
+            ]:
+                payload = {"name": name, "arguments": args}
+                response = await client.post(
+                    settings.resource,
+                    json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": payload},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert response.status_code == 200
+                assert "private-snapshot" not in response.text
+                assert "RECOVERY-001" not in response.text
+                assert "private-account" not in response.text
+                result = response.json()["result"]
+                if name == "sandbox.scenarios":
+                    assert result["isError"]
+                    reason = (
+                        "Sandbox scenario unavailable" if scenarios else "Unknown sandbox account"
+                    )
+                    assert reason in result["content"][0]["text"]
+                elif name in tools:
+                    assert result["isError"]
+                    reason = (
+                        "Recovery snapshot unavailable" if allowed else "Recovery access required"
+                    )
+                    assert reason in result["content"][0]["text"]
+                elif name == "system.configuration":
+                    assert result["structuredContent"]["recovery_aliases"] == (
+                        "demo" if allowed else ""
+                    )
+                else:
+                    field = "steps" if name == "system.guide" else "read"
+                    visible = set(result["structuredContent"][field])
+                    assert visible & tools == (tools if allowed else set())
+                    assert ("sandbox.scenarios" in visible) is scenarios
+
+    assert not (tmp_path / "private-snapshot").exists()
 
 
 def _report_config(root: Path, snapshot: Path) -> Path:

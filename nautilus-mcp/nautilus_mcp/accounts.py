@@ -40,6 +40,7 @@ from nautilus_mcp.portfolio import CurrencyRow
 from nautilus_mcp.portfolio import Observation
 from nautilus_mcp.portfolio import register_portfolio
 from nautilus_mcp.previews import register_previews
+from nautilus_mcp.scenarios import register_scenarios
 from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import TBankSandboxAccount
 from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
@@ -382,6 +383,7 @@ def register_accounts(
     register_limits(server, production, sources, accounts)
     register_portfolio(server, observe)
     register_previews(server, sources, accounts)
+    register_scenarios(server, sources, accounts)
     register_derivative_risk(server, sources, accounts)
 
     _register_monitors(server, sources, accounts)

@@ -1228,3 +1228,32 @@ def test_directed_exit(share_definition: dict, tmp_path: Path, mode: str) -> Non
             assert closed.trigger_price == Price.from_str("253.00")
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_node_start_binds_the_fixed_paper_deployment(tmp_path: Path) -> None:
+    """
+    Start the actual paper LiveNode once, binding retries to its strategy and listing.
+    """
+    path = tmp_path / "paper.sqlite"
+    server = FastMCP("paper")
+    register_paper(server, path)
+    async with create_connected_server_and_client_session(server) as client:
+        worker = asyncio.create_task(asyncio.to_thread(_worker, path))
+        ready = await _wait(client, "phase", "ready")
+        args = {"deployment_id": ready["deployment_id"], "idempotency_key": "launch"}
+        start = args | {"instrument": ready["instrument"], "strategy": ready["strategy"]}
+        try:
+            for change in [{"instrument": "OTHER.MOEX"}, {"strategy": "Other"}]:
+                assert (await client.call_tool("node.start", start | change)).isError
+            result = await client.call_tool("node.start", start)
+            assert not result.isError
+            await _wait(client, "phase", "running")
+            retry = await client.call_tool("node.start", start)
+            assert not retry.isError
+            assert retry.structuredContent == result.structuredContent
+            assert (await client.call_tool("strategy.start", args)).isError
+            assert (await client.call_tool("node.start", start | {"strategy": "Other"})).isError
+        finally:
+            await client.call_tool("node.stop", args | {"idempotency_key": "stop"})
+            assert await worker

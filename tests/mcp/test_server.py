@@ -22,6 +22,7 @@ import sys
 import time
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 import jwt
@@ -31,11 +32,19 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from mcp import ClientSession
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import CallToolResult
 from nautilus_mcp.remote import Settings
 from nautilus_mcp.remote import build_server
 from nautilus_mcp.server import MATRIX
 from nautilus_mcp.server import Catalog
 from nautilus_mcp.server import SandboxReads
+from pydantic import AnyUrl
+
+
+def _content(result: CallToolResult) -> dict[str, Any]:
+    assert not result.isError, result.content
+    assert result.structuredContent is not None
+    return result.structuredContent
 
 
 @pytest.fixture
@@ -91,9 +100,10 @@ async def test_stdio(capture: Path) -> None:
         tools = (await client.list_tools()).tools
         assert {tool.name for tool in tools} == set(MATRIX["mcp"]["read"])
         for tool in tools:
+            assert tool.annotations is not None
             assert tool.annotations.readOnlyHint
             assert tool.outputSchema
-        assert (await client.read_resource("nautilus://acceptance/matrix")).contents
+        assert (await client.read_resource(AnyUrl("nautilus://acceptance/matrix"))).contents
         assert (await client.get_prompt("review_instrument", {"uid": "0"})).messages
         for name in [
             "system.version",
@@ -106,7 +116,7 @@ async def test_stdio(capture: Path) -> None:
             assert not result.isError
         query = {"key": "figi", "value": "F"}
         result = await client.call_tool("instruments.search", query)
-        assert len(result.structuredContent["result"]) == 3
+        assert len(_content(result)["result"]) == 3
         assert (await client.call_tool("instruments.search", query | {"limit": 101})).isError
         for board, status in [
             (None, "ambiguous"),
@@ -115,9 +125,9 @@ async def test_stdio(capture: Path) -> None:
             ("X", "unknown"),
         ]:
             result = await client.call_tool("instruments.resolve", query | {"board": board})
-            assert result.structuredContent["status"] == status
+            assert _content(result)["status"] == status
             if status == "resolved":
-                assert result.structuredContent["instrument"]["broker_tick"] == "0.000000001"
+                assert _content(result)["instrument"]["broker_tick"] == "0.000000001"
 
 
 @pytest.mark.asyncio
@@ -273,16 +283,16 @@ async def test_history(capture: Path) -> None:
         assert {t.name for t in tools} == set(MATRIX["mcp"]["read"] + MATRIX["mcp"]["parquet"])
         params = {"instrument_id": "ABC-A.MOEX", "interval": "1-MINUTE"}
         result = await client.call_tool("catalog.coverage", params)
-        assert result.structuredContent["result"] == [[str(start), str(start + 60000000000)]]
+        assert _content(result)["result"] == [[str(start), str(start + 60000000000)]]
         params.update(start_ns=str(start), end_ns=str(start + 60000000000))
         result = await client.call_tool("market.bars", params)
         assert not result.isError, result.content
-        rows = result.structuredContent["result"]
+        rows = _content(result)["result"]
         assert len(rows) == 1
         assert rows[0]["close"] == "103.27"
         assert rows[0]["ts_init"] == str(start)
 
-        exported = (await client.call_tool("catalog.export", params)).structuredContent
+        exported = _content(await client.call_tool("catalog.export", params))
         assert exported["count"] == 1
         assert hashlib.sha256(exported["jsonl"].encode()).hexdigest() == exported["sha256"]
         header, candle = map(json.loads, exported["jsonl"].splitlines())
@@ -290,12 +300,12 @@ async def test_history(capture: Path) -> None:
         assert candle == rows[0]
         full = params | {"end_ns": str(start + 60000000001)}
         cutoff = full | {"as_of_ns": params["end_ns"]}
-        data = (await client.call_tool("research.data", cutoff)).structuredContent
+        data = _content(await client.call_tool("research.data", cutoff))
         assert data["rows"] == rows
         assert data["max_lag_ns"] == "1"
         assert data["max_step_ns"] is None
         complete = full | {"as_of_ns": full["end_ns"]}
-        dataset = (await client.call_tool("research.data", complete)).structuredContent
+        dataset = _content(await client.call_tool("research.data", complete))
         assert len(dataset["rows"]) == 2
         assert dataset["gaps"] == 0
         assert dataset["max_step_ns"] == "60000000000"
@@ -421,30 +431,27 @@ async def test_catalog_reference_data(reference_capture: Path) -> None:
     register(server, Catalog(reference_capture))
     async with create_connected_server_and_client_session(server) as client:
         result = await client.call_tool("instruments.resolve", {"key": "uid", "value": "idx"})
-        assert result.structuredContent["status"] == "data_only"
+        assert _content(result)["status"] == "data_only"
         result = await client.call_tool("market.index", {"uid": "idx"})
-        assert (
-            result.structuredContent["specification"]["index_composition"][0]["weight"]
-            == "1.000000001"
-        )
+        assert _content(result)["specification"]["index_composition"][0]["weight"] == "1.000000001"
         assert (await client.call_tool("market.index", {"uid": "0"})).isError
         result = await client.call_tool("instruments.specification", {"uid": "low"})
-        assert result.structuredContent["specification"]["strike_price"]["amount"] == "9.000000001"
+        assert _content(result)["specification"]["strike_price"]["amount"] == "9.000000001"
         result = await client.call_tool(
             "derivatives.chain",
             {"underlying": "underlying", "expiry": "2026-12-17"},
         )
-        assert [x["uid"] for x in result.structuredContent["result"]] == ["low", "high"]
+        assert [x["uid"] for x in _content(result)["result"]] == ["low", "high"]
         result = await client.call_tool(
             "derivatives.chain",
             {"underlying": "IMOEX", "key": "broker_label", "family": "Futures"},
         )
-        assert [x["uid"] for x in result.structuredContent["result"]] == ["future"]
+        assert [x["uid"] for x in _content(result)["result"]] == ["future"]
         result = await client.call_tool(
             "derivatives.chain",
             {"underlying": "IMOEX", "family": "Futures"},
         )
-        assert not result.structuredContent["result"]
+        assert not _content(result)["result"]
 
 
 @pytest.fixture
@@ -539,7 +546,7 @@ async def test_events(capture: Path, event_catalog: Path) -> None:
         ]:
             response = await client.call_tool(tool, query)
             assert not response.isError, response.content
-            rows = response.structuredContent["result"]
+            rows = _content(response)["result"]
             assert rows[0][field] == expected
             assert rows[0]["ts_init"] == str(start)
             if tool == "market.depth":
@@ -548,7 +555,7 @@ async def test_events(capture: Path, event_catalog: Path) -> None:
             if tool == "market.trades":
                 assert {r["trade_id"] for r in rows} == {"1", "2"}
                 second = await client.call_tool(tool, query | {"offset": 1})
-                assert second.structuredContent["result"] == rows[1:]
+                assert _content(second)["result"] == rows[1:]
 
         for override in [
             {"instrument_id": "../escape"},
@@ -606,17 +613,19 @@ async def test_job_tools(capture: Path) -> None:
             args = {"trial": TRIAL, "idempotency_key": f"create-{i}"}
             original = await client.call_tool("backtest.create", args)
             assert not original.isError
-            job_id = original.structuredContent["job_id"]
+            job_id = _content(original)["job_id"]
             ids.append(job_id)
             cmd = {"job_id": job_id, "idempotency_key": f"run-{i}"}
             queued = await client.call_tool("backtest.run", cmd)
-            assert queued.structuredContent["status"] == "queued"
+            assert _content(queued)["status"] == "queued"
             assert (
                 await client.call_tool("backtest.create", args)
             ).structuredContent == original.structuredContent
             assert (await client.call_tool("backtest.stop", cmd)).isError
             assert Queue(db, "other").claim() is None
-            job, lease = worker.claim()
+            claimed = worker.claim()
+            assert claimed is not None
+            job, lease = claimed
             assert job.job_id == job_id
             assert queue.claim() is None
             assert worker.active(job_id, lease)
@@ -628,7 +637,7 @@ async def test_job_tools(capture: Path) -> None:
                     "backtest.stop",
                     cmd | {"idempotency_key": "cancel"},
                 )
-                assert stopped.structuredContent["status"] == "cancelled"
+                assert _content(stopped)["status"] == "cancelled"
                 assert not worker.active(job_id, lease)
                 assert not worker.finish(job_id, lease, None)
                 continue
@@ -645,9 +654,9 @@ async def test_job_tools(capture: Path) -> None:
 
             assert worker.finish(job_id, lease, result)
             reply = await client.call_tool("backtest.result", {"job_id": job_id})
-            assert reply.structuredContent["result"] == result.model_dump()
+            assert _content(reply)["result"] == result.model_dump()
         compared = await client.call_tool("backtest.compare", {"left": ids[1], "right": ids[0]})
-        assert compared.structuredContent["pnl_difference_rub"] == "0.000000001"
+        assert _content(compared)["pnl_difference_rub"] == "0.000000001"
 
 
 def test_reclaim_expired_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -661,11 +670,15 @@ def test_reclaim_expired_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     queue = Queue(db, "v1")
     job = queue.command("owner", "create", "create", Trial.model_validate(TRIAL))
     queue.command("owner", "run", "run", job.job_id)
-    _, old = queue.claim()
+    claimed = queue.claim()
+    assert claimed is not None
+    _, old = claimed
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now + 301)
     worker = Queue(db, "v1")
-    _, new = worker.claim()
+    claimed = worker.claim()
+    assert claimed is not None
+    _, new = claimed
     assert not queue.finish(job.job_id, old, None)
     assert worker.finish(job.job_id, new, None)
     assert queue.get("owner", job.job_id).status == "failed"
@@ -689,13 +702,13 @@ def test_native_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.syspath_prepend(
         str(Path(__file__).resolve().parents[2] / "examples" / "live" / "russian"),
     )
-    from weekly_backtest import instant
-    from weekly_backtest import ns
-    from weekly_backtest import run_fold
-    from weekly_catalog import bar_type
-    from weekly_catalog import listing
-    from weekly_worker import check_data
-    from weekly_worker import run_one
+    from examples.live.russian.weekly_backtest import instant
+    from examples.live.russian.weekly_backtest import ns
+    from examples.live.russian.weekly_backtest import run_fold
+    from examples.live.russian.weekly_catalog import bar_type
+    from examples.live.russian.weekly_catalog import listing
+    from examples.live.russian.weekly_worker import check_data
+    from examples.live.russian.weekly_worker import run_one
 
     instrument, _ = listing(
         "ABC",
@@ -798,11 +811,11 @@ async def test_sandbox_snapshots(capture: Path) -> None:
         data.last_price.assert_not_awaited()
         data.trading_schedule.assert_not_awaited()
         price = await client.call_tool("market.last_price", {"uid": "0"})
-        assert price.structuredContent["price"] == "99.000000001"
-        assert price.structuredContent["ts_event"] == str(ts)
+        assert _content(price)["price"] == "99.000000001"
+        assert _content(price)["ts_event"] == str(ts)
         calendar = await client.call_tool("instruments.schedule", {"uid": "0", "days": 3})
-        assert calendar.structuredContent["exchange"] == "MOEX_WEEKEND"
-        assert calendar.structuredContent["days"][0]["intervals"][0]["kind"] == "session"
+        assert _content(calendar)["exchange"] == "MOEX_WEEKEND"
+        assert _content(calendar)["days"][0]["intervals"][0]["kind"] == "session"
         exchange, start, end = data.trading_schedule.await_args.args
         assert exchange == "moex_weekend"
         assert end - start == timedelta(days=2)
@@ -868,22 +881,22 @@ async def test_account_tools(
         tools = (await client.list_tools()).tools
         assert {t.name for t in tools} == set(MATRIX["mcp"]["read"] + MATRIX["mcp"]["accounts"])
         visible = await client.call_tool("accounts.list", {})
-        assert visible.structuredContent["result"] == ["paper"]
+        assert _content(visible)["result"] == ["paper"]
 
         for alias in ("remote", "unknown"):
             assert (await client.call_tool("accounts.balance", {"account": alias})).isError
         read.assert_not_awaited()
         query = {"account": "paper"}
         wallet = await client.call_tool("accounts.balance", query)
-        assert wallet.structuredContent["money"][0]["nanos"] == str(2**63 + 1)
-        assert wallet.structuredContent["blocked"][0]["nanos"] == "1"
-        assert wallet.structuredContent["positions_end_ns"] == "2"
+        assert _content(wallet)["money"][0]["nanos"] == str(2**63 + 1)
+        assert _content(wallet)["blocked"][0]["nanos"] == "1"
+        assert _content(wallet)["positions_end_ns"] == "2"
         assert "private-paper" not in str(wallet.content)
         holdings = await client.call_tool("positions.list", query)
-        assert holdings.structuredContent["holdings"][0]["quantity"] == "-20"
-        assert holdings.structuredContent["currencies"][0]["quantity"] == "1.000000001"
+        assert _content(holdings)["holdings"][0]["quantity"] == "-20"
+        assert _content(holdings)["currencies"][0]["quantity"] == "1.000000001"
         value = await client.call_tool("portfolio.value", query)
-        assert value.structuredContent["value"] is None
+        assert _content(value)["value"] is None
         read.side_effect = RuntimeError("test-only private-paper")
         error = await client.call_tool("positions.list", query)
         assert error.isError
@@ -1008,7 +1021,7 @@ async def test_research_grid(capture: Path) -> None:
             assert (await client.call_tool("optimization.grid", args | bad)).isError
         assert queue.claim() is None
         response = await client.call_tool("optimization.grid", args)
-        ids = response.structuredContent["job_ids"]
+        ids = _content(response)["job_ids"]
         assert len(ids) == 6
         assert (
             await client.call_tool("optimization.grid", args)
@@ -1016,7 +1029,9 @@ async def test_research_grid(capture: Path) -> None:
         assert (await client.call_tool("optimization.grid", args | {"weeks": 2})).isError
 
         for job_id, pnl in zip(ids, ["1", "2", "-10", "0", "4", "5"], strict=True):
-            job, lease = queue.claim()
+            claimed = queue.claim()
+            assert claimed is not None
+            job, lease = claimed
             assert job.job_id == job_id
             assert queue.finish(
                 job_id,
@@ -1036,7 +1051,7 @@ async def test_research_grid(capture: Path) -> None:
             "research.walk_forward",
             {"job_ids": ids[::-1], "training": 1},
         )
-        assert folds.structuredContent["result"] == [
+        assert _content(folds)["result"] == [
             {
                 "training": [ids[0]],
                 "training_pnl_rub": "1",
@@ -1056,13 +1071,13 @@ async def test_research_grid(capture: Path) -> None:
                 await client.call_tool("research.walk_forward", {"job_ids": invalid, "training": 1})
             ).isError
         stability = await client.call_tool("optimization.stability", {"job_ids": ids[:3]})
-        assert stability.structuredContent["total_pnl_rub"] == "-7"
-        assert stability.structuredContent["positive_weeks"] == 2
+        assert _content(stability)["total_pnl_rub"] == "-7"
+        assert _content(stability)["positive_weeks"] == 2
         sensitivity = await client.call_tool(
             "optimization.sensitivity",
             {"job_ids": [ids[1], ids[4]], "parameter": "fast"},
         )
-        assert sensitivity.structuredContent["changes_rub"] == {ids[4]: "2"}
+        assert _content(sensitivity)["changes_rub"] == {ids[4]: "2"}
         assert (
             await client.call_tool(
                 "optimization.sensitivity",
@@ -1116,16 +1131,16 @@ async def test_sandbox_monitor(capture: Path, account_config: Path) -> None:
             assert denied.isError
             assert "private" not in str(denied.content)
         query = {"account": "paper"}
-        health = (await client.call_tool("node.diagnostics", query)).structuredContent
+        health = _content(await client.call_tool("node.diagnostics", query))
         assert health["truncated"]
         assert health["warnings"] == ["gap"]
         assert health["last_checkpoint"]["audit_ns"] == "200"
         metrics = await client.call_tool("monitoring.metrics", query)
-        assert metrics.structuredContent["max_delay_ns"] == "-2"
-        assert metrics.structuredContent["time_ns"] == str(now)
+        assert _content(metrics)["max_delay_ns"] == "-2"
+        assert _content(metrics)["time_ns"] == str(now)
         events = await client.call_tool("monitoring.logs", {**query, "limit": 2})
         assert "private" not in str(events.content)
-        assert len(events.structuredContent["result"]) == 2
+        assert len(_content(events)["result"]) == 2
         assert (await client.call_tool("monitoring.logs", {**query, "limit": 101})).isError
 
         await asyncio.to_thread(
@@ -1134,7 +1149,7 @@ async def test_sandbox_monitor(capture: Path, account_config: Path) -> None:
             + '\n{"sample_ns": "private"}\n[ERROR] private\n',
         )
         warnings = await client.call_tool("monitoring.alerts", query)
-        assert set(warnings.structuredContent["result"]) == {
+        assert set(_content(warnings)["result"]) == {
             "empty_quote_window",
             "sample_clock_or_timeout",
             "missing_checkpoint",

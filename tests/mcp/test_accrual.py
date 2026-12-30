@@ -170,7 +170,11 @@ async def test_reject_unknown_uid_family_grid_and_basis_before_network(
 
     async with create_connected_server_and_client_session(server) as client:
         for uid in ["unknown", "invalid", "share"]:
-            for tool in ["instruments.accrual", "corporate_actions.amortization"]:
+            for tool in [
+                "instruments.accrual",
+                "corporate_actions.amortization",
+                "corporate_actions.redemption",
+            ]:
                 assert (await client.call_tool(tool, {"uid": uid})).isError
 
         assert (
@@ -225,7 +229,7 @@ async def test_inconsistent_observation_fails_without_exposing_provider_details(
         assert ("Accrual sources disagree" in str(result.content)) == (failure == "calendar")
 
 
-def _board() -> MoexBondBoard:
+def _board(*, split: bool = False, trailing: bool = False) -> MoexBondBoard:
     columns = [
         "SECID",
         "BOARDID",
@@ -244,6 +248,14 @@ def _board() -> MoexBondBoard:
     listing = [CODE, "TQCB", CODE, "8", 10, 0.01, "A", 600, "SUR", 0, "1970-01-02", "SUR"]
     payload = json.dumps({"securities": {"columns": columns, "data": [listing]}}).encode()
     board = MoexBondBoard.from_response(payload, 80, "TQCB")
+    schedule = [("1970-01-01", 40), ("1970-01-02", 10)]
+    if split:
+        schedule.extend([("1970-06-01", 10), ("1971-01-01", 40)])
+    else:
+        schedule.append(("1971-01-01", 50))
+
+    if trailing:
+        schedule.append(("1971-02-01", 0))
     payments = [
         [
             CODE,
@@ -255,12 +267,12 @@ def _board() -> MoexBondBoard:
             "RUB",
             pct,
             pct * 10,
-            pct * 10,
+            pct * 10 if pct else None,
             "amortization",
             CODE,
             "TQCB",
         ]
-        for day, pct in [("1970-01-01", 40), ("1970-01-02", 10), ("1971-01-01", 50)]
+        for day, pct in schedule
     ]
 
     columns = [
@@ -380,3 +392,126 @@ async def test_bond_requests_share_one_inflight_limit(feed: tuple[FastMCP, Mock]
         broker.with_direct_lookups.assert_called_once()
         broker.bond_accrual_snapshot.side_effect = None
         assert not (await client.call_tool("instruments.accrual", {"uid": "bond"})).isError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"instrumentId": "private-uid"},
+        {"operationType": "OA"},
+        {"payOneBond": {"currency": "rub", "units": "500"}},
+        {"eventDate": "1970-06-01T00:00:00Z"},
+        {"payDate": "1971-01-01T00:00:00Z"},
+        {"realPayDate": "1971-01-02T00:00:00Z"},
+        {"defaultDate": "1971-01-02T00:00:00Z"},
+        None,
+    ],
+)
+async def test_redemption_requires_iss_and_final_broker_event(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict | None,
+) -> None:
+    """
+    Require a matching final payment even when principal and accrual reconcile.
+    """
+    server, broker = feed
+    board = _board(split=True)
+    iss = Mock()
+    iss.bond_board = AsyncMock(return_value=board)
+    monkeypatch.setattr(accrual, "MoexHistoryClient", Mock(return_value=iss))
+    snapshot = _snapshot(settlement=True)
+    row = snapshot["reference"]["instrument"]
+    if change is not None:
+        row["maturityDate"] = "1971-01-02T00:00:00Z"
+
+        event = {
+            "instrumentId": "bond",
+            "eventType": "EVENT_TYPE_MTY",
+            "operationType": "OM",
+            "execution": "E",
+            "eventDate": "1971-01-01T00:00:00Z",
+            "payDate": row["maturityDate"],
+            "payOneBond": {"currency": "rub", "units": "400"},
+        }
+
+        snapshot["redemption"] = {"events": [event | change]}
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
+    broker.discover_bond_board = AsyncMock(return_value=(provider, board))
+    broker.bond_accrual_snapshot.return_value = json.dumps(snapshot)
+
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool("corporate_actions.redemption", {"uid": "bond"})
+        if change != {}:
+            assert result.isError
+            assert result.structuredContent is None
+            assert "private-uid" not in str(result.content)
+            if change is None:
+                assert "No verified final repayment event" in str(result.content)
+            return
+        assert not result.isError, result
+        data = accrual.Redemption.model_validate(result.structuredContent)
+        assert data.event_date == "1971-01-01"
+        assert data.scheduled_payment_date == "1971-01-02"
+        assert data.reference_maturity_date == "1971-01-02"
+        assert data.currency == "RUB"
+        assert data.scheduled_per_bond_nanos == "400000000000"
+        assert data.settlement.nominal_per_bond_nanos == "500000000000"
+        assert data.settlement.lot_size == 10
+        assert data.settlement.basis == "settlement"
+        assert not data.cash_receipt_verified
+        broker.bond_accrual_snapshot.assert_awaited_once_with(provider, KEY, board=board)
+
+
+@pytest.mark.asyncio
+async def test_redemption_uses_last_verified_payment_before_placeholder(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Distinguish the final event and planned cash date from trailing ISS dates.
+    """
+    server, broker = feed
+    board = _board(trailing=True)
+    iss = Mock()
+    iss.bond_board = AsyncMock(return_value=board)
+    monkeypatch.setattr(accrual, "MoexHistoryClient", Mock(return_value=iss))
+    snapshot = _snapshot(settlement=True)
+    row = snapshot["reference"]["instrument"]
+    row["maturityDate"] = "1971-02-01T00:00:00Z"
+    events = [
+        {
+            "instrumentId": "bond",
+            "eventType": "EVENT_TYPE_MTY",
+            "operationType": operation,
+            "execution": "E",
+            "eventNumber": number,
+            "eventDate": f"{day}T00:00:00Z",
+            "payDate": f"{payment}T00:00:00Z",
+            "payOneBond": {"currency": "rub", "units": units},
+        }
+        for number, day, payment, units, operation in [
+            (3, "1970-01-01", "1970-01-01", "400", "OA"),
+            (1, "1970-01-02", "1970-01-02", "100", "CA"),
+            (2, "1971-01-01", "1971-01-02", "500", "CM"),
+        ]
+    ]
+    snapshot["redemption"] = {"events": events}
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
+    broker.discover_bond_board = AsyncMock(return_value=(provider, board))
+    broker.bond_accrual_snapshot.return_value = json.dumps(snapshot)
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool("corporate_actions.redemption", {"uid": "bond"})
+        assert not result.isError, result
+        data = accrual.Redemption.model_validate(result.structuredContent)
+        assert data.event_date == "1971-01-01"
+        assert data.scheduled_payment_date == "1971-01-02"
+        assert data.reference_maturity_date == "1971-02-01"
+        assert data.scheduled_per_bond_nanos == "500000000000"
+        events.pop(0)
+        broker.bond_accrual_snapshot.return_value = json.dumps(snapshot)
+        incomplete = await client.call_tool("corporate_actions.redemption", {"uid": "bond"})
+        assert incomplete.isError
+        assert incomplete.structuredContent is None

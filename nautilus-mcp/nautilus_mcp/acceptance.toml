@@ -293,6 +293,7 @@ archives = [
   "reconciliation.orders",
 ]
 replay = ["reconciliation.fills", "reconciliation.replay"]
+recovery = ["node.recovery", "reconciliation.restart"]
 postings = [
   "accounts.transfers",
   "corporate_actions.coupon",
@@ -303,6 +304,7 @@ postings = [
 registry = ["strategy.register", "strategy.configure"]
 paper = [
   "node.status",
+  "node.start",
   "strategy.start",
   "reports.strategy",
   "strategy.stop",
@@ -339,6 +341,7 @@ accounts = [
   "portfolio.exposure",
   "portfolio.allocation",
   "orders.preview",
+  "sandbox.scenarios",
   "risk.margin",
   "risk.limits",
   "risk.leverage",
@@ -348,6 +351,7 @@ streams = ["market.subscriptions"]
 snapshots = [
   "instruments.accrual",
   "corporate_actions.amortization",
+  "corporate_actions.redemption",
   "market.last_price",
   "instruments.schedule",
   "market.current_quotes",
@@ -384,6 +388,11 @@ parquet = [
   "derivatives.greeks",
 ]
 read = [
+  "orders.algorithm",
+  "orders.concurrent",
+  "orders.market",
+  "positions.long",
+  "positions.short",
   "system.guide",
   "system.version",
   "system.configuration",
@@ -394,6 +403,15 @@ read = [
   "market.index",
   "derivatives.chain",
   "catalog.quality",
+]
+
+[simulation]
+tools = [
+  "orders.algorithm",
+  "orders.concurrent",
+  "orders.market",
+  "positions.long",
+  "positions.short"
 ]
 
 [scope]

@@ -189,6 +189,15 @@ class Intent:
     action: Command
     version: str | None
     dataset: str | None = None
+    fixed_node: tuple[str, str] | None = None
+
+    def payload(self) -> str:
+        """
+        Bind the idempotency key to the requested worker and command parameters.
+        """
+        if self.fixed_node is not None:
+            return json.dumps(["node.start", *self.fixed_node])
+        return f"{self.action}:{self.version}" if self.version else self.action
 
 
 def _admit(report: Report, action: Command, version: str | None) -> None:
@@ -264,6 +273,11 @@ def _check_protection(sample: Observation, request: Protection) -> None:
 
 
 def _select_start(db: sqlite3.Connection, owner: str, status: Status, intent: Intent) -> None:
+    if intent.fixed_node is not None and (
+        status.dataset is not None or intent.fixed_node != (status.strategy, status.instrument)
+    ):
+        raise ValueError("Prepared node does not match the fixed deployment")
+
     if status.dataset is None:
         if intent.version is not None:
             raise ValueError("This worker uses a fixed strategy")
@@ -286,7 +300,7 @@ def _request(
     intent: Intent,
 ) -> Receipt:
     action = intent.action
-    payload = f"{action}:{intent.version}" if intent.version else action
+    payload = intent.payload()
     with closing(_connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         status = _status(db)
@@ -839,6 +853,27 @@ def _register_start(
     queue: Queue | None,
 ) -> None:
     remote = server.settings.auth is not None
+
+    @server.tool(name="node.start", annotations=WRITE)
+    def start_node(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        strategy: Annotated[str, Field(strict=True, min_length=1, max_length=128)],
+        instrument: Annotated[str, Field(strict=True, min_length=1, max_length=128)],
+    ) -> Receipt:
+        """
+        Start a prepared paper LiveNode together with its fixed strategy.
+
+        Verify the strategy and instrument from node.status before requesting startup.
+        Dataset workers require strategy.start with an owned configuration.
+
+        """
+        owner = principal()
+        intent = Intent("start", None, fixed_node=(strategy, instrument))
+        try:
+            return _request(path, owner, deployment_id, idempotency_key, intent)
+        except (sqlite3.Error, OSError):
+            raise ValueError("Paper control unavailable") from None
 
     @server.tool(name="strategy.start", annotations=WRITE)
     def start(

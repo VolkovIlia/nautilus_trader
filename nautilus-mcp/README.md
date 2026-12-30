@@ -248,6 +248,12 @@ issues, `corporate_actions.amortization` gives verified principal intervals
 with exclusive end times through the settlement interval. Neither operation
 proves an account credit or predicts all future payments.
 
+Use `corporate_actions.redemption(uid)` for the final scheduled principal
+payment on an amortizing RUB bond. It requires a T-Bank redemption event
+reconciled to the ISS schedule. The result separates the event, payment
+and reference maturity dates and gives the amount per bond in nanorubles.
+`cash_receipt_verified` remains false. Check account postings separately.
+
 ## Scoped sandbox account reads
 
 Enable a separate operator-owned TOML file with `--sandbox-accounts PATH`
@@ -365,15 +371,64 @@ HTTP requests and scope changes. They do not certify a particular version
 of Claude, ChatGPT or a Yandex client. Use a client with a compatible transport
 and authorization flow. Never paste brokerage credentials into a chat.
 
+## Synthetic execution checks
+
+Use `orders.algorithm` with read access to inspect how native SPLIT and TWAP
+divide a MOEX share order into whole lots. Resolve a unique RUB share UID
+from the local catalog. Supply the following fields in `order` and replace
+the example UID and prices with values on the listing's tick grid.
+
+```json
+{
+  "uid": "00000000-0000-4000-8000-000000000001",
+  "algorithm": "SPLIT",
+  "side": "BUY",
+  "lots": 5,
+  "max_child_lots": 2,
+  "interval_seconds": 5,
+  "bid": "10.00",
+  "ask": "10.01"
+}
+```
+
+For TWAP, replace `max_child_lots` with `horizon_seconds` and set
+`algorithm` to `TWAP`. The in-memory BacktestEngine uses a fixed synthetic
+quote and zero fees. A SELL starts with a simulated purchase of the same
+size. The output excludes this initial purchase. The check neither accesses
+a broker account nor evaluates live liquidity.
+
+The `synthetic_only` list in `system.capabilities` identifies tools that
+run exclusively on synthetic quotes. These results cannot certify broker
+execution. For `orders.market`, supply `uid`, `side`, `lots`, `bid`, `ask`
+and an optional fixed `commission_rub` per fill in `order`. A covered sale
+includes the simulated purchase in the report.
+
+For `positions.long` and `positions.short`, omit `side` and add `exit_bid`
+and `exit_ask`. Check the reported commissions, realized RUB profit or
+loss and zero final net units. Short sales use a simulated margin account
+at 1x leverage. No broker receives an order.
+
+Use `orders.concurrent` with a decimal string `cash_rub` and two `orders`
+for distinct RUB shares. Each order takes `uid`, `lots`, `bid` and `ask`.
+The engine submits both DAY buys at their bid prices at the same simulated
+timestamp, in request order. Inspect the decisions and reserved cash before
+cancellation. After cancellation the full starting balance must be free.
+This scenario uses zero fees.
+
 ## Market and account observations
 
-With sandbox data enabled, request `market.batch_status` first. Use up to
-eight unique catalog UIDs for this operation and `market.current_quotes`.
+With sandbox data enabled, resolve the exact board and UID before requesting
+`market.batch_status`. Listings of the same ticker on different boards can
+have different trading permissions. Use up to eight unique catalog UIDs
+for this operation and `market.current_quotes`.
 `market.current_depth` accepts one UID and 1 to 50 levels. These tools bound
 age to 1 to 60 seconds. Empty books without an exchange timestamp cannot
 provide executable quotes. `market.recent_trades` covers the last 1 to 900
 seconds and returns at most 100 records. Inspect the truncation flag.
-Use `market.session_close` for the broker's closing observation.
+Use `market.session_close` for the broker's closing observation. Check the
+session and event time before comparing it with minute bars. Evening trades
+can change the last price after the main session closes. Do not infer the
+portfolio's Moscow midnight valuation from a published close.
 
 Use `market.subscriptions` with a catalog `uid` and `channel` set to
 `quotes`, `trades` or `bars` (closed one-minute bars). Choose
@@ -414,6 +469,35 @@ quiet RUB wallet without active orders or currency instruments in inventory.
 Read the per-contract trading flags separately. Cash coverage excludes
 sale proceeds and released collateral. Neither tool reserves funds,
 submits orders or grants trading permission.
+
+Use `sandbox.scenarios` with the same sandbox account permissions as
+`orders.preview` to compare one to three named alternatives. Within each
+alternative, use one to eight distinct UIDs on the same route. Choose
+securities (shares, funds or bonds), delivery (currencies or metals), or
+derivatives (futures or options). Supply whole lots and decimal strings
+using the price conventions above.
+
+```json
+{
+  "account": "demo",
+  "scenarios": [
+    {
+      "name": "one",
+      "orders": [{"uid": "approved-uid", "side": "BUY", "lots": 1, "price": "250.00"}]
+    },
+    {
+      "name": "two",
+      "orders": [{"uid": "approved-uid", "side": "BUY", "lots": 2, "price": "250.00"}]
+    }
+  ],
+  "exposure": {"max_purchase_rub": "1000", "max_gross_exposure_rub": "3000"}
+}
+```
+
+The optional purchase caps apply to all alternatives. Omit `exposure` when
+comparing derivatives. Each alternative has its own observation window and
+estimated commission. A failed preview aborts the comparison. The tool
+submits no orders and reserves no money.
 
 Use `risk.leverage` with a sandbox `account` and configured `uid` to compare
 the broker's unpriced own-funds and margin capacities in lots. A missing
@@ -708,6 +792,41 @@ Each check takes only `account`. Fills are compared to final reports
 when commissions are resolved. Replay compares two local reads without
 restoring node state. Neither check establishes live broker agreement.
 
+## LiveNode recovery checks
+
+Use `--recovery /private/recovery.toml` for stdio or set the HTTP
+`recovery` path to the same file. Point `base_dir` at a private, immutable
+copy of a native EventStore directory. Use the original trader, instance
+and run IDs. Replace the example instruments and accounts with the scope
+of the snapshot. Keep the instance subdirectory and its original run
+files together. The server accepts up to 4,096 journal and marker files
+totaling at most 512 MiB. Use regular files without links.
+
+```toml
+[runs.demo]
+base_dir = "/private/snapshots/paper"
+instance_id = "11111111-2222-4333-8444-555555555555"
+trader_id = "RECOVERY-001"
+run_id = "1798590000000000000-1a2b3c4d"
+instruments = ["SBER-TQBR.MOEX"]
+accounts = []
+readers = ["operator-subject"]
+local = true
+```
+
+Local access requires `local = true`. HTTP requires `read` and `recovery`
+scopes and membership in both reader lists. Check
+`system.configuration.recovery_aliases` and pass only `{"alias": "demo"}`
+to each tool. `node.recovery` explicitly replays the selected run.
+`reconciliation.restart` compares that replay with automatic recovery
+from an interrupted run in a separate copy. Review any status gaps and
+differences before making decisions. The counts describe explicit replay.
+A successful restart comparison reports `matched = true`. Both checks
+return `broker_checked = false` and `trading_enabled = false`.
+The isolated node runs without broker clients or strategies. These checks
+cannot establish agreement with a live account, start trading or modify
+the source snapshot.
+
 ## Directed paper orders
 
 The operator can start a dedicated `DirectedCash` strategy on one native
@@ -738,8 +857,11 @@ that same file via `--paper-control`. Keep the token and profile local.
 nautilus-mcp-paper --profile profile.json --token-file sandbox-token.txt --control session.sqlite
 ```
 
-1. Call `node.status`, verify the strategy and listing, then call
-   `strategy.start` with the deployment ID and a fresh idempotency key.
+1. Call `node.status` and verify the ready deployment, strategy and listing.
+   Call `node.start` with the observed `deployment_id`, `strategy`, `instrument`
+   and a fresh `idempotency_key`. This starts the fixed strategy together with
+   its prepared paper LiveNode. Poll `node.status` for the running phase.
+   Dataset workers require `strategy.start` with an owned configuration.
 2. Read `reports.strategy`. A non-null `sample.entry` gives the current
    version, lot, tick, ask, timestamp, remaining entry count and limits.
    Entries require a flat idle cash account, a fresh two-sided quote

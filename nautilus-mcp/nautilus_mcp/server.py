@@ -42,20 +42,24 @@ from nautilus_mcp.account_risk import register_limits
 from nautilus_mcp.account_risk import register_margin
 from nautilus_mcp.accounts import register_accounts
 from nautilus_mcp.accrual import register_accrual
+from nautilus_mcp.algorithm import register_algorithm
 from nautilus_mcp.archives import register_archives
 from nautilus_mcp.broker_reports import register_reports
 from nautilus_mcp.catalog_write import MINUTE
 from nautilus_mcp.catalog_write import principal as catalog_principal
 from nautilus_mcp.catalog_write import register_publications
+from nautilus_mcp.concurrent_orders import register_concurrent_orders
 from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.discovery import register_discovery
 from nautilus_mcp.history import register_history
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import register_jobs
 from nautilus_mcp.market import register_market
+from nautilus_mcp.market_orders import register_market_orders
 from nautilus_mcp.paper import paper_principal
 from nautilus_mcp.paper import register_paper
 from nautilus_mcp.pnl import register_pnl
+from nautilus_mcp.recovery import register_recovery
 from nautilus_mcp.research import register_research
 from nautilus_mcp.sandbox_admin import register_admin
 from nautilus_mcp.snapshots import register_snapshots
@@ -268,6 +272,7 @@ class ServerSources(SandboxReads):
     sandbox_admin: Path | None = None
     catalog_write: bool = False
     repair_delay_ns: int | None = None
+    recovery: Path | None = None
 
 
 def _register_sandbox(
@@ -360,6 +365,7 @@ def _register_sources(
     catalog: Catalog,
     sources: SandboxReads,
     production: ProductionReads | None,
+    recovery: Callable[[], list[str]],
 ) -> Callable[[], list[str]]:
     sandbox = _register_sandbox(server, catalog, sources, production)
     authorized = (
@@ -374,6 +380,9 @@ def _register_sources(
             enabled.extend(MATRIX["mcp"]["production_accounts"])
             if "accounts.limits" not in enabled:
                 enabled.append("accounts.limits")
+
+        if recovery():
+            enabled.extend(MATRIX["mcp"]["recovery"])
 
         if authorized is None:
             return enabled
@@ -456,9 +465,14 @@ def register(
         if isinstance(sandbox, ServerSources) and sandbox.sandbox_admin
         else None
     )
+    recovery = (
+        register_recovery(server, sandbox.recovery)
+        if isinstance(sandbox, ServerSources) and sandbox.recovery is not None
+        else list
+    )
     publications = _register_publications(server, catalog, parquet, sandbox)
     production = _register_production(server, sandbox)
-    visible = _register_sources(server, catalog, sandbox, production)
+    visible = _register_sources(server, catalog, sandbox, production, recovery)
     reports = (
         register_reports(server, sandbox.broker_reports)
         if isinstance(sandbox, ServerSources) and sandbox.broker_reports is not None
@@ -470,6 +484,9 @@ def register(
     paper = sandbox.paper_control
 
     _register_instruments(server, catalog)
+    register_algorithm(server, catalog)
+    register_concurrent_orders(server, catalog)
+    register_market_orders(server, catalog)
     _register_reference(server, catalog)
 
     @server.tool(name="system.configuration", annotations=READ)
@@ -484,6 +501,7 @@ def register(
             "broker_reports": "production" if aliases else "disabled",
             "sandbox_admin_aliases": ",".join(admin()) if admin else "",
             "broker_report_aliases": ",".join(aliases),
+            "recovery_aliases": ",".join(recovery()),
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
             "research": queue.dataset if queue and _research_access(remote=remote) else "disabled",
@@ -502,7 +520,8 @@ def register(
         """
         List available operations and uncovered workflow targets.
 
-        Access depends on server configuration and caller permissions.
+        Access depends on server configuration and caller permissions. The
+        synthetic_only subset uses fixed quotes in isolated backtests.
 
         """
         targets = {
@@ -516,6 +535,7 @@ def register(
         reads = available + visible()
         if reports and reports():
             reads.extend(MATRIX["mcp"]["broker_reports"])
+
         experiments = research if _research_access(remote=remote) else []
         control = MATRIX["mcp"]["paper"] if paper and paper_principal(remote=remote) else []
         if control and experiments:
@@ -523,6 +543,7 @@ def register(
 
         return {
             "read": reads,
+            "synthetic_only": MATRIX["simulation"]["tools"],
             "research": experiments,
             "paper": control,
             "catalog_write": writes,
@@ -646,6 +667,7 @@ def main() -> None:
     parser.add_argument("--jobs", type=Path)
     parser.add_argument("--paper-control", type=Path)
     parser.add_argument("--archives", type=Path)
+    parser.add_argument("--recovery", type=Path)
     parser.add_argument("--broker-reports", type=Path)
     parser.add_argument("--production-accounts", type=Path)
     parser.add_argument("--dataset")
@@ -671,6 +693,7 @@ def main() -> None:
             broker_reports=args.broker_reports,
             production_accounts=args.production_accounts,
             sandbox_admin=args.sandbox_admin,
+            recovery=args.recovery,
             catalog_write=args.catalog_write,
             repair_delay_ns=args.repair_delay_ns,
         ),

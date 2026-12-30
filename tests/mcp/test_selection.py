@@ -131,6 +131,12 @@ async def test_selected_worker_isolates_owners_and_revisions(
         ready = await _wait(client, "phase", "ready")
         target = {"deployment_id": ready["deployment_id"]}
         try:
+            fixed = target | {
+                "strategy": ready["strategy"],
+                "instrument": ready["instrument"],
+                "idempotency_key": "fixed",
+            }
+            assert (await client.call_tool("node.start", fixed)).isError
             request = target | {"signal": "trend", "idempotency_key": "register"}
             assert (await outdated.call_tool("strategy.register", request)).isError
 

@@ -13,7 +13,7 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-Expose reconciled per-bond accrued interest without account access.
+Expose reconciled bond interest and principal schedules.
 """
 
 import asyncio
@@ -85,13 +85,27 @@ class Amortization(Accrual):
     intervals: list[PrincipalInterval]
 
 
+class Redemption(BaseModel):
+    """
+    Distinguish the final scheduled repayment from face value at settlement.
+    """
+
+    settlement: Accrual
+    event_date: str
+    scheduled_payment_date: str
+    reference_maturity_date: str
+    scheduled_per_bond_nanos: str
+    currency: Literal["RUB"]
+    cash_receipt_verified: Literal[False] = False
+
+
 def _reconcile(
     row: "Reference",
     provider: TBankInstrumentProvider,
     key: InstrumentId,
     snapshot: str,
     board: MoexBondBoard | None,
-) -> tuple[Accrual, list[PrincipalInterval]]:
+) -> tuple[Accrual, list[PrincipalInterval], Redemption | None]:
     evidence = json.loads(snapshot)
     if evidence["environment"] != "Sandbox":
         raise ValueError("Unexpected environment")
@@ -159,7 +173,42 @@ def _reconcile(
         source_sha256=mark["accrual_source_sha256"],
     )
 
-    return observation, intervals
+    # Only settlement bond_mark with an ISS amortization schedule verifies
+    # GetBondEvents against principal. It checks either one delayed redemption
+    # or the entire ordered schedule, with the final repayment always last.
+    redemption = None
+
+    if intervals and evidence.get("redemption"):
+        event = evidence["redemption"]["events"][-1]
+        money = event["payOneBond"]
+        amount = int(money.get("units") or 0) * 1_000_000_000 + int(money.get("nano", 0))
+
+        redemption = Redemption(
+            settlement=observation,
+            event_date=event["eventDate"][:10],
+            scheduled_payment_date=event["payDate"][:10],
+            reference_maturity_date=evidence["reference"]["instrument"]["maturityDate"][:10],
+            scheduled_per_bond_nanos=str(amount),
+            currency="RUB",
+        )
+
+    return observation, intervals, redemption
+
+
+def _resolve_bond(catalog: "Catalog", uid: str) -> tuple["Reference", str]:
+    row = _resolve(catalog, uid)
+
+    if (
+        row.family != "Bonds"
+        or not row.exact_native_grid
+        or row.broker_lot is None
+        or row.broker_lot <= 0
+        or not row.broker_tick
+        or row.native_id != f"{row.ticker}-{row.board}.MOEX"
+    ):
+        raise ValueError("Expected a unique bond with a native grid")
+
+    return row, row.native_id
 
 
 def register_accrual(
@@ -172,6 +221,20 @@ def register_accrual(
     Enable bounded sandbox reads for single operator-selected RUB bonds.
     """
 
+    @server.tool(name="corporate_actions.redemption", annotations=READ)
+    async def redemption(uid: Uid) -> Redemption:
+        """
+        Read a sandbox RUB bond's final repayment schedule verified against ISS.
+
+        The amount is in nanorubles per bond. The event, scheduled payment and reference
+        maturity may differ. No account receipt or entitlement is verified.
+
+        """
+        _, _, confirmed = await observe(uid, "settlement")
+        if confirmed is None:
+            raise ValueError("No verified final repayment event for this bond")
+        return confirmed
+
     @server.tool(name="corporate_actions.amortization", annotations=READ)
     async def amortization(uid: Uid) -> Amortization:
         """
@@ -180,7 +243,7 @@ def register_accrual(
         End timestamps are exclusive. Cash receipts require separate evidence.
 
         """
-        observation, intervals = await observe(uid, "settlement")
+        observation, intervals, _ = await observe(uid, "settlement")
 
         if not intervals:
             raise ValueError("No verified amortization intervals for this bond")
@@ -195,21 +258,14 @@ def register_accrual(
         Neither observation proves a coupon credit.
 
         """
-        observation, _ = await observe(uid, basis)
+        observation, _, _ = await observe(uid, basis)
         return observation
 
-    async def observe(uid: str, basis: Basis) -> tuple[Accrual, list[PrincipalInterval]]:
-        row = _resolve(catalog, uid)
-
-        if (
-            row.family != "Bonds"
-            or not row.exact_native_grid
-            or row.broker_lot is None
-            or row.broker_lot <= 0
-            or not row.broker_tick
-            or row.native_id != f"{row.ticker}-{row.board}.MOEX"
-        ):
-            raise ValueError("Expected a unique bond with a native grid")
+    async def observe(
+        uid: str,
+        basis: Basis,
+    ) -> tuple[Accrual, list[PrincipalInterval], Redemption | None]:
+        row, native_id = _resolve_bond(catalog, uid)
 
         if lock.locked():
             raise ValueError("Bond observation in progress")
@@ -221,7 +277,7 @@ def register_accrual(
                     board = None
 
                     if basis == "settlement":
-                        key = InstrumentId.from_str(row.native_id)
+                        key = InstrumentId.from_str(native_id)
                         board = await MoexHistoryClient(12).bond_board(
                             row.board,
                             instrument_ids=[key],

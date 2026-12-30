@@ -60,6 +60,7 @@ class Settings(BaseModel):
     sandbox_accounts: Path | None = None
     sandbox_admin: Path | None = None
     archives: Path | None = None
+    recovery: Path | None = None
     broker_reports: Path | None = None
     production_accounts: Path | None = None
     bind: str = "127.0.0.1"
@@ -125,6 +126,7 @@ class Verifier:
                 ("production_accounts", self.settings.production_accounts),
                 ("reports", self.settings.broker_reports),
                 ("archive", self.settings.archives),
+                ("recovery", self.settings.recovery),
                 ("accounts", self.settings.sandbox_accounts),
                 ("sandbox_admin", self.settings.sandbox_admin),
             ]:
@@ -222,6 +224,7 @@ def build_server(settings: Settings) -> FastMCP:
             broker_reports=settings.broker_reports,
             production_accounts=settings.production_accounts,
             sandbox_admin=settings.sandbox_admin,
+            recovery=settings.recovery,
             catalog_write=bool(settings.catalog_writers),
             repair_delay_ns=settings.repair_delay_ns,
         ),
