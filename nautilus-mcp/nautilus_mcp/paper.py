@@ -57,9 +57,9 @@ from nautilus_mcp.paper_actor import Observation
 from nautilus_mcp.paper_actor import PaperActor
 from nautilus_mcp.paper_actor import amendment_terms
 from nautilus_mcp.paper_bonds import BondClose
-from nautilus_mcp.paper_bonds import BondUnits
 from nautilus_mcp.paper_bonds import Expiry
 from nautilus_mcp.paper_limits import MAX_AGE_NS
+from nautilus_mcp.paper_limits import ExitUnits
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import InstrumentId
@@ -138,6 +138,21 @@ class LimitClose(BaseModel, frozen=True, extra="forbid", strict=True):
 
     position_version: Deployment
     limit_price: LimitPrice
+    units: ExitUnits | None = None
+
+    def check_position(self, sample: Observation) -> None:
+        """
+        Validate the version, price tick and lot against the current observation.
+        """
+        position = sample.position
+        if position is None or position.version != self.position_version or not position.tick:
+            raise ValueError("Paper position changed or missing tick")
+
+        if not position.allows_exit(self.units):
+            raise ValueError("Invalid close quantity for the current position and lot")
+        value = Decimal(self.limit_price)
+        if value <= 0 or value % Decimal(position.tick):
+            raise ValueError("Invalid close limit price")
 
 
 class Receipt(BaseModel):
@@ -273,14 +288,13 @@ def _check_target(sample: Observation, action: Command, version: str | None) -> 
 
     if action == "close_limit":
         request = LimitClose.model_validate_json(version or "")
-        position = sample.position
-        if position is None or position.version != request.position_version or not position.tick:
-            raise ValueError("Paper position changed or missing tick")
-        value = Decimal(request.limit_price)
-        if value <= 0 or value % Decimal(position.tick):
-            raise ValueError("Invalid close limit price")
+        request.check_position(sample)
 
-    if action == "close" and (sample.position is None or sample.position.version != version):
+    if action == "close" and (
+        sample.position is None
+        or sample.position.version != version
+        or not sample.position.allows_exit(None, market=True)
+    ):
         raise ValueError("Paper position changed")
 
 
@@ -456,7 +470,7 @@ def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
     elif name == "close_limit":
         request = LimitClose.model_validate_json(version)
         mailbox.commands.put(
-            (ClosePosition(request.position_version, request.limit_price), accepted),
+            (ClosePosition(request.position_version, request.limit_price, request.units), accepted),
         )
     elif name in {"stop_loss", "take_profit", "trailing_stop"}:
         mailbox.commands.put((_protection(name, version), accepted))
@@ -736,15 +750,15 @@ def _register_close(
         limit_price: LimitPrice | None = None,
         expire_time_ns: Expiry | None = None,
         *,
-        units: BondUnits | None = None,
+        units: ExitUnits | None = None,
     ) -> Receipt:
         """
         Request a reduce-only paper exit for the version in reports.strategy.
 
         For position.version, use an optional DAY limit or omit it for market. For
         bond_exit.version, supply both a clean percentage limit and a future GTD expiry
-        as decimal Unix nanoseconds. Optional bond units must form whole lots. Omit
-        units for a full exit. Check subsequent execution reports.
+        as decimal Unix nanoseconds. For limit orders, optional units must form whole
+        lots. Omit units for a full exit. Check subsequent execution reports.
 
         """
         if expire_time_ns is not None:
@@ -765,12 +779,22 @@ def _register_close(
                 bond.model_dump_json(exclude_none=True),
             )
 
-        if units is not None:
-            raise ValueError("Explicit units require a bond GTD exit")
-
         if limit_price is not None:
-            request = LimitClose(position_version=position_version, limit_price=limit_price)
-            return command(deployment_id, idempotency_key, "close_limit", request.model_dump_json())
+            request = LimitClose(
+                position_version=position_version,
+                limit_price=limit_price,
+                units=units,
+            )
+
+            return command(
+                deployment_id,
+                idempotency_key,
+                "close_limit",
+                request.model_dump_json(exclude_none=True),
+            )
+
+        if units is not None:
+            raise ValueError("Explicit units require a limit price")
         return command(deployment_id, idempotency_key, "close", position_version)
 
 

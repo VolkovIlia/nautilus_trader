@@ -590,12 +590,18 @@ def _paper_server(tmp_path: Path, instrument_id: InstrumentId) -> tuple[FastMCP,
     return server, deployment, path
 
 
-async def _request_limit_close(server: FastMCP, deployment: str, price: str) -> None:
+async def _request_limit_close(
+    server: FastMCP,
+    deployment: str,
+    price: str,
+    units: int | None,
+) -> None:
     async with create_connected_server_and_client_session(server) as client:
         report = await client.call_tool("reports.strategy", {})
         assert report.structuredContent is not None
         position = report.structuredContent["sample"]["position"]
         assert position["tick"] == "0.01"
+        assert position["lot"] == "10"
 
         args = {
             "deployment_id": deployment,
@@ -607,21 +613,87 @@ async def _request_limit_close(server: FastMCP, deployment: str, price: str) -> 
             result = await client.call_tool("positions.close", args | {"limit_price": invalid})
             assert result.isError
         request = args | {"limit_price": price}
+        for size in (0, 1, 11, 30):
+            invalid_request = request | {"units": size}
+            assert (await client.call_tool("positions.close", invalid_request)).isError
+        assert (await client.call_tool("positions.close", args | {"units": 10})).isError
+
+        if units is not None:
+            request["units"] = units
         result = await client.call_tool("positions.close", request)
         assert not result.isError, result
         assert result.structuredContent is not None
         assert result.structuredContent["action"] == "close_limit"
         retry = await client.call_tool("positions.close", request)
         assert retry.structuredContent == result.structuredContent
+        changed = request | {"units": 10 if units is None else 20}
+        assert (await client.call_tool("positions.close", changed)).isError
         assert (await client.call_tool("positions.close", args)).isError
         assert (await client.call_tool("positions.close", args | {"limit_price": "249"})).isError
 
 
+@pytest.mark.parametrize("signed", ["23", "-23"])
+def test_paper_exit_requires_tradable_balance(signed: str) -> None:
+    """
+    Refuse a full odd-lot limit and prevent a market request for dust alone.
+    """
+    from nautilus_mcp.paper_actor import Exposure
+
+    position = Exposure(version="a" * 32, signed_units=signed, lot="10", updated_ns="1")
+    assert position.allows_exit(None, market=True)
+    assert not position.allows_exit(10, market=True)
+    assert not position.allows_exit(None)
+    assert position.allows_exit(20)
+    assert not position.allows_exit(23)
+    assert not position.allows_exit(30)
+    dust = position.model_copy(update={"signed_units": "3"})
+    assert not dust.allows_exit(None, market=True)
+    assert not dust.allows_exit(None)
+    assert not dust.allows_exit(10)
+
+
+@pytest.mark.parametrize("revision", ["lot", "tick"])
+def test_paper_exit_version_tracks_listing(share_definition: dict, revision: str) -> None:
+    """
+    Reject a queued reduction if the board changes even when the size is still valid.
+    """
+    from nautilus_mcp.paper_actor import ClosePosition
+
+    class Actor(PaperActor):
+        @property
+        def cache(self):
+            return cache
+
+    cache = Mock()
+    cache.positions_open_count.return_value = 1
+    cache.positions_open.return_value = [Mock(signed_qty=Decimal(20), ts_last=1)]
+    actor = Actor()
+    actor.target = Mock()
+    _, (original,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    actor.instrument = original.id
+    cache.instrument.return_value = original
+    first = actor._exposure()
+    assert first is not None
+    request = ClosePosition(first.version, "250.00", 10)
+    update = {"lot": 5} if revision == "lot" else {"minPriceIncrement": {"nano": 5_000_000}}
+    _, (changed,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition | update]), 2)
+    cache.instrument.return_value = changed
+    second = actor._exposure()
+    assert second is not None
+    assert second.version != first.version
+    assert actor._close(request) == "changed"
+    actor.target.reduce_position_limit.assert_not_called()
+
+
+@pytest.mark.parametrize("family", ["common", "preferred", "fund"])
+@pytest.mark.parametrize("units", [None, 10])
 @pytest.mark.parametrize("price", ["250.00", "251.00"])
 def test_paper_limit_close_uses_native_position(
     share_definition: dict,
     tmp_path: Path,
+    family: str,
     price: str,
+    units: int | None,
 ) -> None:
     """
     A price above the bid must rest even when a market exit could fill.
@@ -629,7 +701,19 @@ def test_paper_limit_close_uses_native_position(
     from nautilus_mcp.paper import _observe
 
     base = 1_700_000_000_000_000_000
-    _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), base)
+
+    if family == "fund":
+        row = {k: v for k, v in share_definition.items() if k != "shareType"} | {
+            "ticker": "TESTFUND",
+            "focusType": "fixed_income",
+        }
+        provider = TBankInstrumentProvider.from_listings(json.dumps([["fund", row]]), base)
+        key = provider.id_by_uid(row["uid"])
+        instrument = provider.load_reference(key, json.dumps({"instrument": row}), base)
+    else:
+        if family == "preferred":
+            share_definition.update(ticker="SBERP", shareType="SHARE_TYPE_PREFERRED")
+        _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), base)
     actor = PaperActor()
     server, deployment, path = _paper_server(tmp_path, instrument.id)
 
@@ -643,12 +727,12 @@ def test_paper_limit_close_uses_native_position(
                     self.order_factory.market(
                         instrument.id,
                         OrderSide.BUY,
-                        Quantity.from_str("10"),
+                        Quantity.from_str("10" if units is None else "20"),
                     ),
                 )
             elif quote.ts_init == base + 1_000_000_000:
                 _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
-                asyncio.run(_request_limit_close(server, deployment, price))
+                asyncio.run(_request_limit_close(server, deployment, price, units))
                 _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
 
     owner = Passive()
@@ -661,7 +745,12 @@ def test_paper_limit_close_uses_native_position(
         assert sample is not None
         assert sample.outcome == "close_requested"
         resting = int(price == "251.00")
-        assert sample.positions_open == resting
+        if units is None:
+            assert sample.positions_open == resting
+        else:
+            assert sample.positions_open == 1
+            assert sample.position is not None
+            assert Decimal(sample.position.signed_units) == (20 if resting else 10)
         assert sample.orders_open == resting
         assert sample.orders_closed == 2 - resting
         orders = owner.cache.orders(strategy_id=owner.strategy_id)

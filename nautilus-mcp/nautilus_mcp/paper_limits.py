@@ -17,7 +17,27 @@ Shared fee and freshness constraints for virtual execution.
 """
 
 from decimal import Decimal
+from typing import Annotated
+
+from pydantic import Field
 
 
 PAPER_FEE = Decimal("0.0005")
 MAX_AGE_NS = 5_000_000_000
+
+
+ExitUnits = Annotated[int, Field(strict=True, ge=1, le=100_000_000)]
+
+
+def matches_exit_lot(units: int | None, lot: str | None, available: Decimal) -> bool:
+    """
+    Require a known lot for an explicit reduction and never round the request.
+    """
+    if units is None:
+        return True
+
+    if lot is None:
+        return False
+
+    step = Decimal(lot)
+    return 0 < units <= available and step > 0 and units % step == 0

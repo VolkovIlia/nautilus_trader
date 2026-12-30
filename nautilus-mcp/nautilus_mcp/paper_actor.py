@@ -45,7 +45,9 @@ from nautilus_mcp.paper_bonds import BondExit
 from nautilus_mcp.paper_bonds import Dated
 from nautilus_mcp.paper_bonds import bond_cycle
 from nautilus_mcp.paper_limits import MAX_AGE_NS
+from nautilus_mcp.paper_limits import matches_exit_lot
 from nautilus_trader.common import DataActor
+from nautilus_trader.model import Equity
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
@@ -68,6 +70,7 @@ class ClosePosition:
 
     version: str
     limit_price: str | None = None
+    units: int | None = None
 
 
 MAX_CANCEL = 32
@@ -140,8 +143,22 @@ class Exposure(BaseModel):
     version: str
     protection: ExitTerms | None = None
     tick: str | None = None
+    lot: str | None = None
     signed_units: str
     updated_ns: str
+
+    def allows_exit(self, units: int | None, *, market: bool = False) -> bool:
+        """
+        Validate a reduction against the observed absolute position.
+        """
+        available = Decimal(self.signed_units).copy_abs()
+        if market:
+            return units is None and (self.lot is None or 0 < Decimal(self.lot) <= available)
+
+        if units is None and self.lot is not None:
+            step = Decimal(self.lot)
+            return available > 0 and step > 0 and available % step == 0
+        return matches_exit_lot(units, self.lot, available)
 
 
 class RestingOrder(BaseModel):
@@ -272,7 +289,20 @@ class PaperActor(DataActor):
             self._identity = None
             return None
 
+        instrument = self.cache.instrument(self.instrument)
+        tick = str(instrument.price_increment) if instrument is not None else None
+        lot = None
+
+        if (
+            isinstance(instrument, Equity)
+            and str(instrument.id.venue) == "MOEX"
+            and instrument.lot_size is not None
+        ):
+            lot = str(instrument.lot_size)
+
         identity = (
+            tick,
+            lot,
             position.id,
             position.account_id,
             position.opening_order_id,
@@ -290,11 +320,10 @@ class PaperActor(DataActor):
         if isinstance(self.target, DirectedCash) and not self._restricted():
             protection = exit_terms(self.target, position)
 
-        instrument = self.cache.instrument(self.instrument)
-
         return Exposure(
             protection=protection,
-            tick=str(instrument.price_increment) if instrument is not None else None,
+            tick=tick,
+            lot=lot,
             version=self._version,
             signed_units=format(position.signed_qty, "f"),
             updated_ns=str(position.ts_last),
@@ -549,13 +578,15 @@ class PaperActor(DataActor):
 
             return self.target.enter(action) if sample.entry is not None else "changed"
 
-        if isinstance(action, (Protection, ClosePosition)) and sample.position is None:
-            return "changed"
-
         if isinstance(action, Protection):
-            return self._protect(action)
+            return self._protect(action) if sample.position is not None else "changed"
 
         if isinstance(action, ClosePosition):
+            if sample.position is None or not sample.position.allows_exit(
+                action.units,
+                market=action.limit_price is None,
+            ):
+                return "changed"
             return self._close(action)
 
         can_stop = action in {"pause", "stop_strategy"} and not sample.positions_open
@@ -656,10 +687,20 @@ class PaperActor(DataActor):
                 or value % instrument.price_increment.as_decimal()
             ):
                 return "changed"
-            self.target.close_position_limit(
-                position.account_id,
-                position.id,
-                price,
-                TimeInForce.DAY,
-            )
+
+            if action.units is None:
+                self.target.close_position_limit(
+                    position.account_id,
+                    position.id,
+                    price,
+                    TimeInForce.DAY,
+                )
+            else:
+                self.target.reduce_position_limit(
+                    position.account_id,
+                    position.id,
+                    Quantity.from_str(str(action.units)),
+                    price,
+                    TimeInForce.DAY,
+                )
         return "close_requested"

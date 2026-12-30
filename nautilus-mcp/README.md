@@ -711,12 +711,16 @@ subscriptions. The worker rejects automatic exit on stop (`manage_stop`).
 For one open position on the prepared instrument, check
 `sample.position.signed_units` and pass `sample.position.version` as
 `position_version` to `positions.close`. The version changes with the
-position and after dispatch. The actor requires active risk, no unfinished
+position, price tick or lot and after dispatch. The actor requires active risk, no unfinished
 orders and a valid quote at most five seconds old. Supply an optional
 `limit_price` as a positive decimal string aligned to `sample.position.tick`
 to request a DAY reduce-only limit through `Strategy.close_position_limit`.
-A limit can remain open. Omitting the price requests a DAY reduce-only
-market order. The idempotency key binds the price and position version.
+For MOEX shares and funds with a reported `sample.position.lot`, pass
+`units` with the price to call `Strategy.reduce_position_limit`. Use a positive
+integer number of securities in whole lots up to the open quantity.
+A limit can remain open. Omitting both fields requests a DAY reduce-only
+market order for the tradable quantity. Any sub-lot balance stays open.
+The idempotency key binds the price, quantity and position version.
 Check the observed outcome and subsequent inventory. The strategy can
 enter again. A halt blocks even a new closing order.
 

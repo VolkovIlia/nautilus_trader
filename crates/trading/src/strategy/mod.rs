@@ -584,7 +584,8 @@ pub trait Strategy: DataActor {
 
     /// Submits an exact reduce-only limit quantity on the owned position's original route.
     ///
-    /// The quantity cannot exceed the remaining position or available bond title.
+    /// The exact quantity must respect any mandatory order lot and cannot exceed
+    /// the remaining position or available bond title.
     /// Check order events for acceptance and fills before submitting another reduction.
     ///
     /// # Errors
@@ -616,7 +617,8 @@ pub trait Strategy: DataActor {
 
     /// Closes a position by submitting a market order for the opposite side.
     ///
-    /// Quantities round down to a multiple of the instrument's size increment.
+    /// Quantities round down to a whole mandatory order lot when the venue requires one,
+    /// otherwise to a multiple of the instrument's size increment.
     /// Any remaining dust stays in the position; no order is submitted for dust alone.
     ///
     /// # Errors
@@ -655,7 +657,8 @@ pub trait Strategy: DataActor {
 
     /// Closes all open positions for the given instrument.
     ///
-    /// Quantities round down to a multiple of the instrument's size increment.
+    /// Quantities round down to a whole mandatory order lot when the venue requires one,
+    /// otherwise to a multiple of the instrument's size increment.
     /// Positions with only dust remain open without an order.
     ///
     /// # Errors
@@ -2559,6 +2562,10 @@ fn limit_close_target(
         "position quantity is off the size grid"
     );
 
+    if let Some(reason) = instrument.order_lot_rejection(quantity, false) {
+        anyhow::bail!("{reason}");
+    }
+
     if let InstrumentAny::Bond(bond) = instrument {
         bond.validate_observation_size(quantity)?;
         anyhow::ensure!(
@@ -3785,13 +3792,17 @@ fn closing_qty(
         anyhow::anyhow!("Cannot close position: instrument {instrument_id} is not cached")
     })?;
 
-    let Some(rounded) = quantity.checked_floor_to_increment(instrument.size_increment()) else {
+    let increment = match instrument.required_order_lot() {
+        Some(lot) => instrument.try_normalize_qty(lot)?,
+        None => instrument.size_increment(),
+    };
+    let Some(rounded) = quantity.checked_floor_to_increment(increment) else {
         anyhow::bail!("close quantity cannot be aligned to the size increment");
     };
 
     if rounded.is_zero() {
         log::warn!(
-            "Cannot close {instrument_id} position: quantity {quantity} is below the size increment"
+            "Cannot close {instrument_id} position: quantity {quantity} is below the order increment {increment}"
         );
         return Ok(None);
     }
@@ -3952,7 +3963,10 @@ mod tests {
             AccountId, ActorId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
             TradeId, TraderId, VenueOrderId,
         },
-        instruments::{InstrumentAny, stubs::currency_pair_btcusdt},
+        instruments::{
+            InstrumentAny,
+            stubs::{currency_pair_btcusdt, equity_aapl},
+        },
         orderbook::own::OwnOrderBook,
         orders::{LimitOrder, MarketOrder, OrderTestBuilder, stubs::TestOrderEventStubs},
         stubs::TestDefault,
@@ -5963,6 +5977,40 @@ mod tests {
     }
 
     #[rstest]
+    #[case::whole_lots("SBER-TQBR.MOEX", 20, Some(20))]
+    #[case::remainder("SBER-TQBR.MOEX", 23, Some(20))]
+    #[case::below_lot("SBER-TQBR.MOEX", 3, None)]
+    #[case::descriptive_lot("AAPL.XNAS", 23, Some(23))]
+    fn test_close_position_market_uses_mandatory_order_lot(
+        #[case] symbol: &str,
+        #[case] units: u32,
+        #[case] expected: Option<u32>,
+        #[values("single", "all", "retry")] operation: &str,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        let mut equity = equity_aapl();
+        equity.id = InstrumentId::from(symbol);
+        equity.lot_size = Some(Quantity::from(10));
+        let instrument = InstrumentAny::Equity(equity);
+        let fill = OrderFilledSpec::builder()
+            .strategy_id(strategy.core.strategy_id().unwrap())
+            .instrument_id(instrument.id())
+            .position_id(PositionId::from("P-LOT"))
+            .last_qty(Quantity::from(units))
+            .last_px(Price::from("250.00"))
+            .build();
+        let position = Position::new(&instrument, fill);
+        assert_market_close(
+            &mut strategy,
+            &instrument,
+            &position,
+            operation,
+            expected.map(Quantity::from),
+        );
+    }
+
+    #[rstest]
     #[case::single("single", "1.234570", "0.00000211 BTC", "0.000001", Some("1.234567"))]
     #[case::all("all", "1.234570", "0.00000211 BTC", "0.000001", Some("1.234567"))]
     #[case::single_dust("single", "0.000001", "0.00000011 BTC", "0.000001", None)]
@@ -5998,6 +6046,22 @@ mod tests {
             .commission(Money::from_str_exact(fee).unwrap())
             .build();
         let position = Position::new(&instrument, fill);
+        assert_market_close(
+            &mut strategy,
+            &instrument,
+            &position,
+            operation,
+            expected_qty.map(Quantity::from),
+        );
+    }
+
+    fn assert_market_close(
+        strategy: &mut TestStrategy,
+        instrument: &InstrumentAny,
+        position: &Position,
+        operation: &str,
+        expected_qty: Option<Quantity>,
+    ) {
         let cache = strategy.core.cache_rc();
         cache
             .borrow_mut()
@@ -6005,7 +6069,7 @@ mod tests {
             .unwrap();
         cache
             .borrow_mut()
-            .add_position(&position, OmsType::Hedging)
+            .add_position(position, OmsType::Hedging)
             .unwrap();
         let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
             get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
@@ -6013,6 +6077,35 @@ mod tests {
             MessagingSwitchboard::risk_engine_queue_execute(),
             handler,
         );
+
+        if let Some(lot) = instrument.required_order_lot() {
+            let price = Price::from("250.00");
+            let err = strategy
+                .reduce_position_limit(
+                    position.account_id,
+                    position.id,
+                    Quantity::from(1),
+                    price,
+                    TimeInForce::Day,
+                    None,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("lot"), "{err}");
+
+            if !position.quantity.raw().is_multiple_of(lot.raw()) {
+                let err = strategy
+                    .close_position_limit(
+                        position.account_id,
+                        position.id,
+                        price,
+                        TimeInForce::Day,
+                        None,
+                    )
+                    .unwrap_err();
+                assert!(err.to_string().contains("lot"), "{err}");
+            }
+            assert!(messages.get_messages().is_empty());
+        }
 
         match operation {
             "all" => strategy
@@ -6030,7 +6123,7 @@ mod tests {
                 strategy.check_market_exit(event);
             }
             _ => strategy
-                .close_position(&position, None, None, None, None, None, None)
+                .close_position(position, None, None, None, None, None, None)
                 .unwrap(),
         }
 
@@ -6049,7 +6142,7 @@ mod tests {
 
             let cache = cache.borrow();
             let order = cache.order(&command.client_order_id).unwrap();
-            assert_eq!(order.quantity(), Quantity::from(expected));
+            assert_eq!(order.quantity(), expected);
             assert_eq!(order.order_side(), OrderSide::Sell);
             assert!(order.is_reduce_only());
             assert_eq!(command.position_id, Some(position.id));

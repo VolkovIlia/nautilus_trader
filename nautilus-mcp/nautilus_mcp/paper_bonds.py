@@ -26,6 +26,8 @@ from pydantic import Field
 from nautilus_mcp.entries import RUB
 from nautilus_mcp.entries import LimitPrice
 from nautilus_mcp.paper_limits import MAX_AGE_NS
+from nautilus_mcp.paper_limits import ExitUnits
+from nautilus_mcp.paper_limits import matches_exit_lot
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import Bond
 from nautilus_trader.model import InstrumentId
@@ -37,7 +39,6 @@ from nautilus_trader.trading import Strategy
 
 
 Expiry = Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]{0,18}$")]
-BondUnits = Annotated[int, Field(strict=True, ge=1, le=100_000_000)]
 Dated = tuple[AccountId, InstrumentId, PositionId, Decimal]
 
 
@@ -64,7 +65,7 @@ class BondClose(BaseModel, frozen=True, extra="forbid", strict=True):
     position_version: str = Field(pattern=r"^[a-f0-9]{32}$")
     limit_price: LimitPrice
     expire_time_ns: Expiry
-    units: BondUnits | None = None
+    units: ExitUnits | None = None
 
     def matches(self, opportunity: BondExit | None, now: int) -> bool:
         """
@@ -75,15 +76,7 @@ class BondClose(BaseModel, frozen=True, extra="forbid", strict=True):
             opportunity is not None
             and self.position_version == opportunity.version
             and now < int(self.expire_time_ns) <= int(opportunity.latest_expiry_ns)
-            and (
-                self.units is None
-                or (
-                    opportunity.lot is not None
-                    and Decimal(opportunity.lot) > 0
-                    and self.units <= Decimal(opportunity.units)
-                    and self.units % Decimal(opportunity.lot) == 0
-                )
-            )
+            and matches_exit_lot(self.units, opportunity.lot, Decimal(opportunity.units))
             and amount > 0
             and amount % Decimal(opportunity.clean_percent_tick) == 0
         )
