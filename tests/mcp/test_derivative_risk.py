@@ -34,9 +34,18 @@ from pydantic import SecretStr
 
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.core import UUID4
+from nautilus_trader.model import AccountBalance
+from nautilus_trader.model import AccountId
+from nautilus_trader.model import AccountState
+from nautilus_trader.model import AccountType
+from nautilus_trader.model import Currency
 from nautilus_trader.model import Money
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import PositionSide
+from nautilus_trader.model import PositionStatusReport
 from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
 
 
 FUTURE = {"uid": "future", "side": "SELL", "lots": 2, "price": "102.01"}
@@ -328,3 +337,131 @@ async def test_clock_window(feed: Feed, monkeypatch: pytest.MonkeyPatch, elapsed
     factory.return_value.futures_order_margin.assert_awaited_once()
     assert result.isError
     assert not source.lock.locked()
+
+
+def _derivative_state(
+    provider: TBankInstrumentProvider,
+    *,
+    at: int = NOW,
+    account: str = "TBANK_SANDBOX-private",
+    held: bool = True,
+) -> tuple[AccountState, list[PositionStatusReport]]:
+    identity = AccountId(account)
+
+    balance = AccountBalance(
+        Money.from_str_exact("110.000000001 RUB"),
+        Money.from_str_exact("10.000000001 RUB"),
+        Money.from_str_exact("100 RUB"),
+    )
+
+    state = AccountState(
+        identity,
+        AccountType.MARGIN,
+        [balance],
+        [],
+        True,
+        UUID4(),
+        at,
+        at,
+        Currency.from_str("RUB"),
+    )
+
+    reports = [
+        PositionStatusReport(
+            identity,
+            provider.id_by_uid(uid),
+            side,
+            Quantity.from_int(units),
+            at,
+            at,
+        )
+        for uid, side, units in [
+            ("future", PositionSide.SHORT if held else PositionSide.FLAT, 2 if held else 0),
+            ("option", PositionSide.LONG, 1),
+            ("share", PositionSide.FLAT, 0),
+        ]
+    ]
+    return state, reports
+
+
+@pytest.mark.asyncio
+async def test_collateral_native_wallet(feed: Feed) -> None:
+    """
+    Preserve a signed short future and nonzero guarantee to the nanounit.
+    """
+    server, source, factory = feed
+    provider, _ = derivative_risk._inventory(source)
+    state, reports = _derivative_state(provider)
+    read = AsyncMock(return_value=(state, reports))
+    factory.return_value.derivative_account_state = read
+    name = "reconciliation.collateral"
+    args = {"account": "paper"}
+    async with create_connected_server_and_client_session(server) as client:
+        first = await client.call_tool(name, args)
+        result = first.structuredContent
+        assert result is not None
+        assert "private" not in str(first)
+        assert result["differences"] is None
+        assert result["signed_units"] == {
+            str(r.instrument_id): str(r.signed_decimal_qty) for r in reports
+        }
+        assert result["signed_units"][str(provider.id_by_uid("future"))] == "-2"
+        wallet = result["wallet"]
+        assert wallet["locked_rub"] == "10.000000001"
+        assert result["portfolio_received_ns"] == result["reconciled_ns"] == str(NOW)
+
+        for baseline, changed in [
+            (wallet, []),
+            (
+                wallet | {"locked_rub": "10", "free_rub": "100.000000001"},
+                ["locked_rub", "free_rub"],
+            ),
+            (wallet | {"total_rub": "111.000000001", "free_rub": "101"}, ["total_rub", "free_rub"]),
+        ]:
+            response = await client.call_tool(name, args | {"expected": baseline})
+            assert response.structuredContent is not None
+            assert response.structuredContent["differences"] == changed
+        assert read.await_count == 4
+
+        for override in [
+            {"account": "hidden"},
+            {"free_rub": "99"},
+            {"locked_rub": "10.0000000001"},
+            {"total_rub": 110.0},
+        ]:
+            assert (await client.call_tool(name, args | {"expected": wallet | override})).isError
+        assert (await client.call_tool(name, {"account": "hidden"})).isError
+        async with source.lock:
+            assert (await client.call_tool(name, args)).isError
+        assert read.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_collateral_rejects_mismatched_evidence(feed: Feed) -> None:
+    """
+    Reject stale times, missing reports, other accounts and unattributed guarantees.
+    """
+    server, source, factory = feed
+    provider, _ = derivative_risk._inventory(source)
+    state, reports = _derivative_state(provider)
+    other, foreign = _derivative_state(provider, account="TBANK_PRODUCTION-private")
+    read = AsyncMock()
+    factory.return_value.derivative_account_state = read
+    async with create_connected_server_and_client_session(server) as client:
+        for response in [
+            (other, foreign),
+            (state, foreign),
+            (state, reports[1:]),
+            (state, reports + reports),
+            _derivative_state(provider, at=NOW - 1),
+            _derivative_state(provider, at=NOW + 1),
+            _derivative_state(provider, held=False),
+        ]:
+            read.return_value = response
+            assert (
+                await client.call_tool("reconciliation.collateral", {"account": "paper"})
+            ).isError
+        read.side_effect = RuntimeError("private collateral conflict")
+        result = await client.call_tool("reconciliation.collateral", {"account": "paper"})
+        assert result.isError
+        assert "private" not in str(result.content)

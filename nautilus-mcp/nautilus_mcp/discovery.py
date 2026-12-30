@@ -154,6 +154,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "orders.preview": "Check one sandbox limit order. Estimates do not verify funding.",
         "risk.margin": "Estimate futures margin or option premium for one sandbox order.",
         "risk.limits": "Check joint sandbox coverage. No funds are reserved.",
+        "reconciliation.collateral": "Compare the RUB guarantee with a prior wallet.",
         "portfolio.value": "Report the broker valuation and currency. Preserve missing values.",
         "node.diagnostics": "Check the last reconciliation and any truncation.",
         "monitoring.alerts": "Check outstanding warnings.",

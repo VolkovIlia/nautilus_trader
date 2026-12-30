@@ -21,13 +21,16 @@ from collections.abc import AsyncGenerator
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from decimal import localcontext
 from typing import TYPE_CHECKING
 from typing import Annotated
 from typing import Literal
+from typing import Self
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import model_validator
 
 from nautilus_mcp.monitoring import Alias
 from nautilus_mcp.previews import MAX_AGE_NS
@@ -38,8 +41,10 @@ from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import TBankDerivativeOrderPreview
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.model import AccountState
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import PositionStatusReport
 from nautilus_trader.model import Price
 
 
@@ -71,6 +76,128 @@ class Observation(BaseModel):
     received_ns: str
     submitted: Literal[False] = False
     reserved: Literal[False] = False
+
+
+Rub = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,17})([.][0-9]{1,9})?$")]
+
+
+class Settlement(BaseModel, strict=True, extra="forbid"):
+    """
+    Match the account and compare the RUB wallet and futures guarantee.
+    """
+
+    account: Alias
+    total_rub: Rub
+    locked_rub: Rub
+    free_rub: Rub
+
+    @model_validator(mode="after")
+    def verify_total(self) -> Self:
+        """
+        Check exact RUB conservation independently of the caller's decimal precision.
+        """
+        with localcontext() as context:
+            context.prec = 28
+
+            if Decimal(self.total_rub) != Decimal(self.locked_rub) + Decimal(self.free_rub):
+                raise ValueError("Invalid collateral wallet")
+        return self
+
+
+class Collateral(Observation):
+    """
+    Report the reconciled native wallet and optional baseline differences.
+    """
+
+    portfolio_received_ns: str
+    reconciled_ns: str
+    wallet: Settlement
+    signed_units: dict[str, str]
+    differences: list[Literal["total_rub", "locked_rub", "free_rub"]] | None
+
+
+def _positions(
+    inventory: Inventory,
+    state: AccountState,
+    reports: list[PositionStatusReport],
+) -> dict[str, str]:
+    provider, families = inventory
+    expected = {provider.id_by_uid(uid): family for uid, family in families.items()}
+    units = {}
+    held = False
+
+    for report in reports:
+        if (
+            report.account_id != state.account_id
+            or report.ts_last != state.ts_event
+            or report.ts_init != state.ts_event
+        ):
+            raise ValueError("Position report does not match the portfolio")
+        family = expected.pop(report.instrument_id)
+        quantity = report.signed_decimal_qty
+        units[str(report.instrument_id)] = format(quantity, "f")
+        if family == "future" and quantity:
+            held = True
+
+    if expected or not units or held != (state.balances[0].locked.as_decimal() > 0):
+        raise ValueError("Unverified futures guarantee")
+    return units
+
+
+def _settlement(account: str, state: AccountState) -> Settlement:
+    (balance,) = state.balances
+
+    return Settlement(
+        account=account,
+        total_rub=_rub(balance.total),
+        locked_rub=_rub(balance.locked),
+        free_rub=_rub(balance.free),
+    )
+
+
+async def _collateral(
+    account: str,
+    expected: Settlement | None,
+    inventory: Inventory,
+    broker: str,
+    source: "Source",
+) -> Collateral:
+    if expected and expected.account != account:
+        raise ValueError("Invalid expected collateral")
+    client = TBankHistoryClient("sandbox", source.token.get_secret_value(), 12)
+    started = time.time_ns()
+    state, reports = await client.derivative_account_state(
+        broker,
+        inventory[0],
+        max_age_ns=MAX_AGE_NS,
+    )
+    received = _received(started)
+
+    if (
+        str(state.account_id) != f"TBANK_SANDBOX-{broker}"
+        or not state.is_reported
+        or str(state.base_currency) != "RUB"
+        or not started <= state.ts_event <= state.ts_init <= received
+    ):
+        raise ValueError("Invalid derivative account state")
+    wallet = _settlement(account, state)
+
+    return Collateral(
+        account=account,
+        started_ns=str(started),
+        received_ns=str(received),
+        portfolio_received_ns=str(state.ts_event),
+        reconciled_ns=str(state.ts_init),
+        wallet=wallet,
+        signed_units=_positions(inventory, state, reports),
+        differences=None
+        if expected is None
+        else [
+            key
+            for key in ("total_rub", "locked_rub", "free_rub")
+            if Decimal(getattr(expected, key)) != Decimal(getattr(wallet, key))
+        ],
+    )
 
 
 class FuturesMargin(BaseModel):
@@ -249,7 +376,21 @@ def register_derivative_risk(
                     inventories[account] = _inventory(source)
                 yield inventories[account], source.account.broker_account.get_secret_value(), source
             except (KeyError, OSError, TypeError, RuntimeError, ValueError, ArithmeticError):
-                raise ValueError("Sandbox derivative preview unavailable or inconsistent") from None
+                raise ValueError(
+                    "Sandbox derivative observation unavailable or inconsistent",
+                ) from None
+
+    @server.tool(name="reconciliation.collateral", annotations=READ)
+    async def collateral(account: Alias, expected: Settlement | None = None) -> Collateral:
+        """
+        Reconcile a quiet sandbox RUB wallet, futures guarantee and signed native units.
+
+        Pass a prior wallet as expected to identify changed fields. A null differences
+        result means no baseline was supplied. Variation margin is not added to cash.
+
+        """
+        async with session(account) as (inventory, broker, source):
+            return await _collateral(account, expected, inventory, broker, source)
 
     @server.tool(name="risk.margin", annotations=READ)
     async def margin(account: Alias, order: LimitOrder) -> Estimate:

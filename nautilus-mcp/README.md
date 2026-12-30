@@ -415,6 +415,22 @@ Read the per-contract trading flags separately. Cash coverage excludes
 sale proceeds and released collateral. Neither tool reserves funds,
 submits orders or grants trading permission.
 
+Use `reconciliation.collateral` with an authorized sandbox `account` alias
+and a complete provider inventory including at least one future or option.
+The native client checks two rounds of positions, portfolio and withdrawal
+limits with no working orders or stops. It requires a single settlement
+wallet in RUB. The result includes signed native units for all configured
+instruments, including flat positions, and the portfolio receipt and
+reconciliation times in UTC nanoseconds. The futures guarantee is part of
+total cash. Variation margin is excluded from the cash calculation.
+
+Pass the previous `wallet` as `expected` to compare total, locked and free
+RUB amounts. Decimal strings support up to nine fractional digits.
+A null `differences` means no comparison was requested. An empty list means
+the amounts match. A nonempty list names changed fields. A failed broker
+reconciliation returns an error without a wallet. This operation grants
+no trading authority.
+
 ## Paired research
 
 Call `research.hypothesis` with a candidate and a baseline using the trial
