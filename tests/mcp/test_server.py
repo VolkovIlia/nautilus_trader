@@ -1207,3 +1207,107 @@ async def test_sandbox_monitor(capture: Path, account_config: Path) -> None:
         error = await client.call_tool("monitoring.metrics", query)
         assert error.isError
         assert "private" not in str(error.content)
+
+
+@pytest.fixture
+def journal_config(account_config: Path) -> Path:
+    """
+    Opt in only the local sandbox alias to native journal reconciliation.
+    """
+    text = account_config.read_text(encoding="utf-8").replace(
+        "local=true",
+        'local=true\ncash_journal="private.journal"',
+    )
+    account_config.write_text(text, encoding="utf-8")
+    return account_config
+
+
+@pytest.mark.asyncio
+async def test_sandbox_journal_cash_requires_independent_agreement(
+    journal_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Refuse a clean result on conflicting history even with identical wallet snapshots.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp import accounts
+
+    wallet = SimpleNamespace(
+        windows_ns=((1, 2), (3, 4)),
+        money_nanos=[("RUB", 2**80)],
+        blocked_nanos=[],
+    )
+
+    read = AsyncMock(return_value=wallet)
+    monkeypatch.setattr(accounts, "TBankSandboxAccount", SimpleNamespace(read=read))
+    monkeypatch.setattr(accounts, "preview_inventory", lambda _: (object(), {"uid": "fund"}))
+
+    result = SimpleNamespace(
+        wallet_rub_nanos=2**80,
+        operations_rub_nanos=2**80,
+        orders_rub_nanos=2**80,
+        journal_has_conflict=False,
+        amounts_match=True,
+        commissions=[],
+    )
+
+    audit = AsyncMock(return_value=result)
+    factory = AsyncMock(return_value=SimpleNamespace(audit_cash_balance=audit))
+    monkeypatch.setattr(
+        accounts,
+        "TBankSandboxExecutionClientConfig",
+        SimpleNamespace(from_provider=factory),
+    )
+    server = FastMCP("sandbox")
+    accounts.register_accounts(server, journal_config)
+    async with create_connected_server_and_client_session(server) as client:
+        reply = await client.call_tool("accounts.balance", {"account": "paper"})
+        expected = reply.structuredContent
+        assert expected is not None
+
+        async def compare() -> dict[str, Any]:
+            check = await client.call_tool("reconciliation.cash", {"expected": expected})
+            assert not check.isError
+            assert check.structuredContent is not None
+            assert "private" not in str(check)
+            return check.structuredContent
+
+        denied = await client.call_tool(
+            "reconciliation.cash",
+            {"expected": expected | {"account": "remote"}},
+        )
+        assert denied.isError
+        factory.assert_not_awaited()
+        clean = await compare()
+        assert clean["matched"]
+        assert clean["journal"]["wallet_rub_nanos"] == str(2**80)
+        assert factory.await_args is not None
+        assert factory.await_args.args[2] == Path("private.journal")
+        result.journal_has_conflict = True
+        assert not (await compare())["matched"]
+        result.journal_has_conflict = False
+        result.wallet_rub_nanos += 1
+        assert not (await compare())["matched"]
+        result.wallet_rub_nanos -= 1
+        result.amounts_match = False
+        result.commissions = [
+            SimpleNamespace(
+                order_fee_rub_nanos=fee,
+                posted_fee_rub_nanos=posted,
+                instrument_id="ABC.MOEX",
+            )
+            for fee, posted in [(100, 101), (101, 100)]
+        ]
+        disputed = await compare()
+        assert not disputed["matched"]
+        assert disputed["differences"] == []
+        assert disputed["journal"]["disputed_by_instrument"] == {"ABC.MOEX": 2}
+        audit.side_effect = RuntimeError("private token and journal")
+        failed = await client.call_tool("reconciliation.cash", {"expected": expected})
+        assert failed.isError
+        assert "private" not in str(failed)

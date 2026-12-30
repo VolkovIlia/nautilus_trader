@@ -18,6 +18,7 @@ Read only operator-configured sandbox accounts with caller-specific aliases.
 
 import asyncio
 import re
+import time
 import tomllib
 from collections.abc import Callable
 from decimal import Decimal
@@ -39,10 +40,12 @@ from nautilus_mcp.monitoring import register_monitoring
 from nautilus_mcp.portfolio import CurrencyRow
 from nautilus_mcp.portfolio import Observation
 from nautilus_mcp.portfolio import register_portfolio
+from nautilus_mcp.previews import _inventory as preview_inventory
 from nautilus_mcp.previews import register_previews
 from nautilus_mcp.scenarios import register_scenarios
 from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import TBankSandboxAccount
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
 
 
@@ -66,6 +69,7 @@ class AccountFiles(BaseModel, extra="forbid"):
     readers: set[str]
     local: bool = False
     soak_log: Path | None = None
+    cash_journal: Path | None = None
 
 
 class Accounts(BaseModel, extra="forbid"):
@@ -134,6 +138,31 @@ class Comparison(Observation):
     baseline: Literal["caller_supplied"] = "caller_supplied"
     matched: bool
     differences: list[Difference]
+
+
+class JournalCash(BaseModel):
+    """
+    Expose exact aggregate amounts and count every disputed fee independently.
+    """
+
+    started_ns: str
+    finished_ns: str
+    wallet_rub_nanos: str
+    operations_rub_nanos: str
+    orders_rub_nanos: str
+    amounts_match: bool
+    journal_has_conflict: bool
+    wallet_matches_snapshot: bool
+    commissions_checked: int
+    disputed_by_instrument: dict[str, int]
+
+
+class CashComparison(Comparison):
+    """
+    Include the separate native audit only when configured by the operator.
+    """
+
+    journal: JournalCash | None = None
 
 
 type Rows = dict[tuple[str, str | None], Decimal]
@@ -261,6 +290,73 @@ class Source:
                 raise ValueError("Sandbox inventory unavailable or inconsistent") from None
 
 
+async def _journal_cash(source: Source, path: Path, snapshot: Wallet) -> JournalCash:
+    started = time.time_ns()
+    provider, families = preview_inventory(source)
+    if not families or set(families.values()) - {"share", "fund"}:
+        raise ValueError("Unsupported journal inventory")
+    config = await TBankSandboxExecutionClientConfig.from_provider(
+        source.account.broker_account.get_secret_value(),
+        source.token.get_secret_value(),
+        path,
+        provider,
+        timeout_secs=12,
+        max_age_ns=45_000_000_000,
+    )
+    audit = await config.audit_cash_balance()
+    finished = time.time_ns()
+    if finished < started:
+        raise ValueError("Invalid audit window")
+    disputed: dict[str, int] = {}
+    commissions = audit.commissions
+    for row in commissions:
+        if row.order_fee_rub_nanos != row.posted_fee_rub_nanos:
+            instrument = str(row.instrument_id)
+            disputed[instrument] = disputed.get(instrument, 0) + 1
+    wallet = _wallet(snapshot)["money_nanos"].get(("RUB", None))
+
+    return JournalCash(
+        started_ns=str(started),
+        finished_ns=str(finished),
+        wallet_rub_nanos=str(audit.wallet_rub_nanos),
+        operations_rub_nanos=str(audit.operations_rub_nanos),
+        orders_rub_nanos=str(audit.orders_rub_nanos),
+        amounts_match=audit.amounts_match,
+        journal_has_conflict=audit.journal_has_conflict,
+        wallet_matches_snapshot=wallet == audit.wallet_rub_nanos,
+        commissions_checked=len(commissions),
+        disputed_by_instrument=disputed,
+    )
+
+
+async def _cash_comparison(
+    source: Source,
+    result: Comparison,
+    current: Wallet,
+) -> CashComparison:
+    comparison = CashComparison(**result.model_dump())
+    if (path := source.account.cash_journal) is None:
+        return comparison
+
+    if source.lock.locked():
+        raise ValueError("Account observation in progress")
+    async with source.lock:
+        try:
+            async with asyncio.timeout(60):
+                audit = await _journal_cash(source, path, current)
+        except (OSError, ValueError, RuntimeError, OverflowError, TypeError, KeyError):
+            raise ValueError("Sandbox journal audit unavailable") from None
+    comparison.journal = audit
+    comparison.matched = (
+        result.matched
+        and audit.wallet_matches_snapshot
+        and audit.amounts_match
+        and not audit.journal_has_conflict
+        and not audit.disputed_by_instrument
+    )
+    return comparison
+
+
 def _authorized(source: Source, *, remote: bool) -> bool:
     if not remote:
         return source.account.local
@@ -346,17 +442,19 @@ def register_accounts(
         )
 
     @server.tool(name="reconciliation.cash", annotations=READ)
-    async def cash(expected: Wallet) -> Comparison:
+    async def cash(expected: Wallet) -> CashComparison:
         """
         Compare a previous accounts.balance response to fresh sandbox money and blocks.
 
-        Caller data is untrusted. A match does not establish cash flow history or
-        trading limits.
+        With a configured cash journal, also require a stopped sandbox node and matching
+        wallet, operations, order fees and conflict-free journal. A match does not
+        authorize trading.
 
         """
         baseline = _wallet(expected)
         current = await balance(expected.account)
-        return _compare(baseline, _wallet(current), current)
+        result = _compare(baseline, _wallet(current), current)
+        return await _cash_comparison(sources[expected.account], result, current)
 
     @server.tool(name="reconciliation.positions", annotations=READ)
     async def reconcile_positions(expected: Inventory) -> Comparison:

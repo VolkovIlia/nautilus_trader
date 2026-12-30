@@ -295,9 +295,18 @@ Pass the complete structured result of `accounts.balance` or `positions.list`
 as `expected` to `reconciliation.cash` or `reconciliation.positions`, respectively.
 Each tool checks access to the supplied alias again and fetches fresh sandbox
 data. Differences distinguish missing rows from zero and keep blocked amounts
-separate. The client supplies the baseline. A match only confirms equal amounts
-across the compared snapshots. It proves neither continuity nor agreement with
-the execution journal.
+separate. The client supplies the baseline. By default a match confirms equal
+amounts across the compared snapshots.
+
+For stopped sandbox share and fund accounts the operator can set
+`cash_journal = "/private/orders.journal"` in the account table. Use the same
+verified listings and terms as the execution client. With this setting
+`reconciliation.cash` also calls the native read-only cash audit. The separate
+`journal` result includes its own time window, exact wallet, operations and
+order projections in RUB nanounits, and disputed commission counts by instrument.
+A conflict, any disputed fee or a changed wallet makes `matched` false even
+when `differences` is empty. An unavailable audit fails the request. The tool
+cannot apply corrections or resume a stopped client.
 
 ## Parameter grids and out-of-sample results
 
