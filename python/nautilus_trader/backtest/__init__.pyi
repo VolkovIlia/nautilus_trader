@@ -277,6 +277,8 @@ class BacktestEngineConfig:
     @property
     def run_analysis(self) -> bool: ...
     @property
+    def settle_on_command_arrival(self) -> bool: ...
+    @property
     def timeout_connection_secs(self) -> float: ...
     @property
     def timeout_reconciliation_secs(self) -> float: ...
@@ -337,6 +339,7 @@ class BacktestEngineConfig:
         emulator: execution.OrderEmulatorConfig | None = None,
         *,
         event_store: live.EventStoreConfig | None = None,
+        settle_on_command_arrival: bool = False,
     ) -> BacktestEngineConfig: ...
 
 @typing.final

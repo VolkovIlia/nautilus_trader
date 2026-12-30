@@ -2322,8 +2322,9 @@ impl BacktestEngine {
             None
         };
 
-        let exchange =
+        let mut exchange =
             SimulatedExchange::new(config, self.kernel.cache.clone(), self.kernel.clock.clone())?;
+        exchange.settle_on_command_arrival = self.config.settle_on_command_arrival;
         let exchange = Rc::new(RefCell::new(exchange));
 
         let account_id = AccountId::from(format!("{venue}-001").as_str());
@@ -5829,7 +5830,32 @@ impl BacktestEngine {
             // from on_order_filled) are visible to has_pending_commands
             self.drain_command_queues()?;
         }
+
+        if self.config.settle_on_command_arrival {
+            self.schedule_command_arrival(ts_now)?;
+        }
         self.schedule_gtd_expirations(ts_now)
+    }
+
+    // One kernel alert wakes the ordinary venue settlement loop. Keep the existing
+    // data-first ordering for arrivals exactly coincident with a market data row.
+    fn schedule_command_arrival(&self, now: UnixNanos) -> anyhow::Result<()> {
+        const NAME: &str = "BACKTEST-COMMAND-ARRIVAL";
+        let Some(at) = self.next_inflight_command_ts().filter(|at| *at > now) else {
+            return Ok(());
+        };
+        let mut clock = self.kernel.clock.borrow_mut();
+
+        if let Some(scheduled) = clock.next_time_ns(NAME) {
+            if scheduled == at {
+                return Ok(());
+            }
+            clock.cancel_timer(NAME);
+        }
+
+        let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(|_| {});
+        clock.set_time_alert_ns(NAME, at, Some(TimeEventCallback::from(callback)), None)?;
+        Ok(())
     }
 
     fn run_venue_modules(

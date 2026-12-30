@@ -12680,6 +12680,59 @@ class _ConditionalEntry(Strategy):
         assert event.last_px.as_decimal() <= Decimal("100.25")
 
 
+@pytest.mark.parametrize(
+    ("on_arrival", "latency", "filled_at", "fill_price"),
+    [
+        (False, 1250, 3000, "100.20"),
+        (True, 250, 2250, "100.00"),
+        (True, 1000, 3000, "100.20"),
+        (True, 1250, 3250, "100.20"),
+        (True, 0, 2000, "100.00"),
+    ],
+)
+def test_provider_equity_emulated_stop_arrival(
+    on_arrival: bool,
+    latency: int,
+    filled_at: int,
+    fill_price: str,
+) -> None:
+    """
+    Start insert latency at release and use the book available at arrival.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    rub = Currency.from_str("RUB")
+    config = BacktestEngineConfig(bypass_logging=True, settle_on_command_arrival=on_arrival)
+    assert config.settle_on_command_arrival is on_arrival
+    engine = BacktestEngine(config)
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5000), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            latency_model=StaticLatencyModel(insert_latency_nanos=latency),
+        )
+        engine.add_instrument(equity)
+        strategy = _ConditionalEntry(StrategyConfig())
+        strategy.configure(equity, False)
+        engine.add_strategy(strategy)
+        size = Quantity.from_str("100")
+        ticks = [
+            QuoteTick(equity.id, Price.from_str("99.90"), Price.from_str(ask), size, size, ts, ts)
+            for ts, ask in [(1000, "99.99"), (2000, "100.00"), (3000, "100.20")]
+        ]
+        engine.add_data(ticks)
+        engine.run(end=3250)
+        assert strategy.lifecycle == [("held", 1000), ("released", 2000), ("filled", filled_at)]
+        (order,) = engine.cache.orders()
+        (fill,) = (event for event in order.events() if isinstance(event, OrderFilled))
+        assert fill.last_px == Price.from_str(fill_price)
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("change", ["lot", "tick", "unchanged"])
 def test_provider_equity_emulated_stop_across_order_grid_change(change: str) -> None:
     """

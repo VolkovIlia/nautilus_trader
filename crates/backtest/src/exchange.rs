@@ -221,6 +221,7 @@ pub struct SimulatedExchange {
     use_random_ids: bool,
     use_reduce_only: bool,
     use_message_queue: bool,
+    pub(crate) settle_on_command_arrival: bool,
     use_market_order_acks: bool,
     allow_cash_borrowing: bool,
     frozen_account: bool,
@@ -318,6 +319,7 @@ impl SimulatedExchange {
             use_random_ids: config.use_random_ids,
             use_reduce_only: config.use_reduce_only,
             use_message_queue: config.use_message_queue,
+            settle_on_command_arrival: false,
             use_market_order_acks: config.use_market_order_acks,
             allow_cash_borrowing: config.allow_cash_borrowing,
             frozen_account: config.frozen_account,
@@ -1468,7 +1470,13 @@ impl SimulatedExchange {
                 _ => anyhow::bail!("Cannot handle command: {command:?}"),
             };
 
-            let ts = command.ts_init().checked_add(latency).ok_or_else(|| {
+            // Emulated orders can spend time held locally before reaching this queue.
+            let sent = if self.settle_on_command_arrival {
+                ts_now.max(command.ts_init())
+            } else {
+                command.ts_init()
+            };
+            let ts = sent.checked_add(latency).ok_or_else(|| {
                 anyhow::anyhow!("Latency arrival timestamp exceeds u64 nanoseconds")
             })?;
 
@@ -4770,6 +4778,28 @@ mod tests {
         use pyo3::{prelude::*, types::PyDict};
 
         use super::*;
+
+        #[rstest]
+        #[case::held_until_release(500, 511)]
+        #[case::created_in_future(90, 111)]
+        fn test_command_arrival_latency_starts_at_dispatch(
+            #[case] now: u64,
+            #[case] expected: u64,
+        ) {
+            let mut exchange = setup_exchange(Dispatch::Latency);
+            exchange.settle_on_command_arrival = true;
+            exchange.set_clock_time(UnixNanos::new(now));
+            let (model, _) = recorded_latency("11");
+            exchange.set_latency_model(model);
+            exchange.send(cancel_command());
+
+            assert_eq!(
+                exchange.next_inflight_command_ts(),
+                Some(UnixNanos::new(expected))
+            );
+            assert_eq!(exchange.inflight_queue.len(), 1);
+            assert!(exchange.callback_error.is_none());
+        }
 
         #[rstest]
         fn test_python_latency_schedules_once_with_clock_and_command_time() {

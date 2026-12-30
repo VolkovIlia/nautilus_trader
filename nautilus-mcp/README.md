@@ -418,7 +418,9 @@ The `synthetic_only` list in `system.capabilities` identifies tools that
 run exclusively on synthetic quotes. These results cannot certify broker
 execution. For `orders.market`, supply `uid`, `side`, `lots`, `bid`, `ask`
 and an optional fixed `commission_rub` per fill in `order`. A covered sale
-includes the simulated purchase in the report.
+includes the simulated purchase in the report. Both `orders.market` and
+`positions.long` accept RUB MOEX shares and funds with an exact lot and
+tick grid. Synthetic short sales remain limited to shares.
 
 For `positions.long` and `positions.short`, omit `side` and add `exit_bid`
 and `exit_ask`. Check the reported commissions, realized RUB profit or

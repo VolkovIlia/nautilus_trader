@@ -99,6 +99,7 @@ impl BacktestEngineConfig {
         emulator = None,
         *,
         event_store = None,
+        settle_on_command_arrival = false,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -126,6 +127,7 @@ impl BacktestEngineConfig {
         catalogs: Option<Vec<DataCatalogConfig>>,
         emulator: Option<OrderEmulatorConfig>,
         event_store: Option<PyEventStoreConfig>,
+        settle_on_command_arrival: bool,
     ) -> PyResult<Self> {
         let defaults = Self::default();
         let load_state = PyEventStoreConfig::resolve_load_state(
@@ -169,6 +171,7 @@ impl BacktestEngineConfig {
             shutdown_on_error: shutdown_on_error.unwrap_or(defaults.shutdown_on_error),
             bypass_logging: bypass_logging.unwrap_or(defaults.bypass_logging),
             run_analysis: run_analysis.unwrap_or(defaults.run_analysis),
+            settle_on_command_arrival,
             timeout_connection,
             timeout_reconciliation,
             timeout_portfolio,
@@ -228,6 +231,12 @@ impl BacktestEngineConfig {
     #[pyo3(name = "run_analysis")]
     const fn py_run_analysis(&self) -> bool {
         self.run_analysis
+    }
+
+    #[getter]
+    #[pyo3(name = "settle_on_command_arrival")]
+    const fn py_settle_on_command_arrival(&self) -> bool {
+        self.settle_on_command_arrival
     }
 
     #[getter]
@@ -1369,8 +1378,9 @@ mod tests {
             None,
             None,
             None,
-            None, // emulator
-            None, // event_store
+            None,  // emulator
+            None,  // event_store
+            false, // settle_on_command_arrival
         )
         .unwrap();
 
@@ -1415,8 +1425,9 @@ mod tests {
             None,
             None,
             None,
-            None, // emulator
-            None, // event_store
+            None,  // emulator
+            None,  // event_store
+            false, // settle_on_command_arrival
         )
         .unwrap_err();
 

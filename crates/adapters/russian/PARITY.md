@@ -2414,6 +2414,17 @@ time bounds in nanoseconds. Both must be met by a trigger observation.
 A refresh with unchanged terms leaves these bounds intact. The cache
 tracks changes during the current run and clears them on reset.
 
+For tick replay with a latency model, set
+`BacktestEngineConfig(settle_on_command_arrival=True)` in Python or
+`.settle_on_command_arrival(true)` on the Rust engine config builder.
+The venue starts the latency interval when it receives the command,
+including after a local stop release. Between ticks the kernel processes
+arrivals against the prevailing book. Market data at the exact arrival
+timestamp retains its usual priority. To deliver a fill callback after the
+last tick, include its arrival in the run's explicit end time.
+The default continues to settle
+delayed commands on instrument data or regular timers.
+
 For local stops, the trigger source and the traded instrument can differ.
 The emulator checks both time bounds on each and calculates trailing
 offsets in ticks of the current trigger source. A later grid change also

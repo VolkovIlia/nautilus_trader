@@ -137,9 +137,16 @@ class Result(BaseModel):
     broker_submitted: Literal[False] = False
 
 
-def _listing(row: "Reference", lots: int, bid: str, ask: str) -> tuple[Equity, int, Price, Price]:
+def _listing(
+    row: "Reference",
+    lots: int,
+    bid: str,
+    ask: str,
+    *,
+    allow_fund: bool = False,
+) -> tuple[Equity, int, Price, Price]:
     if (
-        row.family != "Shares"
+        (row.family != "Shares" and not (allow_fund and row.family == "Etfs"))
         or not row.specification
         or (row.specification.currency or "").upper() != "RUB"
         or not row.exact_native_grid
@@ -150,7 +157,7 @@ def _listing(row: "Reference", lots: int, bid: str, ask: str) -> tuple[Equity, i
         or not row.broker_lot
         or not 1 <= row.broker_lot <= MAX_LOT_SIZE
     ):
-        raise ValueError("Expected a RUB share with an exact MOEX grid")
+        raise ValueError("Expected a supported RUB instrument with an exact MOEX grid")
 
     tick = Price.from_str(row.broker_tick)
     increment = tick.as_decimal()

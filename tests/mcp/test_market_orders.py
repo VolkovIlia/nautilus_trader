@@ -217,3 +217,50 @@ async def test_require_unique_share_and_valid_grid(tmp_path: Path, rows: list[di
         result = await client.call_tool("positions.long", {"order": ROUND_TRIP})
     assert result.isError
     assert result.structuredContent is None
+
+
+@pytest.mark.asyncio
+async def test_fund_cash_simulations_use_native_lots_and_three_decimal_ticks(
+    tmp_path: Path,
+) -> None:
+    """
+    Verify cash fund fills, exact fees and the share-only short boundary.
+    """
+    fund = SHARE | {
+        "family": "Etfs",
+        "uid": "fund",
+        "ticker": "SBMX",
+        "native_id": "SBMX-TQBR.MOEX",
+        "broker_lot": 1,
+        "broker_tick": "0.001",
+    }
+
+    quote = {
+        "uid": "fund",
+        "lots": 2,
+        "bid": "15.973",
+        "ask": "15.998",
+        "commission_rub": "0.02",
+    }
+
+    cycle = quote | {"exit_bid": "16.019", "exit_ask": "16.020"}
+    async with create_connected_server_and_client_session(_server(tmp_path, fund)) as client:
+        for tool, order, pnl in [
+            ("orders.market", quote | {"side": "SELL"}, "-0.09"),
+            ("positions.long", cycle, "0.002"),
+        ]:
+            result = await client.call_tool(tool, {"order": order})
+            assert not result.isError, result
+            data = result.structuredContent
+            assert data is not None
+            assert data["instrument_id"] == fund["native_id"]
+            assert data["account_type"] == "CASH"
+            assert not data["broker_submitted"]
+            assert data["final_net_units"] == 0
+            assert [fill["units"] for fill in data["fills"]] == [2, 2]
+            assert data["fills"][1]["reduce_only"]
+            assert data["realized_pnl_rub"] == pnl
+
+        assert (await client.call_tool("positions.short", {"order": cycle})).isError
+        off_grid = cycle | {"exit_bid": "16.0191"}
+        assert (await client.call_tool("positions.long", {"order": off_grid})).isError

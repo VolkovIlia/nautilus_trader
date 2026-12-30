@@ -265,12 +265,18 @@ def _execute(
 
 
 def _run(row: "Reference", order: MarketOrder | RoundTrip, *, short: bool) -> Simulation:
-    equity, lot, bid, ask = _listing(row, order.lots, order.bid, order.ask)
+    equity, lot, bid, ask = _listing(row, order.lots, order.bid, order.ask, allow_fund=not short)
     size = Quantity.from_int(lot * order.lots)
     quotes = [QuoteTick(equity.id, bid, ask, size, size, 1000, 1000)]
 
     if isinstance(order, RoundTrip):
-        _, _, bid, ask = _listing(row, order.lots, order.exit_bid, order.exit_ask)
+        _, _, bid, ask = _listing(
+            row,
+            order.lots,
+            order.exit_bid,
+            order.exit_ask,
+            allow_fund=not short,
+        )
 
     if isinstance(order, RoundTrip) or order.side == "SELL":
         quotes.append(QuoteTick(equity.id, bid, ask, size, size, 2000, 2000))
@@ -303,7 +309,7 @@ def register_market_orders(server: FastMCP, catalog: "Catalog") -> None:
     @server.tool(name="orders.market", annotations=READ)
     async def market(order: MarketOrder) -> Simulation:
         """
-        Backtest one synthetic market BUY or covered SELL on a RUB MOEX share.
+        Backtest one synthetic market BUY or covered SELL on a RUB MOEX share or fund.
 
         Supply 1-64 lots, bid, ask and optional fixed RUB commission per fill. SELL
         first buys matching synthetic inventory. No broker receives an order.
@@ -314,7 +320,7 @@ def register_market_orders(server: FastMCP, catalog: "Catalog") -> None:
     @server.tool(name="positions.long", annotations=READ)
     async def long(order: RoundTrip) -> Simulation:
         """
-        Backtest a market buy and reduce-only sale of a RUB MOEX share.
+        Backtest a market buy and reduce-only sale of a RUB MOEX share or fund.
 
         Supply 1-64 lots and synthetic entry and exit quotes. Optional commission_rub
         applies per fill. No broker receives an order.

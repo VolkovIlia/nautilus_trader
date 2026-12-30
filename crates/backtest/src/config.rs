@@ -152,6 +152,10 @@ pub struct BacktestEngineConfig {
     /// If post backtest performance analysis should be run.
     #[builder(default = true)]
     pub run_analysis: bool,
+    /// Settle delayed commands at arrival between data rows, using the prevailing book.
+    /// By default settlement waits for instrument data or a regular timer.
+    #[builder(default)]
+    pub settle_on_command_arrival: bool,
 }
 
 impl NautilusKernelConfig for BacktestEngineConfig {
