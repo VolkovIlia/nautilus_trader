@@ -21,7 +21,7 @@ use ahash::AHashSet;
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    enums::{OrderSide, OrderType, TimeInForce},
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
     events::OrderEventAny,
     financial::{
         ExactMoney, FinancialAction, FinancialEvent, FinancialProjection, FinancialScope,
@@ -31,7 +31,7 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
     },
     instruments::Bond,
-    orders::Order,
+    orders::{Order, OrderAny},
     types::Price,
 };
 use rust_decimal::Decimal;
@@ -215,6 +215,71 @@ pub trait BondStrategyEvidence {
 }
 
 impl BondCommandLane {
+    /// Resolve a cached direct limit or a locally released GTD stop for dated admission.
+    /// The original stop and its release stay intact in the native cache.
+    ///
+    /// # Errors
+    /// Returns an error if the order, command, release history or clock disagree.
+    pub fn resolve_cached_submit(
+        &self,
+        cache: &Cache,
+        command: &SubmitOrder,
+        now: UnixNanos,
+    ) -> anyhow::Result<SubmitOrder> {
+        let id = command.client_order_id;
+        let order = cache.try_order_owned(&id)?;
+        anyhow::ensure!(
+            cache.position_id(&id).copied() == command.position_id
+                && cache.client_id(&id).copied() == command.client_id,
+            "bond command differs from cached ownership"
+        );
+
+        if order.status() == OrderStatus::Initialized {
+            anyhow::ensure!(
+                order.init_event() == &command.order_init,
+                "bond command differs from cached initialization"
+            );
+            return Ok(command.clone());
+        }
+        let [
+            OrderEventAny::Initialized(stop),
+            ..,
+            OrderEventAny::Initialized(limit),
+            OrderEventAny::Released(release),
+        ] = order.events_ref()
+        else {
+            anyhow::bail!("missing bond stop release history");
+        };
+        self.check_owner(command.trader_id, command.strategy_id, command.client_id)?;
+        anyhow::ensure!(
+            order.status() == OrderStatus::Released
+                && order.venue_order_id().is_none()
+                && order.filled_qty().is_zero()
+                && stop.order_type == OrderType::StopLimit
+                && stop.emulation_trigger == Some(TriggerType::BidAsk)
+                && stop.ts_init <= command.ts_init
+                && command.ts_init <= limit.ts_init
+                && limit.ts_init <= release.ts_event
+                && release.ts_event <= now
+                && release.causation_id == Some(command.command_id)
+                && limit == &command.order_init
+                && limit.trigger_instrument_id == Some(command.instrument_id)
+                && cache.has_calculated_bond_route(
+                    command.instrument_id,
+                    command.strategy_id,
+                    command.client_id
+                )
+                && cache.can_release_order(command.client_id, &order),
+            "bond stop release differs from cached submission"
+        );
+        // Native replay verifies the exact stop-to-limit transformation including any edits.
+        OrderAny::from_events(order.events_ref().to_vec())?;
+        let mut resolved = command.clone();
+        resolved.order_init.trigger_instrument_id = None;
+        resolved.ts_init = release.ts_event;
+        Ok(resolved)
+    }
+
     fn check_owner(
         &self,
         trader: TraderId,

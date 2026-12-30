@@ -2423,7 +2423,7 @@ async fn test_live_node_sandbox_bond_route(
     #[case] units: u32,
     #[case] allow_partial: bool,
     #[case] cancel_remainder: bool,
-    #[values("single", "batch", "all")] group: &str,
+    #[values("single", "batch", "all", "stop")] group: &str,
     trader_id: TraderId,
     account_id: AccountId,
     client_id: ClientId,
@@ -2653,7 +2653,7 @@ async fn test_live_node_sandbox_bond_route(
         for order in &members {
             let key = order.client_order_id();
             let state = cache.borrow().order_owned(&key).unwrap();
-            if group == "all" {
+            if matches!(group, "all" | "stop") {
                 assert_eq!(state.status(), OrderStatus::Accepted);
                 assert_eq!(cache.borrow().client_id(&key), Some(&client_id));
                 assert_eq!(
@@ -2667,7 +2667,7 @@ async fn test_live_node_sandbox_bond_route(
             }
         }
 
-        if group == "all" {
+        if matches!(group, "all" | "stop") {
             assert_eq!(
                 projection
                     .borrow()
@@ -2744,7 +2744,7 @@ async fn test_live_node_sandbox_bond_route(
     for (name, execute) in [("BUY-CANCEL", false), ("BUY-FILL", true)] {
         let now = node.kernel().clock().borrow().timestamp_ns();
         let order_id = ClientOrderId::from(name);
-        let init = OrderInitialized {
+        let mut init = OrderInitialized {
             trader_id,
             strategy_id,
             instrument_id: id,
@@ -2760,14 +2760,23 @@ async fn test_live_node_sandbox_bond_route(
             ts_init: now,
             ..Default::default()
         };
+        let stop = execute && group == "stop";
+        let owner = stop.then_some(client_id);
+
+        if stop {
+            init.order_type = OrderType::StopLimit;
+            init.trigger_price = Some(Price::from("99.00"));
+            init.trigger_type = Some(TriggerType::BidAsk);
+            init.emulation_trigger = Some(TriggerType::BidAsk);
+        }
         let order = OrderAny::from_events(vec![OrderEventAny::Initialized(init.clone())]).unwrap();
         cache
             .borrow_mut()
-            .add_order(order, None, None, false)
+            .add_order(order, None, owner, false)
             .unwrap();
         let submit = SubmitOrder::new(
             trader_id,
-            None,
+            owner,
             strategy_id,
             id,
             order_id,
@@ -2780,6 +2789,41 @@ async fn test_live_node_sandbox_bond_route(
             None,
             None,
         );
+        let submit = if stop {
+            let (handler, queued) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+            msgbus::register_trading_command_endpoint(
+                MessagingSwitchboard::risk_engine_queue_execute(),
+                handler,
+            );
+            let mut emulator = node.kernel().order_emulator.get_emulator_mut();
+            emulator.handle_submit_order(&submit);
+            assert_eq!(
+                cache.borrow().order(&order_id).unwrap().status(),
+                OrderStatus::Emulated
+            );
+            assert_eq!(projection.borrow().reserved_bond_orders().count(), 0);
+            let at = node.kernel().clock().borrow().timestamp_ns();
+            let trigger = QuoteTick::new(
+                id,
+                Price::from("98.00"),
+                Price::from("99.00"),
+                Quantity::from(2),
+                Quantity::from(2),
+                at,
+                at,
+            );
+            cache.borrow_mut().add_quote(trigger).unwrap();
+            emulator.on_quote_tick(trigger);
+            let commands = queued.get_messages();
+            let [TradingCommand::SubmitOrder(released)] = commands.as_slice() else {
+                panic!("expected exactly one released bond limit");
+            };
+            assert_eq!(released.command_id, submit.command_id);
+            assert_eq!(released.order_init.order_type, OrderType::Limit);
+            released.clone()
+        } else {
+            submit
+        };
         node.kernel()
             .risk_engine()
             .borrow_mut()

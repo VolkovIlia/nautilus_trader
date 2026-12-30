@@ -41,7 +41,6 @@ use nautilus_execution::matching_engine::bond::{
 use nautilus_model::{
     accounts::Account,
     data::{Data, OrderBookDelta, OrderBookDeltas, QuoteTick},
-    enums::OrderStatus,
     financial::{
         CashAuthority, ClaimPayment, DatedTerms, Entitlement, ExactMoney, FinancialAction,
         FinancialClaim, FinancialEvent, FinancialPosition, FinancialProjection, FinancialScope,
@@ -50,7 +49,6 @@ use nautilus_model::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, Venue},
     instruments::{Bond, InstrumentAny},
     orderbook::OrderBook,
-    orders::Order,
     types::{Currency, Money},
 };
 use nautilus_portfolio::{
@@ -1444,17 +1442,11 @@ impl DynamicBondSettlementModule {
 
         let resolved = if let Some(cache) = self.native_order_cache.borrow().as_ref() {
             let cache = cache.borrow();
-            let order = cache
-                .order_owned(&command.client_order_id)
-                .context("missing native order mirror")?;
-            anyhow::ensure!(
-                order.init_event() == &command.order_init
-                    && order.status() == OrderStatus::Initialized
-                    && cache.position_id(&command.client_order_id).copied() == command.position_id,
-                "native order mirror differs from submit command"
-            );
-
-            super::dated_position::resolve_single(&cache, command)?
+            let mut resolved = lane.resolve_cached_submit(&cache, command, now)?;
+            if resolved.position_id.is_none() {
+                resolved.position_id = Some(cache.dated_netting_position(&resolved)?);
+            }
+            Some(resolved)
         } else {
             None
         };
@@ -1477,13 +1469,25 @@ impl DynamicBondSettlementModule {
             &quote,
             fee_bound,
         )?;
-        let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
+        let mut notifications = Vec::with_capacity(2);
+        if let Some(cache) = self.native_order_cache.borrow().as_ref()
+            && let Some(event) = cache
+                .try_borrow()?
+                .bond_release_submission(&notification.event)
+        {
+            notifications.push(super::bond_order_notifications::BondOrderNotification {
+                event,
+                ..notification.clone()
+            });
+        }
+        notifications.push(notification.clone());
+        let mirrored = self.mirror_order_notifications(&notifications)?;
         state.projection = staged;
         self.sync_positions(&mut state)?;
         drop(state);
 
         if mirrored {
-            Self::publish_native_notifications(std::slice::from_ref(&notification));
+            Self::publish_native_notifications(&notifications);
         }
         Ok(notification)
     }

@@ -282,6 +282,23 @@ raise an error. The preview does not reserve funds, consume liquidity or send
 orders. Generic sandbox matching cannot restore open bonds without the original
 dated settlement route.
 
+### Replay a local bond stop-limit with calculated settlement
+
+For a standalone bond strategy in BacktestEngine, BacktestNode or the
+local SandboxExecutionClient, use the strategy and execution client
+registered on the bond route. Submit a GTD stop-limit with a future
+expiry, local bid/ask emulation on the same listing, whole lots and
+clean percentage prices on the bond grid.
+
+The emulator holds the stop without reserving cash. On release the
+risk engine uses the settlement evidence available at that time,
+including accrued interest and the fee bound. Missing evidence or
+insufficient funds results in a denial without a submission. Successful
+admission publishes Submitted and Accepted together. With L1 replay,
+only a subsequent quote can fill the limit. This setup applies to
+calculated settlement on the dedicated bond route. For broker orders,
+use the guarded route below.
+
 ### Hold a stop-limit on a reported bond
 
 In a Rust or Python strategy, check

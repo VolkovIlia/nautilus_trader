@@ -1219,6 +1219,7 @@ impl RiskEngine {
         };
         let source = Rc::clone(&evidence);
         let strategy = lane.strategy_id;
+        let client = lane.client_id;
         self.register_bond_submit_route(
             instrument,
             Rc::new(move |risk, cmd| {
@@ -1250,6 +1251,9 @@ impl RiskEngine {
         )?;
         self.register_bond_list_route(instrument, list)?;
         self.register_bond_modifications_route(instrument, modify)?;
+        self.cache
+            .borrow_mut()
+            .bind_calculated_bond_route(instrument, strategy, client);
         self.portfolio
             .bind_bond_order_evidence(account, instrument, strategy, &source);
         Ok(())
@@ -1310,21 +1314,18 @@ impl RiskEngine {
                     && fee_bound.amount_nanos >= 0,
                 "sandbox bond command outside owner, clock or fee bounds"
             );
-            let order = cache
-                .order_owned(&command.client_order_id)
-                .context("missing sandbox bond order")?;
+            let mut resolved = lane.resolve_cached_submit(&cache, command, now)?;
             anyhow::ensure!(
-                order.status() == OrderStatus::Initialized
-                    && order.init_event() == &command.order_init
-                    && cache.can_release_order(Some(client), &order)
-                    && cache.position_id(&command.client_order_id).copied() == command.position_id
-                    && cache.client_id(&command.client_order_id).copied() == command.client_id,
-                "sandbox bond command differs from cached order"
+                cache.can_release_order(
+                    Some(client),
+                    &cache.try_order_owned(&command.client_order_id)?
+                ),
+                "sandbox bond release check failed"
             );
             let InstrumentAny::Bond(bond) = cache.try_instrument(&command.instrument_id)? else {
                 anyhow::bail!("expected a registered sandbox bond");
             };
-            let mut resolved = command.clone();
+
             if resolved.client_id.is_none() {
                 anyhow::ensure!(
                     cache.client_id_for_venue(&venue) == Some(&client),
@@ -1354,7 +1355,11 @@ impl RiskEngine {
             .borrow()
             .sandbox_bond_observations(account, projection, &staged, book)?;
         anyhow::ensure!(
-            matches!(events.as_slice(), [OrderEventAny::Accepted(_)]),
+            matches!(
+                events.as_slice(),
+                [OrderEventAny::Accepted(_)]
+                    | [OrderEventAny::Submitted(_), OrderEventAny::Accepted(_)]
+            ),
             "expected native bond acceptance"
         );
         let client = resolved.client_id.context("missing sandbox client")?;

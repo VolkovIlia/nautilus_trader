@@ -2572,6 +2572,7 @@ impl BacktestEngine {
                 }),
             )?;
         let strategy = lane.strategy_id;
+        let client = lane.client_id;
         let preview_evidence = Rc::clone(&evidence);
         self.kernel
             .exec_engine
@@ -2585,6 +2586,10 @@ impl BacktestEngine {
                     Ok(())
                 }),
             )?;
+        self.kernel
+            .cache
+            .borrow_mut()
+            .bind_calculated_bond_route(id, strategy, client);
         self.kernel
             .portfolio()
             .bind_bond_order_evidence(account, id, strategy, &preview_evidence);

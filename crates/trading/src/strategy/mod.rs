@@ -3478,10 +3478,27 @@ where
         );
 
         if let Some(trigger) = order.emulation_trigger() {
-            let client = client_id.context("bond stop requires an explicit execution client")?;
+            let routed = match order.time_in_force() {
+                TimeInForce::Gtd => {
+                    order.expire_time().is_some_and(|at| ts_init < at)
+                        && core.cache_ref().has_calculated_bond_route(
+                            order.instrument_id(),
+                            strategy_id,
+                            client_id,
+                        )
+                }
+                TimeInForce::Day | TimeInForce::Ioc => {
+                    let client =
+                        client_id.context("bond stop requires an explicit execution client")?;
+                    order.expire_time().is_none()
+                        && core
+                            .cache_ref()
+                            .has_guarded_bond_route(client, order.instrument_id())
+                }
+                _ => false,
+            };
             anyhow::ensure!(
-                core.cache_ref()
-                    .has_guarded_bond_route(client, order.instrument_id())
+                routed
                     && order.order_type() == OrderType::StopLimit
                     && (!order.is_reduce_only() || order.is_sell())
                     && params.as_ref().is_none_or(Params::is_empty)
@@ -3489,8 +3506,6 @@ where
                     && order
                         .trigger_instrument_id()
                         .is_none_or(|id| id == order.instrument_id())
-                    && matches!(order.time_in_force(), TimeInForce::Day | TimeInForce::Ioc)
-                    && order.expire_time().is_none()
                     && !order.is_quote_quantity()
                     && !order.is_post_only()
                     && order.display_qty().is_none()

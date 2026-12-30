@@ -98,7 +98,7 @@ use nautilus_model::{
         AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType,
         MarketStatusAction, OmsType, OrderSide, OrderStatus, PositionSide, PriceType,
     },
-    events::{AccountState, OrderEventAny, OrderFilled, PositionAdjusted},
+    events::{AccountState, OrderEventAny, OrderFilled, OrderSubmitted, PositionAdjusted},
     financial::{
         CashAuthority, FinancialProjection, FinancialScope, TermsBook, bond_order_notifications,
     },
@@ -341,6 +341,7 @@ pub struct Cache {
     client_accounts: AHashMap<ClientId, AccountId>,
     reported_bond_accounts: AHashMap<ClientId, AccountId>,
     reported_bond_routes: AHashSet<(ClientId, InstrumentId)>,
+    calculated_bond_routes: AHashSet<(InstrumentId, StrategyId, Option<ClientId>)>,
     sandbox_bond_accounts: AHashMap<AccountId, SandboxBondBinding>,
     netting_reduction_clients: AHashSet<ClientId>,
     client_stream_checks: AHashMap<ClientId, ExecutionStreamCheck>,
@@ -483,6 +484,7 @@ impl Cache {
             client_accounts: AHashMap::new(),
             reported_bond_accounts: AHashMap::new(),
             reported_bond_routes: AHashSet::new(),
+            calculated_bond_routes: AHashSet::new(),
             sandbox_bond_accounts: AHashMap::new(),
             netting_reduction_clients: AHashSet::new(),
             client_stream_checks: AHashMap::new(),
@@ -663,6 +665,29 @@ impl Cache {
         self.reported_bond_routes
             .extend(instruments.iter().map(|id| (client, *id)));
         Ok(())
+    }
+
+    /// Record the owner of a dated simulation route after risk registration.
+    pub fn bind_calculated_bond_route(
+        &mut self,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        client: Option<ClientId>,
+    ) {
+        self.calculated_bond_routes
+            .insert((instrument, strategy, client));
+    }
+
+    /// Check the exact strategy and client registered for a simulated bond stop.
+    #[must_use]
+    pub fn has_calculated_bond_route(
+        &self,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        client: Option<ClientId>,
+    ) -> bool {
+        self.calculated_bond_routes
+            .contains(&(instrument, strategy, client))
     }
 
     /// Check that a reported bond stop has a pricing route and a live release guard.
@@ -4994,6 +5019,29 @@ impl Cache {
         Ok(position)
     }
 
+    /// Pair an emulated bond release with its native submission at reservation time.
+    #[must_use]
+    pub fn bond_release_submission(&self, event: &OrderEventAny) -> Option<OrderEventAny> {
+        let OrderEventAny::Accepted(accepted) = event else {
+            return None;
+        };
+        let order = self.order(&accepted.client_order_id)?;
+        let OrderEventAny::Released(release) = order.last_event() else {
+            return None;
+        };
+        Some(OrderEventAny::Submitted(OrderSubmitted::new(
+            accepted.trader_id,
+            accepted.strategy_id,
+            accepted.instrument_id,
+            accepted.client_order_id,
+            accepted.account_id,
+            UUID4::new(),
+            accepted.ts_event,
+            accepted.ts_init,
+            Some(release.event_id),
+        )))
+    }
+
     /// Reconstruct and preflight sandbox notifications before committing a financial change.
     ///
     /// # Errors
@@ -5029,6 +5077,7 @@ impl Cache {
                 event.instrument_id().venue == venue && owner == Some(&client),
                 "sandbox bond order client or venue mismatch"
             );
+            events.extend(self.bond_release_submission(&event));
             events.push(event);
         }
         self.validate_dated_order_observations(account, &events, InstrumentClass::Bond, None)?;
@@ -5335,7 +5384,7 @@ impl Cache {
                         | OrderEventAny::Canceled(_)
                         | OrderEventAny::Expired(_)
                         | OrderEventAny::Filled(_)
-                ) || (mixed && matches!(event, OrderEventAny::Submitted(_)))
+                ) || ((mixed || allow_updates) && matches!(event, OrderEventAny::Submitted(_)))
                     || (allow_updates && matches!(event, OrderEventAny::Updated(_))),
                 "unsupported dated observation"
             );
@@ -5354,11 +5403,23 @@ impl Cache {
             );
 
             if let OrderEventAny::Submitted(submission) = event {
-                // A mixed release must be accepted in the same atomic batch.
+                // The reservation and release must commit in a single batch.
                 anyhow::ensure!(
                     snapshot.status() == OrderStatus::Released
                         && matches!(snapshot.last_event(), OrderEventAny::Released(release)
-                            if release.ts_init == submission.ts_init)
+                            if (mixed && release.ts_init == submission.ts_init)
+                                || (!mixed && release.ts_event <= submission.ts_event
+                                    && release.ts_init <= submission.ts_init
+                                    && submission.causation_id == Some(release.event_id)
+                                    && self.has_calculated_bond_route(
+                                        submission.instrument_id,
+                                        submission.strategy_id,
+                                        self.client_id(&id).copied(),
+                                    )
+                                    && matches!(events.get(index + 1), Some(OrderEventAny::Accepted(accepted))
+                                        if accepted.ts_event == submission.ts_event
+                                        && accepted.causation_id.is_some()
+                                        && accepted.causation_id == release.causation_id)))
                         && matches!(events.get(index + 1), Some(OrderEventAny::Accepted(accepted))
                             if accepted.client_order_id == id && accepted.ts_init == submission.ts_init),
                     "unpaired mixed emulator submission"

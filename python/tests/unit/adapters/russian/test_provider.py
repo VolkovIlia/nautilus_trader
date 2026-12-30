@@ -7828,6 +7828,165 @@ def _bond_with_terms() -> tuple[Bond, list[dict]]:
     return item, json.loads(provider.bond_terms_json)
 
 
+def _bond_stop_strategy(
+    bond: Bond,
+    client: ClientId,
+    strategy_id: StrategyId,
+    events: list[tuple[str, int]],
+) -> Strategy:
+    class BondStop(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(bond.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == 102:
+                self.submit_order(
+                    self.order_factory.stop_limit(
+                        bond.id,
+                        OrderSide.BUY,
+                        Quantity.from_int(10),
+                        price=Price.from_str("65.05"),
+                        trigger_price=Price.from_str("65.00"),
+                        trigger_type=TriggerType.BID_ASK,
+                        emulation_trigger=TriggerType.BID_ASK,
+                        time_in_force=TimeInForce.GTD,
+                        expire_time=108,
+                    ),
+                    client_id=client,
+                )
+
+        def on_order_released(self, event) -> None:
+            events.append(("released", event.ts_event))
+
+        def on_order_submitted(self, event) -> None:
+            events.append(("submitted", event.ts_event))
+
+        def on_order_accepted(self, event) -> None:
+            events.append(("accepted", event.ts_event))
+
+        def on_order_denied(self, event) -> None:
+            events.append(("denied", event.ts_event))
+
+        def on_order_filled(self, event) -> None:
+            events.append(("filled", event.ts_event))
+
+    return BondStop(StrategyConfig(strategy_id=strategy_id, order_id_tag="001"))
+
+
+@pytest.mark.parametrize("runner", ["engine", "node", "stream", "missing_terms", "unfunded"])
+def test_bond_stop_limit_reserves_at_release_and_fills_on_next_quote(
+    runner: str,
+    tmp_path: Path,
+) -> None:
+    """
+    Use the native emulator with dated economics first published on the trigger tick.
+    """
+    bond, terms = _bond_with_terms()
+    client = ClientId("MOEX")
+    strategy_id = StrategyId("BONDS-001")
+
+    replay = {
+        "schema": "nautilus-bond-strategy-replay/v1",
+        "dataset": "stop-bond",
+        "strategy_id": str(strategy_id),
+        "client_id": str(client),
+        "book_type": "L1_MBP",
+        "opening": {"currency": "RUB", "amount_nanos": 10_000_000_000_000},
+        "terms": terms,
+        "order_fee": {"currency": "RUB", "amount_nanos": 300_000_000},
+        "fee_available_at": 101,
+        "fee_source_sha256": "a" * 64,
+        "max_depth_age_ns": 30,
+        "settlements": [
+            {
+                "instrument": str(bond.id),
+                "terms_id": terms[0]["id"],
+                "trade_at": at,
+                "settlement_at": 110,
+                "available_at": 103,
+                "accrual_source_sha256": "b" * 64,
+                "accrued_per_bond": "3",
+            }
+            for at in (103, 104)
+        ],
+    }
+
+    if runner == "missing_terms":
+        replay["settlements"] = replay["settlements"][1:]
+    elif runner == "unfunded":
+        replay["opening"]["amount_nanos"] = 1_000_000_000
+
+    quotes = [
+        QuoteTick(
+            bond.id,
+            Price.from_str("64.90"),
+            Price.from_str(ask),
+            Quantity.from_int(10),
+            Quantity.from_int(10),
+            at,
+            at,
+        )
+        for at, ask in [(102, "64.95"), (103, "65.00"), (104, "65.00")]
+    ]
+
+    events: list[tuple[str, int]] = []
+    strategy = _bond_stop_strategy(bond, client, strategy_id, events)
+    wire = json.dumps(replay)
+    config = BacktestEngineConfig(bypass_logging=True, run_analysis=False)
+    if runner in ("engine", "missing_terms", "unfunded"):
+        engine = BacktestEngine(config)
+        try:
+            engine.add_bond_strategy_replay_json(wire, bond)
+            engine.add_strategy(strategy)
+            engine.add_data(quotes)
+            engine.run(start=101, end=111)
+            wallet = strategy.cache.account(AccountId("MOEX-001"))
+        finally:
+            engine.dispose()
+    else:
+        catalog = ParquetDataCatalog(str(tmp_path))
+        catalog.write_quotes(quotes)
+
+        run = BacktestRunConfig(
+            venues=[],
+            data=[
+                BacktestDataConfig(
+                    data_type=NautilusDataType.QuoteTick,
+                    catalog=DataCatalogConfig(path=str(tmp_path)),
+                    instrument_id=bond.id,
+                ),
+            ],
+            start=101,
+            end=111,
+            engine=config,
+            raise_exception=True,
+            dispose_on_completion=False,
+            chunk_size=1 if runner == "stream" else None,
+            bond_strategy=(wire, bond),
+        )
+
+        node = BacktestNode([run])
+        try:
+            node.build()
+            node.add_strategy(run.id, strategy)
+            node.run()
+            wallet = node.get_engine_cache(run.id).account(AccountId("MOEX-001"))
+        finally:
+            node.dispose()
+
+    assert wallet is not None
+    rub = Currency.from_str("RUB")
+
+    if runner in ("missing_terms", "unfunded"):
+        assert events == [("released", 103), ("denied", 103)]
+        assert wallet.balance_total(rub) == Money.from_str(
+            "1 RUB" if runner == "unfunded" else "10000 RUB",
+        )
+    else:
+        assert events == [("released", 103), ("submitted", 103), ("accepted", 103), ("filled", 104)]
+        assert wallet.balance_total(rub) == Money.from_str("3469.70 RUB")
+
+
 def _observation_bond() -> Bond:
     return _bond_with_terms()[0]
 
