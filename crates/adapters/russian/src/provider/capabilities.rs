@@ -463,6 +463,11 @@ impl TBankClient {
                     at,
                     max_age_ns,
                 )?;
+                crate::production_risk::check_cash_order_value(
+                    &order,
+                    None,
+                    self.cash_preview_value_limit,
+                )?;
                 let preview = self.delivery_order_estimate(&order, terms).await?;
                 anyhow::ensure!(
                     first.window.received_at <= item.observed_at

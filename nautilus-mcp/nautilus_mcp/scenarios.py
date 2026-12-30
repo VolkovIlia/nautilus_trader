@@ -91,6 +91,26 @@ class Exposure(BaseModel, strict=True, extra="forbid"):
         )
 
 
+class OrderExposure(Exposure):
+    """
+    Also bound the submitted value of each buy and sale including bond interest.
+    """
+
+    max_order_value_rub: Rub
+
+    def order_value_nanos(self) -> int:
+        """
+        Preserve all nine fractional digits independently of the caller's context.
+        """
+        with localcontext() as context:
+            context.prec = 28
+            value = int(Decimal(self.max_order_value_rub).scaleb(9))
+
+        if value <= 0:
+            raise ValueError("Nonpositive cash order value cap")
+        return value
+
+
 class Basket(BaseModel):
     """
     Keep native observations and estimated commissions separate by scenario.
@@ -111,7 +131,7 @@ class Comparison(Observation):
     Report independent previews in request order, without pooling their budgets.
     """
 
-    exposure: Exposure | None
+    exposure: OrderExposure | Exposure | None
     scenarios: list[Basket]
 
 
@@ -120,12 +140,15 @@ class _Plan:
     scenario: Scenario
     route: Route
     requests: list[Request]
+    exposure_limits_json: str | None
+    order_value_nanos: int | None
 
 
 def _prepare(
     inventory: Inventory,
     scenario: Scenario,
     caps: str | None,
+    order_value: int | None,
 ) -> _Plan:
     provider, families = inventory
     kinds = {families[order.uid] for order in scenario.orders}
@@ -151,7 +174,7 @@ def _prepare(
 
     if len({request[0] for request in requests}) != len(requests):
         raise ValueError("Duplicate basket instrument")
-    return _Plan(scenario, route, requests)
+    return _Plan(scenario, route, requests, caps, order_value)
 
 
 def _fees(rows: list[Preview] | list[Capacity]) -> str:
@@ -168,7 +191,6 @@ async def _basket(
     account: str,
     inventory: Inventory,
     plan: _Plan,
-    caps: str | None,
 ) -> Basket:
     scenario, route, requests = plan.scenario, plan.route, plan.requests
     broker = source.account.broker_account.get_secret_value()
@@ -187,6 +209,8 @@ async def _basket(
         )
 
     client = TBankHistoryClient("sandbox", source.token.get_secret_value(), 12)
+    if plan.order_value_nanos is not None:
+        client = client.with_cash_preview_value_limit(plan.order_value_nanos)
     preview = (
         client.preview_cash_orders if route == "securities" else client.preview_delivery_orders
     )
@@ -196,7 +220,7 @@ async def _basket(
         broker,
         requests,
         max_age_ns=MAX_AGE_NS,
-        exposure_limits_json=caps,
+        exposure_limits_json=plan.exposure_limits_json,
     )
     received = time.time_ns()
     if not 0 <= received - started <= MAX_AGE_NS:
@@ -245,18 +269,19 @@ async def _observe(
     account: str,
     source: "Source",
     scenarios: list[Scenario],
-    exposure: Exposure | None,
+    exposure: OrderExposure | Exposure | None,
 ) -> Comparison:
     caps = exposure.native_json() if exposure is not None else None
+    order_value = exposure.order_value_nanos() if isinstance(exposure, OrderExposure) else None
     inventory = _inventory(source)
-    plans = [_prepare(inventory, scenario, caps) for scenario in scenarios]
+    plans = [_prepare(inventory, scenario, caps, order_value) for scenario in scenarios]
     results = []
     started = time.time_ns()
     previous = started
 
     for plan in plans:
         async with asyncio.timeout(30):
-            row = await _basket(source, account, inventory, plan, caps)
+            row = await _basket(source, account, inventory, plan)
 
         if int(row.started_ns) < previous:
             raise ValueError("Overlapping observations")
@@ -285,16 +310,18 @@ def register_scenarios(
     async def compare(
         account: Alias,
         scenarios: Annotated[list[Scenario], Field(min_length=1, max_length=3)],
-        exposure: Exposure | None = None,
+        exposure: OrderExposure | Exposure | None = None,
     ) -> Comparison:
         """
         Compare 1-3 independent sandbox baskets with 1-8 distinct UIDs each.
 
         Use a unique name per basket. Group securities, delivery or derivatives
         separately. Supply whole lots and decimal strings as in orders.preview or
-        risk.limits. Optional RUB caps apply to purchases on cash routes only. Each
-        basket uses a separate observation. Any failure aborts the comparison. No
-        trading permission, submission, funds transfer or reservation.
+        risk.limits. For cash routes the optional order value cap applies to buys and
+        sells, including accrued interest and excluding fees. Purchase and gross
+        exposure caps apply to buys. Omit exposure for derivatives. Each basket uses a
+        separate observation. Any failure aborts the comparison. No trading permission,
+        submission, funds transfer or reservation.
 
         """
         if account not in accounts() or account not in sources:

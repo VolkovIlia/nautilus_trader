@@ -481,6 +481,15 @@ broker estimate must agree with accrued interest before and after the
 request. The estimate does not check the session, available funds or
 holdings and cannot authorize an order.
 
+To bound buys and sales at the submitted price, use
+`client.with_cash_preview_value_limit(max_order_value_rub_nanos)` in Rust
+or Python. Use the returned client for cash price, securities and delivery
+previews. The cap applies to each order and can only be tightened on that
+client. It includes accrued bond interest and excludes commission. A broker
+estimate rounded to kopecks cannot reduce the exact amount being checked.
+Keep the purchase and gross exposure limits for account coverage. Set the
+execution configuration's own `with_cash_order_value_limit` separately.
+
 Use `preview_cash_order` or `preview_cash_orders` with the complete account
 inventory to check available cash and securities. For indexed bonds, these
 methods recheck the settlement date, principal and accrued interest against

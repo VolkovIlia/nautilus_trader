@@ -2062,12 +2062,42 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Discard an exact simulated RUB balance and close a flat sandbox after stopping writers.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[None]", imports = ("typing",)))]
+    fn retire_funded_sandbox_account<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        name: String,
+        expected_rub_nanos: i128,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .retire_funded_sandbox_account(&account, &name, expected_rub_nanos)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Return a client using paced ticker and board lookups for explicit MOEX selections.
     /// This does not change full catalog discovery or the original client.
     fn with_direct_lookups(&self) -> Self {
         Self {
             inner: self.inner.clone().with_direct_lookups(),
         }
+    }
+
+    /// Tighten the per-order RUB nanounit limit on cash buy and sell previews.
+    /// Includes accrued interest and excludes fees. Does not change live admission.
+    fn with_cash_preview_value_limit(&self, max_order_value_rub_nanos: i128) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_cash_preview_value_limit(max_order_value_rub_nanos)
+                .map_err(to_pyvalue_err)?,
+        })
     }
 
     /// Return structured note observations in request order for source last or close.

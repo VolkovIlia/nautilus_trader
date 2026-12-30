@@ -1003,6 +1003,11 @@ impl TBankClient {
             order =
                 order.with_production_bond_nominal(instrument.production_bond_order_nominal()?)?;
         }
+        crate::production_risk::check_cash_order_value(
+            &order,
+            Some(instrument),
+            self.cash_preview_value_limit,
+        )?;
         let order_params = json!({"accountId": account, "instrumentId": order.uid(), "price": order.cash_limit()?});
         let limits = self
             .post("OrdersService", "GetMaxLots", order_params.clone())

@@ -7443,6 +7443,22 @@ async def test_production_cash_rollover_validates_scope_and_deadline_before_wait
         await client.audit_production_cash_rollover(provider, "account", midnight + 1)
 
 
+@pytest.mark.parametrize("environment", ["production", "sandbox"])
+def test_cash_preview_value_limit_only_tightens(environment: str) -> None:
+    """
+    Preserve the account-independent preview cap across immutable client builders.
+    """
+    client = TBankHistoryClient(environment, "test-token")
+    cap = 1_000_000_000_001
+    limited = client.with_cash_preview_value_limit(cap).with_direct_lookups()
+    tighter = limited.with_cash_preview_value_limit(cap - 1)
+    assert limited.with_cash_preview_value_limit(cap)
+    assert client.with_cash_preview_value_limit(cap + 1)
+    for invalid in (0, -1, cap, cap + 1):
+        with pytest.raises(ValueError, match="cash preview value limit"):
+            tighter.with_cash_preview_value_limit(invalid)
+
+
 @pytest.mark.asyncio
 async def test_production_cash_rollover_archive_validates_limits_before_waiting(
     tmp_path: Path,
@@ -18217,6 +18233,8 @@ async def test_sandbox_admin_rejects_production_before_network() -> None:
         await client.sandbox_pay_in("account", "demo", Money.from_str("10 RUB"))
     with pytest.raises(RuntimeError, match="sandbox endpoint required"):
         await client.close_empty_sandbox_account("account", "demo")
+    with pytest.raises(RuntimeError, match="sandbox endpoint required"):
+        await client.retire_funded_sandbox_account("account", "demo", 1)
 
 
 @pytest.mark.asyncio
@@ -18233,3 +18251,7 @@ async def test_sandbox_admin_rejects_invalid_funding_and_identity() -> None:
         await client.open_sandbox_account(" demo")
     with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
         await client.close_empty_sandbox_account("../account", "demo")
+
+    for amount in (0, -1):
+        with pytest.raises(RuntimeError, match="expected positive simulated RUB balance"):
+            await client.retire_funded_sandbox_account("account", "demo", amount)

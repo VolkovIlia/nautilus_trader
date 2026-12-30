@@ -510,6 +510,7 @@ impl CandleHistory {
 
 #[derive(Clone, Debug)]
 pub struct TBankClient {
+    pub(crate) cash_preview_value_limit: Option<i128>,
     pub(crate) snapshot_terms: Option<std::sync::Arc<TermsBook>>,
     pub(crate) max_book_age_ns: Option<NonZeroU64>,
     pub(crate) initial_quote_max_age_ns: Option<NonZeroU64>,
@@ -1798,6 +1799,7 @@ impl TBankClient {
         );
         Ok(Self {
             direct_lookups: false,
+            cash_preview_value_limit: None,
             http: transport(timeout_secs)?,
             iss: Arc::default(),
             max_book_age_ns: None,

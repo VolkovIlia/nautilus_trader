@@ -176,6 +176,12 @@ opening the account. Store broker IDs privately.
   Stop all writers first. It checks active orders, stops, positions, cash
   and blocked balances, then confirms disappearance from open accounts.
   The broker can change state between the checks and closure.
+- `retire_funded_sandbox_account(account, name, expected_rub_nanos)` closes
+  an unused sandbox and discards its simulated RUB. Archive the journal and
+  broker evidence and stop all writers first. The same checks apply except
+  that the free RUB balance must match the specified positive amount exactly
+  in nanounits. Any other nonzero currency blocks retirement. Recheck account
+  status after an ambiguous response before considering a retry.
 
 These commands do not automatically retry mutations. A timeout, cancellation
 or failed verification can occur after the broker has applied a change.

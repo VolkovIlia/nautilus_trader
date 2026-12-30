@@ -130,6 +130,39 @@ async def test_alternatives_use_one_native_batch_each(feed: Feed) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["securities", "delivery"])
+async def test_native_preview_value_limit(feed: Feed, route: str) -> None:
+    """
+    Route every cash leg to the bounded client and preserve the operator's precision.
+    """
+    server, factory = feed
+    base = factory.return_value
+    capped = base.with_cash_preview_value_limit.return_value
+    exposure = CAPS | {"max_order_value_rub": "1000.000000009"}
+    request = REQUEST | {"exposure": exposure}
+
+    if route == "delivery":
+        basket = {"name": "currency", "orders": [ORDER | {"uid": "cny", "price": "11.25"}]}
+        request = request | {"account": "fx", "scenarios": [basket]}
+        capped.preview_delivery_orders = AsyncMock(return_value=[_quote()])
+    else:
+        capped.preview_cash_orders = AsyncMock(side_effect=base.preview_cash_orders.side_effect)
+
+    async with create_connected_server_and_client_session(server) as client:
+        with localcontext() as context:
+            context.prec = 4
+            result = await client.call_tool(TOOL, request)
+
+    assert not result.isError, result
+    assert result.structuredContent is not None
+    assert result.structuredContent["exposure"] == exposure
+    assert base.with_cash_preview_value_limit.call_count == len(request["scenarios"])
+    base.with_cash_preview_value_limit.assert_called_with(1_000_000_000_009)
+    base.preview_cash_orders.assert_not_awaited()
+    base.preview_delivery_orders.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_delivery_route(feed: Feed) -> None:
     """
     Use native delivery coverage for currency lots.
@@ -195,6 +228,9 @@ async def test_derivative_alternative(tmp_path: Path, monkeypatch: pytest.Monkey
         {"scenarios": [PAIR, SINGLE | {"orders": [ORDER, ORDER]}]},
         {"scenarios": [PAIR, SINGLE | {"orders": [ORDER | {"uid": "unknown"}]}]},
         {"scenarios": [PAIR, SINGLE | {"orders": [ORDER | {"price": "0"}]}]},
+        {"exposure": CAPS | {"max_order_value_rub": "0"}},
+        {"exposure": CAPS | {"max_order_value_rub": "1.0000000001"}},
+        {"exposure": CAPS | {"max_order_value_rub": 1.0}},
         {"exposure": CAPS | {"max_purchase_rub": "0"}},
         {"exposure": CAPS | {"max_purchase_rub": 1.0}},
     ],

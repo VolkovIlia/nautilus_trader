@@ -335,22 +335,30 @@ impl PurchaseCost {
     }
 }
 
+pub(crate) fn check_cash_order_value(
+    order: &PreparedOrder,
+    bond: Option<&crate::provider::VerifiedInstrument>,
+    cap: Option<i128>,
+) -> anyhow::Result<()> {
+    let Some(cap) = cap else {
+        return Ok(());
+    };
+    let units = order.native_units(order.lots())?;
+    let value = order.cash_limit_value_with_reference(bond, units)?;
+    anyhow::ensure!(
+        units > 0 && value > 0 && value <= cap,
+        "production cash order limit value exceeds cap"
+    );
+    Ok(())
+}
+
 impl ProductionAdmissionRisk {
     pub(crate) fn check_order_value(
         &self,
         order: &PreparedOrder,
         bond: Option<&crate::provider::VerifiedInstrument>,
     ) -> anyhow::Result<()> {
-        let Some(cap) = self.max_order_value_rub_nanos else {
-            return Ok(());
-        };
-        let units = order.native_units(order.lots())?;
-        let value = order.cash_limit_value_with_reference(bond, units)?;
-        anyhow::ensure!(
-            units > 0 && value > 0 && value <= cap,
-            "production cash order limit value exceeds cap"
-        );
-        Ok(())
+        check_cash_order_value(order, bond, self.max_order_value_rub_nanos)
     }
 
     pub(crate) fn validate_repricing(

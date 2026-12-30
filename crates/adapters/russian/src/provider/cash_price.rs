@@ -79,6 +79,27 @@ impl TBankInstrumentUniverse {
 }
 
 impl TBankClient {
+    /// Cap each cash preview at the submitted price in RUB nanounits on either side.
+    /// Includes accrued interest and excludes commission. Covers securities and
+    /// delivery previews only. Configure the execution client's limit separately.
+    ///
+    /// # Errors
+    /// Returns an error if the limit is nonpositive or exceeds a previously set limit.
+    pub fn with_cash_preview_value_limit(
+        mut self,
+        max_order_value_rub_nanos: i128,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            max_order_value_rub_nanos > 0
+                && self
+                    .cash_preview_value_limit
+                    .is_none_or(|cap| max_order_value_rub_nanos <= cap),
+            "invalid or increased cash preview value limit"
+        );
+        self.cash_preview_value_limit = Some(max_order_value_rub_nanos);
+        Ok(self)
+    }
+
     /// Estimate a whole-lot share, fund or bond limit without submitting an order.
     /// Prices are RUB per unit for equities and clean percentages for bonds.
     /// No session availability, ownership, cash coverage or order permission is inferred.
@@ -570,6 +591,11 @@ impl TBankClient {
                 pricing.indexed_board,
             )?)?;
         }
+        crate::production_risk::check_cash_order_value(
+            &order,
+            Some(item),
+            self.cash_preview_value_limit,
+        )?;
         let response = if bond && self.environment() == Environment::Sandbox {
             self.sandbox_bond_price_response(&order, terms).await?
         } else {
@@ -656,6 +682,75 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Share, 2_005_000_000_000)]
+    #[case(InstrumentFamily::Fund, 2_005_000_000_000)]
+    #[case(InstrumentFamily::Bond, 20_090_000_000_000)]
+    #[case(InstrumentFamily::Currency, 20_050_000_000)]
+    fn cash_preview_value_uses_exact_admission_units(
+        #[case] family: InstrumentFamily,
+        #[case] expected: i128,
+    ) {
+        use nautilus_model::enums::OrderSide;
+
+        use crate::production_risk::check_cash_order_value;
+
+        let (mut item, mut terms) = if family == InstrumentFamily::Bond {
+            crate::orders::tests::bond_fixture()
+        } else {
+            crate::orders::tests::fixture()
+        };
+        item.manifest.family = family;
+
+        if family == InstrumentFamily::Currency {
+            terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(100),
+            };
+        }
+        let client = TBankClient::new(Environment::Sandbox, "fixture".into(), 1).unwrap();
+        assert!(client.clone().with_cash_preview_value_limit(0).is_err());
+        let exact = client.with_cash_preview_value_limit(expected).unwrap();
+        let lower = exact
+            .clone()
+            .with_cash_preview_value_limit(expected - 1)
+            .unwrap()
+            .with_direct_lookups();
+        assert!(
+            lower
+                .clone()
+                .with_cash_preview_value_limit(expected)
+                .is_err()
+        );
+
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            let mut order = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("VALUE-PREVIEW"),
+                &item,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                Decimal::from(20),
+                Some(Decimal::new(10025, 2)),
+                11.into(),
+                10,
+            )
+            .unwrap();
+
+            if family == InstrumentFamily::Bond {
+                order = order
+                    .with_production_bond_nominal(Decimal::from(1000))
+                    .unwrap();
+            }
+            check_cash_order_value(&order, Some(&item), exact.cash_preview_value_limit).unwrap();
+            assert!(
+                check_cash_order_value(&order, Some(&item), lower.cash_preview_value_limit)
+                    .is_err()
+            );
+        }
+    }
 
     #[rstest::rstest]
     fn indexed_price_requires_verified_settlement_face_and_accrual() {

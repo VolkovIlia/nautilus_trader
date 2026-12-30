@@ -58,7 +58,7 @@ fn balance(raw: &Value) -> anyhow::Result<ExactMoney> {
     Ok(value)
 }
 
-fn check_empty(account: &str, raw: Value) -> anyhow::Result<()> {
+fn check_flat(account: &str, raw: Value, expected_rub_nanos: i128) -> anyhow::Result<()> {
     for field in ["money", "blocked"] {
         let rows = raw[field]
             .as_array()
@@ -70,15 +70,28 @@ fn check_empty(account: &str, raw: Value) -> anyhow::Result<()> {
         );
     }
     let positions: Positions = serde_json::from_value(raw)?;
+    let mut rub = 0;
+
+    for amount in cash(positions.money, false)? {
+        if amount.currency == Currency::RUB() {
+            rub = amount.amount_nanos;
+        } else {
+            anyhow::ensure!(
+                amount.amount_nanos == 0,
+                "unexpected foreign sandbox balance"
+            );
+        }
+    }
+    anyhow::ensure!(
+        expected_rub_nanos >= 0 && rub == expected_rub_nanos,
+        "unexpected sandbox RUB balance"
+    );
     anyhow::ensure!(
         positions.account_id == account
             && !positions.limits_loading_in_progress
             && positions.securities.is_empty()
             && positions.options.is_empty()
             && positions.futures.is_empty()
-            && cash(positions.money, false)?
-                .iter()
-                .all(|m| m.amount_nanos == 0)
             && cash(positions.blocked, true)?
                 .iter()
                 .all(|m| m.amount_nanos == 0),
@@ -171,6 +184,37 @@ impl TBankClient {
         account: &str,
         name: &str,
     ) -> anyhow::Result<()> {
+        self.close_flat_sandbox(account, name, 0).await
+    }
+
+    /// Retire a flat sandbox account and discard exactly the specified simulated RUB.
+    /// Stop all writers first. Inventory checks and broker closure are separate requests.
+    ///
+    /// # Errors
+    /// Returns an error if the endpoint is production, the name or balance differs,
+    /// the expected balance is nonpositive, orders, stops, holdings or blocked funds remain,
+    /// or closure cannot be confirmed.
+    pub async fn retire_funded_sandbox_account(
+        &self,
+        account: &str,
+        name: &str,
+        expected_rub_nanos: i128,
+    ) -> anyhow::Result<()> {
+        sandbox_name(self.environment(), name)?;
+        anyhow::ensure!(
+            expected_rub_nanos > 0,
+            "expected positive simulated RUB balance"
+        );
+        self.close_flat_sandbox(account, name, expected_rub_nanos)
+            .await
+    }
+
+    async fn close_flat_sandbox(
+        &self,
+        account: &str,
+        name: &str,
+        expected_rub_nanos: i128,
+    ) -> anyhow::Result<()> {
         self.named_sandbox(account, name).await?;
         let orders = reconciliation::read_active_orders(self, account).await?;
         anyhow::ensure!(
@@ -179,10 +223,11 @@ impl TBankClient {
         );
         self.account_no_stops(account).await?;
         let body = json!({"accountId":account});
-        check_empty(
+        check_flat(
             account,
             self.post("SandboxService", "GetSandboxPositions", body.clone())
                 .await?,
+            expected_rub_nanos,
         )?;
         let result = self
             .post("SandboxService", "CloseSandboxAccount", body)
@@ -240,8 +285,8 @@ mod tests {
     fn sandbox_close_requires_zero_settled_inventory() {
         let raw = json!({"accountId":"a","limitsLoadingInProgress":false,"securities":[],"futures":[],"options":[],
             "money":[{"currency":"rub","units":"0","nano":0}],"blocked":[]});
-        check_empty("a", raw.clone()).unwrap();
-        assert!(check_empty("b", raw.clone()).is_err());
+        check_flat("a", raw.clone(), 0).unwrap();
+        assert!(check_flat("b", raw.clone(), 0).is_err());
         for (field, value) in [
             ("limitsLoadingInProgress", json!(true)),
             ("money", json!([{"currency":"rub","units":"0","nano":1}])),
@@ -262,7 +307,27 @@ mod tests {
         ] {
             let mut changed = raw.clone();
             changed[field] = value;
-            assert!(check_empty("a", changed).is_err(), "{field}");
+            assert!(check_flat("a", changed.clone(), 0).is_err(), "{field}");
+            if field != "money" {
+                changed["money"][0]["nano"] = json!(1);
+                assert!(check_flat("a", changed, 1).is_err(), "{field}");
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn retirement_requires_exact_positive_rub_without_other_cash() {
+        let mut raw = json!({"accountId":"a","limitsLoadingInProgress":false,"securities":[],"futures":[],"options":[],
+            "money":[{"currency":"rub","units":"3","nano":7}],"blocked":[]});
+        let expected = 3_000_000_007;
+        check_flat("a", raw.clone(), expected).unwrap();
+        for other in [0, expected - 1, expected + 1] {
+            assert!(check_flat("a", raw.clone(), other).is_err());
+        }
+        raw["money"].as_array_mut().unwrap().push(Value::Null);
+        for currency in ["usd", "rub"] {
+            raw["money"][1] = json!({"currency":currency,"units":"1","nano":0});
+            assert!(check_flat("a", raw.clone(), expected).is_err());
         }
     }
 }

@@ -524,11 +524,20 @@ using the price conventions above.
       "orders": [{"uid": "approved-uid", "side": "BUY", "lots": 2, "price": "250.00"}]
     }
   ],
-  "exposure": {"max_purchase_rub": "1000", "max_gross_exposure_rub": "3000"}
+  "exposure": {
+    "max_order_value_rub": "1000",
+    "max_purchase_rub": "1000",
+    "max_gross_exposure_rub": "3000"
+  }
 }
 ```
 
-The optional purchase caps apply to all alternatives. Omit `exposure` when
+The optional `max_order_value_rub` bounds each cash purchase and sale at the
+submitted price, including accrued interest and excluding fees. Both purchase
+caps remain required when supplying `exposure`. They apply to buys in every
+alternative. Use positive RUB strings with up to nine fractional digits.
+A tighter cap on the preview does not change the execution client's policy.
+Omit `exposure` when
 comparing derivatives. Each alternative has its own observation window and
 estimated commission. A failed preview aborts the comparison. The tool
 submits no orders and reserves no money.
