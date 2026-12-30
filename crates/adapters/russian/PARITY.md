@@ -2793,7 +2793,13 @@ a position ID targets the strategy's NETTING position. For a different
 cycle, pass the original `position_id` explicitly.
 The mixed route checks the strategy, instrument, side and remaining size of
 that cycle. Existing title, collateral, rate and monetary limits still apply.
-Pending bond purchases cannot fund a sale before settlement. A halted
+Pending bond purchases cannot fund a sale before settlement.
+
+On dedicated bond replays and simulated LiveNode cash accounts, use a GTD
+reduce-only sale in REDUCING. The risk engine requires a matching opening
+fill on the original route and enough settled, unreserved title in the same
+cycle. An existing reduce-only sale can be repriced or reduced in size.
+Broker-reported bond submissions still require ACTIVE. A halted
 engine denies new submissions. Cancels remain available in either state.
 
 The strategy can declare marks for its registered instruments before

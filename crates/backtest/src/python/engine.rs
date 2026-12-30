@@ -4243,10 +4243,13 @@ for boundary in (3, 4):
 
     #[rstest]
     fn moex_bond_quote_python_strategy_round_trip() {
+        use std::rc::Rc;
+
+        use nautilus_common::timer::{TimeEvent, TimeEventCallback};
         use nautilus_core::UnixNanos;
         use nautilus_model::{
             data::{NautilusDataType, QuoteTick},
-            enums::{BookType, OrderSide, TimeInForce},
+            enums::{BookType, OrderSide, TimeInForce, TradingState},
             financial::{
                 DatedTerms, ExactMoney, MarginRates, MoneyTerms, QuoteConvention, TermsBook,
             },
@@ -4435,7 +4438,27 @@ expected = [(3, "1", "1.00 RUB"), (4, "1", "0.00 RUB"), (8, "2", "1.00 RUB")]
                     true,
                 )
                 .unwrap();
+            let risk = engine.0.kernel().risk_engine.clone();
+            let reduce: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                risk.borrow_mut().set_trading_state(TradingState::Reducing);
+            });
+            engine
+                .0
+                .kernel()
+                .clock
+                .borrow_mut()
+                .set_time_alert_ns(
+                    "reduce-after-entry",
+                    5_u64.into(),
+                    Some(TimeEventCallback::from(reduce)),
+                    Some(false),
+                )
+                .unwrap();
             engine.py_run(Some(1), Some(11), None, false).unwrap();
+            assert_eq!(
+                engine.0.kernel().risk_engine.borrow().trading_state(),
+                TradingState::Reducing
+            );
             py.run(
                 c_str!(
                     r#"

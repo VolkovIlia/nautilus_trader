@@ -2957,6 +2957,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     #[case] outcome: OrderStatus,
     #[case] units: u32,
     #[values(false, true)] implicit: bool,
+    #[values(false, true)] reducing: bool,
     trader_id: TraderId,
     account_id: AccountId,
 ) {
@@ -2968,6 +2969,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         },
     };
     use nautilus_model::{
+        enums::TradingState,
         events::OrderInitialized,
         financial::{
             CashAuthority, ExactMoney, FinancialProjection, FinancialScope, PublishedBondQuote,
@@ -3201,6 +3203,13 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         requested_client
     );
     risk.set_max_notional_per_order(id, Decimal::from(992 * units));
+
+    if reducing {
+        risk.set_trading_state(TradingState::Reducing);
+        assert!(reserve(&mut risk, &mut ledger.borrow_mut()).is_err());
+        assert_eq!(ledger.borrow().revision(), 0);
+        risk.set_trading_state(TradingState::Active);
+    }
 
     if !implicit {
         let event = lane
@@ -3524,6 +3533,64 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     clock.expected_revision = projection.revision();
     evidence.quote.borrow_mut().clone_from(&sale_quote);
     drop(projection);
+
+    if reducing {
+        let revision = ledger.borrow().revision();
+        risk.set_trading_state(TradingState::Halted);
+        assert!(
+            risk.reserve_sandbox_bond_order(
+                account_id,
+                &mut ledger.borrow_mut(),
+                &lane,
+                &sale_command,
+                &book,
+                &sale_quote,
+                fee,
+                &clock,
+                1,
+            )
+            .is_err()
+        );
+        assert_eq!(ledger.borrow().revision(), revision);
+        risk.set_trading_state(TradingState::Reducing);
+        let mut unflagged = sale_command.clone();
+        let other_id = ClientOrderId::from("SELL-UNFLAGGED");
+        unflagged.client_order_id = other_id;
+        unflagged.command_id = UUID4::new();
+        unflagged.order_init.client_order_id = other_id;
+        unflagged.order_init.event_id = UUID4::new();
+        unflagged.order_init.reduce_only = false;
+        let order = OrderAny::from_events(vec![OrderEventAny::Initialized(
+            unflagged.order_init.clone(),
+        )])
+        .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, command.position_id, requested_client, false)
+            .unwrap();
+        let error = risk
+            .reserve_sandbox_bond_order(
+                account_id,
+                &mut ledger.borrow_mut(),
+                &lane,
+                &unflagged,
+                &book,
+                &sale_quote,
+                fee,
+                &clock,
+                1,
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("reduce-only bond sale"),
+            "{error}"
+        );
+        assert_eq!(ledger.borrow().revision(), revision);
+        assert_eq!(
+            view.available_bond_quantity(&id, &account_id),
+            Some(quantity)
+        );
+    }
     risk.execute(TradingCommand::SubmitOrder(sale_command));
     let mut projection = ledger.borrow_mut();
     assert_eq!(
@@ -3562,6 +3629,28 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         change.client_id = requested_client;
         change.price = None;
         change.quantity = Some(Quantity::from(1));
+
+        if reducing {
+            let revision = ledger.borrow().revision();
+            let mut increase = change.clone();
+            increase.quantity = Some(Quantity::from(3));
+            let error = risk
+                .modify_bond_reservations(
+                    account_id,
+                    &mut ledger.borrow_mut(),
+                    &lane,
+                    &book,
+                    evidence.as_ref(),
+                    &[increase],
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("non-increasing"), "{error}");
+            assert_eq!(ledger.borrow().revision(), revision);
+            assert_eq!(
+                cache.borrow().order(&sell).unwrap().quantity(),
+                Quantity::from(2)
+            );
+        }
         risk.execute(TradingCommand::ModifyOrder(change));
         assert_eq!(
             cache.borrow().order(&sell).unwrap().quantity(),

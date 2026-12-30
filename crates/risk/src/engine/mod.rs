@@ -1383,7 +1383,7 @@ impl RiskEngine {
     /// financial reservation immediately after success; this does not dispatch.
     ///
     /// # Errors
-    /// Returns an error if it encounters non-active trading state, wallet drift, non-cash
+    /// Returns an error if it encounters a prohibited trading state, wallet drift, non-cash
     /// accounts, invalid quotation economics, exceeded notional or submission rate.
     #[expect(clippy::too_many_arguments)]
     pub fn admit_bond_submit(
@@ -1446,10 +1446,41 @@ impl RiskEngine {
                 || Self::is_persistence_exit(&self.cache.borrow(), command),
             PERSISTENCE_UNAVAILABLE
         );
-        anyhow::ensure!(
-            self.trading_state == TradingState::Active,
-            "bond submissions require active trading state"
-        );
+
+        match self.trading_state {
+            TradingState::Active => {}
+            TradingState::Halted => anyhow::bail!("bond submissions halted"),
+            TradingState::Reducing => {
+                let init = &command.order_init;
+                anyhow::ensure!(
+                    init.reduce_only
+                        && init.order_side == OrderSide::Sell
+                        && init.quantity.is_positive()
+                        && init.instrument_id == bond.id()
+                        && init.trader_id == command.trader_id
+                        && init.strategy_id == command.strategy_id
+                        && init.client_order_id == command.client_order_id,
+                    "reducing requires a reduce-only bond sale"
+                );
+                let position = command
+                    .position_id
+                    .context("missing bond reduction target")?;
+                let lane = BondCommandLane {
+                    scope: projection.scope().clone(),
+                    trader_id: command.trader_id,
+                    strategy_id: command.strategy_id,
+                    client_id: command.client_id,
+                };
+                let key = lane.financial_position_id(bond.id(), position)?;
+                let cache = self.cache.try_borrow()?;
+                anyhow::ensure!(
+                    BondCommandLane::settled_position_owner(&cache, account_id, bond.id(), &key)
+                        == Some((command.strategy_id, position))
+                        && projection.available_bond_title(&key)? >= init.quantity.as_decimal(),
+                    "bond reduction requires owned, available settled title"
+                );
+            }
+        }
         anyhow::ensure!(
             command.instrument_id == bond.id()
                 && command.ts_init <= now
@@ -1716,6 +1747,42 @@ impl RiskEngine {
         cache.order_owned(&id).context("missing native bond order")
     }
 
+    fn is_bond_exit_change(command: &ModifyOrder, order: &OrderAny) -> bool {
+        order.is_sell()
+            && order.is_reduce_only()
+            && command.quantity.is_none_or(|qty| qty <= order.quantity())
+    }
+
+    fn check_bond_exit_change(
+        &self,
+        account: AccountId,
+        lane: &BondCommandLane,
+        command: &ModifyOrder,
+        order: &OrderAny,
+        reserved_position: &str,
+    ) -> anyhow::Result<()> {
+        let cache = self.cache.try_borrow()?;
+        let position = cache
+            .position_id(&command.client_order_id)
+            .copied()
+            .context("missing bond reduction target")?;
+        // This order already holds the title. Repricing cannot borrow
+        // another order's reservation or increase the unfilled quantity.
+        anyhow::ensure!(
+            Self::is_bond_exit_change(command, order)
+                && lane.financial_position_id(command.instrument_id, position)?
+                    == reserved_position
+                && BondCommandLane::settled_position_owner(
+                    &cache,
+                    account,
+                    command.instrument_id,
+                    reserved_position
+                ) == Some((command.strategy_id, position)),
+            "reducing permits only an owned, non-increasing reduce-only bond sale"
+        );
+        Ok(())
+    }
+
     /// Atomically re-reserve a native batch and mirror its updates. The caller
     /// publishes the returned observations after releasing its ledger borrow.
     ///
@@ -1735,7 +1802,7 @@ impl RiskEngine {
         anyhow::ensure!(
             !commands.is_empty()
                 && !self.persistence_restricted()
-                && self.trading_state == TradingState::Active
+                && self.trading_state != TradingState::Halted
                 && projection.scope() == &lane.scope
                 && lane.scope.account == account.to_string()
                 && projection.cash_authority() == CashAuthority::Calculated,
@@ -1752,6 +1819,10 @@ impl RiskEngine {
             let prior = staged
                 .reserved_bond_order(&key)
                 .context("missing bond reservation")?;
+
+            if self.trading_state == TradingState::Reducing {
+                self.check_bond_exit_change(account, lane, &command, &order, &prior.position_id)?;
+            }
             let price = command
                 .price
                 .or_else(|| order.price())
@@ -3629,6 +3700,20 @@ impl RiskEngine {
 
         let state_reason = match self.trading_state {
             TradingState::Halted => Some(OrderDeniedReason::TradingHalted.to_string()),
+            // The calculated bond route rechecks the reservation and its
+            // original position before it commits a change.
+            TradingState::Reducing
+                if self.bond_submit_routes.contains_key(&command.instrument_id)
+                    && self
+                        .dated_modify_routes
+                        .contains_key(&command.instrument_id)
+                    && !self
+                        .reported_bond_routes
+                        .contains_key(&command.instrument_id)
+                    && Self::is_bond_exit_change(command, &order) =>
+            {
+                None
+            }
             TradingState::Reducing => Some(
                 OrderDeniedReason::TradingStateReducing {
                     order_side: order.order_side(),
