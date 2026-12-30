@@ -1621,7 +1621,8 @@ impl Position {
     /// The settlement closes the current cycle at `close.close_price` and books its realized PnL
     /// without an order fill. Fill quantities and commissions stay as filled. The close is
     /// recorded in the replay history, so [`Self::is_settled`] holds until a later fill reopens
-    /// the position.
+    /// the position. For reported bonds the close must be at par after the last fill.
+    /// The account ledger supplies realized PnL from the confirmed principal credit.
     ///
     /// # Errors
     ///
@@ -1688,26 +1689,41 @@ impl Position {
         close: InstrumentClose,
         commission: Option<Money>,
     ) -> anyhow::Result<()> {
-        if self.side == PositionSide::Flat {
-            return Ok(());
-        }
+        if self.instrument_class == InstrumentClass::Bond {
+            self.validate_instrument_close(close)?;
+            anyhow::ensure!(
+                self.side == PositionSide::Long
+                    && commission.is_none()
+                    && close.ts_event > self.ts_last
+                    && close.ts_init >= close.ts_event
+                    && price(close.close_price)? == Decimal::ONE_HUNDRED,
+                "invalid reported bond redemption"
+            );
+            // Par is a percentage. Only the dated principal ledger knows the
+            // remaining nominal and can recognize cash and realized PnL.
+            self.cost_open = Decimal::ZERO;
+        } else {
+            if self.side == PositionSide::Flat {
+                return Ok(());
+            }
 
-        let last_px = price(close.close_price)?;
-        let qty = self.signed_qty.abs();
-        let commission = commission.filter(|fee| !fee.is_zero());
-        let commission_pnl = match commission {
-            Some(fee) if fee.currency == self.settlement_currency => amount(fee)?,
-            _ => Decimal::ZERO,
-        };
+            let last_px = price(close.close_price)?;
+            let qty = self.signed_qty.abs();
+            let commission = commission.filter(|fee| !fee.is_zero());
+            let commission_pnl = match commission {
+                Some(fee) if fee.currency == self.settlement_currency => amount(fee)?,
+                _ => Decimal::ZERO,
+            };
 
-        let commission_total = commission
-            .map(|fee| self.commission_total(fee))
-            .transpose()?;
+            let commission_total = commission
+                .map(|fee| self.commission_total(fee))
+                .transpose()?;
 
-        self.close_fill(last_px, qty, qty, commission_pnl)?;
+            self.close_fill(last_px, qty, qty, commission_pnl)?;
 
-        if let Some(total) = commission_total {
-            self.commissions.insert(total.currency, total);
+            if let Some(total) = commission_total {
+                self.commissions.insert(total.currency, total);
+            }
         }
 
         self.side = PositionSide::Flat;

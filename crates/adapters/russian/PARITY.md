@@ -6584,7 +6584,11 @@ the credits under `tbank.bond_principal.v1`. Amounts are RUB nanounits and
 nominals are decimal strings in RUB per bond. The broker payment must match
 the change in nominal times the independently reconstructed quantity.
 Partial repayment preserves the quantity and releases proportional clean
-basis. Final repayment closes the position without adding a sell execution.
+basis. Final repayment records a native `InstrumentClose` at par at the
+credit timestamp. The position retains its actual fills and has no closing
+order. After a restart, `Portfolio` requires the matching principal posting
+to value this closed position. The credit contributes to realized PnL
+without creating a sale or a synthetic trade in execution analytics.
 
 This path requires an executed cash credit, matching Moscow payment date,
 complete trade reports and verified terms. Fixed-face redemption requires

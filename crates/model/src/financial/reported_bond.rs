@@ -20,7 +20,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use crate::{
-    enums::{InstrumentClass, OrderSide},
+    enums::{InstrumentClass, InstrumentCloseType, OrderSide},
     events::AccountState,
     identifiers::{AccountId, InstrumentId, TradeId},
     position::{Position, PositionReplayEvent},
@@ -111,11 +111,55 @@ impl ReportedBondValuation {
         }
     }
 
+    fn verify_close(event: &AccountState, position: &Position, row: &Value) -> Option<()> {
+        let last = position.events.last()?;
+        let Some(link) = row.get("redemption") else {
+            return (!position.is_settled() && last.ts_event == position.ts_last).then_some(());
+        };
+        let PositionReplayEvent::InstrumentClosed(close) = position.replay_events.last()? else {
+            return None;
+        };
+        let postings = event
+            .info
+            .as_ref()?
+            .get(link["postings"].as_str()?)?
+            .as_array()?;
+        let mut matches = postings
+            .iter()
+            .filter(|p| p["operation_id"] == link["operation_id"]);
+        let credit = matches.next()?;
+        let units = Decimal::from(credit["units"].as_i64()?);
+        let nominal = Decimal::from_str_exact(credit["nominal_before"].as_str()?).ok()?;
+        let nanos = credit["amount_nanos"].as_str()?.parse::<i128>().ok()?;
+        (matches.next().is_none()
+            && !link["operation_id"].as_str()?.is_empty()
+            && credit["instrument_id"] == position.instrument_id.to_string()
+            && credit["ts_event"].as_u64()? == close.ts_event.as_u64()
+            && Decimal::from_str_exact(credit["nominal_after"].as_str()?)
+                .ok()?
+                .is_zero()
+            && units > Decimal::ZERO
+            && units == position.settled_signed_qty()?
+            && nanos > 0
+            && nominal.checked_mul(units)? == Decimal::try_from_i128_with_scale(nanos, 9).ok()?
+            && position.closing_order_id.is_none()
+            && position.ts_closed == Some(close.ts_event)
+            && position.ts_last == close.ts_event
+            && close.instrument_id == position.instrument_id
+            && close.close_type == InstrumentCloseType::ContractExpired
+            && close.close_price.as_decimal() == Decimal::ONE_HUNDRED
+            && last.ts_event < close.ts_event
+            && close.ts_event <= close.ts_init
+            && close.ts_init <= event.ts_event)
+            .then_some(())
+    }
+
     /// Bind the latest reported state to the actual position, including its last fill.
     /// No identifier from external JSON is interned during lookup.
     #[must_use]
     pub fn resolve(event: &AccountState, position: &Position, now: UnixNanos) -> Option<Self> {
         let v = Self::row(event, position.instrument_id)?;
+        Self::verify_close(event, position, v)?;
         let last = position.events.last()?;
         let currency = position.settlement_currency;
         let quantity = Decimal::from_str_exact(v["quantity"].as_str()?).ok()?;
@@ -140,7 +184,6 @@ impl ReportedBondValuation {
             || v["currency"] != currency.code.as_str()
             || v["last_trade"] != last.trade_id.to_string()
             || v["last_fill_at"].as_u64()? != last.ts_event.as_u64()
-            || last.ts_event != position.ts_last
             || last.ts_event > observed_at
             || observed_at != event.ts_event
             || observed_at > now
@@ -203,35 +246,45 @@ impl ReportedBondValuation {
         let mut opened_at = None;
         let mut last = None;
 
-        for entry in &position.replay_events {
-            let PositionReplayEvent::Filled(fill) = entry else {
-                return None;
-            };
+        let mut entries = position.replay_events.iter();
+        while let Some(entry) = entries.next() {
+            let (at, execution) = match entry {
+                PositionReplayEvent::Filled(fill) => {
+                    if fill.account_id != value.account
+                        || fill.instrument_id != value.instrument
+                        || fill.last_qty.is_zero()
+                        || last.is_some_and(|(at, _)| at > fill.ts_event)
+                    {
+                        return None;
+                    }
+                    last = Some((fill.ts_event, fill.trade_id));
+                    opened_at.get_or_insert(fill.ts_event);
+                    ids.push(fill.trade_id);
+                    let qty = fill.last_qty.as_decimal();
+                    quantity = match fill.order_side {
+                        OrderSide::Buy => quantity.checked_add(qty)?,
+                        OrderSide::Sell => quantity.checked_sub(qty)?,
+                    };
 
-            if fill.account_id != value.account
-                || fill.instrument_id != value.instrument
-                || fill.last_qty.is_zero()
-                || last.is_some_and(|(at, _)| at > fill.ts_event)
-            {
-                return None;
-            }
-            last = Some((fill.ts_event, fill.trade_id));
-            opened_at.get_or_insert(fill.ts_event);
-            ids.push(fill.trade_id);
-            let qty = fill.last_qty.as_decimal();
-            quantity = match fill.order_side {
-                OrderSide::Buy => quantity.checked_add(qty)?,
-                OrderSide::Sell => quantity.checked_sub(qty)?,
-            };
+                    if quantity < Decimal::ZERO {
+                        return None;
+                    }
 
-            if quantity < Decimal::ZERO {
-                return None;
-            }
+                    (fill.ts_event, Some(fill.event_id))
+                }
+                PositionReplayEvent::InstrumentClosed(close)
+                    if entries.len() == 0 && position.settled_signed_qty()? == quantity =>
+                {
+                    quantity = Decimal::ZERO;
+                    (close.ts_event, None)
+                }
+                _ => return None,
+            };
 
             if quantity.is_zero() {
                 let close = closes.next()?;
                 let expected = close["trades"].as_array()?;
-                if close["at"].as_u64()? != fill.ts_event.as_u64()
+                if close["at"].as_u64()? != at.as_u64()
                     || expected.len() != ids.len()
                     || !expected
                         .iter()
@@ -242,12 +295,15 @@ impl ReportedBondValuation {
                 }
                 let amount = close["net"].as_str()?.parse::<i128>().ok()?;
                 total = total.checked_add(amount)?;
-                trades.push(ReportedBondTrade {
-                    opened_at: opened_at.take()?,
-                    closed_at: fill.ts_event,
-                    closing_fill_id: fill.event_id,
-                    pnl: value.money(amount)?,
-                });
+
+                if let Some(closing_fill_id) = execution {
+                    trades.push(ReportedBondTrade {
+                        opened_at: opened_at.take()?,
+                        closed_at: at,
+                        closing_fill_id,
+                        pnl: value.money(amount)?,
+                    });
+                }
                 ids.clear();
             }
         }

@@ -778,6 +778,12 @@ for this account. The server reads them once per call and uses
 `TBankHistoryClient.audit_production_cash_day_with_reports` twice.
 Incomplete coverage fails the request. The response exposes no report details.
 
+With report checks enabled, set `cash_day_principal = true` only for readers
+permitted to see aggregate bond repayments. `bond_principal_rub_nanos` sums
+confirmed partial and final principal credits since Moscow midnight. The
+credits already appear in the cash balance. The field is null by default
+and returns `"0"` when enabled with no credits today.
+
 Each observation includes the request window in Unix nanoseconds.
 Without report descriptors, the daily cash observation uses `TBankHistoryClient.audit_production_cash_day`
 and `TBankCashHistoryAudit.daily_reference_rub_nanos` through the Python API.

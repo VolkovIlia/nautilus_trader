@@ -806,6 +806,24 @@ def _production_config(root: Path) -> Path:
     return config
 
 
+def test_cash_day_principal_requires_report_descriptors(tmp_path: Path) -> None:
+    """
+    Reject repayment disclosure without the report evidence required to verify it.
+    """
+    from nautilus_mcp import account_risk
+
+    config = _production_config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "cash_day=true",
+            "cash_day=true\ncash_day_principal=true",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid production account settings"):
+        account_risk.ProductionReads(config, remote=False)
+
+
 @pytest.mark.asyncio
 async def test_production_cash_day_requires_both_report_checks(
     tmp_path: Path,
@@ -826,7 +844,7 @@ async def test_production_cash_day_requires_both_report_checks(
     config.write_text(
         config.read_text(encoding="utf-8").replace(
             "cash_day=true",
-            f"cash_day=true\ncash_day_reports=[{json.dumps(str(task))}]",
+            f"cash_day=true\ncash_day_principal=true\ncash_day_reports=[{json.dumps(str(task))}]",
         ),
         encoding="utf-8",
     )
@@ -836,7 +854,12 @@ async def test_production_cash_day_requires_both_report_checks(
     history.audit_production_cash_day = AsyncMock()
 
     audit = SimpleNamespace(
-        window_ns=(10, 15),
+        window_ns=(2_000_000_000, 3_000_000_000),
+        bond_principal=[
+            SimpleNamespace(ts_event=999_999_999, amount_nanos=10),
+            SimpleNamespace(ts_event=1_000_000_000, amount_nanos=2**65),
+            SimpleNamespace(ts_event=1_000_000_001, amount_nanos=1),
+        ],
         portfolio_value_rub_nanos=100,
         reported_cash_exposure_rub_nanos=0,
         reported_daily_yield_rub_nanos=1,
@@ -861,6 +884,7 @@ async def test_production_cash_day_requires_both_report_checks(
             assert "private-account" not in str(result)
             if not expected_error:
                 assert result.structuredContent["authorizes_trading"] is False
+                assert result.structuredContent["bond_principal_rub_nanos"] == str(2**65 + 1)
         task.unlink()
         assert (await client.call_tool("accounts.cash_day", {"account": "verified"})).isError
 
@@ -1032,6 +1056,7 @@ async def test_production_risk_scopes(
             "reported_exposure_rub_nanos": "0",
             "reported_daily_yield_rub_nanos": "-1",
             "diagnostic_reference_rub_nanos": str(2**65 + 1),
+            "bond_principal_rub_nanos": None,
             "authorizes_trading": False,
         }
         checked.assert_called_once_with(initial, max_span_ns=120_000_000_000)

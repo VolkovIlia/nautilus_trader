@@ -38,6 +38,7 @@ python_exports = [
   "TBankAccountAccess",
   "TBankAccountMargin",
   "TBankBondCouponPosting",
+  "TBankBondPrincipalPosting",
   "TBankBrokerReportCoverage",
   "TBankCandleHistory",
   "TBankCashHistoryAudit",

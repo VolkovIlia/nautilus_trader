@@ -285,8 +285,10 @@ pub(crate) fn renew_marks(
                 .and_then(|rows| rows.get(value.instrument.to_string()))
                 .unwrap_or(info);
 
-            if let Some(history) = previous.get("trade_history") {
-                row["trade_history"] = history.clone();
+            for key in ["trade_history", "redemption"] {
+                if let Some(value) = previous.get(key) {
+                    row[key] = value.clone();
+                }
             }
         }
         anyhow::ensure!(
@@ -707,9 +709,19 @@ impl ReconciledSpotHistory {
                     mark.map(|amounts| amounts.accrued)
                 },
             };
+            let mut row = value.to_value_with_trades(&history);
+            if let Some(credit) = self
+                .bond_principal
+                .iter()
+                .find(|p| p.instrument_id == instrument && p.nominal_after.is_zero())
+            {
+                row["redemption"] = json!({
+                    "postings": BOND_PRINCIPAL_INFO,
+                    "operation_id": credit.operation_id,
+                });
+            }
             anyhow::ensure!(
-                rows.insert(instrument.to_string(), value.to_value_with_trades(&history))
-                    .is_none(),
+                rows.insert(instrument.to_string(), row).is_none(),
                 "duplicate reported bond"
             );
         }

@@ -19,7 +19,8 @@ use jiff::Timestamp;
 use nautilus_common::{cache::external_netting_position_id, clients::ClientConnectionIssue};
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
+    data::InstrumentClose,
+    enums::{InstrumentCloseType, LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderFilled},
     financial::{
         QuantityUnit, QuoteConvention, ReportedBondIncome, ReportedCashTransfers,
@@ -1089,7 +1090,13 @@ impl ReconciledSpotHistory {
         let mut cycles = Vec::new();
         for position in positions {
             cycles.extend(position.replay_closed_cycles()?);
-            cycles.push(position.clone_for_snapshot());
+            // Redemption has no closing fill. Retain the authoritative close
+            // and its execution history on the final cycle for account replay.
+            if position.is_settled() {
+                cycles.push(position);
+            } else {
+                cycles.push(position.clone_for_snapshot());
+            }
         }
         Ok(cycles)
     }
@@ -1457,6 +1464,33 @@ impl ReconciledSpotHistory {
                 };
                 positions.insert(id, position);
             }
+        }
+
+        for credit in self
+            .bond_principal
+            .iter()
+            .filter(|row| row.nominal_after.is_zero())
+        {
+            let position = positions
+                .get_mut(&credit.instrument_id)
+                .context("missing redeemed bond position")?;
+            anyhow::ensure!(
+                matches!(
+                    instruments.get(&credit.instrument_id),
+                    Some(InstrumentAny::Bond(_))
+                ) && position.signed_qty == Decimal::from(credit.units)
+                    && credit.amount_nanos > 0
+                    && credit.nominal_before.checked_mul(position.signed_qty)
+                        == Some(Decimal::try_from_i128_with_scale(credit.amount_nanos, 9)?),
+                "bond redemption disagrees with native position"
+            );
+            position.apply_instrument_close(InstrumentClose::new(
+                credit.instrument_id,
+                Price::from("100"),
+                InstrumentCloseType::ContractExpired,
+                credit.at,
+                credit.at,
+            ))?;
         }
         let retained: HashMap<_, _> = positions
             .values()

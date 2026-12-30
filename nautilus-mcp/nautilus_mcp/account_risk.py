@@ -56,6 +56,7 @@ class ProductionAccount(BaseModel):
     readers: set[str] = Field(default_factory=set, strict=False)
     local: bool = False
     cash_day: bool = False
+    cash_day_principal: bool = False
 
     cash_day_reports: list[Annotated[Path, Field(strict=False)]] | None = Field(
         default=None,
@@ -73,6 +74,9 @@ class ProductionAccount(BaseModel):
 
         if not self.local and not self.readers:
             raise ValueError("Missing permission")
+
+        if self.cash_day_principal and self.cash_day_reports is None:
+            raise ValueError("Principal observations require broker reports")
 
         if self.cash_day_reports is not None:
             paths = [self.token_file, *self.cash_day_reports]
@@ -156,6 +160,7 @@ class CashDay(BaseModel):
     reported_exposure_rub_nanos: str
     reported_daily_yield_rub_nanos: str
     diagnostic_reference_rub_nanos: str
+    bond_principal_rub_nanos: str | None = None
     authorizes_trading: Literal[False] = False
 
 
@@ -217,6 +222,8 @@ def _cash_day(
     previous: "TBankCashHistoryAudit",
     current: "TBankCashHistoryAudit",
     day_start_secs: int,
+    *,
+    include_principal: bool,
 ) -> CashDay:
     reference = current.daily_reference_rub_nanos(
         previous,
@@ -228,6 +235,14 @@ def _cash_day(
     if value is None or exposure is None or change is None:
         raise ValueError("Incomplete cash observation")
 
+    principal = None
+
+    if include_principal:
+        midnight = day_start_secs * 1_000_000_000
+        principal = sum(
+            credit.amount_nanos for credit in current.bond_principal if credit.ts_event >= midnight
+        )
+
     return CashDay(
         account=account,
         start_ns=str(previous.window_ns[0]),
@@ -237,6 +252,7 @@ def _cash_day(
         reported_exposure_rub_nanos=str(exposure),
         reported_daily_yield_rub_nanos=str(change),
         diagnostic_reference_rub_nanos=str(reference),
+        bond_principal_rub_nanos=str(principal) if principal is not None else None,
     )
 
 
@@ -278,7 +294,13 @@ async def _observe_cash_day(production: ProductionReads, account: Alias) -> Cash
     (previous, start), (current, end) = observations
     if start != end:
         raise ValueError("Cash observations cross Moscow midnight")
-    return _cash_day(account, previous, current, end)
+    return _cash_day(
+        account,
+        previous,
+        current,
+        end,
+        include_principal=production.sources[account].cash_day_principal,
+    )
 
 
 def register_margin(server: FastMCP, production: ProductionReads) -> None:
@@ -293,7 +315,8 @@ def register_margin(server: FastMCP, production: ProductionReads) -> None:
 
         Values are integer RUB nanounit strings. The diagnostic reference subtracts
         reported daily yield from equity. Never use it as an audited midnight opening,
-        buying power or permission to submit orders.
+        buying power or permission to submit orders. Optional bond principal is already
+        included in cash and covers credits since Moscow midnight.
 
         """
         if account not in production.cash_day_aliases():

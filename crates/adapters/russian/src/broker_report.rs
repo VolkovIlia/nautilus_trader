@@ -1641,16 +1641,18 @@ mod tests {
             });
         }
 
-        if !full {
+        {
             use std::{cell::RefCell, rc::Rc};
 
             use nautilus_common::{cache::Cache, clock::VirtualClock};
+            use nautilus_core::Params;
             use nautilus_model::{
                 accounts::{AccountAny, CashAccount},
                 enums::OmsType,
                 identifiers::{Symbol, TraderId},
                 instruments::{Bond, InstrumentAny},
-                types::Money,
+                position::{Position, PositionReplayEvent},
+                types::{Money, Price},
             };
             use nautilus_portfolio::portfolio::Portfolio;
 
@@ -1676,7 +1678,74 @@ mod tests {
                     &definitions,
                 )
                 .unwrap();
+            let (fills, cycles) = history
+                .spot_execution_snapshot(
+                    state.account_id,
+                    TraderId::from("TEST-001"),
+                    &definitions,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(fills.len(), 1);
+            assert_eq!(cycles.len(), 1);
+            assert_eq!(cycles[0].is_settled(), full);
+            assert!(ReportedBondValuation::resolve(&state, &cycles[0], end).is_some());
             assert_eq!(positions.len(), 1);
+            let position: Position =
+                serde_json::from_slice(&serde_json::to_vec(&positions[0]).unwrap()).unwrap();
+            assert_eq!(position.events.len(), 1);
+            assert_eq!(position.is_settled(), full);
+            assert_eq!(position.is_closed(), full);
+            assert!(position.closing_order_id.is_none());
+            assert!(position.replay_closed_cycles().unwrap().is_empty());
+            assert!(
+                ReportedBondValuation::resolve_trades(&state, &position, end)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            if full {
+                let Some(PositionReplayEvent::InstrumentClosed(close)) =
+                    position.replay_events.last()
+                else {
+                    panic!("expected native redemption");
+                };
+                assert_eq!(position.settled_signed_qty(), Some(Decimal::from(3)));
+                assert_eq!(close.ts_event, history.bond_principal[0].at);
+                let mut open = Position::from_reported_bond_fill(
+                    &definitions[&id],
+                    position.events[0].clone(),
+                )
+                .unwrap();
+                let mut bad = *close;
+                bad.close_price = Price::from("99");
+                assert!(open.apply_instrument_close(bad).is_err());
+                bad = *close;
+                bad.ts_event = open.ts_last;
+                assert!(open.apply_instrument_close(bad).is_err());
+                assert!(
+                    open.apply_settlement(*close, Money::from("1 RUB"), TradeId::from("invalid"))
+                        .is_err()
+                );
+                assert!(open.is_open());
+                assert_eq!(open.replay_events.len(), 1);
+
+                for (field, wrong) in [
+                    ("operation_id", json!("other")),
+                    ("amount_nanos", json!("4499999999999")),
+                    ("units", json!(2)),
+                    ("ts_event", json!(0)),
+                    ("nominal_after", json!("1")),
+                ] {
+                    let mut altered = state.clone();
+                    let mut values = info.to_shared_map();
+                    let mut credits = info.get(BOND_PRINCIPAL_INFO).unwrap().clone();
+                    credits[0][field] = wrong;
+                    values.insert(BOND_PRINCIPAL_INFO.to_owned(), credits.into());
+                    altered.info = Some(Params::from_shared(values));
+                    assert!(ReportedBondValuation::resolve(&altered, &position, end).is_none());
+                }
+            }
             let restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             let mut cache = Cache::new(None, None);
             cache
@@ -1684,12 +1753,15 @@ mod tests {
                 .unwrap();
             cache.add_instrument(definitions[&id].clone()).unwrap();
             cache
-                .add_position_without_order(&positions[0], OmsType::Netting)
+                .add_position_without_order(&position, OmsType::Netting)
                 .unwrap();
             let clock = Rc::new(RefCell::new(VirtualClock::new()));
             clock.borrow_mut().set_time(end);
             let mut portfolio = Portfolio::new(clock, Rc::new(RefCell::new(cache)), None);
-            assert_eq!(portfolio.realized_pnl(&id), Some(Money::from("537 RUB")));
+            assert_eq!(
+                portfolio.realized_pnl(&id),
+                Some(Money::from(if full { "1617 RUB" } else { "537 RUB" }))
+            );
         }
     }
 
