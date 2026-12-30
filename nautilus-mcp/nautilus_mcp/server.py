@@ -48,9 +48,11 @@ from nautilus_mcp.jobs import register_jobs
 from nautilus_mcp.market import register_market
 from nautilus_mcp.paper import paper_principal
 from nautilus_mcp.paper import register_paper
+from nautilus_mcp.pnl import register_pnl
 from nautilus_mcp.research import register_research
 from nautilus_mcp.snapshots import register_snapshots
 from nautilus_mcp.snapshots import sandbox_data
+from nautilus_mcp.subscriptions import register_subscriptions
 from nautilus_trader import __version__
 from nautilus_trader.adapters.russian import TBankHistoryClient
 
@@ -252,6 +254,7 @@ class ServerSources(SandboxReads):
     """
 
     archives: Path | None = None
+    stream_token_file: Path | None = None
 
 
 def _register_sandbox(
@@ -260,11 +263,14 @@ def _register_sandbox(
     sandbox: SandboxReads,
 ) -> Callable[[], list[str]]:
     access = register_accounts(server, sandbox.accounts) if sandbox.accounts is not None else None
+    stream = sandbox.stream_token_file if isinstance(sandbox, ServerSources) else None
     if sandbox.market is not None:
         lock = asyncio.Lock()
         register_snapshots(server, catalog, sandbox.market, lock)
         register_market(server, catalog, sandbox.market, lock)
         register_accrual(server, catalog, sandbox.market, lock)
+        if stream is not None:
+            register_subscriptions(server, catalog, sandbox.market, lock, stream)
 
     def visible() -> list[str]:
         enabled = []
@@ -279,6 +285,8 @@ def _register_sandbox(
 
         if sandbox.market is not None:
             enabled.extend(MATRIX["mcp"]["snapshots"])
+            if stream is not None:
+                enabled.extend(MATRIX["mcp"]["streams"])
         return enabled
 
     return visible
@@ -358,6 +366,7 @@ def register(
         }
         register_jobs(server, queue, instruments, remote=server.settings.auth is not None)
         register_research(server, queue, instruments)
+        register_pnl(server, queue)
         research = MATRIX["mcp"]["research"]
     remote = server.settings.auth is not None
     paper = sandbox.paper_control
@@ -543,6 +552,7 @@ def main() -> None:
             args.sandbox_accounts,
             args.paper_control,
             args.archives,
+            stream_token_file=args.sandbox_data_token_file,
         ),
     )
     server.run(transport="stdio")

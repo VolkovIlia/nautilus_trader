@@ -200,6 +200,7 @@ def build_server(settings: Settings) -> FastMCP:
             settings.sandbox_accounts,
             settings.paper_control,
             settings.archives,
+            stream_token_file=settings.sandbox_data_token_file,
         ),
     )
     return server

@@ -289,6 +289,15 @@ provide executable quotes. `market.recent_trades` covers the last 1 to 900
 seconds and returns at most 100 records. Inspect the truncation flag.
 Use `market.session_close` for the broker's closing observation.
 
+Use `market.subscriptions` with a catalog `uid` and `channel` set to
+`quotes`, `trades` or `bars` (closed one-minute bars). Choose
+`duration_seconds` from 1 to 60 and `limit` from 1 to 100. This is a
+bounded sample from a data-only sandbox LiveNode. It returns observations
+together when the limit or deadline is reached. The subscription shares
+the snapshot lock during discovery and then runs independently. Use a
+dedicated server process with no other LiveNode. An empty timeout cannot
+confirm a connection or a quiet market.
+
 With a configured sandbox account alias, `portfolio.exposure` reports
 signed units separately for each listing. `portfolio.allocation` counts
 positions by side and gives the ratio of reported money to portfolio value
@@ -331,6 +340,12 @@ key as `hypothesis_key` to `research.evaluate`. The candidate must beat
 the fixed threshold on summed net RUB results. Incomplete pairs cannot
 support a verdict. A result never authorizes execution.
 
+For a cash P&L series pass 1 to 64 completed `job_ids` to `portfolio.pnl`.
+Use consecutive weeks from the same WeeklyCash configuration and dataset.
+The native runs must finish flat with no denied orders. Capital resets
+every week. Net RUB P&L is added without compounding and the reported
+drawdown covers week ends only. Paper and broker accounts are excluded.
+
 ## One-shot paper execution
 
 Follow the [weekly paper workflow](../examples/live/russian/weekly_workflow.md#forward-paper-run)
@@ -369,8 +384,23 @@ idempotency key and leave any risk halt in effect. Match the receipt's
 Only one strategy command may be pending. A cancellation request still
 requires verification of the resulting orders and positions.
 
-The worker polls every 250 ms. A pre-start halt prevents startup. There is
-no resume command. After a crash, inspect the last observation and reconcile
+To pause a flat strategy with no unfinished orders, call `strategy.pause`
+with `paused=true`. The node remains up. To resume, use a fresh key,
+`paused=false` and the current `sample.pause_id` from `reports.strategy`.
+A terminal stop or a risk halt cannot be reversed. The worker uses native
+stop and resume hooks, so use strategies that release and restore their
+subscriptions. The worker rejects automatic exit on stop (`manage_stop`).
+
+For one open position on the prepared instrument, check
+`sample.position.signed_units` and pass `sample.position.version` as
+`position_version` to `positions.close`. The version changes with the
+position and after dispatch. The actor requires active risk, no unfinished
+orders and a valid quote at most five seconds old. It requests a DAY
+reduce-only market order via the strategy and the native RiskEngine.
+Check the observed outcome and subsequent inventory. The strategy can
+enter again. A halt blocks even a new closing order.
+
+The worker polls every 250 ms. A pre-start halt prevents startup. After a crash, inspect the last observation and reconcile
 the run before provisioning a fresh deployment. An old request cannot start
 a different deployment. Never restore a control database over a running one.
 

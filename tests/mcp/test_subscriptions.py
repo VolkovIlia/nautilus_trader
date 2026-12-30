@@ -1,0 +1,335 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Exercise sandbox subscription boundaries with local fixtures and disconnected nodes.
+"""
+
+import asyncio
+import json
+import threading
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
+
+import pytest
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import subscriptions
+from nautilus_mcp.server import Catalog
+from nautilus_mcp.subscriptions import _Collector
+from nautilus_mcp.subscriptions import _Request
+from nautilus_mcp.subscriptions import register_subscriptions
+from pydantic import SecretStr
+
+from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.common import Environment
+from nautilus_trader.common import LoggerConfig
+from nautilus_trader.live import LiveNode
+from nautilus_trader.model import AggressorSide
+from nautilus_trader.model import Bar
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import TradeId
+from nautilus_trader.model import TraderId
+from nautilus_trader.model import TradeTick
+
+
+KEY = InstrumentId.from_str("SBER-TQBR.MOEX")
+BID = Price.from_str("99.000000001")
+ASK = Price.from_str("99.000000002")
+SIZE = Quantity.from_int(10)
+TOOL = "market.subscriptions"
+REQUEST = {"uid": "share", "limit": 1, "duration_seconds": 1}
+type Feed = tuple[FastMCP, Mock, asyncio.Lock]
+
+
+@pytest.fixture
+def provider() -> TBankInstrumentProvider:
+    """
+    Prepare a one-listing native provider without discovery calls.
+    """
+    share = {
+        "ticker": "SBER",
+        "uid": "share",
+        "positionUid": "position-uid",
+        "shareType": "SHARE_TYPE_COMMON",
+        "classCode": "TQBR",
+        "realExchange": "REAL_EXCHANGE_MOEX",
+        "exchange": "moex",
+        "isin": "RU0009029540",
+        "currency": "rub",
+        "lot": 10,
+        "minPriceIncrement": {"nano": 1},
+    }
+
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([share]), time.time_ns())
+    return provider
+
+
+@pytest.fixture
+def feed(tmp_path: Path, provider: TBankInstrumentProvider) -> Feed:
+    """
+    Attach a local catalog to a stub discovery client.
+    """
+    row = {
+        "family": "Shares",
+        "uid": "share",
+        "ticker": "SBER",
+        "figi": None,
+        "board": "TQBR",
+        "native_id": str(KEY),
+        "broker_lot": 10,
+        "broker_tick": "0.000000001",
+        "api_trade_available": True,
+        "exact_native_grid": True,
+    }
+
+    invalid = row | {"uid": "invalid", "native_id": "OTHER.MOEX", "exact_native_grid": False}
+    path = tmp_path / "catalog.jsonl"
+    path.write_text("\n".join(map(json.dumps, [row, invalid])), encoding="utf-8")
+    secret = tmp_path / "credentials"
+    secret.write_text("test-only", encoding="utf-8")
+    client = Mock(spec=TBankHistoryClient)
+    client.with_direct_lookups.return_value = client
+    client.moex_instruments_by_uid = AsyncMock(return_value=provider)
+    server = FastMCP()
+    lock = asyncio.Lock()
+    register_subscriptions(server, Catalog(path), client, lock, secret)
+    return server, client, lock
+
+
+def _offline_node(actor: _Collector) -> LiveNode:
+    # No data or execution factory can connect during an offline lifecycle test.
+    return (
+        LiveNode.builder("OFFLINE-MARKET", TraderId("MCP-001"), Environment.SANDBOX)
+        .with_logging(LoggerConfig(bypass_logging=True))
+        .with_reconciliation(reconciliation=False)
+        .with_delay_post_stop_secs(0)
+        .build()
+    )
+
+
+def test_node_setup(provider: TBankInstrumentProvider) -> None:
+    """
+    Build the real data factory for all three channels without connecting.
+    """
+    for channel in ("bars", "trades", "quotes"):
+        request = _Request("share", channel, 1, 1, provider.snapshot_json(), SecretStr("test-only"))
+        actor = _Collector(request)
+        node = subscriptions._node(actor)
+        try:
+            assert node.environment == Environment.SANDBOX
+            node.add_actor(actor)
+        finally:
+            node.dispose()
+            del node
+
+
+def _emit(actor: _Collector) -> None:
+    now = time.time_ns()
+    if actor.bar_type is not None:
+        actor.on_bar(Bar(actor.bar_type, BID, ASK, BID, ASK, SIZE, now - 1, now))
+    elif actor.request.channel == "quotes":
+        actor.on_quote(QuoteTick(KEY, BID, ASK, SIZE, SIZE, now - 1, now))
+    else:
+        actor.on_trade(
+            TradeTick(KEY, BID, SIZE, AggressorSide.BUY, TradeId("print-1"), now - 1, now),
+        )
+
+
+@pytest.mark.asyncio
+async def test_exact_sample_and_restart(feed: Feed, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Deliver synthetic native events through repeated hosted actor lifecycles.
+    """
+    server, client, lock = feed
+    start = _Collector.on_start
+    owner = threading.get_ident()
+
+    def emit(actor: _Collector) -> None:
+        assert threading.get_ident() != owner
+        start(actor)
+        _emit(actor)
+        _emit(actor)
+
+    monkeypatch.setattr(subscriptions, "_node", _offline_node)
+    monkeypatch.setattr(_Collector, "on_start", emit)
+    async with create_connected_server_and_client_session(server) as session:
+        for channel, field in [("bars", "open"), ("trades", "price"), ("quotes", "bid_price")]:
+            result = await session.call_tool(TOOL, REQUEST | {"channel": channel})
+            assert result.structuredContent is not None, result
+            data = result.structuredContent
+            assert data["channel"] == channel
+            assert data["instrument_id"] == str(KEY)
+            assert data["stop_reason"] == "limit"
+            assert len(data["observations"]) == 1
+            event = data["observations"][0]
+            assert event[field] == "99.000000001"
+            assert int(event["ts_event"]) + 1 == int(event["ts_init"])
+            assert "test-only" not in str(result)
+            assert not lock.locked()
+        client.moex_instruments_by_uid.assert_awaited_with(["share"])
+
+
+@pytest.mark.asyncio
+async def test_timeout(feed: Feed, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Report an empty observation window without implying trading inactivity.
+    """
+    server, _, _ = feed
+    monkeypatch.setattr(subscriptions, "_node", _offline_node)
+    async with create_connected_server_and_client_session(server) as session:
+        result = await session.call_tool(TOOL, REQUEST)
+    assert result.structuredContent is not None, result
+    assert result.structuredContent["stop_reason"] == "timeout"
+    assert result.structuredContent["observations"] == []
+
+
+@pytest.mark.asyncio
+async def test_scope_and_budget(feed: Feed) -> None:
+    """
+    Reject malformed or unauthorized calls before discovery.
+    """
+    server, client, lock = feed
+    async with create_connected_server_and_client_session(server) as session:
+        for override in [
+            {"uid": "missing"},
+            {"uid": "invalid"},
+            {"channel": "other"},
+            {"duration_seconds": 0},
+            {"duration_seconds": 61},
+            {"limit": 0},
+            {"limit": 101},
+            {"limit": True},
+        ]:
+            assert (await session.call_tool(TOOL, REQUEST | override)).isError
+        async with lock:
+            assert (await session.call_tool(TOOL, REQUEST)).isError
+    client.moex_instruments_by_uid.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_releases_worker(
+    provider: TBankInstrumentProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Stop a hosted node before propagating cancellation and allow immediate reuse.
+    """
+    started = threading.Event()
+    stopped = threading.Event()
+    start = _Collector.on_start
+    stop = _Collector.on_stop
+
+    def begin(actor: _Collector) -> None:
+        start(actor)
+        started.set()
+
+    def end(actor: _Collector) -> None:
+        stop(actor)
+        stopped.set()
+
+    monkeypatch.setattr(subscriptions, "_node", _offline_node)
+    monkeypatch.setattr(_Collector, "on_start", begin)
+    monkeypatch.setattr(_Collector, "on_stop", end)
+    request = _Request("share", "quotes", 60, 1, provider.snapshot_json(), SecretStr("test-only"))
+    running = asyncio.create_task(subscriptions._stream(request))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+    finally:
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(running, 3)
+    assert stopped.is_set()
+    node = _offline_node(_Collector(request))
+    node.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_and_foreign_events(
+    feed: Feed,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Discard a failed sample entirely and release the node on the original thread.
+    """
+    server, _, _ = feed
+    start = _Collector.on_start
+    monkeypatch.setattr(subscriptions, "_node", _offline_node)
+
+    def wrong(actor: _Collector) -> None:
+        start(actor)
+        now = time.time_ns()
+        other = InstrumentId.from_str("OTHER-TQBR.MOEX")
+        actor.on_quote(QuoteTick(other, BID, ASK, SIZE, SIZE, now - 1, now))
+
+    def stale(actor: _Collector) -> None:
+        start(actor)
+        now = time.time_ns()
+        actor.on_quote(QuoteTick(KEY, BID, ASK, SIZE, SIZE, now - 61_000_000_000, now))
+
+    def failed_start(actor: _Collector) -> None:
+        raise RuntimeError("test-only")
+
+    def ok(actor: _Collector) -> None:
+        start(actor)
+        _emit(actor)
+
+    args = REQUEST | {"channel": "quotes"}
+    async with create_connected_server_and_client_session(server) as session:
+        for fail in (wrong, stale, failed_start):
+            monkeypatch.setattr(_Collector, "on_start", fail)
+            result = await session.call_tool(TOOL, args)
+            assert result.isError
+            assert "test-only" not in str(result)
+        monkeypatch.setattr(_Collector, "on_start", ok)
+        assert not (await session.call_tool(TOOL, args)).isError
+
+
+@pytest.mark.asyncio
+async def test_private_errors_and_busy_stream(
+    feed: Feed,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Serialize streams while leaving snapshot access free and sanitize worker errors.
+    """
+    server, client, lock = feed
+    ready = threading.Event()
+    release = threading.Event()
+
+    def fail(actor: _Collector) -> LiveNode:
+        ready.set()
+        release.wait(3)
+        raise RuntimeError(f"/secret/path {actor.request.token.get_secret_value()}")
+
+    monkeypatch.setattr(subscriptions, "_node", fail)
+    async with create_connected_server_and_client_session(server) as session:
+        pending = asyncio.create_task(session.call_tool(TOOL, REQUEST))
+        try:
+            assert await asyncio.to_thread(ready.wait, 2)
+            assert not lock.locked()
+            assert (await session.call_tool(TOOL, REQUEST)).isError
+        finally:
+            release.set()
+        result = await pending
+        assert result.isError
+        assert "test-only" not in str(result)
+        assert "/secret/path" not in str(result)
+        client.moex_instruments_by_uid.assert_awaited_once()

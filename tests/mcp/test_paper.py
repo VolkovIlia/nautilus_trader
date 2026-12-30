@@ -31,6 +31,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from nautilus_mcp.paper import PaperDeployment
 from nautilus_mcp.paper import register_paper
 from nautilus_mcp.paper import run_paper_node
+from nautilus_mcp.paper_actor import ClosePosition
 from nautilus_mcp.paper_actor import PaperActor
 
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
@@ -226,6 +227,25 @@ async def test_strategy_control(tmp_path: Path) -> None:
             initial = await _sample(client, None)
             assert initial["state"] == "RUNNING"
             assert initial["positions_open"] == initial["orders_open"] == 0
+            assert initial["position"] is None
+            close = args | {"idempotency_key": "exit", "position_version": "1" * 32}
+            assert (await client.call_tool("positions.close", close)).isError
+            observed = initial
+
+            for paused, state in [(True, "STOPPED"), (False, "RUNNING")]:
+                params = args | {"idempotency_key": str(paused), "paused": paused}
+                if not paused:
+                    assert (
+                        await client.call_tool("strategy.pause", params | {"pause_id": "0" * 32})
+                    ).isError
+                    params["pause_id"] = observed["pause_id"]
+                response = await client.call_tool("strategy.pause", params)
+                assert response.structuredContent is not None, response
+                observed = await _sample(client, response.structuredContent["accepted_ns"])
+                assert observed["state"] == state
+                assert bool(observed["pause_id"]) is paused
+                conflict = params | {"paused": not paused}
+                assert (await client.call_tool("strategy.pause", conflict)).isError
             assert not (
                 await client.call_tool("risk.halt", args | {"idempotency_key": "halt"})
             ).isError
@@ -268,6 +288,7 @@ def test_paper_dispatch_guardrails() -> None:
     cache.orders_inflight_count.return_value = 0
     cache.orders_closed_count.return_value = 0
     cache.positions_open_count.return_value = 0
+    cache.positions_open.return_value = []
     cache.positions_closed_count.return_value = 0
     actor = Actor()
     target = Mock()
@@ -286,6 +307,12 @@ def test_paper_dispatch_guardrails() -> None:
     actor.poll(None)
     assert actor.outcome == "cancel_requested"
     target.cancel_all_orders.assert_called_once_with(actor.instrument, strategy_only=True)
+    target.is_exiting.return_value = True
+    actor.mailbox.commands.put(("cancel_owned", time.time_ns()))
+    actor.poll(None)
+    assert actor.outcome == "busy"
+    target.cancel_all_orders.assert_called_once()
+    target.is_exiting.return_value = False
     cache.orders_closed_count.return_value = 1
     cache.positions_open_count.return_value = 1
     actor.mailbox.commands.put(("stop_strategy", time.time_ns()))
@@ -293,6 +320,51 @@ def test_paper_dispatch_guardrails() -> None:
     assert actor.outcome == "busy"
     target.stop.assert_not_called()
     cache.orders_total_count.assert_called_with(strategy_id=target.strategy_id)
+
+
+def _simulation(
+    base: int,
+    instrument,
+    actor: PaperActor,
+    owner: Strategy,
+    other: Strategy | None = None,
+    *,
+    delay_ns: int = 0,
+) -> BacktestEngine:
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=instrument.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("100000 RUB")],
+            base_currency=Currency.from_str("RUB"),
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(instrument)
+        engine.add_actor(actor)
+        engine.add_strategy(owner)
+        if other is not None:
+            engine.add_strategy(other)
+        engine.add_data(
+            [
+                QuoteTick(
+                    instrument.id,
+                    Price.from_str("250.00"),
+                    Price.from_str("250.01"),
+                    Quantity.from_str("100"),
+                    Quantity.from_str("100"),
+                    ts - delay_ns,
+                    ts,
+                )
+                for ts in (base, base + 1_000_000_000, base + 2_000_000_000)
+            ],
+        )
+    except Exception:
+        engine.dispose()
+        raise
+    else:
+        return engine
 
 
 def test_cancel_only_selected_strategy_on_shared_instrument(share_definition: dict) -> None:
@@ -335,34 +407,8 @@ def test_cancel_only_selected_strategy_on_shared_instrument(share_definition: di
     other = Other()
     actor.target = owner
     actor.instrument = instrument.id
-    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    engine = _simulation(base, instrument, actor, owner, other)
     try:
-        engine.add_venue(
-            venue=instrument.id.venue,
-            oms_type=OmsType.NETTING,
-            account_type=AccountType.CASH,
-            starting_balances=[Money.from_str("100000 RUB")],
-            base_currency=Currency.from_str("RUB"),
-            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
-        )
-        engine.add_instrument(instrument)
-        engine.add_actor(actor)
-        engine.add_strategy(owner)
-        engine.add_strategy(other)
-        engine.add_data(
-            [
-                QuoteTick(
-                    instrument.id,
-                    Price.from_str("250.00"),
-                    Price.from_str("250.01"),
-                    Quantity.from_str("100"),
-                    Quantity.from_str("100"),
-                    ts,
-                    ts,
-                )
-                for ts in (base, base + 1_000_000_000, base + 2_000_000_000)
-            ],
-        )
         engine.run()
         sample = actor.mailbox.latest()
         assert sample is not None
@@ -374,3 +420,105 @@ def test_cancel_only_selected_strategy_on_shared_instrument(share_definition: di
         assert other.cache.orders_open_count(strategy_id=other.strategy_id) == 1
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["close", "changed", "restricted", "no_quote"])
+def test_scoped_reduce_only_exit(share_definition: dict, mode: str) -> None:
+    """
+    Execute a single version-bound close through the native risk and matching engines.
+    """
+    base = 1_700_000_000_000_000_000
+    _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), base)
+    actor = PaperActor()
+
+    class Entry(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(instrument.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == base:
+                self.submit_order(
+                    self.order_factory.market(
+                        instrument_id=instrument.id,
+                        order_side=OrderSide.BUY,
+                        quantity=Quantity.from_str("10"),
+                    ),
+                )
+            elif quote.ts_init == base + 1_000_000_000:
+                sample = actor.mailbox.latest()
+                assert sample is not None
+                assert sample.position is not None
+                assert sample.position.signed_units == "10"
+                version = "0" * 32 if mode == "changed" else sample.position.version
+                actor.mailbox.commands.put((ClosePosition(version), time.time_ns()))
+                if mode == "restricted":
+                    actor.mailbox.restricted.set()
+
+    owner = Entry()
+    actor.target = owner
+    actor.instrument = instrument.id
+    delay = 6_000_000_000 if mode == "no_quote" else 0
+    engine = _simulation(base, instrument, actor, owner, delay_ns=delay)
+    try:
+        engine.run()
+        sample = actor.mailbox.latest()
+        assert sample is not None
+        if mode == "close":
+            assert sample.outcome == "close_requested"
+            assert sample.position is None
+            assert sample.positions_closed == 1
+            assert sample.orders_closed == 2
+            orders = owner.cache.orders_closed(strategy_id=owner.strategy_id)
+            (exit_order,) = (order for order in orders if order.is_sell)
+            assert exit_order.is_reduce_only
+            assert exit_order.filled_qty == Quantity.from_str("10")
+        else:
+            assert sample.outcome == mode
+            assert sample.positions_open == 1
+            assert sample.orders_total == 1
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_halt_prevents_resume_of_paused_strategy(tmp_path: Path) -> None:
+    """
+    Reject a valid resume token after an irreversible native halt.
+    """
+    path = tmp_path / "paper.sqlite"
+    server = FastMCP("paper")
+    register_paper(server, path)
+    async with create_connected_server_and_client_session(server) as client:
+        worker = asyncio.create_task(asyncio.to_thread(_worker, path))
+        ready = await _wait(client, "phase", "ready")
+        args = {"deployment_id": ready["deployment_id"], "idempotency_key": "start"}
+        try:
+            assert not (await client.call_tool("strategy.start", args)).isError
+            await _sample(client, None)
+            pause = args | {"paused": True, "idempotency_key": "pause"}
+            accepted = await client.call_tool("strategy.pause", pause)
+            assert accepted.structuredContent is not None
+            sample = await _sample(client, accepted.structuredContent["accepted_ns"])
+            assert sample["pause_id"]
+            assert sample["state"] == "STOPPED"
+            halt = args | {"idempotency_key": "halt"}
+            assert not (await client.call_tool("risk.halt", halt)).isError
+            await _wait(client, "trading_state", "HALTED")
+            resume = args | {
+                "idempotency_key": "resume",
+                "pause_id": sample["pause_id"],
+                "paused": False,
+            }
+            rejected = await client.call_tool("strategy.pause", resume)
+            assert rejected.isError
+            assert "restricted" in str(rejected.content)
+            assert not (await client.call_tool("strategy.pause", pause)).isError
+            stop = args | {"idempotency_key": "stop"}
+            receipt = await client.call_tool("strategy.stop", stop)
+            assert receipt.structuredContent is not None
+            stopped = await _sample(client, receipt.structuredContent["accepted_ns"])
+            assert stopped["pause_id"] is None
+            assert stopped["state"] == "STOPPED"
+        finally:
+            await client.call_tool("node.stop", args | {"idempotency_key": "done"})
+            await worker

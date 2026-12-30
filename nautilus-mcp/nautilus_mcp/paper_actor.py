@@ -17,27 +17,69 @@ Observe and control one paper strategy exclusively on its native node thread.
 """
 
 import time
+import uuid
+from dataclasses import dataclass
 from datetime import timedelta
 from queue import Empty
 from queue import SimpleQueue
+from threading import Event
 from typing import TYPE_CHECKING
 from typing import Literal
 
 from pydantic import BaseModel
 
 from nautilus_trader.common import DataActor
+from nautilus_trader.model import TimeInForce
+from nautilus_trader.model import TradingState
 
 
 if TYPE_CHECKING:
+    from nautilus_trader.live import LiveNodeHandle
     from nautilus_trader.model import InstrumentId
+    from nautilus_trader.model import Position
     from nautilus_trader.trading import Strategy
 
 
 MAX_AGE_NS = 5_000_000_000
-Action = Literal["cancel_owned", "stop_strategy"]
 
 
-Outcome = Literal["stopped", "busy", "inactive", "expired", "cancel_requested", "no_orders"]
+@dataclass(frozen=True)
+class ClosePosition:
+    """
+    Bind an exit to one previously observed incarnation of a paper position.
+    """
+
+    version: str
+
+
+Action = Literal["cancel_owned", "stop_strategy", "pause", "resume"] | ClosePosition
+
+
+Outcome = Literal[
+    "stopped",
+    "busy",
+    "inactive",
+    "expired",
+    "cancel_requested",
+    "no_orders",
+    "paused",
+    "resumed",
+    "failed",
+    "restricted",
+    "changed",
+    "no_quote",
+    "close_requested",
+]
+
+
+class Exposure(BaseModel):
+    """
+    Identify a single open paper position without exposing native account IDs.
+    """
+
+    version: str
+    signed_units: str
+    updated_ns: str
 
 
 class Observation(BaseModel):
@@ -53,6 +95,8 @@ class Observation(BaseModel):
     orders_emulated: int
     orders_inflight: int
     orders_closed: int
+    pause_id: str | None
+    position: Exposure | None
     positions_open: int
     positions_closed: int
     processed_ns: str | None
@@ -68,6 +112,7 @@ class Mailbox:
         """
         Allocate private command and sample queues for this deployment.
         """
+        self.restricted = Event()
         self.commands: SimpleQueue[tuple[Action, int]] = SimpleQueue()
         self.samples: SimpleQueue[Observation] = SimpleQueue()
 
@@ -95,8 +140,13 @@ class PaperActor(DataActor):
         """
         super().__init__()
         self.mailbox = Mailbox()
+        self.handle: LiveNodeHandle | None = None
+        self.stop_at_ns: int | None = None
         self.target: Strategy
         self.instrument: InstrumentId
+        self.pause_id: str | None = None
+        self._identity: tuple | None = None
+        self._version = ""
         self.processed: str | None = None
         self.outcome: Outcome | None = None
 
@@ -113,6 +163,40 @@ class PaperActor(DataActor):
         if "paper-control" in self.clock.timer_names():
             self.clock.cancel_timer("paper-control")
 
+    def _position(self) -> "Position | None":
+        sid = self.target.strategy_id
+        if self.cache.positions_open_count(strategy_id=sid) != 1:
+            return None
+        positions = self.cache.positions_open(strategy_id=sid, instrument_id=self.instrument)
+        if len(positions) != 1:
+            return None
+        return positions[0]
+
+    def _exposure(self) -> Exposure | None:
+        position = self._position()
+        if position is None:
+            self._identity = None
+            return None
+
+        identity = (
+            position.id,
+            position.account_id,
+            position.opening_order_id,
+            position.ts_opened,
+            position.ts_last,
+            position.signed_qty,
+        )
+
+        if identity != self._identity:
+            self._identity = identity
+            self._version = uuid.uuid4().hex
+
+        return Exposure(
+            version=self._version,
+            signed_units=format(position.signed_qty, "f"),
+            updated_ns=str(position.ts_last),
+        )
+
     def _sample(self) -> Observation:
         sid = self.target.strategy_id
 
@@ -125,6 +209,8 @@ class PaperActor(DataActor):
             orders_emulated=self.cache.orders_emulated_count(strategy_id=sid),
             orders_inflight=self.cache.orders_inflight_count(strategy_id=sid),
             orders_closed=self.cache.orders_closed_count(strategy_id=sid),
+            pause_id=self.pause_id,
+            position=self._exposure(),
             positions_open=self.cache.positions_open_count(strategy_id=sid),
             positions_closed=self.cache.positions_closed_count(strategy_id=sid),
             processed_ns=self.processed,
@@ -145,29 +231,100 @@ class PaperActor(DataActor):
             self.mailbox.samples.put(sample)
             return
         self.processed = str(accepted)
+        try:
+            self.outcome = self._dispatch(action, accepted, sample)
+        except (RuntimeError, ValueError, ArithmeticError):
+            self.mailbox.restricted.set()
+            self.outcome = "failed"
+        self.mailbox.samples.put(self._sample())
+
+    def _dispatch(self, action: Action, accepted: int, sample: Observation) -> Outcome:
+        if not 0 <= time.time_ns() - accepted <= MAX_AGE_NS:
+            return "expired"
         # Initialized local orders may not yet be open, in flight or emulated.
         working = sample.orders_total != sample.orders_closed or bool(
             sample.orders_open or sample.orders_emulated or sample.orders_inflight,
         )
 
-        if not 0 <= time.time_ns() - accepted <= MAX_AGE_NS:
-            self.outcome = "expired"
-        elif not self.target.is_running():
-            self.outcome = "inactive"
-        elif action == "cancel_owned":
-            if working:
-                self.target.cancel_all_orders(self.instrument, strategy_only=True)
-                self.outcome = "cancel_requested"
-            else:
-                self.outcome = "no_orders"
-        elif (
-            action != "stop_strategy"
-            or working
-            or sample.positions_open
-            or self.target.is_exiting()
+        if self._restricted() and (action == "resume" or isinstance(action, ClosePosition)):
+            return "restricted"
+
+        if self.target.is_exiting():
+            return "busy"
+
+        if self.pause_id:
+            return self._while_paused(action, busy=working or bool(sample.positions_open))
+
+        if not self.target.is_running():
+            return "inactive"
+        return self._running(action, sample, working=working)
+
+    def _restricted(self) -> bool:
+        return (
+            self.mailbox.restricted.is_set()
+            or (self.stop_at_ns is not None and time.time_ns() >= self.stop_at_ns)
+            or (
+                self.handle is not None
+                and (
+                    self.handle.is_stopping
+                    or not self.handle.is_running
+                    or self.handle.trading_state != TradingState.ACTIVE
+                )
+            )
+        )
+
+    def _running(self, action: Action, sample: Observation, *, working: bool) -> Outcome:
+        if action == "cancel_owned":
+            if not working:
+                return "no_orders"
+            self.target.cancel_all_orders(self.instrument, strategy_only=True)
+            return "cancel_requested"
+
+        if working:
+            return "busy"
+
+        if isinstance(action, ClosePosition):
+            return self._close(action)
+
+        if action not in {"pause", "stop_strategy"} or sample.positions_open:
+            return "busy"
+        return self._stop(action)
+
+    def _stop(self, action: Action) -> Outcome:
+        self.target.stop()
+        if not self.target.is_stopped():
+            return "busy"
+        self.pause_id = uuid.uuid4().hex if action == "pause" else None
+        return "paused" if self.pause_id else "stopped"
+
+    def _while_paused(self, action: Action, *, busy: bool) -> Outcome:
+        if busy or not self.target.is_stopped():
+            return "busy"
+
+        if action == "stop_strategy":
+            self.pause_id = None
+            return "stopped"
+
+        if action != "resume":
+            return "restricted"
+        self.pause_id = None
+        self.target.resume()
+        return "resumed" if self.target.is_running() else "inactive"
+
+    def _close(self, action: ClosePosition) -> Outcome:
+        position = self._position()
+        if position is None or self._version != action.version:
+            return "changed"
+        quote = self.cache.quote(self.instrument)
+
+        if (
+            quote is None
+            or not 0 <= self.clock.timestamp_ns() - quote.ts_event <= MAX_AGE_NS
+            or quote.bid_price.as_decimal() <= 0
+            or quote.ask_price.as_decimal() < quote.bid_price.as_decimal()
         ):
-            self.outcome = "busy"
-        else:
-            self.target.stop()
-            self.outcome = "stopped" if self.target.is_stopped() else "busy"
-        self.mailbox.samples.put(self._sample())
+            return "no_quote"
+        # Invalidate the version even if native admission later rejects the order.
+        self._identity = None
+        self.target.close_position(position, time_in_force=TimeInForce.DAY, reduce_only=True)
+        return "close_requested"

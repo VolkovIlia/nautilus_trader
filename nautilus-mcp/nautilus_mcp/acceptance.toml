@@ -298,6 +298,8 @@ paper = [
   "strategy.start",
   "reports.strategy",
   "strategy.stop",
+  "strategy.pause",
+  "positions.close",
   "risk.cancel_owned",
   "risk.halt",
   "node.stop",
@@ -319,6 +321,7 @@ accounts = [
   "risk.margin",
   "risk.limits",
 ]
+streams = ["market.subscriptions"]
 snapshots = [
   "instruments.accrual",
   "corporate_actions.amortization",
@@ -331,6 +334,7 @@ snapshots = [
   "market.session_close",
 ]
 research = [
+  "portfolio.pnl",
   "research.hypothesis",
   "research.evaluate",
   "backtest.batch_result",

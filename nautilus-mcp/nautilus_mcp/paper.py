@@ -34,8 +34,10 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import StrictBool
 
 from nautilus_mcp.paper_actor import MAX_AGE_NS
+from nautilus_mcp.paper_actor import ClosePosition
 from nautilus_mcp.paper_actor import Mailbox
 from nautilus_mcp.paper_actor import Observation
 from nautilus_mcp.paper_actor import PaperActor
@@ -46,7 +48,16 @@ from nautilus_trader.model import TradingState
 from nautilus_trader.trading import Strategy
 
 
-Command = Literal["start", "halt", "stop", "stop_strategy", "cancel_owned"]
+Command = Literal[
+    "start",
+    "halt",
+    "stop",
+    "stop_strategy",
+    "cancel_owned",
+    "pause",
+    "resume",
+    "close",
+]
 Key = Annotated[str, Field(strict=True, pattern=r"^[a-zA-Z0-9._:-]{1,96}$")]
 Deployment = Annotated[str, Field(strict=True, pattern=r"^[a-f0-9]{32}$")]
 
@@ -138,7 +149,48 @@ def _report(db: sqlite3.Connection) -> Report:
     )
 
 
-def _request(path: Path, principal: str, deployment: str, key: str, action: Command) -> Receipt:
+@dataclass(frozen=True)
+class Intent:
+    """
+    Distinguish retries from commands targeting a different position or pause.
+    """
+
+    action: Command
+    version: str | None
+
+
+def _admit(report: Report, action: Command, version: str | None) -> None:
+    sample = report.sample
+    if report.stale or report.pending_ns:
+        raise ValueError("Paper strategy unavailable or busy")
+
+    if action == "resume" and sample.pause_id != version:
+        raise ValueError("Paper pause changed")
+
+    if sample.pause_id:
+        if sample.state != "STOPPED" or action not in {"resume", "stop_strategy"}:
+            raise ValueError("Paper strategy paused")
+    elif sample.state != "RUNNING" or action == "resume":
+        raise ValueError("Invalid paper strategy state")
+
+    if action in {"close", "resume"} and (
+        report.node.requested != "start" or report.node.trading_state != "ACTIVE"
+    ):
+        raise ValueError("Paper trading restricted")
+
+    if action == "close" and (sample.position is None or sample.position.version != version):
+        raise ValueError("Paper position changed")
+
+
+def _request(
+    path: Path,
+    principal: str,
+    deployment: str,
+    key: str,
+    intent: Intent,
+) -> Receipt:
+    action = intent.action
+    payload = f"{action}:{intent.version}" if intent.version else action
     with closing(_connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         status = _status(db)
@@ -150,7 +202,7 @@ def _request(path: Path, principal: str, deployment: str, key: str, action: Comm
         ).fetchone()
 
         if existing:
-            if existing[0] != action:
+            if existing[0] != payload:
                 raise ValueError("Idempotency key already used")
             return Receipt(deployment_id=deployment, action=action, accepted_ns=str(existing[1]))
 
@@ -165,15 +217,14 @@ def _request(path: Path, principal: str, deployment: str, key: str, action: Comm
         if action == "halt" and status.requested == "halt":
             raise ValueError("Halt already requested")
         now = time.time_ns()
-        db.execute("INSERT INTO requests VALUES(?,?,?,?)", (principal, key, action, now))
-        if action in {"cancel_owned", "stop_strategy"}:
+        db.execute("INSERT INTO requests VALUES(?,?,?,?)", (principal, key, payload, now))
+        if action not in {"start", "halt", "stop"}:
             report = _report(db)
-            if report.stale or report.pending_ns or report.sample.state != "RUNNING":
-                raise ValueError("Paper strategy unavailable or busy")
+            _admit(report, action, intent.version)
 
             if report.sample.processed_ns is not None and now <= int(report.sample.processed_ns):
                 raise ValueError("Non-monotonic action timestamp")
-            db.execute("UPDATE control SET action=?,accepted=?,sent=0", (action, now))
+            db.execute("UPDATE control SET action=?,accepted=?,sent=0", (payload, now))
         else:
             db.execute("UPDATE deployment SET requested=?", (action,))
         return Receipt(deployment_id=deployment, action=action, accepted_ns=str(now))
@@ -192,7 +243,7 @@ class PaperDeployment:
     stop_at_ns: int
 
 
-def _exchange(db: sqlite3.Connection, mailbox: Mailbox) -> None:
+def _exchange(db: sqlite3.Connection, mailbox: Mailbox) -> tuple[str, int] | None:
     sample = mailbox.latest()
     if sample is not None:
         db.execute("UPDATE control SET sample=?", (sample.model_dump_json(),))
@@ -206,7 +257,7 @@ def _exchange(db: sqlite3.Connection, mailbox: Mailbox) -> None:
 
     if row:
         db.execute("UPDATE control SET sent=1")
-        mailbox.commands.put((row[0], row[1]))
+    return row
 
 
 def _observe(path: Path, deployment: str, phase: str, risk: str, mailbox: Mailbox) -> str:
@@ -227,11 +278,54 @@ def _observe(path: Path, deployment: str, phase: str, risk: str, mailbox: Mailbo
                 (phase, risk, time.time_ns(), deployment),
             )
 
+            if status.requested in {"halt", "stop"} or risk != "ACTIVE":
+                mailbox.restricted.set()
+
+            row = None
+
             if phase == "running" and status.requested != "stop":
-                _exchange(db, mailbox)
-            return status.requested
+                row = _exchange(db, mailbox)
     except (sqlite3.Error, OSError, ValueError):
+        mailbox.restricted.set()
         raise RuntimeError("Paper control lost") from None
+    else:
+        # Dispatch only after the control store has committed the claim.
+        if row:
+            _dispatch(mailbox, row)
+        return status.requested
+
+
+def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
+    payload, accepted = row
+    name, _, version = payload.partition(":")
+    if name == "close":
+        mailbox.commands.put((ClosePosition(version), accepted))
+    elif name in {"cancel_owned", "stop_strategy", "pause", "resume"}:
+        mailbox.commands.put((name, accepted))
+    else:
+        raise RuntimeError("Unexpected paper command")
+
+
+def _attach(node: LiveNode, config: PaperDeployment, strategy: Strategy) -> Mailbox:
+    if config.start_before_ns > config.stop_at_ns:
+        raise ValueError("Invalid paper deployment window")
+
+    if node.environment != Environment.SANDBOX or node.is_running:
+        raise ValueError("Expected an idle sandbox node")
+
+    if type(strategy).__name__ != config.strategy:
+        raise ValueError("Unexpected paper strategy")
+
+    if getattr(strategy.config, "manage_stop", False):
+        raise ValueError("Paper controls require explicit exit handling")
+    actor = PaperActor()
+    actor.target = strategy
+    actor.instrument = InstrumentId.from_str(config.instrument)
+    mailbox = actor.mailbox
+    actor.handle = node.handle()
+    actor.stop_at_ns = config.stop_at_ns
+    node.add_actor(actor)
+    return mailbox
 
 
 def run_paper_node(node: LiveNode, config: PaperDeployment, strategy: Strategy) -> bool:
@@ -243,19 +337,7 @@ def run_paper_node(node: LiveNode, config: PaperDeployment, strategy: Strategy) 
 
     """
     path = config.path
-    if config.start_before_ns > config.stop_at_ns:
-        raise ValueError("Invalid paper deployment window")
-
-    if node.environment != Environment.SANDBOX or node.is_running:
-        raise ValueError("Expected an idle sandbox node")
-
-    if type(strategy).__name__ != config.strategy:
-        raise ValueError("Unexpected paper strategy")
-    actor = PaperActor()
-    actor.target = strategy
-    actor.instrument = InstrumentId.from_str(config.instrument)
-    mailbox = actor.mailbox
-    node.add_actor(actor)
+    mailbox = _attach(node, config, strategy)
     handle = node.handle()
     deployment = uuid.uuid4().hex
     path.touch(mode=0o600, exist_ok=False)
@@ -282,6 +364,8 @@ def run_paper_node(node: LiveNode, config: PaperDeployment, strategy: Strategy) 
         )
 
     def observe(phase: str) -> str:
+        if handle.is_stopping or time.time_ns() >= config.stop_at_ns:
+            mailbox.restricted.set()
         return _observe(path, deployment, phase, str(handle.trading_state), mailbox)
 
     final = "failed"
@@ -374,11 +458,42 @@ def register_paper(server: FastMCP, path: Path) -> None:
             raise ValueError("Paper access required")
         return owner
 
-    def command(deployment: str, key: str, action: Command) -> Receipt:
+    def command(deployment: str, key: str, action: Command, version: str | None = None) -> Receipt:
         try:
-            return _request(path, principal(), deployment, key, action)
+            return _request(path, principal(), deployment, key, Intent(action, version))
         except (sqlite3.Error, OSError):
             raise ValueError("Paper control unavailable") from None
+
+    @server.tool(name="strategy.pause", annotations=WRITE)
+    def pause(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        paused: StrictBool,
+        pause_id: Deployment | None = None,
+    ) -> Receipt:
+        """
+        Pause a flat strategy.
+
+        Resume with paused=false and the observed pause_id.
+
+        """
+        if paused == (pause_id is not None):
+            raise ValueError("Only a resume requires the current pause ID")
+        return command(deployment_id, idempotency_key, "pause" if paused else "resume", pause_id)
+
+    @server.tool(name="positions.close", annotations=WRITE)
+    def close(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        position_version: Deployment,
+    ) -> Receipt:
+        """
+        Request a reduce-only paper market exit for the version in reports.strategy.
+
+        A receipt does not imply a fill. The strategy can enter again.
+
+        """
+        return command(deployment_id, idempotency_key, "close", position_version)
 
     _register_observations(server, path, principal)
     _register_commands(server, command)

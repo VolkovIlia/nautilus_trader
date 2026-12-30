@@ -1,0 +1,179 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Check precision, coverage and authorization of WeeklyCash close-to-close results.
+"""
+
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from mcp.server.auth.provider import AccessToken
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import jobs
+from nautilus_mcp.jobs import Outcome
+from nautilus_mcp.jobs import Queue
+from nautilus_mcp.jobs import Trial
+from nautilus_mcp.pnl import register_pnl
+from test_research_native import CANDIDATE
+from test_research_native import _claim
+from test_research_native import _outcome
+
+
+def _finish(
+    queue: Queue,
+    key: str,
+    week: int,
+    outcome: Outcome | None,
+    *,
+    owner: str = "stdio",
+    changes: dict | None = None,
+) -> str:
+    trial = Trial.model_validate(CANDIDATE | (changes or {}))
+    trial.monday += timedelta(weeks=week)
+    (job_id,) = queue.enqueue(owner, key, [trial]).job_ids
+    job, lease = _claim(queue)
+    assert job.job_id == job_id
+    assert queue.finish(job_id, lease, outcome)
+    return job_id
+
+
+@pytest.mark.asyncio
+async def test_exact_week_end_drawdown(tmp_path: Path) -> None:
+    """
+    Start the high water mark at zero and preserve small losses and recoveries.
+    """
+    queue = Queue(tmp_path / "jobs.db", "one")
+    server = FastMCP("cash")
+    register_pnl(server, queue)
+    values = ["-1E-9", "10.000000001", "-2.33", "-0.01", "2.36"]
+    ids = [_finish(queue, str(i), i, _outcome(net)) for i, net in enumerate(values)]
+    async with create_connected_server_and_client_session(server) as client:
+        (tool,) = (await client.list_tools()).tools
+        assert tool.name == "portfolio.pnl"
+        assert tool.annotations is not None
+        assert tool.annotations.readOnlyHint
+        result = await client.call_tool(tool.name, {"job_ids": ids[::-1]})
+        assert not result.isError, result.content
+        data = result.structuredContent
+        assert data is not None
+        assert data["source"] == "weekly_cash_backtest"
+        assert data["capital_reset_each_week"] is True
+        assert Decimal(data["implied_weekly_starting_cash_rub"]) == 300000
+        assert Decimal(data["max_week_end_drawdown_rub"]) == Decimal("2.34")
+        assert Decimal(data["total_net_pnl_rub"]) == Decimal("10.02")
+        weeks = data["weeks"]
+        assert [row["job_id"] for row in weeks] == ids
+        assert weeks[0]["drawdown_rub"] == "0.000000001"
+        assert Decimal(weeks[-1]["drawdown_rub"]) == 0
+        assert Decimal(weeks[-1]["final_cash_rub"]) == Decimal("300002.36")
+        assert weeks[-1]["cumulative_net_pnl_rub"] == data["total_net_pnl_rub"]
+
+
+@pytest.mark.asyncio
+async def test_reject_incomplete_inconsistent_and_mixed_trials(tmp_path: Path) -> None:
+    """
+    Refuse missing weeks, duplicate selections, mixed configurations and bad amounts.
+    """
+    queue = Queue(tmp_path / "jobs.db", "one")
+    server = FastMCP("cash")
+    register_pnl(server, queue)
+    first = _finish(queue, "first", 0, _outcome("1"))
+
+    invalid = [
+        [first, _finish(queue, "duplicate", 0, _outcome("1"))],
+        [first, _finish(queue, "gap", 2, _outcome("1"))],
+        [first, _finish(queue, "foreign", 1, _outcome("1"), owner="foreign")],
+        [first, _finish(Queue(queue.path, "other"), "wrong", 1, _outcome("1"))],
+        [first, _finish(queue, "failed", 1, None)],
+        [first, first],
+        [],
+        [first] * 65,
+    ]
+
+    for key, value in (("fast", 5), ("fee", "0.003"), ("instrument_id", "OTHER.MOEX")):
+        invalid.append([first, _finish(queue, key, 1, _outcome("1"), changes={key: value})])
+
+    for index, change in enumerate(
+        [
+            {"denied_orders": 1},
+            {"iterations": 0},
+            {"final_cash_rub": "251000"},
+            {"net_pnl_rub": "1e9999"},
+            {"net_pnl_rub": "NaN"},
+            {"net_pnl_rub": "1E-17"},
+            {"final_cash_rub": "-1"},
+        ],
+    ):
+        outcome = _outcome("1").model_copy(update=change)
+        invalid.append([first, _finish(queue, str(index), 1, outcome)])
+
+    queued = queue.enqueue("stdio", "pending", [Trial.model_validate(CANDIDATE)])
+    invalid.append(queued.job_ids)
+    async with create_connected_server_and_client_session(server) as client:
+        for ids in invalid:
+            result = await client.call_tool("portfolio.pnl", {"job_ids": ids})
+            assert result.isError
+            assert result.structuredContent is None
+
+
+@pytest.mark.asyncio
+async def test_check_current_research_owner_and_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Enforce both research scopes and the issuing authority, subject and client.
+    """
+    queue = Queue(tmp_path / "jobs.db", "one")
+    server = FastMCP("cash")
+    monkeypatch.setattr(server.settings, "auth", object())
+    register_pnl(server, queue)
+
+    token = AccessToken(
+        token="unused",
+        subject="analyst",
+        client_id="tool",
+        scopes=["read", "research"],
+        claims={"iss": "https://issuer.example"},
+    )
+
+    monkeypatch.setattr(jobs, "get_access_token", lambda: token)
+    owner = jobs.research_principal(remote=True)
+    job_id = _finish(queue, "private", 0, _outcome("20"), owner=owner)
+    async with create_connected_server_and_client_session(server) as client:
+        query = {"job_ids": [job_id]}
+        assert not (await client.call_tool("portfolio.pnl", query)).isError
+
+        for change in (
+            {"scopes": ["read"]},
+            {"scopes": ["research"]},
+            {"subject": "other"},
+            {"client_id": "other"},
+            {"claims": {"iss": "https://other.example"}},
+        ):
+            monkeypatch.setattr(
+                jobs,
+                "get_access_token",
+                lambda change=change: token.model_copy(update=change),
+            )
+            result = await client.call_tool("portfolio.pnl", query)
+            assert result.isError
+            assert "300020" not in str(result)
+
+        monkeypatch.setattr(jobs, "get_access_token", lambda: None)
+        assert (await client.call_tool("portfolio.pnl", query)).isError

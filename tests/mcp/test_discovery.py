@@ -258,20 +258,25 @@ async def test_http_guidance_uses_current_oauth_grants(
                 headers={"typ": "at+jwt"},
             )
 
-            request = {
-                "name": "strategy.start",
-                "arguments": {"deployment_id": "0" * 32, "idempotency_key": "probe"},
-            }
+            for tool, extra in [
+                ("strategy.start", {}),
+                ("strategy.pause", {"paused": True}),
+                ("positions.close", {"position_version": "1" * 32}),
+            ]:
+                request = {
+                    "name": tool,
+                    "arguments": {"deployment_id": "0" * 32, "idempotency_key": "probe", **extra},
+                }
 
-            denied = await client.post(
-                settings.resource,
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": request},
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            error = denied.json()["result"]
-            assert error["isError"]
-            expected = "Paper control unavailable" if paper else "Paper access required"
-            assert expected in error["content"][0]["text"]
+                denied = await client.post(
+                    settings.resource,
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": request},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                error = denied.json()["result"]
+                assert error["isError"]
+                expected = "Paper control unavailable" if paper else "Paper access required"
+                assert expected in error["content"][0]["text"]
 
             for method, params, action, granted in [
                 (
@@ -445,6 +450,7 @@ async def test_all_configured_tools_match_workflow(
             market=TBankHistoryClient("sandbox", "test-only", 12),
             accounts=account_config,
             archives=archive,
+            stream_token_file=tmp_path / "secret",
             paper_control=tmp_path / "paper.db",
         ),
     )
