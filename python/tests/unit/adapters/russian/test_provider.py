@@ -8186,8 +8186,11 @@ class _MixedStop(Strategy):
         if self.clock.timestamp_ns() < 102:
             self.clock.set_time_alert_ns("enter", 102)
 
-    def on_time_event(self, _event) -> None:
-        if self.clock.timestamp_ns() == 110:
+    def on_time_event(self, event) -> None:
+        if event.name not in ("enter", "exit"):
+            return
+
+        if event.name == "exit":
             self.submit_order(
                 self.order_factory.stop_limit(
                     self.bond_id,
@@ -8244,6 +8247,84 @@ class _MixedStop(Strategy):
 
         if self.portfolio.net_position(self.bond_id) == 20:
             self.clock.set_time_alert_ns("exit", 110)
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_managed_bond_stop_expiry_survives_mixed_restart(release: bool) -> None:
+    """
+    Cancel a held stop locally or expire the released limit through dated settlement.
+    """
+    bond, equity, wire = _mixed_bond_stop_portfolio(True)
+    replay = json.loads(wire)
+    # Remove executable asks while retaining the later bid depth.
+    replay["historical"]["actions"] = [
+        action
+        for action in replay["historical"]["actions"]
+        if action.get("market_delta", {}).get("ts_init") not in (104, 105)
+    ]
+    wire = json.dumps(replay)
+    config = StrategyConfig(strategy_id=StrategyId("BONDS-001"), manage_gtd_expiry=True)
+
+    class ManagedStop(_MixedStop):
+        def on_order_canceled(self, event) -> None:
+            self.observed.append(("canceled", event.ts_event, event.instrument_id))
+
+    def probe() -> ManagedStop:
+        strategy = ManagedStop(config)
+        strategy.bond_id = bond.id
+        strategy.equity_id = equity.id
+        strategy.observed = []
+        return strategy
+
+    original = probe()
+    restored = probe()
+    at = 103
+
+    quote = QuoteTick(
+        bond.id,
+        Price.from_str("64.90"),
+        Price.from_str("65.00" if release else "64.95"),
+        Quantity.from_int(20),
+        Quantity.from_int(20),
+        at,
+        at,
+    )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(wire, [bond, equity])
+        engine.add_strategy(original)
+        engine.add_data([quote])
+        engine.request_mixed_strategy_checkpoint(at)
+        engine.run(start=100, end=120)
+        checkpoint, digest = engine.take_mixed_strategy_checkpoint()
+        expected = json.loads(engine.mixed_run_reports_json())
+    finally:
+        engine.dispose()
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_strategy(restored)
+        engine.run_recovered_mixed_strategy_json(
+            wire,
+            [bond, equity],
+            checkpoint,
+            digest,
+            json.loads(checkpoint)["revision"],
+            at,
+            120,
+        )
+        assert json.loads(engine.mixed_run_reports_json()) == expected
+    finally:
+        engine.dispose()
+
+    terminal = ("expired" if release else "canceled", 106, bond.id)
+    assert original.observed[0] == ("accepted", 102, equity.id)
+    assert original.observed[1:-2] == (
+        [("released", 103), ("accepted", 103, bond.id)] if release else []
+    )
+    assert original.observed[-2:] == [terminal, ("expired", 107, equity.id)]
+    assert restored.observed == original.observed[-2:]
 
 
 @pytest.mark.parametrize(("funded", "at"), [(False, 102), (True, 102), (True, 104), (True, 110)])

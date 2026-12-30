@@ -290,8 +290,15 @@ registered on the bond route. Submit a GTD stop-limit with a future
 expiry, local bid/ask emulation on the same listing, whole lots and
 clean percentage prices on the bond grid.
 
-The emulator holds the stop without reserving cash. On release the
-risk engine uses the settlement evidence available at that time,
+The emulator holds the stop without reserving cash. Enable
+`StrategyConfig(manage_gtd_expiry=True)` in Python or set
+`manage_gtd_expiry` to `true` in Rust to cancel an untriggered stop at
+its deadline even during a quote gap. A restored held stop reactivates
+its timer. Once released, the dated ledger expires any unfilled limit.
+With managed expiry disabled, the emulator checks for an elapsed deadline
+when attempting release.
+
+At release, the risk engine uses the latest available settlement evidence,
 including accrued interest and the fee bound. Missing evidence or
 insufficient funds results in a denial without a submission. Successful
 admission publishes Submitted and Accepted together. With L1 replay,

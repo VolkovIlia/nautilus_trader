@@ -1339,14 +1339,7 @@ pub trait Strategy: DataActor {
         Self: StrategyNative,
     {
         let core = StrategyNative::strategy_core_mut(self);
-        // The dated ledger owns expiry for individual bonds and list members.
-        if !core.config.manage_gtd_expiry
-            || order.time_in_force() != TimeInForce::Gtd
-            || core
-                .cache_ref()
-                .instrument(&order.instrument_id())
-                .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
-        {
+        if !core.config.manage_gtd_expiry || order.time_in_force() != TimeInForce::Gtd {
             return Ok(());
         }
 
@@ -1356,12 +1349,19 @@ pub trait Strategy: DataActor {
 
         let client_order_id = order.client_order_id();
 
-        if core
-            .cache_ref()
-            .order(&client_order_id)
-            .is_some_and(|cached| cached.is_closed() || cached.has_pending_cancel_command())
         {
-            return Ok(());
+            let cache = core.cache_ref();
+            let cached = cache.order(&client_order_id);
+            // Submission can synchronously release a stop. Only the held trigger
+            // needs a timer here. The dated ledger owns expiry after release.
+            if cached
+                .as_ref()
+                .is_some_and(|o| o.is_closed() || o.has_pending_cancel_command())
+                || (is_bond_instrument(&cache, order.instrument_id())
+                    && !cached.as_ref().is_some_and(|o| is_held_bond_trigger(o)))
+            {
+                return Ok(());
+            }
         }
 
         let timer_name = format!("GTD-EXPIRY:{client_order_id}");
@@ -1429,7 +1429,17 @@ pub trait Strategy: DataActor {
 
         core.gtd_timers.remove(&client_order_id);
 
-        let order = core.cache_ref().order(&client_order_id).map(|o| o.clone());
+        let order = {
+            let cache = core.cache_ref();
+            let order = cache.order(&client_order_id);
+            // A timer already queued at the release boundary can outlive its registration.
+            if order.as_ref().is_some_and(|o| {
+                is_bond_instrument(&cache, o.instrument_id()) && !is_held_bond_trigger(o)
+            }) {
+                return;
+            }
+            order.map(|o| o.clone())
+        };
 
         let Some(order) = order else {
             log::warn!("GTD order {client_order_id} not found in cache");
@@ -1473,12 +1483,18 @@ pub trait Strategy: DataActor {
                 .into_iter()
                 .filter(|o| {
                     o.time_in_force() == TimeInForce::Gtd
-                        && !cache
-                            .instrument(&o.instrument_id())
-                            .is_some_and(|instrument| {
-                                instrument.instrument_class() == InstrumentClass::Bond
-                            })
+                        && !is_bond_instrument(&cache, o.instrument_id())
                 })
+                .chain(
+                    cache
+                        .orders_emulated_refs(None, None, Some(&strategy_id), None, None)
+                        .into_iter()
+                        .filter(|o| {
+                            o.time_in_force() == TimeInForce::Gtd
+                                && is_bond_instrument(&cache, o.instrument_id())
+                                && is_held_bond_trigger(o)
+                        }),
+                )
                 .map(|o| o.clone())
                 .collect()
         };
@@ -2875,6 +2891,20 @@ where
     }
 }
 
+fn is_bond_instrument(cache: &Cache, id: InstrumentId) -> bool {
+    cache
+        .instrument(&id)
+        .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
+}
+
+fn is_held_bond_trigger(order: &OrderAny) -> bool {
+    order.emulation_trigger().is_some()
+        && matches!(
+            order.status(),
+            OrderStatus::Initialized | OrderStatus::Emulated
+        )
+}
+
 impl<T> StrategyGtdBinding for T
 where
     T: Strategy + StrategyNative + ?Sized,
@@ -3683,7 +3713,13 @@ pub(crate) fn maintain_order_event<T: Strategy + StrategyNative + ?Sized>(
 
     // GTD timer cleanup runs regardless of state so timers do not leak when
     // terminal events arrive during the post-stop delay.
-    if is_terminal {
+    if is_terminal
+        || (matches!(event, OrderEventAny::Released(_))
+            && is_bond_instrument(
+                &StrategyNative::strategy_core(strategy).cache_ref(),
+                event.instrument_id(),
+            ))
+    {
         strategy.cancel_gtd_expiry(&client_order_id);
     }
 
