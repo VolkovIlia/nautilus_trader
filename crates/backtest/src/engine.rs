@@ -8324,6 +8324,25 @@ mod tests {
             } else {
                 Decimal::from(2)
             };
+            let position = engine
+                .kernel
+                .cache
+                .borrow()
+                .position_id(&ClientOrderId::from("O-FILL"))
+                .copied()
+                .unwrap();
+            assert_eq!(
+                portfolio.available_bond_quantity(&instrument, &account),
+                Some(expected)
+            );
+            assert_eq!(
+                portfolio.closable_bond_positions(
+                    &instrument,
+                    &account,
+                    &StrategyId::from("BOND-001")
+                ),
+                Some(vec![(position, expected)])
+            );
             assert_eq!(portfolio.net_position(&instrument), expected);
             assert_eq!(
                 portfolio

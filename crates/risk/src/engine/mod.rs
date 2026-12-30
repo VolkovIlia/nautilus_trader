@@ -1808,6 +1808,12 @@ impl RiskEngine {
             .borrow_mut()
             .apply_bond_order_observations(account, &events)?;
         *projection = staged;
+
+        if lane.scope.environment == "sandbox" {
+            self.cache
+                .borrow()
+                .sync_sandbox_bond_positions(account, projection)?;
+        }
         Ok(events)
     }
 

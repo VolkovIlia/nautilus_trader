@@ -2948,12 +2948,14 @@ async fn test_live_node_sandbox_bond_route(
 }
 
 #[rstest]
-#[case::fill(OrderStatus::Filled)]
-#[case::cancel(OrderStatus::Canceled)]
-#[case::expire(OrderStatus::Expired)]
+#[case::fill(OrderStatus::Filled, 1)]
+#[case::resize_sale(OrderStatus::Filled, 2)]
+#[case::cancel(OrderStatus::Canceled, 1)]
+#[case::expire(OrderStatus::Expired, 1)]
 #[tokio::test]
 async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     #[case] outcome: OrderStatus,
+    #[case] units: u32,
     #[values(false, true)] implicit: bool,
     trader_id: TraderId,
     account_id: AccountId,
@@ -2969,6 +2971,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         events::OrderInitialized,
         financial::{
             CashAuthority, ExactMoney, FinancialProjection, FinancialScope, PublishedBondQuote,
+            ReservedBondOrder,
         },
     };
     use nautilus_portfolio::bond::BondMark;
@@ -2994,6 +2997,24 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
                 quote,
                 fee_bound: self.fee,
                 source_sha256: "c".repeat(64),
+            })
+        }
+
+        fn replacement(
+            &self,
+            order: &ReservedBondOrder,
+            price: Price,
+            remaining: Decimal,
+            now: UnixNanos,
+        ) -> anyhow::Result<PublishedBondQuote> {
+            anyhow::ensure!(
+                remaining == Decimal::ONE && order.delta == -Decimal::from(2),
+                "unexpected sale"
+            );
+            Ok(PublishedBondQuote {
+                trade_at: now,
+                clean_percent: price.as_decimal(),
+                ..order.limit.clone()
             })
         }
 
@@ -3049,7 +3070,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         client_order_id: order_id,
         order_side: OrderSide::Buy,
         order_type: OrderType::Limit,
-        quantity: Quantity::from(1),
+        quantity: Quantity::from(units),
         time_in_force: TimeInForce::Gtd,
         price: Some(Price::from("99.00")),
         expire_time: Some(5_u64.into()),
@@ -3179,7 +3200,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         cache.borrow().client_id(&order_id).copied(),
         requested_client
     );
-    risk.set_max_notional_per_order(id, Decimal::from(992));
+    risk.set_max_notional_per_order(id, Decimal::from(992 * units));
 
     if !implicit {
         let event = lane
@@ -3202,6 +3223,9 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
             OrderStatus::Initialized
         );
     }
+    let quantity = Decimal::from(units);
+    let cycles = || view.closable_bond_positions(&id, &account_id, &lane.strategy_id);
+    assert_eq!(cycles(), Some(vec![]));
     let observed = Rc::new(RefCell::new(Vec::new()));
     let updates = observed.clone();
     let order_cache = cache.clone();
@@ -3231,8 +3255,12 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .portfolio_mut()
         .bond_account_snapshot(account_id, &ledger.borrow(), &book, &[], 1)
         .unwrap();
-    assert_eq!(reserved.order_reserve_nanos, 993_000_000_000);
-    assert_eq!(reserved.available_cash_nanos, 1_007_000_000_000);
+    let buy_reserve = i128::from(units) * 992_000_000_000 + 1_000_000_000;
+    assert_eq!(reserved.order_reserve_nanos, buy_reserve);
+    assert_eq!(
+        reserved.available_cash_nanos,
+        cash.amount_nanos - buy_reserve
+    );
     let at = UnixNanos::from(3_u64);
     context.test_clock.borrow_mut().advance_time(at, true);
     clock.at = at;
@@ -3320,8 +3348,8 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         id,
         Price::from("97.00"),
         Price::from("98.00"),
-        Quantity::from(1),
-        Quantity::from(1),
+        Quantity::from(units),
+        Quantity::from(units),
         at,
         at,
     );
@@ -3332,7 +3360,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .unwrap()
         .unwrap();
     assert!(view.is_net_long(&id));
-    assert_eq!(view.net_position(&id), Decimal::ONE);
+    assert_eq!(view.net_position(&id), quantity);
     assert!(
         !view
             .is_completely_net_flat_for_account(Some(&account_id))
@@ -3343,7 +3371,9 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
             .unwrap(),
         Decimal::ZERO
     );
-    assert_eq!(matched.dirty_consideration.amount_nanos, 982_000_000_000);
+    let consideration = i128::from(units) * 982_000_000_000;
+    assert_eq!(matched.dirty_consideration.amount_nanos, consideration);
+    assert_eq!(cycles(), Some(vec![]));
     assert_eq!(
         cache.borrow().order(&order_id).unwrap().status(),
         OrderStatus::Filled
@@ -3366,8 +3396,11 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         Some(Decimal::ZERO)
     );
     assert_eq!(pending.order_reserve_nanos, 0);
-    assert_eq!(pending.settlement_reserve_nanos, 983_000_000_000);
-    assert_eq!(pending.equity_nanos, 1_999_000_000_000);
+    assert_eq!(
+        pending.settlement_reserve_nanos,
+        consideration + fee.amount_nanos
+    );
+    assert_eq!(pending.equity_nanos, cash.amount_nanos - fee.amount_nanos);
     assert!(
         context
             .client
@@ -3409,21 +3442,33 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .portfolio_mut()
         .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
         .unwrap();
-    assert_eq!(view.net_position(&id), Decimal::ONE);
+    assert_eq!(view.net_position(&id), quantity);
     assert_eq!(
         view.net_position_for_account(&id, Some(&account_id))
             .unwrap(),
-        Decimal::ONE
+        quantity
     );
-    assert_eq!(settled.exposures[0].available_quantity, Decimal::ONE);
+    assert_eq!(settled.exposures[0].available_quantity, quantity);
     assert_eq!(
         view.available_bond_quantity(&id, &account_id),
-        Some(Decimal::ONE)
+        Some(quantity)
     );
-    assert_eq!(settled.cash_nanos, 1_017_000_000_000);
+    assert_eq!(
+        settled.cash_nanos,
+        cash.amount_nanos - consideration - fee.amount_nanos
+    );
+    assert_eq!(cycles(), Some(vec![(expected_position, quantity)]));
+    assert_eq!(
+        view.closable_bond_positions(&id, &account_id, &StrategyId::from("OTHER-001")),
+        Some(vec![])
+    );
+    assert_eq!(
+        view.closable_bond_positions(&id, &AccountId::from("OTHER-001"), &lane.strategy_id),
+        None
+    );
     assert_eq!(settled.settlement_reserve_nanos, 0);
     assert_eq!(settled.equity_nanos, pending.equity_nanos);
-    assert_eq!(settled.exposures[0].settled_quantity, Decimal::ONE);
+    assert_eq!(settled.exposures[0].settled_quantity, quantity);
     assert_eq!(*observed.borrow(), [OrderStatus::Accepted, outcome]);
     // A covered sale may use the settled title. Its proceeds stay unavailable
     // until the second settlement, even though subscribers see the fill now.
@@ -3482,7 +3527,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     let reserved_sale = view
         .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
         .unwrap();
-    assert_eq!(reserved_sale.exposures[0].settled_quantity, Decimal::ONE);
+    assert_eq!(reserved_sale.exposures[0].settled_quantity, quantity);
     assert_eq!(reserved_sale.exposures[0].available_quantity, Decimal::ZERO);
     assert_eq!(
         view.available_bond_quantity(&id, &account_id),
@@ -3493,6 +3538,56 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     clock.expected_revision += 1;
     assert_eq!(cache.borrow().position_id(&sell), Some(&expected_position));
     assert_eq!(cache.borrow().client_id(&sell), Some(&client));
+    assert_eq!(cycles(), Some(vec![]));
+
+    if units == 2 {
+        drop(projection);
+        let order = cache.borrow().order_owned(&sell).unwrap();
+        mark_pending_update(&cache, &order, trader_id, sale_at);
+        let pending = cache.borrow().order_owned(&sell).unwrap();
+        let OrderEventAny::PendingUpdate(request) = pending.last_event() else {
+            panic!("expected pending update");
+        };
+        let mut change = modify_command(client, trader_id, &order, sale_at);
+        change.command_id = request.causation_id.unwrap();
+        change.client_id = requested_client;
+        change.price = None;
+        change.quantity = Some(Quantity::from(1));
+        risk.execute(TradingCommand::ModifyOrder(change));
+        assert_eq!(
+            cache.borrow().order(&sell).unwrap().quantity(),
+            Quantity::from(1)
+        );
+        assert_eq!(
+            view.available_bond_quantity(&id, &account_id),
+            Some(Decimal::ONE)
+        );
+        assert_eq!(cycles(), Some(vec![]));
+        let cancel = CancelOrder::new(
+            trader_id,
+            requested_client,
+            lane.strategy_id,
+            id,
+            sell,
+            order.venue_order_id(),
+            UUID4::new(),
+            sale_at,
+            None,
+            None,
+        );
+        let mut projection = ledger.borrow_mut();
+        let clock = BondCommandClock::next(&projection, sale_at, "c".repeat(64)).unwrap();
+        context
+            .client
+            .cancel_bond_order(&mut projection, &book, &lane, &cancel, &clock)
+            .unwrap();
+        assert_eq!(cycles(), Some(vec![(expected_position, quantity)]));
+        assert_eq!(
+            view.available_bond_quantity(&id, &account_id),
+            Some(quantity)
+        );
+        return;
+    }
     let sale_fill = lane
         .execution_event(
             UUID4::new(),
@@ -3555,6 +3650,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .bond_account_snapshot(account_id, &projection, &book, &[], 1)
         .unwrap();
     assert!(view.is_completely_net_flat());
+    assert_eq!(cycles(), Some(vec![]));
     assert!(!view.is_net_short(&id));
     assert_eq!(flat.cash_nanos, 1_988_000_000_000);
     assert_eq!(flat.available_cash_nanos, flat.cash_nanos);

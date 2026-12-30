@@ -29,7 +29,7 @@ use nautilus_model::{
     enums::PriceType,
     events::PortfolioSnapshot,
     financial::TermsBook,
-    identifiers::{AccountId, InstrumentId, PositionId, Venue},
+    identifiers::{AccountId, InstrumentId, PositionId, StrategyId, Venue},
     instruments::Bond,
     python::account::account_any_to_pyobject,
     types::{Currency, Money, Price},
@@ -690,6 +690,19 @@ impl PyPortfolio {
         self.0
             .borrow()
             .available_bond_quantity(&instrument_id, &account_id)
+    }
+
+    /// Settled bond position IDs with free quantities and no active order or pending fill.
+    #[pyo3(name = "closable_bond_positions")]
+    fn py_closable_bond_positions(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+        strategy_id: StrategyId,
+    ) -> Option<Vec<(PositionId, Decimal)>> {
+        self.0
+            .borrow()
+            .closable_bond_positions(&instrument_id, &account_id, &strategy_id)
     }
 
     #[pyo3(name = "net_position", signature = (instrument_id, account_id=None))]

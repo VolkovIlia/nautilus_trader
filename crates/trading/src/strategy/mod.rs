@@ -1243,7 +1243,14 @@ pub trait Strategy: DataActor {
         Self: StrategyNative,
     {
         let core = StrategyNative::strategy_core_mut(self);
-        if !core.config.manage_gtd_expiry || order.time_in_force() != TimeInForce::Gtd {
+        // The dated ledger owns expiry for individual bonds and list members.
+        if !core.config.manage_gtd_expiry
+            || order.time_in_force() != TimeInForce::Gtd
+            || core
+                .cache_ref()
+                .instrument(&order.instrument_id())
+                .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
+        {
             return Ok(());
         }
 
@@ -1357,13 +1364,22 @@ pub trait Strategy: DataActor {
 
         let current_time_ns = core.clock_mut().timestamp_ns();
 
-        let gtd_orders: Vec<OrderAny> = core
-            .cache_ref()
-            .orders_open(None, None, Some(&strategy_id), None, None)
-            .into_iter()
-            .filter(|o| o.time_in_force() == TimeInForce::Gtd)
-            .map(|o| o.clone())
-            .collect();
+        let gtd_orders: Vec<OrderAny> = {
+            let cache = core.cache_ref();
+            cache
+                .orders_open(None, None, Some(&strategy_id), None, None)
+                .into_iter()
+                .filter(|o| {
+                    o.time_in_force() == TimeInForce::Gtd
+                        && !cache
+                            .instrument(&o.instrument_id())
+                            .is_some_and(|instrument| {
+                                instrument.instrument_class() == InstrumentClass::Bond
+                            })
+                })
+                .map(|o| o.clone())
+                .collect()
+        };
 
         for order in gtd_orders {
             let Some(expire_time) = order.expire_time() else {
@@ -3130,10 +3146,7 @@ where
         send_risk_command(TradingCommand::SubmitOrder(command));
     }
 
-    // Dated bond expiry is owned by the financial ledger, not the strategy's timer.
-    if !is_bond {
-        strategy.set_gtd_expiry(order)?;
-    }
+    strategy.set_gtd_expiry(order)?;
     Ok(())
 }
 

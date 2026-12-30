@@ -36,6 +36,7 @@ use nautilus_common::{
     cache::{AccountLookupError, AccountRef, BondPositionSyncPhase, Cache, OrderRef},
     clock::Clock,
     enums::LogColor,
+    messages::execution::bond::BondCommandLane,
     msgbus::{self, MessagingSwitchboard, TypedHandler, TypedIntoHandler},
     timer::{TimeEvent, TimeEventCallback},
 };
@@ -54,7 +55,7 @@ use nautilus_model::{
         PostedVariationMargin, PublishedBondQuote, QuantityUnit, ReportedBondIncome,
         ReportedBondValuation, ReportedDividendIncome, TermsBook,
     },
-    identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     position::{Position, PositionReplayEvent},
@@ -71,6 +72,54 @@ use crate::{config::PortfolioConfig, manager::AccountsManager, mixed::MixedInstr
 const SNAPSHOT_BUFFER_CAP: usize = 1_000_000;
 const EQUITY_CURVE_TIMER_PREFIX: &str = "portfolio_equity_curve.";
 const SNAPSHOT_TIMER_PREFIX: &str = "portfolio_snapshot.";
+
+struct BondAvailability {
+    totals: IndexMap<InstrumentId, Decimal>,
+    cycles: BTreeMap<(InstrumentId, StrategyId, PositionId), Decimal>,
+}
+
+impl BondAvailability {
+    fn from_projection(
+        cache: &Cache,
+        account: AccountId,
+        projection: &FinancialProjection,
+    ) -> anyhow::Result<Self> {
+        let mut totals = IndexMap::new();
+        let mut cycles = BTreeMap::new();
+        let busy: AHashSet<_> = projection
+            .reserved_bond_orders()
+            .map(|(_, order)| order.position_id.as_str())
+            .chain(
+                projection
+                    .pending_bond_fills()
+                    .map(|fill| fill.position_id.as_str()),
+            )
+            .collect();
+
+        for (id, position) in projection.positions() {
+            if position.treatment() == PositionTreatment::Bond {
+                let units = totals.entry(position.instrument()).or_insert(Decimal::ZERO);
+                let free = projection.available_bond_title(id)?;
+                *units = units
+                    .checked_add(free)
+                    .ok_or_else(|| anyhow::anyhow!("available bond quantity overflow"))?;
+
+                if free > Decimal::ZERO
+                    && !busy.contains(id)
+                    && let Some((strategy, cycle)) = BondCommandLane::settled_position_owner(
+                        cache,
+                        account,
+                        position.instrument(),
+                        id,
+                    )
+                {
+                    cycles.insert((position.instrument(), strategy, cycle), free);
+                }
+            }
+        }
+        Ok(Self { totals, cycles })
+    }
+}
 
 struct PortfolioState {
     accounts: AccountsManager,
@@ -89,7 +138,7 @@ struct PortfolioState {
     net_positions: IndexMap<InstrumentId, Decimal>,
     mixed_net_positions: IndexMap<AccountId, IndexMap<InstrumentId, Decimal>>,
     mixed_position_revisions: AHashMap<AccountId, (String, u64)>,
-    available_bonds: AHashMap<AccountId, IndexMap<InstrumentId, Decimal>>,
+    available_bonds: AHashMap<AccountId, BondAvailability>,
     pending_calcs: AHashSet<InstrumentId>,
     bar_close_prices: AHashMap<InstrumentId, Price>,
     last_prices: AHashMap<(InstrumentId, PositionSide), Price>,
@@ -3442,18 +3491,7 @@ impl Portfolio {
             "invalid mixed position scope or clock"
         );
         let mut next = IndexMap::new();
-        let mut available = IndexMap::new();
-
-        for (id, position) in projection.positions() {
-            if position.treatment() == PositionTreatment::Bond {
-                let units = available
-                    .entry(position.instrument())
-                    .or_insert(Decimal::ZERO);
-                *units = units
-                    .checked_add(projection.available_bond_title(id)?)
-                    .ok_or_else(|| anyhow::anyhow!("available bond quantity overflow"))?;
-            }
-        }
+        let available = BondAvailability::from_projection(cache, account, projection)?;
         let settled = projection
             .positions()
             .map(|(_, p)| (p.instrument(), p.quantity()));
@@ -3553,10 +3591,34 @@ impl Portfolio {
             .get(account_id)
             .map(|holdings| {
                 holdings
+                    .totals
                     .get(instrument_id)
                     .copied()
                     .unwrap_or(Decimal::ZERO)
             })
+    }
+
+    /// Return settled native bond cycles and available units for a strategy,
+    /// ordered by position ID. Cycles with active orders or unsettled fills
+    /// cannot take another reservation. Returns `None` before synchronization.
+    #[must_use]
+    pub fn closable_bond_positions(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: &AccountId,
+        strategy_id: &StrategyId,
+    ) -> Option<Vec<(PositionId, Decimal)>> {
+        let state = self.inner.borrow();
+        let cycles = &state.available_bonds.get(account_id)?.cycles;
+        Some(
+            cycles
+                .iter()
+                .filter(|((instrument, strategy, _), _)| {
+                    instrument == instrument_id && strategy == strategy_id
+                })
+                .map(|((_, _, position), quantity)| (*position, *quantity))
+                .collect(),
+        )
     }
 
     /// Return the signed trade-date quantity, optionally restricted to one account.

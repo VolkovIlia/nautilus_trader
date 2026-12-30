@@ -120,6 +120,34 @@ Those handlers can read the committed wallet. LiveNode also updates
 callback. Fills change exposure immediately. Settlement transfers title
 without counting the fill twice. Use the wallet snapshot to check settled
 title and available cash before selling or spending proceeds.
+To submit a covered sale after settlement, select a position that belongs
+to the strategy. The same portfolio query works in a dedicated bond backtest.
+It returns `None` before the account publishes its first quantity snapshot.
+An empty list means no native cycle is eligible. Current settlement terms
+and all risk checks still apply at submission.
+
+```python
+cycles = self.portfolio.closable_bond_positions(instrument_id, account_id, self.strategy_id)
+if cycles:
+    position_id, units = cycles[0]
+    sale = self.order_factory.limit(
+        instrument_id,
+        OrderSide.SELL,
+        Quantity.from_str(str(units)),
+        clean_limit,
+        time_in_force=TimeInForce.GTD,
+        expire_time=expiry_ns,
+        reduce_only=True,
+    )
+    self.submit_order(sale, position_id)
+```
+
+Rust strategies use `self.portfolio().closable_bond_positions(&instrument_id,
+&account_id, &strategy_id)`. Both APIs return position IDs in deterministic
+order. A working order or pending settlement occupies its cycle, even if
+some units remain free. The dated ledger owns GTD expiry for individual
+bond orders and list members, including after strategy restart.
+
 Each exposure's `available_quantity` excludes title committed to issuer
 offers, resting sales and unsettled deliveries. A pending purchase adds
 to the net position immediately and to available units at settlement.

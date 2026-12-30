@@ -27,7 +27,7 @@ use nautilus_model::{
     events::PortfolioSnapshot,
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId, PositionId,
-        Venue,
+        StrategyId, Venue,
     },
     orders::{OrderAny, OrderList},
     types::{Currency, Money, Price, Quantity},
@@ -1175,6 +1175,29 @@ impl<'a> PortfolioApi<'a> {
         self.read(|portfolio| portfolio.net_exposure(instrument_id, None, account_id, None))
     }
 
+    /// Returns settled bond units free of tenders and sale commitments.
+    #[must_use]
+    pub fn available_bond_quantity(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: &AccountId,
+    ) -> Option<Decimal> {
+        self.read(|portfolio| portfolio.available_bond_quantity(instrument_id, account_id))
+    }
+
+    /// Returns native bond cycles eligible for a new covered sale.
+    #[must_use]
+    pub fn closable_bond_positions(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: &AccountId,
+        strategy_id: &StrategyId,
+    ) -> Option<Vec<(PositionId, Decimal)>> {
+        self.read(|portfolio| {
+            portfolio.closable_bond_positions(instrument_id, account_id, strategy_id)
+        })
+    }
+
     /// Returns the net position for the given instrument ID.
     ///
     /// # Panics
@@ -1570,6 +1593,14 @@ mod tests {
         let account_id = AccountId::from("SIM-001");
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
 
+        assert_eq!(
+            api.available_bond_quantity(&instrument_id, &account_id),
+            None
+        );
+        assert_eq!(
+            api.closable_bond_positions(&instrument_id, &account_id, &StrategyId::from("TEST-001")),
+            None
+        );
         assert!(!api.is_initialized());
         assert!(api.balances_locked(&venue, None).is_empty());
         assert!(api.instrument_initial_margins(&venue, None).is_empty());

@@ -1470,6 +1470,7 @@ impl DynamicBondSettlementModule {
             evidence,
             command,
         )?;
+        self.sync_positions(&mut state)?;
         drop(state);
         nautilus_common::messages::execution::bond::publish_bond_observations(&events);
         Ok(())
@@ -1502,6 +1503,7 @@ impl DynamicBondSettlementModule {
             evidence,
             changes,
         )?;
+        self.sync_positions(&mut state)?;
         drop(state);
         nautilus_common::messages::execution::bond::publish_bond_observations(&events);
         Ok(())

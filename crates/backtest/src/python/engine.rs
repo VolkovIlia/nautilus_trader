@@ -2547,6 +2547,13 @@ mod model_tests {
             py.run(
                 c_str!(
                     r#"
+def check_bond_cycles(strategy, expected_position):
+    from decimal import Decimal
+    cycles = strategy.portfolio.closable_bond_positions(instruments[1], mixed_account, strategy.strategy_id)
+    assert cycles == [(expected_position, Decimal(1))], cycles
+    assert isinstance(cycles[0][1], Decimal)
+    assert strategy.portfolio.closable_bond_positions(instruments[1], other_account, strategy.strategy_id) is None
+
 def check_quantities(strategy):
     assert strategy.opening_times == [1]
     if getattr(strategy, "restored", False):
@@ -2647,7 +2654,7 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             engine.py_add_strategy(&strategy).unwrap();
             engine.py_run(Some(1), Some(10), None, false).unwrap();
             py.run(
-                c_str!("check_quantities(strategy)\ncheck_mixed_portfolio(strategy.portfolio)"),
+                c_str!("check_quantities(strategy)\ncheck_bond_cycles(strategy, positions[1])\ncheck_mixed_portfolio(strategy.portfolio)"),
                 Some(&globals),
                 None,
             )
@@ -2779,7 +2786,7 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
                 serde_json::from_str(&recovered.py_mixed_run_reports_json().unwrap()).unwrap();
             assert_eq!(recovered_wire, wire);
             py.run(
-                c_str!("check_quantities(recovered_strategy)\ncheck_mixed_portfolio(recovered_strategy.portfolio)"),
+                c_str!("check_quantities(recovered_strategy)\ncheck_bond_cycles(recovered_strategy, positions[1])\ncheck_mixed_portfolio(recovered_strategy.portfolio)"),
                 Some(&globals),
                 None,
             )
@@ -2829,6 +2836,8 @@ class ExitStrategy(MixedStrategy):
         self.submit_order(order, position_id=cycle)
 
     def on_time_event(self, event):
+        cycles = self.portfolio.closable_bond_positions(instruments[1], mixed_account, self.strategy_id)
+        assert cycles == [(positions[1], 1)]
         self.submit_limit(0, buy, quantity, positions[0], True)
         self.submit_limit(0, sell, twice, positions[0], True)
         self.submit_limit(0, sell, quantity, wrong_position, True)
@@ -3415,6 +3424,8 @@ node, netting = scheduled_node("netting", 1, NettingStrategy, signals, chunk_siz
 result, = node.run()
 assert netting.fills == expected_fills
 check_quantities(netting)
+bond_order, = netting.cache.orders(instrument_id=instruments[1])
+check_bond_cycles(netting, netting.cache.position_id(bond_order.client_order_id))
 assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
 for order in netting.cache.orders():
     assert str(netting.cache.position_id(order.client_order_id)) == f"{order.instrument_id}-{netting.strategy_id}"
@@ -4140,6 +4151,9 @@ for boundary in (3, 4):
                 None,
             )
             .unwrap();
+            // The defined functions retain their globals, including thread-bound
+            // strategies and nodes. Release them on this test's Python thread.
+            globals.clear();
         });
     }
 
