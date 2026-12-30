@@ -35,10 +35,12 @@ use nautilus_common::{
     msgbus,
 };
 use nautilus_core::UnixNanos;
-use nautilus_execution::matching_engine::bond::{BondFillPreview, BondReplayDepth};
+use nautilus_execution::matching_engine::bond::{
+    BondFillPreview, BondQuoteReplay, BondReplayDepth,
+};
 use nautilus_model::{
     accounts::Account,
-    data::{Data, OrderBookDelta, OrderBookDeltas},
+    data::{Data, OrderBookDelta, OrderBookDeltas, QuoteTick},
     enums::OrderStatus,
     financial::{
         CashAuthority, ClaimPayment, DatedTerms, Entitlement, ExactMoney, FinancialAction,
@@ -132,7 +134,7 @@ pub struct DatedBondSettlementModule {
     portfolio: RefCell<Option<Portfolio>>,
 }
 
-fn native_money(value: ExactMoney) -> anyhow::Result<Money> {
+pub(crate) fn native_money(value: ExactMoney) -> anyhow::Result<Money> {
     let decimal = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
     let money = Money::from_decimal_exact(decimal, value.currency)?;
     anyhow::ensure!(
@@ -806,9 +808,37 @@ impl SimulationModule for DatedBondSettlementModule {
     }
 }
 
-/// Runtime financial bond lane for an isolated simulated account. Accepts
-/// prepared reservation/cancel/confirmed-execution events on the engine clock.
-/// Does not match orders or emit native order/position events.
+#[derive(Clone)]
+enum Replay {
+    Orders(Box<BondReplayDepth>),
+    Quotes(Box<BondQuoteReplay>),
+}
+
+impl Replay {
+    fn book(&self) -> &OrderBook {
+        match self {
+            Self::Orders(depth) => depth.book(),
+            Self::Quotes(depth) => depth.book(),
+        }
+    }
+
+    fn last_available(&self) -> Option<UnixNanos> {
+        match self {
+            Self::Orders(depth) => depth.last_available(),
+            Self::Quotes(depth) => depth.last_available(),
+        }
+    }
+
+    fn orders(&mut self) -> anyhow::Result<&mut BondReplayDepth> {
+        match self {
+            Self::Orders(depth) => Ok(depth),
+            Self::Quotes(_) => anyhow::bail!("order deltas cannot drive an L1 bond route"),
+        }
+    }
+}
+
+/// Runtime financial bond lane for an isolated simulated account.
+/// Registered strategy routes can match against either L1 quotes or L3 orders.
 pub struct DynamicBondSettlementModule {
     venue: Venue,
     account: AccountId,
@@ -820,7 +850,7 @@ pub struct DynamicBondSettlementModule {
     portfolio: RefCell<Option<Portfolio>>,
     equity_sampling: Option<BondEquitySampling>,
     native_order_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
-    replay_depth: RefCell<Option<BondReplayDepth>>,
+    replay_depth: RefCell<Option<Replay>>,
     automatic_replay: RefCell<
         Option<(
             BondCommandLane,
@@ -1112,11 +1142,17 @@ impl DynamicBondSettlementModule {
 
     pub(crate) fn enable_registered_replay(
         &self,
-        instrument: InstrumentId,
+        bond: &Bond,
+        quotes: bool,
         lane: BondCommandLane,
         evidence: Rc<dyn super::bond_strategy_route::BondStrategyEvidence>,
     ) {
-        *self.replay_depth.borrow_mut() = Some(BondReplayDepth::new(instrument));
+        *self.replay_depth.borrow_mut() = Some(if quotes {
+            Replay::Quotes(Box::new(BondQuoteReplay::new(bond.clone())))
+        } else {
+            Replay::Orders(Box::new(BondReplayDepth::new(bond.id())))
+        });
+
         if evidence.automatic_execution_enabled() {
             *self.automatic_replay.borrow_mut() = Some((lane, evidence));
         }
@@ -1142,13 +1178,16 @@ impl DynamicBondSettlementModule {
         if self.last_automatic_match.get() == Some(now) {
             return Ok(());
         }
-        let instrument = {
+        let (instrument, quotes) = {
             let slot = self.replay_depth.borrow();
             let depth = slot.as_ref().context("missing automatic bond replay")?;
             if depth.last_available() != Some(now) {
                 return Ok(());
             }
-            depth.book().instrument_id
+            (
+                depth.book().instrument_id,
+                matches!(depth, Replay::Quotes(_)),
+            )
         };
         anyhow::ensure!(
             self.clock.borrow().timestamp_ns() == now,
@@ -1164,7 +1203,11 @@ impl DynamicBondSettlementModule {
             state
                 .projection
                 .reserved_bond_orders()
-                .filter(|(_, order)| order.bond.id() == instrument)
+                // As in the live simulator, an L1 update can only fill orders
+                // already working before the quote reached the strategy.
+                .filter(|(_, order)| {
+                    order.bond.id() == instrument && (!quotes || order.limit.trade_at < now)
+                })
                 .map(|(key, order)| {
                     let owner: (
                         TraderId,
@@ -1618,6 +1661,14 @@ impl DynamicBondSettlementModule {
         Ok(Some(notification))
     }
 
+    pub(crate) fn apply_replay_quote(&self, tick: &QuoteTick) -> anyhow::Result<()> {
+        let mut slot = self.replay_depth.borrow_mut();
+        let Some(Replay::Quotes(depth)) = slot.as_mut() else {
+            anyhow::bail!("quote ticks cannot drive an L3 bond route");
+        };
+        depth.apply_quote(tick, self.clock.borrow().timestamp_ns())
+    }
+
     /// Route native L3 market data into the module-owned executable depth.
     /// No financial event is generated from a market-data observation alone.
     pub(crate) fn apply_replay_delta(&self, delta: &OrderBookDelta) -> anyhow::Result<()> {
@@ -1626,6 +1677,7 @@ impl DynamicBondSettlementModule {
             .borrow_mut()
             .as_mut()
             .context("missing registered bond replay")?
+            .orders()?
             .apply_delta(delta, now)
     }
 
@@ -1634,7 +1686,10 @@ impl DynamicBondSettlementModule {
     pub(crate) fn apply_replay_deltas(&self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         let now = self.clock.borrow().timestamp_ns();
         let mut slot = self.replay_depth.borrow_mut();
-        let depth = slot.as_mut().context("missing registered bond replay")?;
+        let depth = slot
+            .as_mut()
+            .context("missing registered bond replay")?
+            .orders()?;
         anyhow::ensure!(
             deltas.instrument_id == depth.book().instrument_id
                 && !deltas.deltas.is_empty()
@@ -1699,7 +1754,11 @@ impl DynamicBondSettlementModule {
             .try_borrow_mut()
             .context("bond replay already borrowed")?;
         let depth = slot.as_mut().context("missing registered bond replay")?;
-        let result = self.stage_replay_match(lane, depth, execution, partial)?;
+        let mut staged = depth.clone();
+        let result = self.stage_replay_match(lane, &mut staged, execution, partial)?;
+        if result.is_some() {
+            *depth = staged;
+        }
         drop(slot);
 
         if let Some((notification, mirrored)) = result {
@@ -1728,7 +1787,12 @@ impl DynamicBondSettlementModule {
             self.replay_depth.borrow().is_none(),
             "registered bond replay requires its owned depth"
         );
-        let result = self.stage_replay_match(lane, depth, execution, None)?;
+        let mut staged = Replay::Orders(Box::new(depth.clone()));
+        let result = self.stage_replay_match(lane, &mut staged, execution, None)?;
+        if let Replay::Orders(next) = staged {
+            *depth = *next;
+        }
+
         if let Some((notification, mirrored)) = result {
             if mirrored {
                 Self::publish_native_notifications(std::slice::from_ref(&notification));
@@ -1742,7 +1806,7 @@ impl DynamicBondSettlementModule {
     fn stage_replay_match(
         &self,
         lane: &BondCommandLane,
-        depth: &mut BondReplayDepth,
+        depth: &mut Replay,
         execution: NativeBondExecution,
         partial: Option<Decimal>,
     ) -> anyhow::Result<Option<(super::bond_order_notifications::BondOrderNotification, bool)>>
@@ -1759,15 +1823,22 @@ impl DynamicBondSettlementModule {
         let max_age_ns = execution.max_age_ns;
         let event = lane.execution_slice_event(execution, partial, &clock)?;
         let mut staged = state.projection.clone();
-        let mut staged_depth = depth.clone();
-        let Some(_) = staged_depth.execute(&mut staged, &self.book, event, now, max_age_ns)? else {
-            return Ok(None);
+        let fill = match depth {
+            Replay::Orders(orders) => {
+                orders.execute(&mut staged, &self.book, event, now, max_age_ns)?
+            }
+            Replay::Quotes(quotes) => {
+                quotes.execute(&mut staged, &self.book, event, now, max_age_ns)?
+            }
         };
+
+        if fill.is_none() {
+            return Ok(None);
+        }
         let notification = self.one_native_notification(&staged, clock.expected_revision)?;
         let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
         state.projection = staged;
         self.sync_positions(&mut state)?;
-        *depth = staged_depth;
         drop(state);
         Ok(Some((notification, mirrored)))
     }
@@ -2178,7 +2249,10 @@ impl SimulationModule for DynamicBondSettlementModule {
         self.last_automatic_match.set(None);
 
         if let Some(depth) = self.replay_depth.borrow_mut().as_mut() {
-            *depth = BondReplayDepth::new(depth.book().instrument_id);
+            match depth {
+                Replay::Orders(depth) => **depth = BondReplayDepth::new(depth.book().instrument_id),
+                Replay::Quotes(depth) => depth.reset(),
+            }
         }
 
         self.portfolio.borrow_mut().take();

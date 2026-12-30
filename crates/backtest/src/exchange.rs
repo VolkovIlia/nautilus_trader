@@ -1649,6 +1649,10 @@ impl SimulatedExchange {
         if self.prepare_market_observation(quote.instrument_id, || Data::from(*quote))? {
             return Ok(());
         }
+
+        if let Some(module) = self.bond_replay_routes.get(&quote.instrument_id) {
+            return module.apply_replay_quote(quote);
+        }
         self.dispatch_market_data(quote.instrument_id, |matching_engine| {
             matching_engine.process_quote_tick(quote);
             Ok(())

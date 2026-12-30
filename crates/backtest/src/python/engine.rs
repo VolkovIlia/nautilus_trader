@@ -473,6 +473,22 @@ impl PyBacktestEngine {
             .map_err(to_pyvalue_err)
     }
 
+    /// Adds an isolated cash venue for one bond, with dated L1 or L3 execution evidence.
+    #[pyo3(name = "add_bond_strategy_replay_json")]
+    fn py_add_bond_strategy_replay_json(
+        &mut self,
+        py: Python,
+        config_json: &str,
+        bond: Py<PyAny>,
+    ) -> PyResult<()> {
+        let InstrumentAny::Bond(bond) = pyobject_to_instrument_any(py, bond)? else {
+            return Err(to_pyvalue_err("expected a native Bond"));
+        };
+        self.0
+            .add_bond_strategy_replay_json(config_json, bond)
+            .map_err(to_pyvalue_err)
+    }
+
     /// Adds one isolated L3 futures venue and routes the configured strategy's
     /// ordinary GTD limit orders through native dated risk. Orders without a
     /// position ID use the strategy's NETTING position.
@@ -4221,6 +4237,272 @@ for boundary in (3, 4):
             .unwrap();
             // The defined functions retain their globals, including thread-bound
             // strategies and nodes. Release them on this test's Python thread.
+            globals.clear();
+        });
+    }
+
+    #[rstest]
+    fn moex_bond_quote_python_strategy_round_trip() {
+        use nautilus_core::UnixNanos;
+        use nautilus_model::{
+            data::{NautilusDataType, QuoteTick},
+            enums::{BookType, OrderSide, TimeInForce},
+            financial::{
+                DatedTerms, ExactMoney, MarginRates, MoneyTerms, QuoteConvention, TermsBook,
+            },
+            identifiers::{AccountId, InstrumentId, StrategyId, Symbol},
+            instruments::Bond,
+        };
+        use nautilus_persistence::{
+            backend::parquet::catalog::ParquetDataCatalog, config::DataCatalogConfig,
+        };
+        use nautilus_trading::python::strategy::PyStrategy;
+        use rust_decimal::Decimal;
+
+        use crate::modules::{
+            bond_strategy_route::BondStrategyReplayConfig, dated_mixed::MixedBondSettlementEvidence,
+        };
+
+        Python::initialize();
+        let currency = Currency::RUB();
+        let instrument = InstrumentId::from("OFZ.MOEX");
+        let start = UnixNanos::from(1_u64);
+        let terms = vec![DatedTerms {
+            id: "bond".into(),
+            instrument,
+            effective_from: start,
+            effective_to: None,
+            available_at: start,
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800),
+                    nominal_currency: currency,
+                    nominal_fx: None,
+                },
+            },
+        }];
+        let bond = Bond::new(
+            instrument,
+            Symbol::from("OFZ"),
+            start,
+            100_u64.into(),
+            start,
+            start,
+            2,
+            &TermsBook::new(terms.clone()).unwrap(),
+        )
+        .unwrap();
+        let config = BondStrategyReplayConfig {
+            schema: "nautilus-bond-strategy-replay/v1".into(),
+            dataset: "bond-replay".into(),
+            strategy_id: StrategyId::from("PY-BOND-001"),
+            client_id: None,
+            book_type: BookType::L1_MBP,
+            opening: ExactMoney {
+                currency,
+                amount_nanos: 4_000_000_000_000,
+            },
+            terms,
+            settlements: [2_u64, 3, 4, 7, 8]
+                .into_iter()
+                .map(|at| MixedBondSettlementEvidence {
+                    instrument,
+                    terms_id: "bond".into(),
+                    trade_at: at.into(),
+                    settlement_at: if at < 7 { 6_u64 } else { 10_u64 }.into(),
+                    available_at: start,
+                    accrual_source_sha256: "b".repeat(64),
+                    accrued_per_bond: Decimal::new(1234, 2),
+                })
+                .collect(),
+            order_fee: ExactMoney {
+                currency,
+                amount_nanos: 1_000_000_000,
+            },
+            fee_available_at: start,
+            fee_source_sha256: "c".repeat(64),
+            max_depth_age_ns: 1,
+            partial: true,
+            equity_sampling: None,
+        };
+        let quote = |at: u64, bid: &str, ask: &str, size| {
+            QuoteTick::new(
+                instrument,
+                Price::from(bid),
+                Price::from(ask),
+                Quantity::from(2),
+                Quantity::from(size),
+                at.into(),
+                at.into(),
+            )
+        };
+        let ticks = [
+            quote(1, "97.00", "98.00", 1_u32),
+            // The order submitted at 2 must miss this cheaper, fully executable quote.
+            quote(2, "97.00", "97.50", 2),
+            quote(3, "97.00", "98.00", 1),
+            quote(4, "97.00", "98.00", 2),
+            quote(8, "100.00", "101.00", 2),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = ParquetDataCatalog::builder()
+            .uri(dir.path())
+            .build()
+            .unwrap();
+        catalog.write_to_parquet(&ticks, None, None, None).unwrap();
+        let feed = crate::config::BacktestDataConfig::builder()
+            .catalog(DataCatalogConfig::new(
+                dir.path().to_str().unwrap().to_owned(),
+                None,
+                None,
+            ))
+            .data_type(NautilusDataType::QuoteTick)
+            .instrument_id(instrument)
+            .build()
+            .unwrap();
+        Python::attach(|py| {
+            let mut engine = super::PyBacktestEngine(
+                BacktestEngine::new(BacktestEngineConfig::default()).unwrap(),
+            );
+            let json = serde_json::to_string(&config).unwrap();
+            let mut invalid = config.clone();
+            invalid.settlements[0].available_at = 3_u64.into();
+            assert!(
+                engine
+                    .py_add_bond_strategy_replay_json(
+                        py,
+                        &serde_json::to_string(&invalid).unwrap(),
+                        bond.clone().into_py_any(py).unwrap()
+                    )
+                    .is_err()
+            );
+            engine
+                .py_add_bond_strategy_replay_json(py, &json, bond.clone().into_py_any(py).unwrap())
+                .unwrap();
+            let globals = PyDict::new(py);
+            globals
+                .set_item("Strategy", py.get_type::<PyStrategy>())
+                .unwrap();
+            globals.set_item("instrument", instrument).unwrap();
+            globals
+                .set_item("account", AccountId::from("MOEX-001"))
+                .unwrap();
+            globals.set_item("rub", currency).unwrap();
+            globals.set_item("buy", OrderSide::Buy).unwrap();
+            globals.set_item("gtd", TimeInForce::Gtd).unwrap();
+            globals.set_item("size", Quantity::from(2)).unwrap();
+            globals.set_item("limit", Price::from("99.00")).unwrap();
+            py.run(c_str!(r#"
+class BondRoundTrip(Strategy):
+    def on_start(self):
+        self.fills = []
+        self.clock.set_time_alert_ns("entry", 2)
+        self.clock.set_time_alert_ns("exit", 7)
+
+    def on_time_event(self, event):
+        if event.name == "entry":
+            self.submit_order(self.order_factory.limit(instrument, buy, size, limit, time_in_force=gtd, expire_time=5))
+        elif event.name == "exit":
+            self.close_position_limit(account, self.pid, limit, gtd, 9)
+
+    def on_order_filled(self, event):
+        self.pid = event.position_id
+        self.fills.append((event.ts_event, str(event.last_qty), str(event.commission)))
+
+cfg = type("Cfg", (), {"strategy_id": "PY-BOND-001"})()
+strategy = BondRoundTrip(cfg)
+expected = [(3, "1", "1.00 RUB"), (4, "1", "0.00 RUB"), (8, "2", "1.00 RUB")]
+"#),Some(&globals),None).unwrap();
+            engine
+                .py_add_strategy(&globals.get_item("strategy").unwrap().unwrap())
+                .unwrap();
+            engine
+                .py_add_data(
+                    py,
+                    ticks
+                        .into_iter()
+                        .map(|t| t.into_py_any(py).unwrap())
+                        .collect(),
+                    None,
+                    true,
+                    true,
+                )
+                .unwrap();
+            engine.py_run(Some(1), Some(11), None, false).unwrap();
+            py.run(
+                c_str!(
+                    r#"
+assert strategy.fills == expected, strategy.fills
+assert strategy.cache.account(account).balance_total(rub).as_decimal() == 4030
+assert strategy.portfolio.is_completely_net_flat()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            engine.py_dispose();
+            globals
+                .set_item("BacktestNode", py.get_type::<crate::node::BacktestNode>())
+                .unwrap();
+            globals
+                .set_item(
+                    "BacktestRunConfig",
+                    py.get_type::<crate::config::BacktestRunConfig>(),
+                )
+                .unwrap();
+            globals.set_item("feed", feed).unwrap();
+            globals.set_item("bond", bond).unwrap();
+            globals.set_item("config_json", json).unwrap();
+            py.run(
+                c_str!(
+                    r#"
+import json
+try:
+    BacktestRunConfig(id="wrong", venues=[], data=[feed, feed], start=1, end=11,
+        bond_strategy=(config_json, bond))
+except ValueError as exc:
+    assert "single scoped" in str(exc), exc
+else:
+    raise AssertionError("duplicate bond liquidity feed accepted")
+
+for chunk, sampled, skip in ((None, False, False), (1, False, False), (None, True, False), (1, False, True)):
+    params = json.loads(config_json)
+    if skip:
+        del params["settlements"][1]
+    if sampled:
+        params["equity_sampling"] = {"marks": [], "max_age_ns": 1}
+    run = BacktestRunConfig(id="bond", venues=[], data=[feed], start=1, end=11,
+        bond_strategy=(json.dumps(params), bond), chunk_size=chunk, raise_exception=True, dispose_on_completion=False)
+    spec, definition = run.bond_strategy
+    assert definition.id == instrument and json.loads(spec) == params
+    node = BacktestNode([run])
+    node.build()
+    routed = BondRoundTrip(cfg)
+    node.add_strategy("bond", routed)
+    result, = node.run()
+    if skip:
+        assert routed.fills == [(4, "2", "1.00 RUB"), (8, "2", "1.00 RUB")], routed.fills
+    else:
+        assert routed.fills == expected, routed.fills
+    assert routed.cache.account(account).balance_total(rub).as_decimal() == 4030
+    assert routed.portfolio.is_completely_net_flat()
+    if sampled:
+        assert result.stats_pnls["RUB"]["PnL (total)"] == 30
+    node.dispose()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
             globals.clear();
         });
     }

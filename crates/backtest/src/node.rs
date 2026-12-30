@@ -430,6 +430,14 @@ fn build_engine(
     let engine_config = config.engine().clone();
     let mut engine = BacktestEngine::new(engine_config)?;
 
+    if let Some((replay, bond)) = config.bond_strategy() {
+        engine.add_bond_strategy_replay(replay.clone(), bond.clone())?;
+        return Ok(BuiltRun {
+            engine,
+            pending_instruments: Vec::new(),
+        });
+    }
+
     if let Some((replay, contract)) = config.futures_strategy() {
         engine.add_futures_strategy_replay(replay.clone(), contract.clone())?;
         return Ok(BuiltRun {
@@ -665,6 +673,9 @@ fn validate_data_configs(config: &BacktestRunConfig) -> anyhow::Result<()> {
             anyhow::ensure!(
                 venue_names.contains(&venue)
                     || config
+                        .bond_strategy()
+                        .is_some_and(|(_, bond)| bond.id() == instrument_id)
+                    || config
                         .futures_strategy()
                         .is_some_and(|(_, contract)| contract.id() == instrument_id)
                     || config
@@ -719,6 +730,13 @@ fn validate_scheduled_strategy(
     engine: &BacktestEngine,
     config: &BacktestRunConfig,
 ) -> anyhow::Result<()> {
+    if let Some((replay, _)) = config.bond_strategy() {
+        anyhow::ensure!(
+            engine.kernel().trader.borrow().strategy_ids() == [replay.strategy_id],
+            "scheduled bond replay requires its configured strategy"
+        );
+    }
+
     if let Some((replay, _)) = config.futures_strategy() {
         anyhow::ensure!(
             engine.kernel().trader.borrow().strategy_ids() == [replay.strategy_id],
@@ -917,7 +935,9 @@ fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
     mut iter: Peekable<I>,
     chunk_size: usize,
 ) -> anyhow::Result<()> {
-    let scheduled = config.mixed_strategy().is_some() || config.futures_strategy().is_some();
+    let scheduled = config.bond_strategy().is_some()
+        || config.mixed_strategy().is_some()
+        || config.futures_strategy().is_some();
     let mut next_start = config.start();
     let mut started = false;
     let mut preloaded = run

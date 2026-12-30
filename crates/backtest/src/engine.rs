@@ -2373,11 +2373,105 @@ impl BacktestEngine {
         Ok(())
     }
 
+    /// Configure an isolated cash venue with point-in-time bond economics.
+    ///
+    /// # Errors
+    /// Returns an error if the route, opening balance or published economics are invalid.
+    pub fn add_bond_strategy_replay(
+        &mut self,
+        config: crate::modules::bond_strategy_route::BondStrategyReplayConfig,
+        bond: Bond,
+    ) -> anyhow::Result<()> {
+        use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+        use nautilus_model::financial::FinancialScope;
+        use nautilus_portfolio::bond::BondMark;
+
+        use crate::modules::{
+            SimulationModuleHandle,
+            dated_bond_settlement::{DynamicBondSettlementModule, native_money},
+        };
+
+        let id = bond.id();
+        let venue = id.venue;
+        let account = AccountId::from(format!("{venue}-001").as_str());
+        anyhow::ensure!(
+            self.run_id.is_none()
+                && !self.venues.contains_key(&venue)
+                && self
+                    .kernel
+                    .cache
+                    .borrow()
+                    .is_isolated_bond_account(&account)
+                && self.kernel.cache.borrow().instrument(&id).is_none()
+                && !self.kernel.risk_engine.borrow().has_bond_submit_route(id)
+                && !self.kernel.exec_engine.borrow().has_bond_cancel_route(id),
+            "bond strategy replay requires a fresh cash venue"
+        );
+        let evidence = config.evidence(&bond)?;
+        let lane = BondCommandLane {
+            scope: FinancialScope {
+                dataset: config.dataset.clone(),
+                environment: "backtest".into(),
+                account: account.to_string(),
+            },
+            trader_id: self.config.trader_id(),
+            strategy_id: config.strategy_id,
+            client_id: config.client_id,
+        };
+        let mut module = DynamicBondSettlementModule::new(
+            venue,
+            account,
+            config.dataset,
+            config.opening,
+            config.terms,
+            self.kernel.clock.clone(),
+        )?;
+
+        if let Some(sampling) = config.equity_sampling {
+            let marks = sampling
+                .marks
+                .into_iter()
+                .map(|quote| BondMark {
+                    bond: bond.clone(),
+                    quote,
+                })
+                .collect();
+            module = module.with_equity_sampling(marks, sampling.max_age_ns)?;
+        }
+        let module = Rc::new(module);
+        self.add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Cash)
+                .book_type(config.book_type)
+                .starting_balances(vec![native_money(config.opening)?])
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+                .build()?,
+        )?;
+        self.register_bond_strategy_route(module, lane, bond, Rc::new(evidence))
+    }
+
+    /// # Errors
+    /// Returns an error if the configuration is oversized, malformed or incompatible.
+    pub fn add_bond_strategy_replay_json(
+        &mut self,
+        config_json: &str,
+        bond: Bond,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            config_json.len() <= 128 * 1024 * 1024,
+            "bond replay configuration size limit exceeded"
+        );
+        self.add_bond_strategy_replay(serde_json::from_str(config_json)?, bond)
+    }
+
     /// Register a single scoped bond strategy route before a fresh run.
     /// Orders without a position ID use the strategy's NETTING ID. Each
     /// bond cycle permits one active reservation at a time.
-    /// Submit/cancel use the ordinary strategy command queues; market-data
-    /// matching still requires the explicit typed L3 execution API.
+    /// Automatic matching uses L3 orders or L1 quotes with explicit execution
+    /// evidence. L1 routes require an evidence provider that opts into matching.
     ///
     /// # Errors
     /// Returns an error if it encounters a missing venue/module, wrong trader/scope, incompatible
@@ -2409,8 +2503,16 @@ impl BacktestEngine {
             "duplicate bond strategy route"
         );
         module.attach_native_order_cache(&lane, &bond, self.kernel.cache.clone())?;
-        if exchange.borrow().book_type() == BookType::L3_MBO {
-            module.enable_registered_replay(id, lane.clone(), evidence.clone());
+        let kind = exchange.borrow().book_type();
+        if kind == BookType::L3_MBO
+            || (kind == BookType::L1_MBP && evidence.automatic_execution_enabled())
+        {
+            module.enable_registered_replay(
+                &bond,
+                kind == BookType::L1_MBP,
+                lane.clone(),
+                evidence.clone(),
+            );
             exchange
                 .borrow_mut()
                 .register_bond_replay_route(id, module.clone());
@@ -7704,11 +7806,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case(0)]
-    #[case(1)]
-    #[case(2)]
+    #[case::l3_full(0, false)]
+    #[case::l3_sweep(1, false)]
+    #[case::l3_partial(2, false)]
+    #[case::l1_full(0, true)]
+    #[case::l1_partial(2, true)]
     fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions(
         #[case] mode: u8,
+        #[case] l1: bool,
         #[values(false, true)] amend: bool,
         #[values(false, true)] batch: bool,
         #[values(None, Some("O-FILL"), Some("O-CANCEL"), Some("O-EXPIRE"), Some("LIST"))] implicit: Option<
@@ -7743,6 +7848,7 @@ mod tests {
             quote: PublishedBondQuote,
             fee: ExactMoney,
             mode: u8,
+            l1: bool,
         }
         impl BondStrategyEvidence for Evidence {
             fn submission(
@@ -7796,7 +7902,12 @@ mod tests {
                 let first = candidate.clean_price == Price::from("98.00");
                 if first {
                     anyhow::ensure!(
-                        candidate.now == self.quote.trade_at,
+                        candidate.now
+                            == if self.l1 {
+                                3_u64.into()
+                            } else {
+                                self.quote.trade_at
+                            },
                         "unexpected bond trade time"
                     );
                     anyhow::ensure!(
@@ -7816,6 +7927,8 @@ mod tests {
                     );
                     let expected_at = if self.mode == 1 {
                         self.quote.trade_at
+                    } else if self.l1 {
+                        4_u64.into()
                     } else {
                         3_u64.into()
                     };
@@ -7849,8 +7962,8 @@ mod tests {
         let instrument = InstrumentId::from("OFZ.MOEX");
         let start = UnixNanos::from(1_u64);
         let trade = UnixNanos::from(2_u64);
-        let expiry = UnixNanos::from(4_u64);
-        let settlement = UnixNanos::from(5_u64);
+        let expiry = UnixNanos::from(if l1 { 5_u64 } else { 4_u64 });
+        let settlement = UnixNanos::from(if l1 { 6_u64 } else { 5_u64 });
         let terms = DatedTerms {
             id: "bond".into(),
             instrument,
@@ -7919,7 +8032,11 @@ mod tests {
                     .venue(venue)
                     .oms_type(OmsType::Netting)
                     .account_type(AccountType::Cash)
-                    .book_type(BookType::L3_MBO)
+                    .book_type(if l1 {
+                        BookType::L1_MBP
+                    } else {
+                        BookType::L3_MBO
+                    })
                     .starting_balances(vec![Money::from("4000 RUB")])
                     .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
                     .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
@@ -7942,73 +8059,99 @@ mod tests {
                 module.clone(),
                 lane.clone(),
                 bond,
-                Rc::new(Evidence { quote, fee, mode }),
+                Rc::new(Evidence {
+                    quote,
+                    fee,
+                    mode,
+                    l1,
+                }),
             )
             .unwrap();
-        let ask = BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2);
-        let mut rows = vec![
-            Data::BookDelta(OrderBookDelta::new(
-                instrument,
-                BookAction::Add,
-                BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
-                0,
-                1,
-                start,
-                start,
-            )),
-            Data::BookDelta(OrderBookDelta::new(
-                instrument,
-                BookAction::Add,
-                ask,
-                0,
-                2,
-                start,
-                start,
-            )),
-            Data::BookDelta(OrderBookDelta::new(
+        let rows = if l1 {
+            let quote = |at, ask| {
+                Data::Quote(QuoteTick::new(
+                    instrument,
+                    Price::from("97.00"),
+                    Price::from(ask),
+                    Quantity::from(1),
+                    Quantity::from(1),
+                    at,
+                    at,
+                ))
+            };
+            vec![
+                quote(start, "98.00"),
+                quote(trade, "97.50"),
+                quote(3_u64.into(), "98.00"),
+                quote(4_u64.into(), if mode == 0 { "98.00" } else { "99.00" }),
+            ]
+        } else {
+            let ask = BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2);
+            let mut rows = vec![
+                Data::BookDelta(OrderBookDelta::new(
+                    instrument,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
+                    0,
+                    1,
+                    start,
+                    start,
+                )),
+                Data::BookDelta(OrderBookDelta::new(
+                    instrument,
+                    BookAction::Add,
+                    ask,
+                    0,
+                    2,
+                    start,
+                    start,
+                )),
+                Data::BookDelta(OrderBookDelta::new(
+                    instrument,
+                    BookAction::Update,
+                    ask,
+                    0,
+                    3,
+                    trade,
+                    trade,
+                )),
+            ];
+
+            if mode == 1 {
+                rows.push(Data::BookDelta(OrderBookDelta::new(
+                    instrument,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
+                    0,
+                    4,
+                    trade,
+                    trade,
+                )));
+            }
+            let update_seq = if mode == 1 { 5 } else { 4 };
+            rows.push(Data::BookDelta(OrderBookDelta::new(
                 instrument,
                 BookAction::Update,
                 ask,
                 0,
-                3,
-                trade,
-                trade,
-            )),
-        ];
-
-        if mode == 1 {
-            rows.push(Data::BookDelta(OrderBookDelta::new(
-                instrument,
-                BookAction::Add,
-                BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
-                0,
-                4,
-                trade,
-                trade,
-            )));
-        }
-        let update_seq = if mode == 1 { 5 } else { 4 };
-        rows.push(Data::BookDelta(OrderBookDelta::new(
-            instrument,
-            BookAction::Update,
-            ask,
-            0,
-            update_seq,
-            3_u64.into(),
-            3_u64.into(),
-        )));
-
-        if mode == 2 {
-            rows.push(Data::BookDelta(OrderBookDelta::new(
-                instrument,
-                BookAction::Add,
-                BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
-                0,
-                5,
+                update_seq,
                 3_u64.into(),
                 3_u64.into(),
             )));
-        }
+
+            if mode == 2 {
+                rows.push(Data::BookDelta(OrderBookDelta::new(
+                    instrument,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
+                    0,
+                    5,
+                    3_u64.into(),
+                    3_u64.into(),
+                )));
+            }
+            rows
+        };
         engine.add_data(rows, None, true, true).unwrap();
         let risk = engine.kernel.risk_engine.clone();
         let exec = engine.kernel.exec_engine.clone();
@@ -8310,12 +8453,17 @@ mod tests {
             )
             .unwrap();
         engine
-            .run(Some(start), Some(6_u64.into()), None, false)
+            .run(
+                Some(start),
+                Some(if l1 { 7_u64 } else { 6_u64 }.into()),
+                None,
+                false,
+            )
             .unwrap();
         assert!(module.replay_book().unwrap().best_ask_size().is_none());
         assert_eq!(
             module.replay_book().unwrap().sequence,
-            if mode == 0 { 4 } else { 5 }
+            if l1 || mode == 0 { 4 } else { 5 }
         );
         {
             let mut portfolio = engine.kernel.portfolio.borrow_mut();

@@ -149,7 +149,7 @@ impl MixedBondSettlementEvidence {
         }
     }
 
-    fn quote(&self, clean_percent: Decimal) -> PublishedBondQuote {
+    pub(super) fn quote(&self, clean_percent: Decimal) -> PublishedBondQuote {
         PublishedBondQuote {
             instrument: self.instrument,
             terms_id: self.terms_id.clone(),

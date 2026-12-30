@@ -26,7 +26,7 @@ use nautilus_model::{
 use super::SimulatedExchange;
 
 impl SimulatedExchange {
-    // A dedicated settlement route owns its L3 input. Other registered bonds
+    // A dedicated settlement route owns its L1 or L3 input. Other registered bonds
     // can publish observations without creating a generic matching engine.
     pub(super) fn prepare_market_observation(
         &mut self,

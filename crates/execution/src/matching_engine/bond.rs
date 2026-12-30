@@ -295,7 +295,7 @@ fn preview_reserved_execution(
 
 // Only real quote updates can authorize a sandbox fill. Trade ticks and
 // synthetic bar updates may also change the engine's public L1 book.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct BondQuoteLiquidity {
     last: Option<QuoteTick>,
     update: Option<u64>,
@@ -305,8 +305,172 @@ pub(super) struct BondQuoteLiquidity {
 }
 
 impl BondQuoteLiquidity {
+    fn observe(&mut self, quote: &QuoteTick, update: u64) {
+        if let Some(last) = self.last {
+            if quote.ts_event <= last.ts_event {
+                return;
+            }
+            // A refresh at the same price does not prove replenishment.
+            if quote.bid_price != last.bid_price {
+                self.bid_used = Decimal::ZERO;
+            }
+
+            if quote.ask_price != last.ask_price {
+                self.ask_used = Decimal::ZERO;
+            }
+        }
+        self.last = Some(*quote);
+        self.update = Some(update);
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.update = None;
+    }
+}
+
+/// Executable L1 bond liquidity for a single backtest route.
+/// Repeated prices retain consumption independently on each side.
+#[derive(Clone, Debug)]
+pub struct BondQuoteReplay {
+    bond: Bond,
+    book: OrderBook,
+    liquidity: BondQuoteLiquidity,
+}
+
+impl BondQuoteReplay {
+    #[must_use]
+    pub fn new(bond: Bond) -> Self {
+        Self {
+            book: OrderBook::new(bond.id(), BookType::L1_MBP),
+            bond,
+            liquidity: BondQuoteLiquidity::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn book(&self) -> &OrderBook {
+        &self.book
+    }
+
+    #[must_use]
+    pub fn last_available(&self) -> Option<UnixNanos> {
+        self.liquidity.last.map(|tick| tick.ts_init)
+    }
+
+    /// # Errors
+    /// Returns an error if identity, contract, grid or source chronology is invalid.
+    pub fn apply_quote(&mut self, tick: &QuoteTick, now: UnixNanos) -> anyhow::Result<()> {
+        self.bond.validate_quote(tick)?;
+        anyhow::ensure!(
+            self.bond.ts_init() <= tick.ts_init
+                && tick.ts_init <= now
+                && self.liquidity.last.is_none_or(
+                    |last| tick.ts_event > last.ts_event && tick.ts_init >= last.ts_init
+                ),
+            "invalid bond quote replay chronology"
+        );
+        let update = self
+            .book
+            .update_count
+            .checked_add(1)
+            .context("bond quote count overflow")?;
+        let mut next = self.liquidity.clone();
+        next.observe(tick, update);
+        self.install(next)
+    }
+
+    /// Clear observations and consumption for a new run.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.bond.clone());
+    }
+
+    fn install(&mut self, next: BondQuoteLiquidity) -> anyhow::Result<()> {
+        let mut tick = next.last.context("missing bond quote")?;
+        let remaining = |size: Quantity, used: Decimal| {
+            Quantity::from_decimal_dp(
+                (size.as_decimal() - used).max(Decimal::ZERO),
+                size.precision,
+            )
+        };
+        tick.bid_size = remaining(tick.bid_size, next.bid_used)?;
+        tick.ask_size = remaining(tick.ask_size, next.ask_used)?;
+        let mut book = OrderBook::new(self.bond.id(), BookType::L1_MBP);
+        book.update_quote_tick(&tick)?;
+        // Consumption changes executable quantities without advancing source metadata.
+        book.sequence = next.update.context("missing bond quote sequence")?;
+        book.update_count = book.sequence;
+        self.book = book;
+        self.liquidity = next;
+        Ok(())
+    }
+
+    /// Execute against the current observation and commit the ledger and volume together.
+    ///
+    /// # Errors
+    /// Returns an error if the scope, clock, quote or financial evidence is inconsistent.
+    pub fn execute(
+        &mut self,
+        projection: &mut FinancialProjection,
+        terms: &TermsBook,
+        event: FinancialEvent,
+        now: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<(BondFillPreview, FinancialReceipt)>> {
+        anyhow::ensure!(
+            event.scope.environment == "backtest"
+                && projection.scope() == &event.scope
+                && projection.cash_authority() == CashAuthority::Calculated
+                && self
+                    .liquidity
+                    .owner
+                    .as_ref()
+                    .is_none_or(|scope| scope == &event.scope)
+                && self.last_available() == Some(now)
+                && event.effective_at == now
+                && event.available_at == now
+                && max_age_ns <= 120_000_000_000,
+            "invalid bond quote replay scope or clock"
+        );
+        let order_id = match &event.action {
+            FinancialAction::ExecuteReservedBondOrder { order_id, .. }
+            | FinancialAction::PartiallyExecuteReservedBondOrder { order_id, .. } => order_id,
+            _ => anyhow::bail!("expected reserved bond execution event"),
+        };
+        let reservation = projection
+            .reserved_bond_order(order_id)
+            .context("missing bond quote reservation")?;
+        anyhow::ensure!(
+            reservation.bond == self.bond,
+            "bond quote replay contract mismatch"
+        );
+
+        if reservation.limit.trade_at >= now {
+            return Ok(None);
+        }
+        let Some(preview) =
+            preview_reserved_execution(&self.book, projection, terms, &event, now, max_age_ns)?
+        else {
+            return Ok(None);
+        };
+        let mut staged = self.clone();
+        let mut next = self.liquidity.clone();
+        next.owner = Some(event.scope.clone());
+        let used = match preview.side {
+            OrderSide::Buy => &mut next.ask_used,
+            OrderSide::Sell => &mut next.bid_used,
+        };
+        *used = used
+            .checked_add(preview.quantity.as_decimal())
+            .context("bond quote quantity overflow")?;
+        staged.install(next)?;
+        let revision = projection.revision();
+        let receipt = projection.apply(terms, event)?;
+        anyhow::ensure!(
+            receipt.revision > revision,
+            "duplicate bond quote execution"
+        );
+        *self = staged;
+        Ok(Some((preview, receipt)))
     }
 }
 
@@ -347,21 +511,7 @@ impl OrderMatchingEngine {
             return;
         }
         let state = self.bond_liquidity.get_or_insert_default();
-        if let Some(last) = state.last {
-            if quote.ts_event <= last.ts_event {
-                return;
-            }
-            // A refresh at the same price does not prove replenishment.
-            if quote.bid_price != last.bid_price {
-                state.bid_used = Decimal::ZERO;
-            }
-
-            if quote.ask_price != last.ask_price {
-                state.ask_used = Decimal::ZERO;
-            }
-        }
-        state.last = Some(*quote);
-        state.update = Some(self.book.update_count);
+        state.observe(quote, self.book.update_count);
     }
 
     /// Return the current executable L1 source while the market and book still match.
@@ -2267,6 +2417,90 @@ mod tests {
             )
             .unwrap();
         (bond, terms, projection)
+    }
+
+    #[rstest::rstest]
+    fn bond_quote_replay_preserves_source_clock_and_consumption_on_refresh() {
+        let (bond, terms, mut projection) = reserved_buy("backtest");
+        let now = UnixNanos::from(4_u64);
+        let mut tick = QuoteTick::new(
+            bond.id(),
+            Price::from("97.00"),
+            Price::from("98.00"),
+            Quantity::from(3),
+            Quantity::from(1),
+            3_u64.into(),
+            now,
+        );
+        let mut replay = BondQuoteReplay::new(bond);
+        assert!(replay.apply_quote(&tick, tick.ts_event).is_err());
+        assert_eq!(replay.last_available(), None);
+        replay.apply_quote(&tick, now).unwrap();
+        assert!(replay.apply_quote(&tick, now).is_err());
+        let order = projection.reserved_bond_order("o").unwrap();
+        let event = FinancialEvent {
+            scope: projection.scope().clone(),
+            event_id: "execute".into(),
+            source_sha256: "d".repeat(64),
+            effective_at: now,
+            available_at: now,
+            sequence: 2,
+            expected_revision: 1,
+            action: FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id: "o".into(),
+                trade_id: "trade".into(),
+                quantity: Decimal::ONE,
+                quote: PublishedBondQuote {
+                    trade_at: now,
+                    available_at: now,
+                    clean_percent: Decimal::from(98),
+                    ..order.limit.clone()
+                },
+                commission: order.fee_bound,
+            },
+        };
+        assert!(
+            replay
+                .execute(&mut projection, &terms, event.clone(), now, 0)
+                .is_err()
+        );
+        let mut invalid = event.clone();
+        invalid.expected_revision = 0;
+        assert!(
+            replay
+                .execute(&mut projection, &terms, invalid, now, 1)
+                .is_err()
+        );
+        assert_eq!(projection.revision(), 1);
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(1)));
+        let (fill, _) = replay
+            .execute(&mut projection, &terms, event, now, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fill.book_timestamp, tick.ts_event);
+        assert_eq!(fill.observed_at, now);
+        assert_eq!(projection.revision(), 2);
+        assert_eq!(replay.book().sequence, 1);
+        assert_eq!(replay.book().best_ask_size(), None);
+        assert_eq!(replay.book().best_bid_size(), Some(tick.bid_size));
+
+        tick.ts_event = now;
+        tick.ts_init = 5_u64.into();
+        tick.bid_price = Price::from("97.50");
+        tick.ask_size = Quantity::from(3);
+        replay.apply_quote(&tick, tick.ts_init).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
+        tick.ts_event = 5_u64.into();
+        tick.ts_init = 6_u64.into();
+        tick.ask_price = tick.bid_price;
+        assert!(replay.apply_quote(&tick, tick.ts_init).is_err());
+        assert_eq!(replay.book().sequence, 2);
+        tick.ask_price = Price::from("98.50");
+        replay.apply_quote(&tick, tick.ts_init).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(tick.ask_size));
+        replay.reset();
+        assert_eq!(replay.last_available(), None);
+        assert_eq!(replay.book().best_ask_size(), None);
     }
 
     #[rstest::rstest]

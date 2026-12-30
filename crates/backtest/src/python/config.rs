@@ -881,6 +881,7 @@ impl BacktestRunConfig {
         historical_futures = None,
         historical_mixed = None,
         sort_trade_ties_by_event = false,
+        bond_strategy = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -909,9 +910,18 @@ impl BacktestRunConfig {
         historical_futures: Option<&str>,
         historical_mixed: Option<&str>,
         sort_trade_ties_by_event: bool,
+        bond_strategy: Option<(String, Py<PyAny>)>,
     ) -> pyo3::PyResult<Self> {
         let start = timestamp_from_python(start)?;
         let end = timestamp_from_python(end)?;
+        let bond_strategy = if let Some((json, bond)) = bond_strategy {
+            let InstrumentAny::Bond(bond) = pyobject_to_instrument_any(py, bond)? else {
+                return Err(to_pyvalue_err("expected a native Bond"));
+            };
+            Some((parse_replay_json(&json)?, bond))
+        } else {
+            None
+        };
         let futures_strategy = if let Some((json, contract)) = futures_strategy {
             let InstrumentAny::FuturesContract(contract) =
                 pyobject_to_instrument_any(py, contract)?
@@ -951,6 +961,7 @@ impl BacktestRunConfig {
         };
         Self::builder()
             .maybe_mixed_strategy(mixed_strategy)
+            .maybe_bond_strategy(bond_strategy)
             .maybe_futures_strategy(futures_strategy)
             .maybe_historical_futures(historical_futures)
             .maybe_historical_mixed(historical_mixed)
@@ -986,6 +997,18 @@ impl BacktestRunConfig {
             .transpose()
             .map_err(to_pyvalue_err)
     }
+    #[getter]
+    #[pyo3(name = "bond_strategy")]
+    fn py_bond_strategy(&self, py: Python<'_>) -> PyResult<Option<(String, Py<PyAny>)>> {
+        let Some((replay, bond)) = self.bond_strategy() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            serde_json::to_string(replay).map_err(to_pyvalue_err)?,
+            instrument_any_to_pyobject(py, InstrumentAny::Bond(bond.clone()))?,
+        )))
+    }
+
     #[getter]
     #[pyo3(name = "futures_strategy")]
     fn py_futures_strategy(&self, py: Python<'_>) -> PyResult<Option<(String, Py<PyAny>)>> {

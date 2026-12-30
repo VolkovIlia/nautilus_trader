@@ -42,7 +42,7 @@ use nautilus_model::{
     data::{BarSpecification, BarType, NautilusDataType},
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{ClientId, InstrumentId, TraderId, Venue},
-    instruments::{FuturesContract, Instrument, InstrumentAny},
+    instruments::{Bond, FuturesContract, Instrument, InstrumentAny},
     types::{Currency, Money},
 };
 #[cfg(feature = "streaming")]
@@ -58,6 +58,7 @@ use ustr::Ustr;
 
 use crate::modules::{
     SimulationModuleAny, SimulationModuleHandle,
+    bond_strategy_route::BondStrategyReplayConfig,
     dated_futures_clearing::{FuturesStrategyReplayConfig, HistoricalFuturesReplayConfig},
     dated_mixed::{HistoricalMixedReplayConfig, MixedStrategyReplayConfig},
 };
@@ -1272,6 +1273,8 @@ pub struct BacktestRunConfig {
     id: String,
     /// Scheduled financial venue with its complete native instrument inventory.
     mixed_strategy: Option<(MixedStrategyReplayConfig, Vec<InstrumentAny>)>,
+    /// Strategy replay with a native bond and one L1 or L3 feed.
+    bond_strategy: Option<(BondStrategyReplayConfig, Bond)>,
     /// Strategy replay with a native L3 futures contract.
     futures_strategy: Option<(FuturesStrategyReplayConfig, FuturesContract)>,
     /// Historical executions without a strategy or external market data.
@@ -1337,6 +1340,7 @@ impl BacktestRunConfig {
 
         let owners = [
             self.mixed_strategy.is_some(),
+            self.bond_strategy.is_some(),
             self.futures_strategy.is_some(),
             self.historical_mixed.is_some(),
             self.historical_futures.is_some(),
@@ -1388,6 +1392,38 @@ impl BacktestRunConfig {
                 ConfigError::invalid_value(
                     "data",
                     "historical replay does not accept catalog data or chunking",
+                ),
+            );
+        }
+
+        if let Some((replay, bond)) = &self.bond_strategy {
+            errors.check(
+                replay.equity_sampling.is_none() || self.chunk_size.is_none(),
+                ConfigError::invalid_value(
+                    "bond_strategy",
+                    "bond equity sampling requires a non-streaming run",
+                ),
+            );
+            let expected = match replay.book_type {
+                BookType::L1_MBP => Some(NautilusDataType::QuoteTick),
+                BookType::L3_MBO => Some(NautilusDataType::OrderBookDelta),
+                BookType::L2_MBP => None,
+            };
+            errors.check(
+                expected.is_some()
+                    && match self.data.as_slice() {
+                        [] => self.chunk_size.is_none(),
+                        [feed] => {
+                            Some(&feed.data_type) == expected.as_ref()
+                                && feed.query_identifiers().is_some_and(|ids| {
+                                    ids.len() == 1 && ids[0] == bond.id().to_string()
+                                })
+                        }
+                        _ => false,
+                    },
+                ConfigError::invalid_value(
+                    "bond_strategy",
+                    "expected a single scoped L1 quote or L3 delta feed",
                 ),
             );
         }
@@ -1540,6 +1576,10 @@ impl BacktestRunConfig {
     #[must_use]
     pub fn mixed_strategy(&self) -> Option<&(MixedStrategyReplayConfig, Vec<InstrumentAny>)> {
         self.mixed_strategy.as_ref()
+    }
+    #[must_use]
+    pub fn bond_strategy(&self) -> Option<&(BondStrategyReplayConfig, Bond)> {
+        self.bond_strategy.as_ref()
     }
     #[must_use]
     pub fn futures_strategy(&self) -> Option<&(FuturesStrategyReplayConfig, FuturesContract)> {

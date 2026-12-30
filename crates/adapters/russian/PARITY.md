@@ -2727,6 +2727,60 @@ its fills await settlement. Use distinct explicit IDs for independent
 bond cycles. Low-level financial commands without a native cache still
 require an explicit position ID.
 
+### Single-bond strategy replay
+
+Rust callers can pass a `BondStrategyReplayConfig` and a native `Bond` to
+`BacktestEngine::add_bond_strategy_replay`. Python accepts the same serialized
+configuration and definition. Choose one of these entry points and add the
+same strategy to the engine or the built node.
+
+```python
+engine.add_bond_strategy_replay_json(config_json, bond)
+
+run = BacktestRunConfig(
+    id="bond",
+    venues=[],
+    data=[feed],
+    start=start_ns,
+    end=end_ns,
+    bond_strategy=(config_json, bond),
+    raise_exception=True,
+)
+node = BacktestNode([run])
+node.build()
+node.add_strategy("bond", strategy)
+```
+
+The schema is `nautilus-bond-strategy-replay/v1`. Supply `dataset`,
+`strategy_id`, optional `client_id`, `book_type`, `opening`, dated `terms`,
+`settlements`, `order_fee`, `fee_available_at`, `fee_source_sha256` and
+`max_depth_age_ns` (up to 120 seconds). Both cash amounts use `currency`
+(RUB) and integer `amount_nanos`. The fixed fee is charged on the first
+fill of each order. Set `partial` to true to permit multiple slices.
+
+Use a single feed for this issue. Select `L1_MBP` with QuoteTick data or
+`L3_MBO` with individual order deltas. L1 quotes require increasing exchange
+timestamps, positive whole lots and an uncrossed spread. A price refresh
+preserves the consumed volume on that side. A change to the opposite price
+does not replenish it. Matching uses the source timestamp to check age
+and the arrival timestamp to schedule execution. A new or modified L1 order
+can first execute on a strictly later quote arrival. This prevents a strategy
+from consuming the observation that prompted its order.
+
+Each settlement row uses the mixed replay fields `instrument`, `terms_id`,
+`trade_at`, `settlement_at`, `available_at`, `accrual_source_sha256` and
+`accrued_per_bond`. Supply one row per command or execution timestamp that
+requires pricing. Future publications and duplicate timestamps are invalid.
+Without a row at the current clock a new reservation or replacement fails
+and an outstanding order cannot fill. Use GTD limits with expiry before
+settlement. Wait for settled title before issuing a reduce-only sale.
+
+For non-streaming runs optional `equity_sampling` accepts `max_age_ns`
+and an array of independent `PublishedBondQuote` values in `marks`.
+Provide visible marks at UTC boundaries and the run end for open positions
+and pending deliveries. Without sampling, use the account and order events
+to verify balances and fills. No mark is inferred from an execution.
+
 ### Reducing exposure during a scheduled replay
 
 Use `engine.set_trading_state(TradingState.REDUCING)` or, after building
@@ -3925,7 +3979,7 @@ incremental deltas still require a dedicated execution route.
 
 Observations do not supply generic matching liquidity, settle principal
 or trigger coupons. Orders require a dated financial route. The dedicated
-L3 route retains ownership of its executable deltas. Settlement and expiry
+bond route owns the configured L1 quotes or L3 deltas. Settlement and expiry
 records cannot substitute for a session close.
 
 Subscribe with `self.subscribe_instrument_close(instrument_id, client_id=TBANK_CLIENT_ID)`
