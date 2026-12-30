@@ -48,7 +48,7 @@ use crate::{
         GenerateFillReportsBuilder, GenerateOrderStatusReport, GenerateOrderStatusReports,
         GenerateOrderStatusReportsBuilder, GeneratePositionStatusReports,
         GeneratePositionStatusReportsBuilder, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
-        SubmitOrderList,
+        SubmitOrderList, bond::SandboxBondRoute,
     },
 };
 
@@ -785,6 +785,14 @@ pub trait ExecutionClient {
     /// Returns a broker-verified opening state staged during connection, if supported.
     fn startup_account(&self) -> Option<ExecutionStartupAccount> {
         None
+    }
+
+    /// Bind simulated bond wallets once clients and accounts are ready.
+    ///
+    /// # Errors
+    /// Returns an error if a configured wallet cannot be isolated.
+    fn activate_sandbox_bond_routes(&self) -> anyhow::Result<Vec<SandboxBondRoute>> {
+        Ok(Vec::new())
     }
 
     /// Identifies a bond whose dated order economics and financial state are supplied by the broker client.

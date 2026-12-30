@@ -24,6 +24,7 @@ use std::{
 };
 
 use anyhow::Context;
+pub use nautilus_common::messages::execution::bond::NativeBondExecution;
 use nautilus_common::{
     cache::Cache,
     clock::Clock,
@@ -33,7 +34,7 @@ use nautilus_common::{
     },
     msgbus,
 };
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::UnixNanos;
 use nautilus_execution::matching_engine::bond::{BondFillPreview, BondReplayDepth};
 use nautilus_model::{
     accounts::Account,
@@ -44,7 +45,7 @@ use nautilus_model::{
         FinancialClaim, FinancialEvent, FinancialPosition, FinancialProjection, FinancialScope,
         PublishedBondQuote, QuantityUnit, RightKind, TermsBook,
     },
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, Venue},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, Venue},
     instruments::{Bond, InstrumentAny},
     orderbook::OrderBook,
     orders::Order,
@@ -954,20 +955,6 @@ impl BondEquitySampling {
     }
 }
 
-/// Explicit, independently sourced execution inputs. No market data or
-/// settlement terms are synthesized from a limit order.
-#[derive(Clone, Debug)]
-pub struct NativeBondExecution {
-    pub command_id: UUID4,
-    pub instrument: InstrumentId,
-    pub client_order_id: ClientOrderId,
-    pub trade_id: TradeId,
-    pub quote: PublishedBondQuote,
-    pub commission: ExactMoney,
-    pub source_sha256: String,
-    pub max_age_ns: u64,
-}
-
 struct DynamicState {
     projection: FinancialProjection,
     pending: Option<(FinancialProjection, bool)>,
@@ -1358,24 +1345,7 @@ impl DynamicBondSettlementModule {
             "native bond command outside lane or acknowledgement unresolved"
         );
         self.check_sampling_command_clock(now)?;
-        anyhow::ensure!(
-            state
-                .projection
-                .next_bond_deadline()
-                .is_none_or(|at| now < at),
-            "process due bond deadline before native command"
-        );
-        Ok(BondCommandClock {
-            at: now,
-            sequence: state
-                .projection
-                .last_sequence()
-                .unwrap_or(0)
-                .checked_add(1)
-                .context("bond command sequence overflow")?,
-            expected_revision: state.projection.revision(),
-            source_sha256,
-        })
+        BondCommandClock::next(&state.projection, now, source_sha256)
     }
 
     fn one_native_notification(

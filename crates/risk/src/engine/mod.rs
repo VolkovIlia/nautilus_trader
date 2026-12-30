@@ -32,7 +32,9 @@ use nautilus_common::{
         execution::{
             BatchModifyOrders, ModifyOrder, PARAMS_CLOSE_POSITION, SubmitOrder, SubmitOrderList,
             TradingCommand,
-            bond::{BondCommandClock, BondCommandLane, publish_bond_observations},
+            bond::{
+                BondCommandClock, BondCommandLane, SandboxBondRoute, publish_bond_observations,
+            },
         },
         system::trading::TradingStateChanged,
     },
@@ -1100,6 +1102,62 @@ impl RiskEngine {
             .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
     }
 
+    /// Route native strategy submissions to a bound simulated bond wallet.
+    /// The evidence source supplies the settlement quote and commission ceiling
+    /// at admission time. The ledger owns sequence numbers and revisions.
+    ///
+    /// # Errors
+    /// Returns an error if the ledger is unbound or the route is incompatible or duplicated.
+    pub fn register_sandbox_bond_route(&mut self, route: SandboxBondRoute) -> anyhow::Result<()> {
+        let SandboxBondRoute {
+            instrument,
+            account,
+            projection,
+            lane,
+            book,
+            evidence,
+            max_age_ns,
+        } = route;
+        {
+            let ledger = projection.try_borrow()?;
+            let (client, venue) = self.cache.borrow().sandbox_bond_owner(account, &ledger)?;
+            anyhow::ensure!(
+                lane.scope == *ledger.scope()
+                    && lane.client_id == Some(client)
+                    && instrument.venue == venue
+                    && (1..=120_000_000_000).contains(&max_age_ns),
+                "invalid sandbox bond strategy route"
+            );
+        }
+        self.register_bond_submit_route(
+            instrument,
+            Rc::new(move |risk, cmd| {
+                let now = risk.clock.borrow().timestamp_ns();
+                anyhow::ensure!(
+                    cmd.trader_id == lane.trader_id
+                        && cmd.strategy_id == lane.strategy_id
+                        && cmd.client_id.is_none_or(|id| Some(id) == lane.client_id),
+                    "sandbox bond strategy owner mismatch"
+                );
+                let input = evidence.submission(cmd, now)?;
+                let mut ledger = projection.try_borrow_mut()?;
+                let clock = BondCommandClock::next(&ledger, now, input.source_sha256)?;
+                risk.reserve_sandbox_bond_order(
+                    account,
+                    &mut ledger,
+                    &lane,
+                    cmd,
+                    &book,
+                    &input.quote,
+                    input.fee_bound,
+                    &clock,
+                    max_age_ns,
+                )?;
+                Ok(())
+            }),
+        )
+    }
+
     /// Reserve a sandbox GTD order against the bound simulated cash ledger.
     /// The caller supplies the observation clock used to price this command.
     /// Only a new, funded reservation can consume the native submission budget.
@@ -1120,7 +1178,7 @@ impl RiskEngine {
         max_age_ns: u64,
     ) -> anyhow::Result<FinancialReceipt> {
         let now = self.clock.borrow().timestamp_ns();
-        let bond = {
+        let (bond, resolved) = {
             let cache = self.cache.borrow();
             let (client, venue) = cache.sandbox_bond_owner(account, projection)?;
             anyhow::ensure!(
@@ -1141,6 +1199,7 @@ impl RiskEngine {
             anyhow::ensure!(
                 order.status() == OrderStatus::Initialized
                     && order.init_event() == &command.order_init
+                    && cache.can_release_order(Some(client), &order)
                     && cache.position_id(&command.client_order_id).copied() == command.position_id
                     && cache.client_id(&command.client_order_id).copied() == command.client_id,
                 "sandbox bond command differs from cached order"
@@ -1148,9 +1207,25 @@ impl RiskEngine {
             let InstrumentAny::Bond(bond) = cache.try_instrument(&command.instrument_id)? else {
                 anyhow::bail!("expected a registered sandbox bond");
             };
-            bond.clone()
+            let mut resolved = command.clone();
+            if resolved.client_id.is_none() {
+                anyhow::ensure!(
+                    cache.client_id_for_venue(&venue) == Some(&client),
+                    "sandbox bond order requires a matching execution route"
+                );
+                resolved.client_id = Some(client);
+            }
+
+            if resolved.position_id.is_none() {
+                anyhow::ensure!(
+                    cache.resolve_oms_type(command.strategy_id, Some(client)) == OmsType::Netting,
+                    "sandbox bond hedging requires an explicit position"
+                );
+                resolved.position_id = Some(cache.dated_netting_position(&resolved)?);
+            }
+            (bond.clone(), resolved)
         };
-        let event = lane.submit_event(command, &bond, book, quote.clone(), fee_bound, clock)?;
+        let event = lane.submit_event(&resolved, &bond, book, quote.clone(), fee_bound, clock)?;
         let mut staged = projection.clone();
         let receipt = staged.apply(book, event)?;
         anyhow::ensure!(
@@ -1165,12 +1240,28 @@ impl RiskEngine {
             matches!(events.as_slice(), [OrderEventAny::Accepted(_)]),
             "expected native bond acceptance"
         );
+        let client = resolved.client_id.context("missing sandbox client")?;
+        let position = resolved.position_id.context("missing sandbox position")?;
         self.check_bond_submit(
-            account, projection, command, &bond, book, quote, fee_bound, clock.at,
+            account, projection, &resolved, &bond, book, quote, fee_bound, clock.at,
         )?;
-        self.cache
-            .borrow_mut()
-            .apply_bond_order_observations(account, &events)?;
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.apply_bond_order_observations(account, &events)?;
+
+            if command.client_id.is_none() {
+                cache.claim_order_clients(&[(command.client_order_id, client)])?;
+            }
+
+            if command.position_id.is_none() {
+                cache.add_position_id(
+                    &position,
+                    &command.instrument_id.venue,
+                    &command.client_order_id,
+                    &command.strategy_id,
+                )?;
+            }
+        }
         *projection = staged;
         publish_bond_observations(&events);
         Ok(receipt)

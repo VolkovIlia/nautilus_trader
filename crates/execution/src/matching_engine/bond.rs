@@ -337,6 +337,18 @@ impl OrderMatchingEngine {
         state.update = Some(self.book.update_count);
     }
 
+    /// Return the current executable L1 source while the market and book still match.
+    #[must_use]
+    pub fn sandbox_bond_quote(&self) -> Option<QuoteTick> {
+        let state = self.bond_liquidity.as_ref()?;
+        if self.market_status == MarketStatus::Open && state.update == Some(self.book.update_count)
+        {
+            state.last
+        } else {
+            None
+        }
+    }
+
     /// Matches a reserved sandbox order against the latest observed L1 quote.
     /// The caller owns a single calculated ledger and advances its settlement
     /// deadlines. This leaves public market data untouched.

@@ -41,6 +41,36 @@ See [sandbox configuration](../../../docs/concepts/backtesting/trade-execution.m
 for matching-engine settings and the [Python example](../../../examples/live/sandbox/exec_tester.py)
 for node setup.
 
+### Dated RUB bonds in Rust
+
+For simulated trading with clean percentage quotes, pass
+`SandboxExecutionClientFactory.with_bond_routes(routes)` to
+`LiveNodeBuilder::add_simulated_exec_client`. Register each native bond
+definition and its terms in the cache before startup. Use a separate RUB
+cash account with L1 quotes, GTD enabled, no borrowing and no latency model.
+
+Each `SandboxBondRoute` binds one instrument and strategy to a client.
+Share the same `Rc` handles for the calculated `FinancialProjection` and
+`TermsBook` across that wallet. Set the financial scope environment to
+`sandbox` and match its account and starting cash to the client.
+The node binds the wallet after reconciliation and installs submission
+and cancellation routes before strategies start.
+
+A NETTING strategy can omit the position ID on a single GTD limit order.
+It can also omit the client ID when the venue resolves to the owning client.
+Admission requires the same `BondStrategyEvidence` interface used in
+backtests. Supply the dated quote, fee ceiling and retained source digests.
+For automatic fills, enable `automatic_execution_enabled` and implement
+`execution` for the whole remaining quantity. Matching uses subsequent
+executable L1 quotes, price-time priority and the remaining displayed size.
+Missing execution evidence leaves the order resting. Partial fills and
+order lists are unsupported on this route.
+
+The client clock processes expiry and settlement even between quotes.
+Read reserves, pending settlement and settled title through
+`Portfolio::bond_account_snapshot`. The wallet is exclusive to dated
+orders. The Rust route configuration is currently unavailable in Python.
+
 ## Feature flags
 
 Feature flags control code inclusion for Rust builds and Python bindings:

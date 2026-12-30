@@ -23,6 +23,7 @@ use nautilus_common::{
     clock::Clock,
     factories::{ClientConfig, SimulatedExecutionClientFactory},
     live::clock::LiveClock,
+    messages::execution::bond::SandboxBondRoute,
 };
 use nautilus_execution::{client::core::ExecutionClientCore, models::fee::FeeModelHandle};
 use nautilus_model::identifiers::{ClientId, TraderId};
@@ -58,6 +59,18 @@ impl SandboxExecutionClientFactory {
         Self
     }
 
+    /// Configure an isolated simulated bond wallet for native strategy commands.
+    #[must_use]
+    pub fn with_bond_routes(
+        self,
+        routes: Vec<SandboxBondRoute>,
+    ) -> impl SimulatedExecutionClientFactory + Clone {
+        ConfiguredSandboxExecutionClientFactory {
+            fee_model_factory: None,
+            bond_routes: routes,
+        }
+    }
+
     /// Returns a factory using the runtime fee model factory, overriding `config.fee_model`.
     ///
     /// The function is called once per client and should return a fresh model
@@ -69,6 +82,7 @@ impl SandboxExecutionClientFactory {
     ) -> impl SimulatedExecutionClientFactory + Clone {
         ConfiguredSandboxExecutionClientFactory {
             fee_model_factory: Some(factory),
+            bond_routes: Vec::new(),
         }
     }
 }
@@ -83,6 +97,7 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
         ConfiguredSandboxExecutionClientFactory {
             fee_model_factory: None,
+            bond_routes: Vec::new(),
         }
         .create(trader_id, name, config, cache)
     }
@@ -99,6 +114,7 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
 #[derive(Clone, Debug)]
 struct ConfiguredSandboxExecutionClientFactory {
     fee_model_factory: Option<fn() -> FeeModelHandle>,
+    bond_routes: Vec<SandboxBondRoute>,
 }
 
 impl SimulatedExecutionClientFactory for ConfiguredSandboxExecutionClientFactory {
@@ -133,7 +149,7 @@ impl SimulatedExecutionClientFactory for ConfiguredSandboxExecutionClientFactory
             cache.clone(),
         );
 
-        let client = match self.fee_model_factory {
+        let mut client = match self.fee_model_factory {
             Some(factory) => SandboxExecutionClient::new_with_fee_model(
                 core,
                 sandbox_config,
@@ -143,6 +159,7 @@ impl SimulatedExecutionClientFactory for ConfiguredSandboxExecutionClientFactory
             )?,
             None => SandboxExecutionClient::new(core, sandbox_config, clock, cache)?,
         };
+        client.configure_bond_routes(&self.bond_routes)?;
         Ok(Box::new(client))
     }
 

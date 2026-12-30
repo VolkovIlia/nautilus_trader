@@ -48,6 +48,7 @@ use nautilus_common::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
         GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
         ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+        bond::SandboxBondRoute,
     },
 };
 use nautilus_core::{Params, UnixNanos};
@@ -733,6 +734,10 @@ impl ExecutionClient for LiveExecutionClient {
 
     fn startup_account(&self) -> Option<ExecutionStartupAccount> {
         self.client.borrow().startup_account()
+    }
+
+    fn activate_sandbox_bond_routes(&self) -> anyhow::Result<Vec<SandboxBondRoute>> {
+        self.client.borrow().activate_sandbox_bond_routes()
     }
 
     fn reported_bond_instrument(&self) -> Option<InstrumentId> {

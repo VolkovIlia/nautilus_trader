@@ -15,19 +15,24 @@
 //! Checked translation of native commands to the existing bond collateral ledger.
 //! This is a preparation boundary, not an execution client or order matcher.
 
+use std::{cell::RefCell, fmt::Debug, rc::Rc};
+
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce},
     events::OrderEventAny,
     financial::{
-        ExactMoney, FinancialAction, FinancialEvent, FinancialScope, PublishedBondQuote, TermsBook,
+        ExactMoney, FinancialAction, FinancialEvent, FinancialProjection, FinancialScope,
+        PublishedBondQuote, ReservedBondOrder, TermsBook,
     },
     identifiers::{
-        ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
     },
     instruments::Bond,
+    types::Price,
 };
+use rust_decimal::Decimal;
 
 use super::{CancelOrder, SubmitOrder};
 use crate::msgbus;
@@ -42,6 +47,28 @@ pub struct BondCommandLane {
     pub client_id: Option<ClientId>,
 }
 
+/// Runtime configuration for one strategy and issue on an isolated simulated wallet.
+/// Routes for the same wallet share a projection. The evidence provider stays local.
+#[derive(Clone)]
+pub struct SandboxBondRoute {
+    pub instrument: InstrumentId,
+    pub account: AccountId,
+    pub projection: Rc<RefCell<FinancialProjection>>,
+    pub lane: BondCommandLane,
+    pub book: Rc<TermsBook>,
+    pub evidence: Rc<dyn BondStrategyEvidence>,
+    pub max_age_ns: u64,
+}
+
+impl Debug for SandboxBondRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(SandboxBondRoute))
+            .field("instrument", &self.instrument)
+            .field("strategy", &self.lane.strategy_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Explicit event clock, evidence and optimistic revision for a single command.
 #[derive(Clone, Debug)]
 pub struct BondCommandClock {
@@ -49,6 +76,112 @@ pub struct BondCommandClock {
     pub sequence: u64,
     pub expected_revision: u64,
     pub source_sha256: String,
+}
+
+impl BondCommandClock {
+    /// Build a command at the current revision, after processing all due deadlines.
+    ///
+    /// # Errors
+    /// Returns an error if settlement or expiry is due or the sequence would overflow.
+    pub fn next(
+        projection: &FinancialProjection,
+        now: UnixNanos,
+        source_sha256: String,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            projection.next_bond_deadline().is_none_or(|at| now < at),
+            "process due bond deadline before native command"
+        );
+        Ok(Self {
+            at: now,
+            sequence: projection
+                .last_sequence()
+                .unwrap_or(0)
+                .checked_add(1)
+                .context("bond command sequence overflow")?,
+            expected_revision: projection.revision(),
+            source_sha256,
+        })
+    }
+}
+
+/// Explicit, independently sourced execution inputs. No market data or
+/// settlement terms are synthesized from a limit order.
+#[derive(Clone, Debug)]
+pub struct NativeBondExecution {
+    pub command_id: UUID4,
+    pub instrument: InstrumentId,
+    pub client_order_id: ClientOrderId,
+    pub trade_id: TradeId,
+    pub quote: PublishedBondQuote,
+    pub commission: ExactMoney,
+    pub source_sha256: String,
+    pub max_age_ns: u64,
+}
+
+/// A marketable reserved order (or slice) at a single executable price.
+#[derive(Debug)]
+pub struct BondExecutionCandidate<'a> {
+    pub instrument: InstrumentId,
+    pub client_order_id: ClientOrderId,
+    pub reservation: &'a ReservedBondOrder,
+    pub clean_price: Price,
+    /// Exact native units requested for this fill, not the remaining order size.
+    pub quantity: Decimal,
+    pub now: UnixNanos,
+}
+
+/// Independently supplied settlement-date quote and fee ceiling.
+#[derive(Clone, Debug)]
+pub struct BondSubmissionEvidence {
+    pub quote: PublishedBondQuote,
+    pub fee_bound: ExactMoney,
+    pub source_sha256: String,
+}
+
+/// A trusted point-in-time evidence source, configured before simulation.
+/// Implementations must not use future publications or synthesize missing
+/// settlement terms. No broker interaction is authorized by this trait.
+pub trait BondStrategyEvidence {
+    /// Resolve quote and fee evidence visible when `RiskEngine` handles a submit.
+    ///
+    /// # Errors
+    /// Returns an error if the evidence is absent or not applicable.
+    fn submission(
+        &self,
+        command: &SubmitOrder,
+        now: UnixNanos,
+    ) -> anyhow::Result<BondSubmissionEvidence>;
+
+    /// Explicit opt-in; existing manual providers are not inspected by the
+    /// automatic scheduler, even when registered on an L3 venue.
+    fn automatic_execution_enabled(&self) -> bool {
+        false
+    }
+
+    /// Opt in to partial and successive price-level fills. Existing evidence
+    /// providers remain full-fill only unless they support per-slice fees and IDs.
+    fn partial_execution_enabled(&self) -> bool {
+        false
+    }
+
+    /// Opt in to automatic execution using independently sourced settlement
+    /// quote, fees and stable execution identities. None leaves the order open.
+    /// The default preserves explicit/manual execution for existing providers.
+    /// # Errors
+    /// Returns an error if the evidence source detects invalid data.
+    fn execution(
+        &self,
+        _candidate: &BondExecutionCandidate<'_>,
+    ) -> anyhow::Result<Option<NativeBondExecution>> {
+        Ok(None)
+    }
+
+    /// Provide the retained source digest for a cancellation command.
+    ///
+    /// # Errors
+    /// Returns an error if cancellation evidence cannot be authenticated.
+    fn cancellation(&self, command: &CancelOrder) -> anyhow::Result<String>;
 }
 
 impl BondCommandLane {

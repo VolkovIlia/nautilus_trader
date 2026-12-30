@@ -49,26 +49,19 @@ pub(super) fn resolve(
     command: &SubmitOrder,
     listed: bool,
 ) -> anyhow::Result<PositionId> {
+    if !listed {
+        return cache.dated_netting_position(command);
+    }
     let position = implicit_position(
         command.instrument_id,
         command.strategy_id,
         command.client_order_id,
-        listed,
+        true,
     )?;
-    let previous = cache.orders_for_position(&position);
-    if listed {
-        anyhow::ensure!(previous.is_empty(), "mixed list position already in use");
-    } else {
-        anyhow::ensure!(
-            previous
-                .iter()
-                .all(|order| order.instrument_id() == command.instrument_id
-                    && order.strategy_id() == command.strategy_id
-                    && order.trader_id() == command.trader_id
-                    && cache.client_id(&order.client_order_id()).copied() == command.client_id),
-            "dated netting position owner mismatch"
-        );
-    }
+    anyhow::ensure!(
+        cache.orders_for_position(&position).is_empty(),
+        "mixed list position already in use"
+    );
     Ok(position)
 }
 

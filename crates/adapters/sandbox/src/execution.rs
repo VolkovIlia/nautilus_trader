@@ -25,7 +25,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, OrderReleaseCheck},
     clients::{ExecutionClient, generate_mass_status},
     clock::Clock,
     factories::OrderEventFactory,
@@ -37,7 +37,9 @@ use nautilus_common::{
             GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
             GeneratePositionStatusReports, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
             SubmitOrderList, TradingCommand,
-            bond::{BondCommandClock, BondCommandLane, publish_bond_observations},
+            bond::{
+                BondCommandClock, BondCommandLane, SandboxBondRoute, publish_bond_observations,
+            },
         },
     },
     msgbus::{
@@ -80,6 +82,9 @@ use ustr::Ustr;
 
 use crate::config::SandboxExecutionClientConfig;
 
+mod bond;
+use bond::BondSession;
+
 // Bounds retained state for quote-only instruments that expire without event-driven cleanup
 const EXPIRED_ENGINE_SWEEP_INTERVAL: DurationNanos = DurationNanos::from_mins(1);
 const NO_LAST_PRICE: &str = "none";
@@ -98,8 +103,10 @@ const STALE_LAST_PRICE_PREFIX: &str = "stale:";
 /// Order status reports use cached orders with a venue order ID for this account and venue.
 /// Full-history requests include retained closed orders.
 pub struct SandboxExecutionClient {
-    core: RefCell<ExecutionClientCore>,
+    core: Rc<RefCell<ExecutionClientCore>>,
     factory: OrderEventFactory,
+    bond_routes: Vec<SandboxBondRoute>,
+    bonds: Rc<BondSession>,
     config: SandboxExecutionClientConfig,
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
@@ -118,6 +125,7 @@ struct RegisteredHandlers {
     depth_handler: TypedHandler<OrderBookDepth>,
     quote_pattern: MStr<Pattern>,
     quote_handler: TypedHandler<QuoteTick>,
+    bond_orders: Vec<(MStr<Pattern>, TypedHandler<OrderEventAny>)>,
     trade_pattern: MStr<Pattern>,
     trade_handler: TypedHandler<TradeTick>,
     bar_pattern: MStr<Pattern>,
@@ -231,9 +239,19 @@ impl SandboxExecutionClient {
             core.base_currency,
         );
 
+        let core = Rc::new(RefCell::new(core));
+        let bonds = Rc::new(BondSession {
+            core: core.clone(),
+            cache: cache.clone(),
+            clock: clock.clone(),
+            inner: inner.clone(),
+            factory: factory.clone(),
+        });
         Ok(Self {
-            core: RefCell::new(core),
+            core,
+            bonds,
             factory,
+            bond_routes: Vec::new(),
             config,
             clock,
             cache,
@@ -289,11 +307,19 @@ impl SandboxExecutionClient {
 
         let quote_handler = {
             let inner = inner_weak.clone();
+            let bonds = Rc::downgrade(&self.bonds);
+            let routes = self.bond_routes.clone();
             TypedHandler::from(move |quote: &QuoteTick| {
                 if quote.instrument_id.venue == venue
                     && let Some(inner_rc) = inner.upgrade()
                 {
                     SandboxInner::on_quote_tick(&inner_rc, quote);
+
+                    if let Some(route) = routes.iter().find(|r| r.instrument == quote.instrument_id)
+                        && let Some(session) = bonds.upgrade()
+                    {
+                        session.on_quote(route, quote);
+                    }
                 }
             })
         };
@@ -376,6 +402,7 @@ impl SandboxExecutionClient {
             depth_handler,
             quote_pattern,
             quote_handler,
+            bond_orders: self.bonds.subscribe(&self.bond_routes),
             trade_pattern,
             trade_handler,
             bar_pattern,
@@ -399,6 +426,11 @@ impl SandboxExecutionClient {
             msgbus::unsubscribe_book_deltas(handlers.deltas_pattern, &handlers.deltas_handler);
             msgbus::unsubscribe_book_depth(handlers.depth_pattern, &handlers.depth_handler);
             msgbus::unsubscribe_quotes(handlers.quote_pattern, &handlers.quote_handler);
+
+            for (pattern, handler) in handlers.bond_orders {
+                msgbus::unsubscribe_order_events(pattern, &handler);
+            }
+            self.bonds.disarm();
             msgbus::unsubscribe_trades(handlers.trade_pattern, &handlers.trade_handler);
             msgbus::unsubscribe_bars(handlers.bar_pattern, &handlers.bar_handler);
             msgbus::unsubscribe_any(handlers.status_pattern, &handlers.status_handler);
@@ -509,6 +541,38 @@ impl SandboxExecutionClient {
         self.cache.borrow_mut().update_account(&account)
     }
 
+    /// Configure an isolated wallet before starting the simulated session.
+    ///
+    /// # Errors
+    /// Returns an error if the session is active, wallets conflict or instruments repeat.
+    pub fn configure_bond_routes(&mut self, routes: &[SandboxBondRoute]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.core.borrow().is_started() && !self.is_connected() && self.bond_routes.is_empty(),
+            "configure sandbox bond routes once before startup"
+        );
+        let Some(first) = routes.first() else {
+            return Ok(());
+        };
+        let mut instruments = AHashSet::new();
+
+        for route in routes {
+            anyhow::ensure!(
+                route.account == self.account_id()
+                    && route.instrument.venue == self.venue()
+                    && route.lane.trader_id == self.core.borrow().trader_id
+                    && route.lane.client_id == Some(self.client_id())
+                    && route.lane.scope == *route.projection.try_borrow()?.scope()
+                    && Rc::ptr_eq(&route.projection, &first.projection)
+                    && Rc::ptr_eq(&route.book, &first.book)
+                    && instruments.insert(route.instrument)
+                    && (1..=120_000_000_000).contains(&route.max_age_ns),
+                "inconsistent sandbox bond route configuration"
+            );
+        }
+        self.bond_routes = routes.to_vec();
+        Ok(())
+    }
+
     /// Reserve this connected simulated wallet for dated bond commands.
     /// The binding disables generic submissions on the same wallet.
     ///
@@ -570,6 +634,17 @@ impl SandboxExecutionClient {
         );
         let mut command = command.clone();
 
+        let owner = self
+            .cache
+            .borrow()
+            .client_id(&command.client_order_id)
+            .copied();
+        anyhow::ensure!(
+            owner == Some(self.client_id()) && command.client_id.is_none_or(|id| Some(id) == owner),
+            "sandbox cancellation must use the original order client"
+        );
+        command.client_id = owner;
+
         if let Some(venue_order) = command.venue_order_id.take() {
             let key = lane.financial_order_id(command.instrument_id, command.client_order_id)?;
             anyhow::ensure!(
@@ -608,50 +683,8 @@ impl SandboxExecutionClient {
         event: FinancialEvent,
         max_age_ns: u64,
     ) -> anyhow::Result<Option<(BondFillPreview, FinancialReceipt)>> {
-        let instrument = match &event.action {
-            FinancialAction::ExecuteReservedBondOrder { quote, .. }
-            | FinancialAction::PartiallyExecuteReservedBondOrder { quote, .. } => quote.instrument,
-            _ => anyhow::bail!("expected reserved sandbox bond execution"),
-        };
-        let now = self.clock.borrow().timestamp_ns();
-        anyhow::ensure!(
-            self.is_connected()
-                && self.core.borrow().is_started()
-                && instrument.venue == self.venue()
-                && projection.next_bond_deadline().is_none_or(|at| now < at)
-                && self
-                    .cache
-                    .borrow()
-                    .sandbox_bond_owner(self.account_id(), projection)?
-                    == (self.client_id(), self.venue()),
-            "sandbox bond session or settlement clock mismatch"
-        );
-        let account = self.account_id();
-        let mut staged = projection.clone();
-        staged.apply(book, event.clone())?;
-        let events = self
-            .cache
-            .borrow()
-            .sandbox_bond_observations(account, projection, &staged, book)?;
-        anyhow::ensure!(
-            matches!(events.as_slice(), [OrderEventAny::Filled(_)]),
-            "expected native bond fill"
-        );
-        let result = self
-            .inner
-            .borrow_mut()
-            .matching_engines
-            .get_mut(&instrument)
-            .ok_or_else(|| anyhow::anyhow!("missing observed sandbox bond market"))?
-            .execute_sandbox_bond_limit(projection, book, event, max_age_ns)?;
-
-        if result.is_some() {
-            self.cache
-                .borrow_mut()
-                .apply_bond_order_observations(account, &events)?;
-            publish_bond_observations(&events);
-        }
-        Ok(result)
+        self.bonds
+            .execute_bond_limit(projection, book, event, max_age_ns)
     }
 
     /// Process the earliest due expiration or settlement for the bound wallet.
@@ -666,78 +699,7 @@ impl SandboxExecutionClient {
         projection: &mut FinancialProjection,
         book: &TermsBook,
     ) -> anyhow::Result<Vec<FinancialReceipt>> {
-        let account = self.account_id();
-        let owner = (self.client_id(), self.venue());
-        let Some(at) = projection.next_bond_deadline() else {
-            anyhow::bail!("no pending sandbox bond deadline");
-        };
-        anyhow::ensure!(
-            self.is_connected()
-                && self.core.borrow().is_started()
-                && at <= self.clock.borrow().timestamp_ns()
-                && self
-                    .cache
-                    .borrow()
-                    .sandbox_bond_owner(account, projection)?
-                    == owner,
-            "sandbox bond session or deadline mismatch"
-        );
-        let mut staged = projection.clone();
-        let receipts = staged.advance_bond_deadline(book, at)?;
-        let events = self
-            .cache
-            .borrow()
-            .sandbox_bond_observations(account, projection, &staged, book)?;
-        let currency = Currency::RUB();
-
-        for effect in receipts
-            .iter()
-            .flat_map(|receipt| &receipt.calculated_effects)
-        {
-            anyhow::ensure!(
-                effect.currency == currency,
-                "unexpected sandbox bond currency"
-            );
-            Money::from_decimal_exact(
-                Decimal::try_from_i128_with_scale(effect.amount_nanos, 9)?,
-                currency,
-            )?;
-        }
-        let Some(amount) = staged.balance(currency) else {
-            anyhow::bail!("missing sandbox bond settlement balance");
-        };
-        anyhow::ensure!(amount >= 0, "negative sandbox bond settlement balance");
-
-        if projection.balance(currency) != Some(amount) {
-            let total =
-                Money::from_decimal_exact(Decimal::try_from_i128_with_scale(amount, 9)?, currency)?;
-            let balances = vec![AccountBalance::new(total, Money::zero(currency), total)];
-            let id = self.send_account_state(balances, Vec::new(), false, at, None);
-            let cache = self.cache.borrow();
-            anyhow::ensure!(
-                cache
-                    .account_ref(&account)
-                    .and_then(|wallet| wallet.last_event())
-                    .is_some_and(|event| event.event_id == id),
-                "sandbox bond account update not acknowledged"
-            );
-        }
-        std::mem::swap(projection, &mut staged);
-        if self
-            .cache
-            .borrow()
-            .sandbox_bond_owner(account, projection)
-            .ok()
-            != Some(owner)
-        {
-            std::mem::swap(projection, &mut staged);
-            anyhow::bail!("sandbox bond wallet changed during settlement");
-        }
-        self.cache
-            .borrow_mut()
-            .apply_bond_order_observations(account, &events)?;
-        publish_bond_observations(&events);
-        Ok(receipts)
+        self.bonds.advance_bond_deadline(projection, book)
     }
 
     /// Processes a quote tick through the matching engine.
@@ -969,13 +931,8 @@ impl SandboxExecutionClient {
         ts_event: UnixNanos,
         info: Option<Params>,
     ) -> UUID4 {
-        let ts_init = self.clock.borrow().timestamp_ns();
-        let state = self
-            .factory
-            .generate_account_state(balances, margins, reported, ts_event, ts_init, info);
-        let endpoint = MessagingSwitchboard::portfolio_update_account();
-        msgbus::send_account_state(endpoint, &state);
-        state.event_id
+        self.bonds
+            .send_account_state(balances, margins, reported, ts_event, info)
     }
 
     fn ensure_reset_orders_cleared(&self) -> anyhow::Result<()> {
@@ -1031,6 +988,26 @@ impl SandboxExecutionClient {
 impl ExecutionClient for SandboxExecutionClient {
     fn is_connected(&self) -> bool {
         self.core.borrow().session_established()
+    }
+
+    fn activate_sandbox_bond_routes(&self) -> anyhow::Result<Vec<SandboxBondRoute>> {
+        if let Some(first) = self.bond_routes.first() {
+            self.bind_bond_account(&first.projection)?;
+            self.bonds.advance_due(first)?;
+        }
+        Ok(self.bond_routes.clone())
+    }
+
+    fn order_release_check(&self) -> Option<OrderReleaseCheck> {
+        let core = Rc::downgrade(&self.core);
+        let account = self.account_id();
+        Some(Box::new(move |cache, _| {
+            !cache.is_sandbox_bond_account(account)
+                || core.upgrade().is_some_and(|core| {
+                    core.try_borrow()
+                        .is_ok_and(|session| session.is_started() && session.session_established())
+                })
+        }))
     }
 
     fn client_id(&self) -> ClientId {
@@ -1176,6 +1153,20 @@ impl ExecutionClient for SandboxExecutionClient {
         }
 
         self.core.borrow().set_session_established();
+
+        // A GTD or settlement alert may have elapsed during disconnection.
+        let bound = self
+            .cache
+            .borrow()
+            .is_sandbox_bond_account(self.account_id());
+
+        if bound
+            && let Some(route) = self.bond_routes.first()
+            && let Err(e) = self.bonds.advance_due(route)
+        {
+            self.core.borrow().clear_session_established();
+            return Err(e);
+        }
         log::info!(
             "Sandbox execution client connected: venue={}",
             self.config.venue
@@ -1188,6 +1179,7 @@ impl ExecutionClient for SandboxExecutionClient {
             return Ok(());
         }
 
+        self.bonds.disarm();
         self.core.borrow().clear_session_established();
         log::info!(
             "Sandbox execution client disconnected: venue={}",
@@ -1279,6 +1271,18 @@ impl ExecutionClient for SandboxExecutionClient {
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        if let Some(route) = self
+            .bond_routes
+            .iter()
+            .find(|r| r.instrument == cmd.instrument_id)
+        {
+            let at = self.clock.borrow().timestamp_ns();
+            let source = route.evidence.cancellation(&cmd)?;
+            let mut projection = route.projection.try_borrow_mut()?;
+            let clock = BondCommandClock::next(&projection, at, source)?;
+            self.cancel_bond_order(&mut projection, &route.book, &route.lane, &cmd, &clock)?;
+            return Ok(());
+        }
         let mut inner = self.inner.borrow_mut();
         if inner.config.latency_model.is_none() {
             inner.apply_cancel_order(&cmd);

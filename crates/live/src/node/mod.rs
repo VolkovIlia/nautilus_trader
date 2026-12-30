@@ -1630,6 +1630,12 @@ impl LiveNode {
             return self.abort_live_startup(reason, Ok(()), integrated).await;
         }
 
+        if let Err(e) = self.activate_sandbox_bond_routes() {
+            return self
+                .abort_live_startup("Sandbox bond routing failed", Err(e), integrated)
+                .await;
+        }
+
         // Apply pending trading state before strategies can submit in on_start
         self.sync_trading_state();
 
@@ -2563,6 +2569,33 @@ impl LiveNode {
         })??;
 
         Ok(deadline)
+    }
+
+    fn activate_sandbox_bond_routes(&self) -> anyhow::Result<()> {
+        for client in &self.exec_clients {
+            for route in client.activate_sandbox_bond_routes()? {
+                let instrument = route.instrument;
+                let mut execution = self.kernel.exec_engine.borrow_mut();
+                anyhow::ensure!(
+                    route.account == client.account_id()
+                        && route.lane.client_id == Some(client.client_id())
+                        && route.lane.trader_id == self.trader_id()
+                        && !execution.has_bond_cancel_route(instrument)
+                        && !execution.has_mixed_cancel_route(instrument),
+                    "conflicting sandbox bond client or cancellation route"
+                );
+                self.kernel
+                    .risk_engine
+                    .borrow_mut()
+                    .register_sandbox_bond_route(route)?;
+                let owner = client.clone();
+                execution.register_bond_cancel_route(
+                    instrument,
+                    Rc::new(move |cmd| owner.cancel_order(cmd.clone())),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     async fn connect_exec_phase(

@@ -4738,6 +4738,32 @@ impl Cache {
                 })
     }
 
+    /// Resolve a single dated order against the strategy's native netting cycle.
+    /// Callers must supply the client that will own the order before publishing the link.
+    ///
+    /// # Errors
+    /// Returns an error if the order is external or earlier orders have a different owner.
+    pub fn dated_netting_position(
+        &self,
+        command: &crate::messages::execution::SubmitOrder,
+    ) -> anyhow::Result<PositionId> {
+        anyhow::ensure!(
+            !command.strategy_id.is_external(),
+            "external dated orders require an explicit position"
+        );
+        let position = netting_position_id(command.instrument_id, command.strategy_id);
+        anyhow::ensure!(
+            self.orders_for_position(&position)
+                .iter()
+                .all(|order| order.instrument_id() == command.instrument_id
+                    && order.strategy_id() == command.strategy_id
+                    && order.trader_id() == command.trader_id
+                    && self.client_id(&order.client_order_id()).copied() == command.client_id),
+            "dated netting position owner mismatch"
+        );
+        Ok(position)
+    }
+
     /// Reconstruct and preflight sandbox notifications before committing a financial change.
     ///
     /// # Errors
@@ -4760,9 +4786,17 @@ impl Cache {
 
         for observation in observations {
             let event = observation.event;
+            // An unrouted strategy order is claimed only after risk approval.
+            // Subsequent events must use the pinned client even if routing changes.
+            let owner = self.client_id(&event.client_order_id()).or_else(|| {
+                if matches!(event, OrderEventAny::Accepted(_)) {
+                    self.client_id_for_venue(&venue)
+                } else {
+                    None
+                }
+            });
             anyhow::ensure!(
-                event.instrument_id().venue == venue
-                    && self.client_id(&event.client_order_id()) == Some(&client),
+                event.instrument_id().venue == venue && owner == Some(&client),
                 "sandbox bond order client or venue mismatch"
             );
             events.push(event);
