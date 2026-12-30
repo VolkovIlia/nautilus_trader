@@ -8278,6 +8278,90 @@ class _MixedStop(Strategy):
             self.clock.set_time_alert_ns("exit", 110)
 
 
+def test_mixed_bond_requirements_use_published_windows_and_native_units() -> None:
+    """
+    Price the same buy and sale submitted through the mixed strategy route.
+    """
+    bond, equity, wire = _mixed_bond_stop_portfolio(True)
+    account = AccountId("MOEX-001")
+    owner = StrategyId("BONDS-001")
+    previews = {}
+
+    class PreviewStop(_MixedStop):
+        def on_start(self) -> None:
+            super().on_start()
+
+            for at in (101, 107, 109, 114):
+                self.clock.set_time_alert_ns("preview-" + str(at), at)
+
+        def on_time_event(self, event) -> None:
+            now = self.clock.timestamp_ns()
+            side = OrderSide.SELL if now >= 109 else OrderSide.BUY
+            limit = Price.from_str("64.90" if side == OrderSide.SELL else "65.00")
+
+            def preview(units, wallet=account, strategy=owner, price=limit):
+                return self.portfolio.bond_order_requirements(
+                    bond.id,
+                    wallet,
+                    strategy,
+                    side,
+                    Quantity.from_int(units),
+                    price,
+                )
+
+            previews[now] = (preview(20), preview(10))
+            assert preview(1) is None
+            assert preview(20, wallet=AccountId("MOEX-002")) is None
+            assert preview(20, strategy=StrategyId("OTHER-001")) is None
+            assert preview(20, price=Price.from_str("64.91")) is None
+            super().on_time_event(event)
+
+    probe = PreviewStop(StrategyConfig(strategy_id=owner))
+    probe.bond_id = bond.id
+    probe.equity_id = equity.id
+    probe.observed = []
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(wire, [bond, equity])
+        engine.add_strategy(probe)
+        engine.add_data(
+            [
+                QuoteTick(
+                    bond.id,
+                    Price.from_str(bid),
+                    Price.from_str("65.00"),
+                    Quantity.from_int(20),
+                    Quantity.from_int(20),
+                    ts,
+                    ts,
+                )
+                for ts, bid in [(103, "64.95"), (111, "64.90")]
+            ],
+        )
+        engine.run(start=100, end=120)
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+    finally:
+        engine.dispose()
+
+    for at in (101, 107, 114):
+        assert previews[at] == (None, None)
+
+    for at in (102, 109, 110):
+        full, half = previews[at]
+        assert full.settlement_ns == (108 if at == 102 else 115)
+        assert full.accrued_nanos == 60_000_000_000
+        assert full.fee_bound_nanos == 2_000_000_000
+        assert half.fee_bound_nanos == 1_000_000_000
+        assert full.cash_required_nanos == 2 * half.cash_required_nanos
+    buy, sell = previews[102][0], previews[110][0]
+    assert buy.cash_required_nanos == 13_062_000_000_000
+    assert buy.title_required == 0
+    assert sell.cash_required_nanos == 2_000_000_000
+    assert sell.title_required == 20
+    assert report["complete"]
+    assert int(report["performance"]["pnl_nanos"]) == 196_000_000_000
+
+
 @pytest.mark.parametrize("release", [False, True])
 def test_managed_bond_stop_expiry_survives_mixed_restart(release: bool) -> None:
     """

@@ -322,6 +322,16 @@ A mixed checkpoint retains a held trigger or a partially filled limit
 and its outstanding reservation. Restore the same strategy and avoid
 resubmitting orders already present at the checkpoint.
 
+In a mixed or standalone replay, call
+`portfolio.bond_order_requirements(instrument_id, account_id, strategy_id, side, quantity, limit)`
+from a strategy to preview the clean price, accrued interest, fee ceiling,
+cash and securities required at the current simulation time. Use native
+units and a clean percentage limit. Mixed replay multiplies the published
+per-unit fee by the order quantity. The result is absent outside the
+published settlement window or for a different account or strategy.
+Reading the preview reserves nothing. Admission checks the terms again
+when the order reaches the risk engine.
+
 To use DAY for the released limit in mixed replay, supply a
 `day_session` for the bond in `historical.actions` and omit the explicit
 expiry. Use the same strategy and client ID as the mixed route. The

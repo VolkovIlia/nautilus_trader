@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     convert::Infallible,
     fmt::Debug,
-    rc::{Rc, Weak},
+    rc::Rc,
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -52,13 +52,13 @@ use nautilus_model::{
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     financial::{
-        BondConsideration, CashAuthority, CashReason, FinancialAction, FinancialEvent,
+        BondConsideration, CashAuthority, CashReason, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FuturesOrderReservations, PositionTreatment, PostedOptionCash,
         PostedVariationMargin, PublishedBondQuote, QuantityUnit, ReportedBondIncome,
         ReportedBondValuation, ReportedDividendIncome, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{Bond, Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     position::{Position, PositionReplayEvent},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
@@ -167,7 +167,16 @@ impl DatedPositions {
     }
 }
 
-type BondEvidence = Weak<dyn BondStrategyEvidence>;
+type BondLimitTerms<T> = fn(
+    &T,
+    InstrumentId,
+    Price,
+    Decimal,
+    UnixNanos,
+) -> anyhow::Result<(&TermsBook, PublishedBondQuote, ExactMoney)>;
+
+type BondEvidence =
+    Rc<dyn Fn(&Bond, OrderSide, Quantity, Price, UnixNanos) -> Option<BondOrderRequirements>>;
 
 struct PortfolioState {
     // Configured routes survive a portfolio reset. Only the execution and
@@ -3474,10 +3483,55 @@ impl Portfolio {
         strategy: StrategyId,
         source: &Rc<dyn BondStrategyEvidence>,
     ) {
+        self.bind_bond_limit_pricing(
+            account,
+            instrument,
+            strategy,
+            source,
+            |provider, id, price, _, at| provider.limit_terms(id, price, at),
+        );
+    }
+
+    /// Bind read-only quantity-aware pricing to the lifetime of a simulation route.
+    /// The callback must use only terms visible at the supplied portfolio time.
+    pub fn bind_bond_limit_pricing<T: ?Sized + 'static>(
+        &self,
+        account: AccountId,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        source: &Rc<T>,
+        terms: BondLimitTerms<T>,
+    ) {
+        let source = Rc::downgrade(source);
+        let price: BondEvidence = Rc::new(move |bond, side, quantity, limit, now| {
+            let provider = source.upgrade()?;
+            let (book, quote, fee) =
+                terms(&provider, instrument, limit, quantity.as_decimal(), now).ok()?;
+            if quote.trade_at != now
+                || quote.clean_percent != limit.as_decimal()
+                || quote.settlement_at <= now
+                || bond.ts_init() > now
+            {
+                return None;
+            }
+            let cost = bond
+                .order_economics(book, &quote, side, quantity.as_decimal(), fee)
+                .ok()?;
+            Some(BondOrderRequirements {
+                currency: fee.currency,
+                settlement_ns: quote.settlement_at.as_u64(),
+                clean_nanos: cost.consideration.clean.amount_nanos,
+                accrued_nanos: cost.consideration.accrued.amount_nanos,
+                dirty_nanos: cost.consideration.dirty().ok()?.amount_nanos,
+                fee_bound_nanos: fee.amount_nanos,
+                cash_required_nanos: cost.cash_required.amount_nanos,
+                title_required: cost.title_required,
+            })
+        });
         self.inner
             .borrow_mut()
             .bond_evidence
-            .insert((account, instrument, strategy), Rc::downgrade(source));
+            .insert((account, instrument, strategy), price);
     }
 
     /// Price a clean-percentage limit on the portfolio clock using the same
@@ -3499,8 +3553,8 @@ impl Portfolio {
             .try_borrow()
             .ok()?
             .bond_evidence
-            .get(&(account_id, instrument_id, strategy_id))?
-            .upgrade()?;
+            .get(&(account_id, instrument_id, strategy_id))
+            .cloned()?;
         let now = self.clock.try_borrow().ok()?.timestamp_ns();
         let cache = self.cache.try_borrow().ok()?;
         let InstrumentAny::Bond(bond) = cache.instrument(&instrument_id)? else {
@@ -3508,27 +3562,7 @@ impl Portfolio {
         };
         bond.validate_observation_size(quantity).ok()?;
         bond.validate_observation_price(limit).ok()?;
-        let (book, quote, fee) = source.limit_terms(instrument_id, limit, now).ok()?;
-        if quote.trade_at != now
-            || quote.clean_percent != limit.as_decimal()
-            || quote.settlement_at <= now
-            || bond.ts_init() > now
-        {
-            return None;
-        }
-        let cost = bond
-            .order_economics(book, &quote, side, quantity.as_decimal(), fee)
-            .ok()?;
-        Some(BondOrderRequirements {
-            currency: fee.currency,
-            settlement_ns: quote.settlement_at.as_u64(),
-            clean_nanos: cost.consideration.clean.amount_nanos,
-            accrued_nanos: cost.consideration.accrued.amount_nanos,
-            dirty_nanos: cost.consideration.dirty().ok()?.amount_nanos,
-            fee_bound_nanos: fee.amount_nanos,
-            cash_required_nanos: cost.cash_required.amount_nanos,
-            title_required: cost.title_required,
-        })
+        source(bond, side, quantity, limit, now)
     }
 
     /// Track a bound simulated bond wallet through order and settlement transitions.

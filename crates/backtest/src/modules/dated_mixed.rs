@@ -53,7 +53,7 @@ use nautilus_model::{
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::{Bond, Instrument, InstrumentAny},
     orders::{Order, OrderAny, OrderList},
-    types::{Currency, Money},
+    types::{Currency, Money, Price},
 };
 use nautilus_portfolio::{
     Portfolio,
@@ -1078,17 +1078,21 @@ impl MixedStrategyReplayConfig {
 }
 
 impl MixedStrategyEvidence {
-    pub(crate) fn submission(
+    fn order_fee(
         &self,
-        command: &SubmitOrder,
+        id: InstrumentId,
+        quantity: Decimal,
         at: UnixNanos,
-    ) -> anyhow::Result<(MixedRuntimeTreatment, ExactMoney)> {
+    ) -> anyhow::Result<(
+        &MixedStrategyInstrumentTreatment,
+        &MixedAutoMatchPolicy,
+        ExactMoney,
+    )> {
         let (treatment, policy) = self
             .policies
-            .get(&command.instrument_id)
+            .get(&id)
             .context("unregistered mixed strategy instrument")?;
         anyhow::ensure!(policy.at <= at, "mixed strategy fee policy not yet visible");
-        let quantity = command.order_init.quantity.as_decimal();
         anyhow::ensure!(
             quantity > Decimal::ZERO && quantity.fract().is_zero(),
             "mixed strategy requires positive whole native units"
@@ -1102,6 +1106,39 @@ impl MixedStrategyEvidence {
                 .checked_mul(units)
                 .context("mixed strategy fee ceiling overflow")?,
         };
+        Ok((treatment, policy, fee))
+    }
+
+    fn bond_quote(
+        &self,
+        id: InstrumentId,
+        at: UnixNanos,
+        price: Decimal,
+    ) -> anyhow::Result<PublishedBondQuote> {
+        let evidence = self
+            .settlements
+            .range(..=(id, at))
+            .next_back()
+            .filter(|((instrument, _), (end, _))| *instrument == id && at < *end)
+            .map(|(_, (_, evidence))| evidence)
+            .context("missing point-in-time bond settlement publication")?;
+        anyhow::ensure!(
+            evidence.available_at <= at,
+            "future bond settlement publication"
+        );
+        Ok(evidence.quote_at(at, price))
+    }
+
+    pub(crate) fn submission(
+        &self,
+        command: &SubmitOrder,
+        at: UnixNanos,
+    ) -> anyhow::Result<(MixedRuntimeTreatment, ExactMoney)> {
+        let (treatment, policy, fee) = self.order_fee(
+            command.instrument_id,
+            command.order_init.quantity.as_decimal(),
+            at,
+        )?;
         let treatment = match treatment {
             MixedStrategyInstrumentTreatment::Stock => {
                 MixedRuntimeTreatment::Cash(PositionTreatment::Spot)
@@ -1116,17 +1153,6 @@ impl MixedStrategyEvidence {
                 MixedRuntimeTreatment::Futures(*formula)
             }
             MixedStrategyInstrumentTreatment::Bond => {
-                let evidence = self
-                    .settlements
-                    .range(..=(command.instrument_id, at))
-                    .next_back()
-                    .filter(|((id, _), (end, _))| *id == command.instrument_id && at < *end)
-                    .map(|(_, (_, evidence))| evidence)
-                    .context("missing point-in-time bond settlement publication")?;
-                anyhow::ensure!(
-                    evidence.available_at <= at,
-                    "future bond settlement publication"
-                );
                 let price = command
                     .order_init
                     .price
@@ -1138,12 +1164,34 @@ impl MixedStrategyEvidence {
                         .get(&command.instrument_id)
                         .context("missing bond definition")?
                         .clone(),
-                    limit: evidence.quote_at(at, price),
+                    limit: self.bond_quote(command.instrument_id, at, price)?,
                     source_sha256: policy.source_sha256.clone(),
                 }
             }
         };
         Ok((treatment, fee))
+    }
+}
+
+/// Keep the same dated book and fee policies for admission and portfolio reads.
+pub(crate) struct MixedStrategySource {
+    pub(crate) module: Rc<DatedMixedModule>,
+    pub(crate) evidence: MixedStrategyEvidence,
+}
+
+impl MixedStrategySource {
+    pub(crate) fn limit_terms(
+        &self,
+        instrument: InstrumentId,
+        price: Price,
+        quantity: Decimal,
+        now: UnixNanos,
+    ) -> anyhow::Result<(&TermsBook, PublishedBondQuote, ExactMoney)> {
+        let (_, _, fee) = self.evidence.order_fee(instrument, quantity, now)?;
+        let quote = self
+            .evidence
+            .bond_quote(instrument, now, price.as_decimal())?;
+        Ok((&self.module.book, quote, fee))
     }
 }
 

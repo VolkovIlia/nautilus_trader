@@ -2107,12 +2107,31 @@ impl BacktestEngine {
         let venue = historical.venue;
         let module = Rc::new(DatedMixedModule::build(historical, true)?);
         let module = self.install_mixed_module(venue, module)?;
-        let runtime = self.bind_mixed_runtime(venue, module, lane)?;
+        let account = module.account_id();
+        let strategy = lane.strategy_id;
+        let runtime = self.bind_mixed_runtime(venue, Rc::clone(&module), lane)?;
+        let bonds: Vec<_> = definitions
+            .iter()
+            .filter(|item| matches!(item, InstrumentAny::Bond(_)))
+            .map(Instrument::id)
+            .collect();
+        let source = Rc::new(crate::modules::dated_mixed::MixedStrategySource { module, evidence });
+        let preview = Rc::clone(&source);
         self.register_mixed_strategy_routes(
             &runtime,
             definitions,
-            Rc::new(move |command, at| evidence.submission(command, at)),
+            Rc::new(move |command, at| source.evidence.submission(command, at)),
         )?;
+
+        for id in bonds {
+            self.kernel.portfolio().bind_bond_limit_pricing(
+                account,
+                id,
+                strategy,
+                &preview,
+                crate::modules::dated_mixed::MixedStrategySource::limit_terms,
+            );
+        }
         Ok(runtime)
     }
 
