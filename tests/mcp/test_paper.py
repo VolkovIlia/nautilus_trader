@@ -301,6 +301,7 @@ def test_paper_dispatch_guardrails() -> None:
     actor = Actor()
     target = Mock()
     actor.target = target
+    target.portfolio.dated_positions.return_value = []
     actor.instrument = InstrumentId.from_str("TEST.MOEX")
     target.is_running.return_value = True
     target.is_exiting.return_value = False
@@ -328,6 +329,23 @@ def test_paper_dispatch_guardrails() -> None:
     assert actor.outcome == "busy"
     target.stop.assert_not_called()
     cache.orders_total_count.assert_called_with(strategy_id=target.strategy_id)
+
+    target.portfolio.dated_positions.return_value = [
+        ("private-account", actor.instrument, "private-position", Decimal(1)),
+    ]
+
+    for generic in (0, 1):
+        cache.positions_open_count.return_value = generic
+        actor.mailbox.commands.put(("pause", time.time_ns()))
+        actor.poll(None)
+        sample = actor.mailbox.latest()
+        assert sample.outcome == "busy"
+        assert sample.positions_open == generic + 1
+        assert sample.position is None
+        assert sample.entry is None
+        assert "private-" not in sample.model_dump_json()
+    target.portfolio.dated_positions.assert_called_with(target.strategy_id)
+    target.stop.assert_not_called()
 
 
 def _simulation(

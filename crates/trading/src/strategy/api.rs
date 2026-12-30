@@ -1185,6 +1185,15 @@ impl<'a> PortfolioApi<'a> {
         self.read(|portfolio| portfolio.available_bond_quantity(instrument_id, account_id))
     }
 
+    /// Returns signed trade-date quantities by account, instrument and native position.
+    #[must_use]
+    pub fn dated_positions(
+        &self,
+        strategy_id: &StrategyId,
+    ) -> Vec<(AccountId, InstrumentId, PositionId, Decimal)> {
+        self.read(|portfolio| portfolio.dated_positions(strategy_id))
+    }
+
     /// Returns native bond cycles eligible for a new covered sale.
     #[must_use]
     pub fn closable_bond_positions(
@@ -1593,6 +1602,10 @@ mod tests {
         let account_id = AccountId::from("SIM-001");
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
 
+        assert!(
+            api.dated_positions(&StrategyId::from("TEST-001"))
+                .is_empty()
+        );
         assert_eq!(
             api.available_bond_quantity(&instrument_id, &account_id),
             None

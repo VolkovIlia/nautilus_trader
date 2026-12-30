@@ -367,6 +367,11 @@ class PaperActor(DataActor):
         sid = self.target.strategy_id
 
         count = self.cache.orders_open_count(strategy_id=sid)
+        dated = len(self.target.portfolio.dated_positions(sid))
+        if dated:
+            # Market exits cannot cover a dated ledger. Invalidate the previous
+            # position handle even if a generic cache position is unchanged.
+            self._identity = None
 
         return Observation(
             strategy_id=str(sid),
@@ -375,13 +380,13 @@ class PaperActor(DataActor):
             orders_total=self.cache.orders_total_count(strategy_id=sid),
             orders_open=count,
             cancelable=self._resting(count),
-            entry=self._entry(),
+            entry=None if dated else self._entry(),
             orders_emulated=self.cache.orders_emulated_count(strategy_id=sid),
             orders_inflight=self.cache.orders_inflight_count(strategy_id=sid),
             orders_closed=self.cache.orders_closed_count(strategy_id=sid),
             pause_id=self.pause_id,
-            position=self._exposure(),
-            positions_open=self.cache.positions_open_count(strategy_id=sid),
+            position=None if dated else self._exposure(),
+            positions_open=self.cache.positions_open_count(strategy_id=sid) + dated,
             positions_closed=self.cache.positions_closed_count(strategy_id=sid),
             processed_ns=self.processed,
             outcome=self.outcome,
@@ -485,6 +490,9 @@ class PaperActor(DataActor):
             if not isinstance(self.target, DirectedCash) or sample.entry is None:
                 return "restricted"
             return self.target.enter(action)
+
+        if isinstance(action, (Protection, ClosePosition)) and sample.position is None:
+            return "changed"
 
         if isinstance(action, Protection):
             return self._protect(action)

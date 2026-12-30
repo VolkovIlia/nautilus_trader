@@ -692,6 +692,15 @@ impl PyPortfolio {
             .available_bond_quantity(&instrument_id, &account_id)
     }
 
+    /// Signed trade-date quantities by account, instrument and native position for the strategy.
+    #[pyo3(name = "dated_positions")]
+    fn py_dated_positions(
+        &self,
+        strategy_id: StrategyId,
+    ) -> Vec<(AccountId, InstrumentId, PositionId, Decimal)> {
+        self.0.borrow().dated_positions(&strategy_id)
+    }
+
     /// Settled bond position IDs with free quantities and no active order or pending fill.
     #[pyo3(name = "closable_bond_positions")]
     fn py_closable_bond_positions(

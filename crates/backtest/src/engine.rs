@@ -8412,6 +8412,67 @@ mod tests {
             module.order_notifications_since(0).unwrap().len(),
             usize::from(updates) + if mode == 0 { 6 } else { 7 }
         );
+        drop(cache);
+
+        // A restarted strategy must observe its ledger even with an empty
+        // generic position cache. Another strategy must still exit immediately.
+        for (owner, open) in [("BOND-001", true), ("OTHER-001", false)] {
+            let strategy_id = StrategyId::from(owner);
+            let mut strategy = TestStrategy::new(StrategyConfig {
+                strategy_id: Some(strategy_id),
+                market_exit_max_attempts: 2,
+                ..Default::default()
+            });
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            clock
+                .borrow_mut()
+                .register_default_handler(TimeEventCallback::from(|_: TimeEvent| {}));
+            strategy
+                .core
+                .register(
+                    engine.trader_id(),
+                    clock,
+                    engine.kernel.cache.clone(),
+                    engine.kernel.portfolio.clone(),
+                )
+                .unwrap();
+            strategy.initialize().unwrap();
+            strategy.start().unwrap();
+            assert_eq!(
+                strategy.portfolio().dated_positions(&strategy_id).len(),
+                usize::from(open)
+            );
+            strategy
+                .close_all_positions(
+                    instrument,
+                    Some(PositionSide::Short),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let result =
+                strategy.close_all_positions(instrument, None, None, None, None, None, None, None);
+            assert_eq!(result.is_err(), open);
+            strategy.market_exit().unwrap();
+            let event = TimeEvent::new(
+                Ustr::from(&format!("MARKET_EXIT_CHECK:{owner}")),
+                UUID4::new(),
+                7.into(),
+                7.into(),
+            );
+            strategy.check_market_exit(event.clone());
+            assert_eq!(strategy.is_exiting(), open);
+
+            if open {
+                strategy.check_market_exit(event);
+                assert!(!strategy.is_exiting());
+                assert_eq!(strategy.portfolio().dated_positions(&strategy_id).len(), 1);
+            }
+        }
     }
 
     #[rstest]

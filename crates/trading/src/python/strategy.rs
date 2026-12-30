@@ -8368,7 +8368,7 @@ class DetachedStrategy(Strategy):
         Python::initialize();
         Python::attach(|py| {
             clear_callbacks().unwrap();
-            let (instance, _actor_id) = create_detached_strategy(py, action);
+            let (instance, actor_id) = create_detached_strategy(py, action);
             let strategy = instance.cast::<PyStrategy>().unwrap();
             let clock = arm_market_exit_timer(&strategy.borrow(), false);
 
@@ -8387,6 +8387,7 @@ class DetachedStrategy(Strategy):
             );
             assert_eq!(recorded_events(&instance), expected);
             assert_drained_and_clear(pending);
+            release_exit_strategy(actor_id);
         });
     }
 
@@ -8623,7 +8624,17 @@ class EntryStrategy(Strategy):
             result.unwrap();
             assert_eq!(recorded_events(&instance), expected);
             assert_eq!(entry_strategy_state(&instance), state);
+            release_exit_strategy(actor_id);
         });
+    }
+
+    // Match trader teardown while Python is still attached to the owning test thread.
+    fn release_exit_strategy(actor_id: Ustr) {
+        nautilus_common::component::deregister_component(&actor_id);
+        deregister_actor(&actor_id);
+        nautilus_common::python::wrappers::release_python_wrapper(ComponentId::from(
+            actor_id.as_str(),
+        ));
     }
 
     fn manage_stop(instance: &Bound<'_, PyAny>) {
@@ -8681,6 +8692,7 @@ class EntryStrategy(Strategy):
             assert_eq!(error.as_deref(), failure);
             assert!(!pending_stop);
             assert_eq!(entry_strategy_state(&instance), (state, false, false));
+            release_exit_strategy(actor_id);
         });
     }
 
@@ -9045,6 +9057,7 @@ class OwnerIndicator:
 
             assert_eq!(recorded_events(&instance), expected);
             assert_eq!(entry_strategy_state(&instance), (state, false, false));
+            release_exit_strategy(actor_id);
         });
     }
 

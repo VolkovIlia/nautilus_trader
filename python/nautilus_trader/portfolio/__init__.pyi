@@ -194,6 +194,9 @@ class Portfolio:
     def available_bond_quantity(
         self, instrument_id: model.InstrumentId, account_id: model.AccountId
     ) -> decimal.Decimal | None: ...
+    def dated_positions(
+        self, strategy_id: model.StrategyId
+    ) -> list[tuple[model.AccountId, model.InstrumentId, model.PositionId, decimal.Decimal]]: ...
     def closable_bond_positions(
         self,
         instrument_id: model.InstrumentId,

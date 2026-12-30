@@ -2551,6 +2551,11 @@ def check_bond_cycles(strategy, expected_position):
     from decimal import Decimal
     cycles = strategy.portfolio.closable_bond_positions(instruments[1], mixed_account, strategy.strategy_id)
     assert cycles == [(expected_position, Decimal(1))], cycles
+    rows = strategy.portfolio.dated_positions(strategy.strategy_id)
+    assert len(rows) == 4 and {row[1] for row in rows} == set(instruments)
+    assert all(account == mixed_account and isinstance(units, Decimal) and units == 1
+               for account, _, _, units in rows)
+    assert (mixed_account, instruments[1], expected_position, Decimal(1)) in rows
     assert isinstance(cycles[0][1], Decimal)
     assert strategy.portfolio.closable_bond_positions(instruments[1], other_account, strategy.strategy_id) is None
 
@@ -2838,6 +2843,13 @@ class ExitStrategy(MixedStrategy):
     def on_time_event(self, event):
         cycles = self.portfolio.closable_bond_positions(instruments[1], mixed_account, self.strategy_id)
         assert cycles == [(positions[1], 1)]
+        self.blocked_market_closes = []
+        for instrument in instruments:
+            try:
+                self.close_all_positions(instrument)
+            except RuntimeError as err:
+                assert "explicit reduce-only limit orders" in str(err)
+                self.blocked_market_closes.append(instrument)
         self.submit_limit(0, buy, quantity, positions[0], True)
         self.submit_limit(0, sell, twice, positions[0], True)
         self.submit_limit(0, sell, quantity, wrong_position, True)
@@ -2892,6 +2904,14 @@ class ExitStrategy(MixedStrategy):
                     0
                 };
                 assert_eq!(denied.len(), 9 - count, "{denied:?}");
+                assert_eq!(
+                    closer
+                        .getattr("blocked_market_closes")
+                        .unwrap()
+                        .len()
+                        .unwrap(),
+                    4
+                );
                 assert_eq!(closer.getattr("fills").unwrap().len().unwrap(), 4 + count);
                 assert_eq!(
                     closer.getattr("accepted").unwrap().len().unwrap(),
@@ -2903,6 +2923,7 @@ class ExitStrategy(MixedStrategy):
                         c_str!(r#"
 assert closer.fill_quantities == [0] * 4
 assert closer.portfolio.is_completely_net_flat()
+assert closer.portfolio.dated_positions(closer.strategy_id) == []
 assert not closer.portfolio.net_exposures()
 cash_out = closer.portfolio.equity(account_id=mixed_account)[reporting_currency]
 assert cash_out.as_decimal() * 10**9 == int(expected_equity) - 4 * 10**9
@@ -3504,6 +3525,8 @@ class ShortStrategy(MixedStrategy):
 
     def on_time_event(self, event):
         closing = event.name == "cover"
+        if closing:
+            self.before_cover = self.portfolio.dated_positions(self.strategy_id)
         if closing and self.implicit:
             oversized = self.order_factory.limit(instruments[2], buy, twice, close_limit,
                 reduce_only=True, **duration(10))
@@ -3530,6 +3553,10 @@ def run_short(start, implicit=False, **kwargs):
     node.add_strategy("short", strategy)
     result, = node.run()
     assert len(strategy.accepted) == len(strategy.fills) == 2
+    (account, instrument, cycle, units), = strategy.before_cover
+    assert (account, instrument, units) == (mixed_account, instruments[2], -1)
+    assert str(cycle) == (f"{instrument}-{strategy.strategy_id}" if implicit else str(positions[2]))
+    assert strategy.portfolio.dated_positions(strategy.strategy_id) == []
     assert strategy.portfolio.is_completely_net_flat()
     assert strategy.portfolio.equity(account_id=mixed_account)[reporting_currency].as_decimal() == 898
     if implicit:
@@ -4704,6 +4731,9 @@ for chunk_size, observe in ((None, False), (1, False), (None, True), (1, True)):
                 .unwrap_err();
             assert!(err.to_string().contains("precedes its event time"), "{err}");
             preloaded.py_dispose();
+            // The embedded strategies retain their module dictionary through callbacks.
+            // Release the node and configs before the next test thread runs Python.
+            globals.clear();
         });
     }
 

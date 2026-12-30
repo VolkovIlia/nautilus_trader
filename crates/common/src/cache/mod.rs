@@ -104,7 +104,7 @@ use nautilus_model::{
     },
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId,
-        PositionId, StrategyId, TradeId, Venue, VenueOrderId,
+        PositionId, StrategyId, TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{Bond, CurrencyPair, Instrument, InstrumentAny, SyntheticInstrument},
     orderbook::{
@@ -4821,6 +4821,44 @@ impl Cache {
             "dated list position already in use"
         );
         Ok(position)
+    }
+
+    /// Resolve a canonical financial position key only when a cached execution
+    /// on the opening side confirms its account, instrument and native owner.
+    #[must_use]
+    pub fn dated_position_owner(
+        &self,
+        account: AccountId,
+        instrument: InstrumentId,
+        key: &str,
+        opening_side: OrderSide,
+    ) -> Option<(StrategyId, PositionId)> {
+        let (trader, strategy, client, issue, position): (
+            TraderId,
+            StrategyId,
+            Option<ClientId>,
+            InstrumentId,
+            PositionId,
+        ) = serde_json::from_str(key).ok()?;
+
+        if issue != instrument
+            || strategy.is_external()
+            || serde_json::to_string(&(trader, strategy, client, issue, position)).ok()? != key
+        {
+            return None;
+        }
+        self.orders_for_position(&position)
+            .iter()
+            .any(|order| {
+                order.instrument_id() == instrument
+                    && order.account_id() == Some(account)
+                    && order.trader_id() == trader
+                    && order.strategy_id() == strategy
+                    && order.order_side() == opening_side
+                    && order.filled_qty().is_positive()
+                    && self.client_id(&order.client_order_id()).copied() == client
+            })
+            .then_some((strategy, position))
     }
 
     /// Resolve a single dated order against the strategy's native netting cycle.

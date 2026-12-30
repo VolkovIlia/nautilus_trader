@@ -3225,6 +3225,9 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     }
     let quantity = Decimal::from(units);
     let cycles = || view.closable_bond_positions(&id, &account_id, &lane.strategy_id);
+    let dated = || view.dated_positions(&lane.strategy_id);
+    let held = vec![(account_id, id, expected_position, quantity)];
+    assert!(dated().is_empty());
     assert_eq!(cycles(), Some(vec![]));
     let observed = Rc::new(RefCell::new(Vec::new()));
     let updates = observed.clone();
@@ -3373,6 +3376,11 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     );
     let consideration = i128::from(units) * 982_000_000_000;
     assert_eq!(matched.dirty_consideration.amount_nanos, consideration);
+    assert_eq!(dated(), held);
+    assert!(
+        view.dated_positions(&StrategyId::from("OTHER-001"))
+            .is_empty()
+    );
     assert_eq!(cycles(), Some(vec![]));
     assert_eq!(
         cache.borrow().order(&order_id).unwrap().status(),
@@ -3538,6 +3546,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     clock.expected_revision += 1;
     assert_eq!(cache.borrow().position_id(&sell), Some(&expected_position));
     assert_eq!(cache.borrow().client_id(&sell), Some(&client));
+    assert_eq!(dated(), held);
     assert_eq!(cycles(), Some(vec![]));
 
     if units == 2 {
@@ -3619,6 +3628,7 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         view.is_completely_net_flat_for_account(Some(&account_id))
             .unwrap()
     );
+    assert!(dated().is_empty());
     let delivered_later = view
         .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
         .unwrap();

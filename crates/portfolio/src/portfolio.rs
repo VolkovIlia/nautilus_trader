@@ -45,7 +45,7 @@ use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Bar, InstrumentClose, MarkPriceUpdate, QuoteTick},
     enums::{
-        InstrumentClass, InstrumentCloseType, OptionPremiumStyle, OrderType,
+        InstrumentClass, InstrumentCloseType, OptionPremiumStyle, OrderSide, OrderType,
         PositionAdjustmentType, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
@@ -73,17 +73,54 @@ const SNAPSHOT_BUFFER_CAP: usize = 1_000_000;
 const EQUITY_CURVE_TIMER_PREFIX: &str = "portfolio_equity_curve.";
 const SNAPSHOT_TIMER_PREFIX: &str = "portfolio_snapshot.";
 
-struct BondAvailability {
+struct DatedPositions {
+    open: BTreeMap<(StrategyId, InstrumentId, PositionId), Decimal>,
     totals: IndexMap<InstrumentId, Decimal>,
     cycles: BTreeMap<(InstrumentId, StrategyId, PositionId), Decimal>,
 }
 
-impl BondAvailability {
+impl DatedPositions {
     fn from_projection(
         cache: &Cache,
         account: AccountId,
         projection: &FinancialProjection,
     ) -> anyhow::Result<Self> {
+        let mut quantities = BTreeMap::new();
+        let settled = projection
+            .positions()
+            .map(|(key, p)| (key, p.instrument(), p.quantity()));
+        let pending = projection
+            .pending_bond_fills()
+            .map(|fill| (fill.position_id.as_str(), fill.quote.instrument, fill.delta));
+
+        for (key, instrument, delta) in settled.chain(pending) {
+            let units = quantities.entry((instrument, key)).or_insert(Decimal::ZERO);
+            *units = units
+                .checked_add(delta)
+                .ok_or_else(|| anyhow::anyhow!("dated position overflow"))?;
+        }
+        let mut open = BTreeMap::new();
+
+        for ((instrument, key), units) in quantities {
+            if units.is_zero() {
+                continue;
+            }
+            let side = if units > Decimal::ZERO {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+
+            if let Some((strategy, position)) =
+                cache.dated_position_owner(account, instrument, key, side)
+            {
+                anyhow::ensure!(
+                    open.insert((strategy, instrument, position), units)
+                        .is_none(),
+                    "ambiguous native dated position"
+                );
+            }
+        }
         let mut totals = IndexMap::new();
         let mut cycles = BTreeMap::new();
         let busy: AHashSet<_> = projection
@@ -117,7 +154,11 @@ impl BondAvailability {
                 }
             }
         }
-        Ok(Self { totals, cycles })
+        Ok(Self {
+            open,
+            totals,
+            cycles,
+        })
     }
 }
 
@@ -138,7 +179,7 @@ struct PortfolioState {
     net_positions: IndexMap<InstrumentId, Decimal>,
     mixed_net_positions: IndexMap<AccountId, IndexMap<InstrumentId, Decimal>>,
     mixed_position_revisions: AHashMap<AccountId, (String, u64)>,
-    available_bonds: AHashMap<AccountId, BondAvailability>,
+    dated_positions: AHashMap<AccountId, DatedPositions>,
     pending_calcs: AHashSet<InstrumentId>,
     bar_close_prices: AHashMap<InstrumentId, Price>,
     last_prices: AHashMap<(InstrumentId, PositionSide), Price>,
@@ -410,7 +451,7 @@ impl PortfolioState {
             net_positions: IndexMap::new(),
             mixed_net_positions: IndexMap::new(),
             mixed_position_revisions: AHashMap::new(),
-            available_bonds: AHashMap::new(),
+            dated_positions: AHashMap::new(),
             pending_calcs: AHashSet::new(),
             bar_close_prices: AHashMap::new(),
             last_prices: AHashMap::new(),
@@ -449,7 +490,7 @@ impl PortfolioState {
         self.net_positions.clear();
         self.mixed_net_positions.clear();
         self.mixed_position_revisions.clear();
-        self.available_bonds.clear();
+        self.dated_positions.clear();
         self.unvalued_bond_accounts.clear();
         self.calculated_transfers.clear();
         self.mixed_net_transfers.clear();
@@ -3491,7 +3532,7 @@ impl Portfolio {
             "invalid mixed position scope or clock"
         );
         let mut next = IndexMap::new();
-        let available = BondAvailability::from_projection(cache, account, projection)?;
+        let available = DatedPositions::from_projection(cache, account, projection)?;
         let settled = projection
             .positions()
             .map(|(_, p)| (p.instrument(), p.quantity()));
@@ -3563,7 +3604,7 @@ impl Portfolio {
             (projection.scope().dataset.clone(), projection.revision()),
         );
         state.mixed_net_positions.insert(account, next);
-        state.available_bonds.insert(account, available);
+        state.dated_positions.insert(account, available);
 
         for (instrument, quantity) in totals {
             if quantity.is_zero() {
@@ -3587,7 +3628,7 @@ impl Portfolio {
     ) -> Option<Decimal> {
         self.inner
             .borrow()
-            .available_bonds
+            .dated_positions
             .get(account_id)
             .map(|holdings| {
                 holdings
@@ -3596,6 +3637,28 @@ impl Portfolio {
                     .copied()
                     .unwrap_or(Decimal::ZERO)
             })
+    }
+
+    /// Return signed trade-date quantities by account, instrument and native position
+    /// for a strategy. Includes pending bond trades, excludes imported balances with
+    /// no matching native fill. These quantities are not available title.
+    #[must_use]
+    pub fn dated_positions(
+        &self,
+        strategy_id: &StrategyId,
+    ) -> Vec<(AccountId, InstrumentId, PositionId, Decimal)> {
+        let state = self.inner.borrow();
+        let mut positions = Vec::new();
+
+        for (account, book) in &state.dated_positions {
+            for ((owner, instrument, position), units) in &book.open {
+                if owner == strategy_id {
+                    positions.push((*account, *instrument, *position, *units));
+                }
+            }
+        }
+        positions.sort_unstable();
+        positions
     }
 
     /// Return settled native bond cycles and available units for a strategy,
@@ -3609,7 +3672,7 @@ impl Portfolio {
         strategy_id: &StrategyId,
     ) -> Option<Vec<(PositionId, Decimal)>> {
         let state = self.inner.borrow();
-        let cycles = &state.available_bonds.get(account_id)?.cycles;
+        let cycles = &state.dated_positions.get(account_id)?.cycles;
         Some(
             cycles
                 .iter()

@@ -2572,6 +2572,24 @@ exposure and a sale reduces it while cash and legal title remain subject to
 settlement. Recovery restores the committed quantities before strategy
 startup. This integration does not create generic cache position cycles.
 
+For mixed replay and the isolated bond ledger, Python strategies can call
+`self.portfolio.dated_positions(self.strategy_id)`. Rust strategies call
+`self.portfolio().dated_positions(&strategy_id)`. Each row contains an account,
+instrument, position ID and signed decimal quantity. Rows are sorted by
+account, instrument and position ID. A cached opening fill must confirm
+the native owner. An empty result cannot establish that an entire account
+is flat, since imported balances without matching orders have no strategy
+owner. Use `closable_bond_positions` to check settled title before a sale.
+
+The market-only helper `close_all_positions` rejects matching dated positions
+before sending orders. Submit explicit reduce-only limits with their position
+IDs and the route's supported time in force. Wait for execution before
+starting a managed stop, which cancels working orders. The market exit timer
+counts open dated positions even when there are no generic cache positions.
+The configured attempt limit still ends the exit and reports the remaining
+count in the warning. Check holdings in `post_market_exit` before assuming
+the strategy has closed all positions.
+
 Trade-date quantities are tracked by account and instrument. The unfiltered
 net includes positions from other accounts in the native cache. Opposite
 quantities on separate accounts can cancel in the aggregate while both

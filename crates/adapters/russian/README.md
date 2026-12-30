@@ -193,6 +193,24 @@ The native BacktestEngine now supports explicit scheduled module deadlines even 
 
 `PublishedBondQuote` resolves the explicit settlement-time nominal using only terms published by trade time, binds independently sourced accrued interest to the quotation, and returns exact clean/ACI/dirty consideration for native units or lots. `dirty_unit_price` rejects rounding at the requested native price precision. This is a financial-model boundary, not a native Bond instrument or matching-engine integration. The caller supplies the settlement clock and authenticates the quote/ACI evidence. Negative ACI, unknown terms, stale term IDs and nonrepresentable prices fail closed. No automatic coupon, amortization cash payment, or redemption of a native position is implied.
 
+## Native bond positions and strategy exits
+
+Use the [integration audit](PARITY.md) for current [mixed replay](PARITY.md#mixed-financial-schedules),
+[dedicated simulated accounts](PARITY.md#independent-lists-on-a-dedicated-simulated-bond-account)
+and [broker-reported orders](PARITY.md#broker-reported-bond-orders).
+In mixed replay and the isolated bond simulation, use
+`Portfolio.dated_positions(strategy_id)` to check strategy exposure and
+`Portfolio.closable_bond_positions(instrument_id, account_id, strategy_id)`
+to select a settled position for a covered sale. The generic cache can
+have no open positions while the strategy still holds bonds.
+
+## Financial integration development history
+
+The following milestones up to "Native T-Bank clients in Python" describe
+successive implementation stages. Earlier limitations on Python bindings,
+order admission and portfolio support reflect the code at each stage.
+Use the current audit above when configuring strategies.
+
 ### Checked native bond definition
 
 The model exports `instruments::Bond` as a distinct checked Rust definition with `InstrumentClass::Bond`, explicit activation/maturity, identity, lot and quoted tick. Its consideration method checks both trade and settlement terms, allows outstanding nominal revisions, and refuses changes to currency, lot or tick without a new definition. `VerifiedInstrument::bond_definition` revalidates retained T-Bank nominal/identity evidence before construction; activation and maturity still require an independent source. Current observations cannot be used for earlier trades. Same-currency, integral bonds only; settlement at or after maturity is refused pending a redemption lifecycle. Use `InstrumentAny::Bond` for native matching and portfolio accounting. The broker-reported route below requires independently confirmed operations for cash postings.

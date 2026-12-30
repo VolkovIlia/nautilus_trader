@@ -680,6 +680,11 @@ calling the native strategy. A risk halt blocks amendments. Verify the
 resulting version, price and size after `modify_requested`. The production
 spot adapter has separate restrictions on partially filled orders.
 
+The open position count includes strategy-owned positions in the native dated
+ledger, including pending bond purchases. While any are open the worker
+withholds the generic market exit handle and entry window. Use the strategy's
+reduce-only limit orders to close those positions before pausing.
+
 To pause a flat strategy with no unfinished orders, call `strategy.pause`
 with `paused=true`. The node remains up. To resume, use a fresh key,
 `paused=false` and the current `sample.pause_id` from `reports.strategy`.

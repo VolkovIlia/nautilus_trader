@@ -599,6 +599,7 @@ pub trait Strategy: DataActor {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - A matching dated position requires an explicit reduce-only limit order.
     /// - The strategy is not registered.
     /// - A required instrument is not cached.
     /// - The closing quantity cannot be aligned to the instrument size increment.
@@ -981,6 +982,8 @@ pub trait Strategy: DataActor {
     ///
     /// Cancels open, in-flight, emulated, and active-local orders and closes open positions.
     /// Waits for orders to resolve and positions to close, up to `market_exit_max_attempts`.
+    /// Dated positions count as open until a reduction fills. Supply explicit limit
+    /// orders for them. Reaching the attempt limit can leave positions open.
     /// The strategy remains running after the exit completes.
     ///
     /// The `on_market_exit` hook is called when the exit process begins.
@@ -2282,6 +2285,18 @@ where
     ) -> anyhow::Result<()> {
         let core = StrategyNative::strategy_core_mut(self);
         let strategy_id = registered_strategy_id(core)?;
+        let dated = core.portfolio_api().dated_positions(&strategy_id);
+        anyhow::ensure!(
+            !dated.iter().any(|(_, id, _, units)| {
+                let side = if units.is_sign_positive() {
+                    PositionSide::Long
+                } else {
+                    PositionSide::Short
+                };
+                *id == instrument_id && position_side.is_none_or(|filter| filter == side)
+            }),
+            "Dated positions for {instrument_id} require explicit reduce-only limit orders"
+        );
         let cache = core.cache_ref();
 
         let positions_open = cache.positions_open(
@@ -2712,6 +2727,8 @@ pub(crate) fn market_exit_finished<T: Strategy + StrategyNative + ?Sized>(
 
     log::debug!("{strategy_id} Market exit check triggered (attempt {attempts}/{max_attempts})");
 
+    let dated_count = core.portfolio_api().dated_positions(&strategy_id).len();
+
     if attempts >= max_attempts {
         let cache = core.cache_ref();
         let open_orders_count = cache.orders_open_count(None, None, Some(&strategy_id), None, None);
@@ -2732,7 +2749,7 @@ pub(crate) fn market_exit_finished<T: Strategy + StrategyNative + ?Sized>(
             inflight orders: {inflight_orders_count}, \
             emulated orders: {emulated_orders_count}, \
             active-local orders: {local_orders_count}, \
-            open positions: {open_positions_count}"
+            open positions: {open_positions_count}, dated positions: {dated_count}"
         );
 
         return true;
@@ -2770,7 +2787,9 @@ pub(crate) fn market_exit_finished<T: Strategy + StrategyNative + ?Sized>(
     drop(cache);
 
     if instrument_ids.is_empty() {
-        return true;
+        // A dated ledger has no market order fallback. Its reduce-only limit
+        // fills must be acknowledged before reporting an early exit.
+        return dated_count == 0;
     }
 
     for instrument_id in instrument_ids {

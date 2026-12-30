@@ -632,33 +632,7 @@ impl BondCommandLane {
         instrument: InstrumentId,
         key: &str,
     ) -> Option<(StrategyId, PositionId)> {
-        let (trader, strategy, client, issue, position): (
-            TraderId,
-            StrategyId,
-            Option<ClientId>,
-            InstrumentId,
-            PositionId,
-        ) = serde_json::from_str(key).ok()?;
-
-        if issue != instrument
-            || strategy.is_external()
-            || serde_json::to_string(&(trader, strategy, client, issue, position)).ok()? != key
-        {
-            return None;
-        }
-        cache
-            .orders_for_position(&position)
-            .iter()
-            .any(|order| {
-                order.instrument_id() == instrument
-                    && order.account_id() == Some(account)
-                    && order.trader_id() == trader
-                    && order.strategy_id() == strategy
-                    && order.is_buy()
-                    && order.filled_qty().is_positive()
-                    && cache.client_id(&order.client_order_id()).copied() == client
-            })
-            .then_some((strategy, position))
+        cache.dated_position_owner(account, instrument, key, OrderSide::Buy)
     }
 
     /// Returns the financial position identity for an explicit native cycle.
