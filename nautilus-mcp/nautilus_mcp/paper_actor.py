@@ -35,6 +35,9 @@ from nautilus_mcp.amendments import terms
 from nautilus_mcp.entries import BuyLimit
 from nautilus_mcp.entries import DirectedCash
 from nautilus_mcp.entries import EntryWindow
+from nautilus_mcp.exits import ExitTerms
+from nautilus_mcp.exits import Protection
+from nautilus_mcp.exits import exit_terms
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_trader.common import DataActor
 from nautilus_trader.model import TimeInForce
@@ -96,6 +99,7 @@ Action = (
     | CancelOrders
     | Amendment
     | BuyLimit
+    | Protection
 )
 
 
@@ -124,6 +128,7 @@ class Exposure(BaseModel):
     """
 
     version: str
+    protection: ExitTerms | None = None
     signed_units: str
     updated_ns: str
 
@@ -136,6 +141,7 @@ class RestingOrder(BaseModel):
     version: str
     side: str
     order_type: str
+    reduce_only: bool | None = None
     price: str | None
     trigger_price: str | None
     remaining_units: str
@@ -265,7 +271,13 @@ class PaperActor(DataActor):
             self._identity = identity
             self._version = uuid.uuid4().hex
 
+        protection = None
+
+        if isinstance(self.target, DirectedCash) and not self._restricted():
+            protection = exit_terms(self.target, position)
+
         return Exposure(
+            protection=protection,
             version=self._version,
             signed_units=format(position.signed_qty, "f"),
             updated_ns=str(position.ts_last),
@@ -318,6 +330,7 @@ class PaperActor(DataActor):
                         version=version,
                         side=str(order.side),
                         order_type=str(order.order_type),
+                        reduce_only=order.is_reduce_only,
                         price=str(price) if price is not None else None,
                         trigger_price=str(trigger) if trigger is not None else None,
                         remaining_units=str(order.leaves_qty),
@@ -404,7 +417,8 @@ class PaperActor(DataActor):
         )
 
         if self._restricted() and (
-            action == "resume" or isinstance(action, (ClosePosition, Amendment, BuyLimit))
+            action == "resume"
+            or isinstance(action, (ClosePosition, Amendment, BuyLimit, Protection))
         ):
             return "restricted"
 
@@ -472,6 +486,9 @@ class PaperActor(DataActor):
                 return "restricted"
             return self.target.enter(action)
 
+        if isinstance(action, Protection):
+            return self._protect(action)
+
         if isinstance(action, ClosePosition):
             return self._close(action)
 
@@ -498,6 +515,16 @@ class PaperActor(DataActor):
         self.pause_id = None
         self.target.resume()
         return "resumed" if self.target.is_running() else "inactive"
+
+    def _protect(self, action: Protection) -> Outcome:
+        position = self._position()
+        if position is None or self._version != action.position_version:
+            return "changed"
+
+        if not isinstance(self.target, DirectedCash):
+            return "restricted"
+        self._identity = None
+        return action.submit(self.target, position)
 
     def _close(self, action: ClosePosition) -> Outcome:
         position = self._position()

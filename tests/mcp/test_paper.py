@@ -951,3 +951,182 @@ def test_directed_cash_entry(share_definition: dict, tmp_path: Path, kind: str) 
             assert sample.cancelable[0].trigger_price == "251.00"
     finally:
         engine.dispose()
+
+
+async def _protect_directed(server: FastMCP, deployment: str, mode: str) -> None:
+    async with create_connected_server_and_client_session(server) as client:
+        response = await client.call_tool("reports.strategy", {})
+        assert response.structuredContent is not None
+        position = response.structuredContent["sample"]["position"]
+        assert position["signed_units"] == "10"
+        assert position["protection"]["bid"] == "250.00"
+
+        args = {
+            "deployment_id": deployment,
+            "idempotency_key": "protect",
+            "position_version": position["version"],
+        }
+
+        value = {"stop_loss": "248.00", "take_profit": "252.00", "trailing_stop": "2.00"}[mode]
+        field = "trailing_offset" if mode == "trailing_stop" else "trigger_price"
+        tool = f"orders.{mode}"
+        for invalid in ["0", "250.00", "248.001", "501.00"]:
+            assert (await client.call_tool(tool, args | {field: invalid})).isError
+        params = args | {field: value}
+        assert (await client.call_tool(tool, params | {"position_version": "0" * 32})).isError
+        receipt = await client.call_tool(tool, params)
+        assert not receipt.isError, receipt
+        assert (await client.call_tool(tool, params)).structuredContent == receipt.structuredContent
+        assert (await client.call_tool(tool, params | {"idempotency_key": "another"})).isError
+
+
+@pytest.mark.parametrize("mode", ["stop_loss", "take_profit", "trailing_stop", "halt", "crossed"])
+def test_directed_exit(share_definition: dict, tmp_path: Path, mode: str) -> None:
+    """
+    Trigger native reduce-only paper sells and verify the resulting position.
+    """
+    from nautilus_mcp.entries import DirectedCash
+    from nautilus_mcp.entries import DirectedConfig
+    from nautilus_mcp.entries import EntryProfile
+    from nautilus_mcp.paper import _observe
+
+    base = 1_700_000_000_000_000_000
+    _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), base)
+    actor = PaperActor()
+    server, deployment, path = _paper_server(tmp_path, instrument.id)
+
+    profile = EntryProfile(
+        instrument_id=str(instrument.id),
+        starting_cash_rub="100000",
+        max_loss_rub="3000",
+        max_order_rub="5000",
+        max_position_units=20,
+        max_entries=1,
+        open_ns=base,
+        close_ns=base + 5_000_000_000,
+    )
+
+    scenario = mode if mode in {"stop_loss", "take_profit", "trailing_stop"} else "stop_loss"
+    sent = []
+    observed = []
+    reports = []
+
+    class Probe(DirectedCash):
+        def on_quote(self, quote: QuoteTick) -> None:
+            elapsed = quote.ts_init - base
+            if elapsed in {1_000_000_000, 2_050_000_000}:
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                if elapsed == 1_000_000_000:
+                    asyncio.run(_submit_directed(server, deployment, "fill"))
+                else:
+                    asyncio.run(_protect_directed(server, deployment, scenario))
+                sent.append(elapsed)
+                halted = mode == "halt" and elapsed == 2_050_000_000
+                _observe(
+                    path,
+                    deployment,
+                    "running",
+                    "HALTED" if halted else "ACTIVE",
+                    actor.mailbox,
+                )
+            elif elapsed == 2_850_000_000:
+                observed.extend(self.cache.orders_open(strategy_id=self.strategy_id))
+                reports.append(actor.mailbox.latest())
+
+    owner = Probe(DirectedConfig(profile=profile))
+    actor.target = owner
+    actor.instrument = instrument.id
+    engine = _simulation(base, instrument, actor, owner)
+    try:
+        bids = {
+            "stop_loss": ["250.00", "247.00", "247.00"],
+            "take_profit": ["250.00", "253.00", "253.00"],
+            "trailing_stop": ["255.00", "252.00", "252.00"],
+        }[scenario]
+        size = Quantity.from_int(100)
+        engine.add_data(
+            [
+                QuoteTick(
+                    instrument.id,
+                    Price.from_str(bid),
+                    Price.from_decimal(Decimal(bid) + Decimal("0.01")),
+                    size,
+                    size,
+                    ts,
+                    ts,
+                )
+                for bid, ts in zip(
+                    [bids[0], *bids],
+                    [
+                        base + 2_500_000_000,
+                        base + 2_850_000_000,
+                        base + 3_000_000_000,
+                        base + 3_500_000_000,
+                    ],
+                    strict=True,
+                )
+            ],
+        )
+        ts = base + 2_050_000_000
+        engine.add_data(
+            [
+                QuoteTick(
+                    instrument.id,
+                    Price.from_str("250.00"),
+                    Price.from_str("250.01"),
+                    size,
+                    size,
+                    ts,
+                    ts,
+                ),
+            ],
+        )
+
+        if mode == "crossed":
+            ts = base + 2_100_000_000
+            engine.add_data(
+                [
+                    QuoteTick(
+                        instrument.id,
+                        Price.from_str("247.00"),
+                        Price.from_str("247.01"),
+                        size,
+                        size,
+                        ts,
+                        ts,
+                    ),
+                ],
+            )
+        engine.run()
+        assert sent == [1_000_000_000, 2_050_000_000]
+        sample = actor.mailbox.latest()
+        assert sample is not None
+        if mode in {"halt", "crossed"}:
+            assert sample.outcome == ("restricted" if mode == "halt" else "changed")
+            assert sample.positions_open == 1
+            assert sample.orders_total == 1
+            assert not observed
+            return
+        (report,) = reports
+        assert report is not None
+        assert report.position is not None
+        assert report.position.protection is None
+        assert report.cancelable[0].reduce_only
+        (exit_order,) = observed
+        assert exit_order.is_reduce_only
+        assert exit_order.is_sell
+        assert exit_order.quantity == Quantity.from_int(10)
+        assert sample.outcome == "submit_requested"
+        assert sample.orders_total == sample.orders_closed == 2
+        assert sample.positions_open == 0
+        assert sample.positions_closed == 1
+        assert sample.position is None
+        closed = owner.cache.order(exit_order.client_order_id)
+        assert closed is not None
+        assert closed.filled_qty == Quantity.from_int(10)
+        assert closed.ts_closed == base + 3_000_000_000
+        assert closed.avg_px == Decimal(bids[1])
+        if mode == "trailing_stop":
+            assert closed.trigger_price == Price.from_str("253.00")
+    finally:
+        engine.dispose()

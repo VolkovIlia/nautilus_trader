@@ -42,6 +42,8 @@ from nautilus_mcp import registry
 from nautilus_mcp.amendments import Amendment
 from nautilus_mcp.entries import BuyLimit
 from nautilus_mcp.entries import BuyStopLimit
+from nautilus_mcp.entries import LimitPrice
+from nautilus_mcp.exits import Protection
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import Signal
 from nautilus_mcp.jobs import research_principal
@@ -69,6 +71,9 @@ Command = Literal[
     "modify",
     "limit",
     "stop_limit",
+    "stop_loss",
+    "take_profit",
+    "trailing_stop",
     "cancel",
     "batch_cancel",
     "cancel_all",
@@ -198,9 +203,16 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
     elif sample.state != "RUNNING" or action == "resume":
         raise ValueError("Invalid paper strategy state")
 
-    if action in {"close", "resume", "modify", "limit", "stop_limit"} and (
-        report.node.requested != "start" or report.node.trading_state != "ACTIVE"
-    ):
+    if action in {
+        "close",
+        "resume",
+        "modify",
+        "limit",
+        "stop_limit",
+        "stop_loss",
+        "take_profit",
+        "trailing_stop",
+    } and (report.node.requested != "start" or report.node.trading_state != "ACTIVE"):
         raise ValueError("Paper trading restricted")
 
     _check_target(sample, action, version)
@@ -211,6 +223,9 @@ def _check_target(sample: Observation, action: Command, version: str | None) -> 
         not version or not CancelOrders(action, tuple(version.split(","))).matches(sample)
     ):
         raise ValueError("Paper orders changed or unavailable")
+
+    if action in {"stop_loss", "take_profit", "trailing_stop"}:
+        _check_protection(sample, _protection(action, version or ""))
 
     if action in {"limit", "stop_limit"}:
         _entry_request(action, version or "").validate_window(sample.entry)
@@ -224,6 +239,25 @@ def _check_target(sample: Observation, action: Command, version: str | None) -> 
 
     if action == "close" and (sample.position is None or sample.position.version != version):
         raise ValueError("Paper position changed")
+
+
+def _protection(action: str, payload: str) -> Protection:
+    request = Protection.model_validate_json(payload)
+    if request.mode != action:
+        raise ValueError("Unexpected paper exit")
+    return request
+
+
+def _check_protection(sample: Observation, request: Protection) -> None:
+    position = sample.position
+
+    if (
+        position is None
+        or position.version != request.position_version
+        or position.protection is None
+    ):
+        raise ValueError("Paper position changed or unavailable")
+    request.trigger(position.protection)
 
 
 def _select_start(db: sqlite3.Connection, owner: str, status: Status, intent: Intent) -> None:
@@ -367,6 +401,8 @@ def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
     name, _, version = payload.partition(":")
     if name == "close":
         mailbox.commands.put((ClosePosition(version), accepted))
+    elif name in {"stop_loss", "take_profit", "trailing_stop"}:
+        mailbox.commands.put((_protection(name, version), accepted))
     elif name in {"limit", "stop_limit"}:
         mailbox.commands.put((_entry_request(name, version), accepted))
     elif name == "modify":
@@ -641,6 +677,67 @@ def register_paper(
     _register_observations(server, path, principal)
     _register_commands(server, command)
     _register_order_commands(server, command)
+    _register_protection(server, command)
+
+
+def _register_protection(
+    server: FastMCP,
+    command: Callable[[str, str, Command, str], Receipt],
+) -> None:
+    def send(deployment: str, key: str, request: Protection) -> Receipt:
+        return command(deployment, key, request.mode, request.model_dump_json())
+
+    @server.tool(name="orders.stop_loss", annotations=WRITE)
+    def stop_loss(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        position_version: Deployment,
+        trigger_price: LimitPrice,
+    ) -> Receipt:
+        """
+        Request a reduce-only paper DAY sell stop below the bid in RUB per share.
+        """
+        return send(
+            deployment_id,
+            idempotency_key,
+            Protection(mode="stop_loss", position_version=position_version, value=trigger_price),
+        )
+
+    @server.tool(name="orders.take_profit", annotations=WRITE)
+    def take_profit(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        position_version: Deployment,
+        trigger_price: LimitPrice,
+    ) -> Receipt:
+        """
+        Request a reduce-only DAY market-if-touched sell above the paper bid.
+        """
+        return send(
+            deployment_id,
+            idempotency_key,
+            Protection(mode="take_profit", position_version=position_version, value=trigger_price),
+        )
+
+    @server.tool(name="orders.trailing_stop", annotations=WRITE)
+    def trailing_stop(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        position_version: Deployment,
+        trailing_offset: LimitPrice,
+    ) -> Receipt:
+        """
+        Request a reduce-only DAY sell stop trailing the bid by a RUB amount.
+        """
+        return send(
+            deployment_id,
+            idempotency_key,
+            Protection(
+                mode="trailing_stop",
+                position_version=position_version,
+                value=trailing_offset,
+            ),
+        )
 
 
 def _register_order_commands(

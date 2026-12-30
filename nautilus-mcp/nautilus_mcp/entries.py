@@ -37,6 +37,7 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
+from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TriggerType
 from nautilus_trader.trading import Strategy
@@ -238,14 +239,15 @@ class DirectedCash(Strategy):
             return window.model_copy(update={"version": self.version})
         return window
 
-    def _available(self) -> EntryWindow | None:
+    def idle_market(self) -> tuple[Equity, QuoteTick] | None:
+        """
+        Return a fresh two-sided quote only while the strategy can submit a new order.
+        """
         now = self.clock.timestamp_ns()
 
         if (
             not self.is_running()
-            or not self.remaining
             or not self.profile.open_ns <= now < self.profile.close_ns
-            or self.cache.positions_open_count()
             or self.cache.orders_total_count() != self.cache.orders_closed_count()
         ):
             return None
@@ -268,6 +270,15 @@ class DirectedCash(Strategy):
             or quote.bid_price.as_decimal() % instrument.price_increment.as_decimal()
         ):
             return None
+        return instrument, quote
+
+    def _available(self) -> EntryWindow | None:
+        if not self.remaining or self.cache.positions_open_count():
+            return None
+        market = self.idle_market()
+        if market is None:
+            return None
+        instrument, quote = market
         budget = self._budget()
         if budget <= 0:
             return None

@@ -585,3 +585,29 @@ The native per-order notional cap also applies to exits. Verify any
 rejection and the remaining position before shutdown. Halting new
 orders or stopping the node does not guarantee cancellation or a flat
 account.
+
+### Directed paper exits
+
+After a fill, read `reports.strategy`. A non-null
+`sample.position.protection` reports the bid, quote time, tick, quantity
+and order cap for a single long position. Choose one exit and pass the
+deployment ID, a fresh idempotency key and `sample.position.version` as
+`position_version`. Use decimal strings in RUB per share.
+
+| Tool                   | Parameter                                                   | Native DAY sell      |
+| ---------------------- | ----------------------------------------------------------- | -------------------- |
+| `orders.stop_loss`     | `trigger_price` below the bid                               | Stop market          |
+| `orders.take_profit`   | `trigger_price` above the bid                               | Market if touched    |
+| `orders.trailing_stop` | Positive `trailing_offset` in whole ticks, expressed in RUB | Trailing stop market |
+
+The native strategy binds the entire remaining quantity and position ID,
+sets `reduce_only` and uses the bid for sell triggers. A trigger initiates
+market execution. The fill can differ from the trigger price. An exit needs
+a fresh quote and no other working orders on the account. The worker rechecks
+these conditions and the position revision before submission. A risk halt
+blocks new exits. Existing orders can still fill.
+
+Check the processed receipt, open order, trigger and resulting position.
+A second independent exit is blocked while an order is working. To replace
+protection, cancel the working order, verify its final state and read the
+position again. The position has no working protection during that gap.
