@@ -4727,6 +4727,7 @@ mod tests {
             let limit = profile.limits.into_values().next().unwrap();
             profile.limits = [(first, limit.clone()), (second, limit)].into();
             let risk = ProductionAdmissionRisk {
+                max_order_value_rub_nanos: None,
                 profile,
                 exposure: Some(CashExposureLimits {
                     max_purchase_rub_nanos: 100,

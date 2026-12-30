@@ -21,6 +21,9 @@ pub struct CashOrderLimits {
     pub lot_size: u32,
     pub max_order_units: i64,
     pub max_position_units: i64,
+    /// Optional per-order limit value for either side, excluding fees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_order_value_rub_nanos: Option<i128>,
     pub max_purchase_rub_nanos: Option<i128>,
     pub max_gross_exposure_rub_nanos: Option<i128>,
     pub max_working_orders: usize,
@@ -298,6 +301,7 @@ impl TBankProductionExecutionFactory {
                 && (init.order_side == OrderSide::Sell || units <= limits.max_position_units),
             "order exceeds configured cash units"
         );
+        policy.risk.check_order_value(&order, Some(item))?;
         let value = order.cash_limit_value(item, units)?;
 
         if init.order_side == OrderSide::Buy {
@@ -402,6 +406,7 @@ impl TBankProductionExecutionFactory {
             lot_size,
             max_order_units: limit.max_order_units,
             max_position_units: limit.max_position_units,
+            max_order_value_rub_nanos: risk.max_order_value_rub_nanos,
             max_purchase_rub_nanos: risk.exposure.map(|limits| limits.max_purchase_rub_nanos),
             max_gross_exposure_rub_nanos: risk
                 .exposure
@@ -523,6 +528,19 @@ mod tests {
         let check = TBankProductionExecutionFactory::check_cash_order;
         assert!(check(&config, buy.init_event(), None).is_err());
         let enabled = policy(config.clone(), value, value);
+        let cap = crate::execution_client::with_cash_order_value_limit;
+        assert!(cap(&config, value).is_err());
+        assert!(cap(enabled.as_ref(), 0).is_err());
+        let exact = cap(enabled.as_ref(), value).unwrap();
+        let lower = cap(exact.as_ref(), value - 1).unwrap();
+        assert!(cap(lower.as_ref(), value).is_err());
+
+        for (event, position) in [(buy.init_event(), None), (sell.init_event(), Some(target))] {
+            let accepted = check(exact.as_ref(), event, position).unwrap();
+            assert_eq!(accepted.limits.max_order_value_rub_nanos, Some(value));
+            assert_eq!(accepted.limit_value_rub_nanos, value);
+            assert!(check(lower.as_ref(), event, position).is_err());
+        }
         let checked = check(enabled.as_ref(), buy.init_event(), None).unwrap();
         assert_eq!(checked.limit_value_rub_nanos, value);
         assert_eq!(
@@ -754,6 +772,16 @@ mod tests {
             .with_equity_order_policy(profile, exposure, 3, 2, true, Some(5), true)
             .unwrap();
         let base = with_order_list_age(policy, 20).unwrap();
+        let capped =
+            crate::execution_client::with_cash_order_value_limit(base.as_ref(), 100).unwrap();
+        let mixed = with_mixed_cash_lists(capped.as_ref()).unwrap();
+        assert_eq!(list_age_config(mixed.as_ref()).1, Some(20));
+        for key in [id, other] {
+            let row = TBankProductionExecutionFactory::cash_order_limits(mixed.as_ref(), key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.max_order_value_rub_nanos, Some(100));
+        }
         let enabled = with_mixed_cash_lists(base.as_ref()).unwrap();
         assert_eq!(list_age_config(enabled.as_ref()).1, Some(20));
         let distinct = with_distinct_cash_lists(base.as_ref()).unwrap();

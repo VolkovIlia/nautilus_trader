@@ -118,6 +118,9 @@ pub struct AccountObservation {
     // RUB nanounits of accrued interest omitted by a clean broker total.
     // None means held bonds could not be reconciled for a purchase limit.
     pub(crate) bond_exposure_adjustment: Option<i128>,
+    /// Signed daily yield from this portfolio response, when quoted in RUB.
+    /// This is informational and does not establish opening equity.
+    pub reported_daily_yield_rub_nanos: Option<i128>,
     pub reported_portfolio_value: Option<ExactMoney>,
     pub(crate) reported_averages: HashMap<InstrumentId, Decimal>,
     pub(crate) bond_marks: HashMap<InstrumentId, BondMarkAmounts>,
@@ -724,6 +727,13 @@ pub(crate) fn decode_inventory(
 ) -> anyhow::Result<AccountObservation> {
     let p: Positions = serde_json::from_value(positions)?;
     let valuation = CashValuation::deserialize(&portfolio).ok();
+    // A missing or malformed optional metric must never become zero P&L.
+    let reported_daily_yield_rub_nanos = portfolio
+        .get("dailyYield")
+        .and_then(|value| WireMoney::deserialize(value).ok())
+        .and_then(|money| money.exact().ok())
+        .filter(|money| money.currency == Currency::RUB())
+        .map(|money| money.amount_nanos);
     let f: Portfolio = serde_json::from_value(portfolio)?;
     anyhow::ensure!(
         p.account_id == account && f.account_id == account,
@@ -1131,6 +1141,7 @@ pub(crate) fn decode_inventory(
         blocked_money,
         currency_rows,
         portfolio_rub,
+        reported_daily_yield_rub_nanos,
         reported_portfolio_value: f.total_amount_portfolio.map(WireMoney::exact).transpose()?,
         futures_margin,
         reported_averages,
@@ -2801,6 +2812,27 @@ mod tests {
             *changed.pointer_mut(pointer).unwrap() = value;
             assert_eq!(exposure(changed), None, "{pointer}");
         }
+    }
+
+    #[rstest::rstest]
+    #[case(json!({"currency":"rub","units":"-7","nano":-20_000_000}), Some(-7_020_000_000))]
+    #[case(json!({"currency":"rub","units":"0","nano":1}), Some(1))]
+    #[case(json!({"currency":"usd","units":"7"}), None)]
+    #[case(json!({"currency":"rub","units":"invalid"}), None)]
+    #[case(Value::Null, None)]
+    fn portfolio_daily_yield_is_optional_signed_rub(
+        #[case] amount: Value,
+        #[case] expected: Option<i128>,
+    ) {
+        let observation = decode(
+            "a",
+            json!({"accountId":"a"}),
+            json!({"accountId":"a","dailyYield":amount}),
+            &[],
+            (window(1, 2), window(2, 3)),
+        )
+        .unwrap();
+        assert_eq!(observation.reported_daily_yield_rub_nanos, expected);
     }
 
     #[rstest::rstest]

@@ -1973,6 +1973,7 @@ pub(crate) mod tests {
                 .collect(),
         };
         let risk = ProductionAdmissionRisk {
+            max_order_value_rub_nanos: None,
             allow_order_lists: false,
             allow_mixed_cash_lists: false,
             allow_immediate_limits: false,

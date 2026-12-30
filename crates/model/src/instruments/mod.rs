@@ -672,6 +672,23 @@ pub trait Instrument: Any + Send {
         let use_quote_inverse = use_quote_for_inverse.unwrap_or(false);
         let currency = notional_currency(self, use_quote_inverse)?;
 
+        // MOEX share prices may carry fractional kopecks. Match the native
+        // cash reservation before comparing the order with available funds.
+        if self.venue().as_str() == "MOEX"
+            && self.asset_class() == AssetClass::Equity
+            && self.instrument_class() == InstrumentClass::Spot
+        {
+            let amount = try_notional_amount(
+                quantity,
+                price,
+                self.multiplier(),
+                self.instrument_class(),
+                self.is_inverse(),
+                use_quote_inverse,
+            )?;
+            return Money::from_decimal_exact(amount, currency).map_err(Into::into);
+        }
+
         try_notional_value(
             quantity,
             price,

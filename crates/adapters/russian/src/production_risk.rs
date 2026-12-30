@@ -1,5 +1,6 @@
 //! Operator-supplied cash admission and derivative preview limits.
 
+mod archive;
 mod derivatives;
 
 use std::{borrow::Cow, collections::HashMap, fmt::Display};
@@ -260,6 +261,7 @@ impl CashExposureLimits {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProductionAdmissionRisk {
+    pub max_order_value_rub_nanos: Option<i128>,
     pub allow_order_lists: bool,
     pub allow_mixed_cash_lists: bool,
     pub allow_immediate_limits: bool,
@@ -333,6 +335,23 @@ impl PurchaseCost {
 }
 
 impl ProductionAdmissionRisk {
+    pub(crate) fn check_order_value(
+        &self,
+        order: &PreparedOrder,
+        bond: Option<&crate::provider::VerifiedInstrument>,
+    ) -> anyhow::Result<()> {
+        let Some(cap) = self.max_order_value_rub_nanos else {
+            return Ok(());
+        };
+        let units = order.native_units(order.lots())?;
+        let value = order.cash_limit_value_with_reference(bond, units)?;
+        anyhow::ensure!(
+            units > 0 && value > 0 && value <= cap,
+            "production cash order limit value exceeds cap"
+        );
+        Ok(())
+    }
+
     pub(crate) fn validate_repricing(
         window: u64,
         max_age_ns: u64,
@@ -689,6 +708,7 @@ pub(crate) mod tests {
             portfolio_rub: None,
             reported_cash_exposure_rub_nanos: None,
             bond_exposure_adjustment: Some(0),
+            reported_daily_yield_rub_nanos: None,
             reported_portfolio_value: Some(ExactMoney {
                 currency: Currency::RUB(),
                 amount_nanos: 901,
@@ -792,6 +812,59 @@ pub(crate) mod tests {
         audit
     }
 
+    #[rstest::rstest]
+    fn daily_reference_tracks_changing_marks_without_authorizing_an_opening() {
+        let mut previous = boundary_audit(1, true);
+        let mut current = boundary_audit(2, true);
+        previous.account.inventory.reported_daily_yield_rub_nanos = Some(-9);
+        let inventory = &mut current.account.inventory;
+        inventory.reported_daily_yield_rub_nanos = Some(2);
+        inventory.reported_cash_exposure_rub_nanos = Some(912);
+        inventory
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos = 912;
+        assert_eq!(
+            current.daily_reference_rub_nanos(&previous, 10).unwrap(),
+            910
+        );
+        assert!(current.stable_equity_rub_nanos(&previous, 10).is_err());
+        let (_, opening) = opening_limits();
+        assert!(
+            current
+                .opening_equity_rub_nanos(&previous, &opening, 10)
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case("midnight")]
+    #[case("overlap")]
+    #[case("operations")]
+    #[case("yield")]
+    #[case("missing")]
+    #[case("overflow")]
+    #[case("exposure")]
+    fn daily_reference_rejects_inconsistent_observations(#[case] fault: &str) {
+        let mut previous = boundary_audit(if fault == "midnight" { -1 } else { 1 }, true);
+        let mut current = boundary_audit(if fault == "overlap" { 1 } else { 2 }, true);
+        previous.account.inventory.reported_daily_yield_rub_nanos = Some(-9);
+        let inventory = &mut current.account.inventory;
+        inventory.reported_daily_yield_rub_nanos = Some(-9);
+
+        match fault {
+            "midnight" | "overlap" => {}
+            "operations" => current.operations += 1,
+            "yield" => inventory.reported_daily_yield_rub_nanos = Some(-8),
+            "missing" => inventory.reported_daily_yield_rub_nanos = None,
+            "overflow" => inventory.reported_daily_yield_rub_nanos = Some(i128::MIN),
+            "exposure" => inventory.reported_cash_exposure_rub_nanos = Some(902),
+            _ => unreachable!(),
+        }
+        assert!(current.daily_reference_rub_nanos(&previous, 10).is_err());
+    }
+
     fn opening_limits() -> (
         ProductionCashDayLimits,
         crate::history_recovery::ProductionCashOpening,
@@ -810,6 +883,79 @@ pub(crate) mod tests {
             holdings: HashMap::from([(InstrumentId::from("TEST.MOEX"), 1)]),
         };
         (limits, opening)
+    }
+
+    #[rstest::rstest]
+    fn cash_archive_restores_the_original_floor_after_marks_move() {
+        let (limits, opening) = opening_limits();
+        let prior = boundary_audit(-1, true);
+        let current = boundary_audit(0, true);
+        let (digest, bytes) = current
+            .cash_risk_archive(&prior, &opening, limits.clone(), 1)
+            .unwrap();
+        let mut later = boundary_audit(42, true);
+        later
+            .account
+            .inventory
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos = 805;
+        later.account.inventory.reported_cash_exposure_rub_nanos = Some(805);
+        let restored = later
+            .restore_cash_risk(&opening, &limits, &bytes, &digest)
+            .unwrap();
+        assert_eq!(restored.opening_equity_rub_nanos, 901);
+        assert!(later.daily_equity(&restored, 3).unwrap().above_floor());
+        assert!(!later.daily_equity(&restored, 4).unwrap().above_floor());
+    }
+
+    #[rstest::rstest]
+    #[case("digest")]
+    #[case("truncated")]
+    #[case("account")]
+    #[case("strategy")]
+    #[case("day")]
+    #[case("allowance")]
+    #[case("units")]
+    #[case("holding")]
+    #[case("cash")]
+    #[case("history")]
+    #[case("overlap")]
+    fn cash_archive_rejects_conflicting_evidence(#[case] fault: &str) {
+        let (mut limits, mut opening) = opening_limits();
+        let prior = boundary_audit(-1, true);
+        let current = boundary_audit(0, true);
+        let (mut digest, mut bytes) = current
+            .cash_risk_archive(&prior, &opening, limits.clone(), 1)
+            .unwrap();
+        let mut later = boundary_audit(42, true);
+
+        match fault {
+            "digest" => digest.clear(),
+            "truncated" => bytes.truncate(10),
+            "account" => limits.broker_account.push('2'),
+            "strategy" => limits.strategy_id = StrategyId::from("OTHER-001"),
+            "day" => opening.day_start_secs += 86400,
+            "allowance" => limits.max_daily_loss_rub_nanos += 1,
+            "units" => limits.limits.values_mut().next().unwrap().max_order_units += 1,
+            "holding" => opening.holdings.clear(),
+            "cash" => opening.cash_rub_nanos += 1,
+            "history" => later
+                .transfers
+                .push(crate::history_recovery::CashTransferPosting {
+                    operation_id: "late".into(),
+                    amount_nanos: 1,
+                    at: 2.into(),
+                }),
+            "overlap" => later = current,
+            _ => unreachable!(),
+        }
+        assert!(
+            later
+                .restore_cash_risk(&opening, &limits, &bytes, &digest)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
@@ -881,6 +1027,63 @@ pub(crate) mod tests {
                 .prepare_cash_risk(&prior, &opening, limits, 1)
                 .is_err()
         );
+    }
+
+    #[cfg(feature = "python")]
+    #[rstest::rstest]
+    fn python_cash_archive_round_trip_requires_independent_digest() {
+        use pyo3::{prelude::*, types::PyDict};
+
+        use crate::python::{PyTBankCashHistoryAudit, PyTBankCashOpening};
+
+        let (limits, opening) = opening_limits();
+        let json = serde_json::to_string(&limits).unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let audit = |offset| {
+                Py::new(
+                    py,
+                    PyTBankCashHistoryAudit::from(boundary_audit(offset, true)),
+                )
+                .unwrap()
+            };
+            let previous = audit(-1);
+            let current = audit(0);
+            let later = audit(12);
+            let start = Py::new(py, PyTBankCashOpening::from(opening)).unwrap();
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("max_span_ns", 1).unwrap();
+            #[cfg(unix)]
+            let directory = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            kwargs.set_item("directory", directory.path()).unwrap();
+            let (digest, bytes) = current
+                .bind(py)
+                .call_method(
+                    "cash_risk_archive",
+                    (&previous, &start, &json),
+                    Some(&kwargs),
+                )
+                .unwrap()
+                .extract::<(String, Vec<u8>)>()
+                .unwrap();
+            #[cfg(unix)]
+            assert_eq!(
+                crate::tbank::read_archive(directory.path(), &digest).unwrap(),
+                bytes
+            );
+            let restore = |key: &str| {
+                later.bind(py).call_method1(
+                    "restore_cash_risk_json",
+                    (&start, &json, pyo3::types::PyBytes::new(py, &bytes), key),
+                )
+            };
+            assert!(restore("wrong").is_err());
+            let encoded = restore(&digest).unwrap().extract::<String>().unwrap();
+            let profile: ProductionCashRisk = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(profile.opening_equity_rub_nanos, 901);
+            assert_eq!(profile.limits, limits.limits);
+        });
     }
 
     #[cfg(feature = "python")]
@@ -1578,6 +1781,7 @@ pub(crate) mod tests {
             peers: Vec::new(),
         };
         let mut risk = ProductionAdmissionRisk {
+            max_order_value_rub_nanos: None,
             profile,
             exposure: None,
             max_working_orders: 1,
@@ -1793,6 +1997,7 @@ pub(crate) mod tests {
             .check(profile.strategy_id, &sell, &snapshot, now, 1, 20)
             .unwrap();
         ProductionAdmissionRisk {
+            max_order_value_rub_nanos: None,
             profile: profile.clone(),
             max_working_orders: 1,
             max_working_orders_per_instrument: 1,

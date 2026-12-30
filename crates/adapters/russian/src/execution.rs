@@ -2973,6 +2973,10 @@ impl SandboxOrderClient {
             "invalid production cash list head"
         );
 
+        for leg in &members {
+            risk.check_order_value(leg, None)?;
+        }
+
         if !order.list_tail.is_empty() {
             anyhow::ensure!(
                 order.list_tail.len() == budget.tail.len()
@@ -3301,9 +3305,12 @@ impl SandboxOrderClient {
                 order.verify_reprice_age(at, window)?;
             }
 
-            if order.production_bond_nominal().is_some() {
-                self.bond_reference(order.instrument(), at, Some(order.prepared_at()))?;
-            }
+            let bond = if order.production_bond_nominal().is_some() {
+                Some(self.bond_reference(order.instrument(), at, Some(order.prepared_at()))?)
+            } else {
+                None
+            };
+            risk.check_order_value(order, bond.as_ref())?;
             let target = self.journal.request_for_client(order.client_order_id());
             let pending = self.journal.pending();
             let peers = pending
@@ -6839,6 +6846,11 @@ pub(crate) mod tests {
             );
         }
         check(&owner, &snapshot).unwrap();
+        owner.risk.as_mut().unwrap().max_order_value_rub_nanos = Some(2_004_999_999_999);
+        assert!(check(&owner, &snapshot).is_err());
+        owner.risk.as_mut().unwrap().max_order_value_rub_nanos = Some(2_005_000_000_000);
+        check(&owner, &snapshot).unwrap();
+        owner.risk.as_mut().unwrap().max_order_value_rub_nanos = None;
         owner.journal.admit_submit(order.clone()).unwrap();
         assert!(check(&owner, &snapshot).is_err());
         let mut raw = json!({
@@ -7272,6 +7284,11 @@ pub(crate) mod tests {
                 owner.check_production_list(strategy, &head, snapshot, at, 1, budget)
             };
         check(&owner, &snapshot, &budget).unwrap();
+        owner.risk.as_mut().unwrap().max_order_value_rub_nanos = Some(2_004_999_999_999);
+        assert!(check(&owner, &snapshot, &budget).is_err());
+        owner.risk.as_mut().unwrap().max_order_value_rub_nanos = Some(2_005_000_000_000);
+        check(&owner, &snapshot, &budget).unwrap();
+        owner.risk.as_mut().unwrap().max_order_value_rub_nanos = None;
         let mut short = snapshot.clone();
         short.reported_portfolio_value = Some(rub(4_997_000_000_000));
         assert!(check(&owner, &short, &budget).is_err());
@@ -9116,6 +9133,7 @@ pub(crate) mod tests {
             10,
             terms.instrument,
             Some(ProductionAdmissionRisk {
+                max_order_value_rub_nanos: None,
                 profile,
                 max_working_orders: 1,
                 max_working_orders_per_instrument: 1,

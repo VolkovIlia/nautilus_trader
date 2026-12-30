@@ -356,6 +356,26 @@ mod tests {
     };
 
     #[rstest]
+    fn moex_equity_notional_preserves_sub_kopeck_order_value(mut equity_aapl: Equity) {
+        let quantity = Quantity::from("10");
+        let price = Price::from("10.000000001");
+        equity_aapl.price_precision = 9;
+        equity_aapl.price_increment = Price::from("0.000000001");
+        equity_aapl.currency = Currency::RUB();
+        let value = |instrument: &dyn Instrument| {
+            instrument
+                .try_calculate_notional_value(quantity, price, None)
+                .unwrap()
+                .as_decimal()
+        };
+        assert_eq!(value(&equity_aapl), dec!(100.00));
+        equity_aapl.id = InstrumentId::from("TEST-TQBR.MOEX");
+        assert_eq!(value(&equity_aapl), dec!(100.000000010));
+        let any = crate::instruments::InstrumentAny::Equity(equity_aapl);
+        assert_eq!(value(&any), dec!(100.000000010));
+    }
+
+    #[rstest]
     fn test_trait_accessors(equity_aapl: Equity) {
         assert_eq!(equity_aapl.id(), InstrumentId::from("AAPL.XNAS"));
         assert_eq!(equity_aapl.raw_symbol(), Symbol::from("AAPL"));

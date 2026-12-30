@@ -5803,6 +5803,30 @@ impl PyTBankCashHistoryAudit {
             .map(|value| value.amount_nanos)
     }
 
+    /// Signed broker daily yield from this portfolio read, when available in RUB.
+    #[getter]
+    fn reported_daily_yield_rub_nanos(&self) -> Option<i128> {
+        self.inner.account.inventory.reported_daily_yield_rub_nanos
+    }
+
+    /// Reconciled securities and delivery valuation, excluding settlement rubles.
+    #[getter]
+    fn reported_cash_exposure_rub_nanos(&self) -> Option<i128> {
+        self.inner
+            .account
+            .inventory
+            .reported_cash_exposure_rub_nanos
+    }
+
+    /// Compare equity less broker daily yield across two same-day cash audits.
+    /// This does not replace the midnight audit or authorize trading.
+    #[pyo3(signature = (previous, *, max_span_ns))]
+    fn daily_reference_rub_nanos(&self, previous: &Self, max_span_ns: u64) -> PyResult<i128> {
+        self.inner
+            .daily_reference_rub_nanos(&previous.inner, max_span_ns)
+            .map_err(to_pyvalue_err)
+    }
+
     /// Return the unchanged broker valuation across two reconciled observations.
     #[pyo3(signature = (previous, *, max_span_ns))]
     fn stable_equity_rub_nanos(&self, previous: &Self, max_span_ns: u64) -> PyResult<i128> {
@@ -5841,6 +5865,60 @@ impl PyTBankCashHistoryAudit {
             .prepare_cash_risk(&previous.inner, &opening.inner, limits, max_span_ns)
             .map_err(to_pyvalue_err)?;
         serde_json::to_string(&risk).map_err(to_pyvalue_err)
+    }
+
+    /// Return a private profile archive and its independently retainable digest.
+    /// On Unix, optionally publish the bytes in an existing private directory.
+    #[pyo3(signature = (previous, opening, limits_json, *, max_span_ns, directory=None))]
+    fn cash_risk_archive<'py>(
+        &self,
+        py: Python<'py>,
+        previous: &Self,
+        opening: &PyTBankCashOpening,
+        limits_json: &str,
+        max_span_ns: u64,
+        directory: Option<PathBuf>,
+    ) -> PyResult<(String, Bound<'py, PyBytes>)> {
+        let limits = serde_json::from_str(limits_json)
+            .map_err(|_| to_pyvalue_err("invalid production cash day limits"))?;
+        let (digest, bytes) = py
+            .detach(|| {
+                self.inner
+                    .cash_risk_archive(&previous.inner, &opening.inner, limits, max_span_ns)
+            })
+            .map_err(to_pyvalue_err)?;
+
+        if let Some(directory) = directory {
+            #[cfg(unix)]
+            py.detach(|| crate::tbank::persist_archive(&directory, &bytes))
+                .map_err(to_pyvalue_err)?;
+            #[cfg(not(unix))]
+            {
+                let _ = directory;
+                return Err(to_pyvalue_err("cash risk disk archive requires Unix"));
+            }
+        }
+        Ok((digest, PyBytes::new(py, &bytes)))
+    }
+
+    /// Check a trusted archive against today's reconstructed opening and operator limits.
+    fn restore_cash_risk_json(
+        &self,
+        py: Python<'_>,
+        opening: &PyTBankCashOpening,
+        limits_json: &str,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        digest: &str,
+    ) -> PyResult<String> {
+        let limits = serde_json::from_str(limits_json)
+            .map_err(|_| to_pyvalue_err("invalid production cash day limits"))?;
+        let profile = py
+            .detach(|| {
+                self.inner
+                    .restore_cash_risk(&opening.inner, &limits, archive, digest)
+            })
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&profile).map_err(to_pyvalue_err)
     }
 
     /// Evaluate the observed Moscow day including outstanding and proposed fees.
@@ -7682,6 +7760,7 @@ struct PyTBankProductionExecutionClientConfig {
     max_working_orders: usize,
     max_working_orders_per_instrument: usize,
     allow_order_lists: bool,
+    max_order_value_rub_nanos: Option<i128>,
     mixed_cash_lists: MixedCashLists,
     allow_immediate_limits: bool,
     allow_delivery_fok: bool,
@@ -7709,6 +7788,7 @@ pub(crate) fn check_cash_order_binding(
         max_working_orders: 1,
         max_working_orders_per_instrument: 1,
         allow_order_lists: false,
+        max_order_value_rub_nanos: None,
         mixed_cash_lists: MixedCashLists::Disabled,
         allow_immediate_limits: true,
         allow_delivery_fok: false,
@@ -7725,6 +7805,28 @@ pub(crate) fn check_cash_order_binding(
             .extract::<String>()
             .unwrap();
         assert_eq!(encoded, serde_json::to_string(expected).unwrap());
+        let lower = config
+            .bind(py)
+            .call_method1(
+                "with_cash_order_value_limit",
+                (expected.limit_value_rub_nanos - 1,),
+            )
+            .unwrap();
+        assert!(lower.call_method1("check_cash_order", (&order,)).is_err());
+        assert!(
+            lower
+                .call_method1(
+                    "with_cash_order_value_limit",
+                    (expected.limit_value_rub_nanos,)
+                )
+                .is_err()
+        );
+        assert!(
+            config
+                .bind(py)
+                .call_method1("check_cash_order", (&order,))
+                .is_ok()
+        );
         let wrong = Py::new(py, PositionId::from("OTHER")).unwrap();
         assert!(
             config
@@ -7750,6 +7852,7 @@ pub(crate) fn check_cancellation_policy(
         max_working_orders: 1,
         max_working_orders_per_instrument: 1,
         allow_order_lists: false,
+        max_order_value_rub_nanos: None,
         mixed_cash_lists: MixedCashLists::Disabled,
         allow_immediate_limits: false,
         allow_delivery_fok: false,
@@ -7917,6 +8020,12 @@ impl PyTBankProductionExecutionClientConfig {
             (_, Some(_)) => {
                 return Err(to_pyvalue_err("missing production cash profile"));
             }
+        };
+        let execution = if let Some(cap) = self.max_order_value_rub_nanos {
+            crate::execution_client::with_cash_order_value_limit(execution.as_ref(), cap)
+                .map_err(to_pyvalue_err)?
+        } else {
+            execution
         };
         let execution = match self.mixed_cash_lists {
             MixedCashLists::Disabled => execution,
@@ -8090,6 +8199,7 @@ impl PyTBankProductionExecutionClientConfig {
                 max_working_orders,
                 max_working_orders_per_instrument,
                 allow_order_lists,
+                max_order_value_rub_nanos: None,
                 mixed_cash_lists: MixedCashLists::Disabled,
                 allow_immediate_limits,
                 allow_delivery_fok,
@@ -8210,6 +8320,20 @@ impl PyTBankProductionExecutionClientConfig {
     #[getter]
     fn equity_order_scope(&self) -> Vec<InstrumentId> {
         self.execution.equity_order_scope()
+    }
+
+    /// Bound submitted limit value per cash buy or sale, including accrued
+    /// interest but excluding fees. Price improvement can increase sale proceeds.
+    fn with_cash_order_value_limit(&self, max_order_value_rub_nanos: i128) -> PyResult<Self> {
+        let base = self.clone().into_native()?;
+        crate::execution_client::with_cash_order_value_limit(
+            base.as_ref(),
+            max_order_value_rub_nanos,
+        )
+        .map_err(to_pyvalue_err)?;
+        let mut config = self.clone();
+        config.max_order_value_rub_nanos = Some(max_order_value_rub_nanos);
+        Ok(config)
     }
 
     /// Return a copy permitting distinct shares and funds in a production DAY list.

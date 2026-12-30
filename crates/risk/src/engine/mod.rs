@@ -2862,6 +2862,46 @@ impl RiskEngine {
         self.validate_modify_order(modify)
     }
 
+    fn modify_quantity_rejection(
+        &self,
+        instrument: &InstrumentAny,
+        order: &OrderAny,
+        command: &ModifyOrder,
+    ) -> Option<String> {
+        let reason = Self::check_quantity(
+            instrument,
+            command.quantity,
+            order.is_quote_quantity(),
+            false,
+        )
+        .or_else(|| {
+            instrument.amendment_lot_rejection(
+                command.quantity.unwrap_or(order.quantity()),
+                order.is_quote_quantity(),
+                order.filled_qty(),
+                order.non_reopened_voided_qty(),
+            )
+        });
+
+        reason.map(|reason| {
+            // Preserve the mixed route's replacement diagnostic when the lot
+            // check rejects a fully consumed quantity before dispatch.
+            if self
+                .mixed_modify_routes
+                .contains_key(&command.instrument_id)
+                && order.filled_qty().is_positive()
+                && command
+                    .quantity
+                    .is_some_and(|total| total <= order.filled_qty())
+            {
+                "Mixed modification failed: mixed replacement must exceed already filled quantity"
+                    .to_string()
+            } else {
+                reason.to_string()
+            }
+        })
+    }
+
     fn validate_modify_order(&self, command: &ModifyOrder) -> bool {
         let order_exists = {
             let cache = self.cache.borrow();
@@ -2931,23 +2971,8 @@ impl RiskEngine {
             }
         }
 
-        let reason = Self::check_quantity(
-            &instrument,
-            command.quantity,
-            order.is_quote_quantity(),
-            false,
-        )
-        .or_else(|| {
-            instrument.amendment_lot_rejection(
-                command.quantity.unwrap_or(order.quantity()),
-                order.is_quote_quantity(),
-                order.filled_qty(),
-                order.non_reopened_voided_qty(),
-            )
-        });
-
-        if let Some(reason) = reason {
-            self.deny_modify_order(Some(&order), command, &reason.to_string());
+        if let Some(reason) = self.modify_quantity_rejection(&instrument, &order, command) {
+            self.deny_modify_order(Some(&order), command, &reason);
             return false;
         }
 

@@ -1150,6 +1150,7 @@ mod tests {
                 profile.limits[&first_terms.instrument].clone(),
             );
             let risk = ProductionAdmissionRisk {
+                max_order_value_rub_nanos: None,
                 profile,
                 allow_order_lists: true,
                 allow_mixed_cash_lists: true,

@@ -1,0 +1,148 @@
+//! Retain the audited Moscow opening and the original operator limits across restarts.
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+use super::{ProductionCashDayLimits, ProductionCashRisk};
+use crate::{
+    history_recovery::ProductionCashOpening, production_cash::ProductionCashHistoryAudit,
+    tbank::evidence_digest,
+};
+
+const MAX_BYTES: usize = 1024 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CashRiskArchive {
+    version: u8,
+    profile: ProductionCashRisk,
+    before: (u64, u64),
+    after: (u64, u64),
+    opening_digest: String,
+}
+
+impl ProductionCashHistoryAudit {
+    // Match the history prefix even when new activity or a revaluation has occurred.
+    fn cash_opening_digest(&self, opening: &ProductionCashOpening) -> anyhow::Result<String> {
+        let start = opening.day_start_secs;
+        let prior = |at: nautilus_core::UnixNanos| at.as_u64() / 1_000_000_000 < start;
+        let opened = self
+            .account
+            .access
+            .opened_at
+            .context("missing account opening")?;
+        anyhow::ensure!(prior(opened), "account opened after cash boundary");
+        let mut executions = Vec::new();
+
+        for row in &self.executions {
+            let first = row.trades.first().context("missing execution trades")?;
+            let before = prior(first.at);
+            anyhow::ensure!(
+                row.trades.iter().all(|trade| prior(trade.at) == before),
+                "execution spans cash boundary"
+            );
+
+            if before {
+                executions.push(row);
+            }
+        }
+        let holdings = opening
+            .holdings
+            .iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let bytes = serde_json::to_vec(&(
+            opened.as_u64(),
+            opening.cash_rub_nanos,
+            holdings,
+            executions,
+            self.transfers
+                .iter()
+                .filter(|row| prior(row.at))
+                .collect::<Vec<_>>(),
+            self.bond_coupons
+                .iter()
+                .filter(|row| prior(row.at))
+                .collect::<Vec<_>>(),
+            self.dividends
+                .iter()
+                .filter(|row| prior(row.at))
+                .collect::<Vec<_>>(),
+        ))?;
+        Ok(evidence_digest(&bytes))
+    }
+
+    /// Prepare a private profile from paired midnight audits and return its digest and archive.
+    /// Keep the digest in a separate trusted store. The archive contains the broker account ID.
+    ///
+    /// # Errors
+    /// Returns an error if the opening, limits or reconciled history are inconsistent.
+    pub fn cash_risk_archive(
+        &self,
+        previous: &Self,
+        opening: &ProductionCashOpening,
+        limits: ProductionCashDayLimits,
+        max_span_ns: u64,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let profile = self.prepare_cash_risk(previous, opening, limits, max_span_ns)?;
+        let bytes = serde_json::to_vec(&CashRiskArchive {
+            version: 1,
+            profile,
+            before: (
+                previous.window.started_at.as_u64(),
+                previous.window.received_at.as_u64(),
+            ),
+            after: (
+                self.window.started_at.as_u64(),
+                self.window.received_at.as_u64(),
+            ),
+            opening_digest: self.cash_opening_digest(opening)?,
+        })?;
+        anyhow::ensure!(bytes.len() <= MAX_BYTES, "cash risk archive too large");
+        Ok((evidence_digest(&bytes), bytes))
+    }
+
+    /// Recover the original daily floor against a fresh same-day audit and opening inventory.
+    /// Requires the independently retained digest and the same operator limits.
+    /// Restoring a profile does not authorize submission.
+    ///
+    /// # Errors
+    /// Returns an error if the archive is corrupt or the history, limits, account or day changed.
+    pub fn restore_cash_risk(
+        &self,
+        opening: &ProductionCashOpening,
+        limits: &ProductionCashDayLimits,
+        archive: &[u8],
+        digest: &str,
+    ) -> anyhow::Result<ProductionCashRisk> {
+        anyhow::ensure!(
+            archive.len() <= MAX_BYTES && evidence_digest(archive) == digest,
+            "cash risk archive digest mismatch"
+        );
+        let saved: CashRiskArchive =
+            serde_json::from_slice(archive).context("invalid cash risk archive")?;
+        let profile = saved.profile;
+        let start = opening
+            .day_start_secs
+            .checked_mul(1_000_000_000)
+            .context("invalid cash opening timestamp")?;
+        anyhow::ensure!(
+            saved.version == 1
+                && saved.before.0 <= saved.before.1
+                && saved.before.1 < start
+                && start <= saved.after.0
+                && saved.after.0 <= saved.after.1
+                && saved.after.1 - saved.before.0 <= 120_000_000_000
+                && saved.after.1 < self.window.started_at.as_u64()
+                && profile.day_start_secs == opening.day_start_secs
+                && profile.day_start_secs == limits.day_start_secs
+                && profile.broker_account == limits.broker_account
+                && profile.strategy_id == limits.strategy_id
+                && profile.max_daily_loss_rub_nanos == limits.max_daily_loss_rub_nanos
+                && profile.limits == limits.limits
+                && saved.opening_digest == self.cash_opening_digest(opening)?,
+            "cash risk archive conflicts with audit or operator limits"
+        );
+        self.daily_equity(&profile, 0)?;
+        Ok(profile)
+    }
+}

@@ -84,6 +84,33 @@ impl ProductionCashHistoryAudit {
         previous: &Self,
         max_span_ns: u64,
     ) -> anyhow::Result<i128> {
+        self.verify_audit_pair(previous, max_span_ns)?;
+        let before = &previous.account.inventory;
+        let after = &self.account.inventory;
+        let value = after
+            .reported_portfolio_value
+            .context("missing portfolio valuation")?;
+        let exposure = after
+            .reported_cash_exposure_rub_nanos
+            .context("missing reconciled cash exposure")?;
+        let (wallet, locked) = after.recovery_cash_components()?;
+        anyhow::ensure!(
+            value.currency == Currency::RUB()
+                && exposure >= 0
+                && locked == 0
+                && wallet.amount_nanos.checked_add(exposure) == Some(value.amount_nanos)
+                && after.recovery_cash_balance(wallet.amount_nanos)? == self.account.balance
+                && before.reported_portfolio_value == Some(value)
+                && before.reported_cash_exposure_rub_nanos == Some(exposure)
+                && before.reported_averages == after.reported_averages
+                && before.bond_marks == after.bond_marks
+                && before.bond_exposure_adjustment == after.bond_exposure_adjustment,
+            "cash audit valuations differ or are incomplete"
+        );
+        Ok(value.amount_nanos)
+    }
+
+    fn verify_audit_pair(&self, previous: &Self, max_span_ns: u64) -> anyhow::Result<()> {
         let before = &previous.account.inventory;
         let after = &self.account.inventory;
         anyhow::ensure!(
@@ -119,27 +146,56 @@ impl ProductionCashHistoryAudit {
                 && previous.account.balance == self.account.balance,
             "cash audit activity changed"
         );
-        let value = after
-            .reported_portfolio_value
-            .context("missing portfolio valuation")?;
-        let exposure = after
-            .reported_cash_exposure_rub_nanos
-            .context("missing reconciled cash exposure")?;
-        let (wallet, locked) = after.recovery_cash_components()?;
+        Ok(())
+    }
+
+    /// Compare broker equity minus daily yield while marks move during a Moscow day.
+    /// This diagnostic cannot replace the midnight audit or authorize an order.
+    ///
+    /// # Errors
+    /// Returns an error if observations disagree, lack RUB marks, cross a day
+    /// boundary or imply different reference values.
+    pub fn daily_reference_rub_nanos(
+        &self,
+        previous: &Self,
+        max_span_ns: u64,
+    ) -> anyhow::Result<i128> {
+        self.verify_audit_pair(previous, max_span_ns)?;
+        let day = |at: UnixNanos| (at.as_u64() / 1_000_000_000 + 10_800) / 86_400;
         anyhow::ensure!(
-            value.currency == Currency::RUB()
-                && exposure >= 0
-                && locked == 0
-                && wallet.amount_nanos.checked_add(exposure) == Some(value.amount_nanos)
-                && after.recovery_cash_balance(wallet.amount_nanos)? == self.account.balance
-                && before.reported_portfolio_value == Some(value)
-                && before.reported_cash_exposure_rub_nanos == Some(exposure)
-                && before.reported_averages == after.reported_averages
-                && before.bond_marks == after.bond_marks
-                && before.bond_exposure_adjustment == after.bond_exposure_adjustment,
-            "cash audit valuations differ or are incomplete"
+            day(previous.window.started_at) == day(self.window.received_at),
+            "daily observations cross Moscow midnight"
         );
-        Ok(value.amount_nanos)
+        let reference = |audit: &Self| -> anyhow::Result<i128> {
+            let inventory = &audit.account.inventory;
+            let value = inventory
+                .reported_portfolio_value
+                .filter(|v| v.currency == Currency::RUB())
+                .context("missing RUB portfolio value")?;
+            let exposure = inventory
+                .reported_cash_exposure_rub_nanos
+                .filter(|v| *v >= 0)
+                .context("missing reconciled cash exposure")?;
+            let (wallet, locked) = inventory.recovery_cash_components()?;
+            anyhow::ensure!(
+                locked == 0
+                    && wallet.amount_nanos.checked_add(exposure) == Some(value.amount_nanos)
+                    && inventory.recovery_cash_balance(wallet.amount_nanos)?
+                        == audit.account.balance,
+                "inconsistent daily cash valuation"
+            );
+            let change = inventory
+                .reported_daily_yield_rub_nanos
+                .context("missing daily RUB yield")?;
+            value
+                .amount_nanos
+                .checked_sub(change)
+                .filter(|v| *v > 0)
+                .context("invalid daily reference")
+        };
+        let current = reference(self)?;
+        anyhow::ensure!(current == reference(previous)?, "daily reference changed");
+        Ok(current)
     }
 
     /// Check the broker valuation immediately around a reconstructed Moscow opening.
@@ -2231,6 +2287,7 @@ mod tests {
                 portfolio_rub: None,
                 reported_cash_exposure_rub_nanos: None,
                 bond_exposure_adjustment: Some(0),
+                reported_daily_yield_rub_nanos: None,
                 reported_portfolio_value: None,
                 reported_averages: std::collections::HashMap::new(),
                 bond_marks: std::collections::HashMap::new(),

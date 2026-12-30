@@ -911,6 +911,54 @@ readers reject duplicate IDs in `limits` and derivative `max_short_units`,
 including equivalent JSON escapes. Pass the original JSON to the reader.
 Converting JSON to a dictionary first can silently discard an earlier cap.
 
+To retain the original daily floor across a process restart, capture the
+profile immediately after the paired midnight audit. Supply the operator's
+day limits without an opening equity value. Use a private directory separate
+from market history. On Unix, the optional `directory` argument publishes
+the archive as `<digest>.tbhist` without replacing an existing file.
+
+```python
+digest, archive = audit.cash_risk_archive(
+    previous,
+    opening,
+    limits_json,
+    max_span_ns=120_000_000_000,
+    directory=private_directory,
+)
+```
+
+Store the returned digest independently in a trusted location. The bytes
+contain the broker account identifier. On other platforms omit `directory`
+and retain the returned bytes in private application storage. After a
+restart, read the expected digest from the trusted store and obtain a fresh
+same-day audit. Use the same limits and account as at the opening.
+
+```python
+archive = (private_directory / f"{digest}.tbhist").read_bytes()
+current, opening = await history_client.audit_production_cash_day(provider, broker_account)
+profile_json = current.restore_cash_risk_json(opening, limits_json, archive, digest)
+```
+
+Rust exposes `ProductionCashHistoryAudit::cash_risk_archive` and
+`restore_cash_risk` for the same portable bytes. Recovery checks the
+account, Moscow day, strategy, limits, original opening cash and holdings,
+and the history of trades, fees, income and transfers before midnight.
+The archive records the daily risk profile. Apply order value limits and
+gross exposure limits separately when reconstructing the execution client.
+A matching digest alone cannot authenticate an untrusted source.
+
+For intraday monitoring, compare two sequential cash history audits with
+`audit.daily_reference_rub_nanos(previous, max_span_ns=120_000_000_000)` in
+Python or `audit.daily_reference_rub_nanos(&previous, 120_000_000_000)` in Rust.
+The method subtracts the broker's signed daily yield from each RUB portfolio
+value and checks that both results match. It requires the same Moscow day,
+unchanged inventory and activity, reconciled valuations and no locked cash.
+Python exposes `reported_daily_yield_rub_nanos` and
+`reported_cash_exposure_rub_nanos` on the audit. Rust exposes both on
+`audit.account.inventory`. An unavailable metric yields `None`.
+Retain the profile from the midnight audit for trading. Neither the intraday
+reference nor a published exchange closing price establishes opening equity.
+
 Use integer RUB nanounits for `opening_equity_rub_nanos` and
 `max_daily_loss_rub_nanos`. The daily loss check subtracts confirmed net external transfers since
 Moscow midnight from reported equity. This keeps deposits and withdrawals
@@ -920,6 +968,15 @@ price. Map each permitted native instrument ID under `limits` to positive
 `max_order_units` and `max_position_units` in security units. Existing holdings
 count toward the position cap. The profile admits only covered sales at the
 equity floor. The production route continues to disable margin consent.
+
+For a per-order cap on both sides, use
+`execution_client::with_cash_order_value_limit(config.as_ref(), cap)` in Rust
+or `execution = execution.with_cash_order_value_limit(cap)` in Python.
+The returned production cash configuration applies the cap to each submitted
+limit value, including each member of a list. A second call may only preserve
+or lower the cap. The value includes accrued bond interest and excludes fees.
+A sale can execute at a better price and produce higher proceeds. Keep the
+separate purchase debit cap for fees and the exposure cap for holdings.
 
 For every purchase and buy replacement, equity after the broker's estimated
 commission must stay strictly above the daily floor. The estimate can differ

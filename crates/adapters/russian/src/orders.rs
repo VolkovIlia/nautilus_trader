@@ -2000,10 +2000,24 @@ impl PreparedOrder {
         verified: &VerifiedInstrument,
         units: i64,
     ) -> anyhow::Result<i128> {
+        self.cash_limit_value_with_reference(Some(verified), units)
+    }
+
+    pub(crate) fn cash_limit_value_with_reference(
+        &self,
+        verified: Option<&VerifiedInstrument>,
+        units: i64,
+    ) -> anyhow::Result<i128> {
         let mut limit = self.cash_price_nanos()?.context("missing cash limit")?;
 
         if self.production_bond_nominal.is_some() {
-            let accrued = ratio(verified.bond_accrued()?, Decimal::ONE, 9)?;
+            let accrued = ratio(
+                verified
+                    .context("missing bond reference for cash value")?
+                    .bond_accrued()?,
+                Decimal::ONE,
+                9,
+            )?;
             limit = limit
                 .checked_add(accrued)
                 .context("bond reservation overflow")?;

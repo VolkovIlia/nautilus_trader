@@ -3853,6 +3853,36 @@ pub fn with_order_list_age(
     }))
 }
 
+/// Bound the submitted limit value of each cash buy or sale, including accrued
+/// interest and excluding fees. This does not cap price improvement on a sale.
+///
+/// # Errors
+/// Returns an error if the cap is invalid, the route lacks a profile or the cap is looser.
+pub fn with_cash_order_value_limit(
+    config: &dyn ClientConfig,
+    max_order_value_rub_nanos: i128,
+) -> anyhow::Result<Box<dyn ClientConfig>> {
+    let (base, age) = list_age_config(config);
+    let mut policy = base
+        .as_any()
+        .downcast_ref::<ProfiledProductionConfig>()
+        .context("order value limit requires a production cash profile")?
+        .clone();
+    anyhow::ensure!(
+        max_order_value_rub_nanos > 0
+            && policy
+                .risk
+                .max_order_value_rub_nanos
+                .is_none_or(|cap| max_order_value_rub_nanos <= cap),
+        "invalid or increased cash order value limit"
+    );
+    policy.risk.max_order_value_rub_nanos = Some(max_order_value_rub_nanos);
+    match age {
+        Some(ns) => with_order_list_age(Box::new(policy), ns),
+        None => Ok(Box::new(policy)),
+    }
+}
+
 /// Enable lists of distinct shares and funds on a production cash list profile.
 /// The returned configuration preserves all limits and the original list deadline.
 ///
@@ -4829,6 +4859,7 @@ impl TBankProductionExecutionConfig {
             max_reprice_book_age_ns: None,
             execution: self,
             risk: crate::production_risk::ProductionAdmissionRisk {
+                max_order_value_rub_nanos: None,
                 allow_order_lists,
                 allow_mixed_cash_lists: false,
                 allow_immediate_limits: false,
