@@ -18482,3 +18482,33 @@ async def test_sandbox_admin_rejects_invalid_funding_and_identity() -> None:
     for amount in (0, -1):
         with pytest.raises(RuntimeError, match="expected positive simulated RUB balance"):
             await client.retire_funded_sandbox_account("account", "demo", amount)
+
+
+@pytest.mark.asyncio
+async def test_legacy_request_comparison_requires_stopped_production_scope(tmp_path: Path) -> None:
+    """
+    Reject invalid scope or timeout before network access.
+    """
+    path = tmp_path / "orders.journal"
+
+    journal = TBankOrderJournal(
+        path,
+        "account",
+        production_instrument=InstrumentId.from_str("SBER-TQBR.MOEX"),
+    )
+
+    client = TBankHistoryClient("production", "test-token")
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(ValueError, match="journal account mismatch"):
+        await client.compare_legacy_request_ids("other", journal)
+    with pytest.raises(ValueError, match="production journal required"):
+        await client.compare_legacy_request_ids("account", TBankOrderJournal(path, "account"))
+    with pytest.raises(RuntimeError, match="production account"):
+        await sandbox.compare_legacy_request_ids("account", journal)
+
+    for window in (0, 240_000_000_001):
+        with pytest.raises(RuntimeError, match="bounded comparison"):
+            await client.compare_legacy_request_ids("account", journal, max_age_ns=window)
+    with pytest.raises(RuntimeError):
+        await client.compare_legacy_request_ids("account", journal)
+    assert not path.exists()

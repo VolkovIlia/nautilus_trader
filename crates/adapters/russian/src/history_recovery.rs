@@ -5229,6 +5229,74 @@ pub(crate) mod tests {
     };
 
     #[rstest::rstest]
+    fn legacy_request_observation_binds_placement_and_executions() {
+        let at = try_datetime_to_unix_nanos("2026-01-03T10:00:00Z".parse().unwrap()).unwrap();
+        let saved = HistoricalSpotOrder {
+            venue_order_id: VenueOrderId::from("opening"),
+            request_id: "old".into(),
+            order_type: OrderType::Market,
+            placed_at: at,
+        };
+        let execution = HistoricalSpotExecution {
+            opening: None,
+            contract: None,
+            bond_cash: None,
+            operation_id: "opening".into(),
+            instrument_id: InstrumentId::from("TEST.MOEX"),
+            side: OrderSide::Buy,
+            commission_nanos: 0,
+            trades: vec![HistoricalSpotTrade {
+                id: TradeId::from("first"),
+                at,
+                units: 10,
+                price_nanos: 10_000_000_000,
+            }],
+        };
+        let money = |units| json!({"currency": "rub", "units": units});
+        let state = json!({
+            "orderId":"opening","orderRequestId":"new","orderType":"ORDER_TYPE_MARKET",
+            "orderDate":"2026-01-03T10:00:00Z","instrumentUid":"uid",
+            "direction":"ORDER_DIRECTION_BUY","executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+            "lotsExecuted":"1","lotsRequested":"1","executedOrderPrice":money(100),
+            "executedCommission":money(0),
+            "stages":[{"tradeId":"first","executionTime":"2026-01-03T10:00:00Z","price":money(10),"quantity":"1"}],
+        });
+        assert_eq!(saved.observed_request(&execution, &state).unwrap(), "new");
+
+        for (field, value) in [
+            ("orderId", json!("other")),
+            ("orderRequestId", json!("")),
+            ("orderType", json!("ORDER_TYPE_LIMIT")),
+            ("direction", json!("ORDER_DIRECTION_SELL")),
+            ("orderDate", json!("2026-01-03T09:00:00Z")),
+            (
+                "executionReportStatus",
+                json!("EXECUTION_REPORT_STATUS_NEW"),
+            ),
+            ("stages", json!([])),
+        ] {
+            let mut changed = state.clone();
+            changed[field] = value;
+            assert!(
+                saved.observed_request(&execution, &changed).is_err(),
+                "{field}"
+            );
+        }
+
+        for (field, value) in [
+            ("tradeId", json!("other")),
+            ("executionTime", json!("2026-01-03T11:00:00Z")),
+        ] {
+            let mut changed = state.clone();
+            changed["stages"][0][field] = value;
+            assert!(
+                saved.observed_request(&execution, &changed).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[rstest::rstest]
     fn opening_order_requires_verified_terminal_quantities_and_explicit_limit_terms() {
         let (instrument, _) = crate::orders::tests::fixture();
         let at = try_datetime_to_unix_nanos("2026-01-03T10:00:00Z".parse().unwrap()).unwrap();

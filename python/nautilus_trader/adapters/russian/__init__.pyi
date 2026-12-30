@@ -1001,6 +1001,9 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[list[model.Position]]: ...
+    def compare_legacy_request_ids(
+        self, account: str, journal: TBankOrderJournal, *, max_age_ns: int = ...
+    ) -> typing.Awaitable[tuple[int, int]]: ...
     def spot_recovery_snapshot(
         self,
         account: str,

@@ -1854,7 +1854,7 @@ enum HistoryScope<'a> {
 async fn recheck_legacy_request(
     saved: &history_recovery::HistoricalSpotOrder,
     first: &Value,
-    mut query: Value,
+    query: Value,
     read: impl AsyncFnOnce(Value) -> anyhow::Result<Value>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -1865,13 +1865,23 @@ async fn recheck_legacy_request(
     );
 
     if first["orderRequestId"] != saved.request_id {
-        query["orderDate"] = json!(saved.placed_at.to_datetime_utc().to_string());
-        let repeated = read(query).await?;
-        anyhow::ensure!(
-            repeated == *first,
-            "legacy broker order changed between execution and placement lookups"
-        );
+        confirm_placement_lookup(saved, first, query, read).await?;
     }
+    Ok(())
+}
+
+async fn confirm_placement_lookup(
+    saved: &history_recovery::HistoricalSpotOrder,
+    first: &Value,
+    mut query: Value,
+    read: impl AsyncFnOnce(Value) -> anyhow::Result<Value>,
+) -> anyhow::Result<()> {
+    query["orderDate"] = json!(saved.placed_at.to_datetime_utc().to_string());
+    let repeated = read(query).await?;
+    anyhow::ensure!(
+        repeated == *first,
+        "legacy broker order changed between execution and placement lookups"
+    );
     Ok(())
 }
 

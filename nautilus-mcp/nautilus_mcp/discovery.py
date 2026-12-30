@@ -131,6 +131,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "orders.list": "Read recorded orders. Never assume they reflect live broker state.",
         "orders.status": "Use the opaque order alias from the same archive.",
         "orders.fills": "Check recorded units and prices by fill time.",
+        "reconciliation.request_ids": "Compare historical request keys on a stopped journal.",
         "reconciliation.spot": "Compare stopped RUB spot history against the broker.",
         "reconciliation.conflict": "Check local execution conflicts before recovery.",
         "reconciliation.orders": "Compare local submissions with archived order states.",

@@ -15,6 +15,62 @@ use super::*;
 use crate::order_journal::{OpeningOrderCoverage, OrderJournal};
 
 impl TBankClient {
+    /// Compare legacy request keys against two authenticated lookups per exchange order.
+    /// Returns (checked, changed) only. This cannot reconcile inventory or authorize trading.
+    ///
+    /// # Errors
+    /// Returns an error if the stopped production journal is invalid, there is missing or unstable
+    /// order evidence, identities repeat or the observation deadline expires.
+    pub async fn compare_legacy_request_ids(
+        &self,
+        account: &str,
+        path: &Path,
+        production_instrument: InstrumentId,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(usize, usize)> {
+        anyhow::ensure!(
+            self.environment() == Environment::Production
+                && (1..=240_000_000_000).contains(&max_age_ns),
+            "production account and bounded comparison window required"
+        );
+        Environment::Production.account_id(account)?;
+        let journal = OrderJournal::read_scoped(path, account, Some(production_instrument))?;
+        let opening = journal
+            .legacy_spot_opening()
+            .context("missing legacy spot opening")?;
+        anyhow::ensure!(
+            opening.account == account,
+            "legacy opening account mismatch"
+        );
+        opening.validate_opening_orders()?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let mut observed = HashSet::new();
+            let mut changed = 0;
+
+            for execution in &opening.executions {
+                let saved = opening
+                    .orders
+                    .get(&execution.operation_id)
+                    .context("missing legacy broker order")?;
+                let query = execution.order_query(account, Environment::Production)?;
+                let first = self.order_state(query.clone()).await?;
+                let request = saved.observed_request(execution, &first)?;
+                confirm_placement_lookup(saved, &first, query, async |body| {
+                    self.order_state(body).await
+                })
+                .await?;
+                anyhow::ensure!(
+                    observed.insert(history_recovery::opening_request_key(&request).into_owned()),
+                    "duplicate observed request identity"
+                );
+                changed += usize::from(request != saved.request_id);
+            }
+            Ok((observed.len(), changed))
+        })
+        .await
+        .context("legacy request comparison timed out")?
+    }
+
     /// Reconstruct native fills and external netting cycles for RUB shares, funds and bonds.
     ///
     /// Include every traded listing, even for closed positions. This reads a quiet

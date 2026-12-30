@@ -3572,6 +3572,33 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Compare request IDs on a stopped production journal. Returns (checked, changed).
+    /// This diagnostic does not reconcile the account or authorize orders.
+    #[pyo3(signature = (account, journal, *, max_age_ns=60_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[int, int]]", imports = ("typing",)))]
+    fn compare_legacy_request_ids<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        journal: &PyTBankOrderJournal,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if journal.account != account {
+            return Err(to_pyvalue_err("journal account mismatch"));
+        }
+        let instrument = journal
+            .production_instrument
+            .ok_or_else(|| to_pyvalue_err("production journal required"))?;
+        let path = journal.path.clone();
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .compare_legacy_request_ids(&account, &path, instrument, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Return a quiet RUB account, mass status and external positions with replay history.
     /// Check `status.reports_complete` before relying on terminal order coverage.
     /// The fourth result identifies orders with missing terms.

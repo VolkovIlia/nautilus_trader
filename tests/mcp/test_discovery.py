@@ -1325,3 +1325,47 @@ async def test_production_spot_comparison_is_scoped_and_redacted(
         call.kwargs["broker_report_tasks"] == ["private-task"] for call in snapshot.await_args_list
     )
     assert not journal.exists()
+
+
+@pytest.mark.asyncio
+async def test_request_comparison_without_current_listing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Expose counts only, even when the current instrument snapshot is unavailable.
+    """
+    from unittest.mock import AsyncMock
+    from unittest.mock import Mock
+
+    from nautilus_mcp import account_risk
+
+    config = _spot_config(tmp_path, tmp_path / "missing.json")
+    factory = Mock(spec=TBankHistoryClient)
+    compare = AsyncMock(side_effect=[(13, 4), (13, 0), (0, 0), (1, 2), RuntimeError("private-id")])
+    factory.return_value.compare_legacy_request_ids = compare
+    monkeypatch.setattr(account_risk, "TBankHistoryClient", factory)
+    production = account_risk.ProductionReads(config, remote=False)
+    server = FastMCP("comparison")
+    account_risk.register_margin(server, production)
+    async with create_connected_server_and_client_session(server) as client:
+        name = "reconciliation.request_ids"
+        for alias in ("basic", "missing"):
+            assert (await client.call_tool(name, {"account": alias})).isError
+        factory.assert_not_called()
+
+        for expected in [4, 0, None, None, None]:
+            result = await client.call_tool(name, {"account": "verified"})
+            for value in ("private-account", "private-id", "test-only", str(tmp_path)):
+                assert value not in result.model_dump_json()
+            assert result.isError is (expected is None)
+            if expected is not None:
+                assert result.structuredContent == {
+                    "account": "verified",
+                    "environment": "production",
+                    "legacy_orders_checked": 13,
+                    "request_conflicts": expected,
+                    "authorizes_trading": False,
+                }
+    assert compare.await_count == 5
+    assert not (tmp_path / "orders.journal").exists()

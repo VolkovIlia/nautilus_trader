@@ -139,6 +139,7 @@ derivatives = [
 ]
 corporate_actions = ["coupon", "dividend", "amortization", "redemption", "tax"]
 reconciliation = [
+  "request_ids",
   "spot",
   "conflict",
   "orders",
@@ -270,6 +271,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
   "GetSandboxPositions",
   "PositionsStream",
 ]
+"reconciliation.request_ids" = ["TBankHistoryClient.compare_legacy_request_ids"]
 "reconciliation.spot" = ["TBankHistoryClient.spot_recovery_snapshot"]
 "reconciliation.conflict" = ["OrderJournal.read_execution_conflict"]
 "reconciliation.orders" = [
@@ -305,7 +307,7 @@ sandbox_admin = ["sandbox.create", "sandbox.fund", "sandbox.close"]
 imports = ["catalog.import"]
 repair = ["market.gap_repair"]
 production_accounts = ["accounts.margin"]
-spot_review = ["reconciliation.spot"]
+spot_review = ["reconciliation.spot", "reconciliation.request_ids"]
 cash_day = ["accounts.cash_day"]
 broker_reports = ["reports.broker"]
 archives = [

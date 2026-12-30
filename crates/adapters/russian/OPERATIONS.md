@@ -391,6 +391,16 @@ must agree in full before the snapshot reports a persistent request conflict.
 A failed lookup or any change between reads stops recovery, including a return
 to the original request ID. Preserve both the journal and the broker reports.
 
+When current listing evidence is unavailable, compare historical keys separately.
+Rust provides `TBankClient::compare_legacy_request_ids` with the account, stopped
+journal path, original production instrument and timeout in nanoseconds.
+Python provides `await client.compare_legacy_request_ids(account, journal)` on
+`TBankHistoryClient`. Both return the numbers of legacy orders checked and
+changed. The read holds the journal lock and compares broker responses using
+execution and placement timestamps. Missing stages, changed trade identities
+or inconsistent answers fail the entire comparison. This diagnostic cannot
+establish price, cash or position agreement. Run full recovery before trading.
+
 For private investigation, downcast the Rust error to
 `history_recovery::LegacyRequestConflict` and inspect `venue_order_ids()` and
 `orders_checked()`. In Python, the corresponding `RuntimeError` exposes

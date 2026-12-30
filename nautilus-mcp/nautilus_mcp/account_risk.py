@@ -186,6 +186,18 @@ class CashDay(BaseModel):
     authorizes_trading: Literal[False] = False
 
 
+class RequestComparison(BaseModel):
+    """
+    Return counts for the stopped opening without publishing broker identifiers.
+    """
+
+    account: Alias
+    environment: Literal["production"] = "production"
+    legacy_orders_checked: int
+    request_conflicts: int
+    authorizes_trading: Literal[False] = False
+
+
 class SpotComparison(BaseModel):
     """
     Report only the outcome of an independent broker comparison.
@@ -392,7 +404,47 @@ async def _compare_spot(production: ProductionReads, account: Alias) -> SpotComp
     )
 
 
+async def _compare_requests(production: ProductionReads, account: Alias) -> RequestComparison:
+    client, broker = production.resolve(account)
+    config = production.sources[account].spot_review
+    if config is None:
+        raise ValueError("Missing spot comparison configuration")
+
+    journal = TBankOrderJournal(
+        config.journal,
+        broker,
+        production_instrument=InstrumentId.from_str(config.production_instrument),
+    )
+
+    checked, changed = await client.compare_legacy_request_ids(broker, journal)
+    if checked <= 0 or not 0 <= changed <= checked:
+        raise ValueError("Invalid comparison counts")
+
+    return RequestComparison(
+        account=account,
+        legacy_orders_checked=checked,
+        request_conflicts=changed,
+    )
+
+
 def _register_spot_review(server: FastMCP, production: ProductionReads) -> None:
+    @server.tool(name="reconciliation.request_ids", annotations=READ)
+    async def compare_requests(account: Alias) -> RequestComparison:
+        """
+        Compare legacy request keys against two broker reads per exchange order.
+
+        Only the stopped journal and historical order states are checked. Zero changes
+        cannot certify current cash, instrument terms, inventory or permission to trade.
+
+        """
+        if account not in production.spot_review_aliases():
+            raise ValueError("Spot comparison access required")
+        try:
+            async with asyncio.timeout(240), production.lock:
+                return await _compare_requests(production, account)
+        except (OSError, ValueError, RuntimeError, TypeError, ArithmeticError):
+            raise ValueError("Request comparison unavailable") from None
+
     @server.tool(name="reconciliation.spot", annotations=READ)
     async def compare(account: Alias) -> SpotComparison:
         """

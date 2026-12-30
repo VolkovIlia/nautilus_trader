@@ -23,6 +23,65 @@ struct ConfirmedOrder {
     limit_nanos: Option<i128>,
 }
 
+impl HistoricalSpotOrder {
+    // Identity-only evidence. No lot, price, settlement or balance is inferred here.
+    pub(crate) fn observed_request(
+        &self,
+        execution: &HistoricalSpotExecution,
+        raw: &Value,
+    ) -> anyhow::Result<String> {
+        let state = OrderState::deserialize(raw)?;
+        let direction = match execution.side {
+            OrderSide::Buy => "ORDER_DIRECTION_BUY",
+            OrderSide::Sell => "ORDER_DIRECTION_SELL",
+        };
+        let kind = match self.order_type {
+            OrderType::Limit => "ORDER_TYPE_LIMIT",
+            OrderType::Market => "ORDER_TYPE_MARKET",
+            _ => anyhow::bail!("unsupported historical order type"),
+        };
+        anyhow::ensure!(
+            state.order_id == execution.operation_id
+                && state.order_id == self.venue_order_id.as_str()
+                && state.order_type == kind
+                && state.direction == direction
+                && try_datetime_to_unix_nanos(state.order_date)? == self.placed_at
+                && matches!(
+                    state.execution_report_status.as_str(),
+                    "EXECUTION_REPORT_STATUS_FILL" | "EXECUTION_REPORT_STATUS_CANCELLED"
+                )
+                && ClientOrderId::new_checked(&state.order_request_id).is_ok(),
+            "unconfirmed historical order identity"
+        );
+        let stages = state
+            .stages
+            .context("production historical order stages missing")?;
+        anyhow::ensure!(
+            !stages.is_empty() && stages.len() == execution.trades.len(),
+            "historical order stages are incomplete"
+        );
+        let mut matched = HashSet::new();
+
+        for stage in stages {
+            let trade = execution
+                .trades
+                .iter()
+                .find(|row| row.id == stage.trade_id)
+                .context("unexpected historical order stage")?;
+            anyhow::ensure!(
+                matched.insert(stage.trade_id)
+                    && crate::orders::operation_trade_time_matches(
+                        trade.at,
+                        try_datetime_to_unix_nanos(stage.execution_time)?,
+                        true,
+                    ),
+                "historical trade identity changed"
+            );
+        }
+        Ok(state.order_request_id)
+    }
+}
+
 impl ReconciledSpotHistory {
     pub(crate) fn verify_legacy_order_identities(&self, current: &Self) -> anyhow::Result<()> {
         let mut changed = Vec::new();
