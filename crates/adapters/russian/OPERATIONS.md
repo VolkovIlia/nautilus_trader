@@ -338,7 +338,12 @@ Use `TBankSandboxExecutionConfig::refresh_fee_correction` in Rust or
 client ID. The method checks the terminal order and posted costs twice.
 It appends the first verified proof to the journal. Repeating the call
 checks fresh evidence against the same proof and preserves its identity.
-After a timeout, inspect the journal before retrying.
+After a timeout, inspect the journal before retrying. Use
+`OrderJournal::read_sandbox_fee_correction` in Rust or
+`journal.read_sandbox_fee_correction(client_id)` on a Python
+`TBankOrderJournal`. This offline read returns the retained draft or
+`None` if no proof was recorded. The caller supplies the local client ID.
+The draft does not confirm current broker state.
 
 Python returns a `TBankSandboxFeeCorrection`. Its `changes` entries
 contain the trade ID, original commission and proposed commission as

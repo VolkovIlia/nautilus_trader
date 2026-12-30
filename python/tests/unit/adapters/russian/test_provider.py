@@ -16936,10 +16936,23 @@ async def test_sandbox_commission_audit_requires_retained_order(tmp_path: Path) 
     config = TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]")
     config.create_journal()
     original = path.read_bytes()
+    client_id = ClientId("TBANK_SANDBOX_EXECUTION")
+    assert TBankOrderJournal(path, "demo").read_sandbox_fee_correction(client_id) is None
+    with pytest.raises(RuntimeError, match="scope/version mismatch"):
+        TBankOrderJournal(path, "other").read_sandbox_fee_correction(client_id)
+
+    production = TBankOrderJournal(
+        path,
+        "demo",
+        production_instrument=InstrumentId.from_str("SBER-TQBR.MOEX"),
+    )
+
+    with pytest.raises(ValueError, match="requires a sandbox journal"):
+        production.read_sandbox_fee_correction(client_id)
     with pytest.raises(RuntimeError, match="no quarantined execution"):
         await config.audit_order_commission()
     with pytest.raises(RuntimeError, match="no quarantined execution"):
-        await config.refresh_fee_correction(ClientId("TBANK_SANDBOX_EXECUTION"))
+        await config.refresh_fee_correction(client_id)
     with pytest.raises(RuntimeError, match="unknown sandbox client order"):
         await config.audit_order_commission(ClientOrderId("UNKNOWN"))
     with pytest.raises(RuntimeError, match="missing sandbox opening history"):

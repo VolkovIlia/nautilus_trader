@@ -1315,6 +1315,14 @@ impl ExecutionEngine {
         &self,
         records: &[ExecutionFeeCorrectionFact],
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        self.checked_fee_correction(records)
+            .map(|(_, projected)| projected)
+    }
+
+    fn checked_fee_correction(
+        &self,
+        records: &[ExecutionFeeCorrectionFact],
+    ) -> anyhow::Result<(&ExecutionClientAdapter, Vec<ExecutionFillFact>)> {
         let first = records
             .first()
             .ok_or_else(|| anyhow::anyhow!("empty retained fee correction"))?;
@@ -1330,17 +1338,23 @@ impl ExecutionEngine {
                     && client.handles_order_venue(record.original.instrument_id.venue)),
             "retained fee correction outside registered client scope"
         );
-        let cache = self.cache.borrow();
+        let cache = self
+            .cache
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("fee correction cache is busy"))?;
         let account = cache
-            .account(&client.account_id)
+            .account_ref(&client.account_id)
             .ok_or_else(|| anyhow::anyhow!("missing retained fee correction account"))?;
-        self.execution_facts
-            .inspect_fee_correction(&account, records)
+        let projected = self
+            .execution_facts
+            .inspect_fee_correction(&account, records)?;
+        Ok((client, projected))
     }
 
-    /// Refresh the authenticated broker correction and require it to match
-    /// the complete retained account/fact batch. This read-only comparison
-    /// does not authorize applying a correction or opening trading.
+    /// Verify local receipts and original executions before refreshing the
+    /// broker proof. A client may retain evidence during the refresh. Recheck
+    /// account state after the await before returning the financial projection.
+    /// No fees are posted and trading remains subject to reconciliation.
     ///
     /// # Errors
     /// Returns an error if it encounters missing or inconsistent broker proof and financial
@@ -1349,13 +1363,7 @@ impl ExecutionEngine {
         &self,
         records: &[ExecutionFeeCorrectionFact],
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
-        let first = records
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("empty retained fee correction"))?;
-        let client = self
-            .clients
-            .get(&first.client_id)
-            .ok_or_else(|| anyhow::anyhow!("unregistered correction execution source"))?;
+        let (client, _) = self.checked_fee_correction(records)?;
         let draft = client
             .refresh_retained_execution_fee_correction()
             .await?

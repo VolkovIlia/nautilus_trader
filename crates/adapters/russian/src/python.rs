@@ -6676,6 +6676,23 @@ impl PyTBankOrderJournal {
         })
     }
 
+    /// Read the historical sandbox proposal with the registered client ID.
+    /// This does not refresh broker evidence or release quarantine.
+    fn read_sandbox_fee_correction(
+        &self,
+        py: Python<'_>,
+        client_id: ClientId,
+    ) -> PyResult<Option<PyTBankSandboxFeeCorrection>> {
+        if self.production_instrument.is_some() {
+            return Err(to_pyvalue_err("fee correction requires a sandbox journal"));
+        }
+        py.detach(|| {
+            OrderJournal::read_sandbox_fee_correction(&self.path, &self.account, client_id)
+                .map(|row| row.map(PyTBankSandboxFeeCorrection::from))
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read confirmed deposits and withdrawals from a production journal.
     /// Returns rows in broker operation ID order. Requires a confirmed opening history.
     fn read_cash_transfers(&self, py: Python<'_>) -> PyResult<Vec<PyTBankCashTransferPosting>> {

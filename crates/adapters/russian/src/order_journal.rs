@@ -31,7 +31,7 @@ use nautilus_model::{
         TraderId, VenueOrderId,
     },
     orders::{Order, OrderAny},
-    reports::{ExecutionFillFact, FillReport, OrderStatusReport},
+    reports::{ExecutionFeeCorrectionDraft, ExecutionFillFact, FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, Price, Quantity},
 };
 use serde::{Deserialize, Serialize};
@@ -2241,6 +2241,24 @@ impl OrderJournal {
             fee_verified_at: correction.as_ref().map(|plan| plan.verified_at()),
             fee_changes: correction.as_ref().map_or(0, |plan| plan.changes().len()),
         }))
+    }
+
+    /// Rebuild the retained sandbox commission proposal without contacting the broker.
+    /// The caller supplies the registered client ID. This read validates historical
+    /// evidence only and cannot establish current broker agreement.
+    ///
+    /// # Errors
+    /// Returns an error if the sandbox journal is unavailable, the evidence is invalid
+    /// or the original trade fees cannot be represented exactly.
+    pub fn read_sandbox_fee_correction(
+        path: &Path,
+        account: &str,
+        client_id: ClientId,
+    ) -> anyhow::Result<Option<ExecutionFeeCorrectionDraft>> {
+        Self::read_scoped(path, account, None)?
+            .verified_fee_correction()?
+            .map(|proof| proof.native_draft(client_id))
+            .transpose()
     }
 
     /// Recover the already verified correction without changing its identity.

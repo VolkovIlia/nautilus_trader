@@ -698,6 +698,9 @@ mod tests {
             .apply_to_research(&mut projection, &book, &scope, "p", 3, 2)
             .unwrap();
         let balance = projection.balance(currency);
+        let client_id = ClientId::from("TBANK");
+        let read = || OrderJournal::read_sandbox_fee_correction(&path, &review.account, client_id);
+        assert!(read().is_err());
         assert!(OrderJournal::read_execution_conflict(&path, &review.account, None).is_err());
         drop(journal);
 
@@ -718,6 +721,10 @@ mod tests {
 
         // A syntactically valid but changed digest cannot survive replay.
         let original = std::fs::read_to_string(&path).unwrap();
+        let expected = plan.native_draft(client_id).unwrap();
+        assert_eq!(read().unwrap().unwrap(), expected);
+        assert_eq!(read().unwrap().unwrap(), expected);
+        assert!(OrderJournal::read_sandbox_fee_correction(&path, "other", client_id).is_err());
         let summary = OrderJournal::read_execution_conflict(&path, &review.account, None)
             .unwrap()
             .unwrap();
@@ -730,6 +737,7 @@ mod tests {
         let corrupted = original.replace(plan.evidence_sha256(), &"0".repeat(64));
         assert_ne!(original, corrupted);
         std::fs::write(&path, corrupted).unwrap();
+        assert!(read().is_err());
         assert!(OrderJournal::read_execution_conflict(&path, &review.account, None).is_err());
         assert!(OrderJournal::reopen(&path, &review.account).is_err());
     }

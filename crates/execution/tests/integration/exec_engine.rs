@@ -97,8 +97,8 @@ use nautilus_model::{
     },
     position::{Position, PositionReplayEvent},
     reports::{
-        ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
-        mass_status::OptionDelivery,
+        ExecutionFeeCorrectionDraft, ExecutionMassStatus, FillReport, OrderStatusReport,
+        PositionStatusReport, mass_status::OptionDelivery,
     },
     stubs::{TestDefault, stub_position_long, stub_position_short},
     types::{
@@ -29236,6 +29236,23 @@ impl ExecutionClient for LifecycleExecutionClient {
         self.record("dispose")
     }
 
+    async fn refresh_retained_execution_fee_correction(
+        &self,
+    ) -> anyhow::Result<Option<ExecutionFeeCorrectionDraft>> {
+        self.record("refresh_fee")?;
+        let mut pending = true;
+        std::future::poll_fn(|cx| {
+            if std::mem::take(&mut pending) {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+        Ok(Some(correction_draft(self.client_id)))
+    }
+
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.record("connect")
             .map_err(|e| e.context("provider context"))?;
@@ -29248,6 +29265,159 @@ impl ExecutionClient for LifecycleExecutionClient {
         self.connected = false;
         Ok(())
     }
+}
+
+fn correction_draft(client_id: ClientId) -> ExecutionFeeCorrectionDraft {
+    use nautilus_model::reports::ExecutionFeeChange;
+
+    ExecutionFeeCorrectionDraft {
+        client_id,
+        account_id: AccountId::from("SYN-001"),
+        instrument_id: InstrumentId::from("TEST.SYN"),
+        client_order_id: ClientOrderId::from("O-FEE"),
+        evidence_sha256: "a".repeat(64),
+        verified_at: 13_u64.into(),
+        changes: vec![ExecutionFeeChange {
+            trade_id: TradeId::from("T-FEE"),
+            previous: Money::from("1 USD"),
+            corrected: Money::from("3 USD"),
+        }],
+    }
+}
+
+#[rstest]
+fn fee_correction_refresh_requires_local_evidence_before_and_after_io(
+    mut execution_engine: ExecutionEngine,
+    #[values(false, true)] broker_disagrees: bool,
+) {
+    use nautilus_common::messages::execution::ExecutionFactBatch;
+    use nautilus_model::{
+        events::account::stubs::cash_account_state,
+        reports::{
+            ExecutionFeeCorrectionFact, ExecutionFillFact, FillCommission,
+            deferred_execution_fee_key,
+        },
+    };
+
+    let client_id = ClientId::from("SYN");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    execution_engine
+        .register_client(Box::new(LifecycleExecutionClient {
+            requires_authoritative_fills: false,
+            client_id,
+            error_message: None,
+            calls: Rc::clone(&calls),
+            connected: false,
+        }))
+        .unwrap();
+    let mut draft = correction_draft(client_id);
+
+    if broker_disagrees {
+        draft.evidence_sha256 = "b".repeat(64);
+    }
+    let change = &draft.changes[0];
+    let fact = ExecutionFillFact {
+        account_id: draft.account_id,
+        instrument_id: draft.instrument_id,
+        venue_order_id: VenueOrderId::from("V-FEE"),
+        trade_id: change.trade_id,
+        order_side: OrderSide::Buy,
+        last_qty: Quantity::from(10),
+        last_px: Price::from("100"),
+        commission: FillCommission::Final(change.previous),
+        liquidity_side: LiquiditySide::Taker,
+        client_order_id: Some(draft.client_order_id),
+        venue_position_id: None,
+        ts_event: 10_u64.into(),
+        ts_init: 11_u64.into(),
+    };
+    let mut initial = cash_account_state();
+    initial.account_id = draft.account_id;
+    let mut account = AccountAny::try_from_state(initial).unwrap();
+    account.set_calculate_account_state(true);
+    let key = deferred_execution_fee_key(fact.instrument_id, fact.trade_id);
+    account
+        .settle_deferred_commission(&key, change.previous, 12_u64.into())
+        .unwrap()
+        .unwrap();
+    let receipt = account
+        .prepare_execution_fee_correction_event(&draft, 14_u64.into())
+        .unwrap();
+    let records = ExecutionFeeCorrectionFact::prepare_batch(
+        &draft,
+        std::slice::from_ref(&fact),
+        receipt.event_id,
+        receipt.ts_init,
+    )
+    .unwrap();
+    let mut history = account.events();
+    history.push(receipt);
+    let recovered = AccountAny::from_events(&history).unwrap();
+    let cache = execution_engine.cache().clone();
+    cache.borrow_mut().add_account(recovered.clone()).unwrap();
+
+    // A valid account receipt alone cannot authorize a broker read.
+    assert!(
+        poll_to_completion(execution_engine.verify_refreshed_execution_fee_correction(&records))
+            .is_err()
+    );
+    execution_engine
+        .observe_execution_facts(&ExecutionFactBatch {
+            client_id,
+            facts: vec![fact.clone()],
+        })
+        .unwrap();
+    let refresh = |rows: &[ExecutionFeeCorrectionFact]| {
+        poll_to_completion(execution_engine.verify_refreshed_execution_fee_correction(rows))
+    };
+    let mut foreign = records.clone();
+    foreign[0].original.account_id = AccountId::from("SYN-002");
+    assert!(refresh(&foreign).is_err());
+    let mut forged = records.clone();
+    forged[0].corrected_fee = Money::from("9 USD");
+    assert!(refresh(&forged).is_err());
+    {
+        let _busy = cache.borrow_mut();
+        assert!(refresh(&records).is_err());
+    }
+    assert!(calls.borrow().is_empty());
+
+    // A concurrent account recovery can remove the receipt during broker I/O.
+    {
+        let mut pending =
+            pin!(execution_engine.verify_refreshed_execution_fee_correction(&records));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(*calls.borrow(), [(client_id, "refresh_fee")]);
+        cache.borrow_mut().update_account(&account).unwrap();
+        assert!(poll_to_completion(pending).is_err());
+    }
+    assert!(refresh(&records).is_err());
+    assert_eq!(calls.borrow().len(), 1);
+    cache.borrow_mut().update_account(&recovered).unwrap();
+    let projected = refresh(&records);
+    assert_eq!(calls.borrow().len(), 2);
+
+    if broker_disagrees {
+        assert!(
+            projected
+                .unwrap_err()
+                .to_string()
+                .contains("differ from refreshed broker draft")
+        );
+    } else {
+        assert_eq!(
+            projected.unwrap()[0].commission,
+            FillCommission::Final(change.corrected)
+        );
+    }
+    assert_eq!(
+        cache
+            .borrow()
+            .execution_fact(fact.account_id, fact.instrument_id, fact.trade_id)
+            .unwrap(),
+        Some(fact)
+    );
 }
 
 #[rstest]
