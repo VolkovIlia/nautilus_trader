@@ -13,25 +13,28 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Bond execution preflight and atomic simulated L3 liquidity consumption.
+//! Bond execution preflight and atomic simulated L1 and L3 liquidity consumption.
 //! The caller must exclusively own the simulation book and financial ledger.
 //! No live venue book mutation or native order events are authorized.
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{OrderBookDelta, order::BookOrder},
-    enums::{BookAction, BookType, OrderSide, RecordFlag},
+    data::{OrderBookDelta, QuoteTick, order::BookOrder},
+    enums::{AccountType, BookAction, BookType, MarketStatus, OrderSide, RecordFlag},
     financial::{
-        CashOrderIntent, ExactMoney, FinancialAction, FinancialEvent, FinancialProjection,
-        FinancialReceipt, FuturesOrderIntent, FuturesOrderReservations, PublishedBondQuote,
-        QuantityUnit, ReservedBondOrder, TermsBook,
+        CashAuthority, CashOrderIntent, ExactMoney, FinancialAction, FinancialEvent,
+        FinancialProjection, FinancialReceipt, FinancialScope, FuturesOrderIntent,
+        FuturesOrderReservations, PublishedBondQuote, QuantityUnit, ReservedBondOrder, TermsBook,
     },
     identifiers::InstrumentId,
+    instruments::InstrumentAny,
     orderbook::OrderBook,
     types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
+
+use super::OrderMatchingEngine;
 
 /// A snapshot observation, not an accepted or executed order.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +68,10 @@ pub fn preview_limit_execution(
     now: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<Option<BondFillPreview>> {
+    anyhow::ensure!(
+        matches!(depth.book_type, BookType::L2_MBP | BookType::L3_MBO),
+        "published bond depth required"
+    );
     preview_limit_quantity(
         depth,
         order,
@@ -99,9 +106,7 @@ fn preview_limit_quantity(
         "bond book identity mismatch"
     );
     anyhow::ensure!(
-        matches!(depth.book_type, BookType::L2_MBP | BookType::L3_MBO)
-            && depth.update_count > 0
-            && !depth.ts_last.is_zero(),
+        depth.update_count > 0 && !depth.ts_last.is_zero(),
         "published bond depth required"
     );
     let age = now
@@ -217,6 +222,33 @@ pub fn execute_reserved_limit(
             && event.available_at == now,
         "bond execution requires an owned L3 simulation book on the current clock"
     );
+    let Some(preview) =
+        preview_reserved_execution(depth, projection, terms, &event, now, max_age_ns)?
+    else {
+        return Ok(None);
+    };
+    let staged =
+        stage_fifo_consumption(depth, preview.side, preview.clean_price, preview.quantity)?;
+    // FinancialProjection::apply is transactional. Once it succeeds the only
+    // remaining operation is an infallible move of the staged book.
+    let revision = projection.revision();
+    let receipt = projection.apply(terms, event)?;
+    anyhow::ensure!(
+        receipt.revision > revision,
+        "duplicate bond execution cannot consume liquidity"
+    );
+    *depth = staged;
+    Ok(Some((preview, receipt)))
+}
+
+fn preview_reserved_execution(
+    depth: &OrderBook,
+    projection: &FinancialProjection,
+    terms: &TermsBook,
+    event: &FinancialEvent,
+    now: UnixNanos,
+    max_age_ns: u64,
+) -> anyhow::Result<Option<BondFillPreview>> {
     let (order_id, quote, commission, partial) = match &event.action {
         FinancialAction::ExecuteReservedBondOrder {
             order_id,
@@ -240,7 +272,16 @@ pub fn execute_reserved_limit(
         partial.is_none_or(|qty| qty < order.delta.abs()),
         "partial quantity must leave a remainder"
     );
-    let Some(preview) = preview_limit_quantity(
+
+    if depth.book_type == BookType::L1_MBP {
+        anyhow::ensure!(
+            commission.amount_nanos >= 0
+                && order.limit.accrued_per_bond == quote.accrued_per_bond
+                && order.limit.accrual_source_sha256 == quote.accrual_source_sha256,
+            "sandbox bond fee or accrual mismatch"
+        );
+    }
+    preview_limit_quantity(
         depth,
         order,
         terms,
@@ -249,23 +290,138 @@ pub fn execute_reserved_limit(
         partial.unwrap_or(order.delta.abs()),
         now,
         max_age_ns,
-    )?
-    else {
-        return Ok(None);
-    };
+    )
+}
 
-    let staged =
-        stage_fifo_consumption(depth, preview.side, preview.clean_price, preview.quantity)?;
-    // FinancialProjection::apply is transactional. Once it succeeds the only
-    // remaining operation is an infallible move of the staged book.
-    let revision = projection.revision();
-    let receipt = projection.apply(terms, event)?;
-    anyhow::ensure!(
-        receipt.revision > revision,
-        "duplicate bond execution cannot consume liquidity"
-    );
-    *depth = staged;
-    Ok(Some((preview, receipt)))
+// Only real quote updates can authorize a sandbox fill. Trade ticks and
+// synthetic bar updates may also change the engine's public L1 book.
+#[derive(Debug, Default)]
+pub(super) struct BondQuoteLiquidity {
+    last: Option<QuoteTick>,
+    update: Option<u64>,
+    bid_used: Decimal,
+    ask_used: Decimal,
+    owner: Option<FinancialScope>,
+}
+
+impl BondQuoteLiquidity {
+    pub(super) fn invalidate(&mut self) {
+        self.update = None;
+    }
+}
+
+impl OrderMatchingEngine {
+    pub(super) fn observe_bond_quote(&mut self, quote: &QuoteTick) {
+        let InstrumentAny::Bond(bond) = &self.instrument else {
+            return;
+        };
+
+        if bond.validate_quote(quote).is_err() {
+            return;
+        }
+        let state = self.bond_liquidity.get_or_insert_default();
+        if let Some(last) = state.last {
+            if quote.ts_event <= last.ts_event {
+                return;
+            }
+            // A refresh at the same price does not prove replenishment.
+            if quote.bid_price != last.bid_price {
+                state.bid_used = Decimal::ZERO;
+            }
+
+            if quote.ask_price != last.ask_price {
+                state.ask_used = Decimal::ZERO;
+            }
+        }
+        state.last = Some(*quote);
+        state.update = Some(self.book.update_count);
+    }
+
+    /// Matches a reserved sandbox order against the latest observed L1 quote.
+    /// The caller owns a single calculated ledger and advances its settlement
+    /// deadlines. This leaves public market data untouched.
+    ///
+    /// # Errors
+    /// Returns an error if scope, clock, quote provenance or reservation is invalid.
+    pub fn execute_sandbox_bond_limit(
+        &mut self,
+        projection: &mut FinancialProjection,
+        terms: &TermsBook,
+        event: FinancialEvent,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<(BondFillPreview, FinancialReceipt)>> {
+        let InstrumentAny::Bond(bond) = &self.instrument else {
+            anyhow::bail!("expected bond engine");
+        };
+        let clock = self.clock.borrow().timestamp_ns();
+        let now = event.effective_at;
+        let state = self
+            .bond_liquidity
+            .as_mut()
+            .context("missing sandbox bond quote")?;
+        let tick = state.last.context("missing sandbox bond tick")?;
+        anyhow::ensure!(
+            event.scope.environment == "sandbox"
+                && projection.scope() == &event.scope
+                && state
+                    .owner
+                    .as_ref()
+                    .is_none_or(|scope| scope == &event.scope)
+                && projection.cash_authority() == CashAuthority::Calculated
+                && self.account_type == AccountType::Cash
+                && self.market_status == MarketStatus::Open
+                && self.book_type == BookType::L1_MBP
+                && state.update == Some(self.book.update_count)
+                && tick.ts_init <= now
+                && now == event.available_at
+                && now <= clock
+                && (1..=120_000_000_000).contains(&max_age_ns)
+                && clock.as_u64().saturating_sub(tick.ts_event.as_u64()) <= max_age_ns,
+            "invalid sandbox bond scope, clock or quote"
+        );
+        let order_id = match &event.action {
+            FinancialAction::ExecuteReservedBondOrder { order_id, .. }
+            | FinancialAction::PartiallyExecuteReservedBondOrder { order_id, .. } => order_id,
+            _ => anyhow::bail!("expected reserved bond execution event"),
+        };
+        let order = projection
+            .reserved_bond_order(order_id)
+            .context("unknown sandbox bond order")?;
+        anyhow::ensure!(
+            &order.bond == bond
+                && projection.is_single_currency_bond_book(order.reserved_cash.currency)
+                && order.expires_at.is_none_or(|at| clock < at),
+            "sandbox bond reservation mismatch"
+        );
+        let Some(preview) =
+            preview_reserved_execution(&self.book, projection, terms, &event, now, max_age_ns)?
+        else {
+            return Ok(None);
+        };
+        let (used, displayed) = if preview.side == OrderSide::Buy {
+            (&mut state.ask_used, tick.ask_size)
+        } else {
+            (&mut state.bid_used, tick.bid_size)
+        };
+        let total = used
+            .checked_add(preview.quantity.as_decimal())
+            .context("sandbox bond quantity overflow")?;
+
+        if total > displayed.as_decimal() {
+            return Ok(None);
+        }
+        let revision = projection.revision();
+        let receipt = projection.apply(terms, event)?;
+        anyhow::ensure!(
+            receipt.revision > revision,
+            "duplicate sandbox bond execution"
+        );
+        *used = total;
+        state
+            .owner
+            .get_or_insert_with(|| projection.scope().clone());
+        Ok(Some((preview, receipt)))
+    }
 }
 
 // Shared by bond and futures execution. This never updates the original book
@@ -1995,8 +2151,7 @@ mod tests {
         assert_eq!(events.borrow().len(), 1);
     }
 
-    #[rstest::rstest]
-    fn everdeep_bond_matching_preview_uses_native_depth_without_consuming_it() {
+    fn reserved_buy(environment: &str) -> (Bond, TermsBook, FinancialProjection) {
         let (bond, terms) = bond_fixture();
         let instrument = bond.id();
         let currency = "RUB".parse().unwrap();
@@ -2016,7 +2171,7 @@ mod tests {
         };
         let scope = FinancialScope {
             dataset: "fixture".into(),
-            environment: "backtest".into(),
+            environment: environment.into(),
             account: "MOEX-001".into(),
         };
         let mut projection = FinancialProjection::new(
@@ -2032,7 +2187,7 @@ mod tests {
             .apply(
                 &terms,
                 FinancialEvent {
-                    scope: scope.clone(),
+                    scope,
                     event_id: "order".into(),
                     source_sha256: "c".repeat(64),
                     effective_at: 2_u64.into(),
@@ -2043,7 +2198,7 @@ mod tests {
                         order_id: "o".into(),
                         position_id: "p".into(),
                         bond: bond.clone(),
-                        limit: limit.clone(),
+                        limit,
                         delta: Decimal::from(2),
                         fee_bound: fee,
                         expires_at: Some(5_u64.into()),
@@ -2051,7 +2206,193 @@ mod tests {
                 },
             )
             .unwrap();
+        (bond, terms, projection)
+    }
+
+    #[rstest::rstest]
+    #[case::unchanged(1)]
+    #[case::increased(2)]
+    fn sandbox_bond_consumes_only_observed_volume_and_settles_on_deadline(#[case] units: u32) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+        use nautilus_model::enums::OmsType;
+
+        use crate::{
+            matching_engine::config::OrderMatchingEngineConfig,
+            models::{
+                fee::{FeeModelAny, MakerTakerFeeModel},
+                fill::FillModelHandle,
+            },
+        };
+
+        let (bond, terms, mut projection) = reserved_buy("sandbox");
+        let now = UnixNanos::from(3_u64);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(now, true);
+        let mut tick = QuoteTick::new(
+            bond.id(),
+            Price::from("97.00"),
+            Price::from("98.00"),
+            Quantity::from(3),
+            Quantity::from(1),
+            now,
+            now,
+        );
+        let mut engine = OrderMatchingEngine::new(
+            InstrumentAny::Bond(bond),
+            1,
+            FillModelHandle::default(),
+            FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+            BookType::L1_MBP,
+            OmsType::Netting,
+            AccountType::Cash,
+            clock.clone(),
+            Rc::new(RefCell::new(Cache::default())),
+            OrderMatchingEngineConfig::default(),
+        );
         let order = projection.reserved_bond_order("o").unwrap();
+        let currency = order.fee_bound.currency;
+        let mut quote = PublishedBondQuote {
+            trade_at: now,
+            available_at: now,
+            clean_percent: Decimal::from(98),
+            ..order.limit.clone()
+        };
+        let fee = ExactMoney {
+            currency,
+            amount_nanos: 0,
+        };
+        let mut execution = FinancialEvent {
+            scope: projection.scope().clone(),
+            event_id: "execute".into(),
+            source_sha256: "d".repeat(64),
+            effective_at: now,
+            available_at: now,
+            sequence: 2,
+            expected_revision: 1,
+            action: FinancialAction::ExecuteReservedBondOrder {
+                order_id: "o".into(),
+                trade_id: "trade".into(),
+                quote: quote.clone(),
+                commission: fee,
+            },
+        };
+        assert!(
+            engine
+                .execute_sandbox_bond_limit(&mut projection, &terms, execution.clone(), 1)
+                .is_err()
+        );
+        engine.process_quote_tick(&tick);
+        let (_, _, mut live) = reserved_buy("production");
+        let mut live_event = execution.clone();
+        live_event.scope = live.scope().clone();
+        assert!(
+            engine
+                .execute_sandbox_bond_limit(&mut live, &terms, live_event, 1)
+                .is_err()
+        );
+        assert_eq!(live.revision(), 1);
+        assert!(
+            engine
+                .execute_sandbox_bond_limit(&mut projection, &terms, execution.clone(), 1)
+                .unwrap()
+                .is_none()
+        );
+        let mut partial = execution.clone();
+        partial.action = FinancialAction::PartiallyExecuteReservedBondOrder {
+            order_id: "o".into(),
+            trade_id: "partial".into(),
+            quote: quote.clone(),
+            commission: fee,
+            quantity: Decimal::ONE,
+        };
+        partial.expected_revision = 0;
+        assert!(
+            engine
+                .execute_sandbox_bond_limit(&mut projection, &terms, partial.clone(), 1)
+                .is_err()
+        );
+        assert_eq!(projection.revision(), 1);
+        partial.expected_revision = 1;
+        let (preview, _) = engine
+            .execute_sandbox_bond_limit(&mut projection, &terms, partial, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.dirty_consideration.amount_nanos, 796_340_000_000);
+        execution.event_id = "remainder".into();
+        execution.sequence = 3;
+        execution.expected_revision = 2;
+        assert!(
+            engine
+                .execute_sandbox_bond_limit(&mut projection, &terms, execution.clone(), 1)
+                .unwrap()
+                .is_none()
+        );
+        engine.process_quote_tick(&tick);
+        assert!(
+            engine
+                .execute_sandbox_bond_limit(&mut projection, &terms, execution.clone(), 1)
+                .is_err()
+        );
+        let later = UnixNanos::from(4_u64);
+        clock.borrow_mut().advance_time(later, true);
+        tick.ts_event = later;
+        tick.ts_init = later;
+        tick.bid_price = Price::from("97.01");
+        tick.ask_size = Quantity::from(units);
+        engine.process_quote_tick(&tick);
+        execution.effective_at = later;
+        execution.available_at = later;
+        quote.trade_at = later;
+        execution.action = FinancialAction::ExecuteReservedBondOrder {
+            order_id: "o".into(),
+            trade_id: "trade".into(),
+            quote,
+            commission: ExactMoney {
+                currency,
+                amount_nanos: 1_000_000_000,
+            },
+        };
+        let result = engine
+            .execute_sandbox_bond_limit(&mut projection, &terms, execution, 1)
+            .unwrap();
+        assert_eq!(result.is_some(), units == 2);
+        assert_eq!(projection.pending_bond_fills().count(), units as usize);
+        assert_eq!(projection.balance(currency), Some(2_000_000_000_000));
+
+        if units == 1 {
+            projection
+                .advance_bond_deadline(&terms, 5_u64.into())
+                .unwrap();
+        }
+        let cost = if units == 1 {
+            796_340_000_000
+        } else {
+            1_593_680_000_000
+        };
+        assert!(projection.reserved_bond_order("o").is_none());
+        assert_eq!(projection.reserved_bond_cash(currency).unwrap(), cost);
+        projection
+            .advance_bond_deadline(&terms, 6_u64.into())
+            .unwrap();
+        assert_eq!(projection.balance(currency), Some(2_000_000_000_000 - cost));
+        assert_eq!(
+            projection.untendered_bond_title("p").unwrap(),
+            Decimal::from(units)
+        );
+        assert_eq!(projection.reserved_bond_cash(currency).unwrap(), 0);
+    }
+
+    #[rstest::rstest]
+    fn everdeep_bond_matching_preview_uses_native_depth_without_consuming_it() {
+        let (bond, terms, mut projection) = reserved_buy("backtest");
+        let scope = projection.scope().clone();
+        let instrument = bond.id();
+        let order = projection.reserved_bond_order("o").unwrap();
+        let fee = order.fee_bound;
+        let currency = fee.currency;
+        let limit = order.limit.clone();
         let mut depth = OrderBook::new(instrument, BookType::L3_MBO);
         depth.add(
             BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(3), 1),

@@ -22,6 +22,7 @@ import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import Annotated
 from typing import Literal
 from typing import Self
 
@@ -56,6 +57,12 @@ class ProductionAccount(BaseModel):
     local: bool = False
     cash_day: bool = False
 
+    cash_day_reports: list[Annotated[Path, Field(strict=False)]] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=24,
+    )
+
     @model_validator(mode="after")
     def check_scope(self) -> Self:
         """
@@ -66,6 +73,16 @@ class ProductionAccount(BaseModel):
 
         if not self.local and not self.readers:
             raise ValueError("Missing permission")
+
+        if self.cash_day_reports is not None:
+            paths = [self.token_file, *self.cash_day_reports]
+
+            if (
+                not self.cash_day
+                or len(set(paths)) != len(paths)
+                or not all(path.is_absolute() for path in paths)
+            ):
+                raise ValueError("Expected distinct absolute paths for cash day reconciliation")
         return self
 
 
@@ -223,6 +240,47 @@ def _cash_day(
     )
 
 
+async def _observe_cash_day(production: ProductionReads, account: Alias) -> CashDay:
+    client, broker = production.resolve(account)
+    provider = await client.moex_account_instruments(
+        broker,
+        max_age_ns=60_000_000_000,
+        history_max_pages=40,
+    )
+    files = production.sources[account].cash_day_reports
+    tasks = [path.read_text(encoding="utf-8") for path in files] if files else None
+    observations = []
+
+    for _ in range(2):
+        if tasks is None:
+            audit, opening = await client.audit_production_cash_day(
+                provider,
+                broker,
+                max_age_ns=60_000_000_000,
+                max_pages=40,
+            )
+        else:
+            (
+                audit,
+                opening,
+                coverage,
+            ) = await client.audit_production_cash_day_with_reports(
+                provider,
+                broker,
+                tasks,
+                max_age_ns=60_000_000_000,
+                max_pages=40,
+            )
+
+            if not coverage.is_complete:
+                raise ValueError("Incomplete report coverage")
+        observations.append((audit, opening.day_start_secs))
+    (previous, start), (current, end) = observations
+    if start != end:
+        raise ValueError("Cash observations cross Moscow midnight")
+    return _cash_day(account, previous, current, end)
+
+
 def register_margin(server: FastMCP, production: ProductionReads) -> None:
     """
     Expose production margin and optional cash history observations.
@@ -242,25 +300,7 @@ def register_margin(server: FastMCP, production: ProductionReads) -> None:
             raise ValueError("Cash day access required")
         try:
             async with asyncio.timeout(180), production.lock:
-                client, broker = production.resolve(account)
-                provider = await client.moex_account_instruments(
-                    broker,
-                    max_age_ns=60_000_000_000,
-                    history_max_pages=40,
-                )
-                previous, _ = await client.audit_production_cash_day(
-                    provider,
-                    broker,
-                    max_age_ns=60_000_000_000,
-                    max_pages=40,
-                )
-                current, opening = await client.audit_production_cash_day(
-                    provider,
-                    broker,
-                    max_age_ns=60_000_000_000,
-                    max_pages=40,
-                )
-                return _cash_day(account, previous, current, opening.day_start_secs)
+                return await _observe_cash_day(production, account)
         except (OSError, ValueError, RuntimeError, TypeError, ArithmeticError):
             raise ValueError("Cash day audit unavailable") from None
 

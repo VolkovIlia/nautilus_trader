@@ -164,6 +164,7 @@ pub struct OrderMatchingEngine {
     prev_bid_price_raw: PriceRaw,
     prev_ask_price_raw: PriceRaw,
     tob_initialized: bool,
+    bond_liquidity: Option<Box<bond::BondQuoteLiquidity>>,
     last_quote_bid: Option<Price>,
     last_quote_ask: Option<Price>,
     trading_status_gap: TradingStatusGap,
@@ -271,6 +272,7 @@ impl OrderMatchingEngine {
             prev_bid_price_raw: 0,
             prev_ask_price_raw: 0,
             tob_initialized: false,
+            bond_liquidity: None,
             last_quote_bid: None,
             last_quote_ask: None,
             trading_status_gap: TradingStatusGap::default(),
@@ -1287,6 +1289,7 @@ impl OrderMatchingEngine {
         self.prev_bid_price_raw = 0;
         self.prev_ask_price_raw = 0;
         self.tob_initialized = false;
+        self.bond_liquidity = None;
         self.last_quote_bid = None;
         self.last_quote_ask = None;
         self.precision_mismatch_streak = 0;
@@ -2169,6 +2172,7 @@ impl OrderMatchingEngine {
         self.prev_bid_price_raw = 0;
         self.prev_ask_price_raw = 0;
         self.tob_initialized = false;
+        self.bond_liquidity = None;
         self.last_quote_bid = None;
         self.last_quote_ask = None;
 

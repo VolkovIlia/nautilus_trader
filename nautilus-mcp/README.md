@@ -762,8 +762,15 @@ order submission through these settings.
   fails the request. The reference cannot establish opening equity or grant
   trading permission. The server omits instrument rows and broker account IDs.
 
+To require broker evidence on both cash observations, add
+`cash_day_reports = ["/private/task.json"]` alongside `cash_day = true`.
+Provide one to 24 distinct absolute paths to existing report task descriptors
+for this account. The server reads them once per call and uses
+`TBankHistoryClient.audit_production_cash_day_with_reports` twice.
+Incomplete coverage fails the request. The response exposes no report details.
+
 Each observation includes the request window in Unix nanoseconds.
-The daily cash observation uses `TBankHistoryClient.audit_production_cash_day`
+Without report descriptors, the daily cash observation uses `TBankHistoryClient.audit_production_cash_day`
 and `TBankCashHistoryAudit.daily_reference_rub_nanos` through the Python API.
 The underlying Python methods for withdrawal and margin are `TBankHistoryClient.account_withdrawal`
 and `TBankHistoryClient.audit_production_margin`. Rust exposes the same

@@ -807,6 +807,70 @@ def _production_config(root: Path) -> Path:
 
 
 @pytest.mark.asyncio
+async def test_production_cash_day_requires_both_report_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject incomplete coverage without a fallback or disclosure of task data.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from unittest.mock import Mock
+
+    from nautilus_mcp import account_risk
+
+    config = _production_config(tmp_path)
+    task = tmp_path / "report.json"
+    task.write_text("private-task", encoding="utf-8")
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "cash_day=true",
+            f"cash_day=true\ncash_day_reports=[{json.dumps(str(task))}]",
+        ),
+        encoding="utf-8",
+    )
+    factory = Mock(spec=TBankHistoryClient)
+    history = factory.return_value
+    history.moex_account_instruments = AsyncMock(return_value=object())
+    history.audit_production_cash_day = AsyncMock()
+
+    audit = SimpleNamespace(
+        window_ns=(10, 15),
+        portfolio_value_rub_nanos=100,
+        reported_cash_exposure_rub_nanos=0,
+        reported_daily_yield_rub_nanos=1,
+        daily_reference_rub_nanos=Mock(return_value=99),
+    )
+
+    complete = (audit, SimpleNamespace(day_start_secs=1), SimpleNamespace(is_complete=True))
+    incomplete = (*complete[:2], SimpleNamespace(is_complete=False))
+
+    history.audit_production_cash_day_with_reports = AsyncMock(
+        side_effect=[complete, complete, complete, incomplete, incomplete],
+    )
+
+    monkeypatch.setattr(account_risk, "TBankHistoryClient", factory)
+    server = FastMCP("cash")
+    account_risk.register_margin(server, account_risk.ProductionReads(config, remote=False))
+    async with create_connected_server_and_client_session(server) as client:
+        for expected_error in (False, True, True):
+            result = await client.call_tool("accounts.cash_day", {"account": "verified"})
+            assert result.isError is expected_error
+            assert "private-task" not in str(result)
+            assert "private-account" not in str(result)
+            if not expected_error:
+                assert result.structuredContent["authorizes_trading"] is False
+        task.unlink()
+        assert (await client.call_tool("accounts.cash_day", {"account": "verified"})).isError
+
+    history.audit_production_cash_day.assert_not_awaited()
+    calls = history.audit_production_cash_day_with_reports.await_args_list
+    assert len(calls) == 5
+    assert all(call.args[2] == ["private-task"] for call in calls)
+
+
+@pytest.mark.asyncio
 async def test_production_risk_scopes(
     discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
     tmp_path: Path,

@@ -513,6 +513,10 @@ impl OrderMatchingEngine {
     pub fn process_quote_tick(&mut self, quote: &QuoteTick) {
         log::debug!("Processing {quote}");
 
+        if let Some(liquidity) = &mut self.bond_liquidity {
+            liquidity.invalidate();
+        }
+
         if self.precedes_book_reopen(quote.ts_event, quote.ts_init) {
             return;
         }
@@ -560,6 +564,8 @@ impl OrderMatchingEngine {
             if !self.update_quote_tick_or_skip(quote, "quote tick") {
                 return;
             }
+
+            self.observe_bond_quote(quote);
 
             if self.config.queue_position {
                 self.decrement_l1_queue_on_quote(
