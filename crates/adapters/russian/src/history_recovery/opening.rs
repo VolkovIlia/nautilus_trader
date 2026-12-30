@@ -24,12 +24,15 @@ struct ConfirmedOrder {
 }
 
 impl HistoricalSpotOrder {
-    // Identity-only evidence. No lot, price, settlement or balance is inferred here.
+    // A stopped legacy journal lacks listing terms. Check the execution evidence
+    // without treating the ratio of units to lots as an authorized trading grid.
     pub(crate) fn observed_request(
         &self,
         execution: &HistoricalSpotExecution,
         raw: &Value,
     ) -> anyhow::Result<String> {
+        crate::accounts::ListingEvidence::deserialize(raw)?
+            .check_legacy_symbol(execution.instrument_id)?;
         let state = OrderState::deserialize(raw)?;
         let direction = match execution.side {
             OrderSide::Buy => "ORDER_DIRECTION_BUY",
@@ -41,7 +44,9 @@ impl HistoricalSpotOrder {
             _ => anyhow::bail!("unsupported historical order type"),
         };
         anyhow::ensure!(
-            state.order_id == execution.operation_id
+            execution.contract.is_none()
+                && !state.instrument_uid.trim().is_empty()
+                && state.order_id == execution.operation_id
                 && state.order_id == self.venue_order_id.as_str()
                 && state.order_type == kind
                 && state.direction == direction
@@ -55,12 +60,17 @@ impl HistoricalSpotOrder {
         );
         let stages = state
             .stages
+            .as_ref()
             .context("production historical order stages missing")?;
         anyhow::ensure!(
             !stages.is_empty() && stages.len() == execution.trades.len(),
             "historical order stages are incomplete"
         );
         let mut matched = HashSet::new();
+        let mut units_per_lot = None;
+        let mut stage_lots = 0_i64;
+        let mut notional = 0_i128;
+        let mut points = None;
 
         for stage in stages {
             let trade = execution
@@ -68,6 +78,35 @@ impl HistoricalSpotOrder {
                 .iter()
                 .find(|row| row.id == stage.trade_id)
                 .context("unexpected historical order stage")?;
+            let quantity = integer(&stage.quantity)?;
+            anyhow::ensure!(
+                quantity > 0 && trade.units > 0 && trade.units % quantity == 0,
+                "invalid historical stage quantity"
+            );
+            let ratio = trade.units / quantity;
+            anyhow::ensure!(
+                *units_per_lot.get_or_insert(ratio) == ratio,
+                "inconsistent historical stage quantities"
+            );
+            stage_lots = stage_lots
+                .checked_add(quantity)
+                .context("stage lot overflow")?;
+            let in_points = stage.price.currency.eq_ignore_ascii_case("pt.");
+            let price = if in_points {
+                stage.price.value.decimal()?.mantissa()
+            } else {
+                stage.price.rub_nanos(false)?
+            };
+
+            // RUB bond stages reconcile to the retained clean cash below.
+            let cash_bond = execution.bond_cash.is_some() && !in_points;
+            anyhow::ensure!(
+                price > 0
+                    && *points.get_or_insert(in_points) == in_points
+                    && (!in_points || execution.bond_cash.is_some())
+                    && (cash_bond || price == trade.price_nanos),
+                "historical stage price changed"
+            );
             anyhow::ensure!(
                 matched.insert(stage.trade_id)
                     && crate::orders::operation_trade_time_matches(
@@ -76,6 +115,21 @@ impl HistoricalSpotOrder {
                         true,
                     ),
                 "historical trade identity changed"
+            );
+            notional = price
+                .checked_mul(i128::from(trade.units))
+                .and_then(|amount| notional.checked_add(amount))
+                .context("historical stage amount overflow")?;
+        }
+        let (lots, _) = state.checked_totals(execution, notional)?;
+        anyhow::ensure!(stage_lots == lots, "historical stage lots disagree");
+
+        if let Some(bond) = execution.bond_cash
+            && points == Some(false)
+        {
+            anyhow::ensure!(
+                notional == bond.clean_nanos,
+                "historical bond stage cash changed"
             );
         }
         Ok(state.order_request_id)

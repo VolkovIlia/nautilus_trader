@@ -777,7 +777,7 @@ impl VerifiedInstrument {
     }
 }
 
-fn ticker_and_board(id: &InstrumentId) -> anyhow::Result<(&str, &str)> {
+pub(crate) fn ticker_and_board(id: &InstrumentId) -> anyhow::Result<(&str, &str)> {
     let (ticker, board) = id
         .symbol
         .as_str()

@@ -1587,6 +1587,35 @@ struct OrderStage {
     execution_time: Timestamp,
 }
 
+impl OrderState {
+    fn checked_totals(
+        &self,
+        execution: &HistoricalSpotExecution,
+        notional: i128,
+    ) -> anyhow::Result<(i64, i64)> {
+        let lots = integer(&self.lots_executed)?;
+        let requested = integer(&self.lots_requested)?;
+        let price = self.executed_order_price.rub_nanos(false)?;
+        let amount_matches = if let Some(bond) = execution.bond_cash {
+            price == bond.clean_nanos || price == bond.dirty()?
+        } else {
+            price == notional
+        };
+        anyhow::ensure!(
+            lots > 0
+                && requested >= lots
+                && (self.execution_report_status != "EXECUTION_REPORT_STATUS_FILL"
+                    || lots == requested)
+                && (self.execution_report_status != "EXECUTION_REPORT_STATUS_PARTIALLYFILL"
+                    || lots < requested)
+                && amount_matches
+                && self.executed_commission.rub_nanos(true)? == execution.commission_nanos,
+            "historical operation disagrees with broker order totals"
+        );
+        Ok((lots, requested))
+    }
+}
+
 pub(crate) fn verify_order(
     execution: &HistoricalSpotExecution,
     verified: &VerifiedInstrument,
@@ -1683,29 +1712,14 @@ fn verify_order_totals(
             .checked_add(amount)
             .context("order notional overflow")?;
     }
-    let lots = integer(&order.lots_executed)?;
-    let requested = integer(&order.lots_requested)?;
-    let order_price = order.executed_order_price.rub_nanos(false)?;
-    let order_amount_matches = if let Some(bond) = execution.bond_cash {
-        order_price == bond.clean_nanos || order_price == bond.dirty()?
-    } else {
-        order_price == notional
-    };
+    let (lots, requested) = order.checked_totals(execution, notional)?;
     anyhow::ensure!(
-        lots > 0
-            && requested >= lots
-            && (!contract_fok || lots == requested)
+        (!contract_fok || lots == requested)
             && (contracts.is_none()
                 || order.execution_report_status != "EXECUTION_REPORT_STATUS_CANCELLED"
                 || lots < requested)
-            && (order.execution_report_status != "EXECUTION_REPORT_STATUS_FILL"
-                || lots == requested)
-            && (order.execution_report_status != "EXECUTION_REPORT_STATUS_PARTIALLYFILL"
-                || lots < requested)
             && lots.checked_mul(i64::from(verified.manifest.mapping.lot_size))
-                == Some(executed_units)
-            && order_amount_matches
-            && order.executed_commission.rub_nanos(true)? == execution.commission_nanos,
+                == Some(executed_units),
         "historical operation disagrees with broker order totals"
     );
 
@@ -5263,9 +5277,27 @@ pub(crate) mod tests {
         });
         assert_eq!(saved.observed_request(&execution, &state).unwrap(), "new");
 
+        let mut named = execution.clone();
+        named.instrument_id = InstrumentId::from("TEST-TQBR.MOEX");
+        let mut listing = state.clone();
+        listing["ticker"] = json!("TEST");
+        listing["classCode"] = json!("TQBR");
+        assert_eq!(saved.observed_request(&named, &listing).unwrap(), "new");
+
+        for field in ["ticker", "classCode"] {
+            let mut changed = listing.clone();
+            changed[field] = json!("OTHER");
+            assert!(saved.observed_request(&named, &changed).is_err());
+        }
+
         for (field, value) in [
             ("orderId", json!("other")),
             ("orderRequestId", json!("")),
+            ("instrumentUid", json!("")),
+            ("lotsRequested", json!("2")),
+            ("lotsExecuted", json!("0")),
+            ("executedOrderPrice", money(101)),
+            ("executedCommission", money(1)),
             ("orderType", json!("ORDER_TYPE_LIMIT")),
             ("direction", json!("ORDER_DIRECTION_SELL")),
             ("orderDate", json!("2026-01-03T09:00:00Z")),
@@ -5285,6 +5317,10 @@ pub(crate) mod tests {
 
         for (field, value) in [
             ("tradeId", json!("other")),
+            ("price", money(11)),
+            ("price", json!({"currency":"pt.", "units":"10"})),
+            ("quantity", json!("0")),
+            ("quantity", json!("2")),
             ("executionTime", json!("2026-01-03T11:00:00Z")),
         ] {
             let mut changed = state.clone();
@@ -5294,6 +5330,41 @@ pub(crate) mod tests {
                 "{field}"
             );
         }
+
+        let mut split = execution.clone();
+        let mut second = split.trades[0].clone();
+        second.id = TradeId::from("second");
+        second.units = 20;
+        split.trades.push(second);
+        let mut response = state.clone();
+        response["lotsRequested"] = json!("4");
+        response["lotsExecuted"] = json!("3");
+        response["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        response["executedOrderPrice"] = money(300);
+        let mut stage = response["stages"][0].clone();
+        stage["tradeId"] = json!("second");
+        stage["quantity"] = json!("2");
+        response["stages"].as_array_mut().unwrap().insert(0, stage);
+        assert!(saved.observed_request(&split, &response).is_ok());
+        response["stages"][0]["quantity"] = json!("1");
+        response["stages"][1]["quantity"] = json!("2");
+        assert!(saved.observed_request(&split, &response).is_err());
+
+        let mut bond = execution;
+        bond.trades[0].price_nanos = 95_000_000_000;
+        bond.bond_cash = Some(BondTradeCash {
+            clean_nanos: 100_000_000_000,
+            accrued_nanos: 1_000_000_000,
+        });
+        let mut quoted = state;
+        quoted["executedOrderPrice"] = money(101);
+        assert!(saved.observed_request(&bond, &quoted).is_ok());
+        quoted["stages"][0]["price"] = money(11);
+        assert!(saved.observed_request(&bond, &quoted).is_err());
+        quoted["stages"][0]["price"] = json!({"currency":"pt.","units":"95"});
+        assert!(saved.observed_request(&bond, &quoted).is_ok());
+        quoted["stages"][0]["price"]["nano"] = json!(1);
+        assert!(saved.observed_request(&bond, &quoted).is_err());
     }
 
     #[rstest::rstest]

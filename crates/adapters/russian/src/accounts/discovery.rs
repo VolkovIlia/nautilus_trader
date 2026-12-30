@@ -67,6 +67,21 @@ pub(crate) struct ListingEvidence {
 }
 
 impl ListingEvidence {
+    pub(crate) fn check_legacy_symbol(&self, id: InstrumentId) -> anyhow::Result<()> {
+        let ticker = self.ticker.as_deref().filter(|v| !v.is_empty());
+        let board = self.class_code.as_deref().filter(|v| !v.is_empty());
+
+        if ticker.is_some() || board.is_some() {
+            let (symbol, class) = crate::provider::ticker_and_board(&id)?;
+            anyhow::ensure!(
+                ticker.is_none_or(|value| value == symbol)
+                    && board.is_none_or(|value| value == class),
+                "historical order listing changed"
+            );
+        }
+        Ok(())
+    }
+
     // Operations, fees and order states can omit different fields. Check all
     // supplied identifiers in addition to the required keys for each message.
     pub(crate) fn check(&self, item: &VerifiedInstrument) -> anyhow::Result<()> {

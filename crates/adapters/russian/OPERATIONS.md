@@ -547,9 +547,14 @@ journal path, original production instrument and timeout in nanoseconds.
 Python provides `await client.compare_legacy_request_ids(account, journal)` on
 `TBankHistoryClient`. Both return the numbers of legacy orders checked and
 changed. The read holds the journal lock and compares broker responses using
-execution and placement timestamps. Missing stages, changed trade identities
-or inconsistent answers fail the entire comparison. This diagnostic cannot
-establish price, cash or position agreement. Run full recovery before trading.
+execution and placement timestamps. Before counting a changed request, the
+client checks supplied tickers and boards, trade IDs, execution times, prices,
+commissions and order totals against the journal. Stage lots must add up and
+represent the same number of units per lot within each order. RUB bond stages
+are checked against aggregate clean cash, while point quotes are checked per
+trade. Any discrepancy fails the comparison. These checks cannot authenticate
+the current listing, lot size, account cash or positions. Run full recovery
+before trading.
 
 For private investigation, downcast the Rust error to
 `history_recovery::LegacyRequestConflict` and inspect `venue_order_ids()` and

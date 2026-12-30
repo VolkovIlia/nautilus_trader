@@ -879,8 +879,10 @@ It cannot clear a journal quarantine or satisfy daily risk checks.
 
 For legacy journals, `reconciliation.request_ids` uses the same alias and
 permissions. It queries each exchange order by execution and placement time,
-even when current bond terms prevent a full comparison. The response contains
-counts only. Keep trading stopped until the full account checks succeed.
+even when current bond terms prevent a full comparison. The tool checks
+execution prices, quantities, total amounts and fees against the journal
+before returning counts. Inconsistent evidence fails the entire request.
+Keep trading stopped until the full account checks succeed.
 
 ## Read-only production report audits
 
