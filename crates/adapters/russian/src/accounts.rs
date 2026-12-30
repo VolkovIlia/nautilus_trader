@@ -1848,6 +1848,33 @@ enum HistoryScope<'a> {
     },
 }
 
+// The first lookup uses the operation timestamp. Before reporting a changed
+// request key, independently query the retained placement timestamp. Both
+// responses must agree, even if the second one restores the original key.
+async fn recheck_legacy_request(
+    saved: &history_recovery::HistoricalSpotOrder,
+    first: &Value,
+    mut query: Value,
+    read: impl AsyncFnOnce(Value) -> anyhow::Result<Value>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        first["orderId"] == saved.venue_order_id.as_str()
+            && query["orderId"] == saved.venue_order_id.as_str()
+            && query["orderIdType"] == "ORDER_ID_TYPE_EXCHANGE",
+        "legacy exchange order identity changed"
+    );
+
+    if first["orderRequestId"] != saved.request_id {
+        query["orderDate"] = json!(saved.placed_at.to_datetime_utc().to_string());
+        let repeated = read(query).await?;
+        anyhow::ensure!(
+            repeated == *first,
+            "legacy broker order changed between execution and placement lookups"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) struct QuietHistory {
     coverage: Option<(BrokerReportCoverage, BondSettlements)>,
     confirmed_at: UnixNanos,
@@ -2134,7 +2161,11 @@ impl TBankClient {
                 opening.validate_opening_orders()?;
 
                 for execution in &opening.executions {
-                    retained.insert(&execution.operation_id, execution);
+                    let order = opening
+                        .orders
+                        .get(&execution.operation_id)
+                        .context("missing retained legacy order")?;
+                    retained.insert(&execution.operation_id, (execution, order));
                 }
             }
 
@@ -2144,14 +2175,14 @@ impl TBankClient {
                     .context("missing account history instrument")?;
                 let query = execution.order_query(account, self.environment())?;
                 let production = self.environment() == Environment::Production;
-                let raw = self.order_state(query).await?;
+                let raw = self.order_state(query.clone()).await?;
                 let order = if let Some(quotes) = quotes {
                     history_recovery::verify_reported_order(execution, item, raw.clone(), quotes)?
                 } else {
                     history_recovery::verify_order(execution, item, raw.clone(), production, false)?
                 };
 
-                if let Some(saved) = retained.remove(&execution.operation_id) {
+                if let Some((saved, original)) = retained.remove(&execution.operation_id) {
                     let confirmed = history_recovery::verify_reported_order(
                         saved,
                         item,
@@ -2162,6 +2193,10 @@ impl TBankClient {
                         confirmed == order,
                         "legacy order stages disagree with reported operation"
                     );
+                    recheck_legacy_request(original, &raw, query, async |body| {
+                        self.order_state(body).await
+                    })
+                    .await?;
                 }
                 execution.confirm_opening_with_quotes(&order, item, &raw, quotes)?;
                 history.orders.insert(execution.operation_id.clone(), order);
@@ -2368,6 +2403,73 @@ mod tests {
             started_at: a.into(),
             received_at: b.into(),
         }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn legacy_request_recheck_uses_retained_placement_and_requires_stable_evidence() {
+        use nautilus_model::{enums::OrderType, identifiers::VenueOrderId};
+
+        let saved = history_recovery::HistoricalSpotOrder {
+            venue_order_id: VenueOrderId::from("external"),
+            request_id: "original".into(),
+            order_type: OrderType::Market,
+            placed_at: 123_456_789_u64.into(),
+        };
+        let query = json!({
+            "accountId":"private", "orderId":"external", "orderIdType":"ORDER_ID_TYPE_EXCHANGE",
+            "priceType":"PRICE_TYPE_CURRENCY", "orderDate":"1970-01-02T00:00:00Z"
+        });
+        let mut first =
+            json!({"orderId":"external","orderRequestId":"original","lotsExecuted":"2"});
+        recheck_legacy_request(&saved, &first, query.clone(), async |_| {
+            panic!("unexpected lookup")
+        })
+        .await
+        .unwrap();
+        first["orderRequestId"] = json!("changed");
+        let mut called = false;
+        recheck_legacy_request(&saved, &first, query.clone(), async |body| {
+            called = true;
+            let mut expected = query.clone();
+            expected["orderDate"] = json!("1970-01-01T00:00:00.123456789Z");
+            assert_eq!(body, expected);
+            Ok(first.clone())
+        })
+        .await
+        .unwrap();
+        assert!(called);
+
+        for (field, value) in [
+            ("orderRequestId", "original"),
+            ("orderRequestId", "third"),
+            ("orderId", "another"),
+            ("lotsExecuted", "3"),
+        ] {
+            let error = recheck_legacy_request(&saved, &first, query.clone(), async |_| {
+                let mut second = first.clone();
+                second[field] = json!(value);
+                Ok(second)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "legacy broker order changed between execution and placement lookups"
+            );
+        }
+        assert!(
+            recheck_legacy_request(&saved, &first, query.clone(), async |_| anyhow::bail!(
+                "unavailable"
+            ))
+            .await
+            .is_err()
+        );
+        assert!(
+            recheck_legacy_request(&saved, &first, Value::Null, async |_| panic!("wrong scope"))
+                .await
+                .is_err()
+        );
     }
 
     #[rstest::rstest]

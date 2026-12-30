@@ -322,6 +322,12 @@ journal and compare the original placement timestamp, exchange order ID and
 request ID against broker evidence before retrying. A later response without
 a placement timestamp does not clear a previously confirmed date.
 
+When a legacy request ID differs, the reported spot snapshot reads the
+exchange order again using the original placement timestamp. Both responses
+must agree in full before the snapshot reports a persistent request conflict.
+A failed lookup or any change between reads stops recovery, including a return
+to the original request ID. Preserve both the journal and the broker reports.
+
 For private investigation, downcast the Rust error to
 `history_recovery::LegacyRequestConflict` and inspect `venue_order_ids()` and
 `orders_checked()`. In Python, the corresponding `RuntimeError` exposes
