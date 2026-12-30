@@ -54,7 +54,7 @@ use nautilus_common::{
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{LiquiditySide, OmsType},
+    enums::{LiquiditySide, OmsType, TimeInForce},
     events::{AccountState, OrderAccepted, OrderSubmitted, OrderUpdated},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
@@ -752,6 +752,10 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().reported_bond_instruments()
     }
 
+    fn reported_bond_stop_tifs(&self) -> &'static [TimeInForce] {
+        self.client.borrow().reported_bond_stop_tifs()
+    }
+
     fn reports_bond_settlement(&self, instrument: InstrumentId) -> bool {
         self.client.borrow().reports_bond_settlement(instrument)
     }
@@ -1130,6 +1134,10 @@ mod tests {
             true
         }
 
+        fn reported_bond_stop_tifs(&self) -> &'static [TimeInForce] {
+            &[TimeInForce::Fok]
+        }
+
         fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
             let ready = !self.fail;
             Some(Box::new(move || ready))
@@ -1360,6 +1368,7 @@ mod tests {
         let client = LiveExecutionClient::new(Box::new(ReportExecutionClient::default()));
         let id = client.client_id();
         let instrument = InstrumentId::from("CNY.REPORT");
+        assert_eq!(client.reported_bond_stop_tifs(), &[TimeInForce::Fok]);
         assert_eq!(client.deferred_cash_fill_instrument(), Some(instrument));
         assert!(client.supports_deferred_cash_fill(instrument));
         assert!(client.supports_deferred_cash_fill(InstrumentId::from("GLD.REPORT")));

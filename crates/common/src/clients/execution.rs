@@ -23,7 +23,7 @@ use indexmap::IndexMap;
 use nautilus_core::{DurationNanos, Params, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{LiquiditySide, OmsType},
+    enums::{LiquiditySide, OmsType, TimeInForce},
     events::{AccountState, OrderAccepted, OrderSubmitted, OrderUpdated},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Venue,
@@ -810,6 +810,12 @@ pub trait ExecutionClient {
     /// Single-instrument clients can continue implementing `reported_bond_instrument`.
     fn reported_bond_instruments(&self) -> Vec<InstrumentId> {
         self.reported_bond_instrument().into_iter().collect()
+    }
+
+    /// Limit instructions supported after local bond stop release.
+    /// This is a static capability. Current admission still requires a release guard.
+    fn reported_bond_stop_tifs(&self) -> &'static [TimeInForce] {
+        &[TimeInForce::Day, TimeInForce::Ioc]
     }
 
     /// Whether this account owns settlement and cancellation for the bond.

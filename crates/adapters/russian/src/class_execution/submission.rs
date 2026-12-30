@@ -6671,6 +6671,7 @@ mod tests {
     #[rstest::rstest]
     #[case::day(TimeInForce::Day)]
     #[case::ioc(TimeInForce::Ioc)]
+    #[case::fok(TimeInForce::Fok)]
     fn reported_bond_risk_accepts_only_the_emulator_released_limit(#[case] tif: TimeInForce) {
         use nautilus_common::{
             messages::execution::TradingCommand,
@@ -6818,16 +6819,33 @@ mod tests {
         .unwrap();
         let entry = resolve_class_target(&mut wire, &cached, cache, client, account, &[]).unwrap();
         assert_eq!(entry.is_some(), released.order_init.reduce_only);
-        let at = clock();
+        let mut issue = config.reconciliation.instruments[0].clone();
+        let at = if released.order_init.time_in_force == TimeInForce::Fok {
+            // Use the fixture's Thursday for FOK even on a weekend test run.
+            issue.observed_at = UnixNanos::from(30_u64);
+            issue.observed_at
+        } else {
+            clock()
+        };
         let mut prepared = PreparedOrder::from_command(
             "account",
             &wire,
-            &config.reconciliation.instruments[0],
+            &issue,
             &config.terms[0],
             at,
             config.max_age_ns,
         )
         .unwrap();
+        let body = prepared.request_body().unwrap();
+        let expected = match released.order_init.time_in_force {
+            TimeInForce::Day => "TIME_IN_FORCE_DAY",
+            TimeInForce::Ioc => "TIME_IN_FORCE_FILL_AND_KILL",
+            TimeInForce::Fok => "TIME_IN_FORCE_FILL_OR_KILL",
+            _ => panic!("unexpected bond instruction"),
+        };
+        assert_eq!(body["timeInForce"], expected);
+        assert_eq!(body["priceType"], "PRICE_TYPE_POINT");
+        assert_eq!(body["confirmMarginTrade"], false);
         let event = prepared.initial_submission_event(&wire, account, Some(cause), at);
         assert_eq!(event.causation_id, Some(cause));
         let path = dir.join("released.jsonl");
@@ -6984,6 +7002,7 @@ mod tests {
     #[rstest::rstest]
     #[case::day(TimeInForce::Day)]
     #[case::ioc(TimeInForce::Ioc)]
+    #[case::fok(TimeInForce::Fok)]
     fn reported_bond_strategy_stop_waits_for_guarded_release(
         #[case] tif: TimeInForce,
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
@@ -7001,11 +7020,13 @@ mod tests {
         use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
         use nautilus_trading::{Strategy, StrategyConfig};
 
-        let (dir, adapter, cache, list, config) = fixture(true, side, Money::from("5000 RUB"));
+        let (dir, mut adapter, cache, list, config) = fixture(true, side, Money::from("5000 RUB"));
         let instrument = list.instrument_id;
         let client = adapter.id;
         let account = adapter.account;
         let gate = Arc::clone(&adapter.admission);
+        let venue_clock = Rc::new(RefCell::new(VirtualClock::new()));
+        adapter.node_clock = venue_clock.clone();
         let adapter = Rc::new(adapter);
         let mut clock = VirtualClock::new();
         clock.advance_time(25.into(), true);
@@ -7104,6 +7125,24 @@ mod tests {
             )
             .is_err()
         );
+
+        if tif != TimeInForce::Day {
+            cache
+                .borrow_mut()
+                .bind_reported_bond_stop_routes(client, account, &[instrument], &[TimeInForce::Day])
+                .unwrap();
+            assert!(cache.borrow().has_guarded_bond_route(client, instrument));
+            assert!(submit(&mut strategy, order.clone(), Some(client)).is_err());
+            cache
+                .borrow_mut()
+                .bind_reported_bond_stop_routes(
+                    client,
+                    account,
+                    &[instrument],
+                    adapter.reported_bond_stop_tifs(),
+                )
+                .unwrap();
+        }
         assert!(!cache.borrow().order_exists(&id));
         submit(&mut strategy, order, Some(client)).unwrap();
         let tick = QuoteTick::new(
@@ -7136,6 +7175,41 @@ mod tests {
             .add_client_account(client, AccountId::from("TBANK_SANDBOX-other"));
         held();
         cache.borrow_mut().add_client_account(client, account);
+        assert!(
+            cache
+                .borrow()
+                .supports_guarded_bond_tif(client, instrument, tif)
+        );
+
+        if tif == TimeInForce::Fok {
+            cache
+                .borrow_mut()
+                .bind_reported_bond_stop_routes(client, account, &[instrument], &[TimeInForce::Day])
+                .unwrap();
+            assert!(
+                !cache
+                    .borrow()
+                    .supports_guarded_bond_tif(client, instrument, tif)
+            );
+            held();
+            cache
+                .borrow_mut()
+                .bind_reported_bond_stop_routes(
+                    client,
+                    account,
+                    &[instrument],
+                    adapter.reported_bond_stop_tifs(),
+                )
+                .unwrap();
+            // The Unix epoch was a Thursday. Hold through Saturday in Moscow.
+            venue_clock
+                .borrow_mut()
+                .advance_time(172_800_000_000_000_u64.into(), true);
+            held();
+            venue_clock
+                .borrow_mut()
+                .advance_time(345_600_000_000_000_u64.into(), true);
+        }
         emulator.borrow_mut().on_quote_tick(tick);
         emulator.borrow_mut().on_quote_tick(tick);
         let messages = execution.get_messages();

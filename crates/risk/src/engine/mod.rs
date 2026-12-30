@@ -894,7 +894,12 @@ impl RiskEngine {
 
         self.cache
             .try_borrow_mut()?
-            .bind_reported_bond_routes(id, account, &instruments)?;
+            .bind_reported_bond_stop_routes(
+                id,
+                account,
+                &instruments,
+                client.reported_bond_stop_tifs(),
+            )?;
         let submit = Rc::clone(&client);
         let list = Rc::clone(&client);
         let route = ReportedBondRoute {

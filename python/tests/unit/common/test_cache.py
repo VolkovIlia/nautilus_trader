@@ -367,7 +367,9 @@ def test_bond_stop_requires_a_registered_route() -> None:
     Distinguish an unknown bond client from a guarded route.
     """
     cache = Cache()
-    assert not cache.has_guarded_bond_route(ClientId("SIM"), InstrumentId.from_str("OFZ.MOEX"))
+    instrument = InstrumentId.from_str("OFZ.MOEX")
+    assert not cache.has_guarded_bond_route(ClientId("SIM"), instrument)
+    assert not cache.supports_guarded_bond_tif(ClientId("SIM"), instrument, TimeInForce.FOK)
 
 
 def test_can_release_order_without_client_check() -> None:

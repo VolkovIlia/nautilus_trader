@@ -3527,13 +3527,15 @@ where
                 {
                     order.expire_time().is_none()
                 }
-                TimeInForce::Day | TimeInForce::Ioc => {
+                tif @ (TimeInForce::Day | TimeInForce::Ioc | TimeInForce::Fok) => {
                     let client =
                         client_id.context("bond stop requires an explicit execution client")?;
                     order.expire_time().is_none()
-                        && core
-                            .cache_ref()
-                            .has_guarded_bond_route(client, order.instrument_id())
+                        && core.cache_ref().supports_guarded_bond_tif(
+                            client,
+                            order.instrument_id(),
+                            tif,
+                        )
                 }
                 _ => false,
             };

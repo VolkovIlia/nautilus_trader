@@ -41,7 +41,7 @@ use nautilus_live::{SocketControl, task::TaskGroup};
 use nautilus_model::{
     accounts::AccountAny,
     data::BarType,
-    enums::{AccountType, ContingencyType, OmsType, OrderSide, OrderStatus},
+    enums::{AccountType, ContingencyType, OmsType, OrderSide, OrderStatus, TimeInForce},
     events::{
         AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderInitialized, OrderSubmitted,
         OrderUpdated,
@@ -2952,6 +2952,12 @@ impl ExecutionClient for TBankReconciliationClient {
             })
             .map(|row| row.manifest.mapping.instrument)
             .collect()
+    }
+
+    fn reported_bond_stop_tifs(&self) -> &'static [TimeInForce] {
+        // Production bond admission excludes immediate instructions even
+        // when they are enabled for equities or currency delivery.
+        &[TimeInForce::Day]
     }
 
     fn reports_bond_settlement(&self, instrument: InstrumentId) -> bool {
@@ -6247,6 +6253,7 @@ mod tests {
         assert_eq!(client.reported_bond_instrument(), Some(first));
         client.production_order_scope = Some(HashSet::from(scope));
         assert_eq!(client.reported_bond_instruments(), vec![first, second]);
+        assert_eq!(client.reported_bond_stop_tifs(), &[TimeInForce::Day]);
         assert_eq!(client.reported_bond_instrument(), None);
         assert!(client.reports_bond_settlement(second));
         assert!(client.reports_bond_settlement(retained));

@@ -81,6 +81,9 @@ class Cache:
     def has_guarded_bond_route(
         self, client_id: model.ClientId, instrument_id: model.InstrumentId
     ) -> bool: ...
+    def supports_guarded_bond_tif(
+        self, client_id: model.ClientId, instrument_id: model.InstrumentId, tif: model.TimeInForce
+    ) -> bool: ...
     def can_release_order(
         self, order: typing.Any, client_id: model.ClientId | None = None
     ) -> bool: ...

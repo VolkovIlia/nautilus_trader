@@ -33,7 +33,7 @@ use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::task::{TaskGroup, TaskSpawner};
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
-    enums::{AccountType, AvgPxReconciliation, OmsType, OrderSide, OrderStatus},
+    enums::{AccountType, AvgPxReconciliation, OmsType, OrderSide, OrderStatus, TimeInForce},
     events::{
         AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated,
     },
@@ -2700,7 +2700,7 @@ impl ExecutionClient for ClassExecutionClient {
             .map(|account| account.cloned())
     }
     fn order_release_check(&self) -> Option<OrderReleaseCheck> {
-        use nautilus_model::enums::TimeInForce;
+        let node_clock = Rc::downgrade(&self.node_clock);
         // A release requires exclusive admission. Check before the emulator
         // consumes the trigger. Submission still reserves the lane and checks
         // a fresh broker cut independently.
@@ -2886,6 +2886,17 @@ impl ExecutionClient for ClassExecutionClient {
             }
 
             bond.as_ref().is_none_or(|reference| {
+                if order.time_in_force() == TimeInForce::Fok
+                    && !node_clock.upgrade().is_some_and(|clock| {
+                        clock.try_borrow().is_ok_and(|clock| {
+                            crate::orders::OrderInstruction::LimitFok
+                                .check_submission_day(clock.timestamp_ns())
+                                .is_ok()
+                        })
+                    })
+                {
+                    return false;
+                }
                 reference.upgrade().is_some_and(|reference| {
                     reference.try_read().is_ok_and(|issue| {
                         let at = clock();
@@ -3360,6 +3371,14 @@ impl ExecutionClient for ClassExecutionClient {
         (self.scope.verified.manifest.family == InstrumentFamily::Bond)
             .then_some(self.scope.instrument())
     }
+    fn reported_bond_stop_tifs(&self) -> &'static [TimeInForce] {
+        if self.client.environment() == Environment::Sandbox && !self.submission_disabled() {
+            &[TimeInForce::Day, TimeInForce::Ioc, TimeInForce::Fok]
+        } else {
+            &[]
+        }
+    }
+
     fn reports_bond_settlement(&self, instrument: InstrumentId) -> bool {
         // Observer accounts own valuation, but must never acquire a submit route.
         self.reported_bond_instrument() == Some(instrument)

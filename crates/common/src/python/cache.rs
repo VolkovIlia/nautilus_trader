@@ -26,7 +26,7 @@ use nautilus_model::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentClose,
         InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
     },
-    enums::{AggregationSource, OmsType, OrderSide, PositionSide, PriceType},
+    enums::{AggregationSource, OmsType, OrderSide, PositionSide, PriceType, TimeInForce},
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId,
         PositionId, StrategyId, TradeId, Venue, VenueOrderId,
@@ -129,6 +129,19 @@ impl PyCache {
         self.0
             .borrow()
             .has_guarded_bond_route(client_id, instrument_id)
+    }
+
+    /// Check the released limit instruction supported by a guarded bond route.
+    #[pyo3(name = "supports_guarded_bond_tif")]
+    fn py_supports_guarded_bond_tif(
+        &self,
+        client_id: ClientId,
+        instrument_id: InstrumentId,
+        tif: TimeInForce,
+    ) -> bool {
+        self.0
+            .borrow()
+            .supports_guarded_bond_tif(client_id, instrument_id, tif)
     }
 
     /// Check the routed client's current order release conditions.

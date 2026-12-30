@@ -371,15 +371,21 @@ The explicit execution client does not select a market data source.
 
 Use a standalone stop-limit with local bid/ask emulation on the same
 instrument, whole lots in native units and clean percentage prices on the
-bond grid. Choose DAY or IOC for the released limit, subject to client
-support. A reducing sale must identify its owned NETTING position. Omit
+bond grid. Check `cache.supports_guarded_bond_tif(client_id, instrument_id, tif)`
+before submitting. The T-Bank sandbox bond client accepts DAY, IOC and FOK
+for the released limit. Production bond admission currently permits DAY only.
+Immediate permissions for shares or currencies do not extend to bonds.
+A reducing sale must identify its owned NETTING position. Omit
 display quantity, post-only, quote quantity, order lists, execution
 algorithms and extra parameters. Calculated settlement routes have separate
 admission rules and cannot use this broker route.
 
 The trigger lives in the node. It offers no broker protection during downtime.
-A missing release guard or a changed account holds the stop locally. At
-release, risk checks the transformed limit with current bond economics.
+A missing release guard, changed account or withdrawn instruction holds the
+stop locally. During a Moscow weekend the sandbox guard also holds a FOK
+trigger. This guard uses the node clock, and the adapter checks the broker
+request time independently. At release, risk checks the transformed limit
+with current bond economics.
 Trading restrictions, unavailable title or insufficient cash can still
 deny it. Inspect the terminal event before considering another order.
 

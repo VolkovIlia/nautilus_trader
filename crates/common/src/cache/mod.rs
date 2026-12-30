@@ -340,7 +340,7 @@ pub struct Cache {
     external_order_claims: AHashMap<InstrumentId, StrategyId>,
     client_accounts: AHashMap<ClientId, AccountId>,
     reported_bond_accounts: AHashMap<ClientId, AccountId>,
-    reported_bond_routes: AHashSet<(ClientId, InstrumentId)>,
+    reported_bond_routes: AHashMap<(ClientId, InstrumentId), &'static [TimeInForce]>,
     calculated_bond_routes: AHashSet<(InstrumentId, StrategyId, Option<ClientId>, TimeInForce)>,
     sandbox_bond_accounts: AHashMap<AccountId, SandboxBondBinding>,
     netting_reduction_clients: AHashSet<ClientId>,
@@ -483,7 +483,7 @@ impl Cache {
             external_order_claims: AHashMap::new(),
             client_accounts: AHashMap::new(),
             reported_bond_accounts: AHashMap::new(),
-            reported_bond_routes: AHashSet::new(),
+            reported_bond_routes: AHashMap::new(),
             calculated_bond_routes: AHashSet::new(),
             sandbox_bond_accounts: AHashMap::new(),
             netting_reduction_clients: AHashSet::new(),
@@ -661,9 +661,28 @@ impl Cache {
         account: AccountId,
         instruments: &[InstrumentId],
     ) -> anyhow::Result<()> {
+        self.bind_reported_bond_stop_routes(
+            client,
+            account,
+            instruments,
+            &[TimeInForce::Day, TimeInForce::Ioc],
+        )
+    }
+
+    /// Record the supported limit instructions for a reported client's bond stops.
+    ///
+    /// # Errors
+    /// Returns an error if the client and account do not match the risk binding.
+    pub fn bind_reported_bond_stop_routes(
+        &mut self,
+        client: ClientId,
+        account: AccountId,
+        instruments: &[InstrumentId],
+        tifs: &'static [TimeInForce],
+    ) -> anyhow::Result<()> {
         self.bind_reported_bond_account(client, account)?;
         self.reported_bond_routes
-            .extend(instruments.iter().map(|id| (client, *id)));
+            .extend(instruments.iter().map(|id| ((client, *id), tifs)));
         Ok(())
     }
 
@@ -741,11 +760,28 @@ impl Cache {
     /// The guard itself must still approve the trigger at release time.
     #[must_use]
     pub fn has_guarded_bond_route(&self, client: ClientId, instrument: InstrumentId) -> bool {
-        self.reported_bond_routes.contains(&(client, instrument))
+        self.reported_bond_routes
+            .get(&(client, instrument))
+            .is_some_and(|tifs| !tifs.is_empty())
             && self.client_release_checks.contains_key(&client)
             && self
                 .reported_bond_account(&client)
                 .is_some_and(|account| self.account_id_for_client(&client) == Some(account))
+    }
+
+    /// Check the exact instruction before holding or releasing a broker bond stop.
+    #[must_use]
+    pub fn supports_guarded_bond_tif(
+        &self,
+        client: ClientId,
+        instrument: InstrumentId,
+        tif: TimeInForce,
+    ) -> bool {
+        self.has_guarded_bond_route(client, instrument)
+            && self
+                .reported_bond_routes
+                .get(&(client, instrument))
+                .is_some_and(|tifs| tifs.contains(&tif))
     }
 
     /// Bind an isolated calculated wallet to a single sandbox client and dataset.
@@ -1059,9 +1095,13 @@ impl Cache {
                 .or(client_id)
             && self
                 .reported_bond_routes
-                .contains(&(owner, order.instrument_id()))
+                .contains_key(&(owner, order.instrument_id()))
             && (client_id.is_some_and(|client| client != owner)
-                || !self.has_guarded_bond_route(owner, order.instrument_id()))
+                || !self.supports_guarded_bond_tif(
+                    owner,
+                    order.instrument_id(),
+                    order.time_in_force(),
+                ))
         {
             return false;
         }
