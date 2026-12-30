@@ -3517,6 +3517,42 @@ fn test_reset_honors_drop_instruments_on_reset(
 }
 
 #[rstest]
+#[case::moex("SBER-TQBR.MOEX", true)]
+#[case::descriptive_lot("TEST.XNAS", false)]
+fn test_order_grid_change_retains_both_time_bounds(#[case] symbol: &str, #[case] mandatory: bool) {
+    let mut cache = Cache::default();
+    let mut equity = equity_aapl();
+    equity.id = InstrumentId::from(symbol);
+    let id = equity.id;
+    equity.lot_size = Some(Quantity::from(1));
+    let mut update = |cache: &mut Cache, lot, tick: &str, event: u64, received: u64| {
+        equity.lot_size = Some(Quantity::from(lot));
+        equity.price_increment = Price::from(tick);
+        equity.ts_event = event.into();
+        equity.ts_init = received.into();
+        cache
+            .add_instrument(InstrumentAny::Equity(equity.clone()))
+            .unwrap();
+    };
+    update(&mut cache, 1_u32, "0.01", 1, 2);
+    update(&mut cache, 1, "0.01", 3, 4);
+    assert_eq!(cache.order_grid_change(&id), None);
+    update(&mut cache, 10, "0.01", 10, 12);
+    assert_eq!(
+        cache.order_grid_change(&id),
+        mandatory.then_some((10.into(), 12.into()))
+    );
+    update(&mut cache, 10, "0.05", 9, 15);
+    update(&mut cache, 10, "0.05", 20, 21);
+    assert_eq!(
+        cache.order_grid_change(&id),
+        mandatory.then_some((10.into(), 15.into()))
+    );
+    cache.reset();
+    assert_eq!(cache.order_grid_change(&id), None);
+}
+
+#[rstest]
 fn test_xrate_window_cache_api_reports_read_conflict() {
     let cell = RefCell::new(Cache::default());
     let api = CacheApi::new(&cell);

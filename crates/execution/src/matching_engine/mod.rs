@@ -1259,6 +1259,15 @@ impl OrderMatchingEngine {
             self.core.bid = None;
             self.core.ask = None;
             self.core.last = None;
+
+            if instrument.id().venue.as_str() == "MOEX" {
+                self.advance_book_boundary(instrument.ts_event(), instrument.ts_init());
+                self.core.mark = None;
+                self.last_trade_size = None;
+                self.last_bar_trade = None;
+                self.trailing_reopen_prices = ReopenPrices::default();
+            }
+
             log::info!(
                 "Updated instrument {} (price_precision={} size_precision={})",
                 instrument.id(),
@@ -2158,8 +2167,18 @@ impl OrderMatchingEngine {
                 return;
             }
 
-            self.book_reopen = Some((status.ts_event, status.ts_init));
+            self.advance_book_boundary(status.ts_event, status.ts_init);
         }
+    }
+
+    fn advance_book_boundary(&mut self, event: UnixNanos, received: UnixNanos) {
+        // A delayed session update must not reopen pre-revision MOEX liquidity.
+        self.book_reopen = Some(match self.book_reopen {
+            Some((prior, known)) if self.instrument.id().venue.as_str() == "MOEX" => {
+                (prior.max(event), known.max(received))
+            }
+            _ => (event, received),
+        });
     }
 
     fn clear_market_prices(&mut self) {

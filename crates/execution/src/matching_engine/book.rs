@@ -68,6 +68,12 @@ impl OrderMatchingEngine {
     pub fn process_order_book_delta(&mut self, delta: &OrderBookDelta) -> anyhow::Result<()> {
         log::debug!("Processing {delta}");
 
+        if self.book_type == BookType::L3_MBO
+            && self.precedes_book_reopen(delta.ts_event, delta.ts_init)
+        {
+            return Ok(());
+        }
+
         if self.book_type == BookType::L2_MBP
             && self.book_reopen.is_some()
             && self.stage_l2_snapshot(std::slice::from_ref(delta))?
@@ -211,6 +217,16 @@ impl OrderMatchingEngine {
     /// - Applying the deltas to the book fails.
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         log::debug!("Processing {deltas}");
+
+        if self.book_type == BookType::L3_MBO
+            && self.book_reopen.is_some()
+            && deltas
+                .deltas
+                .iter()
+                .any(|d| self.precedes_book_reopen(d.ts_event, d.ts_init))
+        {
+            return Ok(());
+        }
 
         if self.book_type == BookType::L2_MBP
             && self.book_reopen.is_some()

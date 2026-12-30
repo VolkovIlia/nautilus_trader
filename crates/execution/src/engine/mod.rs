@@ -5380,7 +5380,8 @@ impl ExecutionEngine {
         self.clients.get(&id)
     }
 
-    /// Returns the first instrument whose status was lost or recovered after the decision.
+    /// Returns the first instrument whose status was lost or recovered after the decision,
+    /// or whose order grid changed after a local release.
     #[must_use]
     pub fn unavailable_trading_status(
         cache: &Cache,
@@ -5410,7 +5411,9 @@ impl ExecutionEngine {
                     let expired = |id: &InstrumentId| {
                         cache.continuous_trading_session(id).is_some_and(|session| {
                             !session.is_open || at < session.ts_event || at < session.ts_init
-                        })
+                        }) || cache
+                            .order_grid_change(id)
+                            .is_some_and(|(event, received)| at < event || at < received)
                     };
 
                     if let Some(trigger) = order.init_event().trigger_instrument_id

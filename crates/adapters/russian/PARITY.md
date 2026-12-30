@@ -2402,6 +2402,23 @@ and preserves prior fills. For example, if 10 of 40 units have traded
 and the lot increases from 10 to 20, the remaining 30 units cannot trade
 as whole lots. Other venues retain their existing odd-lot behavior.
 
+To replay a listing revision in Python, register the initial instrument
+with `BacktestEngine.add_instrument` and pass the revised native instrument
+to `engine.add_data([revision])`. The replay applies it at its receipt time.
+This uses the Rust `Data::Instrument` path and retains the restrictions on
+changing definitions in dedicated settlement replays.
+
+After an observed MOEX lot, tick or precision change,
+`cache.order_grid_change(instrument_id)` returns the event and receipt
+time bounds in nanoseconds. Both must be met by a trigger observation.
+A refresh with unchanged terms leaves these bounds intact. The cache
+tracks changes during the current run and clears them on reset.
+
+For local stops, the trigger source and the traded instrument can differ.
+The emulator checks both time bounds on each and calculates trailing
+offsets in ticks of the current trigger source. A later grid change also
+blocks an earlier release waiting in the risk or execution queue.
+
 The simulated exchange checks quote, trade, depth and bar quantities
 against that lot before using them for execution. Trade bars and paired
 bid and ask bars distribute their volume in whole lots. A change to the

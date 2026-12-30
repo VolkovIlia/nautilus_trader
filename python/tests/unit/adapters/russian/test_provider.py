@@ -12680,6 +12680,62 @@ class _ConditionalEntry(Strategy):
         assert event.last_px.as_decimal() <= Decimal("100.25")
 
 
+@pytest.mark.parametrize("change", ["lot", "tick", "unchanged"])
+def test_provider_equity_emulated_stop_across_order_grid_change(change: str) -> None:
+    """
+    Replay a reference update between the stop submission and a delayed quote.
+    """
+    _, (original,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    row = SHARE.copy()
+    if change == "lot":
+        row["lot"] = 20
+    elif change == "tick":
+        row["minPriceIncrement"] = {"nano": 50_000_000}
+    _, (revision,) = TBankInstrumentProvider.from_shares(json.dumps([row]), 2000)
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=original.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("5000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(original)
+        strategy = _ConditionalEntry(StrategyConfig())
+        strategy.configure(original, False)
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(100)
+        engine.add_data([revision])
+        engine.add_data(
+            [
+                QuoteTick(
+                    original.id,
+                    Price.from_str("99.90"),
+                    Price.from_str(ask),
+                    size,
+                    size,
+                    event,
+                    received,
+                )
+                for event, received, ask in [
+                    (1000, 1000, "99.95"),
+                    (1500, 2500, "100.00"),
+                    (3000, 3000, "100.00"),
+                ]
+            ],
+        )
+        engine.run()
+        boundary = None if change == "unchanged" else (2000, 2000)
+        assert engine.cache.order_grid_change(original.id) == boundary
+        assert strategy.cache.order_grid_change(original.id) == boundary
+        release = 2500 if change == "unchanged" else 3000
+        assert strategy.lifecycle == [("held", 1000), ("released", release), ("filled", release)]
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("at_start", [False, True])
 @pytest.mark.parametrize("max_age", [None, 1000])
 @pytest.mark.parametrize("evict", [False, True])

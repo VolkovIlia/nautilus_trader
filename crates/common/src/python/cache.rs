@@ -638,6 +638,15 @@ impl PyCache {
         self.0.borrow().has_trading_status_gap(&instrument_id)
     }
 
+    /// Returns the event and receipt time bounds of observed MOEX order grid changes in nanoseconds.
+    #[pyo3(name = "order_grid_change")]
+    fn py_order_grid_change(&self, instrument_id: InstrumentId) -> Option<(u64, u64)> {
+        self.0
+            .borrow()
+            .order_grid_change(&instrument_id)
+            .map(|(event, received)| (event.as_u64(), received.as_u64()))
+    }
+
     /// Returns the event and receipt times of the last confirmed recovery in nanoseconds.
     #[pyo3(name = "trading_status_recovery")]
     fn py_trading_status_recovery(&self, instrument_id: InstrumentId) -> Option<(u64, u64)> {
@@ -2785,6 +2794,16 @@ impl Cache {
     #[pyo3(name = "has_trading_status_gap")]
     fn py_has_trading_status_gap(&self, instrument_id: InstrumentId) -> bool {
         self.has_trading_status_gap(&instrument_id)
+    }
+
+    /// Returns the event and receipt time bounds of observed MOEX order grid changes.
+    ///
+    /// The initial definition and unchanged refreshes do not advance these bounds.
+    /// The bounds apply to the current cache run and are cleared on reset.
+    #[pyo3(name = "order_grid_change")]
+    fn py_order_grid_change(&self, instrument_id: InstrumentId) -> Option<(u64, u64)> {
+        self.order_grid_change(&instrument_id)
+            .map(|(event, received)| (event.as_u64(), received.as_u64()))
     }
 
     /// Returns the event and receipt times of the last confirmed recovery.

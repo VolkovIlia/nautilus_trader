@@ -3978,6 +3978,60 @@ fn book_delta_batch_checks_venue_rules_before_applying_any_row(
 }
 
 #[rstest]
+fn moex_order_grid_change_blocks_delayed_liquidity(
+    #[values(BookType::L1_MBP, BookType::L2_MBP, BookType::L3_MBO)] book_type: BookType,
+    #[values(true, false)] batch: bool,
+) {
+    let mut equity = equity_aapl();
+    let id = InstrumentId::from("TEST.MOEX");
+    equity.id = id;
+    equity.lot_size = Some(Quantity::from(1));
+    let (mut engine, _) = get_queue_engine(InstrumentAny::Equity(equity.clone()), book_type);
+    equity.lot_size = Some(Quantity::from(10));
+    equity.ts_event = 10.into();
+    equity.ts_init = 15.into();
+    engine
+        .update_instrument(InstrumentAny::Equity(equity))
+        .unwrap();
+    let price = Price::from("100.00");
+    let size = Quantity::from(10);
+
+    for (event, received, valid) in [(9_u64, 16_u64, false), (12, 14, false), (15, 17, true)] {
+        if book_type == BookType::L1_MBP {
+            engine.process_quote_tick(&QuoteTick::new(
+                id,
+                Price::from("99.95"),
+                price,
+                size,
+                size,
+                event.into(),
+                received.into(),
+            ));
+        } else {
+            let ask = OrderBookDelta::new(
+                id,
+                BookAction::Add,
+                BookOrder::new(OrderSide::Sell, price, size, event),
+                0,
+                event,
+                event.into(),
+                received.into(),
+            );
+
+            if batch {
+                engine
+                    .process_order_book_deltas(&OrderBookDeltas::new(id, vec![ask]))
+                    .unwrap();
+            } else {
+                engine.process_order_book_delta(&ask).unwrap();
+            }
+        }
+        assert_eq!(engine.book.best_ask_price(), valid.then_some(price));
+        assert_eq!(engine.book.best_ask_size(), valid.then_some(size));
+    }
+}
+
+#[rstest]
 #[case::odd_remainder("MOEX", 10, true)]
 #[case::whole_remainder("MOEX", 20, false)]
 #[case::other_venue("NASDAQ", 10, false)]

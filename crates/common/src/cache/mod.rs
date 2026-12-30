@@ -316,6 +316,7 @@ pub struct Cache {
     general: AHashMap<String, Bytes>,
     currencies: AHashMap<Ustr, Currency>,
     instruments: AHashMap<InstrumentId, InstrumentAny>,
+    order_grid_changes: AHashMap<InstrumentId, (UnixNanos, UnixNanos)>,
     instrument_closes: AHashMap<InstrumentId, InstrumentClose>,
     synthetics: AHashMap<InstrumentId, SyntheticInstrument>,
     synthetics_revision: u64,
@@ -456,6 +457,7 @@ impl Cache {
             general: AHashMap::new(),
             currencies: AHashMap::new(),
             instruments: AHashMap::new(),
+            order_grid_changes: AHashMap::new(),
             instrument_closes: AHashMap::new(),
             synthetics: AHashMap::new(),
             synthetics_revision: 0,
@@ -1268,7 +1270,7 @@ impl Cache {
         self.defi.restore_currencies(&cache_map.currencies);
 
         self.currencies = cache_map.currencies;
-        self.instruments = cache_map.instruments;
+        self.replace_instruments(cache_map.instruments);
         self.instrument_closes = cache_map.instrument_closes;
         *self.synthetics_mut() = cache_map.synthetics;
         self.greeks = cache_map.greeks;
@@ -1334,7 +1336,7 @@ impl Cache {
         for instrument in instruments.values() {
             instrument.cash_asset_currency()?;
         }
-        self.instruments = instruments;
+        self.replace_instruments(instruments);
         log::info!(
             "Cached {} instruments from database",
             self.instruments.len()
@@ -2537,6 +2539,7 @@ impl Cache {
 
         self.general.clear();
         self.books.clear();
+        self.order_grid_changes.clear();
         self.own_books.clear();
         self.quotes.clear();
         self.trades.clear();
@@ -3489,8 +3492,51 @@ impl Cache {
             )?;
         }
 
+        self.record_order_grid_change(&instrument);
         self.instruments.insert(instrument.id(), instrument);
         Ok(())
+    }
+
+    fn replace_instruments(&mut self, instruments: AHashMap<InstrumentId, InstrumentAny>) {
+        for instrument in instruments.values() {
+            self.record_order_grid_change(instrument);
+        }
+        self.order_grid_changes
+            .retain(|id, _| instruments.contains_key(id));
+        self.instruments = instruments;
+    }
+
+    fn record_order_grid_change(&mut self, instrument: &InstrumentAny) {
+        let id = instrument.id();
+        if id.venue.as_str() != "MOEX" {
+            return;
+        }
+        let Some(previous) = self.instruments.get(&id) else {
+            return;
+        };
+
+        if previous.required_order_lot() != instrument.required_order_lot()
+            || previous.price_increment() != instrument.price_increment()
+            || previous.price_precision() != instrument.price_precision()
+            || previous.size_precision() != instrument.size_precision()
+        {
+            // A late revision must not make an older trigger eligible again.
+            let (event, received) = self.order_grid_changes.entry(id).or_default();
+            *event = (*event).max(instrument.ts_event());
+            *received = (*received).max(instrument.ts_init());
+        }
+    }
+
+    /// Returns the event and receipt time bounds of observed MOEX order grid changes.
+    ///
+    /// The initial definition and unchanged refreshes do not advance these bounds.
+    /// The bounds apply to the current cache run and are cleared on reset.
+    #[must_use]
+    pub fn order_grid_change(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Option<(UnixNanos, UnixNanos)> {
+        self.order_grid_changes.get(instrument_id).copied()
     }
 
     /// Revalidates a bond against retained terms before caching its definition.

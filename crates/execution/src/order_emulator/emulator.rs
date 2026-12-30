@@ -917,6 +917,13 @@ impl OrderEmulator {
                 TriggerSession::Open(TriggerTime { event, received })
             });
 
+        let recovery = match cache.order_grid_change(&id) {
+            Some((event, received)) => {
+                recovery.intersect(TriggerSession::Open(TriggerTime { event, received }))
+            }
+            None => recovery,
+        };
+
         match cache.continuous_trading_session(&id) {
             Some(session) if session.is_open => {
                 recovery.intersect(TriggerSession::Open(TriggerTime {
@@ -929,7 +936,32 @@ impl OrderEmulator {
         }
     }
 
-    fn trigger_window(&self, instrument_id: InstrumentId) -> Option<TriggerWindow> {
+    fn refresh_trigger_tick(&mut self, id: InstrumentId) {
+        if id.venue.as_str() != "MOEX" {
+            return;
+        }
+        let Some(core) = self.matching_cores.get_mut(&id) else {
+            return;
+        };
+        let cache = self.cache.borrow();
+        let Some(instrument) = cache.instrument(&id) else {
+            return;
+        };
+        let tick = instrument.price_increment();
+
+        if core.price_increment != tick || core.price_increment.precision != tick.precision {
+            core.update_price_increment(tick);
+            // Keep the pending stops, but never combine the old last trade
+            // with a new quote or use a pre-change quote for a modification.
+            core.bid = None;
+            core.ask = None;
+            core.last = None;
+            core.mark = None;
+        }
+    }
+
+    fn trigger_window(&mut self, instrument_id: InstrumentId) -> Option<TriggerWindow> {
+        self.refresh_trigger_tick(instrument_id);
         self.order_trigger_window(instrument_id, instrument_id)
     }
 
@@ -1194,6 +1226,7 @@ impl OrderEmulator {
         }
 
         let trigger_instrument_id = trigger_instrument_id(&order);
+        self.refresh_trigger_tick(trigger_instrument_id);
 
         let Some(matching_core) = self.matching_cores.get_mut(&trigger_instrument_id) else {
             log::error!(
@@ -1819,6 +1852,7 @@ impl OrderEmulator {
         }
 
         let trigger_instrument_id = trigger_instrument_id(&order);
+        self.refresh_trigger_tick(trigger_instrument_id);
 
         let Some(matching_core) = self.matching_cores.get(&trigger_instrument_id) else {
             log::error!(
@@ -4425,6 +4459,137 @@ mod tests {
                 OrderStatus::Canceled
             );
         }
+    }
+
+    #[rstest]
+    fn moex_order_grid_change_reprices_trailing_stop_in_current_ticks(
+        mut instrument: CryptoPerpetual,
+        #[values(TriggerType::BidAsk, TriggerType::LastPrice)] source: TriggerType,
+    ) {
+        let (clock, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.grid_trail");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.grid_trail");
+        instrument.id = InstrumentId::from("TEST.MOEX");
+        instrument.lot_size = Quantity::from(1);
+        instrument.price_increment = Price::from("0.01");
+        add_instrument_to_cache(&cache, &instrument);
+        set_trigger_time(&clock, 100);
+        cache
+            .borrow_mut()
+            .add_quote(create_quote_tick(&instrument, "100.00", "100.01"))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_trade(create_trade_tick(&instrument, "100.00"))
+            .unwrap();
+        let order = OrderTestBuilder::new(OrderType::TrailingStopLimit)
+            .instrument_id(instrument.id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(1))
+            .trigger_type(source)
+            .trailing_offset(dec!(5))
+            .limit_offset(dec!(10))
+            .trailing_offset_type(TrailingOffsetType::Ticks)
+            .emulation_trigger(source)
+            .build();
+        let id = order.client_order_id();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        let prices = || {
+            let cache = cache.borrow();
+            let held = cache.order(&id).unwrap();
+            (held.trigger_price().unwrap(), held.price().unwrap())
+        };
+        assert_eq!(prices(), (Price::from("99.95"), Price::from("99.90")));
+        instrument.price_increment = Price::from("0.05");
+        instrument.ts_event = 90.into();
+        instrument.ts_init = 95.into();
+        add_instrument_to_cache(&cache, &instrument);
+        let price = |value: &str, event: u64, received: u64| {
+            if source == TriggerType::LastPrice {
+                let mut tick = create_trade_tick(&instrument, value);
+                tick.ts_event = event.into();
+                tick.ts_init = received.into();
+                emulator.borrow_mut().on_trade_tick(tick);
+            } else {
+                let mut tick = create_quote_tick(&instrument, value, value);
+                tick.ts_event = event.into();
+                tick.ts_init = received.into();
+                emulator.borrow_mut().on_quote_tick(tick);
+            }
+        };
+        price("102.00", 89, 96);
+        price("102.00", 91, 94);
+        assert_eq!(prices(), (Price::from("99.95"), Price::from("99.90")));
+        price("101.00", 95, 96);
+        assert_eq!(prices(), (Price::from("100.75"), Price::from("100.50")));
+        assert!(risk.get_messages().is_empty());
+        price("100.70", 98, 99);
+        assert_eq!(risk.get_messages().len(), 1);
+        let cache = cache.borrow();
+        let released = cache.order(&id).unwrap();
+        assert_eq!(released.order_type(), OrderType::Limit);
+        assert_eq!(released.price(), Some(Price::from("100.50")));
+    }
+
+    #[rstest]
+    fn moex_order_grid_change_fences_cross_trigger_and_queued_release(
+        mut instrument: CryptoPerpetual,
+        #[values(true, false)] revise_source: bool,
+    ) {
+        use crate::engine::ExecutionEngine;
+
+        let (clock, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.grid_cross");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.grid_cross");
+        instrument.id = InstrumentId::from("TARGET.MOEX");
+        instrument.lot_size = Quantity::from(1);
+        let mut source = instrument.clone();
+        source.id = InstrumentId::from("SOURCE.MOEX");
+        add_instrument_to_cache(&cache, &instrument);
+        add_instrument_to_cache(&cache, &source);
+        set_trigger_time(&clock, 100);
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .trader_id("TRADER-001".into())
+            .strategy_id(StrategyId::from("STRATEGY-001"))
+            .instrument_id(instrument.id)
+            .trigger_instrument_id(source.id)
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("100.00"))
+            .quantity(Quantity::from(2))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        let mut revised = if revise_source {
+            source.clone()
+        } else {
+            instrument
+        };
+        revised.lot_size = Quantity::from(2);
+        revised.ts_event = 90.into();
+        revised.ts_init = 95.into();
+        add_instrument_to_cache(&cache, &revised);
+        let mut tick = create_quote_tick(&source, "100.00", "101.00");
+        tick.ts_event = 89.into();
+        tick.ts_init = 96.into();
+        emulator.borrow_mut().on_quote_tick(tick);
+        assert!(risk.get_messages().is_empty());
+        tick.ts_event = 97.into();
+        tick.ts_init = 99.into();
+        emulator.borrow_mut().on_quote_tick(tick);
+        let commands = risk.get_messages();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache.borrow(), &commands[0]),
+            None
+        );
+        revised.price_increment = Price::from("0.05");
+        revised.ts_event = 99.into();
+        revised.ts_init = 101.into();
+        add_instrument_to_cache(&cache, &revised);
+        assert_eq!(
+            ExecutionEngine::unavailable_trading_status(&cache.borrow(), &commands[0]),
+            Some(revised.id)
+        );
     }
 
     #[rstest]

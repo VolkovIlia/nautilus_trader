@@ -527,7 +527,9 @@ impl PyBacktestEngine {
         Ok(())
     }
 
-    /// Adds data to the engine.
+    /// Adds data to the engine, including timestamped instrument revisions.
+    ///
+    /// Register the initial instrument with `add_instrument` before replaying updates.
     #[pyo3(
         name = "add_data",
         signature = (data, client_id=None, validate=true, sort=true)
@@ -1705,7 +1707,7 @@ mod tests {
     }
 }
 
-fn pyobject_to_data(_py: Python, obj: &Bound<'_, PyAny>) -> PyResult<Data> {
+fn pyobject_to_data(py: Python, obj: &Bound<'_, PyAny>) -> PyResult<Data> {
     if let Ok(delta) = obj.extract::<OrderBookDelta>() {
         return Ok(Data::BookDelta(delta));
     }
@@ -1761,6 +1763,10 @@ fn pyobject_to_data(_py: Python, obj: &Bound<'_, PyAny>) -> PyResult<Data> {
     #[cfg(feature = "defi")]
     if let Ok(defi) = obj.extract::<DefiData>() {
         return Ok(Data::Defi(Box::new(defi)));
+    }
+
+    if let Ok(instrument) = pyobject_to_instrument_any(py, obj.clone().unbind()) {
+        return Ok(Data::Instrument(Box::new(instrument)));
     }
 
     let type_name = obj.get_type().name()?;
