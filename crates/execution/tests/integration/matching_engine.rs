@@ -23729,6 +23729,7 @@ mod cash_binary_option_inventory {
     #[rstest]
     fn test_binary_option_oto_exit_after_partial_entry(
         account_id: AccountId,
+        #[values(false, true)] reduce_only: bool,
         #[values(false, true)] oto_full_trigger: bool,
         #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
     ) {
@@ -23795,6 +23796,7 @@ mod cash_binary_option_inventory {
             .price(Price::from("0.490"))
             .quantity(Quantity::from("5.00"))
             .client_order_id(child_id)
+            .reduce_only(reduce_only)
             .parent_order_id(parent_id)
             .build();
         child
@@ -23853,6 +23855,29 @@ mod cash_binary_option_inventory {
                 _ => None,
             })
             .collect::<Vec<_>>();
+
+        if reduce_only && !oto_full_trigger {
+            assert_eq!(
+                fills,
+                vec![
+                    (parent_id, OrderSide::Buy, Quantity::from("2.00")),
+                    (child_id, OrderSide::Sell, Quantity::from("2.00")),
+                ]
+            );
+            let cache = cache.borrow();
+            assert_eq!(
+                cache.order(&parent_id).unwrap().status(),
+                OrderStatus::Canceled
+            );
+            let exit = cache.order(&child_id).unwrap();
+            assert_eq!(exit.status(), OrderStatus::Filled);
+            assert_eq!(exit.quantity(), Quantity::from("2.00"));
+            assert_eq!(
+                cache.position_for_order(&parent_id).unwrap().side,
+                PositionSide::Flat
+            );
+            return;
+        }
 
         let mut expected_fills = vec![
             (parent_id, OrderSide::Buy, Quantity::from("2.00")),

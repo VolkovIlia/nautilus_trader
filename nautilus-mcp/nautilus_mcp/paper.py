@@ -40,6 +40,7 @@ from pydantic import StrictBool
 
 from nautilus_mcp import registry
 from nautilus_mcp.amendments import Amendment
+from nautilus_mcp.entries import BuyBracket
 from nautilus_mcp.entries import BuyLimit
 from nautilus_mcp.entries import BuyStopLimit
 from nautilus_mcp.entries import LimitPrice
@@ -71,6 +72,7 @@ Command = Literal[
     "modify",
     "limit",
     "stop_limit",
+    "linked",
     "stop_loss",
     "take_profit",
     "trailing_stop",
@@ -209,6 +211,7 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
         "modify",
         "limit",
         "stop_limit",
+        "linked",
         "stop_loss",
         "take_profit",
         "trailing_stop",
@@ -227,7 +230,7 @@ def _check_target(sample: Observation, action: Command, version: str | None) -> 
     if action in {"stop_loss", "take_profit", "trailing_stop"}:
         _check_protection(sample, _protection(action, version or ""))
 
-    if action in {"limit", "stop_limit"}:
+    if action in {"limit", "stop_limit", "linked"}:
         _entry_request(action, version or "").validate_window(sample.entry)
 
     if action == "modify":
@@ -392,6 +395,8 @@ def _observe(path: Path, deployment: str, phase: str, risk: str, mailbox: Mailbo
 
 
 def _entry_request(name: str, payload: str) -> BuyLimit:
+    if name == "linked":
+        return BuyBracket.model_validate_json(payload)
     model = BuyStopLimit if name == "stop_limit" else BuyLimit
     return model.model_validate_json(payload)
 
@@ -403,7 +408,7 @@ def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
         mailbox.commands.put((ClosePosition(version), accepted))
     elif name in {"stop_loss", "take_profit", "trailing_stop"}:
         mailbox.commands.put((_protection(name, version), accepted))
-    elif name in {"limit", "stop_limit"}:
+    elif name in {"limit", "stop_limit", "linked"}:
         mailbox.commands.put((_entry_request(name, version), accepted))
     elif name == "modify":
         mailbox.commands.put((Amendment.model_validate_json(version), accepted))
@@ -754,6 +759,13 @@ def _register_order_commands(
 
         """
         return command(deployment_id, idempotency_key, "limit", order.model_dump_json())
+
+    @server.tool(name="orders.linked", annotations=WRITE)
+    def linked(deployment_id: Deployment, idempotency_key: Key, order: BuyBracket) -> Receipt:
+        """
+        Submit a DAY paper buy with linked stop and profit exits in RUB per share.
+        """
+        return command(deployment_id, idempotency_key, "linked", order.model_dump_json())
 
     @server.tool(name="orders.stop_limit", annotations=WRITE)
     def stop_limit(deployment_id: Deployment, idempotency_key: Key, order: BuyStopLimit) -> Receipt:

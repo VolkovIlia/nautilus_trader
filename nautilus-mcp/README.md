@@ -570,12 +570,21 @@ nautilus-mcp-paper --profile profile.json --token-file sandbox-token.txt --contr
    and a decimal string `limit_price` in RUB per share. For
    `orders.stop_limit`, also supply a decimal string `trigger_price`
    above the ask and at or below the buy limit.
+   For `orders.linked`, supply `stop_price` below both the current bid
+   and the limit, and `profit_price` above the limit. Both are positive
+   decimal strings in RUB per share on the listing tick grid.
+   The native bracket attaches a reduce-only stop-market sell and a
+   reduce-only limit sell to the buy. The exits update one another on
+   partial fills and cancel the sibling on a full exit. Individual legs
+   are excluded from amendments and selective cancellation. Use
+   `risk.cancel_owned` to request cancellation of all owned orders,
+   then verify the remaining position and orders before proceeding.
 4. Match the receipt to `sample.processed_ns`. Check the resulting
    orders and positions. Each submission consumes one entry even if
    risk later denies it. Retrying the identical request with the same
    key returns its receipt. A new request needs a new key.
 
-Both tools submit DAY buys through Strategy and RiskEngine. They never
+These tools submit DAY buys through Strategy and RiskEngine. They never
 borrow or pyramid. The admission budget includes the modeled 0.05% entry
 fee rounded up to kopecks. It is the smallest of free cash, the order
 cap and cash above the initial balance less the loss allowance. The loss

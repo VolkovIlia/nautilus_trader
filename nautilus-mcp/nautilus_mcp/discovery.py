@@ -160,6 +160,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "risk.halt": "Halt new orders. This deployment cannot resume after a halt.",
         "reports.strategy": "Match processed_ns to accepted_ns. Check cache age and counts.",
         "orders.limit": "Use sample.entry on DirectedCash for a fully funded paper DAY buy.",
+        "orders.linked": "Use sample.entry for a paper limit buy with a stop and profit limit.",
         "orders.stop_limit": "Keep the paper buy trigger above the ask and within the limit.",
         "orders.stop_loss": "Use a current position version and a sell stop below the bid.",
         "orders.take_profit": "Choose a market-if-touched sell trigger above the bid.",

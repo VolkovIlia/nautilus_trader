@@ -303,6 +303,7 @@ paper = [
   "positions.close",
   "orders.limit",
   "orders.stop_limit",
+  "orders.linked",
   "orders.stop_loss",
   "orders.take_profit",
   "orders.trailing_stop",

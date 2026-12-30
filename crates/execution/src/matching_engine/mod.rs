@@ -3051,6 +3051,7 @@ impl OrderMatchingEngine {
             return;
         }
 
+        self.size_partial_cash_exit(order);
         if let Some(reason) = self
             .order_position_rejection(order)
             .unwrap_or_else(|e| Some(e.to_string().into()))
@@ -3100,6 +3101,46 @@ impl OrderMatchingEngine {
             && order
                 .parent_order_id()
                 .is_some_and(|parent_id| sibling.parent_order_id() == Some(parent_id))
+    }
+
+    // Cash admission precedes the normal post-fill reduce-only synchronization. A partially
+    // filled entry can only release exits against the units bought so far.
+    fn size_partial_cash_exit(&self, order: &mut OrderAny) {
+        if !self.config.support_contingent_orders
+            || self.config.oto_full_trigger
+            || !self.restricts_short_selling()
+            || !order.is_reduce_only()
+            || !order.is_sell()
+            || order.is_quote_quantity()
+        {
+            return;
+        }
+
+        let Some(parent) = order
+            .parent_order_id()
+            .and_then(|id| self.order_snapshot(id))
+        else {
+            return;
+        };
+
+        if parent.instrument_id() != order.instrument_id()
+            || !parent.is_buy()
+            || parent.is_quote_quantity()
+            || parent.filled_qty().is_zero()
+            || parent.filled_qty() >= parent.quantity()
+            || !parent
+                .linked_order_ids()
+                .is_some_and(|ids| ids.contains(&order.client_order_id()))
+        {
+            return;
+        }
+
+        let target = parent.filled_qty();
+        if target < order.quantity() && target > order.filled_qty() {
+            self.resize_order(order, target);
+            order.set_quantity(target);
+            order.set_leaves_qty(target - order.filled_qty());
+        }
     }
 
     fn order_position_rejection(&mut self, order: &OrderAny) -> anyhow::Result<Option<Ustr>> {

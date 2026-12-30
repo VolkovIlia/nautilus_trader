@@ -818,18 +818,20 @@ async def _submit_directed(server: FastMCP, deployment: str, kind: str) -> None:
             assert window is None
             return
         assert window is not None
-        assert Decimal(window["budget_rub"]) == Decimal(3000)
+        assert Decimal(window["budget_rub"]) == Decimal(
+            6000 if kind.startswith("linked_partial") else 3000,
+        )
         args = {"deployment_id": deployment, "idempotency_key": "entry"}
         buy = {"version": window["version"], "units": 10, "limit_price": "249.00"}
         for invalid in [
             {"units": 1},
-            {"units": 20},
+            {"units": 21 if kind.startswith("linked_partial") else 20},
             {"units": 30},
             {"limit_price": "249.001"},
             {"version": "0" * 32},
             {"max_order_rub": "10000"},
             {"units": True},
-            {"limit_price": "300.00"},
+            {"limit_price": "600.00" if kind.startswith("linked_partial") else "300.00"},
         ]:
             assert (await client.call_tool("orders.limit", args | {"order": buy | invalid})).isError
         assert (
@@ -843,6 +845,20 @@ async def _submit_directed(server: FastMCP, deployment: str, kind: str) -> None:
         if kind in {"stop_limit", "triggered"}:
             tool = "orders.stop_limit"
             buy.update(trigger_price="251.00", limit_price="252.00")
+        elif kind.startswith("linked"):
+            tool = "orders.linked"
+            buy.update(limit_price="251.00", stop_price="248.00", profit_price="253.00")
+            if kind.startswith("linked_partial"):
+                buy.update(limit_price="249.00", units=20)
+
+            for invalid in [
+                {"stop_price": "250.00"},
+                {"profit_price": buy["limit_price"]},
+                {"stop_price": "248.001"},
+                {"profit_price": "501.00"},
+                {"limit_price": "247.00"},
+            ]:
+                assert (await client.call_tool(tool, args | {"order": buy | invalid})).isError
         elif kind == "fill":
             buy.update(limit_price="251.00")
         receipt = await client.call_tool(tool, args | {"order": buy})
@@ -855,7 +871,22 @@ async def _submit_directed(server: FastMCP, deployment: str, kind: str) -> None:
         ).isError
 
 
-@pytest.mark.parametrize("kind", ["limit", "stop_limit", "triggered", "fill", "halt", "stale"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "limit",
+        "stop_limit",
+        "triggered",
+        "fill",
+        "halt",
+        "stale",
+        "linked_stop",
+        "linked_profit",
+        "linked_open",
+        "linked_partial",
+        "linked_partial_complete",
+    ],
+)
 def test_directed_cash_entry(share_definition: dict, tmp_path: Path, kind: str) -> None:
     """
     Test paper entry permissions and dispatch through native cash risk.
@@ -873,8 +904,8 @@ def test_directed_cash_entry(share_definition: dict, tmp_path: Path, kind: str) 
     profile = EntryProfile(
         instrument_id=str(instrument.id),
         starting_cash_rub="100000",
-        max_loss_rub="3000",
-        max_order_rub="5000",
+        max_loss_rub="6000" if kind.startswith("linked_partial") else "3000",
+        max_order_rub="6000" if kind.startswith("linked_partial") else "5000",
         max_position_units=20,
         max_entries=1,
         open_ns=base,
@@ -908,6 +939,45 @@ def test_directed_cash_entry(share_definition: dict, tmp_path: Path, kind: str) 
         delay_ns=7_000_000_000 if kind == "stale" else 0,
     )
     try:
+        if kind.startswith("linked_partial"):
+            times = [base + 2_500_000_000]
+            if kind == "linked_partial_complete":
+                times.append(base + 2_900_000_000)
+            size = Quantity.from_int(10)
+            engine.add_data(
+                [
+                    QuoteTick(
+                        instrument.id,
+                        Price.from_str("248.99"),
+                        Price.from_str("249.00"),
+                        size,
+                        size,
+                        ts,
+                        ts,
+                    )
+                    for ts in times
+                ],
+            )
+
+        if kind in {"linked_stop", "linked_profit"}:
+            bid = "247.00" if kind == "linked_stop" else "254.00"
+            ask = "247.01" if kind == "linked_stop" else "254.01"
+            size = Quantity.from_int(100)
+            engine.add_data(
+                [
+                    QuoteTick(
+                        instrument.id,
+                        Price.from_str(bid),
+                        Price.from_str(ask),
+                        size,
+                        size,
+                        ts,
+                        ts,
+                    )
+                    for ts in (base + 2_500_000_000, base + 2_900_000_000)
+                ],
+            )
+
         if kind == "triggered":
             ts = base + 2_500_000_000
             size = Quantity.from_int(100)
@@ -944,6 +1014,11 @@ def test_directed_cash_entry(share_definition: dict, tmp_path: Path, kind: str) 
             return
         assert owner.remaining == 0
         assert sample.outcome == "submit_requested"
+        if kind.startswith("linked"):
+            assert sample.orders_total == 3
+            assert not sample.cancelable
+            _assert_linked(engine, kind)
+            return
         assert sample.orders_total == 1
         assert sample.positions_open == int(kind in {"fill", "triggered"})
         assert sample.orders_open == int(kind not in {"fill", "triggered"})
@@ -951,6 +1026,29 @@ def test_directed_cash_entry(share_definition: dict, tmp_path: Path, kind: str) 
             assert sample.cancelable[0].trigger_price == "251.00"
     finally:
         engine.dispose()
+
+
+def _assert_linked(engine: BacktestEngine, kind: str) -> None:
+    orders = engine.cache.orders()
+    assert len(orders) == 3
+    if kind == "linked_partial":
+        assert sorted((str(o.status), str(o.quantity)) for o in orders) == [
+            ("ACCEPTED", "10"),
+            ("ACCEPTED", "10"),
+            ("PARTIALLY_FILLED", "20"),
+        ]
+        return
+    active = kind in {"linked_open", "linked_partial_complete"}
+    assert engine.cache.positions_open_count() == int(active)
+    exits = {str(o.order_type): str(o.status) for o in orders if o.is_reduce_only}
+    if active:
+        assert exits == {"STOP_MARKET": "ACCEPTED", "LIMIT": "ACCEPTED"}
+        units = "20" if kind == "linked_partial_complete" else "10"
+        assert all(str(o.quantity) == units for o in orders)
+    elif kind == "linked_stop":
+        assert exits == {"STOP_MARKET": "FILLED", "LIMIT": "CANCELED"}
+    else:
+        assert exits == {"STOP_MARKET": "CANCELED", "LIMIT": "FILLED"}
 
 
 async def _protect_directed(server: FastMCP, deployment: str, mode: str) -> None:

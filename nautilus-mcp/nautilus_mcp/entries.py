@@ -35,6 +35,7 @@ from nautilus_trader.model import Currency
 from nautilus_trader.model import Equity
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import OrderType
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
@@ -49,6 +50,14 @@ RUB = Currency.from_str("RUB")
 DAY_NS = 86_400_000_000_000
 Rub = Annotated[str, Field(pattern=r"^(?:0|[1-9][0-9]{0,10})(?:[.][0-9]{1,2})?$")]
 LimitPrice = Annotated[str, Field(pattern=r"^(?:0|[1-9][0-9]{0,8})(?:[.][0-9]{1,9})?$")]
+
+
+def _exact_price(value: str, instrument: Equity) -> Price:
+    amount = Decimal(value)
+    price = Price.from_decimal_dp(amount, instrument.price_precision)
+    if price.as_decimal() != amount:
+        raise ValueError("Inexact order price")
+    return price
 
 
 class EntryProfile(BaseModel, frozen=True, extra="forbid", strict=True):
@@ -94,6 +103,8 @@ class EntryWindow(BaseModel, frozen=True):
     budget_rub: str
     lot: str
     tick: str
+    bid: str
+    max_order_rub: str
     ask: str
     quote_ns: str
 
@@ -123,6 +134,32 @@ class BuyLimit(BaseModel, frozen=True, extra="forbid", strict=True):
         fee = (gross * PAPER_FEE).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
         if gross + fee > Decimal(window.budget_rub):
             raise ValueError("Paper entry exceeds budget")
+
+
+class BuyBracket(BuyLimit):
+    """
+    Attach a protective stop and a profit-taking limit to a bounded buy.
+    """
+
+    stop_price: LimitPrice
+    profit_price: LimitPrice
+
+    def validate_window(self, window: EntryWindow | None) -> None:
+        """
+        Keep both exits on tick, outside the entry and within the per-order cap.
+        """
+        super().validate_window(window)
+        if window is None:
+            raise ValueError("Missing quote")
+        stop = Decimal(self.stop_price)
+        profit = Decimal(self.profit_price)
+        limit = Decimal(self.limit_price)
+        tick = Decimal(window.tick)
+        if not 0 < stop < min(limit, Decimal(window.bid)) or profit <= limit:
+            raise ValueError("Invalid bracket prices")
+
+        if stop % tick or profit % tick or profit * self.units > Decimal(window.max_order_rub):
+            raise ValueError("Invalid exit grid or order cap")
 
 
 class BuyStopLimit(BuyLimit):
@@ -290,6 +327,8 @@ class DirectedCash(Strategy):
             budget_rub=format(budget, "f"),
             lot=str(instrument.lot_size),
             tick=str(instrument.price_increment),
+            bid=str(quote.bid_price),
+            max_order_rub=self.profile.max_order_rub,
             ask=str(quote.ask_price),
             quote_ns=str(quote.ts_event),
         )
@@ -306,39 +345,59 @@ class DirectedCash(Strategy):
         if not isinstance(instrument, Equity):
             return "restricted"
         size = Quantity.from_decimal_dp(Decimal(request.units), instrument.size_precision)
-        price = Price.from_decimal_dp(Decimal(request.limit_price), instrument.price_precision)
-        if size.as_decimal() != request.units or price.as_decimal() != Decimal(request.limit_price):
+        price = _exact_price(request.limit_price, instrument)
+        if size.as_decimal() != request.units:
             return "restricted"
 
-        if isinstance(request, BuyStopLimit):
-            trigger = Price.from_decimal_dp(
-                Decimal(request.trigger_price),
-                instrument.price_precision,
-            )
-
-            if trigger.as_decimal() != Decimal(request.trigger_price):
-                return "restricted"
-            order = self.order_factory.stop_limit(
+        if isinstance(request, BuyBracket):
+            stop = _exact_price(request.stop_price, instrument)
+            profit = _exact_price(request.profit_price, instrument)
+            orders = self.order_factory.bracket(
                 self.instrument_id,
                 OrderSide.BUY,
                 size,
-                price,
-                trigger,
-                trigger_type=TriggerType.BID_ASK,
+                entry_order_type=OrderType.LIMIT,
+                entry_price=price,
                 time_in_force=TimeInForce.DAY,
+                sl_trigger_price=stop,
+                sl_trigger_type=TriggerType.BID_ASK,
+                sl_time_in_force=TimeInForce.DAY,
+                tp_price=profit,
+                tp_post_only=False,
+                tp_time_in_force=TimeInForce.DAY,
             )
+        elif isinstance(request, BuyStopLimit):
+            trigger = _exact_price(request.trigger_price, instrument)
+
+            orders = [
+                self.order_factory.stop_limit(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    size,
+                    price,
+                    trigger,
+                    trigger_type=TriggerType.BID_ASK,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            ]
         else:
-            order = self.order_factory.limit(
-                self.instrument_id,
-                OrderSide.BUY,
-                size,
-                price,
-                time_in_force=TimeInForce.DAY,
-            )
+            orders = [
+                self.order_factory.limit(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    size,
+                    price,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            ]
 
-        if not self.cache.can_release_order(order):
+        if not all(self.cache.can_release_order(order) for order in orders):
             return "restricted"
         self.remaining -= 1
         self.version = uuid.uuid4().hex
-        self.submit_order(order)
+
+        if isinstance(request, BuyBracket):
+            self.submit_order_list(orders)
+        else:
+            self.submit_order(orders[0])
         return "submit_requested"
