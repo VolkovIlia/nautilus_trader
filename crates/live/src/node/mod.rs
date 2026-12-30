@@ -2592,6 +2592,7 @@ impl LiveNode {
 
             for route in routes {
                 let instrument = route.instrument;
+                let lane = route.lane.clone();
                 let mut execution = self.kernel.exec_engine.borrow_mut();
                 anyhow::ensure!(
                     route.account == client.account_id()
@@ -2606,8 +2607,9 @@ impl LiveNode {
                     .borrow_mut()
                     .register_sandbox_bond_route(route)?;
                 let owner = client.clone();
-                execution.register_bond_cancel_route(
+                execution.register_bond_cancel_lane(
                     instrument,
+                    lane,
                     Rc::new(move |cmd| owner.cancel_order(cmd.clone())),
                 )?;
             }

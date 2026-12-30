@@ -17,6 +17,7 @@
 
 use std::{cell::RefCell, fmt::Debug, rc::Rc};
 
+use ahash::AHashSet;
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
@@ -30,12 +31,13 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
     },
     instruments::Bond,
+    orders::Order,
     types::Price,
 };
 use rust_decimal::Decimal;
 
-use super::{CancelOrder, SubmitOrder};
-use crate::msgbus;
+use super::{CancelOrder, SubmitOrder, TradingCommand};
+use crate::{cache::Cache, msgbus};
 
 /// Trusted command lane identity. The caller binds this to the account's
 /// financial projection and validates ownership before constructing the lane.
@@ -355,8 +357,107 @@ impl BondCommandLane {
         )
     }
 
-    /// Translate cancellation of an unfilled, locally reserved bond order.
-    /// The projection checks that the reservation exists and has not executed.
+    /// Snapshot a cancellation group before any wallet mutation or callback.
+    /// Batch order is retained. Cancel-all targets use stable client order ID order.
+    ///
+    /// # Errors
+    /// Returns an error if the envelope or any child conflicts with the owning lane,
+    /// cached order identity or pending cancellation.
+    pub fn plan_cancellations(
+        &self,
+        cache: &Cache,
+        command: &TradingCommand,
+        now: UnixNanos,
+    ) -> anyhow::Result<Vec<CancelOrder>> {
+        let trader = match command {
+            TradingCommand::CancelOrders(batch) => batch.trader_id,
+            TradingCommand::CancelAllOrders(all) => all.trader_id,
+            _ => anyhow::bail!("expected bond cancellation group"),
+        };
+        let account = AccountId::new_checked(&self.scope.account)?;
+        let client = command.client_id().or(self.client_id);
+        self.check_owner(
+            trader,
+            command.strategy_id().context("missing strategy")?,
+            client,
+        )?;
+        anyhow::ensure!(
+            command.ts_init() <= now && command.params().is_none(),
+            "unsupported bond cancellation group parameters or time"
+        );
+        let mut children = match command {
+            TradingCommand::CancelAllOrders(all) => {
+                let mut selected = Vec::new();
+
+                for order in cache.orders_open(
+                    None,
+                    Some(&all.instrument_id),
+                    Some(&self.strategy_id),
+                    Some(&account),
+                    all.order_side,
+                ) {
+                    if order.is_pending_cancel() {
+                        continue;
+                    }
+                    let mut child = CancelOrder::new(
+                        trader,
+                        client,
+                        self.strategy_id,
+                        all.instrument_id,
+                        order.client_order_id(),
+                        order.venue_order_id(),
+                        UUID4::new(),
+                        all.ts_init,
+                        None,
+                        all.correlation_id.or(Some(all.command_id)),
+                    );
+                    child.causation_id = Some(all.command_id);
+                    selected.push(child);
+                }
+                selected.sort_unstable_by_key(|cmd| cmd.client_order_id);
+                selected
+            }
+            TradingCommand::CancelOrders(batch) => {
+                anyhow::ensure!(!batch.cancels.is_empty(), "empty bond cancellation batch");
+                batch.cancels.clone()
+            }
+            _ => anyhow::bail!("expected bond cancellation group"),
+        };
+        let mut ids = AHashSet::new();
+        let mut commands = AHashSet::new();
+
+        for child in &mut children {
+            let id = child.client_order_id;
+            let order = cache
+                .order(&id)
+                .context("missing bond cancellation target")?;
+            anyhow::ensure!(
+                ids.insert(id)
+                    && commands.insert(child.command_id)
+                    && child.trader_id == trader
+                    && child.strategy_id == self.strategy_id
+                    && child.instrument_id == command.instrument_id()
+                    && child.client_id.or(client) == client
+                    && child.ts_init == command.ts_init()
+                    && child.params.is_none()
+                    && order.is_open()
+                    && order.account_id() == Some(account)
+                    && order.trader_id() == trader
+                    && order.strategy_id() == self.strategy_id
+                    && order.instrument_id() == child.instrument_id
+                    && cache.client_id(&id).copied() == client
+                    && order.venue_order_id() == child.venue_order_id
+                    && (!order.is_pending_cancel()
+                        || matches!(order.last_event(), OrderEventAny::PendingCancel(request) if request.causation_id == Some(child.command_id))),
+                "invalid bond cancellation target"
+            );
+            child.client_id = client;
+        }
+        Ok(children)
+    }
+
+    /// Translate cancellation of the unfilled remainder of a reserved bond order.
+    /// The projection checks that the reservation still exists.
     ///
     /// # Errors
     /// Returns an error if it encounters wrong owner, future command clocks and unsupported

@@ -621,6 +621,31 @@ impl SandboxExecutionClient {
         Ok(receipt)
     }
 
+    fn cancel_bond_group(
+        &self,
+        route: &SandboxBondRoute,
+        command: &TradingCommand,
+    ) -> anyhow::Result<()> {
+        let children = route.lane.plan_cancellations(
+            &self.cache.borrow(),
+            command,
+            self.clock.borrow().timestamp_ns(),
+        )?;
+
+        for child in children {
+            if self
+                .cache
+                .borrow()
+                .order(&child.client_order_id)
+                .is_some_and(|order| order.is_closed())
+            {
+                continue;
+            }
+            self.cancel_order(child)?;
+        }
+        Ok(())
+    }
+
     fn commit_cancel_bond_order(
         &self,
         projection: &mut FinancialProjection,
@@ -1326,6 +1351,13 @@ impl ExecutionClient for SandboxExecutionClient {
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
+        if let Some(route) = self
+            .bond_routes
+            .iter()
+            .find(|r| r.instrument == cmd.instrument_id)
+        {
+            return self.cancel_bond_group(route, &TradingCommand::CancelAllOrders(cmd));
+        }
         let mut inner = self.inner.borrow_mut();
         if inner.config.latency_model.is_none() {
             inner.apply_cancel_all_orders(&cmd);
@@ -1336,6 +1368,13 @@ impl ExecutionClient for SandboxExecutionClient {
     }
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        if let Some(route) = self
+            .bond_routes
+            .iter()
+            .find(|r| r.instrument == cmd.instrument_id)
+        {
+            return self.cancel_bond_group(route, &TradingCommand::CancelOrders(cmd));
+        }
         let mut inner = self.inner.borrow_mut();
         if inner.config.latency_model.is_none() {
             inner.apply_batch_cancel_orders(&cmd);

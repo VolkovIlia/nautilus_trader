@@ -2416,6 +2416,7 @@ async fn test_live_node_sandbox_bond_route(
     #[case] units: u32,
     #[case] allow_partial: bool,
     #[case] cancel_remainder: bool,
+    #[values("single", "batch", "all")] group: &str,
     trader_id: TraderId,
     account_id: AccountId,
     client_id: ClientId,
@@ -2717,22 +2718,65 @@ async fn test_live_node_sandbox_bond_route(
         }
 
         if !execute || cancel_remainder {
+            let venue_order = cache.borrow().order(&order_id).unwrap().venue_order_id();
             let cancel = CancelOrder::new(
                 trader_id,
                 None,
                 strategy_id,
                 id,
                 order_id,
-                None,
+                venue_order,
                 UUID4::new(),
                 now,
                 None,
                 None,
             );
-            node.kernel()
-                .exec_engine()
-                .borrow()
-                .execute(TradingCommand::CancelOrder(cancel));
+            let batch = |children| {
+                TradingCommand::CancelOrders(BatchCancelOrders::new(
+                    trader_id,
+                    None,
+                    strategy_id,
+                    id,
+                    children,
+                    UUID4::new(),
+                    now,
+                    None,
+                    None,
+                ))
+            };
+            let all = |side| {
+                TradingCommand::CancelAllOrders(CancelAllOrders::new(
+                    trader_id,
+                    None,
+                    strategy_id,
+                    id,
+                    Some(side),
+                    UUID4::new(),
+                    now,
+                    None,
+                    None,
+                ))
+            };
+            let exec = node.kernel().exec_engine();
+            let before = projection.borrow().revision();
+            let command = match group {
+                "batch" => {
+                    let mut wrong = cancel.clone();
+                    wrong.client_order_id = ClientOrderId::from("MISSING");
+                    wrong.command_id = UUID4::new();
+                    exec.borrow().execute(batch(vec![cancel.clone(), wrong]));
+                    exec.borrow()
+                        .execute(batch(vec![cancel.clone(), cancel.clone()]));
+                    batch(vec![cancel])
+                }
+                "all" => {
+                    exec.borrow().execute(all(OrderSide::Sell));
+                    all(OrderSide::Buy)
+                }
+                _ => TradingCommand::CancelOrder(cancel),
+            };
+            assert_eq!(projection.borrow().revision(), before);
+            exec.borrow().execute(command);
             assert_eq!(
                 cache.borrow().order(&order_id).unwrap().status(),
                 OrderStatus::Canceled

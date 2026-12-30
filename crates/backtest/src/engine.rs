@@ -2442,8 +2442,9 @@ impl BacktestEngine {
         self.kernel
             .exec_engine
             .borrow_mut()
-            .register_bond_cancel_route(
+            .register_bond_cancel_lane(
                 id,
+                lane.clone(),
                 Rc::new(move |cmd| {
                     let digest = evidence.cancellation(cmd)?;
                     module.cancel_native_order(&lane, cmd, digest)?;
@@ -7679,12 +7680,13 @@ mod tests {
     #[case(2)]
     fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions(
         #[case] mode: u8,
+        #[values(false, true)] batch: bool,
         #[values(None, Some("O-FILL"), Some("O-CANCEL"), Some("O-EXPIRE"))] implicit: Option<
             &'static str,
         >,
     ) {
         use nautilus_common::messages::execution::{
-            CancelOrder, SubmitOrder, TradingCommand, bond::BondCommandLane,
+            BatchCancelOrders, CancelOrder, SubmitOrder, TradingCommand, bond::BondCommandLane,
         };
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
@@ -8042,20 +8044,36 @@ mod tests {
                 assert_eq!(cache.borrow().position_id(&id), Some(&expected));
                 ids.push(id);
             }
-            let venue_order = cache.borrow().order(&ids[1]).unwrap().venue_order_id();
-            exec.borrow()
-                .execute(TradingCommand::CancelOrder(CancelOrder::new(
+            let cancel = |id| {
+                CancelOrder::new(
                     lane.trader_id,
                     None,
                     lane.strategy_id,
                     instrument,
-                    ids[1],
-                    venue_order,
+                    id,
+                    cache.borrow().order(&id).unwrap().venue_order_id(),
                     UUID4::new(),
                     trade,
                     None,
                     None,
-                )));
+                )
+            };
+            let command = if batch {
+                TradingCommand::CancelOrders(BatchCancelOrders::new(
+                    lane.trader_id,
+                    None,
+                    lane.strategy_id,
+                    instrument,
+                    vec![cancel(ids[1]), cancel(ids[2])],
+                    UUID4::new(),
+                    trade,
+                    None,
+                    None,
+                ))
+            } else {
+                TradingCommand::CancelOrder(cancel(ids[1]))
+            };
+            exec.borrow().execute(command);
             assert_eq!(
                 cache.borrow().order(&ids[1]).unwrap().status(),
                 OrderStatus::Canceled
@@ -8074,7 +8092,15 @@ mod tests {
                     .positions(None, None, None, Some(&account), None)
                     .is_empty()
             );
-            assert_eq!(handle.projection().revision(), 4);
+            assert_eq!(
+                cache.borrow().order(&ids[2]).unwrap().status(),
+                if batch {
+                    OrderStatus::Canceled
+                } else {
+                    OrderStatus::Accepted
+                }
+            );
+            assert_eq!(handle.projection().revision(), if batch { 5 } else { 4 });
         });
         engine
             .kernel
@@ -8139,7 +8165,11 @@ mod tests {
                 .order(&ClientOrderId::from("O-EXPIRE"))
                 .unwrap()
                 .status(),
-            OrderStatus::Expired
+            if batch {
+                OrderStatus::Canceled
+            } else {
+                OrderStatus::Expired
+            }
         );
         assert!(
             cache

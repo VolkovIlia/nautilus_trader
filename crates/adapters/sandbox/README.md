@@ -69,6 +69,13 @@ whole-lot fill. Other providers require enough volume for the entire order.
 A same-price update only makes volume above the consumed size available.
 Order lists are unsupported on this route.
 
+Use `strategy.cancel_orders(client_order_ids)` to cancel selected orders
+on the same issue. The financial owner validates the full batch before
+releasing any reserve, then processes each cancellation separately.
+Use `strategy.cancel_all_orders(instrument_id, order_side, strategy_only=False)`
+to select the registered wallet's open orders by side. Omit the side to
+select both sides. A partial fill remains due for settlement in either case.
+
 The client clock processes expiry and settlement even between quotes.
 Read reserves, pending settlement and settled title through
 `Portfolio::bond_account_snapshot`. The wallet is exclusive to dated

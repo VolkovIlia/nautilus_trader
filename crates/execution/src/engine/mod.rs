@@ -69,6 +69,7 @@ use nautilus_common::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
             DEFERRED_COMMISSION_KEY, EXECUTION_FACT_TOPIC, ExecutionFactBatch, ModifyOrder,
             QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList, TradingCommand,
+            bond::BondCommandLane,
         },
     },
     msgbus::{
@@ -162,6 +163,7 @@ pub struct ExecutionEngine {
     instrument_close_venues: AHashSet<Venue>,
     external_clients: HashSet<ClientId>,
     bond_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
+    bond_cancel_lanes: AHashMap<InstrumentId, BondCommandLane>,
     futures_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
     mixed_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
     pos_id_generator: PositionIdGenerator,
@@ -349,6 +351,7 @@ impl ExecutionEngine {
             instrument_close_venues: AHashSet::new(),
             external_clients,
             bond_cancel_routes: AHashMap::new(),
+            bond_cancel_lanes: AHashMap::new(),
             futures_cancel_routes: AHashMap::new(),
             mixed_cancel_routes: AHashMap::new(),
             pos_id_generator: PositionIdGenerator::new(trader_id, clock),
@@ -4563,6 +4566,79 @@ impl ExecutionEngine {
         Ok(())
     }
 
+    /// Register single and grouped cancellation for an isolated bond wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the instrument or route is invalid or already registered.
+    pub fn register_bond_cancel_lane(
+        &mut self,
+        instrument: InstrumentId,
+        lane: BondCommandLane,
+        route: BondCancelRoute,
+    ) -> anyhow::Result<()> {
+        self.register_bond_cancel_route(instrument, route)?;
+        self.bond_cancel_lanes.insert(instrument, lane);
+        Ok(())
+    }
+
+    fn route_bond_cancellations(&self, command: &TradingCommand) -> bool {
+        let instrument = command.instrument_id();
+        let Some(lane) = self.bond_cancel_lanes.get(&instrument) else {
+            return false;
+        };
+        // A broker reporting settlement retains its own execution path.
+        if command.client_id().is_some_and(|id| {
+            self.clients
+                .get(&id)
+                .is_some_and(|entry| entry.client.reports_bond_settlement(instrument))
+        }) || matches!(command, TradingCommand::CancelOrders(batch) if !batch.cancels.is_empty() && batch.cancels.iter().all(|cmd| {
+            let account = self.cache.borrow().order(&cmd.client_order_id).and_then(|order| order.account_id());
+            self.is_reported_bond(instrument, account)
+        })) {
+            return false;
+        }
+        let plan = lane.plan_cancellations(
+            &self.cache.borrow(),
+            command,
+            self.clock.borrow().timestamp_ns(),
+        );
+
+        match plan {
+            Ok(children) => {
+                let route = &self.bond_cancel_routes[&instrument];
+
+                for child in children {
+                    // A previous callback can close a later target.
+                    if self
+                        .cache
+                        .borrow()
+                        .order(&child.client_order_id)
+                        .is_some_and(|order| order.is_closed())
+                    {
+                        continue;
+                    }
+
+                    if let Err(e) = route(&child) {
+                        self.reject_bond_cancel(&child, &format!("{e:#}"));
+                        log::warn!("Dated bond cancellation failed: {e:#}");
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("Invalid dated bond cancellation group: {e:#}");
+
+                if let TradingCommand::CancelOrders(batch) = command {
+                    for child in &batch.cancels {
+                        if self.matches_mixed_cancel(child) {
+                            self.reject_bond_cancel(child, &format!("{e:#}"));
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     #[must_use]
     pub fn has_bond_cancel_route(&self, instrument: InstrumentId) -> bool {
         self.bond_cancel_routes.contains_key(&instrument)
@@ -4830,6 +4906,14 @@ impl ExecutionEngine {
             if let Err(e) = route(cmd) {
                 self.reject_bond_cancel(cmd, &format!("{e:#}"));
             }
+            return;
+        }
+
+        if matches!(
+            &command,
+            TradingCommand::CancelOrders(_) | TradingCommand::CancelAllOrders(_)
+        ) && self.route_bond_cancellations(&command)
+        {
             return;
         }
 
