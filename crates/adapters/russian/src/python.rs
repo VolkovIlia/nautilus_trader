@@ -73,7 +73,7 @@ use crate::{
         CashOrderPrice, OrderFunding, ProductionCashHistoryAudit, ProductionMarginAudit,
         ProductionOrderPreview, ProductionOrderPreviewRequest,
     },
-    production_risk::{CashExposureLimits, ProductionCashRisk},
+    production_risk::{CashExposureLimits, CashTradingLimits, ProductionCashRisk},
     provider::{
         FuturesOrderMargin, InstrumentManifest, OptionOrderPremium, TBankInstrumentProvider,
         TBankInstrumentUniverse, VerifiedInstrument,
@@ -2577,6 +2577,64 @@ impl PyTBankHistoryClient {
                 PyTBankCashOpening::from(inner),
                 value,
             ))
+        })
+    }
+
+    /// Reconcile Moscow midnight and retain the opening valuation and cash order limits.
+    /// On Unix, optionally publish the archive before returning the digest and bytes.
+    #[pyo3(signature = (provider, limits_json, *, max_span_ns=120_000_000_000, max_pages=10, broker_report_tasks=None, directory=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit audit bounds, reports and storage"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
+    fn archive_production_cash_rollover<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        limits_json: &str,
+        max_span_ns: u64,
+        max_pages: usize,
+        broker_report_tasks: Option<Vec<String>>,
+        directory: Option<PathBuf>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let limits = serde_json::from_str::<CashTradingLimits>(limits_json)
+            .map_err(|_| to_pyvalue_err("invalid production cash trading limits"))?;
+        let tasks = broker_report_tasks.map(parse_broker_tasks).transpose()?;
+
+        if directory
+            .as_ref()
+            .is_some_and(|path| !cfg!(unix) || !path.is_absolute() || !path.is_dir())
+        {
+            return Err(to_pyvalue_err(
+                "expected an absolute Unix archive directory",
+            ));
+        }
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (digest, bytes) = provider
+                .get()
+                .universe
+                .archive_production_cash_rollover(
+                    &client,
+                    limits,
+                    max_span_ns,
+                    max_pages,
+                    tasks.as_deref(),
+                )
+                .await
+                .map_err(to_pyruntime_err)?;
+            #[cfg(unix)]
+            if let Some(directory) = directory {
+                let bytes = bytes.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::tbank::persist_archive(&directory, &bytes)
+                })
+                .await
+                .map_err(to_pyruntime_err)?
+                .map_err(to_pyruntime_err)?;
+            }
+            Python::attach(|py| (digest, PyBytes::new(py, &bytes)).into_py_any(py))
         })
     }
 
@@ -5879,12 +5937,25 @@ impl PyTBankCashHistoryAudit {
         max_span_ns: u64,
         directory: Option<PathBuf>,
     ) -> PyResult<(String, Bound<'py, PyBytes>)> {
-        let limits = serde_json::from_str(limits_json)
-            .map_err(|_| to_pyvalue_err("invalid production cash day limits"))?;
         let (digest, bytes) = py
             .detach(|| {
-                self.inner
-                    .cash_risk_archive(&previous.inner, &opening.inner, limits, max_span_ns)
+                if let Ok(limits) = serde_json::from_str::<CashTradingLimits>(limits_json) {
+                    self.inner.cash_trading_archive(
+                        &previous.inner,
+                        &opening.inner,
+                        limits,
+                        max_span_ns,
+                    )
+                } else {
+                    let limits = serde_json::from_str(limits_json)
+                        .map_err(|_| anyhow::anyhow!("invalid production cash day limits"))?;
+                    self.inner.cash_risk_archive(
+                        &previous.inner,
+                        &opening.inner,
+                        limits,
+                        max_span_ns,
+                    )
+                }
             })
             .map_err(to_pyvalue_err)?;
 
@@ -7888,11 +7959,10 @@ pub(crate) fn check_cash_order_binding(
 }
 
 #[cfg(test)]
-pub(crate) fn check_cancellation_policy(
+fn production_observer(
     execution: TBankProductionExecutionConfig,
-    risk: &crate::production_risk::ProductionDerivativeRisk,
-) {
-    let observer = PyTBankProductionExecutionClientConfig {
+) -> PyTBankProductionExecutionClientConfig {
+    PyTBankProductionExecutionClientConfig {
         execution,
         max_list_age_ns: None,
         max_reprice_book_age_ns: None,
@@ -7907,7 +7977,71 @@ pub(crate) fn check_cancellation_policy(
         allow_immediate_limits: false,
         allow_delivery_fok: false,
         allow_delivery_ioc: false,
-    };
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn check_trading_archive(
+    execution: TBankProductionExecutionConfig,
+    limits: &CashTradingLimits,
+    expected: &crate::execution_client::CashOrderLimits,
+) {
+    use crate::production_risk::tests::{boundary_audit, opening_limits};
+    let json = serde_json::to_string(limits).unwrap();
+    let observer = production_observer(execution);
+    Python::initialize();
+    Python::attach(|py| {
+        let audit = |offset| PyTBankCashHistoryAudit::from(boundary_audit(offset, true));
+        let opening = PyTBankCashOpening::from(opening_limits().1);
+        let (digest, bytes) = audit(0)
+            .cash_risk_archive(py, &audit(-1), &opening, &json, 1, None)
+            .unwrap();
+        let later = audit(12);
+        let bind = |config: &PyTBankProductionExecutionClientConfig, key: &str| {
+            config.with_restored_cash_risk(py, &later, &opening, &json, bytes.as_bytes(), key)
+        };
+        assert!(bind(&observer, "wrong").is_err());
+        let restored = bind(&observer, &digest).unwrap();
+        assert!(bind(&restored, &digest).is_err());
+        assert!(observer.cash_daily_equity(&later, 0).is_err());
+        assert!(restored.cash_daily_equity(&later, -1).is_err());
+        let equity = restored.cash_daily_equity(&later, 100).unwrap();
+        assert_eq!(equity.inner.floor_rub_nanos, 801);
+        assert!(!equity.inner.above_floor());
+        assert!(
+            restored
+                .cash_daily_equity(&later, 99)
+                .unwrap()
+                .inner
+                .above_floor()
+        );
+        assert_eq!(
+            restored
+                .cash_order_limits_json(expected.instrument_id)
+                .unwrap()
+                .unwrap(),
+            serde_json::to_string(expected).unwrap(),
+        );
+        assert!(
+            restored
+                .with_cash_order_value_limit(limits.orders.max_order_value_rub_nanos + 1)
+                .is_err()
+        );
+        assert!(
+            observer
+                .cash_order_limits_json(expected.instrument_id)
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn check_cancellation_policy(
+    execution: TBankProductionExecutionConfig,
+    risk: &crate::production_risk::ProductionDerivativeRisk,
+) {
+    let observer = production_observer(execution);
     let profile = serde_json::to_string(risk).unwrap();
     let policy = observer.with_derivative_cancellation(&profile).unwrap();
     assert!(observer.contract_policy.is_none());
@@ -8370,6 +8504,60 @@ impl PyTBankProductionExecutionClientConfig {
     #[getter]
     fn equity_order_scope(&self) -> Vec<InstrumentId> {
         self.execution.equity_order_scope()
+    }
+
+    /// Bind an archived DAY policy to a fresh observer configuration.
+    /// Requires the original day and order limits, a trusted digest and a fresh audit.
+    fn with_restored_cash_risk(
+        &self,
+        py: Python<'_>,
+        audit: &PyTBankCashHistoryAudit,
+        opening: &PyTBankCashOpening,
+        limits_json: &str,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        digest: &str,
+    ) -> PyResult<Self> {
+        if self.risk.is_some() || self.contract_policy.is_some() {
+            return Err(to_pyvalue_err("production order policy already configured"));
+        }
+        let limits: CashTradingLimits = serde_json::from_str(limits_json)
+            .map_err(|_| to_pyvalue_err("invalid production cash trading limits"))?;
+        let profile = py
+            .detach(|| {
+                self.execution.restored_cash_profile(
+                    &audit.inner,
+                    &opening.inner,
+                    &limits,
+                    archive,
+                    digest,
+                )
+            })
+            .map_err(to_pyvalue_err)?;
+        let orders = limits.orders;
+        let mut config = self.clone();
+        config.risk = Some(profile);
+        config.exposure_limits = Some(orders.exposure);
+        config.max_working_orders = orders.max_working_orders;
+        config.max_working_orders_per_instrument = orders.max_working_orders_per_instrument;
+        config.max_order_value_rub_nanos = Some(orders.max_order_value_rub_nanos);
+        config.clone().into_native()?;
+        Ok(config)
+    }
+
+    /// Inspect the installed daily equity floor after estimated outstanding and proposed fees.
+    fn cash_daily_equity(
+        &self,
+        audit: &PyTBankCashHistoryAudit,
+        fees_rub_nanos: i128,
+    ) -> PyResult<PyTBankDailyCashEquity> {
+        let config = self.clone().into_native()?;
+        let inner = TBankProductionExecutionFactory::cash_daily_equity(
+            config.as_ref(),
+            &audit.inner,
+            fees_rub_nanos,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(PyTBankDailyCashEquity { inner })
     }
 
     /// Bound submitted limit value per cash buy or sale, including accrued

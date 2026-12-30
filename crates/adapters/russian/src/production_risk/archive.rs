@@ -3,7 +3,9 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use super::{ProductionCashDayLimits, ProductionCashRisk};
+use super::{
+    CashExposureLimits, ProductionAdmissionRisk, ProductionCashDayLimits, ProductionCashRisk,
+};
 use crate::{
     history_recovery::ProductionCashOpening, production_cash::ProductionCashHistoryAudit,
     tbank::evidence_digest,
@@ -11,10 +13,44 @@ use crate::{
 
 const MAX_BYTES: usize = 1024 * 1024;
 
+/// Complete daily cash limits for independent DAY orders on shares, funds and bonds.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CashTradingLimits {
+    pub day: ProductionCashDayLimits,
+    pub orders: CashAdmissionLimits,
+}
+
+/// Order and account caps retained together with the original daily floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CashAdmissionLimits {
+    pub exposure: CashExposureLimits,
+    pub max_order_value_rub_nanos: i128,
+    pub max_working_orders: usize,
+    pub max_working_orders_per_instrument: usize,
+}
+
+impl CashAdmissionLimits {
+    pub(crate) fn validate(self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_order_value_rub_nanos > 0,
+            "invalid cash order value limit"
+        );
+        ProductionAdmissionRisk::validate_capacity(
+            self.max_working_orders,
+            self.max_working_orders_per_instrument,
+            Some(self.exposure),
+        )
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CashRiskArchive {
     version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orders: Option<CashAdmissionLimits>,
     profile: ProductionCashRisk,
     before: (u64, u64),
     after: (u64, u64),
@@ -83,9 +119,42 @@ impl ProductionCashHistoryAudit {
         limits: ProductionCashDayLimits,
         max_span_ns: u64,
     ) -> anyhow::Result<(String, Vec<u8>)> {
+        self.archive_profile(previous, opening, limits, max_span_ns, None)
+    }
+
+    /// Retain the audited daily floor and mandatory order, exposure and capacity limits.
+    ///
+    /// # Errors
+    /// Returns an error if either audit, the opening or any operator limit is invalid.
+    pub fn cash_trading_archive(
+        &self,
+        previous: &Self,
+        opening: &ProductionCashOpening,
+        limits: CashTradingLimits,
+        max_span_ns: u64,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        limits.orders.validate()?;
+        self.archive_profile(
+            previous,
+            opening,
+            limits.day,
+            max_span_ns,
+            Some(limits.orders),
+        )
+    }
+
+    fn archive_profile(
+        &self,
+        previous: &Self,
+        opening: &ProductionCashOpening,
+        limits: ProductionCashDayLimits,
+        max_span_ns: u64,
+        orders: Option<CashAdmissionLimits>,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
         let profile = self.prepare_cash_risk(previous, opening, limits, max_span_ns)?;
         let bytes = serde_json::to_vec(&CashRiskArchive {
-            version: 1,
+            version: if orders.is_some() { 2 } else { 1 },
+            orders,
             profile,
             before: (
                 previous.window.started_at.as_u64(),
@@ -114,6 +183,28 @@ impl ProductionCashHistoryAudit {
         archive: &[u8],
         digest: &str,
     ) -> anyhow::Result<ProductionCashRisk> {
+        self.restore_profile(opening, limits, archive, digest, None)
+    }
+
+    pub(crate) fn restore_trading_profile(
+        &self,
+        opening: &ProductionCashOpening,
+        limits: &CashTradingLimits,
+        archive: &[u8],
+        digest: &str,
+    ) -> anyhow::Result<ProductionCashRisk> {
+        limits.orders.validate()?;
+        self.restore_profile(opening, &limits.day, archive, digest, Some(limits.orders))
+    }
+
+    fn restore_profile(
+        &self,
+        opening: &ProductionCashOpening,
+        limits: &ProductionCashDayLimits,
+        archive: &[u8],
+        digest: &str,
+        orders: Option<CashAdmissionLimits>,
+    ) -> anyhow::Result<ProductionCashRisk> {
         anyhow::ensure!(
             archive.len() <= MAX_BYTES && evidence_digest(archive) == digest,
             "cash risk archive digest mismatch"
@@ -126,7 +217,8 @@ impl ProductionCashHistoryAudit {
             .checked_mul(1_000_000_000)
             .context("invalid cash opening timestamp")?;
         anyhow::ensure!(
-            saved.version == 1
+            saved.version == (if orders.is_some() { 2 } else { 1 })
+                && saved.orders == orders
                 && saved.before.0 <= saved.before.1
                 && saved.before.1 < start
                 && start <= saved.after.0

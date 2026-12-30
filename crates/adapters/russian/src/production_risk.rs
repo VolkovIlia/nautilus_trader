@@ -6,6 +6,7 @@ mod derivatives;
 use std::{borrow::Cow, collections::HashMap, fmt::Display};
 
 use anyhow::Context;
+pub use archive::{CashAdmissionLimits, CashTradingLimits};
 pub use derivatives::ProductionDerivativeRisk;
 pub(crate) use derivatives::{
     DayGroup, DerivativeAdmission, DerivativeFunding, verify_option_charge,
@@ -209,7 +210,7 @@ impl crate::production_cash::ProductionCashHistoryAudit {
 }
 
 /// Additional buy-side limits in billionths of a ruble.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CashExposureLimits {
     /// Maximum estimated debit, including accrued interest and commission.
@@ -769,7 +770,7 @@ pub(crate) mod tests {
         (profile, audit)
     }
 
-    fn boundary_audit(
+    pub(crate) fn boundary_audit(
         offset: i64,
         carried: bool,
     ) -> crate::production_cash::ProductionCashHistoryAudit {
@@ -865,7 +866,7 @@ pub(crate) mod tests {
         assert!(current.daily_reference_rub_nanos(&previous, 10).is_err());
     }
 
-    fn opening_limits() -> (
+    pub(crate) fn opening_limits() -> (
         ProductionCashDayLimits,
         crate::history_recovery::ProductionCashOpening,
     ) {
@@ -883,6 +884,140 @@ pub(crate) mod tests {
             holdings: HashMap::from([(InstrumentId::from("TEST.MOEX"), 1)]),
         };
         (limits, opening)
+    }
+
+    #[rstest::rstest]
+    fn trading_archive_restores_all_caps_and_rejects_profile_only_fallback() {
+        use crate::execution_client::{
+            TBankProductionExecutionConfig, TBankProductionExecutionFactory,
+            TBankReconciliationConfig,
+        };
+
+        let (day, opening) = opening_limits();
+        let orders = CashAdmissionLimits {
+            exposure: CashExposureLimits {
+                max_purchase_rub_nanos: 900_000_000_001,
+                max_gross_exposure_rub_nanos: 3_000_000_000_002,
+            },
+            max_order_value_rub_nanos: 1_000_000_000_003,
+            max_working_orders: 3,
+            max_working_orders_per_instrument: 2,
+        };
+        let limits = CashTradingLimits { day, orders };
+        let (item, terms) = fixture();
+        let instrument = terms.instrument;
+        let directory = tempfile::tempdir().unwrap();
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: limits.day.broker_account.clone(),
+                token: "test-token".to_owned().into(),
+                journal_path: directory.path().join("unused"),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![item],
+            },
+            instrument,
+            terms: vec![terms],
+            additional_instruments: vec![],
+            max_age_ns: 10,
+        };
+        let prior = boundary_audit(-1, true);
+        let current = boundary_audit(0, true);
+        let later = boundary_audit(42, true);
+        let (digest, bytes) = current
+            .cash_trading_archive(&prior, &opening, limits.clone(), 1)
+            .unwrap();
+        let restored = config
+            .clone()
+            .with_restored_cash_risk(&later, &opening, &limits, &bytes, &digest)
+            .unwrap();
+        let row = TBankProductionExecutionFactory::cash_order_limits(restored.as_ref(), instrument)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.max_order_value_rub_nanos,
+            Some(orders.max_order_value_rub_nanos)
+        );
+        assert_eq!(
+            row.max_purchase_rub_nanos,
+            Some(orders.exposure.max_purchase_rub_nanos)
+        );
+        assert_eq!(
+            row.max_gross_exposure_rub_nanos,
+            Some(orders.exposure.max_gross_exposure_rub_nanos)
+        );
+        assert_eq!(row.max_working_orders, 3);
+        assert_eq!(row.max_working_orders_per_instrument, 2);
+        assert!(!row.allow_order_lists);
+        assert!(
+            later
+                .restore_cash_risk(&opening, &limits.day, &bytes, &digest)
+                .is_err()
+        );
+        let (old_digest, old_bytes) = current
+            .cash_risk_archive(&prior, &opening, limits.day.clone(), 1)
+            .unwrap();
+        assert!(
+            later
+                .restore_trading_profile(&opening, &limits, &old_bytes, &old_digest)
+                .is_err()
+        );
+        let mut foreign = config.clone();
+        foreign.reconciliation.broker_account = "other".into();
+        assert!(
+            foreign
+                .with_restored_cash_risk(&later, &opening, &limits, &bytes, &digest)
+                .is_err()
+        );
+        #[cfg(feature = "python")]
+        crate::python::check_trading_archive(config, &limits, &row);
+        assert!(directory.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case("purchase")]
+    #[case("gross")]
+    #[case("value")]
+    #[case("working")]
+    #[case("per_instrument")]
+    fn trading_archive_rejects_changed_or_invalid_caps(#[case] field: &str) {
+        let (day, opening) = opening_limits();
+        let mut limits = CashTradingLimits {
+            day,
+            orders: CashAdmissionLimits {
+                exposure: CashExposureLimits {
+                    max_purchase_rub_nanos: 20,
+                    max_gross_exposure_rub_nanos: 30,
+                },
+                max_order_value_rub_nanos: 10,
+                max_working_orders: 3,
+                max_working_orders_per_instrument: 1,
+            },
+        };
+        let prior = boundary_audit(-1, true);
+        let current = boundary_audit(0, true);
+        let later = boundary_audit(42, true);
+        let save = |limits| current.cash_trading_archive(&prior, &opening, limits, 1);
+        let (digest, bytes) = save(limits.clone()).unwrap();
+        for change in [1, 0] {
+            let orders = &mut limits.orders;
+            match field {
+                "purchase" => orders.exposure.max_purchase_rub_nanos = 21 * change,
+                "gross" => orders.exposure.max_gross_exposure_rub_nanos = 31 * change,
+                "value" => orders.max_order_value_rub_nanos = 11 * change,
+                "working" => orders.max_working_orders = if change == 1 { 4 } else { 0 },
+                "per_instrument" => {
+                    orders.max_working_orders_per_instrument = if change == 1 { 2 } else { 0 }
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                later
+                    .restore_trading_profile(&opening, &limits, &bytes, &digest)
+                    .is_err()
+            );
+        }
+        assert!(save(limits).is_err());
     }
 
     #[rstest::rstest]

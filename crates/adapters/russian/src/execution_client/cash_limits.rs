@@ -9,7 +9,61 @@ use nautilus_model::{
 use serde::Serialize;
 
 use super::*;
-use crate::{orders::PreparedOrder, production_risk::ProductionAdmissionRisk, tbank::Environment};
+use crate::{
+    history_recovery::ProductionCashOpening,
+    orders::PreparedOrder,
+    production_cash::ProductionCashHistoryAudit,
+    production_risk::{CashTradingLimits, ProductionAdmissionRisk},
+    tbank::Environment,
+};
+
+impl TBankProductionExecutionConfig {
+    /// Recover independent DAY order limits from a trusted same-day cash archive.
+    /// No broker connection is opened and no journal is created by this method.
+    ///
+    /// # Errors
+    /// Returns an error if audits, limits, account or instrument scope conflict.
+    pub fn with_restored_cash_risk(
+        self,
+        audit: &ProductionCashHistoryAudit,
+        opening: &ProductionCashOpening,
+        limits: &CashTradingLimits,
+        archive: &[u8],
+        digest: &str,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        let risk = self.restored_cash_profile(audit, opening, limits, archive, digest)?;
+        let orders = limits.orders;
+        let config = self.with_instrument_order_limits(
+            risk,
+            Some(orders.exposure),
+            orders.max_working_orders,
+            orders.max_working_orders_per_instrument,
+        );
+        with_cash_order_value_limit(config.as_ref(), orders.max_order_value_rub_nanos)
+    }
+
+    pub(crate) fn restored_cash_profile(
+        &self,
+        audit: &ProductionCashHistoryAudit,
+        opening: &ProductionCashOpening,
+        limits: &CashTradingLimits,
+        archive: &[u8],
+        digest: &str,
+    ) -> anyhow::Result<ProductionCashRisk> {
+        let risk = audit.restore_trading_profile(opening, limits, archive, digest)?;
+        let broker = &self.reconciliation;
+        let scope = std::iter::once(self.instrument)
+            .chain(self.additional_instruments.iter().copied())
+            .collect::<Vec<_>>();
+        let inventory = broker
+            .instruments
+            .iter()
+            .map(|item| item.manifest.clone())
+            .collect::<Vec<_>>();
+        validate_production_scope(&inventory, &broker.broker_account, &scope, Some(&risk))?;
+        Ok(risk)
+    }
+}
 
 /// Configured limits for direct, fully funded production limit orders.
 /// The account, session, holdings, daily loss and working orders are checked at dispatch.
@@ -245,6 +299,27 @@ impl TBankSandboxExecutionFactory {
 }
 
 impl TBankProductionExecutionFactory {
+    /// Evaluate the daily equity floor of a configured cash client without placing orders.
+    ///
+    /// # Errors
+    /// Returns an error if no cash policy is installed or the audit or fees are inconsistent.
+    pub fn cash_daily_equity(
+        config: &dyn ClientConfig,
+        audit: &ProductionCashHistoryAudit,
+        fees_rub_nanos: i128,
+    ) -> anyhow::Result<crate::production_risk::DailyCashEquity> {
+        let (base, _) = list_age_config(config);
+        let policy = base
+            .as_any()
+            .downcast_ref::<ProfiledProductionConfig>()
+            .context("daily equity requires a production cash profile")?;
+        anyhow::ensure!(
+            policy.risk.profile.broker_account == policy.execution.reconciliation.broker_account,
+            "cash profile account mismatch"
+        );
+        audit.daily_equity(&policy.risk.profile, fees_rub_nanos)
+    }
+
     /// Check a standalone cash limit using the configured reference snapshot.
     /// No broker I/O, journal access or reservation is performed. Dispatch
     /// still checks the current account, fees, session and refreshed listing.

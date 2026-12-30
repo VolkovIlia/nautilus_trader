@@ -712,6 +712,16 @@ class TBankHistoryClient:
     ) -> typing.Awaitable[
         tuple[TBankCashHistoryAudit, TBankCashHistoryAudit, TBankCashOpening, int]
     ]: ...
+    def archive_production_cash_rollover(
+        self,
+        provider: TBankInstrumentProvider,
+        limits_json: str,
+        *,
+        max_span_ns: int = ...,
+        max_pages: int = 10,
+        broker_report_tasks: typing.Sequence[str] | None = None,
+        directory: str | os.PathLike | pathlib.Path | None = None,
+    ) -> typing.Awaitable[tuple[str, bytes]]: ...
     def futures_order_margin(
         self,
         provider: TBankInstrumentProvider,
@@ -1372,6 +1382,17 @@ class TBankProductionExecutionClientConfig:
         cache_directory: str | os.PathLike | pathlib.Path | None = None,
         offline: bool = False,
     ) -> TBankDataClientConfig: ...
+    def with_restored_cash_risk(
+        self,
+        audit: TBankCashHistoryAudit,
+        opening: TBankCashOpening,
+        limits_json: str,
+        archive: bytes,
+        digest: str,
+    ) -> TBankProductionExecutionClientConfig: ...
+    def cash_daily_equity(
+        self, audit: TBankCashHistoryAudit, fees_rub_nanos: int
+    ) -> TBankDailyCashEquity: ...
     def with_cash_order_value_limit(
         self, max_order_value_rub_nanos: int
     ) -> TBankProductionExecutionClientConfig: ...

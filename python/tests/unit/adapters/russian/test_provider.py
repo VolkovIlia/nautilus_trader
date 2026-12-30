@@ -7444,6 +7444,67 @@ async def test_production_cash_rollover_validates_scope_and_deadline_before_wait
 
 
 @pytest.mark.asyncio
+async def test_production_cash_rollover_archive_validates_limits_before_waiting(
+    tmp_path: Path,
+) -> None:
+    """
+    Reject malformed or incomplete trading policies before a rollover can start.
+    """
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+    client = TBankHistoryClient("production", "test-token")
+
+    day = {
+        "broker_account": "account",
+        "day_start_secs": 21 * 3600,
+        "strategy_id": "CASH-001",
+        "max_daily_loss_rub_nanos": 100_000_000_000,
+        "limits": {"SBER-TQBR.MOEX": {"max_order_units": 10, "max_position_units": 20}},
+    }
+
+    orders = {
+        "max_order_value_rub_nanos": 1_000_000_000_000,
+        "max_working_orders": 2,
+        "max_working_orders_per_instrument": 1,
+        "exposure": {
+            "max_purchase_rub_nanos": 1_000_000_000_000,
+            "max_gross_exposure_rub_nanos": 3_000_000_000_000,
+        },
+    }
+
+    capture = client.archive_production_cash_rollover
+    policy = json.dumps({"day": day, "orders": orders})
+    with pytest.raises(RuntimeError, match="requires the next Moscow midnight"):
+        await capture(provider, policy)
+    with pytest.raises(RuntimeError, match="production endpoint required"):
+        await sandbox.archive_production_cash_rollover(provider, policy)
+    with pytest.raises(ValueError, match="absolute Unix archive directory"):
+        await capture(provider, policy, directory=tmp_path / "missing")
+    with pytest.raises(RuntimeError, match="task count"):
+        await capture(provider, policy, broker_report_tasks=[])
+    with pytest.raises(RuntimeError, match="invalid cash order value limit"):
+        await capture(
+            provider,
+            json.dumps({"day": day, "orders": orders | {"max_order_value_rub_nanos": 0}}),
+        )
+    with pytest.raises(RuntimeError, match="invalid cash rollover trading scope"):
+        await capture(provider, policy.replace("SBER-TQBR", "OTHER-TQBR"))
+
+    for invalid in (
+        json.dumps(day),
+        json.dumps({"day": day | {"opening_equity_rub_nanos": 123}, "orders": orders}),
+        policy.replace('"orders":', '"orders": {}, "orders":'),
+        policy.replace(
+            '"limits": {',
+            '"limits": {"SBER-TQBR.MOEX": {"max_order_units": 1, "max_position_units": 1},',
+        ),
+    ):
+        with pytest.raises(ValueError, match="invalid production cash trading limits"):
+            await capture(provider, invalid)
+    assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
+
+
+@pytest.mark.asyncio
 async def test_production_cash_day_rejects_invalid_scope_before_io() -> None:
     """
     Reject invalid scope before reading broker operations.

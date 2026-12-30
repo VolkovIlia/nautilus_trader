@@ -947,6 +947,76 @@ The archive records the daily risk profile. Apply order value limits and
 gross exposure limits separately when reconstructing the execution client.
 A matching digest alone cannot authenticate an untrusted source.
 
+### Recover cash limits as a single policy
+
+For independent DAY orders on shares, funds and bonds, retain the daily
+profile and the cash limits together. Version 2 requires both sections.
+Use a trusted operator configuration for the original day limits. The
+example assumes `day_limits` contains the account, strategy, next Moscow
+midnight in UTC seconds, daily loss limit and instrument limits described
+above. All monetary limits use integer RUB nanounits.
+
+```python
+trading_limits_json = json.dumps(
+    {
+        "day": day_limits,
+        "orders": {
+            "exposure": {
+                "max_purchase_rub_nanos": 1_000_000_000_000,
+                "max_gross_exposure_rub_nanos": 3_000_000_000_000,
+            },
+            "max_order_value_rub_nanos": 1_000_000_000_000,
+            "max_working_orders": 1,
+            "max_working_orders_per_instrument": 1,
+        },
+    }
+)
+digest, archive = await history_client.archive_production_cash_rollover(
+    provider,
+    trading_limits_json,
+    directory=private_directory,
+)
+```
+
+This waits for Moscow midnight. The optional directory must be an existing
+absolute Unix path in private storage. Save the returned digest separately.
+If both audits are already available, pass the same nested JSON to
+`audit.cash_risk_archive` with the original opening and span instead.
+A failed capture cannot be replaced with a daytime observation.
+
+For a same-day restart, use the independently retained digest and the
+original limits. Construct an observer for the same account and scope using
+`TBankProductionExecutionClientConfig.from_provider` without a risk profile.
+The following calls restore the caps and inspect equity before startup.
+
+```python
+archive = (private_directory / f"{digest}.tbhist").read_bytes()
+current, opening = await history_client.audit_production_cash_day(provider, broker_account)
+execution = observer.with_restored_cash_risk(
+    current,
+    opening,
+    trading_limits_json,
+    archive,
+    digest,
+)
+equity = execution.cash_daily_equity(current, outstanding_and_proposed_fees_rub_nanos)
+```
+
+The observer stays unchanged. Use the returned configuration with the
+production execution factory. Recovery leaves lists, repricing and immediate
+orders disabled. The order value limit applies to submitted prices on both
+sides. Purchase and gross exposure limits govern buys. The daily floor
+includes estimated fees and blocks new purchases at equality. All orders
+remain subject to fresh admission checks. Recovery rejects a different
+account, changed limits or a version 1 profile. A version 2 archive cannot
+be restored through the profile-only reader.
+
+Rust exposes `CashTradingLimits`, `TBankInstrumentUniverse::archive_production_cash_rollover`,
+`ProductionCashHistoryAudit::cash_trading_archive`,
+`TBankProductionExecutionConfig::with_restored_cash_risk` and
+`TBankProductionExecutionFactory::cash_daily_equity`. Store the returned
+archive bytes privately and retain the digest independently.
+
 For intraday monitoring, compare two sequential cash history audits with
 `audit.daily_reference_rub_nanos(previous, max_span_ns=120_000_000_000)` in
 Python or `audit.daily_reference_rub_nanos(&previous, 120_000_000_000)` in Rust.

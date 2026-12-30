@@ -10,6 +10,7 @@ use crate::{
     broker_report::{BrokerReportCoverage, BrokerReportTask, validate_tasks},
     history_recovery::ProductionCashOpening,
     production_cash::ProductionCashHistoryAudit,
+    production_risk::CashTradingLimits,
     tbank::{Environment, TBankClient},
 };
 
@@ -140,6 +141,51 @@ impl TBankInstrumentUniverse {
             Some(tasks),
         )
         .await
+    }
+
+    /// Reconcile both sides of Moscow midnight and encode the complete DAY risk archive.
+    /// The caller retains the returned digest independently of the private account data.
+    ///
+    /// # Errors
+    /// Returns an error if the requested limits or scope are invalid, either read
+    /// misses its window or the two audits cannot establish the opening.
+    pub async fn archive_production_cash_rollover(
+        &self,
+        client: &TBankClient,
+        limits: CashTradingLimits,
+        max_span_ns: u64,
+        max_pages: usize,
+        tasks: Option<&[BrokerReportTask]>,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        limits.orders.validate()?;
+        let day = &limits.day;
+        anyhow::ensure!(
+            !day.strategy_id.is_external()
+                && day.max_daily_loss_rub_nanos > 0
+                && !day.limits.is_empty()
+                && day
+                    .limits
+                    .iter()
+                    .all(|(id, row)| self.positions.contains_key(id)
+                        && row.max_order_units > 0
+                        && row.max_position_units > 0),
+            "invalid cash rollover trading scope"
+        );
+
+        if let Some(tasks) = tasks {
+            validate_tasks(client.environment(), &day.broker_account, tasks)?;
+        }
+        let (previous, current, opening, _) = self
+            .cash_rollover(
+                client,
+                &day.broker_account,
+                day.day_start_secs,
+                max_span_ns,
+                max_pages,
+                tasks,
+            )
+            .await?;
+        current.cash_trading_archive(&previous, &opening, limits, max_span_ns)
     }
 
     async fn cash_rollover(
