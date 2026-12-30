@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from typing import Literal
 
 from pydantic import BaseModel
+from pydantic import Field
 
 from nautilus_trader.common import DataActor
 from nautilus_trader.model import TimeInForce
@@ -35,6 +36,7 @@ from nautilus_trader.model import TradingState
 
 if TYPE_CHECKING:
     from nautilus_trader.live import LiveNodeHandle
+    from nautilus_trader.model import ClientOrderId
     from nautilus_trader.model import InstrumentId
     from nautilus_trader.model import Position
     from nautilus_trader.trading import Strategy
@@ -52,7 +54,39 @@ class ClosePosition:
     version: str
 
 
-Action = Literal["cancel_owned", "stop_strategy", "pause", "resume"] | ClosePosition
+MAX_CANCEL = 32
+
+
+@dataclass(frozen=True)
+class CancelOrders:
+    """
+    Bind a cancellation to a set of order revisions observed on this node.
+    """
+
+    mode: Literal["cancel", "batch_cancel", "cancel_all"]
+    versions: tuple[str, ...]
+
+    def matches(self, sample: "Observation") -> bool:
+        """
+        Reject missing, repeated and changed orders before sending any command.
+        """
+        selected = set(self.versions)
+        if not selected or len(selected) != len(self.versions) or len(selected) > MAX_CANCEL:
+            return False
+        available = {order.version for order in sample.cancelable}
+        if not selected <= available:
+            return False
+
+        if self.mode == "cancel_all":
+            return (
+                len(selected) == sample.orders_open == sample.orders_total - sample.orders_closed
+                and not sample.orders_inflight
+                and not sample.orders_emulated
+            )
+        return len(selected) == 1 if self.mode == "cancel" else len(selected) > 1
+
+
+Action = Literal["cancel_owned", "stop_strategy", "pause", "resume"] | ClosePosition | CancelOrders
 
 
 Outcome = Literal[
@@ -82,6 +116,20 @@ class Exposure(BaseModel):
     updated_ns: str
 
 
+class RestingOrder(BaseModel):
+    """
+    Identify a standalone paper order without exposing execution identifiers.
+    """
+
+    version: str
+    side: str
+    order_type: str
+    price: str | None
+    trigger_price: str | None
+    remaining_units: str
+    updated_ns: str
+
+
 class Observation(BaseModel):
     """
     Summarize native cache state and the last action processed on the node thread.
@@ -95,6 +143,7 @@ class Observation(BaseModel):
     orders_emulated: int
     orders_inflight: int
     orders_closed: int
+    cancelable: list[RestingOrder] = Field(default_factory=list)
     pause_id: str | None
     position: Exposure | None
     positions_open: int
@@ -147,6 +196,7 @@ class PaperActor(DataActor):
         self.pause_id: str | None = None
         self._identity: tuple | None = None
         self._version = ""
+        self._orders: dict[tuple, str] = {}
         self.processed: str | None = None
         self.outcome: Outcome | None = None
 
@@ -197,15 +247,82 @@ class PaperActor(DataActor):
             updated_ns=str(position.ts_last),
         )
 
+    def _resting(self, count: int) -> list[RestingOrder]:
+        current = {}
+        rows = []
+        sid = self.target.strategy_id
+        if 0 < count <= MAX_CANCEL:
+            for order in self.cache.orders_open(strategy_id=sid, instrument_id=self.instrument):
+                if (
+                    order.strategy_id != sid
+                    or order.instrument_id != self.instrument
+                    or not order.is_open
+                    or order.is_inflight
+                    or order.is_pending_cancel
+                    or order.is_pending_update
+                    or order.is_emulated
+                    or order.order_list_id is not None
+                    or order.linked_order_ids
+                    or order.parent_order_id is not None
+                    or order.exec_algorithm_id is not None
+                    or order.exec_spawn_id is not None
+                ):
+                    continue
+
+                identity = (
+                    order.client_order_id,
+                    order.init_id,
+                    order.venue_order_id,
+                    order.event_count,
+                    order.ts_last,
+                    order.status,
+                    order.leaves_qty,
+                )
+
+                version = self._orders.get(identity) or uuid.uuid4().hex
+                current[identity] = version
+                price = getattr(order, "price", None)
+                trigger = getattr(order, "trigger_price", None)
+                rows.append(
+                    RestingOrder(
+                        version=version,
+                        side=str(order.side),
+                        order_type=str(order.order_type),
+                        price=str(price) if price is not None else None,
+                        trigger_price=str(trigger) if trigger is not None else None,
+                        remaining_units=str(order.leaves_qty),
+                        updated_ns=str(order.ts_last),
+                    ),
+                )
+        self._orders = current
+        return rows
+
+    def _cancel(self, action: CancelOrders, sample: Observation) -> Outcome:
+        if not action.matches(sample):
+            return "changed"
+        by_version: dict[str, ClientOrderId] = {v: k[0] for k, v in self._orders.items()}
+        ids = [by_version[v] for v in action.versions]
+        self._orders = {k: v for k, v in self._orders.items() if v not in action.versions}
+        if action.mode == "cancel":
+            self.target.cancel_order(ids[0])
+        elif action.mode == "batch_cancel":
+            self.target.cancel_orders(ids)
+        else:
+            self.target.cancel_all_orders(self.instrument, strategy_only=True)
+        return "cancel_requested"
+
     def _sample(self) -> Observation:
         sid = self.target.strategy_id
+
+        count = self.cache.orders_open_count(strategy_id=sid)
 
         return Observation(
             strategy_id=str(sid),
             state=str(self.target.state()).removeprefix("ComponentState."),
             observed_ns=str(time.time_ns()),
             orders_total=self.cache.orders_total_count(strategy_id=sid),
-            orders_open=self.cache.orders_open_count(strategy_id=sid),
+            orders_open=count,
+            cancelable=self._resting(count),
             orders_emulated=self.cache.orders_emulated_count(strategy_id=sid),
             orders_inflight=self.cache.orders_inflight_count(strategy_id=sid),
             orders_closed=self.cache.orders_closed_count(strategy_id=sid),
@@ -274,11 +391,14 @@ class PaperActor(DataActor):
         )
 
     def _running(self, action: Action, sample: Observation, *, working: bool) -> Outcome:
+        if isinstance(action, CancelOrders):
+            return self._cancel(action, sample)
+
         if action == "cancel_owned":
-            if not working:
-                return "no_orders"
-            self.target.cancel_all_orders(self.instrument, strategy_only=True)
-            return "cancel_requested"
+            if working:
+                self._orders.clear()
+                self.target.cancel_all_orders(self.instrument, strategy_only=True)
+            return "cancel_requested" if working else "no_orders"
 
         if working:
             return "busy"

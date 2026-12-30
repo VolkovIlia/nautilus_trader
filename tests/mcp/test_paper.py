@@ -522,3 +522,136 @@ async def test_halt_prevents_resume_of_paused_strategy(tmp_path: Path) -> None:
         finally:
             await client.call_tool("node.stop", args | {"idempotency_key": "done"})
             await worker
+
+
+async def _request_cancel(server: FastMCP, deployment: str, mode: str, count: int) -> None:
+    async with create_connected_server_and_client_session(server) as client:
+        response = await client.call_tool("reports.strategy", {})
+        assert response.structuredContent is not None
+        rows = response.structuredContent["sample"]["cancelable"]
+        assert len(rows) == 3
+        versions = [row["version"] for row in sorted(rows, key=lambda r: r["price"])]
+        args = {"deployment_id": deployment, "idempotency_key": "cancel"}
+
+        for invalid in [versions[:1], versions[:2], versions[:2] + versions[:1]]:
+            assert (
+                await client.call_tool("orders.cancel_all", args | {"order_versions": invalid})
+            ).isError
+        assert (
+            await client.call_tool(
+                "orders.batch_cancel",
+                args | {"order_versions": versions[:1] * 2},
+            )
+        ).isError
+        assert (await client.call_tool("orders.cancel", args | {"order_version": "0" * 32})).isError
+        if mode == "changed":
+            accepted = await client.call_tool(
+                "orders.batch_cancel",
+                args | {"order_versions": versions[:2]},
+            )
+            assert not accepted.isError
+            return
+        tool = f"orders.{mode}"
+        params = (
+            {"order_version": versions[0]} if count == 1 else {"order_versions": versions[:count]}
+        )
+        accepted = await client.call_tool(tool, args | params)
+        assert not accepted.isError, accepted
+
+        if count > 1:
+            params = {"order_versions": list(reversed(versions[:count]))}
+        retry = await client.call_tool(tool, args | params)
+        assert retry.structuredContent == accepted.structuredContent
+        assert (
+            await client.call_tool("orders.cancel", args | {"order_version": versions[-1]})
+        ).isError
+
+
+@pytest.mark.parametrize(
+    ("mode", "count"),
+    [("cancel", 1), ("batch_cancel", 2), ("cancel_all", 3), ("changed", 0)],
+)
+def test_versioned_paper_cancel(
+    share_definition: dict,
+    tmp_path: Path,
+    mode: str,
+    count: int,
+) -> None:
+    """
+    Dispatch MCP cancellations through the supervisor during a two-strategy simulation.
+    """
+    from nautilus_mcp.paper import _observe
+
+    base = 1_700_000_000_000_000_000
+    _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), base)
+    actor = PaperActor()
+    path = tmp_path / "paper.sqlite"
+    deployment = "a" * 32
+    server = FastMCP("paper")
+    register_paper(server, path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE control(sample TEXT,action TEXT,accepted INTEGER,sent INTEGER)")
+        db.execute("INSERT INTO control DEFAULT VALUES")
+        db.execute(
+            "CREATE TABLE requests(principal TEXT,key TEXT,action TEXT,accepted INTEGER,PRIMARY KEY(principal,key))",
+        )
+        db.execute(
+            "CREATE TABLE deployment(id TEXT, strategy TEXT, instrument TEXT, phase TEXT, requested TEXT, risk TEXT, observed INTEGER)",
+        )
+        db.execute(
+            "INSERT INTO deployment VALUES(?,?,?,'running','start','ACTIVE',?)",
+            (deployment, "Passive", str(instrument.id), time.time_ns()),
+        )
+
+    class Passive(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(instrument.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == base:
+                for price in ["246.00", "247.00", "248.00"]:
+                    self.submit_order(
+                        self.order_factory.limit(
+                            instrument_id=instrument.id,
+                            order_side=OrderSide.BUY,
+                            quantity=Quantity.from_str("10"),
+                            price=Price.from_str(price),
+                        ),
+                    )
+            elif self is actor.target and quote.ts_init == base + 1_000_000_000:
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                asyncio.run(_request_cancel(server, deployment, mode, count))
+
+                if mode == "changed":
+                    first = min(
+                        self.cache.orders_open(strategy_id=self.strategy_id),
+                        key=lambda order: order.price,
+                    )
+                    self.modify_order(first.client_order_id, price=Price.from_str("245.00"))
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+
+    class Other(Passive):
+        pass
+
+    owner = Passive()
+    other = Other()
+    actor.target = owner
+    actor.instrument = instrument.id
+    engine = _simulation(base, instrument, actor, owner, other)
+    try:
+        engine.run()
+        sample = actor.mailbox.latest()
+        assert sample is not None
+        assert sample.outcome == ("cancel_requested" if count else "changed")
+        if mode == "changed":
+            assert {str(row.price) for row in sample.cancelable} == {"245.00", "247.00", "248.00"}
+        assert sample.orders_open == 3 - count
+        assert sample.orders_closed == count
+        closed = owner.cache.orders_closed(strategy_id=owner.strategy_id)
+        assert (
+            sorted(str(order.price) for order in closed) == ["246.00", "247.00", "248.00"][:count]
+        )
+        assert all(order.is_canceled for order in closed)
+        assert other.cache.orders_open_count(strategy_id=other.strategy_id) == 3
+    finally:
+        engine.dispose()

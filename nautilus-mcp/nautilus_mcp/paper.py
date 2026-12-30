@@ -43,6 +43,8 @@ from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import Signal
 from nautilus_mcp.jobs import research_principal
 from nautilus_mcp.paper_actor import MAX_AGE_NS
+from nautilus_mcp.paper_actor import MAX_CANCEL
+from nautilus_mcp.paper_actor import CancelOrders
 from nautilus_mcp.paper_actor import ClosePosition
 from nautilus_mcp.paper_actor import Mailbox
 from nautilus_mcp.paper_actor import Observation
@@ -60,6 +62,9 @@ Command = Literal[
     "stop",
     "stop_strategy",
     "cancel_owned",
+    "cancel",
+    "batch_cancel",
+    "cancel_all",
     "pause",
     "resume",
     "close",
@@ -176,6 +181,11 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
     sample = report.sample
     if report.stale or report.pending_ns:
         raise ValueError("Paper strategy unavailable or busy")
+
+    if action in {"cancel", "batch_cancel", "cancel_all"} and (
+        not version or not CancelOrders(action, tuple(version.split(","))).matches(sample)
+    ):
+        raise ValueError("Paper orders changed or unavailable")
 
     if action == "resume" and sample.pause_id != version:
         raise ValueError("Paper pause changed")
@@ -331,6 +341,8 @@ def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
     name, _, version = payload.partition(":")
     if name == "close":
         mailbox.commands.put((ClosePosition(version), accepted))
+    elif name in {"cancel", "batch_cancel", "cancel_all"}:
+        mailbox.commands.put((CancelOrders(name, tuple(version.split(","))), accepted))
     elif name in {"cancel_owned", "stop_strategy", "pause", "resume"}:
         mailbox.commands.put((name, accepted))
     else:
@@ -598,6 +610,58 @@ def register_paper(
     _register_start(server, path, principal, queue)
     _register_observations(server, path, principal)
     _register_commands(server, command)
+    _register_cancellations(server, command)
+
+
+def _register_cancellations(
+    server: FastMCP,
+    command: Callable[[str, str, Command, str], Receipt],
+) -> None:
+    @server.tool(name="orders.cancel", annotations=WRITE)
+    def cancel(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        order_version: Deployment,
+    ) -> Receipt:
+        """
+        Request cancellation of one version from reports.strategy sample.cancelable.
+        """
+        return command(deployment_id, idempotency_key, "cancel", order_version)
+
+    @server.tool(name="orders.batch_cancel", annotations=WRITE)
+    def batch_cancel(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        order_versions: Annotated[list[Deployment], Field(min_length=2, max_length=MAX_CANCEL)],
+    ) -> Receipt:
+        """
+        Request native batch cancellation of distinct standalone paper orders.
+
+        Check each result separately. Execution is not atomic.
+
+        """
+        return command(
+            deployment_id,
+            idempotency_key,
+            "batch_cancel",
+            ",".join(sorted(order_versions)),
+        )
+
+    @server.tool(name="orders.cancel_all", annotations=WRITE)
+    def cancel_all(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        order_versions: Annotated[list[Deployment], Field(min_length=1, max_length=MAX_CANCEL)],
+    ) -> Receipt:
+        """
+        Cancel all paper orders only if the full working set still matches at dispatch.
+        """
+        return command(
+            deployment_id,
+            idempotency_key,
+            "cancel_all",
+            ",".join(sorted(order_versions)),
+        )
 
 
 def _register_start(

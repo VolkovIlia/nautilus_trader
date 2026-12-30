@@ -392,6 +392,24 @@ idempotency key and leave any risk halt in effect. Match the receipt's
 Only one strategy command may be pending. A cancellation request still
 requires verification of the resulting orders and positions.
 
+For selective cancellation, read `sample.cancelable` from `reports.strategy`.
+It lists standalone open orders for the configured instrument when the
+strategy has at most 32 open orders. Orders pending changes, emulated orders,
+linked orders and algorithm orders are excluded. Each row has an opaque
+`version` valid only for the observed revision in this deployment.
+
+- Pass one `order_version` to `orders.cancel`.
+- Pass 2 to 32 distinct `order_versions` to `orders.batch_cancel`.
+- Pass the entire working set as `order_versions` to `orders.cancel_all`.
+  This requires every working order to be eligible and no orders in flight.
+
+Include the deployment ID and idempotency key. A reordered batch with
+the same key returns the original receipt. The worker rechecks revisions
+on the node thread. A change to a selected order before dispatch rejects
+the request as a whole. Batch execution can still have partial outcomes.
+Check the sample after dispatch and reconcile fills separately. During a
+risk halt cancellations remain available.
+
 To pause a flat strategy with no unfinished orders, call `strategy.pause`
 with `paused=true`. The node remains up. To resume, use a fresh key,
 `paused=false` and the current `sample.pause_id` from `reports.strategy`.
