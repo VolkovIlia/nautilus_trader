@@ -399,8 +399,8 @@ request IDs for older orders, the snapshot fails with a count of the
 conflicts. Matching venue IDs and cash amounts cannot establish that the
 client request identities are interchangeable.
 
-During live reconciliation, an order date change on the same request and
-exchange order stops startup with `broker order date changed`. A conflicting
+During live reconciliation, an unexplained order date change on the same request
+and exchange order stops startup with `broker order date changed`. A conflicting
 order in a retained opening can produce `baseline broker order identities
 changed`. Both diagnostics omit broker IDs and response text. Preserve the
 journal and compare the original placement timestamp, exchange order ID and
@@ -420,6 +420,32 @@ of a cancelled operation with the same account, venue ID, instrument UID, side
 and quantities. Both subsets can overlap. Cancelled operations never enter
 the executed cash ledger. The method leaves the journal unchanged and does
 not clear a startup conflict.
+
+### Sandbox bond cancellations
+
+During sandbox class recovery a cancelled DAY bond limit can return the
+cancellation posting time in place of its original placement time. Recovery
+requires a dated working observation, a local cancellation intent and a
+previously confirmed cancellation without fills or fees. The new timestamp
+must follow the intent, be within the broker clock bound of the first terminal
+receipt and be covered by an earlier terminal read. The request and exchange
+lookups must agree. A unique cancelled operation must confirm the new time,
+account, order, issue, side and native quantities without trades or commissions.
+
+The journal appends a `SandboxBondCancellation` record with the separate
+posting evidence. Reports retain the original placement date. Later recovery
+rechecks the posting without appending duplicate evidence. A different posting,
+a missing operation or changed execution evidence stops recovery. This handling
+does not apply to production, filled orders or superseded replacement requests.
+Keep the journal with the updated reader when rolling back a deployment.
+
+Allow for both order lookups and paginated cancellation history when setting
+`LiveNode` reconciliation timeouts. Account and execution checks can each
+require a full broker read. Measure startup with a representative journal and
+leave room for transport latency. The configured freshness bound still applies
+to each account observation.
+
+### Compare legacy production requests
 
 When a legacy request ID differs, the reported spot snapshot reads the
 exchange order again using the original placement timestamp. Both responses

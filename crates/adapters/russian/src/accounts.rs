@@ -2,11 +2,12 @@
 //! absent metadata, and portfolio valuation is not a cash balance.
 //! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
 
+pub(crate) mod spot;
+
 mod averages;
 mod derivatives;
 mod discovery;
 mod sandbox;
-mod spot;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

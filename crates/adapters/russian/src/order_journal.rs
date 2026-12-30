@@ -198,6 +198,10 @@ enum Record {
         request_id: UUID4,
     },
     Observe(BrokerOrderObservation),
+    SandboxBondCancellation {
+        observation: Box<BrokerOrderObservation>,
+        operation: Box<serde_json::Value>,
+    },
     ProductionContractGroup {
         history: Box<ReconciledSpotHistory>,
         active: Vec<BrokerOrderObservation>,
@@ -388,6 +392,9 @@ struct Entry {
     // Rebuilt from the journal. Repeated polls must not move terminal
     // orders into a more recent reconciliation window.
     terminal_at: Option<UnixNanos>,
+    // Keep the original working placement separate from a later cancellation posting.
+    working_date: Option<UnixNanos>,
+    cancellation_date: Option<UnixNanos>,
     ioc_total: Option<i128>,
     stages: HashMap<String, BrokerFillStage>,
     costs: Option<MatchedCosts>,
@@ -7405,6 +7412,108 @@ impl OrderJournal {
         Ok(())
     }
 
+    pub(crate) fn cancellation_date(&self, id: UUID4) -> Option<UnixNanos> {
+        self.entries.get(&id)?.cancellation_date
+    }
+
+    fn validate_bond_cancellation(
+        &self,
+        obs: &BrokerOrderObservation,
+        operation: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        use crate::orders::{BrokerOrderStatus, PriceUnit};
+
+        self.require_consistent_executions()?;
+        let id = obs.request_id;
+        let entry = self.entries.get(&id).context("unknown cancellation")?;
+        let prior = entry
+            .latest
+            .as_ref()
+            .context("missing prior cancellation")?;
+        let intent = self
+            .cancel_intent_at(id)
+            .context("missing local cancellation")?;
+        let terminal = entry.terminal_at.context("missing terminal receipt")?;
+        let placed = entry.working_date.context("missing working placement")?;
+        let posted = obs.order_date.context("missing cancellation posting")?;
+        let order = &entry.order;
+        anyhow::ensure!(
+            self.production_instrument.is_none()
+                && order.instruction() == OrderInstruction::LimitDay
+                && order.price_unit() == PriceUnit::Points
+                && !order.has_futures_tick()
+                && order
+                    .family()
+                    .is_none_or(|family| family == InstrumentFamily::Bond)
+                && prior.status == BrokerOrderStatus::Cancelled
+                && prior.order_date == Some(placed)
+                && placed < intent
+                && intent <= terminal
+                && intent <= posted
+                && posted <= prior.observed_at
+                && posted.as_u64().abs_diff(terminal.as_u64())
+                    <= crate::orders::MAX_BROKER_CLOCK_LAG_NS
+                && entry.cancellation_date.is_none_or(|date| date == posted)
+                && obs.lots_executed == 0
+                && obs.stages.is_empty()
+                && entry.stages.is_empty()
+                && entry.costs.is_none()
+                && obs
+                    .actual_commission
+                    .is_some_and(|fee| fee.amount_nanos == 0 && fee.currency == Currency::RUB())
+                && obs.observed_at >= prior.observed_at,
+            ClientConnectionIssue::BrokerOrderDateChanged
+        );
+        let mut placement = obs.clone();
+        placement.order_date = Some(placed);
+        placement.observed_at = prior.observed_at;
+        anyhow::ensure!(
+            &placement == prior
+                && crate::accounts::spot::cancellation_date_matches(
+                    order,
+                    obs,
+                    std::slice::from_ref(operation)
+                )?
+                && (operation["commission"]
+                    == serde_json::json!({"currency":"","units":"0","nano":0})
+                    || crate::live_instruments::money(&operation["commission"], Currency::RUB())?
+                        .is_zero())
+                && operation.get("tradesInfo").is_none()
+                && operation["childOperations"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty),
+            "sandbox cancellation evidence differs from retained order"
+        );
+        self.verify_private_progress(order, obs)?;
+        placement.observed_at = obs.observed_at;
+        self.validate_observation(&placement, None)
+    }
+
+    pub(crate) fn retain_bond_cancellation(
+        &mut self,
+        observation: BrokerOrderObservation,
+        operation: serde_json::Value,
+    ) -> anyhow::Result<BrokerOrderObservation> {
+        let id = observation.request_id;
+        if self.cancellation_date(id).is_some() {
+            self.validate_bond_cancellation(&observation, &operation)?;
+            let prior = self
+                .entries
+                .get_mut(&id)
+                .and_then(|entry| entry.latest.as_mut())
+                .context("missing confirmed cancellation")?;
+            prior.observed_at = observation.observed_at;
+            return Ok(prior.clone());
+        }
+        self.commit(Record::SandboxBondCancellation {
+            observation: Box::new(observation),
+            operation: Box::new(operation),
+        })?;
+        self.latest(id)
+            .cloned()
+            .context("missing confirmed cancellation")
+    }
+
     fn validate_observation(
         &self,
         obs: &BrokerOrderObservation,
@@ -8140,6 +8249,12 @@ impl OrderJournal {
                 );
                 self.validate_observation(observation, None)?;
             }
+            Record::SandboxBondCancellation {
+                observation,
+                operation,
+            } => {
+                self.validate_bond_cancellation(observation, operation)?;
+            }
             Record::Observe(obs) => {
                 self.require_consistent_executions()?;
                 anyhow::ensure!(
@@ -8700,6 +8815,8 @@ impl OrderJournal {
 
         if obs.status.is_terminal() {
             entry.terminal_at.get_or_insert(obs.observed_at);
+        } else if let Some(date) = obs.order_date {
+            entry.working_date = Some(date);
         }
         // The date belongs to the validated request and venue alias.
         // Keep sparse wire records intact on disk and restore the same
@@ -8727,6 +8844,8 @@ impl OrderJournal {
                 admission,
                 latest: None,
                 terminal_at: None,
+                working_date: None,
+                cancellation_date: None,
                 ioc_total: None,
                 stages: HashMap::new(),
                 costs: None,
@@ -8753,6 +8872,8 @@ impl OrderJournal {
                 admission,
                 latest: None,
                 terminal_at: None,
+                working_date: None,
+                cancellation_date: None,
                 ioc_total: None,
                 stages: HashMap::new(),
                 costs: None,
@@ -8901,6 +9022,18 @@ impl OrderJournal {
                 ..
             } => {
                 self.install_contract_execution(observation, *history);
+            }
+            Record::SandboxBondCancellation { observation, .. } => {
+                let entry = self
+                    .entries
+                    .get_mut(&observation.request_id)
+                    .expect("validated cancellation");
+                entry.cancellation_date = observation.order_date;
+                entry
+                    .latest
+                    .as_mut()
+                    .expect("retained cancellation")
+                    .observed_at = observation.observed_at;
             }
             Record::Observe(obs)
             | Record::UnfilledProductionContract {
@@ -13896,6 +14029,118 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    fn sandbox_bond_cancellation_keeps_placement_across_restart(#[case] dated_working: bool) {
+        use nautilus_model::financial::ExactMoney;
+        use serde_json::json;
+
+        use crate::orders::BrokerOrderStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel.jsonl");
+        let (issue, terms) = crate::orders::tests::bond_fixture();
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("BOND"),
+            &issue,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            1.into(),
+            Some(90.into()),
+            12.into(),
+            5,
+        )
+        .unwrap();
+        let id = order.request_id();
+        let mut journal = OrderJournal::create(&path, order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        let mut obs = BrokerOrderObservation {
+            request_id: id,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 1,
+            lots_executed: 0,
+            actual_commission: Some(ExactMoney {
+                currency: Currency::RUB(),
+                amount_nanos: 0,
+            }),
+            stages: vec![],
+            observed_at: 14.into(),
+            order_date: Some(13.into()),
+        };
+
+        let mut active = obs.clone();
+        if !dated_working {
+            active.order_date = None;
+        }
+        journal.observe(active).unwrap();
+        journal.admit_cancel(UUID4::new(), id, 15.into()).unwrap();
+        obs.status = BrokerOrderStatus::Cancelled;
+        obs.observed_at = 18.into();
+        journal.observe(obs.clone()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let operation = json!({
+            "id":"venue", "brokerAccountId":order.account(), "instrumentUid":order.uid(),
+            "state":"OPERATION_STATE_CANCELED", "type":"OPERATION_TYPE_BUY",
+            "quantity":"1", "quantityDone":0, "quantityRest":"1",
+            "date":"1970-01-01T00:00:00.000000016Z", "childOperations":[],
+            "commission":{"currency":"","units":"0","nano":0},
+        });
+        obs.order_date = Some(16.into());
+        obs.observed_at = 20.into();
+        assert!(journal.observe(obs.clone()).is_err());
+
+        for (field, value) in [
+            ("quantityDone", json!(1)),
+            ("brokerAccountId", json!("other")),
+            ("commission", json!({"currency":"rub","nano":1})),
+            ("date", json!("1970-01-01T00:00:00.000000017Z")),
+            ("tradesInfo", json!({"trades":[]})),
+            ("childOperations", json!([{}])),
+        ] {
+            let mut bad = operation.clone();
+            bad[field] = value;
+            assert!(journal.retain_bond_cancellation(obs.clone(), bad).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        for date in [14_u64, 19] {
+            let mut disputed = obs.clone();
+            disputed.order_date = Some(date.into());
+            let mut changed = operation.clone();
+            changed["date"] = json!(format!("1970-01-01T00:00:00.{date:09}Z"));
+            assert!(journal.retain_bond_cancellation(disputed, changed).is_err());
+        }
+        let result = journal.retain_bond_cancellation(obs.clone(), operation.clone());
+
+        if !dated_working {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            return;
+        }
+        assert_eq!(result.unwrap().order_date, Some(13.into()));
+        drop(journal);
+
+        let after = std::fs::read(&path).unwrap();
+        assert!(after.starts_with(&before) && after.len() > before.len());
+        let mut journal = OrderJournal::reopen(&path, order.account()).unwrap();
+        assert_eq!(journal.cancellation_date(id), Some(16.into()));
+        assert_eq!(journal.latest(id).unwrap().order_date, Some(13.into()));
+        obs.observed_at = 22.into();
+        journal
+            .retain_bond_cancellation(obs.clone(), operation.clone())
+            .unwrap();
+        let mut shifted = operation;
+        shifted["date"] = json!("1970-01-01T00:00:00.000000017Z");
+        obs.order_date = Some(17.into());
+        assert!(journal.retain_bond_cancellation(obs, shifted).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), after);
     }
 
     #[rstest::rstest]

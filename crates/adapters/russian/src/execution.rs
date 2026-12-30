@@ -4640,20 +4640,118 @@ impl SandboxOrderClient {
             "paired order recovery requires sandbox"
         );
         let mut observations = Vec::with_capacity(requests.len());
+        let mut cancellations = None;
         let (pairs, remainder) = requests.as_chunks::<2>();
         for &[first, second] in pairs {
             let (left, right) = tokio::try_join!(
                 self.read_order_state(first, false),
                 self.read_order_state(second, false),
             )?;
-            observations.push(self.record_order_state(first, left.0, left.1)?);
-            observations.push(self.record_order_state(second, right.0, right.1)?);
+
+            for (id, (raw, at)) in [(first, left), (second, right)] {
+                observations.push(
+                    self.record_sandbox_recovery(id, raw, at, &mut cancellations)
+                        .await?,
+                );
+            }
         }
 
         if let [last] = remainder {
-            observations.push(self.recover(*last).await?);
+            let (raw, at) = self.read_order_state(*last, false).await?;
+            observations.push(
+                self.record_sandbox_recovery(*last, raw, at, &mut cancellations)
+                    .await?,
+            );
         }
         Ok(observations)
+    }
+
+    async fn record_sandbox_recovery(
+        &mut self,
+        id: UUID4,
+        raw: serde_json::Value,
+        at: UnixNanos,
+        cancellations: &mut Option<Vec<serde_json::Value>>,
+    ) -> anyhow::Result<BrokerOrderObservation> {
+        use nautilus_model::financial::QuoteConvention;
+
+        use crate::orders::BrokerOrderStatus;
+
+        let Some(prior) = self.journal.latest(id).filter(|obs| {
+            obs.status == BrokerOrderStatus::Cancelled
+                && obs.lots_executed == 0
+                && obs.order_date.is_some()
+                && self.journal.has_cancel_intent(id)
+        }) else {
+            return self.record_order_state(id, raw, at);
+        };
+        let Some(book) = &self.class_terms else {
+            return self.record_order_state(id, raw, at);
+        };
+        let order = self.journal.order(id).context("missing cancelled order")?;
+        if order.price_unit() != crate::orders::PriceUnit::Points || order.has_futures_tick() {
+            return self.record_order_state(id, raw, at);
+        }
+        let (current, _) = self.decode_order_state(id, raw.clone(), at)?;
+        // Preserve the normal durable quarantine for contradictory executions.
+        if current.status != BrokerOrderStatus::Cancelled
+            || current.lots_executed != 0
+            || (self.journal.cancellation_date(id).is_none()
+                && (current.order_date.is_none() || current.order_date == prior.order_date))
+        {
+            return self.record_order_state(id, raw, at);
+        }
+        let prepared = order.prepared_at();
+        let terms = book.resolve(order.instrument(), prepared, prepared)?;
+        anyhow::ensure!(
+            matches!(terms.money.quotation, QuoteConvention::CleanPercent { .. }),
+            ClientConnectionIssue::BrokerOrderDateChanged
+        );
+        // Re-read by exchange identity. No date from a single status response
+        // can establish that the broker now reports a cancellation posting.
+        let (exchange, received) = self.read_order_state(id, true).await?;
+        let (confirmed, _) = self.decode_order_state(id, exchange.clone(), received)?;
+        if confirmed.status != BrokerOrderStatus::Cancelled || confirmed.lots_executed != 0 {
+            return self.record_order_state(id, exchange, received);
+        }
+        let mut expected = current;
+        expected.observed_at = received;
+        anyhow::ensure!(
+            received >= at && expected == confirmed,
+            "unstable sandbox cancellation state"
+        );
+
+        if cancellations.is_none() {
+            let from = self
+                .journal
+                .requests()
+                .into_iter()
+                .filter_map(|request| self.journal.cancel_intent_at(request))
+                .min()
+                .context("missing cancellation intent")?;
+            *cancellations = Some(
+                crate::reconciliation::sandbox_cancellations(
+                    &self.client,
+                    self.journal.account(),
+                    from,
+                    now(),
+                )
+                .await?,
+            );
+        }
+        let mut rows = cancellations
+            .iter()
+            .flatten()
+            .filter(|row| row["id"] == confirmed.venue_order_id);
+        let operation = rows
+            .next()
+            .context("missing sandbox cancellation operation")?;
+        anyhow::ensure!(
+            rows.next().is_none(),
+            "duplicate sandbox cancellation operation"
+        );
+        self.journal
+            .retain_bond_cancellation(confirmed, operation.clone())
     }
 
     pub(crate) fn enable_day_group(

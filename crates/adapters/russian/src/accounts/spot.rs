@@ -45,7 +45,7 @@ fn compare_order_date(
     ))
 }
 
-fn cancellation_date_matches(
+pub(crate) fn cancellation_date_matches(
     order: &crate::orders::PreparedOrder,
     observation: &BrokerOrderObservation,
     operations: &[serde_json::Value],
