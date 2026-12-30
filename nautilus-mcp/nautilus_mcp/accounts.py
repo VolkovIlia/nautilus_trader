@@ -17,9 +17,12 @@ Read only operator-configured sandbox accounts with caller-specific aliases.
 """
 
 import asyncio
+import re
 import tomllib
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
@@ -105,6 +108,114 @@ class Inventory(Observation):
 
     holdings: list[Holding]
     currencies: list[CurrencyRow]
+
+
+type ComparisonField = Literal[
+    "money_nanos",
+    "blocked_nanos",
+    "units",
+    "blocked_units",
+    "currency_units",
+]
+
+
+class Difference(BaseModel):
+    """
+    Distinguish an absent row from a reported zero.
+    """
+
+    field: ComparisonField
+    key: str
+    instrument_id: str | None
+    expected: str | None
+    observed: str | None
+
+
+class Comparison(Observation):
+    """
+    Compare a caller-supplied baseline with a new non-atomic broker read.
+    """
+
+    baseline: Literal["caller_supplied"] = "caller_supplied"
+    matched: bool
+    differences: list[Difference]
+
+
+type Rows = dict[tuple[str, str | None], Decimal]
+MAX_ROWS = 256
+MAX_KEY_LENGTH = 128
+
+
+def _rows(items: list[tuple[str, str | None, str]], *, fractional: bool = False) -> Rows:
+    pattern = r"-?[0-9]{1,39}(?:[.][0-9]{1,28})?" if fractional else r"-?[0-9]{1,39}"
+
+    if len(items) > MAX_ROWS:
+        raise ValueError("Too many reconciliation rows")
+    rows: Rows = {}
+
+    for key, instrument, value in items:
+        identity = key, instrument
+
+        if (
+            not 1 <= len(key) <= MAX_KEY_LENGTH
+            or (instrument is not None and not 1 <= len(instrument) <= MAX_KEY_LENGTH)
+            or identity in rows
+            or not re.fullmatch(pattern, value)
+        ):
+            raise ValueError("Invalid or duplicate reconciliation row")
+        rows[identity] = Decimal(value)
+    return rows
+
+
+def _wallet(data: Wallet) -> dict[ComparisonField, Rows]:
+    return {
+        "money_nanos": _rows([(row.currency, None, row.nanos) for row in data.money]),
+        "blocked_nanos": _rows([(row.currency, None, row.nanos) for row in data.blocked]),
+    }
+
+
+def _inventory(data: Inventory) -> dict[ComparisonField, Rows]:
+    if len({row.uid for row in data.holdings}) != len(data.holdings):
+        raise ValueError("Duplicate security UID")
+
+    return {
+        "units": _rows([(row.uid, row.instrument_id, row.quantity) for row in data.holdings]),
+        "blocked_units": _rows(
+            [(row.uid, row.instrument_id, row.blocked) for row in data.holdings],
+        ),
+        "currency_units": _rows(
+            [(row.uid, None, row.quantity) for row in data.currencies],
+            fractional=True,
+        ),
+    }
+
+
+def _compare(
+    expected: dict[ComparisonField, Rows],
+    observed: dict[ComparisonField, Rows],
+    sample: Observation,
+) -> Comparison:
+    changes = []
+
+    for field, before in expected.items():
+        after = observed[field]
+        changes.extend(
+            Difference(
+                field=field,
+                key=identity[0],
+                instrument_id=identity[1],
+                expected=format(before[identity], "f") if identity in before else None,
+                observed=format(after[identity], "f") if identity in after else None,
+            )
+            for identity in sorted(before.keys() | after.keys())
+            if before.get(identity) != after.get(identity)
+        )
+
+    return Comparison(
+        **sample.model_dump(include=set(Observation.model_fields)),
+        matched=not changes,
+        differences=changes,
+    )
 
 
 class Valuation(Observation):
@@ -234,6 +345,32 @@ def register_accounts(server: FastMCP, path: Path) -> Callable[[], tuple[bool, b
                 CurrencyRow(uid=uid, quantity=quantity) for uid, quantity in data.currency_rows
             ],
         )
+
+    @server.tool(name="reconciliation.cash", annotations=READ)
+    async def cash(expected: Wallet) -> Comparison:
+        """
+        Compare a previous accounts.balance response to fresh sandbox money and blocks.
+
+        Caller data is untrusted. A match does not establish cash flow history or
+        trading limits.
+
+        """
+        baseline = _wallet(expected)
+        current = await balance(expected.account)
+        return _compare(baseline, _wallet(current), current)
+
+    @server.tool(name="reconciliation.positions", annotations=READ)
+    async def reconcile_positions(expected: Inventory) -> Comparison:
+        """
+        Compare positions.list to fresh sandbox holdings by UID and instrument.
+
+        Include currency rows and blocked units. This does not install state or
+        authorize orders.
+
+        """
+        baseline = _inventory(expected)
+        current = await positions(expected.account)
+        return _compare(baseline, _inventory(current), current)
 
     @server.tool(name="portfolio.value", annotations=READ)
     async def value(account: Alias) -> Valuation:

@@ -203,6 +203,14 @@ nanosecond request windows. Currency amounts use signed nanounit strings.
 Reported money and blocked amounts remain separate. Use the broker's own
 valuation where available. These reads cannot authorize order submission.
 
+Pass the complete structured result of `accounts.balance` or `positions.list`
+as `expected` to `reconciliation.cash` or `reconciliation.positions`, respectively.
+Each tool checks access to the supplied alias again and fetches fresh sandbox
+data. Differences distinguish missing rows from zero and keep blocked amounts
+separate. The client supplies the baseline. A match only confirms equal amounts
+across the compared snapshots. It proves neither continuity nor agreement with
+the execution journal.
+
 ## Parameter grids and out-of-sample results
 
 With research enabled, `research.split` partitions up to 64 consecutive

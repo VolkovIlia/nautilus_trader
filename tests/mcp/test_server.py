@@ -891,6 +891,92 @@ async def test_account_tools(
 
 
 @pytest.mark.asyncio
+async def test_sandbox_reconciliation(
+    capture: Path,
+    account_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject malformed or unauthorized baselines and compare exact quantities.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp import accounts
+    from nautilus_mcp.server import register
+
+    result = SimpleNamespace(
+        windows_ns=((1, 2), (3, 4)),
+        money_nanos=[("RUB", 2**80), ("USD", 0)],
+        blocked_nanos=[("RUB", 0)],
+        holdings=[("ABC-A.MOEX", "uid", -20, 0)],
+        currency_rows=[("cash", "1.000000001")],
+    )
+
+    read = AsyncMock(return_value=result)
+    monkeypatch.setattr(accounts, "TBankSandboxAccount", SimpleNamespace(read=read))
+    server = FastMCP("sandbox")
+    register(server, Catalog(capture), sandbox=SandboxReads(accounts=account_config))
+    async with create_connected_server_and_client_session(server) as client:
+        query = {"account": "paper"}
+        wallet = (await client.call_tool("accounts.balance", query)).structuredContent
+        positions = (await client.call_tool("positions.list", query)).structuredContent
+        assert wallet is not None
+        assert positions is not None
+        result.windows_ns = ((5, 6), (7, 8))
+        result.money_nanos.reverse()
+        result.currency_rows = [("cash", "1.0000000010")]
+
+        for name, baseline in [
+            ("reconciliation.cash", wallet),
+            ("reconciliation.positions", positions),
+        ]:
+            check = await client.call_tool(name, {"expected": baseline})
+            assert check.structuredContent is not None
+            assert check.structuredContent["matched"]
+            assert check.structuredContent["portfolio_end_ns"] == "8"
+            read.reset_mock()
+            denied = await client.call_tool(name, {"expected": baseline | {"account": "remote"}})
+            assert denied.isError
+            read.assert_not_awaited()
+
+        for rows in [wallet["money"] * 2, [{"currency": "RUB", "nanos": "1e3"}]]:
+            assert (
+                await client.call_tool(
+                    "reconciliation.cash",
+                    {"expected": wallet | {"money": rows}},
+                )
+            ).isError
+        read.assert_not_awaited()
+        result.money_nanos = [("RUB", 2**80 + 1)]
+        result.blocked_nanos = [("RUB", 1)]
+        result.holdings = [("ABC-A.MOEX", "uid", -19, 1)]
+        result.currency_rows = [("cash", "1.000000002")]
+        cash = (
+            await client.call_tool("reconciliation.cash", {"expected": wallet})
+        ).structuredContent
+        assert cash is not None
+        assert not cash["matched"]
+        assert [(d["key"], d["expected"], d["observed"]) for d in cash["differences"]] == [
+            ("RUB", str(2**80), str(2**80 + 1)),
+            ("USD", "0", None),
+            ("RUB", "0", "1"),
+        ]
+        diff = (
+            await client.call_tool("reconciliation.positions", {"expected": positions})
+        ).structuredContent
+        assert diff is not None
+        assert not diff["matched"]
+        assert [d["field"] for d in diff["differences"]] == [
+            "units",
+            "blocked_units",
+            "currency_units",
+        ]
+
+
+@pytest.mark.asyncio
 async def test_research_grid(capture: Path) -> None:
     """
     Check atomic grid retries, temporal separation and exact candidate ranking.

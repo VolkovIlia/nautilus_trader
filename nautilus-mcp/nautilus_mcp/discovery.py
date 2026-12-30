@@ -139,6 +139,8 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "accounts.list": "Use only an alias returned for this caller.",
         "accounts.balance": "Keep total and blocked money separate in currency nanounits.",
         "positions.list": "Check holdings, blocked quantities and observation windows.",
+        "reconciliation.cash": "Compare a prior accounts.balance response with fresh sandbox cash.",
+        "reconciliation.positions": "Compare a prior positions.list response with fresh holdings.",
         "portfolio.allocation": "Check counts by side. Keep the cash ratio separate from weights.",
         "portfolio.exposure": "Inspect signed security units and blocked balances by identifier.",
         "orders.preview": "Check one sandbox limit order. Estimates do not verify funding.",

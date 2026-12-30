@@ -315,6 +315,8 @@ accounts = [
   "accounts.list",
   "accounts.balance",
   "positions.list",
+  "reconciliation.cash",
+  "reconciliation.positions",
   "portfolio.value",
   "portfolio.exposure",
   "portfolio.allocation",
