@@ -682,8 +682,20 @@ spot adapter has separate restrictions on partially filled orders.
 
 The open position count includes strategy-owned positions in the native dated
 ledger, including pending bond purchases. While any are open the worker
-withholds the generic market exit handle and entry window. Use the strategy's
-reduce-only limit orders to close those positions before pausing.
+withholds the generic exit handle and entry window. An operator-prepared
+sandbox node with native bond routes can expose `sample.bond_exit` for one
+fully settled RUB bond position. This requires a matching acquisition,
+a fresh clean bid and no competing orders or positions. The built-in
+equity deployments do not provision bond routes.
+
+For this exit, call `positions.close` with `sample.bond_exit.version` as
+`position_version`, an explicit `limit_price` in clean percentage points
+aligned to `sample.bond_exit.clean_percent_tick`, and `expire_time_ns` as a
+decimal string of Unix nanoseconds. Choose a future time no later than
+`sample.bond_exit.latest_expiry_ns`. The native route also enforces its
+settlement window. The request covers all reported units with a reduce-only
+GTD limit. The idempotency key binds the version, price and expiry.
+Check subsequent reports for acceptance, fills or expiry before pausing.
 
 To pause a flat strategy with no unfinished orders, call `strategy.pause`
 with `paused=true`. The node remains up. To resume, use a fresh key,
@@ -968,6 +980,35 @@ timestamps with UTC nanoseconds for the intended window, at most 24 hours.
 }
 ```
 
+For a RUB government bond use a TQOB listing such as `SU26238RMFS4-TQOB.MOEX`.
+Set `max_position_units` to the exact purchase size in securities, a multiple
+of the listing lot. Add a `bond` object with a fixed simulated `fee_rub` string
+such as `"0.30"` and an integer `stop_at_ns` after delivery and the planned exit.
+Keep the worker running through settlement. The entry expires at `close_ns`.
+The worker requires a current ISS board, T-Bank definition and two-sided quote.
+A changed issue schedule can require a new deployment.
+
+When `sample.entry.bond` is present, use only `orders.limit` with that version,
+`units` equal to `sample.entry.max_units` and `limit_price` equal to
+`sample.entry.ask` in clean percent. Review the RUB cash reserve including
+accrued interest and the fixed fee, settlement time and GTD expiry first.
+The worker repeats the provider preview before submission and rejects a changed
+reservation. The same cash and loss budget applies. Wait for
+`sample.bond_exit` after delivery to request a covered GTD sale.
+Stop orders, brackets and amendments are unavailable for this entry.
+
+On 30 December 2026 three independent paper workers used live T-Bank
+sandbox quotes and ISS terms. Each accepted one GTD buy through MCP and
+reported a native fill for one security with a fixed simulated fee of
+0.30 RUB. The workers stopped before delivery. This exercise covers the
+entry path only. The settlement and exit tests use replay data.
+
+| Issue        | Clean fill (%) | Accrued (RUB) | Reserved with fee (RUB) |
+| ------------ | -------------- | ------------- | ----------------------- |
+| SU26238RMFS4 | 49.900         | 6.42          | 505.72                  |
+| SU26243RMFS4 | 65.912         | 8.86          | 668.28                  |
+| SU26240RMFS0 | 55.850         | 27.80         | 586.60                  |
+
 Run the installed worker with a new control file. Point the MCP server at
 that same file via `--paper-control`. Keep the token and profile local.
 
@@ -1003,7 +1044,7 @@ nautilus-mcp-paper --profile profile.json --token-file sandbox-token.txt --contr
    risk later denies it. Retrying the identical request with the same
    key returns its receipt. A new request needs a new key.
 
-These tools submit DAY buys through Strategy and RiskEngine. They never
+For shares these tools submit DAY buys through Strategy and RiskEngine. They never
 borrow or pyramid. The admission budget includes the modeled 0.05% entry
 fee rounded up to kopecks. It is the smallest of free cash, the order
 cap and cash above the initial balance less the loss allowance. The loss

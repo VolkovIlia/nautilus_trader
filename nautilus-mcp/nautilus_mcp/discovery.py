@@ -183,7 +183,10 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "orders.market": "Backtest a market buy or covered sale on a synthetic quote.",
         "positions.long": "Backtest a long round trip on synthetic quotes with fees per fill.",
         "positions.short": "Backtest a short round trip using synthetic quotes and 1x margin.",
-        "orders.limit": "Use sample.entry on DirectedCash for a fully funded paper DAY buy.",
+        "orders.limit": (
+            "Use sample.entry on DirectedCash. For entry.bond send max_units and "
+            "ask in clean percent for GTD. Shares use RUB per share for DAY."
+        ),
         "orders.linked": "Use sample.entry for a paper limit buy with a stop and profit limit.",
         "orders.stop_limit": "Keep the paper buy trigger above the ask and within the limit.",
         "orders.stop_loss": "Use a current position version and a sell stop below the bid.",
@@ -196,8 +199,9 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "risk.cancel_owned": "Request paper cancellations. Verify remaining orders separately.",
         "strategy.pause": "Use paused=true when flat. Only resume with explicit authorization.",
         "positions.close": (
-            "Use the current paper position version. Supply limit_price for a DAY limit. "
-            "Omitting it requests a market exit. Verify fills and re-entry."
+            "Use sample.position.version for DAY market or limit_price exits. "
+            "For sample.bond_exit.version supply clean percentage limit_price "
+            "and future expire_time_ns for GTD. Verify fills and re-entry."
         ),
         "strategy.stop": "Stop the paper strategy permanently when flat with no working orders.",
         "node.stop": "Stop the node. Stopping does not close positions.",

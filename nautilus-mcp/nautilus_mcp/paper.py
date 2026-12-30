@@ -56,6 +56,8 @@ from nautilus_mcp.paper_actor import Mailbox
 from nautilus_mcp.paper_actor import Observation
 from nautilus_mcp.paper_actor import PaperActor
 from nautilus_mcp.paper_actor import amendment_terms
+from nautilus_mcp.paper_bonds import BondClose
+from nautilus_mcp.paper_bonds import Expiry
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
@@ -84,6 +86,7 @@ Command = Literal[
     "resume",
     "close",
     "close_limit",
+    "close_bond_gtd",
 ]
 Key = Annotated[str, Field(strict=True, pattern=r"^[a-zA-Z0-9._:-]{1,96}$")]
 Deployment = Annotated[str, Field(strict=True, pattern=r"^[a-f0-9]{32}$")]
@@ -228,6 +231,7 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
     if action in {
         "close",
         "close_limit",
+        "close_bond_gtd",
         "resume",
         "modify",
         "limit",
@@ -239,7 +243,12 @@ def _admit(report: Report, action: Command, version: str | None) -> None:
     } and (report.node.requested != "start" or report.node.trading_state != "ACTIVE"):
         raise ValueError("Paper trading restricted")
 
-    _check_target(sample, action, version)
+    if action == "close_bond_gtd":
+        request = BondClose.model_validate_json(version or "")
+        if not request.matches(sample.bond_exit, time.time_ns()):
+            raise ValueError("Invalid or changed paper bond exit")
+    else:
+        _check_target(sample, action, version)
 
 
 def _check_target(sample: Observation, action: Command, version: str | None) -> None:
@@ -441,6 +450,8 @@ def _dispatch(mailbox: Mailbox, row: tuple[str, int]) -> None:
     name, _, version = payload.partition(":")
     if name == "close":
         mailbox.commands.put((ClosePosition(version), accepted))
+    elif name == "close_bond_gtd":
+        mailbox.commands.put((BondClose.model_validate_json(version), accepted))
     elif name == "close_limit":
         request = LimitClose.model_validate_json(version)
         mailbox.commands.put(
@@ -701,25 +712,7 @@ def register_paper(
             raise ValueError("Only a resume requires the current pause ID")
         return command(deployment_id, idempotency_key, "pause" if paused else "resume", pause_id)
 
-    @server.tool(name="positions.close", annotations=WRITE)
-    def close(
-        deployment_id: Deployment,
-        idempotency_key: Key,
-        position_version: Deployment,
-        limit_price: LimitPrice | None = None,
-    ) -> Receipt:
-        """
-        Request a reduce-only paper exit for the version in reports.strategy.
-
-        Supply a decimal string aligned to position.tick for a DAY limit. Omitting the
-        price requests a market order. Check fills and re-entry.
-
-        """
-        if limit_price is not None:
-            request = LimitClose(position_version=position_version, limit_price=limit_price)
-            return command(deployment_id, idempotency_key, "close_limit", request.model_dump_json())
-        return command(deployment_id, idempotency_key, "close", position_version)
-
+    _register_close(server, command)
     if queue is not None and instruments is not None:
         _register_choices(server, path, principal, queue, instruments)
 
@@ -728,6 +721,44 @@ def register_paper(
     _register_commands(server, command)
     _register_order_commands(server, command)
     _register_protection(server, command)
+
+
+def _register_close(
+    server: FastMCP,
+    command: Callable[[str, str, Command, str], Receipt],
+) -> None:
+    @server.tool(name="positions.close", annotations=WRITE)
+    def close(
+        deployment_id: Deployment,
+        idempotency_key: Key,
+        position_version: Deployment,
+        limit_price: LimitPrice | None = None,
+        expire_time_ns: Expiry | None = None,
+    ) -> Receipt:
+        """
+        Request a reduce-only paper exit for the version in reports.strategy.
+
+        For position.version, use an optional DAY limit or omit it for market. For
+        bond_exit.version, supply both a clean percentage limit and a future GTD expiry
+        as decimal Unix nanoseconds. Check subsequent execution reports.
+
+        """
+        if expire_time_ns is not None:
+            if limit_price is None:
+                raise ValueError("A bond exit requires an explicit clean limit price")
+
+            bond = BondClose(
+                position_version=position_version,
+                limit_price=limit_price,
+                expire_time_ns=expire_time_ns,
+            )
+
+            return command(deployment_id, idempotency_key, "close_bond_gtd", bond.model_dump_json())
+
+        if limit_price is not None:
+            request = LimitClose(position_version=position_version, limit_price=limit_price)
+            return command(deployment_id, idempotency_key, "close_limit", request.model_dump_json())
+        return command(deployment_id, idempotency_key, "close", position_version)
 
 
 def _register_protection(
@@ -797,9 +828,10 @@ def _register_order_commands(
     @server.tool(name="orders.limit", annotations=WRITE)
     def limit(deployment_id: Deployment, idempotency_key: Key, order: BuyLimit) -> Receipt:
         """
-        Request a paper DAY buy using the entry version from reports.strategy.
+        Request a paper buy using the entry version from reports.strategy.
 
-        Use whole shares and exact RUB per share. Check the subsequent order and
+        For entry.bond use exactly max_units and ask in clean percent for GTD. Otherwise
+        use whole shares and exact RUB per share for DAY. Check the subsequent order and
         position.
 
         """

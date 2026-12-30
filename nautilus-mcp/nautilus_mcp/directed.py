@@ -19,6 +19,7 @@ Run a dedicated native paper node for operator-authorized MOEX cash orders.
 import argparse
 import asyncio
 import time
+from decimal import Decimal
 from pathlib import Path
 
 from nautilus_mcp.entries import ACCOUNT
@@ -31,6 +32,7 @@ from nautilus_mcp.paper import run_paper_node
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import PAPER_FEE
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankHistoryClient
@@ -38,26 +40,35 @@ from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
 from nautilus_trader.common import Environment
+from nautilus_trader.execution import FixedFeeModel
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import BookType
+from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TraderId
 
 
 async def _listing(token: str, instrument: InstrumentId) -> TBankInstrumentProvider:
     client = TBankHistoryClient("sandbox", token, 12)
+
+    if str(instrument).endswith("-TQOB.MOEX"):
+        board = await MoexHistoryClient().bond_board("TQOB", instrument_ids=[instrument])
+        provider = await client.moex_board_bonds(board, [instrument])
+        await provider.load("sandbox", token, [instrument], timeout_secs=12)
+        return provider
     provider, (equity,) = await client.moex_shares([instrument])
     if equity.id != instrument or equity.quote_currency != RUB or equity.lot_size is None:
         raise ValueError("Invalid paper listing")
     return provider
 
 
-def build_node(profile: EntryProfile, token_file: Path) -> LiveNode:
+def _prepare(profile: EntryProfile, token_file: Path) -> tuple[LiveNode, DirectedCash]:
     """
     Use T-Bank for sandbox market data and only the simulated client for orders.
     """
@@ -77,6 +88,19 @@ def build_node(profile: EntryProfile, token_file: Path) -> LiveNode:
     except (OSError, ValueError, RuntimeError, TypeError):
         raise ValueError("Cannot initialize sandbox market data") from None
 
+    trader = TraderId("PAPER-001")
+    bond = profile.bond
+
+    strategy = DirectedCash(
+        DirectedConfig(
+            profile=profile,
+            data_client=TBANK_CLIENT_ID,
+            strategy_id=StrategyId("DirectedCash-001") if bond else None,
+            order_id_tag="001" if bond else None,
+            provider=provider if bond else None,
+        ),
+    )
+
     execution = SandboxExecutionClientConfig(
         venue=instrument.venue,
         account_id=ACCOUNT,
@@ -85,11 +109,30 @@ def build_node(profile: EntryProfile, token_file: Path) -> LiveNode:
         oms_type=OmsType.NETTING,
         account_type=AccountType.CASH,
         book_type=BookType.L1_MBP,
-        fee_model=MakerTakerFeeModel(maker_rate=PAPER_FEE, taker_rate=PAPER_FEE),
+        fee_model=FixedFeeModel(Money.from_str(f"{bond.fee_rub} RUB"))
+        if bond
+        else MakerTakerFeeModel(maker_rate=PAPER_FEE, taker_rate=PAPER_FEE),
+        support_gtd_orders=True,
         bar_execution=False,
         trade_execution=False,
         liquidity_consumption=True,
     )
+
+    factory = SandboxExecutionClientFactory()
+
+    if bond:
+        routes = provider.sandbox_bond_routes(
+            [instrument],
+            account_id=execution.account_id,
+            trader_id=trader,
+            strategy_id=strategy.strategy_id,
+            client_id=ClientId("MOEX"),
+            dataset="paper",
+            opening_rub_nanos=int(Decimal(profile.starting_cash_rub) * 10**9),
+            commission_rub_nanos=bond.fee_nanos,
+            max_age_ns=120_000_000_000,
+        )
+        factory = factory.with_bond_routes(routes)
 
     risk = LiveRiskEngineConfig(
         bypass=False,
@@ -99,15 +142,23 @@ def build_node(profile: EntryProfile, token_file: Path) -> LiveNode:
         max_notional_per_order={profile.instrument_id: profile.max_order_rub},
     )
 
-    return (
-        LiveNode.builder("MOEX-DIRECTED", TraderId("PAPER-001"), Environment.SANDBOX)
+    node = (
+        LiveNode.builder("MOEX-DIRECTED", trader, Environment.SANDBOX)
         .with_reconciliation(reconciliation=False)
         .with_delay_post_stop_secs(1)
         .with_risk_engine_config(risk)
         .add_data_client(None, TBankDataClientFactory(), data)
-        .add_simulated_exec_client("MOEX", SandboxExecutionClientFactory(), execution)
+        .add_simulated_exec_client("MOEX", factory, execution)
         .build()
     )
+    return node, strategy
+
+
+def build_node(profile: EntryProfile, token_file: Path) -> LiveNode:
+    """
+    Prepare an idle node for the configured paper listing.
+    """
+    return _prepare(profile, token_file)[0]
 
 
 def run(profile: EntryProfile, token_file: Path, control: Path) -> bool:
@@ -116,9 +167,8 @@ def run(profile: EntryProfile, token_file: Path, control: Path) -> bool:
     """
     if time.time_ns() >= profile.close_ns:
         raise ValueError("Paper window expired")
-    node = build_node(profile, token_file)
+    node, strategy = _prepare(profile, token_file)
     try:
-        strategy = DirectedCash(DirectedConfig(profile=profile, data_client=TBANK_CLIENT_ID))
         node.add_strategy(strategy)
 
         config = PaperDeployment(
@@ -126,7 +176,7 @@ def run(profile: EntryProfile, token_file: Path, control: Path) -> bool:
             "DirectedCash",
             profile.instrument_id,
             profile.close_ns,
-            profile.close_ns,
+            profile.bond.stop_at_ns if profile.bond else profile.close_ns,
         )
 
         return run_paper_node(node, config, strategy)

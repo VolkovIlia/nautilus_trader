@@ -40,17 +40,25 @@ from nautilus_trader.common import Environment
 from nautilus_trader.config import BacktestEngineConfig
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.live import LiveNode
+from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import Bond
+from nautilus_trader.model import ClientId
+from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import Currency
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import PositionId
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import StrategyId
+from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
+from nautilus_trader.model import TradingState
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
 
@@ -575,6 +583,7 @@ def _paper_server(tmp_path: Path, instrument_id: InstrumentId) -> tuple[FastMCP,
 async def _request_limit_close(server: FastMCP, deployment: str, price: str) -> None:
     async with create_connected_server_and_client_session(server) as client:
         report = await client.call_tool("reports.strategy", {})
+        assert report.structuredContent is not None
         position = report.structuredContent["sample"]["position"]
         assert position["tick"] == "0.01"
 
@@ -590,6 +599,7 @@ async def _request_limit_close(server: FastMCP, deployment: str, price: str) -> 
         request = args | {"limit_price": price}
         result = await client.call_tool("positions.close", request)
         assert not result.isError, result
+        assert result.structuredContent is not None
         assert result.structuredContent["action"] == "close_limit"
         retry = await client.call_tool("positions.close", request)
         assert retry.structuredContent == result.structuredContent
@@ -1358,3 +1368,534 @@ async def test_node_start_binds_the_fixed_paper_deployment(tmp_path: Path) -> No
         finally:
             await client.call_tool("node.stop", args | {"idempotency_key": "stop"})
             assert await worker
+
+
+@pytest.fixture
+def bond_actor() -> PaperActor:
+    """
+    Attach a settled native holding and its acquisition to a paper actor.
+    """
+    cache = Mock()
+    clock = Mock()
+    clock.timestamp_ns.side_effect = time.time_ns
+
+    class Actor(PaperActor):
+        @property
+        def cache(self):
+            return cache
+
+        @property
+        def clock(self):
+            return clock
+
+    actor = Actor()
+    actor.handle = Mock(is_running=True, is_stopping=False, trading_state=TradingState.ACTIVE)
+    actor.stop_at_ns = time.time_ns() + 60_000_000_000
+    actor.instrument = InstrumentId.from_str("RU000A105RF6-TQCB.MOEX")
+    target = Mock(cache=cache, trader_id=TraderId("PAPER-001"), strategy_id=StrategyId("Debt-001"))
+    target.is_running.return_value = True
+    target.is_exiting.return_value = False
+    target.state.return_value = "RUNNING"
+    actor.target = target
+    account = AccountId("MOEX-001")
+    position = PositionId("private-cycle")
+    units = Decimal(10)
+    rub = Currency.from_str("RUB")
+
+    cache.instrument.return_value = Mock(
+        spec=Bond,
+        id=actor.instrument,
+        nominal_currency=rub,
+        quote_currency=rub,
+        lot_size=Decimal(10),
+        price_precision=2,
+        price_increment=Price.from_str("0.05"),
+        maturity_at=None,
+    )
+
+    cache.account_id.return_value = account
+    cache.client_id.return_value = ClientId("MOEX")
+    cache.position_exists.return_value = False
+    cache.positions_open_count.return_value = 0
+    cache.positions_closed_count.return_value = 0
+    cache.orders_total_count.return_value = 1
+    cache.orders_closed_count.return_value = 1
+    cache.orders_open_count.return_value = 0
+    cache.orders_emulated_count.return_value = 0
+    cache.orders_inflight_count.return_value = 0
+
+    cache.orders_for_position.return_value = [
+        Mock(
+            trader_id=target.trader_id,
+            strategy_id=target.strategy_id,
+            account_id=account,
+            instrument_id=actor.instrument,
+            client_order_id=ClientOrderId("private-entry"),
+            side=OrderSide.BUY,
+            filled_qty=Quantity.from_str("10"),
+            ts_last=time.time_ns(),
+            is_closed=True,
+        ),
+    ]
+
+    portfolio = target.portfolio
+    portfolio.dated_positions.return_value = [(account, actor.instrument, position, units)]
+    portfolio.closable_bond_positions.return_value = [(position, units)]
+    portfolio.available_bond_quantity.return_value = units
+    portfolio.bond_clean_price.return_value = Price.from_str("99.05")
+    return actor
+
+
+@pytest.mark.asyncio
+async def test_bond_gtd_exit_is_versioned_and_idempotent(
+    bond_actor,
+    tmp_path: Path,
+) -> None:
+    """
+    Exercise the full MCP receipt and mailbox path without a broker.
+    """
+    from nautilus_mcp.paper import _observe
+
+    actor = bond_actor
+    server, deployment, path = _paper_server(tmp_path, actor.instrument)
+    actor.poll(None)
+    _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+    async with create_connected_server_and_client_session(server) as client:
+        report = await client.call_tool("reports.strategy", {})
+        assert report.structuredContent is not None
+        sample = report.structuredContent["sample"]
+        assert "private-" not in str(sample)
+        assert "MOEX-001" not in str(sample)
+        assert sample["position"] is None
+        assert sample["entry"] is None
+        opportunity = sample["bond_exit"]
+        assert opportunity["clean_percent_tick"] == "0.05"
+        assert opportunity["units"] == "10"
+        assert opportunity["latest_expiry_ns"] == str(actor.stop_at_ns)
+
+        args = {
+            "deployment_id": deployment,
+            "idempotency_key": "bond-exit",
+            "position_version": opportunity["version"],
+        }
+
+        expiry = time.time_ns() + 30_000_000_000
+        request = args | {"limit_price": "99.05", "expire_time_ns": str(expiry)}
+
+        for invalid in (
+            args,
+            args | {"limit_price": "99.05"},
+            args | {"expire_time_ns": str(expiry)},
+            request | {"expire_time_ns": str(expiry + 60_000_000_000)},
+            request | {"expire_time_ns": "1"},
+            request | {"expire_time_ns": expiry},
+            request | {"limit_price": "99.01"},
+            request | {"limit_price": "0"},
+            request | {"position_version": "0" * 32},
+        ):
+            assert (await client.call_tool("positions.close", invalid)).isError
+
+        result = await client.call_tool("positions.close", request)
+        assert not result.isError, result
+        assert result.structuredContent is not None
+        assert result.structuredContent["action"] == "close_bond_gtd"
+        _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+        actor.poll(None)
+        assert actor.outcome == "close_requested"
+        _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+        retry = await client.call_tool("positions.close", request)
+        assert retry.structuredContent == result.structuredContent
+
+        for change in (
+            {"idempotency_key": "stale-version"},
+            {"limit_price": "99.10"},
+            {"expire_time_ns": str(expiry + 1)},
+        ):
+            assert (await client.call_tool("positions.close", request | change)).isError
+
+    actor.target.close_position.assert_not_called()
+    actor.target.close_position_limit.assert_called_once_with(
+        AccountId("MOEX-001"),
+        PositionId("private-cycle"),
+        Price.from_str("99.05"),
+        TimeInForce.GTD,
+        expire_time=expiry,
+    )
+
+
+def _change_bond_state(actor, change: str) -> None:
+    cache = actor.cache
+    portfolio = actor.target.portfolio
+    history = cache.orders_for_position.return_value
+    if change == "different-cycle":
+        history[0].client_order_id = ClientOrderId("replacement")
+    elif change == "account":
+        cache.account_id.return_value = AccountId("MOEX-002")
+    elif change == "strategy":
+        history[0].strategy_id = StrategyId("Other-001")
+    elif change == "trader":
+        history[0].trader_id = TraderId("OTHER-001")
+    elif change == "instrument":
+        actor.instrument = InstrumentId.from_str("OTHER.MOEX")
+    elif change == "unsettled":
+        portfolio.available_bond_quantity.return_value = Decimal(9)
+    elif change == "wrong-title":
+        portfolio.closable_bond_positions.return_value = [(PositionId("other"), Decimal(10))]
+    elif change == "unavailable":
+        portfolio.bond_clean_price.return_value = None
+    elif change == "two-holdings":
+        portfolio.dated_positions.return_value *= 2
+    else:
+        _change_bond_activity(actor, change)
+
+
+def _change_bond_activity(actor, change: str) -> None:
+    cache = actor.cache
+    if change == "unfinished":
+        cache.orders_total_count.return_value += 1
+    elif change == "inflight":
+        cache.orders_inflight_count.return_value = 1
+    elif change == "ambiguous":
+        cache.positions_open_count.return_value = 1
+    elif change == "clock":
+        actor.clock.timestamp_ns.side_effect = lambda: time.time_ns() + 40_000_000_000
+    elif change == "halt":
+        actor.mailbox.restricted.set()
+    elif change == "missing":
+        cache.orders_for_position.return_value = []
+    elif change == "emulated":
+        cache.orders_emulated_count.return_value = 1
+    elif change == "no-route":
+        cache.client_id.return_value = None
+    else:
+        raise AssertionError(change)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "different-cycle",
+        "missing",
+        "emulated",
+        "no-route",
+        "account",
+        "strategy",
+        "trader",
+        "instrument",
+        "unsettled",
+        "wrong-title",
+        "unavailable",
+        "two-holdings",
+        "unfinished",
+        "inflight",
+        "ambiguous",
+        "clock",
+        "halt",
+    ],
+)
+def test_bond_exit_rechecks_at_dispatch(bond_actor, change: str) -> None:
+    """
+    Reject a previously eligible request after ownership, settlement or time changes.
+    """
+    from nautilus_mcp.paper_bonds import BondClose
+
+    actor = bond_actor
+    actor.poll(None)
+    version = actor.mailbox.latest().bond_exit.version
+
+    request = BondClose(
+        position_version=version,
+        limit_price="99.05",
+        expire_time_ns=str(time.time_ns() + 30_000_000_000),
+    )
+
+    actor.mailbox.commands.put((request, time.time_ns()))
+    _change_bond_state(actor, change)
+    actor.poll(None)
+    assert actor.outcome in {"changed", "busy", "restricted"}
+    actor.target.close_position.assert_not_called()
+    actor.target.close_position_limit.assert_not_called()
+    opportunity = actor.mailbox.latest().bond_exit
+    if change == "different-cycle":
+        assert opportunity.version != version
+    elif change != "clock":
+        assert opportunity is None
+
+
+async def _close_paper_bond(server: FastMCP, deployment: str, expiry: int) -> None:
+    async with create_connected_server_and_client_session(server) as client:
+        report = await client.call_tool("reports.strategy", {})
+        assert report.structuredContent is not None
+        opportunity = report.structuredContent["sample"]["bond_exit"]
+        assert opportunity["units"] == "10"
+        result = await client.call_tool(
+            "positions.close",
+            {
+                "deployment_id": deployment,
+                "position_version": opportunity["version"],
+                "idempotency_key": "settled-exit",
+                "limit_price": "99.00",
+                "expire_time_ns": str(expiry),
+            },
+        )
+        assert not result.isError, result
+
+
+def _paper_bond_replay(share_definition: dict, base: int, board: str = "TQCB") -> tuple[Bond, str]:
+    row = {key: value for key, value in share_definition.items() if key != "shareType"} | {
+        "ticker": "RU000A105RF6",
+        "isin": "RU000A105RF6",
+        "classCode": board,
+        "bondType": "BOND_TYPE_UNSPECIFIED",
+        "nominal": {"currency": "rub", "units": "500"},
+        "placementDate": "1970-01-01T00:00:00.000000001Z",
+        "maturityDate": "2099-01-01T00:00:00Z",
+    }
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), base)
+    key = provider.id_by_uid(share_definition["uid"])
+    bond = provider.load_reference(key, json.dumps({"instrument": row}), base + 1)
+    assert isinstance(bond, Bond)
+
+    config = {
+        "schema": "nautilus-bond-strategy-replay/v1",
+        "dataset": "paper-bond",
+        "strategy_id": "Passive-001",
+        "client_id": "MOEX",
+        "book_type": "L1_MBP",
+        "opening": {"currency": "RUB", "amount_nanos": 10_000_000_000_000},
+        "terms": json.loads(provider.bond_terms_json),
+        "order_fee": {"currency": "RUB", "amount_nanos": 300_000_000},
+        "fee_available_at": base,
+        "fee_source_sha256": "a" * 64,
+        "max_depth_age_ns": 2_000_000_000,
+        "settlements": [
+            {
+                "instrument": str(key),
+                "terms_id": row["uid"],
+                "trade_at": base + second * 1_000_000_000,
+                "settlement_at": base + (10 if second <= 2 else 90) * 1_000_000_000,
+                "available_at": base,
+                "accrual_source_sha256": "b" * 64,
+                "accrued_per_bond": "2",
+            }
+            for second in (1, 2, 13, 14)
+        ],
+    }
+
+    return bond, json.dumps(config)
+
+
+def test_paper_bond_gtd_exit_through_native_strategy(
+    share_definition: dict,
+    tmp_path: Path,
+) -> None:
+    """
+    Settle a purchase, close it from MCP and reconcile both dirty cash flows.
+    """
+    from nautilus_mcp.paper import _observe
+
+    base = time.time_ns()
+    second = 1_000_000_000
+    bond, config = _paper_bond_replay(share_definition, base)
+    server, deployment, path = _paper_server(tmp_path, bond.id)
+    actor = PaperActor()
+    actor.instrument = bond.id
+    actor.stop_at_ns = base + 80 * second
+    actor.handle = Mock(is_running=True, is_stopping=False, trading_state=TradingState.ACTIVE)
+    expiry = base + 60 * second
+
+    class Passive(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(bond.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == base + second:
+                self.submit_order(
+                    self.order_factory.limit(
+                        bond.id,
+                        OrderSide.BUY,
+                        Quantity.from_str("10"),
+                        Price.from_str("98.00"),
+                        time_in_force=TimeInForce.GTD,
+                        expire_time=base + 9 * second,
+                    ),
+                    client_id=ClientId("MOEX"),
+                )
+            elif quote.ts_init == base + 13 * second:
+                actor.poll(None)
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                asyncio.run(_close_paper_bond(server, deployment, expiry))
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                actor.poll(None)
+
+    owner = Passive(StrategyConfig(strategy_id=StrategyId("Passive-001"), order_id_tag="001"))
+    actor.target = owner
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_bond_strategy_replay_json(config, bond)
+        engine.add_actor(actor)
+        engine.add_strategy(owner)
+        engine.add_data(
+            [
+                QuoteTick(
+                    bond.id,
+                    Price.from_str("97.99" if offset <= 2 else "99.00"),
+                    Price.from_str("98.00" if offset <= 2 else "99.01"),
+                    Quantity.from_str("10"),
+                    Quantity.from_str("10"),
+                    base + offset * second,
+                    base + offset * second,
+                )
+                for offset in (1, 2, 13, 14)
+            ],
+        )
+        engine.run(start=base, end=base + 91 * second)
+        assert actor.outcome == "close_requested"
+        orders = owner.cache.orders(strategy_id=owner.strategy_id)
+        assert len(orders) == 2
+        (sale,) = (order for order in orders if order.is_sell)
+        assert sale.is_reduce_only
+        assert sale.filled_qty == Quantity.from_str("10")
+        assert sale.time_in_force == TimeInForce.GTD
+        assert sale.expire_time == expiry
+        assert owner.portfolio.is_completely_net_flat()
+        wallet = owner.cache.account(AccountId("MOEX-001"))
+        assert wallet is not None
+        assert wallet.balance_total(Currency.from_str("RUB")) == Money.from_str("10049.40 RUB")
+    finally:
+        engine.dispose()
+
+
+async def _buy_paper_bond(server: FastMCP, deployment: str) -> None:
+    async with create_connected_server_and_client_session(server) as client:
+        response = await client.call_tool("reports.strategy", {})
+        assert response.structuredContent is not None
+        window = response.structuredContent["sample"]["entry"]
+        assert Decimal(window["bond"]["cash_rub"]) == Decimal("4920.30")
+        assert Decimal(window["bond"]["accrued_rub"]) == Decimal(20)
+        args = {"deployment_id": deployment, "idempotency_key": "issue"}
+        order = {"version": window["version"], "units": 10, "limit_price": "98.00"}
+        for change in [{"units": 20}, {"limit_price": "98.01"}, {"limit_price": "97.99"}]:
+            result = await client.call_tool("orders.limit", args | {"order": order | change})
+            assert result.isError
+        bracket = order | {"stop_price": "97.00", "profit_price": "99.00"}
+        assert (await client.call_tool("orders.linked", args | {"order": bracket})).isError
+        result = await client.call_tool("orders.limit", args | {"order": order})
+        assert not result.isError
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_directed_bond_rechecks_reservation(
+    share_definition: dict,
+    tmp_path: Path,
+    changed: bool,
+) -> None:
+    """
+    Reject late accrual changes and reconcile the native GTD purchase at settlement.
+    """
+    from nautilus_mcp.entries import BondWindow
+    from nautilus_mcp.entries import DirectedCash
+    from nautilus_mcp.entries import DirectedConfig
+    from nautilus_mcp.entries import EntryProfile
+    from nautilus_mcp.paper import _observe
+
+    base = time.time_ns()
+    second = 1_000_000_000
+    bond, config = _paper_bond_replay(share_definition, base, "TQOB")
+    server, deployment, path = _paper_server(tmp_path, bond.id)
+    actor = PaperActor()
+    actor.instrument = bond.id
+    actor.stop_at_ns = base + 80 * second
+    actor.handle = Mock(is_running=True, is_stopping=False, trading_state=TradingState.ACTIVE)
+
+    profile = EntryProfile(
+        instrument_id=str(bond.id),
+        starting_cash_rub="10000.00",
+        max_order_rub="5000.00",
+        max_position_units=10,
+        max_loss_rub="5000.00",
+        max_entries=1,
+        open_ns=base,
+        close_ns=base + 9 * second,
+        bond=BondWindow(fee_rub="0.30", stop_at_ns=base + 80 * second),
+    )
+
+    provider = Mock(spec=TBankInstrumentProvider)
+
+    def preview(accrued: int) -> tuple:
+        dirty = (4900 + accrued) * second
+
+        return (
+            Price.from_str("98.00"),
+            base + 10 * second,
+            4900 * second,
+            accrued * second,
+            dirty,
+            dirty + 300_000_000,
+            Decimal(0),
+        )
+
+    class Passive(DirectedCash):
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == base + second:
+                provider.preview_bond_limit.return_value = preview(100)
+                assert self.entry_window() is None
+                provider.preview_bond_limit.return_value = preview(20)
+                assert self.entry_window() is not None
+                actor.poll(None)
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                asyncio.run(_buy_paper_bond(server, deployment))
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+
+                if changed:
+                    provider.preview_bond_limit.return_value = preview(21)
+                actor.poll(None)
+
+    owner = Passive(
+        DirectedConfig(
+            profile=profile,
+            provider=provider,
+            strategy_id=StrategyId("Passive-001"),
+            order_id_tag="001",
+        ),
+    )
+
+    actor.target = owner
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_bond_strategy_replay_json(config, bond)
+        engine.add_actor(actor)
+        engine.add_strategy(owner)
+        engine.add_data(
+            [
+                QuoteTick(
+                    bond.id,
+                    Price.from_str("97.99"),
+                    Price.from_str("98.00"),
+                    Quantity.from_str("10"),
+                    Quantity.from_str("10"),
+                    base + offset * second,
+                    base + offset * second,
+                )
+                for offset in (1, 2)
+            ],
+        )
+        engine.run(start=base, end=base + 11 * second)
+        orders = owner.cache.orders(strategy_id=owner.strategy_id)
+        wallet = owner.cache.account(AccountId("MOEX-001"))
+        assert wallet is not None
+
+        if changed:
+            assert actor.outcome == "changed"
+            assert not orders
+            assert owner.remaining == 1
+            assert wallet.balance_total(Currency.from_str("RUB")) == Money.from_str("10000 RUB")
+        else:
+            assert actor.outcome == "submit_requested"
+            (order,) = orders
+            assert order.filled_qty == Quantity.from_str("10")
+            assert order.time_in_force == TimeInForce.GTD
+            assert order.expire_time == profile.close_ns
+            assert wallet.balance_total(Currency.from_str("RUB")) == Money.from_str("5079.70 RUB")
+    finally:
+        engine.dispose()

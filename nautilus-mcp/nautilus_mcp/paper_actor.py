@@ -39,6 +39,11 @@ from nautilus_mcp.entries import EntryWindow
 from nautilus_mcp.exits import ExitTerms
 from nautilus_mcp.exits import Protection
 from nautilus_mcp.exits import exit_terms
+from nautilus_mcp.paper_bonds import BondClose
+from nautilus_mcp.paper_bonds import BondCycle
+from nautilus_mcp.paper_bonds import BondExit
+from nautilus_mcp.paper_bonds import Dated
+from nautilus_mcp.paper_bonds import bond_cycle
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_trader.common import DataActor
 from nautilus_trader.model import Price
@@ -98,6 +103,7 @@ class CancelOrders:
 
 Action = (
     Literal["cancel_owned", "stop_strategy", "pause", "resume"]
+    | BondClose
     | ClosePosition
     | CancelOrders
     | Amendment
@@ -169,6 +175,7 @@ class Observation(BaseModel):
     entry: EntryWindow | None = None
     cancelable: list[RestingOrder] = Field(default_factory=list)
     pause_id: str | None
+    bond_exit: BondExit | None = None
     position: Exposure | None
     positions_open: int
     positions_closed: int
@@ -228,6 +235,8 @@ class PaperActor(DataActor):
         self.target: Strategy
         self.instrument: InstrumentId
         self.pause_id: str | None = None
+        self._cycle: BondCycle | None = None
+        self._bond_version = ""
         self._identity: tuple | None = None
         self._version = ""
         self._orders: dict[tuple, str] = {}
@@ -370,11 +379,41 @@ class PaperActor(DataActor):
             return self.target.entry_window()
         return None
 
+    def _bond_exit(self, dated: list[Dated]) -> BondExit | None:
+        cycle = None
+
+        if (
+            len(dated) == 1
+            and self.stop_at_ns is not None
+            and self.handle is not None
+            and not self._restricted()
+            and self.pause_id is None
+            and self.target.is_running()
+            and not self.target.is_exiting()
+        ):
+            cycle = bond_cycle(self.target, self.instrument, dated[0], self.stop_at_ns)
+            if cycle and self.clock.timestamp_ns() >= cycle.latest_expiry_ns:
+                cycle = None
+
+        if self._cycle != cycle:
+            self._cycle = cycle
+            self._bond_version = uuid.uuid4().hex if cycle else ""
+
+        if cycle is None:
+            return None
+
+        return BondExit(
+            version=self._bond_version,
+            units=format(cycle.holding[3], "f"),
+            clean_percent_tick=cycle.tick,
+            latest_expiry_ns=str(cycle.latest_expiry_ns),
+        )
+
     def _sample(self) -> Observation:
         sid = self.target.strategy_id
 
         count = self.cache.orders_open_count(strategy_id=sid)
-        dated = len(self.target.portfolio.dated_positions(sid))
+        dated = self.target.portfolio.dated_positions(sid)
         if dated:
             # Market exits cannot cover a dated ledger. Invalidate the previous
             # position handle even if a generic cache position is unchanged.
@@ -387,13 +426,14 @@ class PaperActor(DataActor):
             orders_total=self.cache.orders_total_count(strategy_id=sid),
             orders_open=count,
             cancelable=self._resting(count),
+            bond_exit=self._bond_exit(dated),
             entry=None if dated else self._entry(),
             orders_emulated=self.cache.orders_emulated_count(strategy_id=sid),
             orders_inflight=self.cache.orders_inflight_count(strategy_id=sid),
             orders_closed=self.cache.orders_closed_count(strategy_id=sid),
             pause_id=self.pause_id,
             position=None if dated else self._exposure(),
-            positions_open=self.cache.positions_open_count(strategy_id=sid) + dated,
+            positions_open=self.cache.positions_open_count(strategy_id=sid) + len(dated),
             positions_closed=self.cache.positions_closed_count(strategy_id=sid),
             processed_ns=self.processed,
             outcome=self.outcome,
@@ -430,7 +470,7 @@ class PaperActor(DataActor):
 
         if self._restricted() and (
             action == "resume"
-            or isinstance(action, (ClosePosition, Amendment, BuyLimit, Protection))
+            or isinstance(action, (BondClose, ClosePosition, Amendment, BuyLimit, Protection))
         ):
             return "restricted"
 
@@ -490,6 +530,8 @@ class PaperActor(DataActor):
         if working:
             return "busy"
 
+        if isinstance(action, BondClose):
+            return self._close_bond(action)
         return self._idle(action, sample)
 
     def _idle(self, action: Action, sample: Observation) -> Outcome:
@@ -540,6 +582,28 @@ class PaperActor(DataActor):
             return "restricted"
         self._identity = None
         return action.submit(self.target, position)
+
+    def _close_bond(self, action: BondClose) -> Outcome:
+        dated = self.target.portfolio.dated_positions(self.target.strategy_id)
+        opportunity = self._bond_exit(dated)
+        cycle = self._cycle
+        if cycle is None or not action.matches(opportunity, self.clock.timestamp_ns()):
+            return "changed"
+        account, _, position, _ = cycle.holding
+        value = Decimal(action.limit_price)
+        price = Price.from_decimal_dp(value, cycle.precision)
+        if price.as_decimal() != value:
+            return "changed"
+        self._cycle = None
+        self._bond_version = ""
+        self.target.close_position_limit(
+            account,
+            position,
+            price,
+            TimeInForce.GTD,
+            expire_time=int(action.expire_time_ns),
+        )
+        return "close_requested"
 
     def _close(self, action: ClosePosition) -> Outcome:
         position = self._position()
