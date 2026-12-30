@@ -6123,6 +6123,56 @@ impl PyTBankDividendPosting {
     }
 }
 
+/// A reported long option expiry with an explicit RUB cash settlement.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankOptionExpirationPosting",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankOptionExpirationPosting {
+    inner: crate::history_recovery::OptionExpirationPosting,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankOptionExpirationPosting {
+    /// Project expiry postings in operation ID order without authenticating the source.
+    #[staticmethod]
+    fn from_account_state(event: &AccountState) -> PyResult<Vec<Self>> {
+        crate::history_recovery::OptionExpirationPosting::from_account_state(event)
+            .map(|rows| rows.into_iter().map(|inner| Self { inner }).collect())
+            .map_err(to_pyruntime_err)
+    }
+
+    #[getter]
+    fn operation_id(&self) -> &str {
+        &self.inner.operation_id
+    }
+
+    #[getter]
+    fn instrument_id(&self) -> InstrumentId {
+        self.inner.instrument_id
+    }
+
+    #[getter]
+    fn ts_event(&self) -> u64 {
+        self.inner.at.as_u64()
+    }
+
+    /// Number of long contracts closed by the operation.
+    #[getter]
+    fn contracts(&self) -> u64 {
+        self.inner.contracts
+    }
+
+    /// Cash settlement in billionths of a ruble, including a reported zero.
+    #[getter]
+    fn amount_nanos(&self) -> i128 {
+        self.inner.amount_nanos
+    }
+}
+
 /// A confirmed RUB variation margin credit or debit.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -9235,6 +9285,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankCashTransferPosting>()?;
     m.add_class::<PyTBankBondCouponPosting>()?;
     m.add_class::<PyTBankDividendPosting>()?;
+    m.add_class::<PyTBankOptionExpirationPosting>()?;
     m.add_class::<PyTBankVariationMarginPosting>()?;
     m.add_class::<PyTBankOrderJournal>()?;
     m.add_class::<PyTBankOrderSubmission>()?;

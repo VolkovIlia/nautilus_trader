@@ -488,6 +488,8 @@ async def test_all_configured_tools_match_workflow(
         )
         assert enabled == set(expected)
         assert set(result["synthetic_only"]) == {
+            "derivatives.exercise",
+            "derivatives.delivery",
             "orders.algorithm",
             "orders.concurrent",
             "orders.market",
@@ -514,6 +516,7 @@ def _recovery_config(root: Path) -> Path:
         'trader_id="RECOVERY-001"\n'
         'run_id="1798590000000000000-1a2b3c4d"\n'
         'instruments=["SBER-TQBR.MOEX"]\n'
+        'accounts=["TBANK_SANDBOX-test"]\nexpiry=true\n'
         'local=true\nreaders=["operator"]\n',
         encoding="utf-8",
     )
@@ -549,7 +552,7 @@ async def test_http_recovery_and_scenario_grants(
         "client_id": "test",
     }
 
-    tools = {"node.recovery", "reconciliation.restart"}
+    tools = {"node.recovery", "reconciliation.restart", "derivatives.expiry"}
     order = {"uid": "unknown", "side": "BUY", "lots": 1, "price": "250.00"}
     preview = {"account": "demo", "scenarios": [{"name": "one", "orders": [order]}]}
 
@@ -577,6 +580,7 @@ async def test_http_recovery_and_scenario_grants(
                 ("system.capabilities", {}),
                 ("system.guide", {"topic": "accounts"}),
                 ("sandbox.scenarios", preview),
+                ("derivatives.expiry", {"alias": "demo", "instrument_id": "SBER-TQBR.MOEX"}),
                 ("node.recovery", {"alias": "demo"}),
                 ("reconciliation.restart", {"alias": "demo"}),
             ]:
@@ -602,8 +606,14 @@ async def test_http_recovery_and_scenario_grants(
                     reason = (
                         "Recovery snapshot unavailable" if allowed else "Recovery access required"
                     )
+
+                    if name == "derivatives.expiry" and not allowed:
+                        reason = "Expiry access required"
                     assert reason in result["content"][0]["text"]
                 elif name == "system.configuration":
+                    assert result["structuredContent"]["expiry_aliases"] == (
+                        "demo" if allowed else ""
+                    )
                     assert result["structuredContent"]["recovery_aliases"] == (
                         "demo" if allowed else ""
                     )

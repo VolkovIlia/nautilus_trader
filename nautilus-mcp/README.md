@@ -71,7 +71,11 @@ Under `results`, provide the operation name and a record containing its status
 and the SHA-256 of a redacted artifact stored under that digest in ARTIFACTS.
 
 The offline report checks artifact integrity and lists missing operations and
-pending events. The operator must verify the meaning and provenance of each
+pending events. The `unverified` list includes operations without a matching
+environment verification. The `unconfirmed_production_events` list tracks
+real-world events by instrument class, including when a sandbox test passed.
+A reviewed production verification covers only the specified scope. The
+operator must verify the meaning and provenance of each
 artifact. A report grants no execution privileges. Keep manifests private.
 
 ## Reference data
@@ -414,6 +418,36 @@ The engine submits both DAY buys at their bid prices at the same simulated
 timestamp, in request order. Inspect the decisions and reserved cash before
 cancellation. After cancellation the full starting balance must be free.
 This scenario uses zero fees.
+
+### Option settlement
+
+Pass the following `scenario` to `derivatives.exercise` for cash settlement
+or `derivatives.delivery` to model receipt of shares at the strike price.
+Both tools use a synthetic European option and a fixed historical replay
+through BacktestEngine and Portfolio. Neither sends exercise instructions.
+
+```json
+{
+  "kind": "Call",
+  "action": "Exercise",
+  "strike_rub": "200.01",
+  "settlement_price_rub": "220.02",
+  "premium_per_contract_rub": "20.05",
+  "contracts": 2,
+  "units_per_contract": 10,
+  "settlement_fee_per_contract_rub": "0.55",
+  "exercise_fee_per_contract_rub": "1.25"
+}
+```
+
+Cash scenarios support Exercise and Lapse for long options and Assignment
+for short options. A lapse requires zero exercise fees. Physical delivery
+covers incoming shares on long calls and assigned short puts. Check
+`delivered_units`, `delivery_basis_rub` and the ending account values.
+The option cash posting is null for share delivery and zero for explicit
+lapse. The simulated account starts with one billion RUB, zero opening fees,
+initial margin of 100 RUB for buys and 200 RUB for sells and maintenance
+margin of 80 RUB for buys and 150 RUB for sells.
 
 ## Market and account observations
 
@@ -826,6 +860,26 @@ return `broker_checked = false` and `trading_enabled = false`.
 The isolated node runs without broker clients or strategies. These checks
 cannot establish agreement with a live account, start trading or modify
 the source snapshot.
+
+### Archived sandbox option expiry
+
+Set `expiry = true` only for an archive with exactly one authorized
+`TBANK_SANDBOX-` account. Restrict its instruments and reader list.
+This additional permission exposes contract counts and settlement amounts
+from recorded account events to those readers. Confirm the alias appears in
+`system.configuration.expiry_aliases`, then call `derivatives.expiry` with
+`alias` and `instrument_id`. The amount is in RUB nanounits and the event
+time is UTC Unix nanoseconds. A reported zero is distinct from a missing
+posting. The tool rejects missing or conflicting reports.
+
+The source is an operator-supplied snapshot. This operation does not
+authenticate its origin, contact the broker or confirm delivery of shares.
+`node.recovery` and `reconciliation.restart` omit the settlement details.
+
+Native Rust and Python callers can read these postings with
+`OptionExpirationPosting::from_account_state` and
+`TBankOptionExpirationPosting.from_account_state`. The caller supplies
+the reported T-Bank margin account event.
 
 ## Directed paper orders
 

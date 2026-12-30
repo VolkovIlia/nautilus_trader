@@ -26,6 +26,7 @@ import stat
 from contextlib import ExitStack
 from pathlib import Path
 
+from nautilus_trader.adapters.russian import TBankOptionExpirationPosting
 from nautilus_trader.common import Cache
 from nautilus_trader.common import Environment
 from nautilus_trader.core import UUID4
@@ -35,6 +36,7 @@ from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveNodeConfig
 from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.model import AccountId
+from nautilus_trader.model import AccountState
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import TraderId
@@ -152,6 +154,36 @@ def _verify_fills(orders: list, positions: list) -> None:
                 raise ValueError("Incomplete position projection")
 
 
+def _expiries(events: list[AccountState], instruments: list[str]) -> dict[str, dict]:
+    # Account snapshots can repeat the entire ledger. Each long contract can
+    # settle once. Do not combine duplicate or conflicting settlement reports.
+    reported = {}
+    seen = {}
+
+    for event in events:
+        if "tbank.lifecycle.v1" not in (event.info or {}):
+            continue
+
+        for posting in TBankOptionExpirationPosting.from_account_state(event):
+            instrument = str(posting.instrument_id)
+            key = posting.operation_id
+            value = (key, posting.ts_event, posting.contracts, posting.amount_nanos)
+            if instrument not in instruments or seen.setdefault(key, instrument) != instrument:
+                raise ValueError("Invalid expiration scope")
+
+            if reported.setdefault(instrument, value) != value:
+                raise ValueError("Conflicting expiration postings")
+
+    return {
+        instrument: {
+            "ts_event_ns": str(ts),
+            "contracts": str(contracts),
+            "amount_rub_nanos": str(amount),
+        }
+        for instrument, (_, ts, contracts, amount) in reported.items()
+    }
+
+
 def _project(cache: Cache, request: dict) -> dict:
     statuses = {}
     gaps = []
@@ -176,11 +208,15 @@ def _project(cache: Cache, request: dict) -> dict:
             cache.trading_status_recovery(key),
         )
     accounts = {}
+    expiries = {}
 
     for value in request["accounts"]:
         account = cache.account(AccountId(value))
         if account is None or not account.events:
             raise ValueError("Missing recovery account")
+
+        if request.get("expiry"):
+            expiries = _expiries(account.events, request["instruments"])
 
         accounts[value] = (
             [e.to_dict() for e in account.events],
@@ -204,6 +240,7 @@ def _project(cache: Cache, request: dict) -> dict:
             raise ValueError("Unscoped trading record")
 
     return {
+        "expiries": expiries,
         "instruments": len(statuses),
         "status_gaps": sorted(gaps),
         "accounts": len(accounts),

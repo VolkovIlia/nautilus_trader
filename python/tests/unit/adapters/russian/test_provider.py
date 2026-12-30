@@ -48,6 +48,7 @@ from nautilus_trader.adapters.russian import TBankDfa
 from nautilus_trader.adapters.russian import TBankDividendPosting
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.adapters.russian import TBankOptionExpirationPosting
 from nautilus_trader.adapters.russian import TBankOrderJournal
 from nautilus_trader.adapters.russian import TBankOrderSubmission
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
@@ -15795,6 +15796,12 @@ def test_variation_margin_from_reported_state(issuer: str, prefix: str) -> None:
     retained = MarginAccount(event, calculate_account_state=False).last_event
     assert retained is not None
     for snapshot in (event, retained, AccountState.from_dict(event.to_dict())):
+        (expiration,) = TBankOptionExpirationPosting.from_account_state(snapshot)
+        assert expiration.operation_id == "o"
+        assert expiration.ts_event == 12
+        assert expiration.contracts == 1
+        assert expiration.amount_nanos == 10_000_000_001
+        assert str(expiration.instrument_id) == expiry["instrument_id"]
         first, second = read(snapshot)
         assert (first.operation_id, first.instrument_id, first.amount_nanos) == (
             "a",

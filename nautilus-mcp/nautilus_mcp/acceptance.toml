@@ -54,6 +54,7 @@ python_exports = [
   "TBankHistoryClient",
   "TBankInstrumentProvider",
   "TBankOpeningOrderCoverage",
+  "TBankOptionExpirationPosting",
   "TBankOptionOrderPremium",
   "TBankOrderJournal",
   "TBankOrderPreview",
@@ -272,11 +273,18 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "reports.broker" = ["TBankClient", "GetBrokerReport"]
 "market.last_price" = ["TBankClient.last_price", "GetLastPrices"]
 
+"derivatives.expiry" = ["OptionExpirationPosting.from_account_state"]
+
 [pending]
 "corporate_actions.coupon" = "Real coupon credit"
 "derivatives.variation_margin" = "Real variation margin debit"
 "derivatives.expiry" = "Real option expiry"
 "derivatives.delivery" = "Real delivery settlement"
+
+[production_events]
+bond = ["corporate_actions.coupon"]
+future = ["derivatives.variation_margin", "derivatives.delivery"]
+option = ["derivatives.expiry", "derivatives.delivery"]
 
 [mcp]
 sandbox_admin = ["sandbox.create", "sandbox.fund", "sandbox.close"]
@@ -293,6 +301,7 @@ archives = [
   "reconciliation.orders",
 ]
 replay = ["reconciliation.fills", "reconciliation.replay"]
+expiry = ["derivatives.expiry"]
 recovery = ["node.recovery", "reconciliation.restart"]
 postings = [
   "accounts.transfers",
@@ -388,6 +397,8 @@ parquet = [
   "derivatives.greeks",
 ]
 read = [
+  "derivatives.exercise",
+  "derivatives.delivery",
   "orders.algorithm",
   "orders.concurrent",
   "orders.market",
@@ -407,6 +418,8 @@ read = [
 
 [simulation]
 tools = [
+  "derivatives.exercise",
+  "derivatives.delivery",
   "orders.algorithm",
   "orders.concurrent",
   "orders.market",

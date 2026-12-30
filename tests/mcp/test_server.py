@@ -347,6 +347,7 @@ def test_scoped_evidence(capture: Path) -> None:
     )
     report = scope.report(catalog, capture.parent)
     assert "orders.market" in report["missing"]
+    assert "instruments.resolve" in report["unverified"]
     assert "instruments.resolve" not in report["missing"]
     with pytest.raises(ValueError, match="catalog generation"):
         scope.model_copy(update={"catalog_sha256": "b" * 64}).report(catalog, capture.parent)
@@ -416,6 +417,52 @@ def reference_capture(capture: Path) -> Path:
         for record in rows:
             file.write(json.dumps(record) + "\n")
     return capture
+
+
+@pytest.mark.parametrize(
+    ("environment", "status", "confirmed"),
+    [
+        ("sandbox", "sandbox_verified", False),
+        ("production", "tested", False),
+        ("production", "pending_external_event", False),
+        ("production", "production_verified", True),
+    ],
+)
+def test_option_evidence_requires_a_production_event(
+    reference_capture: Path,
+    environment: str,
+    status: str,
+    confirmed: bool,
+) -> None:
+    """
+    Distinguish tool coverage from reviewed production settlement evidence.
+    """
+    import hashlib
+
+    from nautilus_mcp.evidence import Scope
+
+    catalog = Catalog(reference_capture)
+    data = b"reviewed operation"
+    digest = hashlib.sha256(data).hexdigest()
+    (reference_capture.parent / digest).write_bytes(data)
+    scope = Scope.model_validate(
+        {
+            "account_alias": "fixture",
+            "environment": environment,
+            "uid": "low",
+            "board": "A",
+            "native_id": "low-A.MOEX",
+            "instrument_class": "option",
+            "build_sha": "a" * 40,
+            "catalog_sha256": catalog.quality.sha256,
+            "results": {"derivatives.expiry": {"status": status, "sha256": digest}},
+        },
+    )
+    report = scope.report(catalog, reference_capture.parent)
+    pending = report["unconfirmed_production_events"]
+    assert ("derivatives.expiry" not in pending) is confirmed
+    assert "derivatives.delivery" in pending
+    assert ("derivatives.expiry" in report["unverified"]) == (not status.endswith("_verified"))
 
 
 @pytest.mark.asyncio

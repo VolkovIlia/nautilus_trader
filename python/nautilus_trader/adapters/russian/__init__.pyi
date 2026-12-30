@@ -44,6 +44,7 @@ __all__ = [
     "TBankHistoryClient",
     "TBankInstrumentProvider",
     "TBankOpeningOrderCoverage",
+    "TBankOptionExpirationPosting",
     "TBankOptionOrderPremium",
     "TBankOrderJournal",
     "TBankOrderPreview",
@@ -1238,6 +1239,21 @@ class TBankOpeningOrderCoverage:
     def missing_time_in_force(self) -> list[model.VenueOrderId]: ...
     @property
     def missing_limit_price(self) -> list[model.VenueOrderId]: ...
+
+@typing.final
+class TBankOptionExpirationPosting:
+    @property
+    def operation_id(self) -> str: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def contracts(self) -> int: ...
+    @property
+    def amount_nanos(self) -> int: ...
+    @staticmethod
+    def from_account_state(event: model.AccountState) -> list[TBankOptionExpirationPosting]: ...
 
 @typing.final
 class TBankOptionOrderPremium:

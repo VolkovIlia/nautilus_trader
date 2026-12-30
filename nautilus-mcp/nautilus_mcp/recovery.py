@@ -21,8 +21,8 @@ import json
 import os
 import sys
 import tomllib
-from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
@@ -53,6 +53,7 @@ class _Run(BaseModel, extra="forbid"):
     accounts: list[str] = Field(default_factory=list, max_length=64)
     readers: set[str] = Field(default_factory=set)
     local: bool = Field(default=False, strict=True)
+    expiry: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def check_scope(self) -> Self:
@@ -60,6 +61,10 @@ class _Run(BaseModel, extra="forbid"):
 
         if (
             not self.base_dir.is_absolute()
+            or (
+                self.expiry
+                and (len(self.accounts) != 1 or not self.accounts[0].startswith("TBANK_SANDBOX-"))
+            )
             or instance.version != _UUID_VERSION
             or str(instance) != self.instance_id
             or not (self.local or self.readers)
@@ -85,7 +90,25 @@ class _Counts(BaseModel, extra="forbid"):
     open_positions: int
 
 
+class _Expiry(BaseModel, extra="forbid"):
+    ts_event_ns: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    contracts: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    amount_rub_nanos: str = Field(pattern=r"^(0|[1-9][0-9]{0,38})$")
+
+
+class Expiry(_Expiry):
+    """
+    Report an archived sandbox payout without a fresh broker observation.
+    """
+
+    alias: Alias
+    instrument_id: _Instrument
+    source: Literal["sandbox_account_event"] = "sandbox_account_event"
+    broker_checked: Literal[False] = False
+
+
 class _Projection(_Counts):
+    expiries: dict[_Instrument, _Expiry] = Field(default_factory=dict, exclude=True)
     checks: dict[str, str]
 
 
@@ -163,21 +186,35 @@ def _load(path: Path) -> dict[str, _Run]:
         raise ValueError("Invalid private recovery settings") from None
 
 
-def register_recovery(server: FastMCP, path: Path) -> Callable[[], list[str]]:
+@dataclass(frozen=True)
+class RecoveryAccess:
+    """
+    Limit access to the operations enabled on each archive.
+    """
+
+    sources: dict[str, _Run]
+    remote: bool
+
+    def __call__(self, *, expiry: bool = False) -> list[str]:
+        """
+        List authorized aliases for the current caller.
+        """
+        eligible = {k: v for k, v in self.sources.items() if not expiry or v.expiry}
+        if not self.remote:
+            return sorted(k for k, v in eligible.items() if v.local)
+        token = get_access_token()
+        if not token or not token.subject or not {"read", "recovery"} <= set(token.scopes):
+            return []
+        return sorted(k for k, v in eligible.items() if token.subject in v.readers)
+
+
+def register_recovery(server: FastMCP, path: Path) -> RecoveryAccess:
     """
     Restrict offline recovery to private instance snapshots and authorized readers.
     """
     sources = _load(path)
-    remote = server.settings.auth is not None
+    allowed = RecoveryAccess(sources, server.settings.auth is not None)
     lock = asyncio.Lock()
-
-    def allowed() -> list[str]:
-        if not remote:
-            return sorted(k for k, v in sources.items() if v.local)
-        token = get_access_token()
-        if not token or not token.subject or not {"read", "recovery"} <= set(token.scopes):
-            return []
-        return sorted(k for k, v in sources.items() if token.subject in v.readers)
 
     async def inspect(alias: str, *, compare: bool) -> tuple[_Projection, _Projection | None]:
         if alias not in allowed():
@@ -197,6 +234,23 @@ def register_recovery(server: FastMCP, path: Path) -> Callable[[], list[str]]:
                     return replay, restart
         except (OSError, ValueError, RuntimeError, TypeError):
             raise ValueError("Recovery snapshot unavailable") from None
+
+    @server.tool(name="derivatives.expiry", annotations=READ)
+    async def expiry(alias: Alias, instrument_id: _Instrument) -> Expiry:
+        """
+        Read a long option expiration from an authorized sandbox journal.
+
+        The cash amount is in RUB nanounits. Missing evidence is an error. The archived
+        report cannot establish physical delivery or current funds.
+
+        """
+        if alias not in allowed(expiry=True):
+            raise ValueError("Expiry access required")
+        replay, _ = await inspect(alias, compare=False)
+        posting = replay.expiries.get(instrument_id)
+        if posting is None:
+            raise ValueError("No matching expiration posting")
+        return Expiry(alias=alias, instrument_id=instrument_id, **posting.model_dump())
 
     @server.tool(name="node.recovery", annotations=READ)
     async def recovery(alias: Alias) -> Recovery:

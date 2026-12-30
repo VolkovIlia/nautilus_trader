@@ -9366,3 +9366,27 @@ For the same week, direct sandbox lookups of SBER, SBMX, SU26238RMFS4,
 CNYRUB_TOM, GLDRUB_TOM, SRH7 and SR280CM7 resolved seven distinct schedule
 codes. All seven sandbox calendars matched the production dates, phase
 names and timestamps after offline replay. These are read-only observations.
+
+## Native execution and MCP observations on 2026-12-30
+
+Production market data returned trading statuses for SBER, SBMX and TPAY
+on TQBR, SU26238RMFS4 on TQOB, SiH7 on SPBFUT, YD300CF9 on SPBOPT and
+CNYRUB_TOM on CETS. SBMX on TQTF was unavailable. The SBER stream supplied
+quotes, trades and a closed bar. These observations establish read access
+only. A sandbox SBER preview included commission and rejected a budget below
+the lot value.
+
+The production account exceeded the test exposure limit. The overnight
+check retained the outcome of an equity comparison without the numeric
+opening equity. Two intraday observations yielded the same reference from
+portfolio value and daily yield. The last traded candle marks reproduced
+that reference, while regular session marks differed. The diagnostic
+reference cannot restore an opening risk profile. No orders were submitted.
+
+Native EventStore replay tests cover instrument publication and the resolved
+fills of both netting and hedging strategies. MCP recovery uses private copies
+and a halted risk engine. The option expiry reader requires an explicit
+sandbox archive grant. It distinguishes a reported zero settlement from
+missing evidence. Exercise and physical delivery use synthetic BacktestEngine
+inputs. Production expiry, delivery and broker-side recovery still require
+separate evidence for each account and instrument.

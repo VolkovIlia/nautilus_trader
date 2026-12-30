@@ -33,7 +33,14 @@ from nautilus_mcp.recovery import _Projection
 from nautilus_mcp.recovery import register_recovery
 
 
-def _record(root: Path, *, crash: bool, trade: bool = False, hedging: bool = False) -> Path:
+def _record(
+    root: Path,
+    *,
+    crash: bool,
+    trade: bool = False,
+    hedging: bool = False,
+    expiration: str | None = None,
+) -> Path:
     script = dedent("""
         import asyncio
         import os
@@ -45,21 +52,26 @@ def _record(root: Path, *, crash: bool, trade: bool = False, hedging: bool = Fal
             SandboxExecutionClientConfig, SandboxExecutionClientFactory,
         )
         from nautilus_trader.common import Environment
+        from nautilus_trader.config import ExecutionClientConfig
         from nautilus_trader.core import UUID4
         from nautilus_trader.execution import MakerTakerFeeModel
         from nautilus_trader.live import (
             DataClientConfig, EventStoreConfig, InstrumentResponse, LiveExecutionEngineConfig,
             LiveNodeBuilder, LiveNodeConfig,
         )
-        from nautilus_trader.live.clients import DataClientFactory, MarketDataClient
+        from nautilus_trader.live.clients import (
+            DataClientFactory, MarketDataClient, ExecutionClient, ExecutionClientFactory,
+        )
         from nautilus_trader.model import (
-            AccountId, AccountType, Currency, Equity, InstrumentId, InstrumentStatus,
+            AccountBalance, AccountId, AccountType, Currency, Equity, InstrumentId, InstrumentStatus,
             MarketStatusAction, Money, OmsType, OrderSide, Price, Quantity, QuoteTick,
             Symbol, TraderId, Venue,
         )
         from nautilus_trader.trading import Strategy
 
-        instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+        expiry = sys.argv[6]
+        account = AccountId("TBANK_SANDBOX-test" if expiry else "MOEX-SANDBOX-001")
+        instrument = InstrumentId.from_str("SR280CM7-SPBOPT.MOEX" if expiry else "SBER-TQBR.MOEX")
         restricted = InstrumentId.from_str("SBMX-TQBR.MOEX")
 
         class Client(MarketDataClient):
@@ -93,6 +105,31 @@ def _record(root: Path, *, crash: bool, trade: bool = False, hedging: bool = Fal
             def create(**kwargs):
                 return Client(**kwargs, venue=Venue("MOEX"))
 
+        class Clearing(ExecutionClient):
+            async def _connect(self):
+                cash = Money.from_str("100 RUB")
+                self.generate_account_state(
+                    [AccountBalance(cash, Money.from_str("0 RUB"), cash)],
+                    [], True, 30,
+                    info={"tbank.lifecycle.v1": {"operation:private": {
+                        "instrument_id": str(instrument), "closed_quantity": "2",
+                        "amount_nanos": expiry, "ts_event": 24,
+                        "type": "OPERATION_TYPE_OPTION_EXPIRATION",
+                    }}},
+                )
+
+            async def _disconnect(self):
+                pass
+
+        class ClearingFactory(ExecutionClientFactory):
+            @staticmethod
+            def create(**kwargs):
+                return Clearing(
+                    **kwargs, venue=Venue("MOEX"), account_id=account,
+                    account_type=AccountType.MARGIN, base_currency=Currency.from_str("RUB"),
+                    oms_type=OmsType.NETTING,
+                )
+
         class Passive(Strategy):
             def on_start(self):
                 self.submit_order(self.order_factory.limit(
@@ -109,17 +146,23 @@ def _record(root: Path, *, crash: bool, trade: bool = False, hedging: bool = Fal
                 exec_engine=LiveExecutionEngineConfig(reconciliation=False),
                 delay_post_stop_secs=0,
             )
-            node = LiveNodeBuilder.from_config("MOEX", config).add_data_client(
+            builder = LiveNodeBuilder.from_config("MOEX", config).add_data_client(
                 "MOEX", Factory, DataClientConfig()
-            ).add_simulated_exec_client(
-                "MOEX", SandboxExecutionClientFactory(), SandboxExecutionClientConfig(
-                    venue=Venue("MOEX"), use_position_ids=True,
-                    oms_type=OmsType.HEDGING if sys.argv[5] == "hedging" else OmsType.NETTING,
-                    starting_balances=[Money.from_str("5000 RUB")],
-                    fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
-                    base_currency=Currency.from_str("RUB"), account_type=AccountType.CASH,
-                ),
-            ).build()
+            )
+            if expiry:
+                node = builder.add_exec_client(
+                    "TBANK_SANDBOX", ClearingFactory, ExecutionClientConfig(),
+                ).build()
+            else:
+                node = builder.add_simulated_exec_client(
+                    "MOEX", SandboxExecutionClientFactory(), SandboxExecutionClientConfig(
+                        venue=Venue("MOEX"), use_position_ids=True,
+                        oms_type=OmsType.HEDGING if sys.argv[5] == "hedging" else OmsType.NETTING,
+                        starting_balances=[Money.from_str("5000 RUB")],
+                        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+                        base_currency=Currency.from_str("RUB"), account_type=AccountType.CASH,
+                    ),
+                ).build()
             if sys.argv[4] == "trade":
                 node.add_strategy(Passive())
             handle = node.handle()
@@ -128,7 +171,7 @@ def _record(root: Path, *, crash: bool, trade: bool = False, hedging: bool = Fal
             async with asyncio.timeout(10):
                 while (
                     not cache.has_trading_status_gap(instrument)
-                    or not cache.account(AccountId("MOEX-SANDBOX-001"))
+                    or not cache.account(account)
                 ):
                     if task.done():
                         await task
@@ -162,6 +205,7 @@ def _record(root: Path, *, crash: bool, trade: bool = False, hedging: bool = Fal
             "crash" if crash else "clean",
             "trade" if trade else "none",
             "hedging" if hedging else "netting",
+            expiration or "",
         ],
         capture_output=True,
         timeout=30,
@@ -209,6 +253,7 @@ async def test_crashed_run_replays_and_restarts_without_touching_source(
     server = FastMCP()
     allowed = register_recovery(server, _settings(tmp_path, journal))
     assert allowed() == ["demo"]
+    assert allowed(expiry=True) == []
 
     expected = {
         "alias": "demo",
@@ -311,6 +356,10 @@ async def test_stdio_cannot_select_remote_reader_or_path(tmp_path: Path) -> None
         {"base_dir": "."},
         {"instruments": ["SBER-TQBR.MOEX"] * 2},
         {"instruments": ["EURUSD.SIM"]},
+        {"expiry": True},
+        {"expiry": True, "accounts": []},
+        {"expiry": True, "accounts": ["TBANK_PRODUCTION-test"]},
+        {"expiry": True, "accounts": ["TBANK_SANDBOX-a", "TBANK_SANDBOX-b"]},
         {"local": False},
     ],
 )
@@ -405,3 +454,99 @@ def test_matching_counts_do_not_hide_changed_order_events() -> None:
     assert not result.matched
     assert result.differences == ["orders"]
     assert "digest" not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payment", ["0", "10000000001"])
+async def test_expiry_preserves_explicit_sandbox_cash(tmp_path: Path, payment: str) -> None:
+    """
+    Recover a reported expiration without exposing account or operation IDs.
+    """
+    journal = _record(tmp_path, crash=True, expiration=payment)
+    before = _contents(journal)
+    instrument_id = "SR280CM7-SPBOPT.MOEX"
+    path = _settings(
+        tmp_path,
+        journal,
+        instruments=[instrument_id],
+        accounts=["TBANK_SANDBOX-test"],
+        expiry=True,
+    )
+    server = FastMCP()
+    access = register_recovery(server, path)
+    assert access(expiry=True) == ["demo"]
+    async with create_connected_server_and_client_session(server) as client:
+        request = {"alias": "demo", "instrument_id": instrument_id}
+        result = await client.call_tool("derivatives.expiry", request)
+        assert not result.isError, result
+        assert result.structuredContent == {
+            **request,
+            "source": "sandbox_account_event",
+            "ts_event_ns": "24",
+            "contracts": "2",
+            "amount_rub_nanos": payment,
+            "broker_checked": False,
+        }
+        missing = await client.call_tool(
+            "derivatives.expiry",
+            request | {"instrument_id": "OTHER.MOEX"},
+        )
+        assert missing.isError
+        assert "No matching expiration posting" in str(missing)
+        summary = await client.call_tool("node.recovery", {"alias": "demo"})
+        assert not summary.isError
+        assert "amount_rub_nanos" not in str(summary)
+        assert "private" not in str(summary)
+        assert _contents(journal) == before
+
+
+def test_expiry_repeated_snapshots_require_consistent_operation_identity() -> None:
+    """
+    Reject conflicting cash or identifiers across cumulative sandbox snapshots.
+    """
+    from nautilus_mcp._recover import _expiries
+
+    from nautilus_trader.core import UUID4
+    from nautilus_trader.model import AccountBalance
+    from nautilus_trader.model import AccountId
+    from nautilus_trader.model import AccountState
+    from nautilus_trader.model import AccountType
+    from nautilus_trader.model import Currency
+    from nautilus_trader.model import Money
+
+    first = "SR280CM7-SPBOPT.MOEX"
+    second = "SR290CM7-SPBOPT.MOEX"
+    cash = Money.from_str("100 RUB")
+
+    def snapshot(key: str, instrument: str, amount: str) -> AccountState:
+        row = {
+            "instrument_id": instrument,
+            "closed_quantity": "2",
+            "amount_nanos": amount,
+            "ts_event": 24,
+            "type": "OPERATION_TYPE_OPTION_EXPIRATION",
+        }
+
+        return AccountState(
+            AccountId("TBANK_SANDBOX-test"),
+            AccountType.MARGIN,
+            [AccountBalance(cash, Money.from_str("0 RUB"), cash)],
+            [],
+            True,
+            UUID4(),
+            30,
+            31,
+            Currency.from_str("RUB"),
+            {"tbank.lifecycle.v1": {f"operation:{key}": row}},
+        )
+
+    event = snapshot("a", first, "0")
+    assert _expiries([event, snapshot("a", first, "0")], [first]) == _expiries([event], [first])
+    with pytest.raises(ValueError, match="Invalid expiration scope"):
+        _expiries([event], [second])
+    with pytest.raises(ValueError, match="Invalid expiration scope"):
+        _expiries([event, snapshot("a", second, "0")], [first, second])
+    with pytest.raises(ValueError, match="Conflicting expiration"):
+        _expiries([event, snapshot("a", first, "1")], [first])
+    with pytest.raises(ValueError, match="Conflicting expiration"):
+        _expiries([event, snapshot("b", first, "0")], [first])

@@ -116,8 +116,20 @@ class Scope(BaseModel):
                 if hashlib.file_digest(stream, "sha256").hexdigest() != evidence.sha256:
                     raise ValueError("Evidence digest mismatch")
 
+        verified = {
+            name
+            for name, result in self.results.items()
+            if result.status == f"{self.environment}_verified"
+        }
+        events = set(MATRIX["production_events"].get(self.instrument_class, ()))
+        events.difference_update(
+            name for name, result in self.results.items() if result.status == "production_verified"
+        )
+
         return {
             **self.model_dump(),
+            "unverified": sorted(operations - verified),
+            "unconfirmed_production_events": sorted(events),
             "missing": sorted(operations - self.results.keys()),
             "pending": sorted(
                 name

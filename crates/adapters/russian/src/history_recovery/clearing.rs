@@ -14,6 +14,28 @@ pub struct VariationMarginPosting {
     pub amount_nanos: i128,
 }
 
+/// A reported cash settlement of an expired long option, in native contracts and RUB nanos.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OptionExpirationPosting {
+    pub operation_id: String,
+    pub instrument_id: InstrumentId,
+    pub at: UnixNanos,
+    pub contracts: u64,
+    pub amount_nanos: i128,
+}
+
+impl OptionExpirationPosting {
+    /// Project expiry operations from the supplied T-Bank account event.
+    /// A zero payout is distinct from an absent operation. This projection does
+    /// not authenticate the event or establish delivery of an underlying asset.
+    ///
+    /// # Errors
+    /// Returns an error if the reported account or any lifecycle entry is invalid.
+    pub fn from_account_state(event: &AccountState) -> anyhow::Result<Vec<Self>> {
+        Ok(VariationMarginPosting::clearing_postings(event)?.1)
+    }
+}
+
 impl VariationMarginPosting {
     /// Read posted variation margin from a reconciled T-Bank account event.
     /// The caller supplies the reported event. This projection does not authenticate
@@ -22,6 +44,12 @@ impl VariationMarginPosting {
     /// # Errors
     /// Returns an error if the account, lifecycle record or signed payment is invalid.
     pub fn from_account_state(event: &AccountState) -> anyhow::Result<Vec<Self>> {
+        Ok(Self::clearing_postings(event)?.0)
+    }
+
+    fn clearing_postings(
+        event: &AccountState,
+    ) -> anyhow::Result<(Vec<Self>, Vec<OptionExpirationPosting>)> {
         let sandbox = match event.account_id.get_issuer().as_str() {
             "TBANK_SANDBOX" => true,
             "TBANK_PRODUCTION" => false,
@@ -43,6 +71,7 @@ impl VariationMarginPosting {
             .as_object()
             .context("invalid lifecycle evidence")?;
         let mut result = Vec::new();
+        let mut expirations = Vec::new();
 
         for (key, row) in rows {
             let id = if sandbox {
@@ -58,19 +87,34 @@ impl VariationMarginPosting {
 
             if row["type"] == "OPERATION_TYPE_OPTION_EXPIRATION" {
                 let instrument = InstrumentId::deserialize(&row["instrument_id"])?;
-                let quantity = <Decimal as Deserialize>::deserialize(&row["closed_quantity"])?;
+                // Decimal deserialization can round a tiny fractional contract to an integer.
+                let quantity = match &row["closed_quantity"] {
+                    Value::String(value) => Decimal::from_str_exact(value)?,
+                    Value::Number(value) => Decimal::from_str_exact(&value.to_string())?,
+                    _ => anyhow::bail!("missing option expiration quantity"),
+                };
+                let at = row["ts_event"]
+                    .as_u64()
+                    .context("missing option expiration time")?;
+                let amount_nanos = row["amount_nanos"]
+                    .as_str()
+                    .context("missing option settlement")?
+                    .parse::<i128>()?;
                 anyhow::ensure!(
                     instrument.venue.as_str() == "MOEX"
                         && quantity > Decimal::ZERO
                         && quantity.fract().is_zero()
-                        && row["ts_event"]
-                            .as_u64()
-                            .is_some_and(|at| (1..=event.ts_event.as_u64()).contains(&at))
-                        && row["amount_nanos"]
-                            .as_str()
-                            .is_some_and(|v| v.parse::<i128>().is_ok_and(|amount| amount >= 0)),
+                        && (1..=event.ts_event.as_u64()).contains(&at)
+                        && amount_nanos >= 0,
                     "invalid option expiration in clearing evidence"
                 );
+                expirations.push(OptionExpirationPosting {
+                    operation_id: id.to_owned(),
+                    instrument_id: instrument,
+                    at: at.into(),
+                    contracts: u64::try_from(quantity.normalize().mantissa())?,
+                    amount_nanos,
+                });
                 continue;
             }
             let posting = Self::parse(id, row, UnixNanos::from(1_u64), event.ts_event)?;
@@ -83,7 +127,8 @@ impl VariationMarginPosting {
             result.push(posting);
         }
         result.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
-        Ok(result)
+        expirations.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        Ok((result, expirations))
     }
 
     fn decode(
@@ -410,5 +455,83 @@ impl ContractCashUpdate {
             .sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
         history.as_of = self.as_of;
         history.cash_nanos = self.cash_nanos;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::types::AccountBalance;
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::*;
+    use crate::lifecycle::ACCOUNT_EVIDENCE;
+
+    #[rstest]
+    #[case("TBANK_SANDBOX-account", "operation:a", "0")]
+    #[case("TBANK_PRODUCTION-account", "a", "10000000001")]
+    fn expiration_posting_keeps_reported_zero_and_rejects_bad_evidence(
+        #[case] account: &str,
+        #[case] id: &str,
+        #[case] amount: &str,
+    ) {
+        let rub = Currency::RUB();
+        let cash = NativeMoney::from("100 RUB");
+        let event = AccountState::new(
+            AccountId::from(account),
+            AccountType::Margin,
+            vec![AccountBalance::new(cash, NativeMoney::zero(rub), cash)],
+            vec![],
+            true,
+            UUID4::new(),
+            20.into(),
+            21.into(),
+            Some(rub),
+        );
+        let state = |rows| {
+            event.clone().with_info(Some(Params::new(
+                [(ACCOUNT_EVIDENCE.to_owned(), rows)].into_iter().collect(),
+            )))
+        };
+        let row = json!({
+            "type":"OPERATION_TYPE_OPTION_EXPIRATION",
+            "instrument_id":"SR280CM7-SPBOPT.MOEX",
+            "closed_quantity":"2.00",
+            "amount_nanos":amount,
+            "ts_event":12,
+        });
+        let read = OptionExpirationPosting::from_account_state;
+        let reported = state(json!({(id):row}));
+        let rows = read(&reported).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].operation_id, "a");
+        assert_eq!(rows[0].contracts, 2);
+        assert_eq!(rows[0].amount_nanos.to_string(), amount);
+        assert_eq!(rows[0].at.as_u64(), 12);
+        assert!(
+            VariationMarginPosting::from_account_state(&reported)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(read(&state(json!({}))).unwrap().is_empty());
+
+        for (field, value) in [
+            ("amount_nanos", json!("-1")),
+            ("amount_nanos", Value::Null),
+            ("closed_quantity", json!("1.5")),
+            ("closed_quantity", json!(1.5)),
+            ("closed_quantity", json!("1.00000000000000000000000000001")),
+            ("closed_quantity", json!("18446744073709551616")),
+            ("closed_quantity", json!("0")),
+            ("ts_event", json!(21)),
+            ("instrument_id", json!("BAD.OTHER")),
+            ("type", json!("UNKNOWN")),
+        ] {
+            let mut bad = row.clone();
+            bad[field] = value;
+            let invalid = state(json!({(id):bad}));
+            assert!(read(&invalid).is_err());
+            assert!(VariationMarginPosting::from_account_state(&invalid).is_err());
+        }
     }
 }

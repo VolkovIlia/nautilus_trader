@@ -51,6 +51,7 @@ from nautilus_mcp.catalog_write import register_publications
 from nautilus_mcp.concurrent_orders import register_concurrent_orders
 from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.discovery import register_discovery
+from nautilus_mcp.exercise import register_exercise
 from nautilus_mcp.history import register_history
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import register_jobs
@@ -59,6 +60,7 @@ from nautilus_mcp.market_orders import register_market_orders
 from nautilus_mcp.paper import paper_principal
 from nautilus_mcp.paper import register_paper
 from nautilus_mcp.pnl import register_pnl
+from nautilus_mcp.recovery import RecoveryAccess
 from nautilus_mcp.recovery import register_recovery
 from nautilus_mcp.research import register_research
 from nautilus_mcp.sandbox_admin import register_admin
@@ -365,7 +367,7 @@ def _register_sources(
     catalog: Catalog,
     sources: SandboxReads,
     production: ProductionReads | None,
-    recovery: Callable[[], list[str]],
+    recovery: RecoveryAccess | None,
 ) -> Callable[[], list[str]]:
     sandbox = _register_sandbox(server, catalog, sources, production)
     authorized = (
@@ -381,8 +383,10 @@ def _register_sources(
             if "accounts.limits" not in enabled:
                 enabled.append("accounts.limits")
 
-        if recovery():
+        if recovery and recovery():
             enabled.extend(MATRIX["mcp"]["recovery"])
+            if recovery(expiry=True):
+                enabled.extend(MATRIX["mcp"]["expiry"])
 
         if authorized is None:
             return enabled
@@ -468,7 +472,7 @@ def register(
     recovery = (
         register_recovery(server, sandbox.recovery)
         if isinstance(sandbox, ServerSources) and sandbox.recovery is not None
-        else list
+        else None
     )
     publications = _register_publications(server, catalog, parquet, sandbox)
     production = _register_production(server, sandbox)
@@ -485,6 +489,7 @@ def register(
 
     _register_instruments(server, catalog)
     register_algorithm(server, catalog)
+    register_exercise(server)
     register_concurrent_orders(server, catalog)
     register_market_orders(server, catalog)
     _register_reference(server, catalog)
@@ -501,7 +506,8 @@ def register(
             "broker_reports": "production" if aliases else "disabled",
             "sandbox_admin_aliases": ",".join(admin()) if admin else "",
             "broker_report_aliases": ",".join(aliases),
-            "recovery_aliases": ",".join(recovery()),
+            "recovery_aliases": ",".join(recovery()) if recovery else "",
+            "expiry_aliases": ",".join(recovery(expiry=True)) if recovery else "",
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
             "research": queue.dataset if queue and _research_access(remote=remote) else "disabled",

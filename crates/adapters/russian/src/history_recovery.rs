@@ -13,7 +13,7 @@ use std::{
 use anyhow::Context;
 pub use cash_audit::SandboxCashAudit;
 pub(crate) use clearing::ContractCashUpdate;
-pub use clearing::VariationMarginPosting;
+pub use clearing::{OptionExpirationPosting, VariationMarginPosting};
 use jiff::Timestamp;
 use nautilus_common::cache::external_netting_position_id;
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};

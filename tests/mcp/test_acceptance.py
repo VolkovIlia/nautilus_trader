@@ -42,7 +42,12 @@ def test_public_surface() -> None:
     ]
     assert len(set(targets)) == len(targets)
     assert set(MATRIX["native"]) | set(MATRIX["pending"]) <= set(targets)
-    assert set().union(*MATRIX["mcp"].values()) <= set(targets)
+    tools = [name for group in MATRIX["mcp"].values() for name in group]
+    assert len(set(tools)) == len(tools)
+    assert set(tools) == set(targets)
+    assert set(MATRIX["simulation"]["tools"]) <= set(MATRIX["mcp"]["read"])
+    assert set(MATRIX["production_events"]) <= set(MATRIX["classes"])
+    assert set().union(*MATRIX["production_events"].values()) == set(MATRIX["pending"])
 
 
 def test_native_inventory() -> None:
