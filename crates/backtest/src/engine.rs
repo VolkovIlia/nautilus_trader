@@ -2439,6 +2439,18 @@ impl BacktestEngine {
                     Ok(())
                 }),
             )?;
+        let list_module = Rc::clone(&module);
+        let list_lane = lane.clone();
+        let list_evidence = Rc::clone(&evidence);
+        self.kernel
+            .risk_engine
+            .borrow_mut()
+            .register_bond_list_route(
+                id,
+                Rc::new(move |risk, cmd| {
+                    list_module.submit_native_list(risk, &list_lane, list_evidence.as_ref(), cmd)
+                }),
+            )?;
         let modify_module = Rc::clone(&module);
         let modify_lane = lane.clone();
         let modify_evidence = Rc::clone(&evidence);
@@ -7699,13 +7711,13 @@ mod tests {
         #[case] mode: u8,
         #[values(false, true)] amend: bool,
         #[values(false, true)] batch: bool,
-        #[values(None, Some("O-FILL"), Some("O-CANCEL"), Some("O-EXPIRE"))] implicit: Option<
+        #[values(None, Some("O-FILL"), Some("O-CANCEL"), Some("O-EXPIRE"), Some("LIST"))] implicit: Option<
             &'static str,
         >,
     ) {
         use nautilus_common::messages::execution::{
             BatchCancelOrders, BatchModifyOrders, CancelOrder, ModifyOrder, SubmitOrder,
-            TradingCommand, bond::BondCommandLane,
+            SubmitOrderList, TradingCommand, bond::BondCommandLane,
         };
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
@@ -7714,8 +7726,9 @@ mod tests {
                 DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms,
                 PublishedBondQuote, QuoteConvention, ReservedBondOrder, TermsBook,
             },
-            identifiers::{Symbol, TradeId},
+            identifiers::{OrderListId, Symbol, TradeId},
             instruments::Bond,
+            orders::OrderList,
         };
         use rust_decimal::Decimal;
 
@@ -8008,6 +8021,8 @@ mod tests {
         };
         let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
             let mut ids = Vec::new();
+            let listed = implicit == Some("LIST");
+            let mut members = Vec::new();
 
             let orders = [
                 ("O-FILL", "P-FILL"),
@@ -8019,13 +8034,13 @@ mod tests {
             // concurrent reservation against that same NETTING position.
             for (name, pos) in orders
                 .into_iter()
-                .chain(implicit.map(|_| ("O-CONFLICT", "")))
+                .chain(implicit.filter(|_| !listed).map(|_| ("O-CONFLICT", "")))
             {
                 let id = ClientOrderId::from(name);
                 let conflict = name == "O-CONFLICT";
                 let position_id =
                     (!conflict && implicit != Some(name)).then(|| PositionId::from(pos));
-                let order = OrderTestBuilder::new(OrderType::Limit)
+                let mut order = OrderTestBuilder::new(OrderType::Limit)
                     .trader_id(lane.trader_id)
                     .strategy_id(lane.strategy_id)
                     .instrument_id(instrument)
@@ -8041,6 +8056,13 @@ mod tests {
                     .expire_time(expiry)
                     .ts_init(trade)
                     .build();
+
+                if listed {
+                    order.set_order_list_id(OrderListId::from("LIST-BOND"));
+                    ids.push(id);
+                    members.push(order);
+                    continue;
+                }
                 let command = SubmitOrder::new(
                     lane.trader_id,
                     None,
@@ -8080,6 +8102,48 @@ mod tests {
                 });
                 assert_eq!(cache.borrow().position_id(&id), Some(&expected));
                 ids.push(id);
+            }
+
+            if listed {
+                let list = OrderList::from_orders(&members, trade);
+                let inits = members
+                    .iter()
+                    .map(|order| order.init_event().clone())
+                    .collect();
+                cache.borrow_mut().add_order_list(list.clone()).unwrap();
+
+                for order in members {
+                    cache
+                        .borrow_mut()
+                        .add_order(order, None, None, false)
+                        .unwrap();
+                }
+                let command = SubmitOrderList::new(
+                    lane.trader_id,
+                    None,
+                    lane.strategy_id,
+                    list.clone(),
+                    inits,
+                    None,
+                    None,
+                    None,
+                    UUID4::new(),
+                    trade,
+                    None,
+                );
+                risk.borrow_mut()
+                    .execute(TradingCommand::SubmitOrderList(command));
+                assert_eq!(handle.projection().revision(), 3);
+
+                for id in &ids {
+                    let order = cache.borrow().order_owned(id).unwrap();
+                    assert_eq!(order.status(), OrderStatus::Accepted);
+                    assert_eq!(order.order_list_id(), Some(list.id));
+                    assert_eq!(
+                        cache.borrow().position_id(id),
+                        Some(&PositionId::from(format!("P-{id}").as_str()))
+                    );
+                }
             }
 
             if amend {

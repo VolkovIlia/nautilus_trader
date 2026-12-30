@@ -67,7 +67,14 @@ leaves the order resting. Providers that implement `partial_execution_enabled`
 and return true must supply a unique trade ID and commission for each
 whole-lot fill. Other providers require enough volume for the entire order.
 A same-price update only makes volume above the consumed size available.
-Order lists are unsupported on this route.
+For independent GTD limits on the same bond, call
+`strategy.submit_order_list([first, second])`. Omit the position ID to
+open a separate cycle per order on the NETTING account. Each member
+gets the position ID `P-<client_order_id>`. All reservations and order
+links are visible before the first acceptance callback. If one member
+fails admission, the entire group is denied. After admission the orders
+can fill, change, expire or be canceled independently. This route
+excludes contingent, emulated, reduce-only and algorithmic lists.
 
 Use `strategy.modify_order(client_order_id, quantity=quantity, price=price)`
 to change the total quantity or clean limit. The quantity includes fills.

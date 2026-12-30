@@ -4810,6 +4810,19 @@ impl Cache {
                 })
     }
 
+    /// Assign an independent list member a fresh native position cycle.
+    ///
+    /// # Errors
+    /// Returns an error if the ID is invalid or the cycle is already owned.
+    pub fn dated_list_position(&self, order: ClientOrderId) -> anyhow::Result<PositionId> {
+        let position = PositionId::new_checked(format!("P-{order}"))?;
+        anyhow::ensure!(
+            self.orders_for_position(&position).is_empty() && self.position(&position).is_none(),
+            "dated list position already in use"
+        );
+        Ok(position)
+    }
+
     /// Resolve a single dated order against the strategy's native netting cycle.
     /// Callers must supply the client that will own the order before publishing the link.
     ///

@@ -52,17 +52,7 @@ pub(super) fn resolve(
     if !listed {
         return cache.dated_netting_position(command);
     }
-    let position = implicit_position(
-        command.instrument_id,
-        command.strategy_id,
-        command.client_order_id,
-        true,
-    )?;
-    anyhow::ensure!(
-        cache.orders_for_position(&position).is_empty(),
-        "mixed list position already in use"
-    );
-    Ok(position)
+    cache.dated_list_position(command.client_order_id)
 }
 
 pub(super) fn resolve_single(

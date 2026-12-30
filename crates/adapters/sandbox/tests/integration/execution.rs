@@ -2601,6 +2601,93 @@ async fn test_live_node_sandbox_bond_route(
     assert!(snapshots[0].is_registration);
     assert_eq!(snapshots[0].total_equity, [Money::from("2000 RUB")]);
 
+    if units == 1 {
+        let now = node.kernel().clock().borrow().timestamp_ns();
+        let shared = (group == "single").then(|| PositionId::from("SHARED"));
+        let mut members = Vec::new();
+
+        for (name, count) in [
+            ("LIST-A", 1),
+            ("LIST-B", if group == "batch" { 2 } else { 1 }),
+        ] {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(trader_id)
+                .strategy_id(strategy_id)
+                .instrument_id(id)
+                .client_order_id(ClientOrderId::from(name))
+                .order_list_id(OrderListId::from("OL-SANDBOX-001"))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(count))
+                .price(Price::from("99.00"))
+                .time_in_force(TimeInForce::Gtd)
+                .expire_time((now.as_u64() + 60_000_000_000).into())
+                .ts_init(now)
+                .build();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), shared, None, false)
+                .unwrap();
+            members.push(order);
+        }
+        let mut list = create_submit_order_list(trader_id, client_id, id, &members);
+        list.client_id = None;
+        list.position_id = shared;
+        list.ts_init = now;
+        list.order_list.ts_init = now;
+        cache
+            .borrow_mut()
+            .add_order_list(list.order_list.clone())
+            .unwrap();
+        node.kernel()
+            .risk_engine()
+            .borrow_mut()
+            .execute(TradingCommand::SubmitOrderList(list));
+
+        for order in &members {
+            let key = order.client_order_id();
+            let state = cache.borrow().order_owned(&key).unwrap();
+            if group == "all" {
+                assert_eq!(state.status(), OrderStatus::Accepted);
+                assert_eq!(cache.borrow().client_id(&key), Some(&client_id));
+                assert_eq!(
+                    cache.borrow().position_id(&key),
+                    Some(&PositionId::from(format!("P-{key}").as_str()))
+                );
+            } else {
+                assert_eq!(state.status(), OrderStatus::Denied);
+                assert!(cache.borrow().client_id(&key).is_none());
+                assert_eq!(cache.borrow().position_id(&key).copied(), shared);
+            }
+        }
+
+        if group == "all" {
+            assert_eq!(
+                projection
+                    .borrow()
+                    .reserved_bond_order_cash(Currency::RUB())
+                    .unwrap(),
+                1_986_000_000_000
+            );
+            node.kernel()
+                .exec_engine()
+                .borrow()
+                .execute(TradingCommand::CancelAllOrders(CancelAllOrders::new(
+                    trader_id,
+                    None,
+                    strategy_id,
+                    id,
+                    Some(OrderSide::Buy),
+                    UUID4::new(),
+                    now,
+                    None,
+                    None,
+                )));
+        } else {
+            assert_eq!(projection.borrow().revision(), 0);
+        }
+        assert_eq!(projection.borrow().reserved_bond_orders().count(), 0);
+    }
+
     let observed = Rc::new(RefCell::new(Vec::new()));
     let updates = observed.clone();
     let view = portfolio.clone_shallow();

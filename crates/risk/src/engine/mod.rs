@@ -81,6 +81,9 @@ type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
 /// Explicit simulation-owned dated bond admission route.
 pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::Result<()>>;
 
+/// One atomic admission of independent GTD orders on a simulated bond wallet.
+pub type BondListSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrderList) -> anyhow::Result<()>>;
+
 /// Price independent list members in submission order from one dated observation.
 pub type BondListEconomics =
     Rc<dyn Fn(&SubmitOrderList) -> anyhow::Result<Vec<BondOrderEconomics>>>;
@@ -145,6 +148,7 @@ pub struct RiskEngine {
     reservations: Vec<Reservation>,
     cash_fees: AHashMap<Venue, MakerTakerFeeModel>,
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
+    bond_list_routes: AHashMap<InstrumentId, BondListSubmitRoute>,
     reported_bond_routes: AHashMap<InstrumentId, AHashMap<ClientId, ReportedBondRoute>>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     mixed_submit_routes: AHashMap<InstrumentId, MixedSubmissionsRoute>,
@@ -209,6 +213,7 @@ impl RiskEngine {
             reservations: Vec::new(),
             cash_fees: AHashMap::new(),
             bond_submit_routes: AHashMap::new(),
+            bond_list_routes: AHashMap::new(),
             reported_bond_routes: AHashMap::new(),
             futures_submit_routes: AHashMap::new(),
             mixed_submit_routes: AHashMap::new(),
@@ -805,6 +810,25 @@ impl RiskEngine {
         Ok(())
     }
 
+    /// Bind independent lists to the simulated submission owner.
+    ///
+    /// # Errors
+    /// Returns an error if there is no compatible route or an owner already exists.
+    pub fn register_bond_list_route(
+        &mut self,
+        instrument: InstrumentId,
+        route: BondListSubmitRoute,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.bond_submit_routes.contains_key(&instrument)
+                && !self.reported_bond_routes.contains_key(&instrument)
+                && !self.bond_list_routes.contains_key(&instrument),
+            "missing or conflicting bond list route"
+        );
+        self.bond_list_routes.insert(instrument, route);
+        Ok(())
+    }
+
     /// Bind changes to the same simulated instrument as its submission owner.
     ///
     /// # Errors
@@ -966,7 +990,8 @@ impl RiskEngine {
         account: AccountId,
     ) -> anyhow::Result<&mut ReportedBondRoute> {
         anyhow::ensure!(
-            self.bond_submit_routes.contains_key(&instrument),
+            self.bond_submit_routes.contains_key(&instrument)
+                && !self.bond_list_routes.contains_key(&instrument),
             "missing standalone bond submit route"
         );
         let routes = self.reported_bond_routes.entry(instrument).or_default();
@@ -1148,6 +1173,26 @@ impl RiskEngine {
                 "invalid sandbox bond strategy route"
             );
         }
+        let list: BondListSubmitRoute = {
+            let lane = lane.clone();
+            let projection = Rc::clone(&projection);
+            let book = Rc::clone(&book);
+            let evidence = Rc::clone(&evidence);
+            Rc::new(move |risk, cmd| {
+                let mut ledger = projection.try_borrow_mut()?;
+                let events = risk.reserve_bond_list(
+                    account,
+                    &mut ledger,
+                    &lane,
+                    &book,
+                    evidence.as_ref(),
+                    cmd,
+                )?;
+                drop(ledger);
+                publish_bond_observations(&events);
+                Ok(())
+            })
+        };
         let modify = {
             let lane = lane.clone();
             let projection = Rc::clone(&projection);
@@ -1197,6 +1242,7 @@ impl RiskEngine {
                 Ok(())
             }),
         )?;
+        self.register_bond_list_route(instrument, list)?;
         self.register_bond_modifications_route(instrument, modify)
     }
 
@@ -1372,6 +1418,29 @@ impl RiskEngine {
         fee_bound: ExactMoney,
         now: UnixNanos,
     ) -> anyhow::Result<()> {
+        self.validate_bond_submit(
+            account_id, projection, command, bond, book, quote, fee_bound, now,
+        )?;
+        // Never bypass the dated-lane risk budget, even in a bypass-enabled engine.
+        anyhow::ensure!(
+            self.throttler_submit.try_reserve(1),
+            "exceeded bond order submission rate"
+        );
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn validate_bond_submit(
+        &self,
+        account_id: AccountId,
+        projection: &FinancialProjection,
+        command: &SubmitOrder,
+        bond: &Bond,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        fee_bound: ExactMoney,
+        now: UnixNanos,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.persistence_restricted()
                 || Self::is_persistence_exit(&self.cache.borrow(), command),
@@ -1399,13 +1468,7 @@ impl RiskEngine {
             command.order_init.order_side,
             command.order_init.quantity.as_decimal(),
             fee_bound,
-        )?;
-        // Never bypass the dated-lane risk budget, even in a bypass-enabled engine.
-        anyhow::ensure!(
-            self.throttler_submit.try_reserve(1),
-            "exceeded bond order submission rate"
-        );
-        Ok(())
+        )
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1463,6 +1526,176 @@ impl RiskEngine {
         Ok(())
     }
 
+    fn bond_observations(
+        &self,
+        account: AccountId,
+        projection: &FinancialProjection,
+        staged: &FinancialProjection,
+        book: &TermsBook,
+    ) -> anyhow::Result<Vec<OrderEventAny>> {
+        if projection.scope().environment == "sandbox" {
+            return self
+                .cache
+                .borrow()
+                .sandbox_bond_observations(account, projection, staged, book);
+        }
+        Ok(
+            nautilus_model::financial::bond_order_notifications::reconstruct(
+                staged,
+                book,
+                account,
+                projection.revision(),
+            )?
+            .into_iter()
+            .map(|n| n.event)
+            .collect(),
+        )
+    }
+
+    fn resolve_bond_list(
+        &self,
+        account: AccountId,
+        projection: &FinancialProjection,
+        lane: &BondCommandLane,
+        command: &SubmitOrderList,
+    ) -> anyhow::Result<(Bond, Vec<SubmitOrder>)> {
+        let mut orders = self.dated_list_commands(command, None)?;
+        let cache = self.cache.try_borrow()?;
+        let InstrumentAny::Bond(bond) = cache.try_instrument(&command.instrument_id)? else {
+            anyhow::bail!("expected a registered bond");
+        };
+        anyhow::ensure!(
+            &lane.scope == projection.scope()
+                && command.trader_id == lane.trader_id
+                && command.strategy_id == lane.strategy_id
+                && command
+                    .client_id
+                    .is_none_or(|id| Some(id) == lane.client_id)
+                && (command.position_id.is_none() || orders.len() == 1),
+            "bond list requires independent cycles and a single owner"
+        );
+        let sandbox = lane.scope.environment == "sandbox";
+        if sandbox {
+            let (client, venue) = cache.sandbox_bond_owner(account, projection)?;
+            anyhow::ensure!(
+                lane.client_id == Some(client)
+                    && command.instrument_id.venue == venue
+                    && (command.client_id.is_some()
+                        || cache.client_id_for_venue(&venue) == Some(&client))
+                    && (command.position_id.is_some()
+                        || cache.resolve_oms_type(command.strategy_id, Some(client))
+                            == OmsType::Netting),
+                "invalid sandbox bond list routing"
+            );
+        }
+
+        for order in &mut orders {
+            if sandbox {
+                order.client_id = lane.client_id;
+                let cached = cache.try_order_owned(&order.client_order_id)?;
+                anyhow::ensure!(
+                    cache.can_release_order(order.client_id, &cached),
+                    "bond list release denied"
+                );
+            }
+
+            if order.position_id.is_none() {
+                let position = cache.dated_list_position(order.client_order_id)?;
+                let key = lane.financial_position_id(order.instrument_id, position)?;
+                anyhow::ensure!(
+                    projection.position(&key).is_none(),
+                    "bond list position already settled"
+                );
+                order.position_id = Some(position);
+            }
+        }
+        Ok((bond.clone(), orders))
+    }
+
+    /// Stage independent list members against one ledger before committing the
+    /// entire group. Publish the returned events after dropping the ledger borrow.
+    ///
+    /// # Errors
+    /// Returns an error if ownership, chronology, risk limits, settlement
+    /// evidence, available cash or title fail for any member.
+    pub fn reserve_bond_list(
+        &mut self,
+        account: AccountId,
+        projection: &mut FinancialProjection,
+        lane: &BondCommandLane,
+        book: &TermsBook,
+        evidence: &dyn BondStrategyEvidence,
+        command: &SubmitOrderList,
+    ) -> anyhow::Result<Vec<OrderEventAny>> {
+        let now = self.clock.borrow().timestamp_ns();
+        let (bond, mut orders) = self.resolve_bond_list(account, projection, lane, command)?;
+        let mut staged = projection.clone();
+        let mut claims = Vec::new();
+        let mut links = Vec::new();
+
+        for order in &mut orders {
+            let input = evidence.submission(order, now)?;
+            self.validate_bond_submit(
+                account,
+                projection,
+                order,
+                &bond,
+                book,
+                &input.quote,
+                input.fee_bound,
+                now,
+            )?;
+            let clock = BondCommandClock::next(&staged, now, input.source_sha256)?;
+            // The cache and evidence retain the list. The financial journal
+            // reserves each independent child with its own position and expiry.
+            order.order_init.order_list_id = None;
+            let event =
+                lane.submit_event(order, &bond, book, input.quote, input.fee_bound, &clock)?;
+            staged.apply(book, event)?;
+
+            if command.client_id.is_none()
+                && let Some(client) = order.client_id
+            {
+                claims.push((order.client_order_id, client));
+            }
+
+            if command.position_id.is_none() {
+                links.push((
+                    order.client_order_id,
+                    order.position_id.context("missing bond cycle")?,
+                ));
+            }
+        }
+        let events = self.bond_observations(account, projection, &staged, book)?;
+        anyhow::ensure!(
+            events.len() == orders.len() && events.iter().zip(&orders).all(|(event, order)|
+                matches!(event, OrderEventAny::Accepted(a) if a.client_order_id == order.client_order_id)),
+            "incomplete bond list acceptance"
+        );
+        anyhow::ensure!(
+            self.throttler_submit.try_reserve(orders.len()),
+            "exceeded bond list submission rate"
+        );
+        let mut cache = self.cache.try_borrow_mut()?;
+        cache.apply_bond_order_observations(account, &events)?;
+        cache.claim_order_clients(&claims)?;
+
+        for (id, position) in links {
+            cache.add_position_id(
+                &position,
+                &command.instrument_id.venue,
+                &id,
+                &command.strategy_id,
+            )?;
+        }
+        *projection = staged;
+
+        if lane.scope.environment == "sandbox" {
+            cache.sync_sandbox_bond_positions(account, projection)?;
+        }
+        Ok(events)
+    }
+
     fn bond_modification_target(
         &self,
         account: AccountId,
@@ -1499,7 +1732,6 @@ impl RiskEngine {
         commands: &[ModifyOrder],
     ) -> anyhow::Result<Vec<OrderEventAny>> {
         let now = self.clock.borrow().timestamp_ns();
-        let sandbox = projection.scope().environment == "sandbox";
         anyhow::ensure!(
             !commands.is_empty()
                 && !self.persistence_restricted()
@@ -1564,21 +1796,7 @@ impl RiskEngine {
             let event = lane.replacement_event(&staged, &command, limit, remaining, now)?;
             staged.apply(book, event)?;
         }
-        let events = if sandbox {
-            self.cache
-                .borrow()
-                .sandbox_bond_observations(account, projection, &staged, book)?
-        } else {
-            nautilus_model::financial::bond_order_notifications::reconstruct(
-                &staged,
-                book,
-                account,
-                projection.revision(),
-            )?
-            .into_iter()
-            .map(|n| n.event)
-            .collect()
-        };
+        let events = self.bond_observations(account, projection, &staged, book)?;
         anyhow::ensure!(events.len() == commands.len() && events.iter().zip(commands).all(|(event, cmd)|
             matches!(event, OrderEventAny::Updated(update) if update.causation_id == Some(cmd.command_id))),
             "missing native bond update");
@@ -2784,10 +3002,10 @@ impl RiskEngine {
         .then_some((position_side, position_quantity))
     }
 
-    fn mixed_list_commands(
+    fn dated_list_commands(
         &self,
         command: &SubmitOrderList,
-        route: &MixedSubmissionsRoute,
+        mixed: Option<&MixedSubmissionsRoute>,
     ) -> anyhow::Result<Vec<SubmitOrder>> {
         let list = &command.order_list;
         list.validate()?;
@@ -2805,7 +3023,7 @@ impl RiskEngine {
                 && command.order_inits[0].instrument_id == list.instrument_id
                 && command.params.is_none()
                 && command.exec_algorithm_id.is_none(),
-            "mixed order list differs from cache or has unsupported routing"
+            "dated order list differs from cache or has unsupported routing"
         );
         let mut orders = Vec::with_capacity(list.len());
 
@@ -2828,11 +3046,14 @@ impl RiskEngine {
                     && cache.client_id(id).copied() == command.client_id
                     && cache.position_id(id).copied() == command.position_id
                     && (command.position_id.is_none() || init.instrument_id == list.instrument_id)
-                    && self
-                        .mixed_submit_routes
-                        .get(&init.instrument_id)
-                        .is_some_and(|owner| Rc::ptr_eq(owner, route)),
-                "mixed list requires independent orders with the same account owner"
+                    && match mixed {
+                        Some(route) => self
+                            .mixed_submit_routes
+                            .get(&init.instrument_id)
+                            .is_some_and(|owner| Rc::ptr_eq(owner, route)),
+                        None => init.instrument_id == list.instrument_id,
+                    },
+                "dated list requires independent orders with the same account owner"
             );
             let mut child = SubmitOrder::new(
                 command.trader_id,
@@ -2859,13 +3080,23 @@ impl RiskEngine {
         reason = "keep the native list admission checks and atomic decision together"
     )]
     fn handle_submit_order_list(&mut self, command: SubmitOrderList) {
+        if let Some(route) = self.bond_list_routes.get(&command.instrument_id).cloned() {
+            if let Err(e) = route(self, &command) {
+                self.deny_command(
+                    TradingCommand::SubmitOrderList(command),
+                    &format!("Bond list admission failed: {e:#}"),
+                );
+            }
+            return;
+        }
+
         if let Some(route) = self
             .mixed_submit_routes
             .get(&command.instrument_id)
             .cloned()
         {
             if let Err(e) = self
-                .mixed_list_commands(&command, &route)
+                .dated_list_commands(&command, Some(&route))
                 .and_then(|orders| route(self, &orders))
             {
                 self.deny_command(

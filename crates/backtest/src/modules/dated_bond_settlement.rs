@@ -29,7 +29,7 @@ use nautilus_common::{
     cache::Cache,
     clock::Clock,
     messages::execution::{
-        CancelOrder, ModifyOrder, SubmitOrder,
+        CancelOrder, ModifyOrder, SubmitOrder, SubmitOrderList,
         bond::{BondCommandClock, BondCommandLane},
     },
     msgbus,
@@ -1443,6 +1443,36 @@ impl DynamicBondSettlementModule {
             Self::publish_native_notifications(std::slice::from_ref(&notification));
         }
         Ok(notification)
+    }
+
+    pub(crate) fn submit_native_list(
+        &self,
+        risk: &mut RiskEngine,
+        lane: &BondCommandLane,
+        evidence: &dyn super::bond_strategy_route::BondStrategyEvidence,
+        command: &SubmitOrderList,
+    ) -> anyhow::Result<()> {
+        let mut state = self.state.try_borrow_mut()?;
+        anyhow::ensure!(
+            Rc::ptr_eq(risk.clock(), &self.clock)
+                && lane.scope == self.scope
+                && !state.failed
+                && state.pending.is_none()
+                && command.instrument_id.venue == self.venue,
+            "native bond list outside active venue"
+        );
+        self.check_sampling_command_clock(self.clock.borrow().timestamp_ns())?;
+        let events = risk.reserve_bond_list(
+            self.account,
+            &mut state.projection,
+            lane,
+            &self.book,
+            evidence,
+            command,
+        )?;
+        drop(state);
+        nautilus_common::messages::execution::bond::publish_bond_observations(&events);
+        Ok(())
     }
 
     pub(crate) fn modify_native_orders(

@@ -5252,6 +5252,17 @@ in submission order together with its individual order histories and
 submission budget. Reduce-only, emulated, contingent and algorithmic
 orders are outside this direct mixed replay route.
 
+### Independent lists on a dedicated simulated bond account
+
+In a dedicated bond backtest or local sandbox, submit independent GTD
+limits for one issue through the same list API. Each leg needs current
+settlement evidence, a fee ceiling and a separate position cycle.
+Omit the position ID on a NETTING account to assign the same
+`P-<client_order_id>` identities as in mixed replay. The admission
+decision covers cumulative cash, title and one submission slot per
+order. A rejected list leaves the financial journal unchanged.
+Accepted legs retain the list ID through independent changes and fills.
+
 ### Direct order lists at T-Bank
 
 Use the standard `Strategy.submit_order_list` API to send independent DAY
