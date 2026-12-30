@@ -304,6 +304,10 @@ verified listings and terms as the execution client. With this setting
 `reconciliation.cash` also calls the native read-only cash audit. The separate
 `journal` result includes its own time window, exact wallet, operations and
 order projections in RUB nanounits, and disputed commission counts by instrument.
+For each instrument, `posted_fee_excess_rub_nanos` sums positive differences
+between posted and order fees. `posted_fee_shortfall_rub_nanos` sums the
+magnitudes of negative differences. Both maps omit zero totals and use
+decimal strings so opposite discrepancies remain visible at full precision.
 A conflict, any disputed fee or a changed wallet makes `matched` false even
 when `differences` is empty. An unavailable audit fails the request. The tool
 cannot apply corrections or resume a stopped client.

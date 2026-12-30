@@ -221,39 +221,75 @@ impl crate::execution_client::TBankSandboxExecutionConfig {
             config.token.clone(),
             config.timeout_secs,
         )?;
-        let read = || async {
-            let raw = client.order_state(order.query_body()).await?;
-            if order.is_cash_immediate_limit() {
-                order.verify_immediate_limit(&raw, Environment::Sandbox)?;
-            }
-            let at = get_atomic_clock_realtime().get_time_ns();
-            let observation = BrokerOrderObservation::decode(order, raw, at)?;
-            observation.follows(prior)?;
-            anyhow::ensure!(
-                observation.actual_commission == prior.actual_commission,
-                "sandbox order commission changed since journal observation"
-            );
-            let posting =
-                sandbox_operation_and_fee(&client, order, &observation, config.max_operation_pages)
-                    .await?;
-            Ok::<_, anyhow::Error>((observation, posting))
-        };
-        let (first, posting) = read().await?;
-        let (second, repeated) = read().await?;
-        second.follows(&first)?;
-        anyhow::ensure!(
-            first.order_date == second.order_date,
-            "unstable sandbox commission audit"
-        );
-        let (operation, debit) = stable_sandbox_posting(posting, &repeated)?;
-        let (audit, stages) =
-            journal.audit_sandbox_execution(request, verified, operation, debit.as_ref())?;
-
-        for observation in [&first, &second] {
-            crate::reports::verify_execution_prefix(order, observation, &stages)?;
-        }
-        Ok(audit)
+        let checked = recheck_sandbox_execution(
+            &client,
+            &journal,
+            order,
+            prior,
+            verified,
+            config.max_operation_pages,
+        )
+        .await?;
+        Ok(checked.audit)
     }
+}
+
+pub(crate) struct CheckedSandboxExecution {
+    pub(crate) observations: [BrokerOrderObservation; 2],
+    pub(crate) audit: SandboxCommissionAudit,
+    pub(crate) stages: Vec<BrokerFillStage>,
+    pub(crate) operation: Value,
+}
+
+pub(crate) async fn recheck_sandbox_execution(
+    client: &TBankClient,
+    journal: &OrderJournal,
+    order: &PreparedOrder,
+    prior: &BrokerOrderObservation,
+    verified: &VerifiedInstrument,
+    max_pages: usize,
+) -> anyhow::Result<CheckedSandboxExecution> {
+    use crate::tbank::Environment;
+    anyhow::ensure!(
+        client.environment() == Environment::Sandbox && journal.production_instrument().is_none(),
+        "expected sandbox commission scope"
+    );
+    let request = order.request_id();
+    let read = || async {
+        let raw = client.order_state(order.query_body()).await?;
+        if order.is_cash_immediate_limit() {
+            order.verify_immediate_limit(&raw, Environment::Sandbox)?;
+        }
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let observation = BrokerOrderObservation::decode(order, raw, at)?;
+        observation.follows(prior)?;
+        anyhow::ensure!(
+            observation.actual_commission == prior.actual_commission,
+            "sandbox order commission changed since journal observation"
+        );
+        let posting = sandbox_operation_and_fee(client, order, &observation, max_pages).await?;
+        Ok::<_, anyhow::Error>((observation, posting))
+    };
+    let (first, posting) = read().await?;
+    let (second, repeated) = read().await?;
+    second.follows(&first)?;
+    anyhow::ensure!(
+        first.order_date == second.order_date,
+        "unstable sandbox commission audit"
+    );
+    let (operation, debit) = stable_sandbox_posting(posting, &repeated)?;
+    let (audit, stages) =
+        journal.audit_sandbox_execution(request, verified, operation.clone(), debit.as_ref())?;
+
+    for observation in [&first, &second] {
+        crate::reports::verify_execution_prefix(order, observation, &stages)?;
+    }
+    Ok(CheckedSandboxExecution {
+        observations: [first, second],
+        audit,
+        stages,
+        operation,
+    })
 }
 
 // A zero reported on the order does not explain an absent Operations

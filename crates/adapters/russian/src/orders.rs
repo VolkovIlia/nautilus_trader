@@ -1799,12 +1799,12 @@ impl PreparedOrder {
         }
 
         for stage in stages {
-            self.verify_derivative_stage(stage)?;
+            self.verify_stage_quote(stage)?;
         }
         Ok(())
     }
 
-    fn verify_derivative_stage(&self, stage: &BrokerFillStage) -> anyhow::Result<()> {
+    pub(crate) fn verify_stage_quote(&self, stage: &BrokerFillStage) -> anyhow::Result<()> {
         TradeId::new_checked(&stage.trade_id)?;
         let quote = self.native_stage_quote(stage.price)?;
         anyhow::ensure!(
@@ -1814,7 +1814,7 @@ impl PreparedOrder {
                     quote.checked_rem(listing.increment) == Some(Decimal::ZERO)
                 })
                 && Price::from_decimal_dp(quote, self.price_precision)?.as_decimal() == quote,
-            "invalid retained derivative trade quotation"
+            "invalid retained trade quotation"
         );
 
         if let Some(limit) = self.native_price {
@@ -1823,7 +1823,7 @@ impl PreparedOrder {
                     OrderSide::Buy => quote <= limit,
                     OrderSide::Sell => quote >= limit,
                 },
-                "derivative trade outside submitted limit"
+                "trade outside submitted limit"
             );
         }
         Ok(())

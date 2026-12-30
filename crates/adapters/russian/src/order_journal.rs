@@ -32,7 +32,7 @@ use nautilus_model::{
     },
     orders::{Order, OrderAny},
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
-    types::{AccountBalance, Price, Quantity},
+    types::{AccountBalance, Currency, Price, Quantity},
 };
 use serde::{Deserialize, Serialize};
 
@@ -249,6 +249,10 @@ enum Record {
     // Additive v2 record: old readers fail closed on this unknown variant.
     ExecutionConflict(ExecutionConflictEvidence),
     RecheckedImmediateCancellation(Box<[BrokerOrderObservation; 2]>),
+    RecheckedSparseAcknowledgement {
+        observations: Box<[BrokerOrderObservation; 2]>,
+        matched: MatchedCosts,
+    },
     RecheckedMarketAcknowledgement {
         observations: Box<[BrokerOrderObservation; 2]>,
         matched: MatchedCosts,
@@ -4306,6 +4310,80 @@ impl OrderJournal {
             && execution_time_matches(trade.execution_at, cost.stage.execution_at)
     }
 
+    // A queued NEW can arrive after a terminal REST response but before
+    // Operations supplies the single missing sandbox execution.
+    pub(crate) fn sparse_sandbox_acknowledgement_review(
+        &self,
+    ) -> anyhow::Result<Option<ExecutionConflictReview>> {
+        use crate::orders::BrokerOrderStatus;
+        let Some(ExecutionConflictEvidence::PrivateState(state)) = &self.execution_conflict else {
+            return Ok(None);
+        };
+
+        if self.production_instrument.is_some()
+            || state.status != BrokerOrderStatus::New
+            || state.provisional
+            || state.completion_at.is_some()
+            || state.executed != 0
+            || state.cancelled != 0
+            || state.left != state.requested
+            || !state.trades.is_empty()
+            || state.account != self.account
+            || self.unconfirmed_replacement().is_some()
+        {
+            return Ok(None);
+        }
+        let Some(request) = self.request_for_venue(&state.venue_order_id) else {
+            return Ok(None);
+        };
+        let Some(entry) = self.entries.get(&request) else {
+            return Ok(None);
+        };
+        let Some(obs) = &entry.latest else {
+            return Ok(None);
+        };
+        let order = &entry.order;
+        if !entry.is_cash_spot()
+            || !order.is_cash_immediate_limit()
+            || order.direct_submission().is_none()
+            || state.request_id.as_deref() != Some(request.as_str())
+            || state.matches_order(order).is_err()
+            || state.validate_journal_candidate().is_err()
+            || obs.status != BrokerOrderStatus::Filled
+            || obs.lots_executed != order.lots()
+            || obs.venue_order_id != state.venue_order_id
+            || state.received_at < obs.observed_at
+            || !state
+                .created_at
+                .zip(obs.order_date)
+                .is_some_and(|(created, filled)| {
+                    created >= order.prepared_at() && created <= filled && filled <= obs.observed_at
+                })
+            || !obs
+                .actual_commission
+                .is_some_and(|fee| fee.amount_nanos > 0 && fee.currency == Currency::RUB())
+            || !entry.stages.is_empty()
+            || entry.costs.is_some()
+            || self.private_states.contains_key(&state.venue_order_id)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .execution_conflict_review()?
+            .filter(|review| review.retained_private_trades.is_empty()))
+    }
+
+    pub(crate) fn retain_rechecked_sparse_acknowledgement(
+        &mut self,
+        observations: [BrokerOrderObservation; 2],
+        matched: MatchedCosts,
+    ) -> anyhow::Result<()> {
+        self.commit(Record::RecheckedSparseAcknowledgement {
+            observations: Box::new(observations),
+            matched,
+        })
+    }
+
     pub(crate) fn delayed_sandbox_acknowledgement_review(
         &self,
     ) -> anyhow::Result<Option<ExecutionConflictReview>> {
@@ -8032,6 +8110,37 @@ impl OrderJournal {
                     previous = observation.observed_at;
                 }
             }
+            Record::RecheckedSparseAcknowledgement {
+                observations,
+                matched,
+            } => {
+                let review = self
+                    .sparse_sandbox_acknowledgement_review()?
+                    .context("missing sparse sandbox acknowledgement")?;
+                review.verify_recheck_times(observations)?;
+                let mut expected = review.retained_observation;
+                for obs in observations {
+                    expected.observed_at = obs.observed_at;
+                    anyhow::ensure!(*obs == expected, "sparse sandbox execution changed");
+                }
+                let [cost] = matched.costs.as_slice() else {
+                    anyhow::bail!("expected a single sandbox trade");
+                };
+                let order = &review.original_order;
+                order.verify_stage_quote(&cost.stage)?;
+                anyhow::ensure!(
+                    matched.bond_cash.is_none()
+                        && matched.operation_id == expected.venue_order_id
+                        && cost.stage.trade_id == expected.venue_order_id
+                        && Some(cost.stage.execution_at) == expected.order_date
+                        && Some(cost.commission) == expected.actual_commission
+                        && order.native_price().is_some(),
+                    "sandbox trade or fee differs from terminal order"
+                );
+                expected.stages.push(cost.stage.clone());
+                crate::reports::verify_execution_prefix(order, &expected, &expected.stages)?;
+                self.validate_observation(&expected, None)?;
+            }
             Record::RecheckedMarketAcknowledgement {
                 observations,
                 matched,
@@ -8764,6 +8873,20 @@ impl OrderJournal {
                 entry.latest = Some(latest);
                 self.finish_private_recheck();
             }
+            Record::RecheckedSparseAcknowledgement {
+                observations,
+                matched,
+            } => {
+                let [_, mut latest] = *observations;
+                let request = latest.request_id;
+                latest.stages.push(matched.costs[0].stage.clone());
+                self.install_observation(latest, None);
+                self.entries
+                    .get_mut(&request)
+                    .expect("validated sparse order")
+                    .costs = Some(matched);
+                self.finish_private_recheck();
+            }
             Record::RecheckedMarketAcknowledgement { .. } => self.finish_private_recheck(),
             Record::RecheckedLimitCosts {
                 observations,
@@ -9327,6 +9450,7 @@ impl OrderJournal {
             }),
             Record::ConfirmReplace { .. }
             | Record::Costs { .. }
+            | Record::RecheckedSparseAcknowledgement { .. }
             | Record::RecheckedLimitCosts { .. } => true,
             Record::PrivateState(state) => {
                 !state.provisional
@@ -12096,6 +12220,55 @@ mod tests {
             trades: vec![],
             provisional: false,
         };
+
+        if tif > 1 {
+            let sparse_path = dir.path().join("sparse.jsonl");
+            let mut journal = OrderJournal::create(&sparse_path, "account").unwrap();
+            journal.admit_submit(order.clone()).unwrap();
+            let mut sparse = filled.clone();
+            sparse.stages.clear();
+            journal.observe(sparse.clone()).unwrap();
+            assert!(journal.observe_private_state(ack.clone()).is_err());
+            assert!(
+                journal
+                    .sparse_sandbox_acknowledgement_review()
+                    .unwrap()
+                    .is_some()
+            );
+            let observations = [18_u64, 19].map(|at| BrokerOrderObservation {
+                observed_at: at.into(),
+                ..sparse.clone()
+            });
+
+            for change in 0..6 {
+                let mut bad = matched.clone();
+                let mut reads = observations.clone();
+
+                match change {
+                    0 => bad.costs[0].commission.amount_nanos += 1,
+                    1 => bad.costs[0].stage.execution_at = 13.into(),
+                    2 => bad.costs[0].stage.trade_id = "other".into(),
+                    3 => bad.costs[0].stage.price = cash(102_000_000_000),
+                    4 => bad.costs[0].stage.price = cash(100_000_000_001),
+                    _ => reads[1].actual_commission = None,
+                }
+                assert!(
+                    journal
+                        .retain_rechecked_sparse_acknowledgement(reads, bad)
+                        .is_err()
+                );
+                assert!(journal.require_consistent_executions().is_err());
+                assert!(journal.stages(request).unwrap().is_empty());
+            }
+            journal
+                .retain_rechecked_sparse_acknowledgement(observations, matched.clone())
+                .unwrap();
+            drop(journal);
+            let reopened = OrderJournal::reopen(&sparse_path, "account").unwrap();
+            reopened.require_consistent_executions().unwrap();
+            assert_eq!(reopened.matched_costs(request), Some(&matched));
+            assert_eq!(reopened.stages(request).unwrap(), filled.stages);
+        }
         let mut journal = OrderJournal::create(&path, "account").unwrap();
         journal.admit_submit(order).unwrap();
         journal.observe(filled.clone()).unwrap();

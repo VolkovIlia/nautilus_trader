@@ -155,6 +155,8 @@ class JournalCash(BaseModel):
     wallet_matches_snapshot: bool
     commissions_checked: int
     disputed_by_instrument: dict[str, int]
+    posted_fee_excess_rub_nanos: dict[str, str]
+    posted_fee_shortfall_rub_nanos: dict[str, str]
 
 
 class CashComparison(Comparison):
@@ -308,11 +310,16 @@ async def _journal_cash(source: Source, path: Path, snapshot: Wallet) -> Journal
     if finished < started:
         raise ValueError("Invalid audit window")
     disputed: dict[str, int] = {}
+    excess: dict[str, int] = {}
+    shortfall: dict[str, int] = {}
     commissions = audit.commissions
     for row in commissions:
-        if row.order_fee_rub_nanos != row.posted_fee_rub_nanos:
+        delta = row.posted_fee_rub_nanos - row.order_fee_rub_nanos
+        if delta:
             instrument = str(row.instrument_id)
             disputed[instrument] = disputed.get(instrument, 0) + 1
+            amounts = excess if delta > 0 else shortfall
+            amounts[instrument] = amounts.get(instrument, 0) + abs(delta)
     wallet = _wallet(snapshot)["money_nanos"].get(("RUB", None))
 
     return JournalCash(
@@ -326,6 +333,8 @@ async def _journal_cash(source: Source, path: Path, snapshot: Wallet) -> Journal
         wallet_matches_snapshot=wallet == audit.wallet_rub_nanos,
         commissions_checked=len(commissions),
         disputed_by_instrument=disputed,
+        posted_fee_excess_rub_nanos={key: str(value) for key, value in excess.items()},
+        posted_fee_shortfall_rub_nanos={key: str(value) for key, value in shortfall.items()},
     )
 
 

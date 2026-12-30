@@ -1307,6 +1307,18 @@ async def test_sandbox_journal_cash_requires_independent_agreement(
         assert not disputed["matched"]
         assert disputed["differences"] == []
         assert disputed["journal"]["disputed_by_instrument"] == {"ABC.MOEX": 2}
+        assert disputed["journal"]["posted_fee_excess_rub_nanos"] == {"ABC.MOEX": "1"}
+        assert disputed["journal"]["posted_fee_shortfall_rub_nanos"] == {"ABC.MOEX": "1"}
+        result.commissions.append(
+            SimpleNamespace(
+                order_fee_rub_nanos=0,
+                posted_fee_rub_nanos=2**80,
+                instrument_id="ABC.MOEX",
+            ),
+        )
+        totals = (await compare())["journal"]
+        assert totals["posted_fee_excess_rub_nanos"] == {"ABC.MOEX": str(2**80 + 1)}
+        assert totals["posted_fee_shortfall_rub_nanos"] == {"ABC.MOEX": "1"}
         audit.side_effect = RuntimeError("private token and journal")
         failed = await client.call_tool("reconciliation.cash", {"expected": expected})
         assert failed.isError

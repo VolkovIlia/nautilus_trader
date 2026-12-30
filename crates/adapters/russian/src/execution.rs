@@ -8,8 +8,11 @@ use std::{
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_common::messages::execution::{
-    GenerateOrderStatusReport, GenerateOrderStatusReports, ModifyOrder, SubmitOrder,
+use nautilus_common::{
+    clients::ClientConnectionIssue,
+    messages::execution::{
+        GenerateOrderStatusReport, GenerateOrderStatusReports, ModifyOrder, SubmitOrder,
+    },
 };
 use nautilus_core::{
     UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, string::secret::SecretString,
@@ -931,6 +934,38 @@ impl SandboxOrderClient {
                     .retain_rechecked_production_acknowledgement(observations, costs)?;
             }
             return Ok(());
+        }
+
+        if let Some(review) = self.journal.sparse_sandbox_acknowledgement_review()? {
+            let order = &review.original_order;
+            let mut listings = instruments.iter().filter(|row| order.matches_listing(row));
+            let verified = listings
+                .next()
+                .context("missing verified sandbox listing")?;
+            anyhow::ensure!(listings.next().is_none(), "ambiguous sandbox listing");
+            let checked = crate::reconciliation::recheck_sandbox_execution(
+                &self.client,
+                &self.journal,
+                order,
+                &review.retained_observation,
+                verified,
+                max_pages,
+            )
+            .await?;
+            anyhow::ensure!(
+                checked.audit.order_fee_rub_nanos == checked.audit.posted_fee_rub_nanos,
+                ClientConnectionIssue::ExecutionBalanceMismatch
+            );
+            let costs = crate::reports::match_terminal_costs(
+                order,
+                &checked.observations[1],
+                &checked.stages,
+                verified,
+                checked.operation,
+            )?;
+            return self
+                .journal
+                .retain_rechecked_sparse_acknowledgement(checked.observations, costs);
         }
         let Some(review) = self.journal.delayed_sandbox_acknowledgement_review()? else {
             return Ok(());
