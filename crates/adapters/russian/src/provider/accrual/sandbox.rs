@@ -21,6 +21,7 @@ use nautilus_model::{
     identifiers::{AccountId, InstrumentId, TradeId},
     types::{Currency, Price},
 };
+use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 
 use super::{BondPublication, TBankInstrumentUniverse, evidence_digest};
@@ -94,14 +95,24 @@ impl BondStrategyEvidence for PublishedEvidence {
         true
     }
 
+    fn partial_execution_enabled(&self) -> bool {
+        true
+    }
+
     fn execution(
         &self,
         candidate: &BondExecutionCandidate<'_>,
     ) -> anyhow::Result<Option<NativeBondExecution>> {
         let order = candidate.reservation;
         anyhow::ensure!(
-            candidate.quantity == order.delta.abs()
-                && order.fee_bound == self.fee
+            candidate.quantity > Decimal::ZERO
+                && candidate.quantity <= order.delta.abs()
+                && candidate
+                    .quantity
+                    .checked_rem(order.bond.lot_size())
+                    .is_some_and(|r| r.is_zero())
+                && order.fee_bound.currency == self.fee.currency
+                && (order.fee_bound == self.fee || order.fee_bound.amount_nanos == 0)
                 && order.bond.id() == candidate.instrument,
             "invalid simulated bond reservation"
         );
@@ -120,9 +131,10 @@ impl BondStrategyEvidence for PublishedEvidence {
             &order.source_sha256,
             order.reservation_sequence,
             candidate.client_order_id,
+            order.delta,
             candidate.quantity,
             &quote,
-            self.fee,
+            order.fee_bound,
         ))?);
         let source_sha256 = format!("{digest:x}");
         Ok(Some(NativeBondExecution {
@@ -131,7 +143,8 @@ impl BondStrategyEvidence for PublishedEvidence {
             client_order_id: candidate.client_order_id,
             trade_id: TradeId::new_checked(&source_sha256[..32])?,
             quote,
-            commission: self.fee,
+            // The first fill consumes the fixed order fee. The ledger carries the remainder.
+            commission: order.fee_bound,
             source_sha256,
             max_age_ns: self.max_age_ns,
         }))
@@ -151,7 +164,7 @@ impl BondStrategyEvidence for PublishedEvidence {
 
 impl TBankInstrumentUniverse {
     /// Build native sandbox routes from one ISS-backed provider load.
-    /// The fixed RUB commission is charged once per complete simulated order.
+    /// The first fill charges the fixed RUB commission once, even for a partial fill.
     /// Refreshes must preserve the wallet's dated terms. The latest publication
     /// must be fresh at both reservation and execution. Cancellation needs no quote.
     ///

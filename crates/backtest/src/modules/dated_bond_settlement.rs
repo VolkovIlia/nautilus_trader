@@ -1686,40 +1686,13 @@ impl DynamicBondSettlementModule {
         );
         let now = self.clock.borrow().timestamp_ns();
         let mut state = self.state.borrow_mut();
-        let clock = self.native_command_clock(lane, &state, now, execution.source_sha256)?;
-        let mut event = lane.execution_event(
-            execution.command_id,
-            execution.instrument,
-            execution.client_order_id,
-            execution.trade_id,
-            execution.quote,
-            execution.commission,
-            &clock,
-        )?;
-
-        if let Some(quantity) = partial {
-            let FinancialAction::ExecuteReservedBondOrder {
-                order_id,
-                trade_id,
-                quote,
-                commission,
-            } = event.action
-            else {
-                anyhow::bail!("unexpected native bond execution action");
-            };
-            event.action = FinancialAction::PartiallyExecuteReservedBondOrder {
-                order_id,
-                trade_id,
-                quote,
-                commission,
-                quantity,
-            };
-        }
+        let clock =
+            self.native_command_clock(lane, &state, now, execution.source_sha256.clone())?;
+        let max_age_ns = execution.max_age_ns;
+        let event = lane.execution_slice_event(execution, partial, &clock)?;
         let mut staged = state.projection.clone();
         let mut staged_depth = depth.clone();
-        let Some(_) =
-            staged_depth.execute(&mut staged, &self.book, event, now, execution.max_age_ns)?
-        else {
+        let Some(_) = staged_depth.execute(&mut staged, &self.book, event, now, max_age_ns)? else {
             return Ok(None);
         };
         let notification = self.one_native_notification(&staged, clock.expected_revision)?;

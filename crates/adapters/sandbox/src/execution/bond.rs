@@ -18,6 +18,7 @@
 use std::ops::DerefMut;
 
 use nautilus_common::messages::execution::bond::BondExecutionCandidate;
+use nautilus_model::enums::OrderSide;
 
 use super::*;
 
@@ -413,12 +414,36 @@ impl BondSession {
                 );
                 continue;
             };
+            let remaining = reservation.delta.abs();
+            let side = if buy { OrderSide::Buy } else { OrderSide::Sell };
+            let Some(available) = self
+                .inner
+                .borrow()
+                .matching_engines
+                .get(&route.instrument)
+                .and_then(|engine| engine.sandbox_bond_available_quantity(tick, side))
+            else {
+                break;
+            };
+            let units = remaining.min(available);
+            let quantity = units
+                - units
+                    .checked_rem(reservation.bond.lot_size())
+                    .ok_or_else(|| anyhow::anyhow!("invalid sandbox bond lot"))?;
+            let partial = (quantity < remaining).then_some(quantity);
+
+            if quantity.is_zero()
+                || (partial.is_some() && !route.evidence.partial_execution_enabled())
+            {
+                blocked = Some(buy);
+                continue;
+            }
             let candidate = BondExecutionCandidate {
                 instrument: route.instrument,
                 client_order_id: id,
                 reservation,
                 clean_price: price,
-                quantity: reservation.delta.abs(),
+                quantity,
                 now,
             };
             let Some(fill) = route.evidence.execution(&candidate)? else {
@@ -432,20 +457,14 @@ impl BondSession {
                     && (1..=route.max_age_ns).contains(&fill.max_age_ns),
                 "sandbox bond execution evidence mismatch"
             );
-            let clock = BondCommandClock::next(&ledger, now, fill.source_sha256)?;
-            let event = route.lane.execution_event(
-                fill.command_id,
-                route.instrument,
-                id,
-                fill.trade_id,
-                fill.quote,
-                fill.commission,
-                &clock,
-            )?;
+            let clock = BondCommandClock::next(&ledger, now, fill.source_sha256.clone())?;
+            let max_age_ns = fill.max_age_ns;
+            let event = route.lane.execution_slice_event(fill, partial, &clock)?;
 
             if self
-                .execute_bond_limit(ledger, &route.book, event, fill.max_age_ns)?
+                .execute_bond_limit(ledger, &route.book, event, max_age_ns)?
                 .is_none()
+                || partial.is_some()
             {
                 blocked = Some(buy);
             }

@@ -376,6 +376,25 @@ impl OrderMatchingEngine {
         }
     }
 
+    /// Unconsumed units on the executable side of this exact L1 observation.
+    /// A smaller refresh at the same price cannot replenish used liquidity.
+    #[must_use]
+    pub fn sandbox_bond_available_quantity(
+        &self,
+        tick: &QuoteTick,
+        side: OrderSide,
+    ) -> Option<Decimal> {
+        if self.sandbox_bond_quote().as_ref() != Some(tick) {
+            return None;
+        }
+        let state = self.bond_liquidity.as_ref()?;
+        let (size, used) = match side {
+            OrderSide::Buy => (tick.ask_size, state.ask_used),
+            OrderSide::Sell => (tick.bid_size, state.bid_used),
+        };
+        Some(size.as_decimal().checked_sub(used)?.max(Decimal::ZERO))
+    }
+
     /// Matches a reserved sandbox order against the latest observed L1 quote.
     /// The caller owns a single calculated ledger and advances its settlement
     /// deadlines. This leaves public market data untouched.

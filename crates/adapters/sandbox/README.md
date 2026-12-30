@@ -61,10 +61,13 @@ It can also omit the client ID when the venue resolves to the owning client.
 Admission requires the same `BondStrategyEvidence` interface used in
 backtests. Supply the dated quote, fee ceiling and retained source digests.
 For automatic fills, enable `automatic_execution_enabled` and implement
-`execution` for the whole remaining quantity. Matching uses subsequent
-executable L1 quotes, price-time priority and the remaining displayed size.
-Missing execution evidence leaves the order resting. Partial fills and
-order lists are unsupported on this route.
+`execution`. Matching uses subsequent executable L1 quotes, price-time
+priority and the remaining displayed size. Missing execution evidence
+leaves the order resting. Providers that implement `partial_execution_enabled`
+and return true must supply a unique trade ID and commission for each
+whole-lot fill. Other providers require enough volume for the entire order.
+A same-price update only makes volume above the consumed size available.
+Order lists are unsupported on this route.
 
 The client clock processes expiry and settlement even between quotes.
 Read reserves, pending settlement and settled title through
@@ -129,8 +132,10 @@ history for previously recorded timestamps.
 For example, given a loaded provider, a strategy and a sandbox client
 configuration with a 2,000 RUB starting balance, use the same fee as
 `FixedFeeModel(Money.from_str("0.30 RUB"))` in that configuration.
-The dated route charges its own explicit commission once. The generic
-fee model is required by the client and does not add a second charge.
+The T-Bank simulated route supports partial fills. The first fill charges
+the fixed commission once. Cancellation or expiry releases the remaining
+order reserve and preserves pending deliveries. The generic fee model is
+required by the client and does not add a second charge.
 
 ```python
 routes = provider.sandbox_bond_routes(

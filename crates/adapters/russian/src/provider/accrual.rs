@@ -2549,6 +2549,67 @@ mod tests {
             execute(now, Decimal::TEN).unwrap().unwrap().trade_id,
             fill.trade_id
         );
+        // Three equal fills in one clock tick still require distinct trade IDs.
+        // The fixed fee belongs to the order, including when its last slice is canceled.
+        assert!(evidence.partial_execution_enabled());
+        let mut split = FinancialProjection::new(
+            lane.scope.clone(),
+            CashAuthority::Calculated,
+            vec![ExactMoney {
+                currency: rub,
+                amount_nanos: 31_000_000_000_000,
+            }],
+        )
+        .unwrap();
+        let mut larger = submit;
+        larger.order_init.quantity = Quantity::from(30);
+        let admission = evidence.submission(&larger, at).unwrap();
+        let clock = BondCommandClock::next(&split, at, admission.source_sha256).unwrap();
+        let event = lane
+            .submit_event(
+                &larger,
+                &bond,
+                &route.book,
+                admission.quote,
+                admission.fee_bound,
+                &clock,
+            )
+            .unwrap();
+        split.apply(&route.book, event).unwrap();
+        let mut trades = std::collections::HashSet::new();
+
+        for slice in 0..3 {
+            let reservation = split.reserved_bond_order(&key).unwrap();
+            let execution = evidence
+                .execution(&BondExecutionCandidate {
+                    instrument: id,
+                    client_order_id,
+                    reservation,
+                    clean_price: Price::from("99.00"),
+                    quantity: Decimal::TEN,
+                    now,
+                })
+                .unwrap()
+                .unwrap();
+            assert!(trades.insert(execution.trade_id));
+            assert_eq!(
+                execution.commission.amount_nanos,
+                if slice == 0 { fee.amount_nanos } else { 0 }
+            );
+            let clock =
+                BondCommandClock::next(&split, now, execution.source_sha256.clone()).unwrap();
+            let event = lane
+                .execution_slice_event(execution, (slice < 2).then_some(Decimal::TEN), &clock)
+                .unwrap();
+            split.apply(&route.book, event).unwrap();
+        }
+        assert!(split.reserved_bond_order(&key).is_none());
+        assert_eq!(split.pending_bond_fills().count(), 3);
+        split
+            .advance_bond_deadline(&route.book, fill.quote.settlement_at)
+            .unwrap();
+        assert_eq!(split.balance(rub), Some(1_292_499_999_995));
+
         let mut publication = universe
             .bond_publications
             .lock()

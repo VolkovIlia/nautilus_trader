@@ -4731,7 +4731,7 @@ impl PyTBankInstrumentProvider {
     }
 
     /// Configure an isolated simulated RUB wallet from one live provider load.
-    /// The fixed commission applies to each fully executed order.
+    /// The first fill charges the fixed commission once, even if the remainder is canceled.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::needless_pass_by_value,

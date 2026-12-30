@@ -417,6 +417,53 @@ impl BondCommandLane {
         )
     }
 
+    /// Build the same full or partial execution event for replay and sandbox fills.
+    /// A partial quantity must leave a remainder, checked by the financial ledger.
+    ///
+    /// # Errors
+    /// Returns an error if identity, time, quantity or source evidence is inconsistent.
+    pub fn execution_slice_event(
+        &self,
+        fill: NativeBondExecution,
+        partial: Option<Decimal>,
+        clock: &BondCommandClock,
+    ) -> anyhow::Result<FinancialEvent> {
+        anyhow::ensure!(
+            fill.source_sha256 == clock.source_sha256
+                && partial.is_none_or(|qty| qty > Decimal::ZERO),
+            "invalid bond execution slice"
+        );
+        let mut event = self.execution_event(
+            fill.command_id,
+            fill.instrument,
+            fill.client_order_id,
+            fill.trade_id,
+            fill.quote,
+            fill.commission,
+            clock,
+        )?;
+
+        if let Some(quantity) = partial {
+            let FinancialAction::ExecuteReservedBondOrder {
+                order_id,
+                trade_id,
+                quote,
+                commission,
+            } = event.action
+            else {
+                anyhow::bail!("unexpected native bond execution action");
+            };
+            event.action = FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id,
+                trade_id,
+                quote,
+                commission,
+                quantity,
+            };
+        }
+        Ok(event)
+    }
+
     /// Returns the financial position identity for an explicit native cycle.
     ///
     /// # Errors

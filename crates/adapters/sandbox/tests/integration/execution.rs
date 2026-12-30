@@ -2407,8 +2407,15 @@ fn sandbox_bond_definition(id: InstrumentId) -> (Bond, TermsBook) {
 }
 
 #[rstest]
+#[case::full(1, false, false)]
+#[case::partial(2, true, false)]
+#[case::partial_cancel(2, true, true)]
+#[case::full_only(2, false, false)]
 #[tokio::test(flavor = "current_thread")]
 async fn test_live_node_sandbox_bond_route(
+    #[case] units: u32,
+    #[case] allow_partial: bool,
+    #[case] cancel_remainder: bool,
     trader_id: TraderId,
     account_id: AccountId,
     client_id: ClientId,
@@ -2429,7 +2436,7 @@ async fn test_live_node_sandbox_bond_route(
         identifiers::Symbol,
     };
 
-    struct Evidence;
+    struct Evidence(bool);
 
     impl BondStrategyEvidence for Evidence {
         fn submission(
@@ -2460,12 +2467,21 @@ async fn test_live_node_sandbox_bond_route(
             true
         }
 
+        fn partial_execution_enabled(&self) -> bool {
+            self.0
+        }
+
         fn execution(
             &self,
             candidate: &BondExecutionCandidate<'_>,
         ) -> anyhow::Result<Option<NativeBondExecution>> {
             anyhow::ensure!(
-                candidate.quantity == Decimal::ONE,
+                candidate.quantity
+                    == if self.0 {
+                        Decimal::ONE
+                    } else {
+                        candidate.reservation.delta.abs()
+                    },
                 "unexpected execution size"
             );
             let mut quote = candidate.reservation.limit.clone();
@@ -2475,7 +2491,11 @@ async fn test_live_node_sandbox_bond_route(
                 command_id: UUID4::new(),
                 instrument: candidate.instrument,
                 client_order_id: candidate.client_order_id,
-                trade_id: TradeId::from("BOND-TRADE-1"),
+                trade_id: if candidate.reservation.fee_bound.amount_nanos == 0 {
+                    TradeId::from("BOND-TRADE-2")
+                } else {
+                    TradeId::from("BOND-TRADE-1")
+                },
                 quote,
                 commission: candidate.reservation.fee_bound,
                 source_sha256: "e".repeat(64),
@@ -2526,7 +2546,7 @@ async fn test_live_node_sandbox_bond_route(
             client_id: Some(client_id),
         },
         book: book.clone(),
-        evidence: Rc::new(Evidence),
+        evidence: Rc::new(Evidence(allow_partial)),
         max_age_ns: 1_000_000_000,
     };
     let mut config = create_config(trader_id, account_id, id.venue);
@@ -2568,10 +2588,20 @@ async fn test_live_node_sandbox_bond_route(
                 event,
                 OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_) | OrderEventAny::Filled(_)
             ) {
-                let expected = if matches!(event, OrderEventAny::Filled(_)) {
-                    Decimal::ONE
-                } else {
-                    Decimal::ZERO
+                let expected = match event {
+                    OrderEventAny::Filled(fill)
+                        if fill.trade_id == TradeId::from("BOND-TRADE-2") =>
+                    {
+                        Decimal::from(2)
+                    }
+                    OrderEventAny::Filled(_) if !allow_partial => Decimal::from(units),
+                    OrderEventAny::Filled(_) => Decimal::ONE,
+                    OrderEventAny::Canceled(cancel)
+                        if cancel.client_order_id == ClientOrderId::from("BUY-FILL") =>
+                    {
+                        Decimal::ONE
+                    }
+                    _ => Decimal::ZERO,
                 };
                 assert_eq!(view.net_position(&id), expected);
                 assert_eq!(
@@ -2602,7 +2632,7 @@ async fn test_live_node_sandbox_bond_route(
             client_order_id: order_id,
             order_side: OrderSide::Buy,
             order_type: OrderType::Limit,
-            quantity: Quantity::from(1),
+            quantity: Quantity::from(units),
             time_in_force: TimeInForce::Gtd,
             price: Some(Price::from("99.00")),
             expire_time: Some((now.as_u64() + 60_000_000_000).into()),
@@ -2652,15 +2682,41 @@ async fn test_live_node_sandbox_bond_route(
                 timestamp,
             );
             msgbus::publish_quote(format!("data.quotes.{}.{id}", id.venue).into(), &tick);
-            assert_eq!(
-                cache.borrow().order(&order_id).unwrap().status(),
-                OrderStatus::Filled
-            );
+
+            if units == 2 {
+                let status = if allow_partial {
+                    OrderStatus::PartiallyFilled
+                } else {
+                    OrderStatus::Accepted
+                };
+                assert_eq!(cache.borrow().order(&order_id).unwrap().status(), status);
+                let mut next = tick;
+                next.ts_event = node.kernel().clock().borrow().timestamp_ns();
+                next.ts_init = next.ts_event;
+                msgbus::publish_quote(format!("data.quotes.{}.{id}", id.venue).into(), &next);
+                assert_eq!(cache.borrow().order(&order_id).unwrap().status(), status);
+
+                if !cancel_remainder {
+                    next.ask_size = Quantity::from(2);
+                    next.ts_event = node.kernel().clock().borrow().timestamp_ns();
+                    next.ts_init = next.ts_event;
+                    msgbus::publish_quote(format!("data.quotes.{}.{id}", id.venue).into(), &next);
+                }
+            }
+
+            if !cancel_remainder {
+                assert_eq!(
+                    cache.borrow().order(&order_id).unwrap().status(),
+                    OrderStatus::Filled
+                );
+            }
             assert!(portfolio.build_snapshot(&account_id).is_none());
             assert!(portfolio.equity(&id.venue, Some(&account_id)).is_empty());
             assert_eq!(portfolio.snapshots(&account_id).len(), 1);
             assert!(projection.borrow().next_bond_deadline().is_some());
-        } else {
+        }
+
+        if !execute || cancel_remainder {
             let cancel = CancelOrder::new(
                 trader_id,
                 None,
@@ -2688,7 +2744,25 @@ async fn test_live_node_sandbox_bond_route(
             Some(cash.amount_nanos)
         );
     }
-    assert_eq!(*observed.borrow(), [(1, 0), (0, 0), (1, 0), (0, 1)]);
+
+    if allow_partial {
+        let fills = if cancel_remainder { 1 } else { 2 };
+        assert_eq!(
+            *observed.borrow(),
+            [(1, 0), (0, 0), (1, 0), (1, 1), (0, fills)]
+        );
+    } else {
+        assert_eq!(*observed.borrow(), [(1, 0), (0, 0), (1, 0), (0, 1)]);
+    }
+    let quantity = if cancel_remainder { 1 } else { units };
+    assert_eq!(
+        projection
+            .borrow()
+            .reserved_bond_cash(Currency::RUB())
+            .unwrap(),
+        i128::from(quantity) * 982_000_000_000 + 1_000_000_000
+    );
+    assert_eq!(portfolio.net_position(&id), Decimal::from(quantity));
     node.stop().await.unwrap();
 }
 
