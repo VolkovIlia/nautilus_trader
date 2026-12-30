@@ -6551,6 +6551,22 @@ impl PyTBankOrderSubmission {
     }
 }
 
+/// Local execution conflict. Verified fee changes remain proposals.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankExecutionConflict",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    get_all
+)]
+struct PyTBankExecutionConflict {
+    instrument_id: InstrumentId,
+    source: String,
+    retained_stages: usize,
+    fee_verified_at_ns: Option<u64>,
+    fee_changes: usize,
+}
+
 /// Offline T-Bank journal queries without a broker connection or token.
 /// Each call exclusively locks an existing journal and releases it on return.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -6597,6 +6613,30 @@ impl PyTBankOrderJournal {
             account: broker_account,
             production_instrument,
         }
+    }
+
+    /// Read a retained execution conflict. None does not establish trading readiness.
+    fn read_execution_conflict(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Option<PyTBankExecutionConflict>> {
+        py.detach(|| {
+            OrderJournal::read_execution_conflict(
+                &self.path,
+                &self.account,
+                self.production_instrument,
+            )
+            .map(|row| {
+                row.map(|summary| PyTBankExecutionConflict {
+                    instrument_id: summary.instrument_id,
+                    source: summary.source.to_owned(),
+                    retained_stages: summary.retained_stages,
+                    fee_verified_at_ns: summary.fee_verified_at.map(|at| at.as_u64()),
+                    fee_changes: summary.fee_changes,
+                })
+            })
+            .map_err(to_pyruntime_err)
+        })
     }
 
     /// Read confirmed deposits and withdrawals from a production journal.
@@ -9672,6 +9712,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankDividendPosting>()?;
     m.add_class::<PyTBankOptionExpirationPosting>()?;
     m.add_class::<PyTBankVariationMarginPosting>()?;
+    m.add_class::<PyTBankExecutionConflict>()?;
     m.add_class::<PyTBankOrderJournal>()?;
     m.add_class::<PyTBankOrderSubmission>()?;
     m.add_class::<PyTBankProductionExecutionClientConfig>()?;

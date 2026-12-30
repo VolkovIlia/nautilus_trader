@@ -4218,8 +4218,7 @@ mod serial_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_postgres_fee_settlement_rollback_and_abrupt_restart() {
         Box::pin(run_fee_settlement_restart(
-            true,
-            false,
+            FeeRestart::Calculated,
             stringify!(test_postgres_fee_settlement_rollback_and_abrupt_restart),
         ))
         .await;
@@ -4228,8 +4227,7 @@ mod serial_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_postgres_position_fee_settlement_rollback_and_abrupt_restart() {
         Box::pin(run_fee_settlement_restart(
-            false,
-            false,
+            FeeRestart::Reported,
             stringify!(test_postgres_position_fee_settlement_rollback_and_abrupt_restart),
         ))
         .await;
@@ -4238,24 +4236,40 @@ mod serial_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_postgres_position_fee_replay_without_explicit_snapshots() {
         Box::pin(run_fee_settlement_restart(
-            false,
-            true,
+            FeeRestart::Automatic,
             stringify!(test_postgres_position_fee_replay_without_explicit_snapshots),
         ))
         .await;
     }
 
-    async fn run_fee_settlement_restart(calculated: bool, automatic: bool, test_name: &str) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_postgres_reconciled_fee_correction_after_restart() {
+        Box::pin(run_fee_settlement_restart(
+            FeeRestart::Reconciled,
+            stringify!(test_postgres_reconciled_fee_correction_after_restart),
+        ))
+        .await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FeeRestart {
+        Calculated,
+        Reported,
+        Automatic,
+        Reconciled,
+    }
+
+    async fn run_fee_settlement_restart(mode: FeeRestart, test_name: &str) {
         const PHASE: &str = "NAUTILUS_PG_FEE_RESTART_PHASE";
         match std::env::var(PHASE).as_deref() {
             Ok("writer") => {
-                Box::pin(postgres_fee_settlement_writer(calculated, automatic)).await;
+                Box::pin(postgres_fee_settlement_writer(mode)).await;
             }
             Ok("reader") => {
                 let mut command = Command::new(std::env::current_exe().unwrap());
                 command.env(PHASE, "writer");
                 run_postgres_test_child(command, test_name).await.unwrap();
-                Box::pin(postgres_fee_settlement_reader(calculated)).await;
+                Box::pin(postgres_fee_settlement_reader(mode)).await;
             }
             _ => {
                 let mut command = Command::new(std::env::current_exe().unwrap());
@@ -4271,7 +4285,9 @@ mod serial_tests {
         clippy::exit,
         reason = "the isolated writer subprocess must exit without dropping its live state"
     )]
-    async fn postgres_fee_settlement_writer(calculated: bool, automatic: bool) {
+    async fn postgres_fee_settlement_writer(mode: FeeRestart) {
+        let calculated = mode == FeeRestart::Calculated;
+        let automatic = mode == FeeRestart::Automatic;
         let trader = TraderId::from("TRADER-001");
         let account_id = AccountId::from("SIM-001");
         let client_order_id = ClientOrderId::from("O-PG-FEE-FLIP");
@@ -4345,7 +4361,14 @@ mod serial_tests {
         ) else {
             unreachable!()
         };
+        let fee = Money::from("5 USD");
         source.commission = None;
+
+        if mode == FeeRestart::Reconciled {
+            source.reconciliation = true;
+            source.causation_id = Some(UUID4::new());
+            source.commission = Some(fee);
+        }
 
         if automatic {
             assert!(database.supports_atomic_position_fee_settlement());
@@ -4387,7 +4410,6 @@ mod serial_tests {
             Money::from("100 USD")
         );
 
-        let fee = Money::from("5 USD");
         let receipt = if calculated {
             Some(
                 account
@@ -4426,6 +4448,18 @@ mod serial_tests {
             ts_event: source.ts_event,
             ts_init: UnixNanos::from(3),
         };
+
+        if mode == FeeRestart::Reconciled {
+            fact.commission = FillCommission::Final(fee);
+            database
+                .add(
+                    logical_key,
+                    Bytes::from(serde_json::to_vec(&(client, &fact)).unwrap()),
+                )
+                .unwrap();
+            database.load_full_recovery().await.unwrap();
+            std::process::exit(0);
+        }
 
         // No fee is allowed without the durable final fact, even for an
         // otherwise valid position-only replacement.
@@ -4843,7 +4877,8 @@ mod serial_tests {
         std::process::exit(0);
     }
 
-    async fn postgres_fee_settlement_reader(calculated: bool) {
+    async fn postgres_fee_settlement_reader(mode: FeeRestart) {
+        let calculated = mode == FeeRestart::Calculated;
         let trader = TraderId::from("TRADER-001");
         let account_id = AccountId::from("SIM-001");
         let client_order_id = ClientOrderId::from("O-PG-FEE-FLIP");
@@ -4921,6 +4956,31 @@ mod serial_tests {
                 .await
                 .is_err()
             );
+
+            if mode == FeeRestart::Reconciled {
+                let [source] = stage.original_executions.as_slice() else {
+                    panic!("expected exactly one original execution");
+                };
+                assert!(source.reconciliation);
+                assert!(source.causation_id.is_some());
+                assert_eq!(source.commission, Some(fee));
+
+                // A report with the final fee has no deferred predecessor.
+                // The proposed correction must not pass as persisted history.
+                let error = DatabaseQueries::commit_position_fee_settlement(
+                    &database.pool,
+                    &trader,
+                    stage.previous_positions.clone(),
+                    stage.corrected_positions.clone(),
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    format!("{error:#}")
+                        .contains("stale or missing persisted predecessor replay state"),
+                    "{error:#}"
+                );
+            }
             assert_eq!(stage.previous_positions.len(), 2);
             assert_eq!(stage.corrected_positions.len(), 2);
             let corrected: Vec<Position> = stage
@@ -5430,7 +5490,7 @@ mod serial_tests {
             );
             database.close().unwrap();
             return;
-        } else {
+        } else if mode != FeeRestart::Reconciled {
             // The position-only transaction also compares the exact old
             // replay state. Try the pre-crash snapshots against settled rows.
             let mut stale = positions.clone();

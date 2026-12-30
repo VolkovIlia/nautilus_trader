@@ -79,6 +79,26 @@ class Archive(BaseModel):
     )
 
 
+class Conflict(BaseModel):
+    """
+    Summarize the retained contradiction without exposing execution identities.
+    """
+
+    instrument_id: str
+    source: Literal["observation", "costs", "private_trades", "private_state"]
+    retained_stages: int
+    fee_verified_at_ns: str | None
+    fee_changes: int
+
+
+class ConflictReview(Archive):
+    """
+    Limit the result to local execution conflicts in this journal.
+    """
+
+    conflict: Conflict | None
+
+
 class Page(Archive):
     """
     Return matched row counts and a continuation offset within this observation.
@@ -246,14 +266,48 @@ def _selected(
     return [row for row in rows if _order_alias(source, row) == order_alias]
 
 
+def _conflict(reader: TBankOrderJournal) -> Conflict | None:
+    row = reader.read_execution_conflict()
+    if row is None:
+        return None
+
+    at = row.fee_verified_at_ns
+    return Conflict.model_validate(
+        {
+            "instrument_id": str(row.instrument_id),
+            "source": row.source,
+            "retained_stages": row.retained_stages,
+            "fee_verified_at_ns": None if at is None else str(at),
+            "fee_changes": row.fee_changes,
+        },
+    )
+
+
 def register_journal(
     server: FastMCP,
     sources: dict[str, "Source"],
     accounts: Callable[[], list[str]],
 ) -> None:
     """
-    Register four read-only tools for operator-configured order journals.
+    Register read-only tools for operator-configured order journals.
     """
+
+    @server.tool(name="reconciliation.conflict", annotations=READ)
+    async def conflict(account: Alias) -> ConflictReview:
+        """
+        Inspect a stopped journal for a retained execution conflict.
+
+        Verified fee changes are proposals only. An empty result cannot establish broker
+        agreement or authorize trading.
+
+        """
+        evidence = await read_journal(sources, accounts, account, _conflict)
+
+        return ConflictReview(
+            account=account,
+            environment=sources[account].environment,
+            conflict=evidence,
+        )
 
     @server.tool(name="orders.list", annotations=READ)
     async def orders(

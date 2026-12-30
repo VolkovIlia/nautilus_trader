@@ -312,6 +312,17 @@ pub struct ExecutionConflictReview {
     pub contradiction: ExecutionConflictEvidence,
 }
 
+/// Local execution quarantine evidence without account, order or trade identifiers.
+/// A verified proposal does not clear the conflict or authorize trading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionConflictSummary {
+    pub instrument_id: InstrumentId,
+    pub source: &'static str,
+    pub retained_stages: usize,
+    pub fee_verified_at: Option<UnixNanos>,
+    pub fee_changes: usize,
+}
+
 impl ExecutionConflictReview {
     fn verify_recheck_times(
         &self,
@@ -2200,6 +2211,35 @@ impl OrderJournal {
                 .get(&observation.venue_order_id)
                 .cloned(),
             contradiction: evidence.clone(),
+        }))
+    }
+
+    /// Inspect a stopped journal under one exclusive read lock. Absence of a
+    /// conflict does not establish that broker reconciliation is complete.
+    ///
+    /// # Errors
+    /// Returns an error if the journal is unavailable, its scope differs or the evidence is invalid.
+    pub fn read_execution_conflict(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+    ) -> anyhow::Result<Option<ExecutionConflictSummary>> {
+        let journal = Self::read_scoped(path, account, production_instrument)?;
+        let Some(review) = journal.execution_conflict_review()? else {
+            return Ok(None);
+        };
+        let correction = journal.verified_fee_correction()?;
+        Ok(Some(ExecutionConflictSummary {
+            instrument_id: review.original_order.instrument(),
+            source: match review.contradiction {
+                ExecutionConflictEvidence::Observation(_) => "observation",
+                ExecutionConflictEvidence::Costs { .. } => "costs",
+                ExecutionConflictEvidence::PrivateTrades(_) => "private_trades",
+                ExecutionConflictEvidence::PrivateState(_) => "private_state",
+            },
+            retained_stages: review.retained_stages.len(),
+            fee_verified_at: correction.as_ref().map(|plan| plan.verified_at()),
+            fee_changes: correction.as_ref().map_or(0, |plan| plan.changes().len()),
         }))
     }
 

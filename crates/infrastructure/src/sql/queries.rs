@@ -3896,21 +3896,8 @@ impl DatabaseQueries {
                     .await
                     .context("missing original durable final execution fact")?;
             let (client, fact): (ClientId, ExecutionFillFact) = serde_json::from_slice(&bytes)?;
-            fact.validate()?;
             anyhow::ensure!(
                 client == draft.client_id
-                    && fact.account_id == source.account_id
-                    && fact.instrument_id == source.instrument_id
-                    && fact.trade_id == source.trade_id
-                    && fact.venue_order_id == source.venue_order_id
-                    && fact
-                        .client_order_id
-                        .is_none_or(|id| id == source.client_order_id)
-                    && fact.order_side == source.order_side
-                    && fact.last_qty == source.last_qty
-                    && fact.last_px == source.last_px
-                    && fact.ts_event == source.ts_event
-                    && fact.liquidity_side == source.liquidity_side
                     && fact.ts_init <= draft.verified_at
                     && fact.commission == FillCommission::Final(change.previous),
                 "fee correction contradicts original durable execution authority"
@@ -3920,9 +3907,9 @@ impl DatabaseQueries {
                     PositionReplayEvent::Filled(fill) if fill.client_order_id == source.client_order_id
                         && fill.trade_id == source.trade_id)).then_some(index)).collect();
             let refs: Vec<_> = indexes.iter().map(|index| &positions[*index]).collect();
-            let replacements = Position::prepare_execution_fee_correction(
+            let replacements = Position::prepare_execution_fee_correction_from_fact(
                 source,
-                change.previous,
+                &fact,
                 change.corrected,
                 &refs,
             )?;

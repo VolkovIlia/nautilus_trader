@@ -51,6 +51,7 @@ python_exports = [
   "TBankDerivativeOrderPreview",
   "TBankDfa",
   "TBankDividendPosting",
+  "TBankExecutionConflict",
   "TBankFuturesOrderMargin",
   "TBankHistoryClient",
   "TBankInstrumentProvider",
@@ -135,6 +136,8 @@ derivatives = [
 ]
 corporate_actions = ["coupon", "dividend", "amortization", "redemption", "tax"]
 reconciliation = [
+  "spot",
+  "conflict",
   "orders",
   "fills",
   "cash",
@@ -264,6 +267,8 @@ sandbox = ["create", "fund", "close", "scenarios"]
   "GetSandboxPositions",
   "PositionsStream",
 ]
+"reconciliation.spot" = ["TBankHistoryClient.spot_recovery_snapshot"]
+"reconciliation.conflict" = ["OrderJournal.read_execution_conflict"]
 "reconciliation.orders" = [
   "ExecutionClient.generate_order_status_reports",
   "GetOrders",
@@ -297,6 +302,7 @@ sandbox_admin = ["sandbox.create", "sandbox.fund", "sandbox.close"]
 imports = ["catalog.import"]
 repair = ["market.gap_repair"]
 production_accounts = ["accounts.margin"]
+spot_review = ["reconciliation.spot"]
 cash_day = ["accounts.cash_day"]
 broker_reports = ["reports.broker"]
 archives = [
@@ -306,6 +312,7 @@ archives = [
   "orders.fills",
   "reports.commissions",
   "reconciliation.orders",
+  "reconciliation.conflict",
 ]
 replay = ["reconciliation.fills", "reconciliation.replay"]
 expiry = ["derivatives.expiry"]

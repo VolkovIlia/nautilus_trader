@@ -813,6 +813,28 @@ The underlying Python methods for withdrawal and margin are `TBankHistoryClient.
 and `TBankHistoryClient.audit_production_margin`. Rust exposes the same
 methods on `TBankClient`.
 
+## Read-only production spot comparison
+
+For an independent broker comparison, configure `cash_day` and
+`cash_day_reports` first. Only enable the following table for readers
+authorized to compare the stopped node's local history with the broker.
+Use the journal's original production instrument and a native provider
+snapshot covering all instruments in the account history.
+
+```toml
+[accounts.verified.spot_review]
+journal = "/private/orders.journal"
+production_instrument = "SBER-TQBR.MOEX"
+provider_snapshot = "/private/provider.json"
+```
+
+Select a `spot_review_aliases` entry from `system.configuration` and call
+`reconciliation.spot` with that account alias. It uses
+`TBankHistoryClient.spot_recovery_snapshot` and the stopped journal.
+A persistent request conflict returns counts only. Stop on conflicts,
+incomplete terms or errors. A matched result covers this observation only.
+It cannot clear a journal quarantine or satisfy daily risk checks.
+
 ## Read-only production report audits
 
 To enable `reports.broker`, supply `--broker-reports /private/reports.toml`
@@ -882,6 +904,10 @@ locked or inconsistent file requires operator investigation.
 
 Select an alias with `archives.list` and pass it as `account`. Use
 `orders.list` and `orders.status` for retained local observations.
+Use `reconciliation.conflict` to inspect a retained execution contradiction.
+The response gives the instrument, evidence source, retained stage count and
+the number and verification time of proposed fee changes. A proposal leaves
+the account quarantined. A null conflict cannot establish broker agreement.
 Use the opaque `order_alias` to filter `orders.fills` and
 `reports.commissions`. Commission totals cover one page, separately per
 currency. Rotating the key changes the aliases. Recorded status cannot

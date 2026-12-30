@@ -1935,6 +1935,66 @@ impl Position {
         corrected: Money,
         positions: &[&Self],
     ) -> anyhow::Result<Vec<PositionFeeCorrectionReplacement>> {
+        anyhow::ensure!(
+            source.last_qty.non_zero() && source.causation_id.is_none(),
+            "fee correction requires an original unfragmented order execution"
+        );
+
+        Self::prepare_fee_replacements(source, previous, corrected, positions)
+    }
+
+    /// Prepare a fee correction against the retained final fact for the complete order fill.
+    ///
+    /// Reconciliation fills carry a report ID. The complete quantity and fee must come
+    /// from independent execution evidence to avoid accepting a flip fragment as the root.
+    /// The caller verifies the source client and order history before persisting replacements.
+    ///
+    /// # Errors
+    /// Returns an error if the execution differs, the fee is not final or positions are inconsistent.
+    pub fn prepare_execution_fee_correction_from_fact(
+        source: &OrderFilled,
+        fact: &crate::reports::ExecutionFillFact,
+        corrected: Money,
+        positions: &[&Self],
+    ) -> anyhow::Result<Vec<PositionFeeCorrectionReplacement>> {
+        use crate::reports::FillCommission;
+
+        fact.validate()?;
+        let FillCommission::Final(previous) = fact.commission else {
+            anyhow::bail!("fee correction requires a final execution fact");
+        };
+        anyhow::ensure!(
+            fact.account_id == source.account_id
+                && fact.instrument_id == source.instrument_id
+                && fact.trade_id == source.trade_id
+                && fact.venue_order_id == source.venue_order_id
+                && fact
+                    .client_order_id
+                    .is_none_or(|id| id == source.client_order_id)
+                && fact
+                    .venue_position_id
+                    .is_none_or(|id| Some(id) == source.position_id)
+                && fact.order_side == source.order_side
+                && fact.last_qty == source.last_qty
+                && fact.last_px == source.last_px
+                && fact.ts_event == source.ts_event
+                && fact.liquidity_side == source.liquidity_side,
+            "fee correction contradicts original durable execution authority"
+        );
+        anyhow::ensure!(
+            source.causation_id.is_none()
+                || (source.reconciliation && source.causation_id != Some(source.event_id)),
+            "invalid fee correction execution cause"
+        );
+        Self::prepare_fee_replacements(source, previous, corrected, positions)
+    }
+
+    fn prepare_fee_replacements(
+        source: &OrderFilled,
+        previous: Money,
+        corrected: Money,
+        positions: &[&Self],
+    ) -> anyhow::Result<Vec<PositionFeeCorrectionReplacement>> {
         amount(previous)?;
         amount(corrected)?;
         anyhow::ensure!(
@@ -1948,10 +2008,6 @@ impl Position {
         anyhow::ensure!(
             !positions.is_empty() && positions.len() <= 2,
             "invalid fee correction position inventory"
-        );
-        anyhow::ensure!(
-            source.last_qty.non_zero() && source.causation_id.is_none(),
-            "fee correction requires an original unfragmented order execution"
         );
 
         // Locate original causal fragments before changing any derived state.
@@ -2033,6 +2089,7 @@ impl Position {
                 anyhow::ensure!(
                     closing.2.event_id == source.event_id
                         && opening.2.causation_id == Some(source.event_id)
+                        && source.causation_id != Some(opening.2.event_id)
                         && (closing.0 != opening.0 || closing.1 < opening.1),
                     "fee correction flip lacks causal fragment ordering"
                 );
@@ -9360,6 +9417,80 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[rstest]
+    fn test_report_fee_correction_requires_complete_execution_fact(audusd_sim: CurrencyPair) {
+        use crate::reports::{ExecutionFillFact, FillCommission};
+
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+        let id = PositionId::from("P-REPORT-FEE");
+        let previous = Money::from("5 USD");
+        let corrected = Money::from("8 USD");
+        let mut fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(id)
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from(10))
+            .last_px(Price::from("1.00000"))
+            .currency(Currency::USD())
+            .commission(previous)
+            .build();
+        fill.reconciliation = true;
+        fill.causation_id = Some(UUID4::new());
+        let fact = ExecutionFillFact {
+            account_id: fill.account_id,
+            instrument_id: fill.instrument_id,
+            venue_order_id: fill.venue_order_id,
+            trade_id: fill.trade_id,
+            order_side: fill.order_side,
+            last_qty: fill.last_qty,
+            last_px: fill.last_px,
+            commission: FillCommission::Final(previous),
+            liquidity_side: fill.liquidity_side,
+            client_order_id: Some(fill.client_order_id),
+            venue_position_id: Some(id),
+            ts_event: fill.ts_event,
+            ts_init: fill.ts_init,
+        };
+        let single = Position::new(&instrument, fill.clone());
+        let prepare = |source: &OrderFilled, authority: &ExecutionFillFact, position: &Position| {
+            Position::prepare_execution_fee_correction_from_fact(
+                source,
+                authority,
+                corrected,
+                &[position],
+            )
+        };
+        assert!(
+            Position::prepare_execution_fee_correction(&fill, previous, corrected, &[&single])
+                .is_err()
+        );
+        let plan = prepare(&fill, &fact, &single).unwrap();
+        let event = &plan[0].replacement.events[0];
+        assert_eq!(event.event_id, fill.event_id);
+        assert_eq!(event.causation_id, fill.causation_id);
+        assert_eq!(event.commission, Some(corrected));
+        assert_eq!(single.events[0].commission, Some(previous));
+
+        let mut invalid = fact.clone();
+        invalid.commission = FillCommission::Provisional(previous);
+        assert!(prepare(&fill, &invalid, &single).is_err());
+        let mut wrong = fact.clone();
+        wrong.venue_position_id = Some(PositionId::from("P-OTHER"));
+        assert!(prepare(&fill, &wrong, &single).is_err());
+        let mut forged = fill.clone();
+        forged.reconciliation = false;
+        assert!(prepare(&forged, &fact, &Position::new(&instrument, forged.clone())).is_err());
+        forged.reconciliation = true;
+        forged.causation_id = Some(forged.event_id);
+        assert!(prepare(&forged, &fact, &Position::new(&instrument, forged.clone())).is_err());
+
+        let (_, opening) = fill
+            .split_for_position_flip(Quantity::from(4), Some(id), UUID4::new())
+            .unwrap();
+        let fragment = Position::new(&instrument, opening.clone());
+        assert!(prepare(&opening, &fact, &fragment).is_err());
     }
 
     #[rstest]

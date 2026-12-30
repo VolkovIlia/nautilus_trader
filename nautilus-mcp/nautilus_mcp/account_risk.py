@@ -38,11 +38,27 @@ from nautilus_mcp.monitoring import Alias
 from nautilus_mcp.previews import _rub
 from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.adapters.russian import TBankOrderJournal
+from nautilus_trader.model import ClientId
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import TraderId
 
 
 if TYPE_CHECKING:
     from nautilus_mcp.accounts import Source
     from nautilus_trader.adapters.russian import TBankCashHistoryAudit
+
+
+class SpotReview(BaseModel):
+    """
+    Explicitly enable broker comparison against a stopped production journal.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    journal: Path
+    production_instrument: str
+    provider_snapshot: Path
 
 
 class ProductionAccount(BaseModel):
@@ -55,6 +71,7 @@ class ProductionAccount(BaseModel):
     token_file: Path = Field(strict=False)
     readers: set[str] = Field(default_factory=set, strict=False)
     local: bool = False
+    spot_review: SpotReview | None = None
     cash_day: bool = False
     cash_day_principal: bool = False
 
@@ -78,8 +95,13 @@ class ProductionAccount(BaseModel):
         if self.cash_day_principal and self.cash_day_reports is None:
             raise ValueError("Principal observations require broker reports")
 
+        if self.spot_review is not None and not self.cash_day_reports:
+            raise ValueError("Spot comparison requires broker reports")
+
         if self.cash_day_reports is not None:
             paths = [self.token_file, *self.cash_day_reports]
+            if self.spot_review is not None:
+                paths.extend([self.spot_review.provider_snapshot, self.spot_review.journal])
 
             if (
                 not self.cash_day
@@ -164,6 +186,19 @@ class CashDay(BaseModel):
     authorizes_trading: Literal[False] = False
 
 
+class SpotComparison(BaseModel):
+    """
+    Report only the outcome of an independent broker comparison.
+    """
+
+    account: Alias
+    environment: Literal["production"] = "production"
+    outcome: Literal["request_conflict", "incomplete", "matched"]
+    legacy_orders_checked: int | None = None
+    request_conflicts: int | None = None
+    authorizes_trading: Literal[False] = False
+
+
 class ProductionReads:
     """
     Resolve a permitted account for each caller without accepting a token from MCP.
@@ -203,6 +238,12 @@ class ProductionReads:
         Require explicit permission to reconcile the account history.
         """
         return [alias for alias in self.allowed() if self.sources[alias].cash_day]
+
+    def spot_review_aliases(self) -> list[str]:
+        """
+        Return only aliases explicitly configured for remote history comparison.
+        """
+        return [alias for alias in self.allowed() if self.sources[alias].spot_review is not None]
 
     def resolve(self, alias: str) -> tuple[TBankHistoryClient, str]:
         """
@@ -303,10 +344,79 @@ async def _observe_cash_day(production: ProductionReads, account: Alias) -> Cash
     )
 
 
+async def _compare_spot(production: ProductionReads, account: Alias) -> SpotComparison:
+    client, broker = production.resolve(account)
+    source = production.sources[account]
+    config = source.spot_review
+    if config is None or not source.cash_day_reports:
+        raise ValueError("Missing spot comparison configuration")
+
+    provider = TBankInstrumentProvider.from_snapshot_json(
+        config.provider_snapshot.read_text(encoding="utf-8"),
+    )
+
+    journal = TBankOrderJournal(
+        config.journal,
+        broker,
+        production_instrument=InstrumentId.from_str(config.production_instrument),
+    )
+
+    tasks = [path.read_text(encoding="utf-8") for path in source.cash_day_reports]
+    try:
+        _, status, _, coverage = await client.spot_recovery_snapshot(
+            broker,
+            provider,
+            ClientId("TBANK"),
+            TraderId("AUDIT-001"),
+            journal=journal,
+            broker_report_tasks=tasks,
+            max_age_ns=60_000_000_000,
+            max_pages=40,
+        )
+    except RuntimeError as e:
+        conflicts = getattr(e, "conflicting_venue_order_ids", None)
+        checked = getattr(e, "orders_checked", None)
+        if not conflicts or not isinstance(checked, int) or checked < len(conflicts):
+            raise
+
+        return SpotComparison(
+            account=account,
+            outcome="request_conflict",
+            legacy_orders_checked=checked,
+            request_conflicts=len(conflicts),
+        )
+
+    return SpotComparison(
+        account=account,
+        outcome="matched" if status.reports_complete and coverage.is_complete else "incomplete",
+    )
+
+
+def _register_spot_review(server: FastMCP, production: ProductionReads) -> None:
+    @server.tool(name="reconciliation.spot", annotations=READ)
+    async def compare(account: Alias) -> SpotComparison:
+        """
+        Compare stopped production RUB spot history with the broker and reports.
+
+        Keep trading stopped on conflict, incomplete coverage or error. This observation
+        neither clears a journal conflict nor authorizes orders.
+
+        """
+        if account not in production.spot_review_aliases():
+            raise ValueError("Spot comparison access required")
+        try:
+            async with asyncio.timeout(240), production.lock:
+                return await _compare_spot(production, account)
+        except (OSError, ValueError, RuntimeError, TypeError, ArithmeticError):
+            raise ValueError("Spot comparison unavailable") from None
+
+
 def register_margin(server: FastMCP, production: ProductionReads) -> None:
     """
     Expose production margin and optional cash history observations.
     """
+    if any(source.spot_review for source in production.sources.values()):
+        _register_spot_review(server, production)
 
     @server.tool(name="accounts.cash_day", annotations=READ)
     async def cash_day(account: Alias) -> CashDay:

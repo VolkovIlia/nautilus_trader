@@ -36,7 +36,14 @@ INSTRUMENT = "SBER-TQBR.MOEX"
 AT = 1_700_000_000_000_000_001
 KEY = bytes(range(32))
 PRIVATE = [ACCOUNT, REQUEST, "private-client", "private-venue", "private-trade", KEY.hex()]
-TOOLS = {"orders.list", "orders.status", "orders.fills", "reports.commissions"}
+
+TOOLS = {
+    "reconciliation.conflict",
+    "orders.list",
+    "orders.status",
+    "orders.fills",
+    "reports.commissions",
+}
 
 
 def _source(
@@ -140,6 +147,36 @@ def _records(*, production: bool) -> bytes:
 
 
 @pytest.mark.asyncio
+async def test_quarantined_execution_conflict(tmp_path: Path) -> None:
+    """
+    Read a contradictory fee allocation without disclosing identities or clearing it.
+    """
+    path = tmp_path / "secret.jsonl"
+    original = _records(production=False)
+    costs = json.loads(original.splitlines()[-1])
+    costs["Costs"]["matched"]["costs"][0]["commission"]["amount_nanos"] += 500
+    conflict = json.dumps({"ExecutionConflict": costs}, separators=(",", ":"))
+    original += conflict.encode() + b"\n"
+    path.write_bytes(original)
+    server = FastMCP("reports")
+    register_journal(server, {"saved": _source(path)}, lambda: ["saved"])
+    async with create_connected_server_and_client_session(server) as client:
+        for _ in range(2):
+            result = await client.call_tool("reconciliation.conflict", {"account": "saved"})
+            assert not result.isError, result.content
+            assert result.structuredContent is not None
+            assert result.structuredContent["conflict"] == {
+                "instrument_id": INSTRUMENT,
+                "source": "costs",
+                "retained_stages": 2,
+                "fee_verified_at_ns": None,
+                "fee_changes": 0,
+            }
+            assert all(value not in result.model_dump_json() for value in [*PRIVATE, str(path)])
+            assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("environment", ["sandbox", "production"])
 async def test_archive_replay(
     tmp_path: Path,
@@ -173,6 +210,10 @@ async def test_archive_replay(
                 "offset",
                 "open_only",
             }
+        review = await client.call_tool("reconciliation.conflict", query)
+        assert not review.isError, review.content
+        assert review.structuredContent is not None
+        assert review.structuredContent["conflict"] is None
         result = await client.call_tool("orders.list", query)
         assert not result.isError, result.content
         page = result.structuredContent
@@ -304,7 +345,12 @@ async def test_archive_incomplete_commissions_and_bounds(tmp_path: Path) -> None
             rejected = await client.call_tool("orders.status", query | {"order_alias": alias})
             assert rejected.isError
 
-        for invalid in [{"limit": 101}, {"limit": 0}, {"offset": -1}, {"offset": 2**31}]:
+        for invalid in [
+            {"limit": 101},
+            {"limit": 0},
+            {"offset": -1},
+            {"offset": 2**31},
+        ]:
             assert (await client.call_tool("orders.list", query | invalid)).isError
     assert path.read_bytes() == partial
 

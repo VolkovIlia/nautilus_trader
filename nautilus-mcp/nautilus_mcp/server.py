@@ -365,6 +365,9 @@ def _register_production(server: FastMCP, sandbox: SandboxReads) -> ProductionRe
 def _production_reads(production: ProductionReads | None, enabled: list[str]) -> None:
     if production and production.allowed():
         enabled.extend(MATRIX["mcp"]["production_accounts"])
+        if production.spot_review_aliases():
+            enabled.extend(MATRIX["mcp"]["spot_review"])
+
         if production.cash_day_aliases():
             enabled.extend(MATRIX["mcp"]["cash_day"])
 
@@ -508,6 +511,7 @@ def register(
         aliases = reports() if reports else []
 
         return {
+            "spot_review_aliases": ",".join(production.spot_review_aliases()) if production else "",
             "cash_day_aliases": ",".join(production.cash_day_aliases()) if production else "",
             "production_account_aliases": ",".join(production.allowed()) if production else "",
             "broker_reports": "production" if aliases else "disabled",

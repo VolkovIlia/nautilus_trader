@@ -330,6 +330,22 @@ even if the total commission on the order agrees. Preserve both records
 for investigation. Conflicting terms or unconfirmed submissions also
 prevent recovery. Terms missing from both sources remain incomplete.
 
+For a quarantined sandbox execution with a fee discrepancy only, use
+`SandboxOrderClient::refresh_verified_fee_correction` to check two fresh
+order and operation snapshots. Preserve the journal and the original
+final execution fact. PostgreSQL staging requires a closed order and
+the complete position history for that execution. A reconciliation fill
+can carry the source report ID. For a position reversal, the opening
+fragment must reference the closing event, and both allocations must
+reproduce the original quantity and fee.
+
+`DatabaseQueries::stage_execution_fee_correction` stores a proposed
+replacement and its predecessors. A repeated request can return a
+historical receipt. Use `revalidate_staged_fee_correction` to check it
+against current storage. Staging leaves broker balances, live orders
+and positions unchanged. Keep trading stopped while reconciliation
+remains unresolved.
+
 Early production journals can contain a reconciled opening balance and trades
 without the original dividend, tax or transfer IDs. For these journals, pass
 both `journal` and `broker_report_tasks`. The client replays operations through

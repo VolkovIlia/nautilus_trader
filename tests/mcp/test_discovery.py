@@ -458,7 +458,7 @@ async def test_all_configured_tools_match_workflow(
             archives=archive,
             recovery=_recovery_config(tmp_path),
             broker_reports=_report_config(tmp_path, provider_snapshot),
-            production_accounts=_production_config(tmp_path),
+            production_accounts=_spot_config(tmp_path, provider_snapshot),
             sandbox_admin=_admin_config(tmp_path),
             catalog_write=True,
             repair_delay_ns=1_000_000_000,
@@ -804,6 +804,40 @@ def _production_config(root: Path) -> Path:
         encoding="utf-8",
     )
     return config
+
+
+def _spot_config(root: Path, provider: Path) -> Path:
+    config = _production_config(root)
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write(
+            f"[accounts.verified.spot_review]\njournal={json.dumps(str(root / 'orders.journal'))}\n"
+            f"provider_snapshot={json.dumps(str(provider))}\n"
+            'production_instrument="SBER-TQBR.MOEX"\n',
+        )
+
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "cash_day=true",
+            f"cash_day=true\ncash_day_reports=[{json.dumps(str(root / 'report.json'))}]",
+        ),
+        encoding="utf-8",
+    )
+    return config
+
+
+def test_spot_comparison_requires_reports(tmp_path: Path) -> None:
+    """
+    Reject configuration without operator-provided broker reports.
+    """
+    from nautilus_mcp import account_risk
+
+    config = _spot_config(tmp_path, tmp_path / "provider.json")
+    config.write_text(
+        config.read_text(encoding="utf-8").replace("cash_day_reports=", "# cash_day_reports="),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid production account settings"):
+        account_risk.ProductionReads(config, remote=False)
 
 
 def test_cash_day_principal_requires_report_descriptors(tmp_path: Path) -> None:
@@ -1219,3 +1253,75 @@ async def test_admin_grants(
                         else "Sandbox administration access required"
                     ) in response.text
                     assert "private-name" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_production_spot_comparison_is_scoped_and_redacted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Distinguish incomplete terms and request conflicts from unavailable broker evidence.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from unittest.mock import Mock
+
+    from nautilus_mcp import account_risk
+
+    config = _spot_config(tmp_path, tmp_path / "provider.json")
+    journal = tmp_path / "orders.journal"
+    (tmp_path / "provider.json").write_text("snapshot", encoding="utf-8")
+    (tmp_path / "report.json").write_text("private-task", encoding="utf-8")
+    factory = Mock(spec=TBankHistoryClient)
+
+    class RequestConflictError(RuntimeError):
+        conflicting_venue_order_ids = ("private-id",)
+        orders_checked = 3
+
+    snapshot = AsyncMock(
+        side_effect=[
+            RequestConflictError("private-account"),
+            (None, SimpleNamespace(reports_complete=True), [], SimpleNamespace(is_complete=False)),
+            (None, SimpleNamespace(reports_complete=False), [], SimpleNamespace(is_complete=True)),
+            (None, SimpleNamespace(reports_complete=True), [], SimpleNamespace(is_complete=True)),
+            RuntimeError("private-account"),
+        ],
+    )
+
+    factory.return_value.spot_recovery_snapshot = snapshot
+    monkeypatch.setattr(account_risk, "TBankHistoryClient", factory)
+    monkeypatch.setattr(account_risk, "TBankInstrumentProvider", Mock())
+    production = account_risk.ProductionReads(config, remote=False)
+    assert production.spot_review_aliases() == ["verified"]
+    server = FastMCP("comparison")
+    account_risk.register_margin(server, production)
+    async with create_connected_server_and_client_session(server) as client:
+        for alias in ("basic", "missing"):
+            assert (await client.call_tool("reconciliation.spot", {"account": alias})).isError
+        factory.assert_not_called()
+
+        for outcome in ("request_conflict", "incomplete", "incomplete", "matched", None):
+            result = await client.call_tool("reconciliation.spot", {"account": "verified"})
+            for value in (
+                "private-account",
+                "private-id",
+                "private-task",
+                "test-only",
+                str(journal),
+            ):
+                assert value not in result.model_dump_json()
+            assert result.isError is (outcome is None)
+            if outcome:
+                row = result.structuredContent
+                assert row is not None
+                assert row["authorizes_trading"] is False
+                assert row["outcome"] == outcome
+                if outcome == "request_conflict":
+                    assert row["legacy_orders_checked"] == 3
+                    assert row["request_conflicts"] == 1
+    assert snapshot.await_count == 5
+    assert all(
+        call.kwargs["broker_report_tasks"] == ["private-task"] for call in snapshot.await_args_list
+    )
+    assert not journal.exists()

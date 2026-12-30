@@ -51,6 +51,7 @@ __all__ = [
     "TBankDerivativeOrderPreview",
     "TBankDfa",
     "TBankDividendPosting",
+    "TBankExecutionConflict",
     "TBankFuturesOrderMargin",
     "TBankHistoryClient",
     "TBankInstrumentProvider",

@@ -677,6 +677,7 @@ mod tests {
             .apply_to_research(&mut projection, &book, &scope, "p", 3, 2)
             .unwrap();
         let balance = projection.balance(currency);
+        assert!(OrderJournal::read_execution_conflict(&path, &review.account, None).is_err());
         drop(journal);
 
         let journal = OrderJournal::reopen(&path, &review.account).unwrap();
@@ -696,9 +697,19 @@ mod tests {
 
         // A syntactically valid but changed digest cannot survive replay.
         let original = std::fs::read_to_string(&path).unwrap();
+        let summary = OrderJournal::read_execution_conflict(&path, &review.account, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.instrument_id, review.original_order.instrument());
+        assert_eq!(summary.source, "observation");
+        assert_eq!(summary.fee_verified_at, Some(plan.verified_at()));
+        assert_eq!(summary.fee_changes, plan.changes().len());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
         let corrupted = original.replace(plan.evidence_sha256(), &"0".repeat(64));
         assert_ne!(original, corrupted);
         std::fs::write(&path, corrupted).unwrap();
+        assert!(OrderJournal::read_execution_conflict(&path, &review.account, None).is_err());
         assert!(OrderJournal::reopen(&path, &review.account).is_err());
     }
 
