@@ -15,6 +15,7 @@ use super::{
     BASE, BondListing, IssBondBoard, MAX_PAGE_BYTES, MoexIssClient, Table, board::exact_number,
     digest,
 };
+use crate::common::segment;
 
 #[derive(Deserialize)]
 struct Response {
@@ -463,6 +464,21 @@ impl IssBondBoard {
     }
 }
 
+// ISS indexes bondization by SECID. In particular, OFZ tickers differ
+// from their ISINs, which can return a successful but empty response.
+fn amortization_url(listing: &BondListing) -> anyhow::Result<Url> {
+    let (ticker, _) = listing
+        .id
+        .symbol
+        .as_str()
+        .rsplit_once('-')
+        .context("missing board")?;
+    segment(ticker)?;
+    Ok(Url::parse(&format!(
+        "{BASE}securities/{ticker}/bondization.json?iss.meta=off&limit=unlimited"
+    ))?)
+}
+
 impl MoexIssClient {
     /// Retrieve the full ISS payment schedule and verify the settlement transition.
     ///
@@ -473,10 +489,7 @@ impl MoexIssClient {
         board: IssBondBoard,
         id: InstrumentId,
     ) -> anyhow::Result<IssBondBoard> {
-        let isin = &board.listing(id)?.isin;
-        let url = Url::parse(&format!(
-            "{BASE}securities/{isin}/bondization.json?iss.meta=off&limit=unlimited"
-        ))?;
+        let url = amortization_url(board.listing(id)?)?;
         let response = self.get_page(&url).await?;
         anyhow::ensure!(
             response.status.as_u16() == 200,
@@ -495,6 +508,35 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case("SU46012RMFS9", "RU0002868001", "TQOB")]
+    #[case("SU46020RMFS2", "RU000A0GN9A7", "TQOB")]
+    #[case("RU000A105RF6", "RU000A105RF6", "TQCB")]
+    fn schedule_request_uses_exchange_security_code(
+        #[case] ticker: &str,
+        #[case] isin: &str,
+        #[case] board: &str,
+    ) {
+        let response = json!({"securities":{
+            "columns":["SECID","BOARDID","ISIN","SECTYPE","LOTSIZE","MINSTEP","STATUS","FACEVALUE","FACEUNIT","ACCRUEDINT","SETTLEDATE","CURRENCYID"],
+            "data":[[ticker,board,isin,"3",1,0.001,"A",1000,"SUR",0,"1970-01-04","SUR"]]
+        }});
+        let source = IssBondBoard::from_response(
+            &serde_json::to_vec(&response).unwrap(),
+            UnixNanos::from(100_000_000_000_000_u64),
+            board,
+        )
+        .unwrap();
+        let listing = &source.listings()[0];
+        let url = amortization_url(listing).unwrap();
+        assert_eq!(
+            url.path(),
+            format!("/iss/securities/{ticker}/bondization.json")
+        );
+        assert_eq!(url.query(), Some("iss.meta=off&limit=unlimited"));
+        assert_eq!(listing.isin, isin);
+    }
 
     #[rstest::rstest]
     #[case("6.65", "0.66", true)]

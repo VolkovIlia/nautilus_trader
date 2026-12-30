@@ -668,11 +668,28 @@ fn verify_interest(
         .accrued_interest
         .context("missing quoted bond interest")?;
     anyhow::ensure!(
-        current.bond_accrued()? == interest
-            && quoted.currency == Currency::RUB()
-            && interest.checked_mul(Decimal::from(quote.lots)) == Some(quoted.as_decimal()),
-        "bond interest changed or conflicts with cash estimate"
+        current.bond_accrued()? == interest,
+        "bond interest changed during cash estimate"
     );
+    anyhow::ensure!(
+        quoted.currency == Currency::RUB() && quote.lots > 0,
+        "invalid bond interest currency or lots"
+    );
+    let expected = interest
+        .checked_mul(Decimal::from(quote.lots))
+        .context("bond interest overflow")?;
+    let actual = quoted.as_decimal();
+
+    if expected != actual {
+        // Classify precision conflicts without accepting rounding or exposing order size.
+        if expected
+            .checked_sub(actual)
+            .is_some_and(|delta| delta.abs() < Decimal::new(1, 2))
+        {
+            anyhow::bail!("bond interest conflicts with cash estimate by less than one kopeck");
+        }
+        anyhow::bail!("bond interest conflicts with cash estimate");
+    }
     Ok(())
 }
 
@@ -856,6 +873,30 @@ mod tests {
         reset.source["instrument"]["aciValue"]["units"] = json!("0");
         assert!(verify_interest(&issue, &reset, &quote).is_err());
         quote.accrued_interest = Some(Money::from_str_exact("6.000000001 RUB").unwrap());
+        assert!(verify_interest(&issue, &issue, &quote).is_err());
+        let conflict = |instrument: &VerifiedInstrument, price: &CashOrderPrice| {
+            verify_interest(&issue, instrument, price)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            conflict(&reset, &quote),
+            "bond interest changed during cash estimate"
+        );
+        assert_eq!(
+            conflict(&issue, &quote),
+            "bond interest conflicts with cash estimate by less than one kopeck"
+        );
+
+        for amount in ["5.99 RUB", "6.01 RUB"] {
+            quote.accrued_interest = Some(Money::from_str_exact(amount).unwrap());
+            assert_eq!(
+                conflict(&issue, &quote),
+                "bond interest conflicts with cash estimate"
+            );
+        }
+        quote.accrued_interest = Some(Money::from("0 RUB"));
+        quote.lots = 0;
         assert!(verify_interest(&issue, &issue, &quote).is_err());
         issue.source["instrument"]["indexedNominalFlag"] = json!(true);
         assert!(bond_nominal(&issue, &terms, 10.into(), None).is_err());
