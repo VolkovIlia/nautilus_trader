@@ -148,6 +148,9 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "reconciliation.positions": "Compare a prior positions.list response with fresh holdings.",
         "portfolio.allocation": "Check counts by side. Keep the cash ratio separate from weights.",
         "portfolio.exposure": "Inspect signed security units and blocked balances by identifier.",
+        "sandbox.create": "Open a preapproved alias with a new idempotency key.",
+        "sandbox.fund": "Use the operator's fixed amount once. Reconcile a lost response.",
+        "sandbox.close": "Stop writers first. Only managed empty accounts can close.",
         "orders.preview": "Check one sandbox limit order. Estimates do not verify funding.",
         "risk.margin": "Estimate futures margin or option premium for one sandbox order.",
         "risk.limits": "Check joint sandbox coverage. No funds are reserved.",
@@ -185,7 +188,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
 
 def _guide(topic: Topic, capabilities: dict[str, list[str]]) -> Guide:
     # Select only known positive grants. Missing targets and future metadata are not grants.
-    groups = ("read", "research", "paper", "catalog_write")
+    groups = ("read", "research", "paper", "catalog_write", "sandbox_admin")
     allowed = {name for group in groups for name in capabilities.get(group, ())}
     steps = {name: hint for name, hint in _STEPS[topic].items() if name in allowed}
 

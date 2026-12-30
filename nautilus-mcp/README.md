@@ -90,6 +90,47 @@ basic asset name when the broker omits a position UID. Labels may cover differen
 assets. Results include expired contracts and page by offset in groups of 50.
 A reference match never grants trading permission.
 
+## Single-use sandbox accounts
+
+Enable `--sandbox-admin FILE` for stdio or set `sandbox_admin` to a TOML file
+in the HTTP configuration. Use a private directory with one durable journal
+per sandbox administration deployment. Keep the token file, journal and
+configuration separate. A minimal plan follows.
+
+```toml
+token_file = "/private/demo.token"
+journal = "/private/demo.db"
+
+[slots.trial]
+name = "research_trial_01"
+funding_kopecks = 100000
+local = true
+operators = ["researcher"]
+```
+
+Set `local` only for a trusted stdio operator. HTTP callers must be readers
+listed in the slot's `operators` with both `read` and `sandbox_admin` scopes.
+Check `system.configuration.sandbox_admin_aliases` and the granted tools in
+`system.capabilities`. This grant permits administration only. Configure
+account observations and trading permissions separately.
+
+Call `sandbox.create` with `{"request":{"alias":"trial","idempotency_key":"open1"}}`.
+Check `planned_kopecks` in the creation receipt. For `sandbox.fund` use the same
+alias with a fresh key and confirm the exact amount inside `request` with
+`"expected_kopecks":"100000"` for this example. The server deposits
+the configured amount once and returns the resulting RUB balance in nanounits.
+An administrator can use `sandbox.close` with another key on an empty managed
+account after stopping all writers. Remaining simulated cash also prevents
+closure. Each slot permits one creation, one deposit and one closure.
+The server never adopts existing accounts.
+
+Retry an identical command with the original identity and key for a saved
+receipt. The journal stores broker IDs privately. A missing confirmation
+blocks further changes to that slot, including after a restart. Preserve the
+journal and reconcile with the broker using the native sandbox account APIs
+before operator recovery. Never clear a reservation or switch journals to
+repeat a deposit. Use a new name and alias for the next trial.
+
 ## Staging historical bars
 
 Point `--parquet` at a private, existing local staging directory and enable

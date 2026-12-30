@@ -57,6 +57,7 @@ from nautilus_mcp.paper import paper_principal
 from nautilus_mcp.paper import register_paper
 from nautilus_mcp.pnl import register_pnl
 from nautilus_mcp.research import register_research
+from nautilus_mcp.sandbox_admin import register_admin
 from nautilus_mcp.snapshots import register_snapshots
 from nautilus_mcp.snapshots import sandbox_data
 from nautilus_mcp.subscriptions import register_subscriptions
@@ -264,6 +265,7 @@ class ServerSources(SandboxReads):
     stream_token_file: Path | None = None
     broker_reports: Path | None = None
     production_accounts: Path | None = None
+    sandbox_admin: Path | None = None
     catalog_write: bool = False
     repair_delay_ns: int | None = None
 
@@ -449,6 +451,11 @@ def register(
         )
         available.extend(MATRIX["mcp"]["parquet"])
 
+    admin = (
+        register_admin(server, sandbox.sandbox_admin)
+        if isinstance(sandbox, ServerSources) and sandbox.sandbox_admin
+        else None
+    )
     publications = _register_publications(server, catalog, parquet, sandbox)
     production = _register_production(server, sandbox)
     visible = _register_sources(server, catalog, sandbox, production)
@@ -475,6 +482,7 @@ def register(
         return {
             "production_account_aliases": ",".join(production.allowed()) if production else "",
             "broker_reports": "production" if aliases else "disabled",
+            "sandbox_admin_aliases": ",".join(admin()) if admin else "",
             "broker_report_aliases": ",".join(aliases),
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
@@ -503,6 +511,7 @@ def register(
             for action in actions
         }
 
+        management = MATRIX["mcp"]["sandbox_admin"] if admin and admin() else []
         writes = publications()
         reads = available + visible()
         if reports and reports():
@@ -517,7 +526,8 @@ def register(
             "research": experiments,
             "paper": control,
             "catalog_write": writes,
-            "missing": sorted(targets.difference(reads, experiments, control, writes)),
+            "sandbox_admin": management,
+            "missing": sorted(targets.difference(reads, experiments, control, writes, management)),
         }
 
     register_discovery(server, capabilities)
@@ -641,6 +651,7 @@ def main() -> None:
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
     parser.add_argument("--sandbox-accounts", type=Path)
+    parser.add_argument("--sandbox-admin", type=Path)
     args = parser.parse_args()
     if bool(args.jobs) != bool(args.dataset):
         parser.error("--jobs and --dataset must be supplied together")
@@ -659,6 +670,7 @@ def main() -> None:
             stream_token_file=args.sandbox_data_token_file,
             broker_reports=args.broker_reports,
             production_accounts=args.production_accounts,
+            sandbox_admin=args.sandbox_admin,
             catalog_write=args.catalog_write,
             repair_delay_ns=args.repair_delay_ns,
         ),

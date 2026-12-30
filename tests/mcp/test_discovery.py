@@ -458,6 +458,7 @@ async def test_all_configured_tools_match_workflow(
             archives=archive,
             broker_reports=_report_config(tmp_path, provider_snapshot),
             production_accounts=_production_config(tmp_path),
+            sandbox_admin=_admin_config(tmp_path),
             catalog_write=True,
             repair_delay_ns=1_000_000_000,
             stream_token_file=tmp_path / "secret",
@@ -478,7 +479,11 @@ async def test_all_configured_tools_match_workflow(
         result = capabilities.structuredContent
         assert result is not None
         enabled = set(
-            result["read"] + result["research"] + result["paper"] + result["catalog_write"],
+            result["read"]
+            + result["research"]
+            + result["paper"]
+            + result["catalog_write"]
+            + result["sandbox_admin"],
         )
         assert enabled == set(expected)
         targets = {
@@ -859,3 +864,86 @@ async def test_catalog_grants(
                     assert (
                         "conflicting catalog import" if allowed else "Catalog write access required"
                     ) in response.text
+
+
+def _admin_config(root: Path) -> Path:
+    config = root / "admin.toml"
+    token = root / "admin.token"
+    token.write_text("test-only", encoding="utf-8")
+    config.write_text(
+        f"token_file={json.dumps(str(token))}\n"
+        f"journal={json.dumps(str(root / 'ledger.db'))}\n"
+        '[slots.demo]\noperators=["operator"]\nlocal=true\n'
+        'name="private-name"\nfunding_kopecks=1207\n',
+        encoding="utf-8",
+    )
+    return config
+
+
+@pytest.mark.asyncio
+async def test_admin_grants(
+    discovery_settings: tuple[Settings, rsa.RSAPrivateKey],
+    tmp_path: Path,
+) -> None:
+    """
+    Require a sandbox administrator grant in addition to the OAuth scope.
+    """
+    settings, key = discovery_settings
+    settings.sandbox_admin = _admin_config(tmp_path)
+    app = build_server(settings).streamable_http_app()
+    now = int(time.time())
+
+    claims = {
+        "iss": settings.issuer,
+        "aud": settings.resource,
+        "exp": now + 120,
+        "iat": now,
+        "client_id": "test",
+    }
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+        for subject, scope, allowed in [
+            ("operator", "read accounts paper strategy research", False),
+            ("reader", "read sandbox_admin", False),
+            ("operator", "read sandbox_admin", True),
+        ]:
+            token = jwt.encode(
+                claims | {"sub": subject, "scope": scope},
+                key,
+                algorithm="RS256",
+                headers={"typ": "at+jwt"},
+            )
+
+            args = {
+                "request": {"alias": "demo", "idempotency_key": "one", "expected_kopecks": "1207"},
+            }
+
+            for name, params in [("system.capabilities", {}), ("sandbox.fund", args)]:
+                response = await client.post(
+                    settings.resource,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": params},
+                    },
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert response.status_code == 200
+                result = response.json()["result"]
+                if name == "system.capabilities":
+                    assert bool(result["structuredContent"]["sandbox_admin"]) == allowed
+                else:
+                    assert result["isError"]
+                    assert (
+                        "Unconfirmed sandbox change"
+                        if allowed
+                        else "Sandbox administration access required"
+                    ) in response.text
+                    assert "private-name" not in response.text

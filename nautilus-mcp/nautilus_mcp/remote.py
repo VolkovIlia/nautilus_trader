@@ -58,6 +58,7 @@ class Settings(BaseModel):
     repair_delay_ns: int | None = None
     sandbox_data_token_file: Path | None = None
     sandbox_accounts: Path | None = None
+    sandbox_admin: Path | None = None
     archives: Path | None = None
     broker_reports: Path | None = None
     production_accounts: Path | None = None
@@ -125,6 +126,7 @@ class Verifier:
                 ("reports", self.settings.broker_reports),
                 ("archive", self.settings.archives),
                 ("accounts", self.settings.sandbox_accounts),
+                ("sandbox_admin", self.settings.sandbox_admin),
             ]:
                 if source and scope in claims["scope"].split():
                     scopes.append(scope)
@@ -219,6 +221,7 @@ def build_server(settings: Settings) -> FastMCP:
             stream_token_file=settings.sandbox_data_token_file,
             broker_reports=settings.broker_reports,
             production_accounts=settings.production_accounts,
+            sandbox_admin=settings.sandbox_admin,
             catalog_write=bool(settings.catalog_writers),
             repair_delay_ns=settings.repair_delay_ns,
         ),
