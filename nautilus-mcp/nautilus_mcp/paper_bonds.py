@@ -37,6 +37,7 @@ from nautilus_trader.trading import Strategy
 
 
 Expiry = Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]{0,18}$")]
+BondUnits = Annotated[int, Field(strict=True, ge=1, le=100_000_000)]
 Dated = tuple[AccountId, InstrumentId, PositionId, Decimal]
 
 
@@ -47,6 +48,7 @@ class BondExit(BaseModel):
 
     version: str
     units: str
+    lot: str | None = None
     clean_percent_tick: str
     latest_expiry_ns: str
     settlement_ns: str
@@ -62,6 +64,7 @@ class BondClose(BaseModel, frozen=True, extra="forbid", strict=True):
     position_version: str = Field(pattern=r"^[a-f0-9]{32}$")
     limit_price: LimitPrice
     expire_time_ns: Expiry
+    units: BondUnits | None = None
 
     def matches(self, opportunity: BondExit | None, now: int) -> bool:
         """
@@ -72,6 +75,15 @@ class BondClose(BaseModel, frozen=True, extra="forbid", strict=True):
             opportunity is not None
             and self.position_version == opportunity.version
             and now < int(self.expire_time_ns) <= int(opportunity.latest_expiry_ns)
+            and (
+                self.units is None
+                or (
+                    opportunity.lot is not None
+                    and Decimal(opportunity.lot) > 0
+                    and self.units <= Decimal(opportunity.units)
+                    and self.units % Decimal(opportunity.lot) == 0
+                )
+            )
             and amount > 0
             and amount % Decimal(opportunity.clean_percent_tick) == 0
         )
@@ -84,6 +96,7 @@ class BondCycle:
     """
 
     holding: Dated
+    lot: str
     history: frozenset[tuple]
     tick: str
     precision: int
@@ -189,6 +202,7 @@ def bond_cycle(
 
     return BondCycle(
         holding=holding,
+        lot=str(bond.lot_size),
         history=history,
         tick=str(bond.price_increment),
         precision=bond.price_precision,

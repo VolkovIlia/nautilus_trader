@@ -47,6 +47,7 @@ from nautilus_mcp.paper_bonds import bond_cycle
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_trader.common import DataActor
 from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TradingState
 
@@ -405,6 +406,7 @@ class PaperActor(DataActor):
         return BondExit(
             version=self._bond_version,
             units=format(cycle.holding[3], "f"),
+            lot=cycle.lot,
             clean_percent_tick=cycle.tick,
             latest_expiry_ns=str(cycle.latest_expiry_ns),
             settlement_ns=str(cycle.settlement_ns),
@@ -603,13 +605,24 @@ class PaperActor(DataActor):
             return "changed"
         self._cycle = None
         self._bond_version = ""
-        self.target.close_position_limit(
-            account,
-            position,
-            price,
-            TimeInForce.GTD,
-            expire_time=int(action.expire_time_ns),
-        )
+        expiry = int(action.expire_time_ns)
+        if action.units is None:
+            self.target.close_position_limit(
+                account,
+                position,
+                price,
+                TimeInForce.GTD,
+                expire_time=expiry,
+            )
+        else:
+            self.target.reduce_position_limit(
+                account,
+                position,
+                Quantity.from_str(str(action.units)),
+                price,
+                TimeInForce.GTD,
+                expire_time=expiry,
+            )
         return "close_requested"
 
     def _close(self, action: ClosePosition) -> Outcome:

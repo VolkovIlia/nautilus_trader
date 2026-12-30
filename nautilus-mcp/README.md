@@ -695,8 +695,10 @@ decimal string of Unix nanoseconds. Choose a future time no later than
 `sample.bond_exit.latest_expiry_ns`, bounded by the native settlement time,
 deployment stop and maturity. Review `settlement_ns`, `fee_bound_rub` and
 `accrued_rub` for the whole holding. Changes to these values invalidate
-the version before submission. The request covers all reported units with a reduce-only
-GTD limit. The idempotency key binds the version, price and expiry.
+the version before submission. For a partial sale, supply a positive integer
+`units` in securities, a multiple of `sample.bond_exit.lot` up to the reported
+holding. Omit it to sell the full holding. The idempotency key binds the
+version, price, expiry and requested size of the reduce-only GTD limit.
 Check subsequent reports for acceptance, fills or expiry before pausing.
 
 To pause a flat strategy with no unfinished orders, call `strategy.pause`

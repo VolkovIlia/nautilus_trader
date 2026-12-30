@@ -690,6 +690,15 @@ class Strategy:
         time_in_force: model.TimeInForce,
         expire_time: int | None = None,
     ) -> model.ClientOrderId: ...
+    def reduce_position_limit(
+        self,
+        account_id: model.AccountId,
+        position_id: model.PositionId,
+        quantity: model.Quantity,
+        price: model.Price,
+        time_in_force: model.TimeInForce,
+        expire_time: int | None = None,
+    ) -> model.ClientOrderId: ...
     def close_position(
         self,
         position: model.Position,

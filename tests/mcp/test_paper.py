@@ -1509,6 +1509,10 @@ async def test_bond_gtd_exit_is_versioned_and_idempotent(
             request | {"expire_time_ns": str(expiry + 60_000_000_000)},
             request | {"expire_time_ns": "1"},
             request | {"expire_time_ns": expiry},
+            args | {"units": 10},
+            request | {"units": 0},
+            request | {"units": 1},
+            request | {"units": 20},
             request | {"limit_price": "99.01"},
             request | {"limit_price": "0"},
             request | {"position_version": "0" * 32},
@@ -1528,6 +1532,7 @@ async def test_bond_gtd_exit_is_versioned_and_idempotent(
 
         for change in (
             {"idempotency_key": "stale-version"},
+            {"units": 10},
             {"limit_price": "99.10"},
             {"expire_time_ns": str(expiry + 1)},
         ):
@@ -1678,7 +1683,12 @@ def test_bond_exit_requires_current_settlement(bond_actor, change: str) -> None:
     actor.target.close_position_limit.assert_not_called()
 
 
-async def _close_paper_bond(server: FastMCP, deployment: str, expiry: int) -> None:
+async def _close_paper_bond(
+    server: FastMCP,
+    deployment: str,
+    expiry: int,
+    units: int | None,
+) -> None:
     async with create_connected_server_and_client_session(server) as client:
         report = await client.call_tool("reports.strategy", {})
         assert report.structuredContent is not None
@@ -1693,6 +1703,7 @@ async def _close_paper_bond(server: FastMCP, deployment: str, expiry: int) -> No
                 "deployment_id": deployment,
                 "position_version": opportunity["version"],
                 "idempotency_key": "settled-exit",
+                **({"units": units} if units is not None else {}),
                 "limit_price": "99.00",
                 "expire_time_ns": str(expiry),
             },
@@ -1744,7 +1755,9 @@ def _paper_bond_replay(share_definition: dict, base: int, board: str = "TQCB") -
     return bond, json.dumps(config)
 
 
+@pytest.mark.parametrize("units", [None, 5])
 def test_paper_bond_gtd_exit_through_native_strategy(
+    units: int | None,
     share_definition: dict,
     tmp_path: Path,
 ) -> None:
@@ -1755,7 +1768,8 @@ def test_paper_bond_gtd_exit_through_native_strategy(
 
     base = time.time_ns()
     second = 1_000_000_000
-    bond, config = _paper_bond_replay(share_definition, base)
+    listing = share_definition if units is None else share_definition | {"lot": 5}
+    bond, config = _paper_bond_replay(listing, base)
     server, deployment, path = _paper_server(tmp_path, bond.id)
     actor = PaperActor()
     actor.instrument = bond.id
@@ -1783,7 +1797,7 @@ def test_paper_bond_gtd_exit_through_native_strategy(
             elif quote.ts_init == base + 13 * second:
                 actor.poll(None)
                 _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
-                asyncio.run(_close_paper_bond(server, deployment, expiry))
+                asyncio.run(_close_paper_bond(server, deployment, expiry, units))
                 _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
                 actor.poll(None)
 
@@ -1814,13 +1828,18 @@ def test_paper_bond_gtd_exit_through_native_strategy(
         assert len(orders) == 2
         (sale,) = (order for order in orders if order.is_sell)
         assert sale.is_reduce_only
-        assert sale.filled_qty == Quantity.from_str("10")
+        assert sale.filled_qty == Quantity.from_str(str(units or 10))
         assert sale.time_in_force == TimeInForce.GTD
         assert sale.expire_time == expiry
-        assert owner.portfolio.is_completely_net_flat()
         wallet = owner.cache.account(AccountId("MOEX-001"))
         assert wallet is not None
-        assert wallet.balance_total(Currency.from_str("RUB")) == Money.from_str("10049.40 RUB")
+
+        if units is None:
+            assert owner.portfolio.is_completely_net_flat()
+            assert wallet.balance_total(Currency.from_str("RUB")) == Money.from_str("10049.40 RUB")
+        else:
+            assert owner.portfolio.available_bond_quantity(bond.id, AccountId("MOEX-001")) == 5
+            assert wallet.balance_total(Currency.from_str("RUB")) == Money.from_str("7564.40 RUB")
     finally:
         engine.dispose()
 

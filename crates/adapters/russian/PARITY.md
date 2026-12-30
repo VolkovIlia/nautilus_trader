@@ -3277,6 +3277,13 @@ and last trade and still be valid. The closed opening order must identify
 the original client and fill. A working order or a dispatch awaiting its
 first acknowledgement on this issue can prevent another sale.
 `Strategy.close_position_limit` uses these checks for a full exit.
+For a smaller exit, call `Strategy.reduce_position_limit(account_id,
+position_id, quantity, price, time_in_force, expire_time)` in Rust or Python.
+Pass a `Quantity` in securities, in whole lots. The method rejects excess
+quantity and never rounds the requested size. The returned client order ID
+identifies the submission. Wait for order events and a refreshed position
+before requesting another sale. The caller must enforce any cash limit,
+including fees and accrued interest, when choosing the quantity.
 The execution client still verifies the broker inventory and charges
 before dispatch. Lists and modifications on this route require ACTIVE.
 

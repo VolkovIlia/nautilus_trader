@@ -4405,9 +4405,12 @@ for boundary in (3, 4):
             globals.set_item("buy", OrderSide::Buy).unwrap();
             globals.set_item("gtd", TimeInForce::Gtd).unwrap();
             globals.set_item("size", Quantity::from(2)).unwrap();
+            globals.set_item("one", Quantity::from(1)).unwrap();
             globals.set_item("limit", Price::from("99.00")).unwrap();
             py.run(c_str!(r#"
 class BondRoundTrip(Strategy):
+    partial = False
+
     def requirements(self):
         return self.portfolio.bond_order_requirements(instrument, account, self.strategy_id, buy, size, limit)
 
@@ -4415,14 +4418,26 @@ class BondRoundTrip(Strategy):
         self.early = self.requirements()
         self.fills = []
         self.clock.set_time_alert_ns("entry", 2)
+        if self.partial:
+            self.clock.set_time_alert_ns("unsettled", 5)
         self.clock.set_time_alert_ns("exit", 7)
 
     def on_time_event(self, event):
         if event.name == "entry":
             self.preview = self.requirements()
             self.submit_order(self.order_factory.limit(instrument, buy, size, limit, time_in_force=gtd, expire_time=5))
+        elif event.name == "unsettled":
+            try:
+                self.reduce_position_limit(account, self.pid, one, limit, gtd, 9)
+            except RuntimeError as exc:
+                self.blocked = "title" in str(exc)
+            else:
+                raise AssertionError("unsettled sale accepted")
         elif event.name == "exit":
-            self.close_position_limit(account, self.pid, limit, gtd, 9)
+            if self.partial:
+                self.reduce_position_limit(account, self.pid, one, limit, gtd, 9)
+            else:
+                self.close_position_limit(account, self.pid, limit, gtd, 9)
 
     def on_order_filled(self, event):
         self.pid = event.position_id
@@ -4518,7 +4533,13 @@ except ValueError as exc:
 else:
     raise AssertionError("duplicate bond liquidity feed accepted")
 
-for chunk, sampled, skip in ((None, False, False), (1, False, False), (None, True, False), (1, False, True)):
+for chunk, sampled, skip, partial in (
+    (None, False, False, False),
+    (1, False, False, False),
+    (None, True, False, False),
+    (1, False, True, False),
+    (1, False, False, True),
+):
     params = json.loads(config_json)
     if skip:
         del params["settlements"][1]
@@ -4531,9 +4552,19 @@ for chunk, sampled, skip in ((None, False, False), (1, False, False), (None, Tru
     node = BacktestNode([run])
     node.build()
     routed = BondRoundTrip(cfg)
+    routed.partial = partial
     node.add_strategy("bond", routed)
     result, = node.run()
     check_preview(routed)
+    if partial:
+        assert routed.blocked
+        assert routed.fills == [*expected[:2], (8, "1", "1.00 RUB")], routed.fills
+        balance = routed.cache.account(account).balance_total(rub).as_decimal()
+        assert balance * 100 == 321766, balance
+        assert routed.portfolio.closable_bond_positions(instrument, account, routed.strategy_id) == [(routed.pid, 1)]
+        assert not routed.portfolio.is_completely_net_flat()
+        node.dispose()
+        continue
     if skip:
         assert routed.fills == [(4, "2", "1.00 RUB"), (8, "2", "1.00 RUB")], routed.fills
     else:

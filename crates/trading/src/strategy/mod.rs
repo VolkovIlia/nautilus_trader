@@ -76,7 +76,7 @@ use nautilus_model::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId,
         StrategyId, TraderId,
     },
-    instruments::Instrument,
+    instruments::{Instrument, InstrumentAny},
     orders::{
         LIMIT_ORDER_TYPES, Order, OrderAny, OrderCore, OrderError, OrderList, STOP_ORDER_TYPES,
     },
@@ -576,6 +576,38 @@ pub trait Strategy: DataActor {
         self.binding_close_position_limit(
             account_id,
             position_id,
+            price,
+            time_in_force,
+            expire_time,
+        )
+    }
+
+    /// Submits an exact reduce-only limit quantity on the owned position's original route.
+    ///
+    /// The quantity cannot exceed the remaining position or available bond title.
+    /// Check order events for acceptance and fills before submitting another reduction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the quantity is invalid or if the ownership, route, price,
+    /// expiry or submission checks for [`Strategy::close_position_limit`] fail.
+    fn reduce_position_limit(
+        &mut self,
+        account_id: AccountId,
+        position_id: PositionId,
+        quantity: Quantity,
+        price: Price,
+        time_in_force: TimeInForce,
+        expire_time: Option<UnixNanos>,
+    ) -> anyhow::Result<ClientOrderId>
+    where
+        Self: StrategyNative,
+    {
+        submit_limit_reduction(
+            self,
+            account_id,
+            position_id,
+            Some(quantity),
             price,
             time_in_force,
             expire_time,
@@ -2400,36 +2432,63 @@ where
         time_in_force: TimeInForce,
         expire_time: Option<UnixNanos>,
     ) -> anyhow::Result<ClientOrderId> {
-        let core = StrategyNative::strategy_core_mut(self);
-        let strategy_id = registered_strategy_id(core)?;
-        let trader_id = registered_trader_id(core)?;
-        let now = core.clock_mut().timestamp_ns();
-        anyhow::ensure!(
-            (time_in_force == TimeInForce::Gtd) == expire_time.is_some()
-                && expire_time.is_none_or(|at| at > now),
-            "only GTD requires a future expiry"
-        );
-        let (instrument_id, side, quantity, client_id) =
-            limit_close_target(core, trader_id, strategy_id, account_id, position_id, price)?;
-        let order = core
-            .order_factory()
-            .try_limit()
-            .instrument_id(instrument_id)
-            .order_side(side)
-            .quantity(quantity)
-            .price(price)
-            .time_in_force(time_in_force)
-            .maybe_expire_time(expire_time)
-            .reduce_only(true)
-            .call()?;
-        anyhow::ensure!(
-            core.cache_ref().can_release_order(client_id, &order),
-            "execution client is not ready to release the close order"
-        );
-        let id = order.client_order_id();
-        self.submit_order(order, Some(position_id), client_id, None)?;
-        Ok(id)
+        submit_limit_reduction(
+            self,
+            account_id,
+            position_id,
+            None,
+            price,
+            time_in_force,
+            expire_time,
+        )
     }
+}
+
+fn submit_limit_reduction<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+    account_id: AccountId,
+    position_id: PositionId,
+    requested: Option<Quantity>,
+    price: Price,
+    time_in_force: TimeInForce,
+    expire_time: Option<UnixNanos>,
+) -> anyhow::Result<ClientOrderId> {
+    let core = StrategyNative::strategy_core_mut(strategy);
+    let strategy_id = registered_strategy_id(core)?;
+    let trader_id = registered_trader_id(core)?;
+    let now = core.clock_mut().timestamp_ns();
+    anyhow::ensure!(
+        (time_in_force == TimeInForce::Gtd) == expire_time.is_some()
+            && expire_time.is_none_or(|at| at > now),
+        "only GTD requires a future expiry"
+    );
+    let (instrument_id, side, quantity, client_id) = limit_close_target(
+        core,
+        trader_id,
+        strategy_id,
+        account_id,
+        position_id,
+        requested,
+        price,
+    )?;
+    let order = core
+        .order_factory()
+        .try_limit()
+        .instrument_id(instrument_id)
+        .order_side(side)
+        .quantity(quantity)
+        .price(price)
+        .time_in_force(time_in_force)
+        .maybe_expire_time(expire_time)
+        .reduce_only(true)
+        .call()?;
+    anyhow::ensure!(
+        core.cache_ref().can_release_order(client_id, &order),
+        "execution client is not ready to release the close order"
+    );
+    let id = order.client_order_id();
+    strategy.submit_order(order, Some(position_id), client_id, None)?;
+    Ok(id)
 }
 
 fn limit_close_target(
@@ -2438,6 +2497,7 @@ fn limit_close_target(
     strategy_id: StrategyId,
     account_id: AccountId,
     position_id: PositionId,
+    requested: Option<Quantity>,
     price: Price,
 ) -> anyhow::Result<(InstrumentId, OrderSide, Quantity, Option<ClientId>)> {
     let cache = core.cache_ref();
@@ -2478,22 +2538,39 @@ fn limit_close_target(
         .instrument(&instrument_id)
         .ok_or_else(|| anyhow::anyhow!("missing close instrument"))?;
 
-    if instrument.instrument_class() == InstrumentClass::Bond {
+    let amount = if let Some(size) = requested {
+        anyhow::ensure!(
+            !size.is_undefined()
+                && size.is_positive()
+                && size.precision <= instrument.size_precision(),
+            "invalid reduction quantity"
+        );
+        let amount = size.as_decimal();
+        anyhow::ensure!(amount <= units, "reduction exceeds remaining position");
+        amount
+    } else {
+        units
+    };
+    let quantity = Quantity::from_decimal_dp(amount, instrument.size_precision())?;
+    anyhow::ensure!(
+        quantity.is_positive()
+            && quantity.as_decimal() == amount
+            && quantity.checked_floor_to_increment(instrument.size_increment()) == Some(quantity),
+        "position quantity is off the size grid"
+    );
+
+    if let InstrumentAny::Bond(bond) = instrument {
+        bond.validate_observation_size(quantity)?;
         anyhow::ensure!(
             side == OrderSide::Sell
                 && portfolio
                     .closable_bond_positions(&instrument_id, &account_id, &strategy_id)
-                    .is_some_and(|rows| rows.contains(&(position_id, units))),
+                    .is_some_and(|rows| rows
+                        .iter()
+                        .any(|(id, free)| *id == position_id && amount <= *free && *free <= units)),
             "bond position requires fully settled available title"
         );
     }
-    let quantity = Quantity::from_decimal_dp(units, instrument.size_precision())?;
-    anyhow::ensure!(
-        quantity.is_positive()
-            && quantity.as_decimal() == units
-            && quantity.checked_floor_to_increment(instrument.size_increment()) == Some(quantity),
-        "position quantity is off the size grid"
-    );
     let tick = instrument.price_increment();
     anyhow::ensure!(
         !price.is_undefined()
@@ -5740,6 +5817,7 @@ mod tests {
     fn test_close_position_limit_preserves_owner_and_refuses_duplicate(
         #[case] opening: OrderSide,
         #[case] closing: OrderSide,
+        #[values(false, true)] partial: bool,
     ) {
         let mut strategy = create_test_strategy();
         register_strategy(&mut strategy);
@@ -5831,9 +5909,36 @@ mod tests {
             .borrow_mut()
             .set_execution_stream_check(client, None);
         assert!(messages.get_messages().is_empty());
-        let key = strategy
-            .close_position_limit(account, target, price, day, None)
-            .unwrap();
+        let one = Quantity::from(1);
+
+        for size in [
+            Quantity::from(0),
+            Quantity::from(3),
+            Quantity::from("0.0000001"),
+        ] {
+            assert!(
+                strategy
+                    .reduce_position_limit(account, target, size, price, day, None)
+                    .is_err()
+            );
+        }
+        assert!(
+            strategy
+                .reduce_position_limit(other, target, one, price, day, None)
+                .is_err()
+        );
+        assert!(messages.get_messages().is_empty());
+        let key = if partial {
+            strategy.reduce_position_limit(account, target, one, price, day, None)
+        } else {
+            strategy.close_position_limit(account, target, price, day, None)
+        }
+        .unwrap();
+        assert!(
+            strategy
+                .reduce_position_limit(account, target, one, price, day, None)
+                .is_err()
+        );
         assert!(
             strategy
                 .close_position_limit(account, target, price, day, None)
@@ -5850,7 +5955,10 @@ mod tests {
         let order = cache.order(&key).unwrap();
         assert_eq!(order.order_side(), closing);
         assert_eq!(order.price(), Some(price));
-        assert_eq!(order.quantity(), position.quantity);
+        assert_eq!(
+            order.quantity(),
+            if partial { one } else { position.quantity }
+        );
         assert!(order.is_reduce_only());
     }
 

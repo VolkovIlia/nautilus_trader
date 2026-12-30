@@ -57,6 +57,7 @@ from nautilus_mcp.paper_actor import Observation
 from nautilus_mcp.paper_actor import PaperActor
 from nautilus_mcp.paper_actor import amendment_terms
 from nautilus_mcp.paper_bonds import BondClose
+from nautilus_mcp.paper_bonds import BondUnits
 from nautilus_mcp.paper_bonds import Expiry
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_trader.common import Environment
@@ -728,19 +729,22 @@ def _register_close(
     command: Callable[[str, str, Command, str], Receipt],
 ) -> None:
     @server.tool(name="positions.close", annotations=WRITE)
-    def close(
+    def close(  # noqa: PLR0913 - Preserve the flat MCP tool schema.
         deployment_id: Deployment,
         idempotency_key: Key,
         position_version: Deployment,
         limit_price: LimitPrice | None = None,
         expire_time_ns: Expiry | None = None,
+        *,
+        units: BondUnits | None = None,
     ) -> Receipt:
         """
         Request a reduce-only paper exit for the version in reports.strategy.
 
         For position.version, use an optional DAY limit or omit it for market. For
         bond_exit.version, supply both a clean percentage limit and a future GTD expiry
-        as decimal Unix nanoseconds. Check subsequent execution reports.
+        as decimal Unix nanoseconds. Optional bond units must form whole lots. Omit
+        units for a full exit. Check subsequent execution reports.
 
         """
         if expire_time_ns is not None:
@@ -751,9 +755,18 @@ def _register_close(
                 position_version=position_version,
                 limit_price=limit_price,
                 expire_time_ns=expire_time_ns,
+                units=units,
             )
 
-            return command(deployment_id, idempotency_key, "close_bond_gtd", bond.model_dump_json())
+            return command(
+                deployment_id,
+                idempotency_key,
+                "close_bond_gtd",
+                bond.model_dump_json(exclude_none=True),
+            )
+
+        if units is not None:
+            raise ValueError("Explicit units require a bond GTD exit")
 
         if limit_price is not None:
             request = LimitClose(position_version=position_version, limit_price=limit_price)
