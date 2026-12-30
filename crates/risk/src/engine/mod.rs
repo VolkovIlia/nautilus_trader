@@ -1910,7 +1910,7 @@ impl RiskEngine {
             PERSISTENCE_UNAVAILABLE
         );
         anyhow::ensure!(
-            self.trading_state == TradingState::Active
+            self.trading_state != TradingState::Halted
                 && command.ts_init <= self.clock.borrow().timestamp_ns()
                 && command.client_id.is_none_or(|id| id == client_id)
                 && self.is_bond_instrument(command.instrument_id),
@@ -1942,12 +1942,45 @@ impl RiskEngine {
                 && Self::matches_submission(command, &order),
             "reported bond submission differs from cached order"
         );
+        let mut routed = command.clone();
+        routed.client_id = Some(client_id);
+
+        if self.trading_state == TradingState::Reducing {
+            let cache = self.cache.try_borrow()?;
+            let target = command
+                .position_id
+                .context("missing reported bond reduction target")?;
+            let position = cache
+                .position(&target)
+                .context("missing reported bond position")?;
+            let route = self.reported_bond_route(command.instrument_id, Some(client_id))?;
+            anyhow::ensure!(
+                route.account == account_id
+                    && cache.reported_bond_account(&client_id) == Some(&account_id)
+                    && cache.account_id_for_client(&client_id) == Some(&account_id)
+                    && cache.client_id(&position.opening_order_id) == Some(&client_id)
+                    && order.is_sell()
+                    && Self::is_reducing_submission(&cache, &routed, &order),
+                "reported bond reduction requires an owned reduce-only sale"
+            );
+            let available = self.portfolio.closable_bond_positions(
+                &command.instrument_id,
+                &account_id,
+                &command.strategy_id,
+            );
+            anyhow::ensure!(
+                available.is_some_and(|rows| rows.iter().any(|(id, units)| {
+                    *id == target && *units >= order.quantity().as_decimal()
+                })) && cache.orders_for_position(&target).iter().all(|other| {
+                    other.is_closed() || other.client_order_id() == command.client_order_id
+                }),
+                "reported bond reduction requires verified available title"
+            );
+        }
         anyhow::ensure!(
             self.throttler_submit.try_reserve(1),
             "exceeded bond order submission rate"
         );
-        let mut routed = command.clone();
-        routed.client_id = Some(client_id);
         Self::send_to_execution(TradingCommand::SubmitOrder(routed));
         Ok(())
     }

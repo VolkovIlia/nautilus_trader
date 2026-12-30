@@ -2111,7 +2111,7 @@ impl Batch {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_common::clock::VirtualClock;
+    use nautilus_common::{actor::DataActor, clock::VirtualClock};
     use nautilus_model::{
         enums::{OrderType, TimeInForce},
         identifiers::OrderListId,
@@ -2119,6 +2119,7 @@ mod tests {
         orders::{OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Money, Price, Quantity},
     };
+    use nautilus_trading::{StrategyCore, nautilus_strategy};
 
     use super::*;
     use crate::{
@@ -2210,9 +2211,12 @@ mod tests {
             Some(account),
         );
         cache.update_order(&fill).unwrap();
-        cache
-            .add_position(&Position::new(instrument, fill.into()), OmsType::Netting)
-            .unwrap();
+        let position = if matches!(instrument, InstrumentAny::Bond(_)) {
+            Position::from_reported_bond_fill(instrument, fill.into()).unwrap()
+        } else {
+            Position::new(instrument, fill.into())
+        };
+        cache.add_position(&position, OmsType::Netting).unwrap();
         target
     }
 
@@ -6839,6 +6843,324 @@ mod tests {
         );
         assert!(reopened.admit_submit(prepared).is_err());
         assert_eq!(reopened.requests(), vec![request]);
+    }
+
+    fn reported_bond_statement(
+        account: AccountId,
+        id: InstrumentId,
+        cash: Money,
+        trade: &str,
+    ) -> AccountState {
+        use nautilus_core::Params;
+        use nautilus_model::{financial::ReportedBondValuation, identifiers::TradeId};
+
+        let value = ReportedBondValuation {
+            account,
+            instrument: id,
+            currency: cash.currency,
+            quantity: Decimal::from(2),
+            last_trade: TradeId::from(trade),
+            last_fill_at: 14.into(),
+            observed_at: 20.into(),
+            valid_until: 30.into(),
+            remaining_dirty_basis: 2_000_000_000_000,
+            realized_net: -10_000_000,
+            dirty_mark: None,
+            accrued_mark: None,
+        };
+        let mut event = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![AccountBalance::new(cash, Money::zero(cash.currency), cash)],
+            vec![],
+            true,
+            UUID4::new(),
+            20.into(),
+            21.into(),
+            Some(cash.currency),
+        );
+        event.info = Some(Params::new(
+            [(ReportedBondValuation::KEY.to_owned(), value.to_value())].into(),
+        ));
+        event
+    }
+
+    #[rstest::rstest]
+    fn reported_bond_exit_requires_settled_fee_and_original_fill_after_recovery() {
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+        let cash = Money::from("5000 RUB");
+        let (_dir, adapter, cache, list, _) = fixture(true, OrderSide::Sell, cash);
+        let account = adapter.account;
+        let id = list.instrument_id;
+        let bond = cache.borrow().instrument(&id).unwrap().clone();
+        let target = ioc_position(
+            &mut cache.borrow_mut(),
+            &bond,
+            adapter.id,
+            account,
+            OrderSide::Sell,
+        );
+        let mut clock = VirtualClock::new();
+        clock.advance_time(25.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk = RiskEngine::new(
+            RiskEngineConfig::default(),
+            portfolio.clone_shallow(),
+            clock,
+            cache.clone(),
+        );
+        risk.register_reported_bond_client(Rc::new(adapter))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .update_account_state(&reported_bond_statement(account, id, cash, "T1"))
+            .unwrap();
+
+        let available = || portfolio.closable_bond_positions(&id, &account, &list.strategy_id);
+        let opening = cache.borrow().position(&target).unwrap().opening_order_id;
+        let mut events = cache
+            .borrow()
+            .order(&opening)
+            .unwrap()
+            .events_ref()
+            .to_vec();
+        let Some(OrderEventAny::Filled(fill)) = events.last_mut() else {
+            panic!("missing opening fill");
+        };
+        let fee = fill.commission.take().unwrap();
+        let trade = fill.trade_id;
+        let mut position = Position::from_reported_bond_fill(&bond, fill.clone()).unwrap();
+        let restore = |events: &[OrderEventAny]| {
+            let order = OrderAny::from_events(events.to_vec()).unwrap();
+            cache.borrow_mut().replace_order(&order).unwrap();
+        };
+        restore(&events);
+        cache
+            .borrow_mut()
+            .replace_position(&position, OmsType::Netting, false, false)
+            .unwrap();
+        assert_eq!(available(), None);
+        position
+            .finalize_execution_commission(opening, trade, fee)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .replace_position(&position, OmsType::Netting, false, false)
+            .unwrap();
+
+        for _ in 0..2 {
+            restore(&events);
+            assert_eq!(available(), Some(vec![(target, Decimal::from(2))]));
+        }
+        let Some(OrderEventAny::Filled(fill)) = events.last_mut() else {
+            panic!("missing opening fill");
+        };
+        fill.commission = Some(Money::from("0.02 RUB"));
+        restore(&events);
+        assert_eq!(available(), None);
+        let Some(OrderEventAny::Filled(fill)) = events.last_mut() else {
+            panic!("missing opening fill");
+        };
+        fill.commission = None;
+        fill.event_id = UUID4::new();
+        restore(&events);
+        assert_eq!(available(), None);
+    }
+
+    #[derive(Debug)]
+    struct BondExitStrategy {
+        core: StrategyCore,
+    }
+
+    impl DataActor for BondExitStrategy {}
+
+    nautilus_strategy!(BondExitStrategy);
+
+    #[rstest::rstest]
+    fn reported_bond_strategy_exit_routes_once_through_reducing_risk() {
+        use nautilus_common::{
+            messages::execution::TradingCommand,
+            msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+        };
+        use nautilus_model::enums::TradingState;
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+        use nautilus_trading::{Strategy, StrategyConfig};
+
+        let cash = Money::from("5000 RUB");
+        let (_dir, adapter, cache, list, _) = fixture(true, OrderSide::Sell, cash);
+        let account = adapter.account;
+        let client = adapter.id;
+        let id = list.instrument_id;
+        let bond = cache.borrow().instrument(&id).unwrap().clone();
+        let target = ioc_position(
+            &mut cache.borrow_mut(),
+            &bond,
+            client,
+            account,
+            OrderSide::Sell,
+        );
+        let mut clock = VirtualClock::new();
+        clock.advance_time(25.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk = RiskEngine::new(
+            RiskEngineConfig::default(),
+            portfolio.clone_shallow(),
+            clock.clone(),
+            cache.clone(),
+        );
+        risk.register_reported_bond_client(Rc::new(adapter))
+            .unwrap();
+        risk.set_trading_state(TradingState::Reducing);
+        let mut strategy = BondExitStrategy {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(list.strategy_id),
+                ..Default::default()
+            }),
+        };
+        strategy
+            .core
+            .register(
+                list.trader_id,
+                clock,
+                cache.clone(),
+                Rc::new(RefCell::new(portfolio)),
+            )
+            .unwrap();
+        let (handler, requests) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            handler,
+        );
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let close = |strategy: &mut BondExitStrategy| {
+            strategy.close_position_limit(
+                account,
+                target,
+                Price::from("100.00"),
+                TimeInForce::Ioc,
+                None,
+            )
+        };
+        assert!(close(&mut strategy).is_err());
+        assert!(requests.get_messages().is_empty());
+        cache
+            .borrow_mut()
+            .update_account_state(&reported_bond_statement(account, id, cash, "T1"))
+            .unwrap();
+        let order_id = close(&mut strategy).unwrap();
+        assert!(close(&mut strategy).is_err());
+        let messages = requests.get_messages();
+        assert_eq!(messages.len(), 1);
+        risk.execute(messages[0].clone());
+        let routed = execution.get_messages();
+        let [TradingCommand::SubmitOrder(cmd)] = routed.as_slice() else {
+            panic!("expected exactly one reported bond exit");
+        };
+        assert_eq!(cmd.client_order_id, order_id);
+        assert_eq!(cmd.position_id, Some(target));
+        assert_eq!(cmd.client_id, Some(client));
+        assert!(cmd.order_init.reduce_only);
+        assert_eq!(cmd.order_init.order_side, OrderSide::Sell);
+        assert_eq!(cmd.order_init.quantity, Quantity::from(2));
+        assert_eq!(cmd.order_init.time_in_force, TimeInForce::Ioc);
+    }
+
+    #[rstest::rstest]
+    #[case::before_receipt(1, 20, "T1", false)]
+    #[case::at_receipt(1, 21, "T1", true)]
+    #[case::full(2, 30, "T1", true)]
+    #[case::partial(1, 30, "T1", true)]
+    #[case::expired(1, 31, "T1", false)]
+    #[case::wrong_trade(1, 30, "T2", false)]
+    fn reported_bond_reduction_requires_current_owned_title(
+        #[case] quantity: u64,
+        #[case] now: u64,
+        #[case] trade: &str,
+        #[case] allowed: bool,
+    ) {
+        use nautilus_common::{
+            messages::execution::TradingCommand,
+            msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+        };
+        use nautilus_model::enums::TradingState;
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+        let cash = Money::from("5000 RUB");
+        let (_dir, adapter, cache, list, _) = fixture(true, OrderSide::Sell, cash);
+        let account = adapter.account;
+        let client = adapter.id;
+        let id = list.instrument_id;
+        let bond = cache.borrow().instrument(&id).unwrap().clone();
+        let mut command = Arc::unwrap_or_clone(ioc_exit(
+            &mut cache.borrow_mut(),
+            &bond,
+            client,
+            account,
+            OrderSide::Sell,
+            quantity,
+        ));
+        command.ts_init = now.into();
+        let economics = adapter.reported_bond_order_economics(&command).unwrap();
+        let mut clock = VirtualClock::new();
+        clock.advance_time(now.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk =
+            RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache.clone());
+        risk.register_reported_bond_client(Rc::new(adapter))
+            .unwrap();
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        risk.set_trading_state(TradingState::Reducing);
+        let submit = |risk: &mut RiskEngine, cmd: &SubmitOrder| {
+            risk.submit_reported_bond(cmd, client, account, economics)
+        };
+        assert!(submit(&mut risk, &command).is_err());
+        let event = reported_bond_statement(account, id, cash, trade);
+        cache.borrow_mut().update_account_state(&event).unwrap();
+        let available =
+            risk.portfolio_mut()
+                .closable_bond_positions(&id, &account, &command.strategy_id);
+        assert_eq!(
+            available,
+            allowed.then(|| vec![(command.position_id.unwrap(), Decimal::from(2))])
+        );
+        let mut untargeted = command.clone();
+        untargeted.position_id = None;
+        assert!(submit(&mut risk, &untargeted).is_err());
+
+        for pending in [command.client_order_id, list.order_list.client_order_ids[0]] {
+            cache.borrow_mut().mark_orders_dispatched([pending]);
+            assert!(submit(&mut risk, &command).is_err());
+            cache.borrow_mut().clear_order_dispatch(&pending);
+        }
+        cache
+            .borrow_mut()
+            .set_strategy_oms_type(command.strategy_id, OmsType::Hedging);
+        assert!(submit(&mut risk, &command).is_err());
+        cache
+            .borrow_mut()
+            .set_strategy_oms_type(command.strategy_id, OmsType::Netting);
+        risk.set_trading_state(TradingState::Halted);
+        assert!(submit(&mut risk, &command).is_err());
+        assert!(execution.get_messages().is_empty());
+        risk.set_trading_state(TradingState::Reducing);
+        let result = submit(&mut risk, &command);
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+        assert_eq!(execution.get_messages().len(), usize::from(allowed));
     }
 
     #[rstest::rstest]

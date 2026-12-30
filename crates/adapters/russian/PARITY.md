@@ -2799,8 +2799,8 @@ On dedicated bond replays and simulated LiveNode cash accounts, use a GTD
 reduce-only sale in REDUCING. The risk engine requires a matching opening
 fill on the original route and enough settled, unreserved title in the same
 cycle. An existing reduce-only sale can be repriced or reduced in size.
-Broker-reported bond submissions still require ACTIVE. A halted
-engine denies new submissions. Cancels remain available in either state.
+A halted engine denies new submissions. Cancels remain available in
+either state.
 
 The strategy can declare marks for its registered instruments before
 knowing which trades will fill. Valid scheduled security marks for flat
@@ -3264,6 +3264,18 @@ For broker-reported bonds, RiskEngine checks reservations against the cached
 order side and the requested quantity. A purchase must cover at least the
 clean amount plus accrued interest. A sale must reserve the exact number of
 securities. Replacements use the revised quantity for this check.
+
+In REDUCING, a single broker-reported bond sale must be reduce-only and
+target the original NETTING position explicitly. Use
+`Portfolio.closable_bond_positions` from Rust or Python to check the
+available quantity. The broker cash account must have one open position
+for this issue. Its latest reconciled statement must match the quantity
+and last trade and still be valid. The closed opening order must identify
+the original client and fill. A working order or a dispatch awaiting its
+first acknowledgement on this issue can prevent another sale.
+`Strategy.close_position_limit` uses these checks for a full exit.
+The execution client still verifies the broker inventory and charges
+before dispatch. Lists and modifications on this route require ACTIVE.
 
 For RUB bonds the sandbox client checks each DAY, IOC or FOK limit,
 including each list member and each DAY replacement, against

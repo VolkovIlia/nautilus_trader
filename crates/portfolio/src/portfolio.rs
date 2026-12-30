@@ -33,7 +33,9 @@ use nautilus_analysis::{
     snapshot::PortfolioStatistics,
 };
 use nautilus_common::{
-    cache::{AccountLookupError, AccountRef, BondPositionSyncPhase, Cache, OrderRef},
+    cache::{
+        AccountLookupError, AccountRef, BondPositionSyncPhase, Cache, OrderRef, netting_position_id,
+    },
     clock::Clock,
     enums::LogColor,
     messages::execution::bond::BondCommandLane,
@@ -45,7 +47,7 @@ use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Bar, InstrumentClose, MarkPriceUpdate, QuoteTick},
     enums::{
-        InstrumentClass, InstrumentCloseType, OptionPremiumStyle, OrderSide, OrderType,
+        InstrumentClass, InstrumentCloseType, OmsType, OptionPremiumStyle, OrderSide, OrderType,
         PositionAdjustmentType, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
@@ -3663,7 +3665,9 @@ impl Portfolio {
 
     /// Return settled native bond cycles and available units for a strategy,
     /// ordered by position ID. Cycles with active orders or unsettled fills
-    /// cannot take another reservation. Returns `None` before synchronization.
+    /// cannot take another reservation. For broker cash accounts the latest
+    /// reconciliation must cover the native opening and the last position fill.
+    /// Returns `None` when the required ownership or settlement evidence is missing.
     #[must_use]
     pub fn closable_bond_positions(
         &self,
@@ -3672,7 +3676,12 @@ impl Portfolio {
         strategy_id: &StrategyId,
     ) -> Option<Vec<(PositionId, Decimal)>> {
         let state = self.inner.borrow();
-        let cycles = &state.dated_positions.get(account_id)?.cycles;
+        let Some(holdings) = state.dated_positions.get(account_id) else {
+            return self
+                .reported_bond_exit(*instrument_id, *account_id, *strategy_id)
+                .map(|row| vec![row]);
+        };
+        let cycles = &holdings.cycles;
         Some(
             cycles
                 .iter()
@@ -3682,6 +3691,77 @@ impl Portfolio {
                 .map(|((_, _, position), quantity)| (*position, *quantity))
                 .collect(),
         )
+    }
+
+    // A broker statement reports one aggregate quantity for the issue. Never
+    // attribute that quantity to one of several independent position cycles.
+    fn reported_bond_exit(
+        &self,
+        instrument: InstrumentId,
+        account: AccountId,
+        strategy: StrategyId,
+    ) -> Option<(PositionId, Decimal)> {
+        let cache = self.cache.borrow();
+        let wallet = cache.account(&account)?;
+        let positions = cache.positions_open(None, Some(&instrument), None, Some(&account), None);
+        let [position] = positions.as_slice() else {
+            return None;
+        };
+        let client = cache.client_id(&position.opening_order_id)?;
+        let first = position.events.first()?;
+        let current = self.reported_bond(&wallet, position)?;
+        let now = self.clock.borrow().timestamp_ns();
+        let InstrumentAny::Bond(bond) = cache.instrument(&instrument)? else {
+            return None;
+        };
+
+        if strategy.is_external()
+            || position.strategy_id != strategy
+            || position.id != netting_position_id(instrument, strategy)
+            || cache.resolve_oms_type(strategy, Some(*client)) != OmsType::Netting
+            || cache.reported_bond_account(client) != Some(&account)
+            || cache.account_id_for_client(client) != Some(&account)
+            || !matches!(&*wallet, AccountAny::Cash(cash) if !cash.allow_borrowing)
+        {
+            return None;
+        }
+
+        if first.order_side != OrderSide::Buy
+            || first.client_order_id != position.opening_order_id
+            || !reported_bond_fills_match(&cache, position)
+        {
+            return None;
+        }
+
+        if current.quantity <= Decimal::ZERO
+            || wallet.events_ref().last()?.ts_init > now
+            || current.currency != bond.currency()
+            || now > current.valid_until
+            || bond.ts_init() > now
+            || bond
+                .activation_ns()
+                .is_none_or(|start| start > current.observed_at)
+            || bond.maturity_at().is_some_and(|end| now >= end)
+        {
+            return None;
+        }
+
+        // A dispatched order can still lack an account and a position ID
+        // until its first acknowledgement. Check the execution client too.
+        if cache.has_orders_open(None, Some(&instrument), None, Some(&account), None)
+            || cache.has_orders_inflight(None, Some(&instrument), None, Some(&account), None)
+            || cache
+                .iter_client_order_ids(None, Some(&instrument), None, None)
+                .any(|id| {
+                    cache.is_order_dispatched(&id)
+                        && cache.client_id(&id).is_none_or(|owner| {
+                            owner == client || cache.account_id_for_client(owner) == Some(&account)
+                        })
+                })
+        {
+            return None;
+        }
+        Some((position.id, current.quantity))
     }
 
     /// Return the signed trade-date quantity, optionally restricted to one account.
@@ -6589,6 +6669,47 @@ fn restore_cached_account(cache: &Rc<RefCell<Cache>>, account: AccountAny) -> Op
     cache.borrow_mut().cache_account_owned(account);
 
     last_event
+}
+
+// Inspect only the current netting cycle. A final commission can arrive
+// after the order event was persisted and be posted to the position alone.
+fn reported_bond_fills_match(cache: &Cache, position: &Position) -> bool {
+    let owner = cache.client_id(&position.opening_order_id);
+    position.events.iter().all(|settled| {
+        let id = settled.client_order_id;
+        let Some(order) = cache.order(&id) else {
+            return false;
+        };
+
+        if settled.commission.is_none()
+            || !order.is_closed()
+            || order.position_id() != Some(position.id)
+            || order.account_id() != Some(position.account_id)
+            || order.strategy_id() != position.strategy_id
+            || order.trader_id() != position.trader_id
+            || order.instrument_id() != position.instrument_id
+            || cache.client_id(&id) != owner
+        {
+            return false;
+        }
+
+        order.events_ref().iter().any(|event| {
+            let OrderEventAny::Filled(fill) = event else {
+                return false;
+            };
+
+            if fill.event_id != settled.event_id {
+                return false;
+            }
+
+            if fill.commission.is_some() {
+                return fill == settled;
+            }
+            let mut original = settled.clone();
+            original.commission = None;
+            &original == fill
+        })
+    })
 }
 
 // A broker can retain title while redemption is pending. Preserve confirmed
