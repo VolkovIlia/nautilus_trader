@@ -3105,6 +3105,11 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         .portfolio_mut()
         .bond_account_snapshot(account_id, &ledger.borrow(), &book, &marks, 1)
         .unwrap();
+    assert_eq!(pending.exposures[0].available_quantity, Decimal::ZERO);
+    assert_eq!(
+        view.available_bond_quantity(&id, &account_id),
+        Some(Decimal::ZERO)
+    );
     assert_eq!(pending.order_reserve_nanos, 0);
     assert_eq!(pending.settlement_reserve_nanos, 983_000_000_000);
     assert_eq!(pending.equity_nanos, 1_999_000_000_000);
@@ -3154,6 +3159,11 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         view.net_position_for_account(&id, Some(&account_id))
             .unwrap(),
         Decimal::ONE
+    );
+    assert_eq!(settled.exposures[0].available_quantity, Decimal::ONE);
+    assert_eq!(
+        view.available_bond_quantity(&id, &account_id),
+        Some(Decimal::ONE)
     );
     assert_eq!(settled.cash_nanos, 1_017_000_000_000);
     assert_eq!(settled.settlement_reserve_nanos, 0);
@@ -3212,6 +3222,18 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         cache.borrow().order(&sell).unwrap().status(),
         OrderStatus::Accepted
     );
+    marks[0].quote.trade_at = sale_at;
+    marks[0].quote.settlement_at = sale_at;
+    let reserved_sale = view
+        .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
+        .unwrap();
+    assert_eq!(reserved_sale.exposures[0].settled_quantity, Decimal::ONE);
+    assert_eq!(reserved_sale.exposures[0].available_quantity, Decimal::ZERO);
+    assert_eq!(
+        view.available_bond_quantity(&id, &account_id),
+        Some(Decimal::ZERO)
+    );
+    assert_eq!(reserved_sale.exposures[0].unsettled_delta, Decimal::ZERO);
     clock.sequence += 1;
     clock.expected_revision += 1;
     assert_eq!(cache.borrow().position_id(&sell), Some(&expected_position));
@@ -3246,6 +3268,23 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     assert!(
         view.is_completely_net_flat_for_account(Some(&account_id))
             .unwrap()
+    );
+    let delivered_later = view
+        .bond_account_snapshot(account_id, &projection, &book, &marks, 1)
+        .unwrap();
+    assert_eq!(delivered_later.exposures[0].settled_quantity, Decimal::ONE);
+    assert_eq!(
+        delivered_later.exposures[0].available_quantity,
+        Decimal::ZERO
+    );
+    assert_eq!(delivered_later.exposures[0].unsettled_delta, -Decimal::ONE);
+    assert_eq!(
+        view.available_bond_quantity(&id, &account_id),
+        Some(Decimal::ZERO)
+    );
+    assert_eq!(
+        view.available_bond_quantity(&id, &AccountId::from("OTHER-001")),
+        None
     );
     assert_eq!(projection.balance(currency), Some(settled.cash_nanos));
     context

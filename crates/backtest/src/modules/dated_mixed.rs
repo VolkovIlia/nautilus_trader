@@ -6147,7 +6147,7 @@ impl DatedMixedModule {
                 .projection
                 .pending_bond_fills()
                 .any(|fill| fill.position_id == id)
-                || ledger.projection.untendered_bond_title(&id)?.is_zero()
+                || ledger.projection.available_bond_title(&id)?.is_zero()
             {
                 continue;
             }
@@ -10543,6 +10543,14 @@ mod tests {
         combined
             .sync_mixed_positions(module.account, &redeemed.projection)
             .unwrap();
+        assert_eq!(
+            combined.available_bond_quantity(&instrument, &module.account),
+            Some(Decimal::ZERO)
+        );
+        assert_eq!(
+            combined.available_bond_quantity(&instrument, &second),
+            Some(Decimal::from(2))
+        );
         assert_eq!(combined.net_position(&instrument), Decimal::from(2));
         assert_eq!(
             combined
@@ -10976,6 +10984,28 @@ mod tests {
         assert_eq!(
             reserved.projection.reserved_buyback_title("bond"),
             Decimal::ONE
+        );
+        assert_eq!(
+            accepted.projection.available_bond_title("bond").unwrap(),
+            Decimal::ONE
+        );
+        assert_eq!(
+            reserved.projection.available_bond_title("bond").unwrap(),
+            Decimal::ZERO
+        );
+        // The issuer and the unsettled sale have claimed all title. No depth is needed.
+        let depth = BondReplayDepth::new(instrument);
+        assert!(
+            preview_cash_futures_liquidation(
+                depth.book(),
+                &reserved.projection,
+                &module.book,
+                "bond",
+                6_u64.into(),
+                1
+            )
+            .unwrap()
+            .is_none()
         );
         let sold = module.stage(&reserved, 8_u64.into()).unwrap();
         assert_eq!(

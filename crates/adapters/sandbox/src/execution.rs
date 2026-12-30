@@ -990,10 +990,15 @@ impl SandboxExecutionClient {
     fn apply_instrument(inner: &RefCell<SandboxInner>, instrument: InstrumentAny) {
         let instrument_id = instrument.id();
         let mut inner = inner.borrow_mut();
-        if let Some(engine) = inner.matching_engines.get_mut(&instrument_id)
-            && let Err(e) = engine.update_instrument(instrument)
-        {
-            log::error!("Failed to update instrument {instrument_id} in sandbox engine: {e}");
+        if let Some(engine) = inner.matching_engines.get_mut(&instrument_id) {
+            let result = match instrument {
+                InstrumentAny::Bond(bond) => engine.refresh_sandbox_bond(bond),
+                other => engine.update_instrument(other),
+            };
+
+            if let Err(e) = result {
+                log::error!("Failed to update instrument {instrument_id} in sandbox engine: {e}");
+            }
         }
 
         inner.drain_oto_commands();

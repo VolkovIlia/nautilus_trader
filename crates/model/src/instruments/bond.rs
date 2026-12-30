@@ -368,6 +368,21 @@ impl Bond {
         Ok(())
     }
 
+    /// Whether this publication retains the same contract with nondecreasing
+    /// observation times. Callers must still validate the dated terms separately.
+    #[must_use]
+    pub fn is_republication_of(&self, prior: &Self) -> bool {
+        self.effective_at >= prior.effective_at
+            && self.available_at >= prior.available_at
+            && self.price_increment.precision == prior.price_increment.precision
+            && *self
+                == Self {
+                    effective_at: self.effective_at,
+                    available_at: self.available_at,
+                    ..prior.clone()
+                }
+    }
+
     /// Revalidate a restored definition against its original point-in-time terms.
     /// Serialized data is not itself proof of publication or economic authority.
     ///

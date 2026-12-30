@@ -679,6 +679,19 @@ impl PyPortfolio {
             .net_exposure(&instrument_id, price, account_id.as_ref(), target_currency)
     }
 
+    /// Settled bond units free of issuer commitments and sale reservations.
+    /// Returns None until a dated ledger has published the account's quantities.
+    #[pyo3(name = "available_bond_quantity")]
+    fn py_available_bond_quantity(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+    ) -> Option<Decimal> {
+        self.0
+            .borrow()
+            .available_bond_quantity(&instrument_id, &account_id)
+    }
+
     #[pyo3(name = "net_position", signature = (instrument_id, account_id=None))]
     fn py_net_position(
         &self,
@@ -1454,6 +1467,7 @@ mod tests {
             bond_values: values,
             instrument: InstrumentId::from("OFZ.MOEX"),
             settled_quantity: Decimal::ZERO,
+            available_quantity: Decimal::ZERO,
             unsettled_delta: Decimal::ONE,
             settled_value_nanos: 0,
             unsettled_value_nanos: 504_810_000_000,
@@ -1492,6 +1506,13 @@ mod tests {
             assert!(view.setattr("revision", 7).is_err());
             let rows = view.getattr("exposures").unwrap();
             let row = rows.get_item(0).unwrap();
+            assert_eq!(
+                row.getattr("available_quantity")
+                    .unwrap()
+                    .extract::<Decimal>()
+                    .unwrap(),
+                Decimal::ZERO
+            );
             assert_eq!(
                 row.getattr("unsettled_delta")
                     .unwrap()

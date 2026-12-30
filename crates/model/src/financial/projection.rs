@@ -1121,6 +1121,38 @@ impl FinancialProjection {
         Ok(free)
     }
 
+    fn pending_bond_sales(&self, position_id: &str) -> anyhow::Result<Decimal> {
+        self.pending_bonds
+            .values()
+            .filter(|fill| fill.position_id == position_id && fill.delta < Decimal::ZERO)
+            .try_fold(Decimal::ZERO, |sum, fill| quantity_add(sum, fill.delta))
+    }
+
+    /// Settled units free of issuer commitments, unfilled sales and pending deliveries.
+    /// Pending purchases add no title. Order admission still checks timing and terms.
+    ///
+    /// # Errors
+    /// Returns an error if the position is not a bond, reservations exceed settled units
+    /// or the quantity cannot be represented exactly.
+    pub fn available_bond_title(&self, position_id: &str) -> anyhow::Result<Decimal> {
+        anyhow::ensure!(
+            self.position(position_id)
+                .is_none_or(|position| position.treatment() == PositionTreatment::Bond),
+            "expected bond position"
+        );
+        let remaining = quantity_add(
+            self.untendered_bond_title(position_id)?,
+            self.pending_bond_sales(position_id)?,
+        )?;
+        let free = self
+            .bond_orders
+            .values()
+            .filter(|order| order.position_id == position_id && order.delta < Decimal::ZERO)
+            .try_fold(remaining, |sum, order| quantity_add(sum, order.delta))?;
+        anyhow::ensure!(free >= Decimal::ZERO, "bond sales exceed settled title");
+        Ok(free)
+    }
+
     /// Latest permitted settlement for new transactions on tendered title.
     #[must_use]
     pub fn buyback_settlement_at(&self, position_id: &str) -> Option<UnixNanos> {
@@ -1741,11 +1773,7 @@ impl FinancialProjection {
                 );
                 // Include every unsettled sale and the unexecuted remainder when
                 // testing title. Never let a pending buy finance a sale.
-                let pending_sales = self
-                    .pending_bonds
-                    .values()
-                    .filter(|p| p.position_id == *position_id && p.delta < Decimal::ZERO)
-                    .try_fold(Decimal::ZERO, |sum, p| quantity_add(sum, p.delta))?;
+                let pending_sales = self.pending_bond_sales(position_id)?;
                 let remaining_sale = order_add
                     .as_ref()
                     .map_or(Decimal::ZERO, |(_, order)| order.delta.min(Decimal::ZERO));
@@ -3985,7 +4013,15 @@ mod tests {
         assert!(p.reserved_bond_order("order-1").is_none());
         assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 1_594_680_000_000);
         assert_eq!(p.pending_bond_fills().count(), 2);
+        assert_eq!(
+            p.available_bond_title("bond-position").unwrap(),
+            Decimal::ZERO
+        );
         p.advance_bond_deadline(&book, 5_u64.into()).unwrap();
+        assert_eq!(
+            p.available_bond_title("bond-position").unwrap(),
+            Decimal::from(2)
+        );
         assert_eq!(p.balance(rub()), Some(405_320_000_000));
         assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 0);
         assert_eq!(
@@ -4024,6 +4060,10 @@ mod tests {
             },
         };
         p.apply(&book, sell.clone()).unwrap();
+        assert_eq!(
+            p.available_bond_title("bond-position").unwrap(),
+            Decimal::ZERO
+        );
         let sale = FinancialEvent {
             event_id: "sell-partial".into(),
             sequence: 7,
@@ -4038,6 +4078,10 @@ mod tests {
             ..sell
         };
         p.apply(&book, sale.clone()).unwrap();
+        assert_eq!(
+            p.available_bond_title("bond-position").unwrap(),
+            Decimal::ZERO
+        );
         assert_eq!(
             p.reserved_bond_order("sell-order").unwrap().delta,
             -Decimal::ONE
@@ -4090,6 +4134,10 @@ mod tests {
 
         let mut expired = p.clone();
         expired.advance_bond_deadline(&book, 8_u64.into()).unwrap();
+        assert_eq!(
+            expired.available_bond_title("bond-position").unwrap(),
+            Decimal::ONE
+        );
         assert!(expired.reserved_bond_order("sell-order").is_none());
         expired.advance_bond_deadline(&book, 9_u64.into()).unwrap();
         assert_eq!(
@@ -4110,6 +4158,10 @@ mod tests {
             ..sale
         };
         p.apply(&book, final_sale).unwrap();
+        assert_eq!(
+            p.available_bond_title("bond-position").unwrap(),
+            Decimal::ZERO
+        );
         p.advance_bond_deadline(&book, 9_u64.into()).unwrap();
         assert_eq!(
             p.position("bond-position").unwrap().quantity(),

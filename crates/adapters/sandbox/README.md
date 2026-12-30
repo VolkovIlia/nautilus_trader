@@ -75,7 +75,15 @@ In Python, call `TBankInstrumentProvider.load` for the ISS-backed RUB bonds,
 then pass `provider.sandbox_bond_routes(...)` to
 `SandboxExecutionClientFactory().with_bond_routes(routes)`. Supply the
 result to `LiveNode.builder(...).add_simulated_exec_client`. Use the same
-provider for market data. Match the strategy, trader, execution client,
+provider for market data. For long-running strategies, subscribe to
+definitions with `self.subscribe_instrument(instrument_id, TBANK_CLIENT_ID)`
+alongside quotes. The T-Bank client refreshes selected definitions on
+subscription and waits 60 seconds between refreshes. A shorter freshness
+limit can leave gaps even with a healthy quote stream. Wait for fresh
+definitions before retrying a stale preview. A change to the route's
+pinned terms requires a new route.
+
+Match the strategy, trader, execution client,
 account and opening RUB cash to the node configuration. The route handle's
 `cash_rub_nanos()` returns settled cash, order reserves and pending settlement
 reserves. The configured route commits the ledger and cached order before
@@ -84,7 +92,14 @@ Those handlers can read the committed wallet. LiveNode also updates
 `strategy.portfolio.net_position(instrument_id, account_id)` before each
 callback. Fills change exposure immediately. Settlement transfers title
 without counting the fill twice. Use the wallet snapshot to check settled
-title and available cash before selling or spending proceeds. Rust callers
+title and available cash before selling or spending proceeds.
+Each exposure's `available_quantity` excludes title committed to issuer
+offers, resting sales and unsettled deliveries. A pending purchase adds
+to the net position immediately and to available units at settlement.
+Read the same quantity without price marks using
+`strategy.portfolio.available_bond_quantity(instrument_id, account_id)`.
+It returns `None` for an account without a synchronized dated ledger.
+Order admission still checks the position ID, dates and terms. Rust callers
 assembling the components manually must register the snapshot account and
 call `Portfolio::bind_sandbox_bond_positions` after binding the wallet.
 

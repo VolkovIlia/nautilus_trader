@@ -52,6 +52,8 @@ pub struct BondExposure {
     pub bond_values: crate::mixed::MixedBondValues,
     pub instrument: InstrumentId,
     pub settled_quantity: Decimal,
+    /// Settled units remaining after issuer tenders, open sales and unsettled sales.
+    pub available_quantity: Decimal,
     pub unsettled_delta: Decimal,
     pub settled_value_nanos: i128,
     pub unsettled_value_nanos: i128,
@@ -137,6 +139,7 @@ fn exposure(id: InstrumentId) -> BondExposure {
         bond_values: crate::mixed::MixedBondValues::default(),
         instrument: id,
         settled_quantity: Decimal::ZERO,
+        available_quantity: Decimal::ZERO,
         unsettled_delta: Decimal::ZERO,
         settled_value_nanos: 0,
         unsettled_value_nanos: 0,
@@ -232,6 +235,10 @@ pub fn value_account(
             entry.bond_values.settled_accrued_nanos,
             exact(amounts.accrued, currency)?,
         )?;
+        entry.available_quantity = entry
+            .available_quantity
+            .checked_add(projection.available_bond_title(position_id)?)
+            .context("available bond quantity overflow")?;
         entry.settled_quantity = entry
             .settled_quantity
             .checked_add(qty)

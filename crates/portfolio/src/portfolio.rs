@@ -50,9 +50,9 @@ use nautilus_model::{
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     financial::{
         BondConsideration, CashAuthority, CashReason, FinancialAction, FinancialEvent,
-        FinancialProjection, FuturesOrderReservations, PostedOptionCash, PostedVariationMargin,
-        PublishedBondQuote, QuantityUnit, ReportedBondIncome, ReportedBondValuation,
-        ReportedDividendIncome, TermsBook,
+        FinancialProjection, FuturesOrderReservations, PositionTreatment, PostedOptionCash,
+        PostedVariationMargin, PublishedBondQuote, QuantityUnit, ReportedBondIncome,
+        ReportedBondValuation, ReportedDividendIncome, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -89,6 +89,7 @@ struct PortfolioState {
     net_positions: IndexMap<InstrumentId, Decimal>,
     mixed_net_positions: IndexMap<AccountId, IndexMap<InstrumentId, Decimal>>,
     mixed_position_revisions: AHashMap<AccountId, (String, u64)>,
+    available_bonds: AHashMap<AccountId, IndexMap<InstrumentId, Decimal>>,
     pending_calcs: AHashSet<InstrumentId>,
     bar_close_prices: AHashMap<InstrumentId, Price>,
     last_prices: AHashMap<(InstrumentId, PositionSide), Price>,
@@ -360,6 +361,7 @@ impl PortfolioState {
             net_positions: IndexMap::new(),
             mixed_net_positions: IndexMap::new(),
             mixed_position_revisions: AHashMap::new(),
+            available_bonds: AHashMap::new(),
             pending_calcs: AHashSet::new(),
             bar_close_prices: AHashMap::new(),
             last_prices: AHashMap::new(),
@@ -398,6 +400,7 @@ impl PortfolioState {
         self.net_positions.clear();
         self.mixed_net_positions.clear();
         self.mixed_position_revisions.clear();
+        self.available_bonds.clear();
         self.unvalued_bond_accounts.clear();
         self.calculated_transfers.clear();
         self.mixed_net_transfers.clear();
@@ -3439,6 +3442,18 @@ impl Portfolio {
             "invalid mixed position scope or clock"
         );
         let mut next = IndexMap::new();
+        let mut available = IndexMap::new();
+
+        for (id, position) in projection.positions() {
+            if position.treatment() == PositionTreatment::Bond {
+                let units = available
+                    .entry(position.instrument())
+                    .or_insert(Decimal::ZERO);
+                *units = units
+                    .checked_add(projection.available_bond_title(id)?)
+                    .ok_or_else(|| anyhow::anyhow!("available bond quantity overflow"))?;
+            }
+        }
         let settled = projection
             .positions()
             .map(|(_, p)| (p.instrument(), p.quantity()));
@@ -3510,6 +3525,7 @@ impl Portfolio {
             (projection.scope().dataset.clone(), projection.revision()),
         );
         state.mixed_net_positions.insert(account, next);
+        state.available_bonds.insert(account, available);
 
         for (instrument, quantity) in totals {
             if quantity.is_zero() {
@@ -3519,6 +3535,28 @@ impl Portfolio {
             }
         }
         Ok(())
+    }
+
+    /// Settled bond units free of issuer commitments and sale reservations.
+    /// Returns zero for absent holdings on a synchronized dated account and
+    /// `None` if no financial ledger has published quantities for that account.
+    /// The order must still pass position-specific admission checks.
+    #[must_use]
+    pub fn available_bond_quantity(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: &AccountId,
+    ) -> Option<Decimal> {
+        self.inner
+            .borrow()
+            .available_bonds
+            .get(account_id)
+            .map(|holdings| {
+                holdings
+                    .get(instrument_id)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO)
+            })
     }
 
     /// Return the signed trade-date quantity, optionally restricted to one account.

@@ -28,7 +28,7 @@ use nautilus_model::{
         FuturesOrderReservations, PublishedBondQuote, QuantityUnit, ReservedBondOrder, TermsBook,
     },
     identifiers::InstrumentId,
-    instruments::InstrumentAny,
+    instruments::{Bond, Instrument, InstrumentAny},
     orderbook::OrderBook,
     types::{Price, Quantity},
 };
@@ -311,6 +311,33 @@ impl BondQuoteLiquidity {
 }
 
 impl OrderMatchingEngine {
+    /// Refresh the observation times of an unchanged sandbox bond contract.
+    /// Keep consumed volume and the financial owner across republication.
+    ///
+    /// # Errors
+    /// Returns an error if the engine, contract or publication time is incompatible.
+    pub fn refresh_sandbox_bond(&mut self, next: Bond) -> anyhow::Result<()> {
+        let InstrumentAny::Bond(current) = &self.instrument else {
+            anyhow::bail!("expected bond engine");
+        };
+        anyhow::ensure!(
+            self.account_type == AccountType::Cash
+                && self.book_type == BookType::L1_MBP
+                && next.is_republication_of(current)
+                && next.ts_init() <= self.clock.borrow().timestamp_ns(),
+            "incompatible sandbox bond refresh"
+        );
+
+        if next != *current {
+            self.instrument = InstrumentAny::Bond(next);
+
+            if let Some(state) = self.bond_liquidity.as_mut() {
+                state.invalidate();
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn observe_bond_quote(&mut self, quote: &QuoteTick) {
         let InstrumentAny::Bond(bond) = &self.instrument else {
             return;
@@ -400,11 +427,13 @@ impl OrderMatchingEngine {
             .reserved_bond_order(order_id)
             .context("unknown sandbox bond order")?;
         anyhow::ensure!(
-            &order.bond == bond
+            bond.is_republication_of(&order.bond)
+                && bond.ts_init() <= now
                 && projection.is_single_currency_bond_book(order.reserved_cash.currency)
                 && order.expires_at.is_none_or(|at| clock < at),
             "sandbox bond reservation mismatch"
         );
+        bond.validate_definition(terms)?;
         let Some(preview) =
             preview_reserved_execution(&self.book, projection, terms, &event, now, max_age_ns)?
         else {
@@ -753,7 +782,7 @@ pub fn preview_cash_futures_liquidation(
         "liquidation position differs from supported depth"
     );
     let remaining = if position.treatment() == PositionTreatment::Bond {
-        projection.untendered_bond_title(position_id)?
+        projection.available_bond_title(position_id)?
     } else {
         position.quantity()
     };
@@ -2347,6 +2376,29 @@ mod tests {
                 .execute_sandbox_bond_limit(&mut projection, &terms, execution.clone(), 1)
                 .is_err()
         );
+        let refresh = |symbol: &str, at: u64| {
+            Bond::new(
+                tick.instrument_id,
+                Symbol::from(symbol),
+                1_u64.into(),
+                100_u64.into(),
+                at.into(),
+                at.into(),
+                2,
+                &terms,
+            )
+            .unwrap()
+        };
+        assert!(engine.refresh_sandbox_bond(refresh("OTHER", 3)).is_err());
+        assert!(engine.refresh_sandbox_bond(refresh("OFZ", 4)).is_err());
+        assert!(
+            engine
+                .update_instrument(InstrumentAny::Bond(refresh("OFZ", 3)))
+                .is_err()
+        );
+        engine.refresh_sandbox_bond(refresh("OFZ", 3)).unwrap();
+        assert!(engine.refresh_sandbox_bond(refresh("OFZ", 1)).is_err());
+        assert!(engine.sandbox_bond_quote().is_none());
         let later = UnixNanos::from(4_u64);
         clock.borrow_mut().advance_time(later, true);
         tick.ts_event = later;
