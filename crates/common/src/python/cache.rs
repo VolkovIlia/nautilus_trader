@@ -122,10 +122,19 @@ impl PyCache {
         self.0.borrow().execution_streams_ready(client_id)
     }
 
+    /// Return whether the reported bond has a registered pricing route and release guard.
+    /// The guard still checks current conditions at the trigger.
+    #[pyo3(name = "has_guarded_bond_route")]
+    fn py_has_guarded_bond_route(&self, client_id: ClientId, instrument_id: InstrumentId) -> bool {
+        self.0
+            .borrow()
+            .has_guarded_bond_route(client_id, instrument_id)
+    }
+
     /// Check the routed client's current order release conditions.
     ///
-    /// An absent client check imposes no restriction. This snapshot does not
-    /// reserve the client or replace risk and execution admission.
+    /// Reported bond stops require the original account and a guard. This snapshot
+    /// does not reserve the client or replace risk and execution admission.
     #[pyo3(name = "can_release_order", signature = (order, client_id=None))]
     fn py_can_release_order(
         &self,

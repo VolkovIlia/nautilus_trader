@@ -33,6 +33,7 @@ use std::{
 };
 
 use ahash::AHashSet;
+use anyhow::Context;
 pub use api::{OrderApi, PortfolioApi, SubmitOrderBuilder, SubmitOrderListBuilder};
 use binding::{
     StrategyBatchModifyBinding, StrategyBinding, StrategyCancelBinding,
@@ -63,6 +64,7 @@ use nautilus_execution::order_manager::OrderManagerAction;
 use nautilus_model::{
     enums::{
         InstrumentClass, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+        TriggerType,
     },
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
@@ -3469,14 +3471,42 @@ where
     }
 
     check_order_owner(order, trader_id, strategy_id)?;
-    let is_bond = core
-        .cache_ref()
-        .instrument(&order.instrument_id())
-        .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond);
-    anyhow::ensure!(
-        !is_bond || (order.emulation_trigger().is_none() && order.exec_algorithm_id().is_none()),
-        "bond strategy orders cannot use generic emulation or execution algorithms"
-    );
+    if let Some(InstrumentAny::Bond(bond)) = core.cache_ref().instrument(&order.instrument_id()) {
+        anyhow::ensure!(
+            order.exec_algorithm_id().is_none(),
+            "bond strategy orders cannot use execution algorithms"
+        );
+
+        if let Some(trigger) = order.emulation_trigger() {
+            let client = client_id.context("bond stop requires an explicit execution client")?;
+            anyhow::ensure!(
+                core.cache_ref()
+                    .has_guarded_bond_route(client, order.instrument_id())
+                    && order.order_type() == OrderType::StopLimit
+                    && (!order.is_reduce_only() || order.is_sell())
+                    && params.as_ref().is_none_or(Params::is_empty)
+                    && trigger == TriggerType::BidAsk
+                    && order
+                        .trigger_instrument_id()
+                        .is_none_or(|id| id == order.instrument_id())
+                    && matches!(order.time_in_force(), TimeInForce::Day | TimeInForce::Ioc)
+                    && order.expire_time().is_none()
+                    && !order.is_quote_quantity()
+                    && !order.is_post_only()
+                    && order.display_qty().is_none()
+                    && order.order_list_id().is_none()
+                    && order.parent_order_id().is_none()
+                    && order.linked_order_ids().is_none()
+                    && order.contingency_type().is_none(),
+                "unsupported bond stop or missing guarded risk route"
+            );
+            bond.validate_observation_size(order.quantity())?;
+            bond.validate_observation_price(order.price().context("missing bond limit")?)?;
+            bond.validate_observation_price(
+                order.trigger_price().context("missing bond trigger")?,
+            )?;
+        }
+    }
 
     let market_exit_tag = core.market_exit_tag;
     let is_market_exit_order = order

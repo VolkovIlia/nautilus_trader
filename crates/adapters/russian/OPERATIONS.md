@@ -282,6 +282,28 @@ raise an error. The preview does not reserve funds, consume liquidity or send
 orders. Generic sandbox matching cannot restore open bonds without the original
 dated settlement route.
 
+### Hold a stop-limit on a reported bond
+
+In a Rust or Python strategy, check
+`cache.has_guarded_bond_route(client_id, instrument_id)` after startup.
+This requires a registered pricing route for this listing, the bound broker
+account and a client release check. It does not confirm stream health,
+available title or cash. Supply that explicit client to `submit_order`.
+
+Use a standalone stop-limit with local bid/ask emulation on the same
+instrument, whole lots in native units and clean percentage prices on the
+bond grid. Choose DAY or IOC for the released limit, subject to client
+support. A reducing sale must identify its owned NETTING position. Omit
+display quantity, post-only, quote quantity, order lists, execution
+algorithms and extra parameters. Calculated settlement routes have separate
+admission rules and cannot use this broker route.
+
+The trigger lives in the node. It offers no broker protection during downtime.
+A missing release guard or a changed account holds the stop locally. At
+release, risk checks the transformed limit with current bond economics.
+Trading restrictions, unavailable title or insufficient cash can still
+deny it. Inspect the terminal event before considering another order.
+
 ### Reconcile cash and executions together
 
 Use `TBankClient::spot_recovery_snapshot` when cash, executions and external

@@ -6816,6 +6816,8 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        let entry = resolve_class_target(&mut wire, &cached, cache, client, account, &[]).unwrap();
+        assert_eq!(entry.is_some(), released.order_init.reduce_only);
         let at = clock();
         let mut prepared = PreparedOrder::from_command(
             "account",
@@ -6978,6 +6980,190 @@ mod tests {
     impl DataActor for BondExitStrategy {}
 
     nautilus_strategy!(BondExitStrategy);
+
+    #[rstest::rstest]
+    #[case::day(TimeInForce::Day)]
+    #[case::ioc(TimeInForce::Ioc)]
+    fn reported_bond_strategy_stop_waits_for_guarded_release(
+        #[case] tif: TimeInForce,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        use nautilus_common::{
+            messages::execution::TradingCommand,
+            msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+        };
+        use nautilus_execution::order_emulator::emulator::OrderEmulator;
+        use nautilus_model::{
+            data::QuoteTick,
+            enums::{TradingState, TriggerType},
+        };
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+        use nautilus_trading::{Strategy, StrategyConfig};
+
+        let (dir, adapter, cache, list, config) = fixture(true, side, Money::from("5000 RUB"));
+        let instrument = list.instrument_id;
+        let client = adapter.id;
+        let account = adapter.account;
+        let gate = Arc::clone(&adapter.admission);
+        let adapter = Rc::new(adapter);
+        let mut clock = VirtualClock::new();
+        clock.advance_time(25.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk = RiskEngine::new(
+            RiskEngineConfig::default(),
+            portfolio.clone_shallow(),
+            clock.clone(),
+            cache.clone(),
+        );
+        let target = (side == OrderSide::Sell).then(|| {
+            let bond = cache.borrow().instrument(&instrument).unwrap().clone();
+            let position = ioc_position(&mut cache.borrow_mut(), &bond, client, account, side);
+            cache
+                .borrow_mut()
+                .update_account_state(&reported_bond_statement(
+                    account,
+                    instrument,
+                    Money::from("5000 RUB"),
+                    "T1",
+                ))
+                .unwrap();
+            risk.set_trading_state(TradingState::Reducing);
+            position
+        });
+        let mut strategy = BondExitStrategy {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(list.strategy_id),
+                ..Default::default()
+            }),
+        };
+        strategy
+            .core
+            .register(
+                list.trader_id,
+                clock.clone(),
+                cache.clone(),
+                Rc::new(RefCell::new(portfolio)),
+            )
+            .unwrap();
+        let emulator = Rc::new(RefCell::new(OrderEmulator::new(clock, cache.clone())));
+        OrderEmulator::register_msgbus_handlers(&emulator);
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let id = ClientOrderId::from("STRATEGY-BOND-STOP");
+        let stop = |trigger, tif| {
+            OrderTestBuilder::new(OrderType::StopLimit)
+                .trader_id(list.trader_id)
+                .strategy_id(list.strategy_id)
+                .instrument_id(instrument)
+                .client_order_id(id)
+                .side(side)
+                .reduce_only(target.is_some())
+                .quantity(Quantity::from(1))
+                .time_in_force(tif)
+                .trigger_price(Price::from("100.00"))
+                .price(Price::from(if target.is_some() {
+                    "99.75"
+                } else {
+                    "100.25"
+                }))
+                .emulation_trigger(trigger)
+                .build()
+        };
+        let order = stop(TriggerType::BidAsk, tif);
+        let submit = |strategy: &mut BondExitStrategy, order, client| {
+            strategy.submit_order(order, target, client, None)
+        };
+        assert!(submit(&mut strategy, order.clone(), Some(client)).is_err());
+        risk.register_reported_bond_client(adapter.clone()).unwrap();
+        assert!(submit(&mut strategy, order.clone(), Some(client)).is_err());
+        cache
+            .borrow_mut()
+            .set_order_release_check(client, adapter.order_release_check());
+        let risk = Rc::new(RefCell::new(risk));
+        RiskEngine::register_msgbus_handlers(&risk);
+        assert!(submit(&mut strategy, order.clone(), None).is_err());
+        assert!(submit(&mut strategy, order.clone(), Some(ClientId::from("OTHER"))).is_err());
+        assert!(
+            submit(
+                &mut strategy,
+                stop(TriggerType::LastPrice, tif),
+                Some(client)
+            )
+            .is_err()
+        );
+        assert!(
+            submit(
+                &mut strategy,
+                stop(TriggerType::BidAsk, TimeInForce::Gtc),
+                Some(client)
+            )
+            .is_err()
+        );
+        assert!(!cache.borrow().order_exists(&id));
+        submit(&mut strategy, order, Some(client)).unwrap();
+        let tick = QuoteTick::new(
+            instrument,
+            Price::from("99.99"),
+            Price::from("100.00"),
+            Quantity::from(2),
+            Quantity::from(2),
+            25.into(),
+            25.into(),
+        );
+        cache.borrow_mut().add_quote(tick).unwrap();
+        let held = || {
+            emulator.borrow_mut().on_quote_tick(tick);
+            assert!(execution.get_messages().is_empty());
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().status(),
+                OrderStatus::Emulated
+            );
+        };
+        held();
+        assert!(gate.transition(ClassAdmission::Offline, ClassAdmission::Ready));
+        cache.borrow_mut().set_order_release_check(client, None);
+        held();
+        cache
+            .borrow_mut()
+            .set_order_release_check(client, adapter.order_release_check());
+        cache
+            .borrow_mut()
+            .add_client_account(client, AccountId::from("TBANK_SANDBOX-other"));
+        held();
+        cache.borrow_mut().add_client_account(client, account);
+        emulator.borrow_mut().on_quote_tick(tick);
+        emulator.borrow_mut().on_quote_tick(tick);
+        let messages = execution.get_messages();
+        let [TradingCommand::SubmitOrder(cmd)] = messages.as_slice() else {
+            panic!("expected exactly one strategy bond release");
+        };
+        assert_eq!(cmd.client_order_id, id);
+        assert_eq!(cmd.position_id, target);
+        assert_eq!(cmd.order_init.order_side, side);
+        assert_eq!(cmd.order_init.reduce_only, target.is_some());
+        let mut wire = cmd.clone();
+        let mut snapshot = Snapshot::capture(&cache.borrow(), client, account, cmd).unwrap();
+        let (release, entry, at) = adapter
+            .resolve_standalone(
+                &cache.borrow(),
+                &mut wire,
+                adapter.derivative_mode,
+                &mut snapshot,
+            )
+            .unwrap();
+        assert!(release.is_some());
+        assert_eq!(entry.is_some(), target.is_some());
+        assert_eq!(at, UnixNanos::from(25));
+        assert_eq!(cmd.client_id, Some(client));
+        assert_eq!(cmd.order_init.order_type, OrderType::Limit);
+        assert_eq!(cmd.order_init.time_in_force, tif);
+        check_released_bond_intent(dir.path(), &config, &cache.borrow(), cmd, client, account);
+    }
 
     #[rstest::rstest]
     fn reported_bond_strategy_exit_routes_once_through_reducing_risk() {

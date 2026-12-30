@@ -31,6 +31,7 @@ from nautilus_trader.model import Currency
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
 from nautilus_trader.model import ExecAlgorithmId
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import LiquiditySide
 from nautilus_trader.model import MarketOrder
 from nautilus_trader.model import Money
@@ -359,6 +360,14 @@ def test_cache_add_get_reset_and_dispose() -> None:
     assert cache.get("key") is None
 
     cache.dispose()
+
+
+def test_bond_stop_requires_a_registered_route() -> None:
+    """
+    Distinguish an unknown bond client from a guarded route.
+    """
+    cache = Cache()
+    assert not cache.has_guarded_bond_route(ClientId("SIM"), InstrumentId.from_str("OFZ.MOEX"))
 
 
 def test_can_release_order_without_client_check() -> None:

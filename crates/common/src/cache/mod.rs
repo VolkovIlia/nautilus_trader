@@ -340,6 +340,7 @@ pub struct Cache {
     external_order_claims: AHashMap<InstrumentId, StrategyId>,
     client_accounts: AHashMap<ClientId, AccountId>,
     reported_bond_accounts: AHashMap<ClientId, AccountId>,
+    reported_bond_routes: AHashSet<(ClientId, InstrumentId)>,
     sandbox_bond_accounts: AHashMap<AccountId, SandboxBondBinding>,
     netting_reduction_clients: AHashSet<ClientId>,
     client_stream_checks: AHashMap<ClientId, ExecutionStreamCheck>,
@@ -481,6 +482,7 @@ impl Cache {
             external_order_claims: AHashMap::new(),
             client_accounts: AHashMap::new(),
             reported_bond_accounts: AHashMap::new(),
+            reported_bond_routes: AHashSet::new(),
             sandbox_bond_accounts: AHashMap::new(),
             netting_reduction_clients: AHashSet::new(),
             client_stream_checks: AHashMap::new(),
@@ -645,6 +647,33 @@ impl Cache {
         );
         self.reported_bond_accounts.insert(client, account);
         Ok(())
+    }
+
+    /// Record the listings bound to a reported bond risk client.
+    ///
+    /// # Errors
+    /// Returns an error if the client and account do not match the risk binding.
+    pub fn bind_reported_bond_routes(
+        &mut self,
+        client: ClientId,
+        account: AccountId,
+        instruments: &[InstrumentId],
+    ) -> anyhow::Result<()> {
+        self.bind_reported_bond_account(client, account)?;
+        self.reported_bond_routes
+            .extend(instruments.iter().map(|id| (client, *id)));
+        Ok(())
+    }
+
+    /// Check that a reported bond stop has a pricing route and a live release guard.
+    /// The guard itself must still approve the trigger at release time.
+    #[must_use]
+    pub fn has_guarded_bond_route(&self, client: ClientId, instrument: InstrumentId) -> bool {
+        self.reported_bond_routes.contains(&(client, instrument))
+            && self.client_release_checks.contains_key(&client)
+            && self
+                .reported_bond_account(&client)
+                .is_some_and(|account| self.account_id_for_client(&client) == Some(account))
     }
 
     /// Bind an isolated calculated wallet to a single sandbox client and dataset.
@@ -945,10 +974,26 @@ impl Cache {
 
     /// Checks the routed client's current order release conditions.
     ///
-    /// A missing check imposes no restriction. The result does not reserve the client.
-    /// This does not replace risk or execution admission.
+    /// Reported bond stops require their original account and a release guard.
+    /// Other clients can omit the guard. This check does not reserve the client
+    /// or replace risk and execution admission.
     #[must_use]
     pub fn can_release_order(&self, client_id: Option<ClientId>, order: &OrderAny) -> bool {
+        if order.emulation_trigger().is_some()
+            && !self.reported_bond_routes.is_empty()
+            && let Some(owner) = self
+                .client_id(&order.client_order_id())
+                .copied()
+                .or(client_id)
+            && self
+                .reported_bond_routes
+                .contains(&(owner, order.instrument_id()))
+            && (client_id.is_some_and(|client| client != owner)
+                || !self.has_guarded_bond_route(owner, order.instrument_id()))
+        {
+            return false;
+        }
+
         if self.client_release_checks.is_empty() && !self.has_execution_stream_checks() {
             return true;
         }
