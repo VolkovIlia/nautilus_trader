@@ -290,6 +290,11 @@ This requires a registered pricing route for this listing, the bound broker
 account and a client release check. It does not confirm stream health,
 available title or cash. Supply that explicit client to `submit_order`.
 
+Configure the venue route for the emulator's quote subscriptions. For example,
+when T-Bank supplies all MOEX data for a Python node, pass
+`routing=RoutingConfig(venues=["MOEX"])` to `LiveNodeBuilder.add_data_client`.
+The explicit execution client does not select a market data source.
+
 Use a standalone stop-limit with local bid/ask emulation on the same
 instrument, whole lots in native units and clean percentage prices on the
 bond grid. Choose DAY or IOC for the released limit, subject to client

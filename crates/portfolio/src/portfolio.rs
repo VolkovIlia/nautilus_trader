@@ -6112,6 +6112,28 @@ fn update_pending_accounts(
     (ok, has_margin_positions)
 }
 
+// An emulated stop cancelled before release has no broker wallet transition.
+// Bind this exception to the cached terminal event, never to a missing account alone.
+fn local_stop_cancellation(cache: &Cache, event: &OrderEventAny) -> bool {
+    let OrderEventAny::Canceled(cancel) = event else {
+        return false;
+    };
+    !cancel.reconciliation
+        && cancel.account_id.is_none()
+        && cancel.venue_order_id.is_none()
+        && cache.order(&cancel.client_order_id).is_some_and(|order| {
+            order.instrument_id() == cancel.instrument_id
+                && order.strategy_id() == cancel.strategy_id
+                && order.trader_id() == cancel.trader_id
+                && order.order_type() == OrderType::StopLimit
+                && order.emulation_trigger().is_some()
+                && order.account_id().is_none()
+                && order.venue_order_id().is_none()
+                && order.is_canceled()
+                && order.last_event().event_id() == cancel.event_id
+        })
+}
+
 fn update_order(
     cache: &Rc<RefCell<Cache>>,
     clock: &Rc<RefCell<dyn Clock>>,
@@ -6144,6 +6166,9 @@ fn update_order(
         .instrument(&event.instrument_id())
         .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
     {
+        if local_stop_cancellation(&cache.borrow(), event) {
+            return;
+        }
         // Broker-reported cash already includes settlement and fees. The
         // subsequent AccountState supplies the dated basis for PnL queries.
         if event.account_id().is_some_and(|id| {
@@ -7786,6 +7811,81 @@ mod tests {
             Decimal::from(3)
         );
         assert!(!portfolio.is_completely_net_flat());
+    }
+
+    #[rstest]
+    fn bond_local_stop_cancellation_requires_the_cached_unreleased_event() {
+        use nautilus_model::{
+            enums::TriggerType,
+            events::{OrderCanceled, OrderEmulated},
+            orders::OrderTestBuilder,
+        };
+
+        let (bond, fill) = reported_bond_fixture();
+        let mut cache = Cache::new(None, None);
+        cache.add_instrument(bond).unwrap();
+        let order = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(fill.instrument_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .price(Price::from("95.00"))
+            .trigger_price(Price::from("94.00"))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let emulated = OrderEventAny::Emulated(OrderEmulated::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            None,
+        ));
+        let cancel = OrderCanceled::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            UUID4::new(),
+            2.into(),
+            2.into(),
+            false,
+            None,
+            None,
+            None,
+            None,
+        );
+        let event = OrderEventAny::Canceled(cancel);
+        cache.add_order(order, None, None, false).unwrap();
+        cache.update_order(&emulated).unwrap();
+        assert!(!local_stop_cancellation(&cache, &event));
+        cache.update_order(&event).unwrap();
+        assert!(local_stop_cancellation(&cache, &event));
+
+        for other in [
+            OrderCanceled {
+                account_id: Some(fill.account_id),
+                ..cancel
+            },
+            OrderCanceled {
+                venue_order_id: Some(fill.venue_order_id),
+                ..cancel
+            },
+            OrderCanceled {
+                reconciliation: true,
+                ..cancel
+            },
+            OrderCanceled {
+                event_id: UUID4::new(),
+                ..cancel
+            },
+        ] {
+            assert!(!local_stop_cancellation(
+                &cache,
+                &OrderEventAny::Canceled(other)
+            ));
+        }
     }
 
     #[rstest]
