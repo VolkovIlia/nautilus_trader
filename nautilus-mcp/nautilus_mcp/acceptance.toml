@@ -101,7 +101,7 @@ backtest = ["batch_result", "create", "run", "stop", "result", "compare"]
 optimization = ["grid", "sensitivity", "stability"]
 strategy = ["register", "configure", "start", "pause", "stop"]
 node = ["status", "start", "stop", "diagnostics", "recovery"]
-accounts = ["transfers", "list", "balance", "margin", "limits"]
+accounts = ["cash_day", "transfers", "list", "balance", "margin", "limits"]
 orders = [
   "preview",
   "market",
@@ -202,6 +202,11 @@ sandbox = ["create", "fund", "close", "scenarios"]
   "GetSandboxPortfolio",
   "PortfolioStream",
 ]
+"accounts.cash_day" = [
+  "ProductionCashHistoryAudit.daily_reference_rub_nanos",
+  "GetPortfolio",
+  "GetPositions"
+]
 "accounts.margin" = ["TBankClient", "GetMarginAttributes", "GetFuturesMargin"]
 "accounts.limits" = [
   "TBankClient",
@@ -291,6 +296,7 @@ sandbox_admin = ["sandbox.create", "sandbox.fund", "sandbox.close"]
 imports = ["catalog.import"]
 repair = ["market.gap_repair"]
 production_accounts = ["accounts.margin"]
+cash_day = ["accounts.cash_day"]
 broker_reports = ["reports.broker"]
 archives = [
   "archives.list",

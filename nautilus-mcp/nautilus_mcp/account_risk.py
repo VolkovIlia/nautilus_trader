@@ -13,7 +13,7 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-Expose independent broker observations of withdrawal limits and account margin.
+Expose broker observations of withdrawals, cash exposure and account margin.
 """
 
 import asyncio
@@ -41,6 +41,7 @@ from nautilus_trader.adapters.russian import TBankHistoryClient
 
 if TYPE_CHECKING:
     from nautilus_mcp.accounts import Source
+    from nautilus_trader.adapters.russian import TBankCashHistoryAudit
 
 
 class ProductionAccount(BaseModel):
@@ -53,6 +54,7 @@ class ProductionAccount(BaseModel):
     token_file: Path = Field(strict=False)
     readers: set[str] = Field(default_factory=set, strict=False)
     local: bool = False
+    cash_day: bool = False
 
     @model_validator(mode="after")
     def check_scope(self) -> Self:
@@ -123,6 +125,23 @@ class Margin(BaseModel):
     components: Components | None
 
 
+class CashDay(BaseModel):
+    """
+    Summarize two reconciled production cash audits without disclosing inventory.
+    """
+
+    account: Alias
+    environment: Literal["production"] = "production"
+    start_ns: str
+    end_ns: str
+    moscow_day_start_secs: str
+    portfolio_value_rub_nanos: str
+    reported_exposure_rub_nanos: str
+    reported_daily_yield_rub_nanos: str
+    diagnostic_reference_rub_nanos: str
+    authorizes_trading: Literal[False] = False
+
+
 class ProductionReads:
     """
     Resolve a permitted account for each caller without accepting a token from MCP.
@@ -157,6 +176,12 @@ class ProductionReads:
             return []
         return sorted(k for k, v in self.sources.items() if token.subject in v.readers)
 
+    def cash_day_aliases(self) -> list[str]:
+        """
+        Require explicit permission to reconcile the account history.
+        """
+        return [alias for alias in self.allowed() if self.sources[alias].cash_day]
+
     def resolve(self, alias: str) -> tuple[TBankHistoryClient, str]:
         """
         Read the token only after authorization.
@@ -170,10 +195,74 @@ class ProductionReads:
         return TBankHistoryClient("production", token, 12), source.broker_account.get_secret_value()
 
 
+def _cash_day(
+    account: Alias,
+    previous: "TBankCashHistoryAudit",
+    current: "TBankCashHistoryAudit",
+    day_start_secs: int,
+) -> CashDay:
+    reference = current.daily_reference_rub_nanos(
+        previous,
+        max_span_ns=120_000_000_000,
+    )
+    value = current.portfolio_value_rub_nanos
+    exposure = current.reported_cash_exposure_rub_nanos
+    change = current.reported_daily_yield_rub_nanos
+    if value is None or exposure is None or change is None:
+        raise ValueError("Incomplete cash observation")
+
+    return CashDay(
+        account=account,
+        start_ns=str(previous.window_ns[0]),
+        end_ns=str(current.window_ns[1]),
+        moscow_day_start_secs=str(day_start_secs),
+        portfolio_value_rub_nanos=str(value),
+        reported_exposure_rub_nanos=str(exposure),
+        reported_daily_yield_rub_nanos=str(change),
+        diagnostic_reference_rub_nanos=str(reference),
+    )
+
+
 def register_margin(server: FastMCP, production: ProductionReads) -> None:
     """
-    Expose the broker's account-wide margin observation.
+    Expose production margin and optional cash history observations.
     """
+
+    @server.tool(name="accounts.cash_day", annotations=READ)
+    async def cash_day(account: Alias) -> CashDay:
+        """
+        Reconcile two quiet production cash observations within one Moscow day.
+
+        Values are integer RUB nanounit strings. The diagnostic reference subtracts
+        reported daily yield from equity. Never use it as an audited midnight opening,
+        buying power or permission to submit orders.
+
+        """
+        if account not in production.cash_day_aliases():
+            raise ValueError("Cash day access required")
+        try:
+            async with asyncio.timeout(180), production.lock:
+                client, broker = production.resolve(account)
+                provider = await client.moex_account_instruments(
+                    broker,
+                    max_age_ns=60_000_000_000,
+                    history_max_pages=40,
+                )
+                previous, _ = await client.audit_production_cash_day(
+                    provider,
+                    broker,
+                    max_age_ns=60_000_000_000,
+                    max_pages=40,
+                )
+                current, opening = await client.audit_production_cash_day(
+                    provider,
+                    broker,
+                    max_age_ns=60_000_000_000,
+                    max_pages=40,
+                )
+                return _cash_day(account, previous, current, opening.day_start_secs)
+        except (OSError, ValueError, RuntimeError, TypeError, ArithmeticError):
+            raise ValueError("Cash day audit unavailable") from None
 
     @server.tool(name="accounts.margin", annotations=READ)
     async def margin(account: Alias) -> Margin:

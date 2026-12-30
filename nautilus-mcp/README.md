@@ -696,7 +696,7 @@ current deployment ID. The server never accepts module names or code.
    The worker writes `selection.json` with the job provenance and candidate
    before starting the native node. The same key cannot launch a new selection.
 
-## Withdrawal limits and production margin
+## Withdrawal limits, production margin and daily cash observations
 
 Use `accounts.limits` with an explicit `environment` and an `account`
 alias. For `sandbox`, use the existing sandbox account settings and
@@ -729,9 +729,21 @@ order submission through these settings.
   An explicit disabled response returns `enabled=false` and null
   components. Transport or authorization failure returns an error.
   For contract-specific futures estimates use `risk.margin` in sandbox.
+- `accounts.cash_day` requires `cash_day = true` in the production account
+  section in addition to the reader grant. Leave it disabled unless the
+  configured readers may inspect aggregate portfolio value and daily yield.
+  Use `system.configuration.cash_day_aliases` to discover eligible aliases.
+  This read can take up to 180 seconds. It resolves the account inventory
+  and reconciles two quiet cash audits on the same Moscow day. The response
+  contains RUB nanounit strings for value, securities exposure, daily yield
+  and the common diagnostic reference. A missing or inconsistent observation
+  fails the request. The reference cannot establish opening equity or grant
+  trading permission. The server omits instrument rows and broker account IDs.
 
 Each observation includes the request window in Unix nanoseconds.
-The underlying Python methods are `TBankHistoryClient.account_withdrawal`
+The daily cash observation uses `TBankHistoryClient.audit_production_cash_day`
+and `TBankCashHistoryAudit.daily_reference_rub_nanos` through the Python API.
+The underlying Python methods for withdrawal and margin are `TBankHistoryClient.account_withdrawal`
 and `TBankHistoryClient.audit_production_margin`. Rust exposes the same
 methods on `TBankClient`.
 

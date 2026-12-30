@@ -795,8 +795,11 @@ def _production_config(root: Path) -> Path:
     token = root / "direct.token"
     token.write_text("test-only", encoding="utf-8")
     config.write_text(
-        '[accounts.verified]\nlocal=true\nreaders=["operator"]\n'
+        '[accounts.verified]\ncash_day=true\nlocal=true\nreaders=["operator"]\n'
         'broker_account="private-account"\n'
+        f"token_file={json.dumps(str(token))}\n"
+        '[accounts.basic]\nlocal=true\nreaders=["operator"]\n'
+        'broker_account="private-account-other"\n'
         f"token_file={json.dumps(str(token))}\n",
         encoding="utf-8",
     )
@@ -847,6 +850,25 @@ async def test_production_risk_scopes(
         ],
     )
 
+    initial = SimpleNamespace(window_ns=(10, 15))
+    checked = Mock(side_effect=[2**65 + 1, RuntimeError("private-account test-only")])
+
+    final = SimpleNamespace(
+        window_ns=(17, 20),
+        portfolio_value_rub_nanos=2**65,
+        reported_cash_exposure_rub_nanos=0,
+        reported_daily_yield_rub_nanos=-1,
+        daily_reference_rub_nanos=checked,
+    )
+
+    opening = SimpleNamespace(day_start_secs=75600)
+    provider = object()
+    factory.return_value.moex_account_instruments = AsyncMock(return_value=provider)
+
+    factory.return_value.audit_production_cash_day = AsyncMock(
+        side_effect=[(initial, opening), (final, opening)] * 2,
+    )
+
     monkeypatch.setattr(account_risk, "TBankHistoryClient", factory)
     app = build_server(settings).streamable_http_app()
     now = int(time.time())
@@ -887,20 +909,33 @@ async def test_production_risk_scopes(
 
         query = {"account": "verified"}
         limits = query | {"environment": "production"}
+
         for subject, scope in [
             ("reader", "read production_accounts"),
             ("operator", "read accounts reports archive paper"),
         ]:
-            for tool, args in [("accounts.margin", query), ("accounts.limits", limits)]:
+            for tool, args in [
+                ("accounts.margin", query),
+                ("accounts.limits", limits),
+                ("accounts.cash_day", query),
+            ]:
                 assert (await call(tool, args, subject, scope))["isError"]
             info = await call("system.configuration", {}, subject, scope)
             assert not info["structuredContent"]["production_account_aliases"]
+            assert not info["structuredContent"]["cash_day_aliases"]
+            visible = await call("system.capabilities", {}, subject, scope)
+            assert "accounts.cash_day" not in visible["structuredContent"]["read"]
         assert (await call("accounts.limits", query | {"environment": "sandbox"}))["isError"]
         assert (await call("accounts.limits", query))["isError"]
         assert (await call("accounts.margin", {"account": "unknown"}))["isError"]
+        assert (await call("accounts.cash_day", {"account": "basic"}))["isError"]
+        assert (await call("accounts.cash_day", {"account": "unknown"}))["isError"]
         factory.assert_not_called()
         enabled = (await call("system.capabilities", {}))["structuredContent"]["read"]
         assert "accounts.margin" in enabled
+        assert "accounts.cash_day" in enabled
+        info = await call("system.configuration", {})
+        assert info["structuredContent"]["cash_day_aliases"] == "verified"
         assert "accounts.limits" in enabled
         assert "accounts.balance" not in enabled
         result = (await call("accounts.limits", limits))["structuredContent"]
@@ -922,6 +957,24 @@ async def test_production_risk_scopes(
         assert not disabled["enabled"]
         assert disabled["components"] is None
         assert (await call("accounts.margin", query))["isError"]
+        day = (await call("accounts.cash_day", query))["structuredContent"]
+        assert day == {
+            "account": "verified",
+            "environment": "production",
+            "start_ns": "10",
+            "end_ns": "20",
+            "moscow_day_start_secs": "75600",
+            "portfolio_value_rub_nanos": str(2**65),
+            "reported_exposure_rub_nanos": "0",
+            "reported_daily_yield_rub_nanos": "-1",
+            "diagnostic_reference_rub_nanos": str(2**65 + 1),
+            "authorizes_trading": False,
+        }
+        checked.assert_called_once_with(initial, max_span_ns=120_000_000_000)
+        assert factory.return_value.audit_production_cash_day.await_count == 2
+        failed = await call("accounts.cash_day", query)
+        assert failed["isError"]
+        assert "Cash day audit unavailable" in str(failed)
 
 
 @pytest.mark.asyncio
