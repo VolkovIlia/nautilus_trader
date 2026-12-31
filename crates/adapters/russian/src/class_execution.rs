@@ -189,6 +189,7 @@ pub(crate) fn check_retained_derivative(
             && cached.settlement_currency() == archived.settlement_currency()
             && cached.activation_ns() == archived.activation_ns()
             && cached.expiration_ns() == archived.expiration_ns()
+            && cached.moex_trading_window() == archived.moex_trading_window()
             && cached.price_precision() == archived.price_precision()
             && cached.size_precision() == archived.size_precision()
             && cached.price_increment() == archived.price_increment()
@@ -9442,6 +9443,18 @@ pub(crate) mod tests {
             .ts_init(1.into())
             .build()
             .unwrap()
+    }
+
+    #[rstest::rstest]
+    fn retained_moex_option_preserves_trading_window() {
+        let mut option = replay_option(InstrumentId::from("OPT-SPBOPT.MOEX"));
+        let original = InstrumentAny::OptionContract(option.clone());
+        option.info = Some(Params::new(
+            [(OptionContract::MOEX_LAST_TRADE_NS.to_owned(), json!(900))].into(),
+        ));
+        let archived = InstrumentAny::OptionContract(option);
+        check_retained_derivative(&archived, &archived).unwrap();
+        assert!(check_retained_derivative(&original, &archived).is_err());
     }
 
     pub(super) fn replay_future(instrument: InstrumentId) -> FuturesContract {

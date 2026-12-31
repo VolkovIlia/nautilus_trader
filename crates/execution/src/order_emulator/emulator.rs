@@ -919,7 +919,7 @@ impl OrderEmulator {
             if !instrument.definition_visible_at(now) {
                 return TriggerSession::Closed;
             }
-            let start = match instrument.moex_derivative_lifetime() {
+            let start = match instrument.moex_trading_window() {
                 Some(lifetime) if lifetime.contains(&now) => lifetime.start,
                 Some(_) => return TriggerSession::Closed,
                 None => UnixNanos::default(),
@@ -2613,7 +2613,7 @@ fn valid_trigger_book(
 ) -> bool {
     cache.instrument(&id).is_none_or(|instrument| {
         instrument
-            .moex_derivative_lifetime()
+            .moex_trading_window()
             .is_none_or(|window| window.contains(&first) && window.contains(&last))
             && bid.is_none_or(|price| instrument.meets_market_price_rules(price))
             && ask.is_none_or(|price| instrument.meets_market_price_rules(price))

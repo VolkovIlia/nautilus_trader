@@ -3150,7 +3150,7 @@ impl Cache {
             && let Some(window) = self
                 .instruments
                 .get(&book.instrument_id)
-                .and_then(InstrumentAny::moex_derivative_lifetime)
+                .and_then(InstrumentAny::moex_trading_window)
         {
             anyhow::ensure!(
                 window.contains(&book.min_event_time()) && window.contains(&book.ts_last),
@@ -3956,7 +3956,7 @@ impl Cache {
     }
 
     fn revalidate_book(&mut self, instrument: &InstrumentAny) {
-        if let Some(window) = instrument.moex_derivative_lifetime()
+        if let Some(window) = instrument.moex_trading_window()
             && let Some(book) = self.books.get_mut(&instrument.id())
             && book.update_count != 0
             && (!window.contains(&book.min_event_time()) || !window.contains(&book.ts_last))

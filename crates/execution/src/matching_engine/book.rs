@@ -225,16 +225,12 @@ impl OrderMatchingEngine {
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         log::debug!("Processing {deltas}");
 
-        if self
-            .instrument
-            .moex_derivative_lifetime()
-            .is_some_and(|window| {
-                deltas
-                    .deltas
-                    .iter()
-                    .any(|d| d.ts_event > d.ts_init || !window.contains(&d.ts_event))
-            })
-        {
+        if self.instrument.moex_trading_window().is_some_and(|window| {
+            deltas
+                .deltas
+                .iter()
+                .any(|d| d.ts_event > d.ts_init || !window.contains(&d.ts_event))
+        }) {
             return Ok(());
         }
 

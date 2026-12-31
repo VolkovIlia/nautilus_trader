@@ -173,6 +173,14 @@ loads require both timestamps. The provider keeps the original pair for
 reconciliation. Regenerate older catalog definitions from their original
 listings before replaying expiration sessions.
 
+For SPBOPT options the series identifier uses the original expiry. The
+provider stores the exclusive trading cutoff in `info["moex_last_trade_ns"]`
+when present. Rust `InstrumentAny::moex_trading_window` limits entry, matching
+and market observations to the earlier boundary. End-stamped bars may close
+at that boundary. Status and settlement messages retain the full contract
+lifetime. Rebuild historical option definitions that lack the cutoff from
+the original broker snapshots.
+
 Rust `TBankInstrumentUniverse::derivative_underlying_id(id)` and Python
 `provider.derivative_underlying_id(id)` resolve the broker's
 `basicAssetPositionUid` to a unique selected listing. Missing position

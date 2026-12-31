@@ -82,6 +82,24 @@ impl InstrumentAny {
         }
     }
 
+    /// Returns the trading interval without changing the series expiry or settlement window.
+    /// Invalid last trade metadata closes the interval.
+    #[must_use]
+    pub fn moex_trading_window(&self) -> Option<Range<UnixNanos>> {
+        let mut window = self.moex_derivative_lifetime()?;
+        if let Self::OptionContract(option) = self
+            && let Some(value) = option
+                .info
+                .as_ref()
+                .and_then(|info| info.get(OptionContract::MOEX_LAST_TRADE_NS))
+        {
+            window.end = window
+                .end
+                .min(value.as_u64().map_or(window.start, UnixNanos::from));
+        }
+        Some(window)
+    }
+
     /// Checks the order of the definition timestamps and its receipt by the cutoff.
     #[must_use]
     pub fn definition_visible_at(&self, at: UnixNanos) -> bool {
@@ -92,21 +110,21 @@ impl InstrumentAny {
     /// Checks whether a reusable MOEX contract is active and its definition has arrived.
     #[must_use]
     pub fn contract_available_at(&self, at: UnixNanos) -> bool {
-        self.moex_derivative_lifetime()
+        self.moex_trading_window()
             .is_none_or(|window| self.definition_visible_at(at) && window.contains(&at))
     }
 
     /// Checks the exchange and receipt clocks of a point price for a reusable MOEX symbol.
     #[must_use]
     pub fn accepts_price_time(&self, event: UnixNanos, received: UnixNanos) -> bool {
-        self.moex_derivative_lifetime()
+        self.moex_trading_window()
             .is_none_or(|window| event <= received && window.contains(&event))
     }
 
-    /// Checks an end-stamped bar, including the close at expiration.
+    /// Checks an end-stamped bar, including the last trading boundary.
     #[must_use]
     pub fn accepts_bar_close_time(&self, event: UnixNanos, received: UnixNanos) -> bool {
-        self.moex_derivative_lifetime()
+        self.moex_trading_window()
             .is_none_or(|window| event <= received && window.start < event && event <= window.end)
     }
 

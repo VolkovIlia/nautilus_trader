@@ -295,8 +295,23 @@ pub(crate) fn definition(
                 native_multiplier.as_decimal() == multiplier,
                 "inexact option multiplier"
             );
+            let listing = &verified.source["instrument"];
+            let info = if listing.get("lastTradeDate").is_some() {
+                let last = DerivativeTradingWindow::from_listing(listing)?.last_trade;
+                Some(Params::new(
+                    [(
+                        OptionContract::MOEX_LAST_TRADE_NS.to_owned(),
+                        json!(last.as_u64()),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ))
+            } else {
+                None
+            };
             InstrumentAny::OptionContract(
                 OptionContract::builder()
+                    .maybe_info(info)
                     .instrument_id(mapping.instrument)
                     .raw_symbol(symbol)
                     .asset_class(class)

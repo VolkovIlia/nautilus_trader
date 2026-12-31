@@ -1278,7 +1278,8 @@ impl OrderMatchingEngine {
         }
 
         anyhow::ensure!(
-            self.instrument.moex_derivative_lifetime() == instrument.moex_derivative_lifetime(),
+            self.instrument.moex_derivative_lifetime() == instrument.moex_derivative_lifetime()
+                && self.instrument.moex_trading_window() == instrument.moex_trading_window(),
             "Cannot reuse a matching engine for a different contract lifetime: {}",
             instrument.id(),
         );
@@ -4572,18 +4573,16 @@ impl OrderMatchingEngine {
     // A resting order can outlive a contract or a definition refresh. Both
     // the observation receipt and the simulated fill must belong to this issue.
     fn contract_allows_matching(&self, receipt: Option<UnixNanos>) -> bool {
-        self.instrument
-            .moex_derivative_lifetime()
-            .is_none_or(|window| {
-                let now = self.clock.borrow().timestamp_ns();
-                let at = receipt.unwrap_or(now);
-                !self.expiration_processed
-                    && self.instrument_close.is_none()
-                    && at <= now
-                    && window.contains(&at)
-                    && window.contains(&now)
-                    && self.instrument.definition_visible_at(at)
-            })
+        self.instrument.moex_trading_window().is_none_or(|window| {
+            let now = self.clock.borrow().timestamp_ns();
+            let at = receipt.unwrap_or(now);
+            !self.expiration_processed
+                && self.instrument_close.is_none()
+                && at <= now
+                && window.contains(&at)
+                && window.contains(&now)
+                && self.instrument.definition_visible_at(at)
+        })
     }
 
     fn iterate_with_mode(

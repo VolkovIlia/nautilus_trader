@@ -124,6 +124,9 @@ pub struct OptionContract {
 
 #[bon::bon]
 impl OptionContract {
+    /// Exclusive last trading time in UNIX nanoseconds for a MOEX option series.
+    pub const MOEX_LAST_TRADE_NS: &str = "moex_last_trade_ns";
+
     #[expect(clippy::too_many_arguments)]
     fn new_checked(
         instrument_id: InstrumentId,

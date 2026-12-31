@@ -6164,6 +6164,70 @@ def test_derivative_trading_window_rejects_invalid_end(last: str) -> None:
         TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
 
 
+def test_option_last_trade_blocks_late_fill_and_new_order() -> None:
+    """
+    Preserve series expiry while enforcing the earlier cutoff at receipt.
+    """
+    row = _premium_option_listing() | {"lastTradeDate": "1970-01-01T00:00:00.000000900Z"}
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["option", row]]), 100)
+    key = provider.mappings[0][0]
+    contract = provider.load_reference(key, json.dumps({"instrument": row}), 100)
+    assert contract.expiration_ns > 900
+    size = Quantity.from_int(1)
+    limit = Price.from_str("1.00")
+    above = Price.from_str("2.00")
+    checks = []
+    accepted = []
+    denied = []
+    fills = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(key)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            order = self.order_factory.limit(key, OrderSide.BUY, size, limit)
+            checks.append(self.cache.can_release_order(order, cutoff_ns=quote.ts_init))
+            self.submit_order(order)
+
+        def on_order_accepted(self, event) -> None:
+            accepted.append(event.ts_init)
+
+        def on_order_denied(self, event) -> None:
+            denied.append(event.ts_init)
+
+        def on_order_filled(self, event) -> None:
+            fills.append(event.ts_init)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=key.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(
+            [
+                QuoteTick(key, above, above, size, size, 898, 898),
+                QuoteTick(key, limit, limit, size, size, 899, 900),
+                QuoteTick(key, limit, limit, size, size, 900, 901),
+            ],
+        )
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert checks == [True, False]
+    assert accepted == [898]
+    assert denied == [900]
+    assert fills == []
+
+
 def test_confirmed_option_checks_ropd_contract_and_multiplier(tmp_path: Path) -> None:
     """
     Match both reference clocks and the monetary tick before replay.
@@ -6200,6 +6264,10 @@ def test_confirmed_option_checks_ropd_contract_and_multiplier(tmp_path: Path) ->
     assert contract.multiplier.as_decimal() == 100
     assert contract.info["moex_ropd_source_sha256"] == observed.source_sha256
     assert contract.info["moex_ropd_step_price"] == "1"
+    window = provider.derivative_trading_window_ns(contract.id)
+    assert window is not None
+    assert contract.info["moex_last_trade_ns"] == window[1] < window[2]
+    assert contract.expiration_ns == window[2]
     catalog = ParquetDataCatalog(str(tmp_path))
     catalog.write_instruments([contract])
     (stored,) = catalog.instruments([str(contract.id)])

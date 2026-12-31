@@ -154,6 +154,12 @@ impl TBankInstrumentUniverse {
                 ),
             ]
             .into_iter()
+            .chain(
+                leg.info
+                    .iter()
+                    .flat_map(Params::borrowed_entries)
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            )
             .collect(),
         ));
         Ok(leg)

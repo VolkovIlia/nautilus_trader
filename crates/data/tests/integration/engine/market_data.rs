@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::msgbus::ShareableMessageHandler;
+
 use super::*;
 
 #[rstest]
@@ -245,6 +247,75 @@ fn moex_stream_engine(buffer_deltas: bool) -> (DataEngine, InstrumentId) {
         DataEngine::new(data_engine_clock_at(100), cache, Some(config)),
         id,
     )
+}
+
+#[rstest]
+fn test_moex_option_trading_ends_before_series_expiry(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    #[values(false, true)] pipeline: bool,
+) {
+    let _ = stub_msgbus;
+    let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+    let id = InstrumentId::from("OPT-SPBOPT.MOEX");
+    option.id = id;
+    option.activation_ns = 10.into();
+    option.expiration_ns = 30.into();
+    option.info = Some(Params::new(
+        [(OptionContract::MOEX_LAST_TRADE_NS.to_owned(), json!(20))].into(),
+    ));
+    let instrument = InstrumentAny::OptionContract(option);
+    assert!(instrument.contract_available_at(19.into()));
+    assert!(!instrument.contract_available_at(20.into()));
+    assert!(instrument.accepts_bar_close_time(20.into(), 25.into()));
+    assert!(!instrument.accepts_bar_close_time(21.into(), 25.into()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache.borrow_mut().add_instrument(instrument).unwrap();
+    let mut engine = DataEngine::new(data_engine_clock_at(100), cache, None);
+    let topic = if pipeline {
+        switchboard::get_pipeline_instrument_close_topic(id)
+    } else {
+        switchboard::get_instrument_close_topic(id)
+    };
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let saved = Rc::clone(&observed);
+    let handler = ShareableMessageHandler::from_typed(move |item: &InstrumentClose| {
+        saved.borrow_mut().push(*item);
+    });
+    msgbus::subscribe_any(topic.into(), handler, None);
+    let close = InstrumentClose::new(
+        id,
+        Price::from("100.00"),
+        InstrumentCloseType::ContractExpired,
+        30.into(),
+        35.into(),
+    );
+
+    for row in [
+        Data::Quote(quote_tick(id, "100", "101", 19)),
+        Data::Quote(quote_tick(id, "101", "102", 20)),
+        Data::InstrumentClose(close),
+    ] {
+        if pipeline {
+            engine.process_pipeline(row);
+        } else {
+            engine.process_data(row);
+        }
+    }
+    let cache = engine.cache().borrow();
+    assert_eq!(cache.quote(&id).unwrap().ts_event, UnixNanos::from(19));
+    assert_eq!(*observed.borrow(), vec![close]);
+    // Only the execution path can confirm an expiry close.
+    assert!(cache.instrument_close(&id).is_none());
+    drop(cache);
+    engine
+        .cache()
+        .borrow_mut()
+        .add_instrument_close(close)
+        .unwrap();
+    assert_eq!(
+        engine.cache().borrow().instrument_expiry_close(&id),
+        Some(&close)
+    );
 }
 
 #[rstest]

@@ -34,6 +34,7 @@ struct Settlement {
 pub struct ContractWindow {
     start: UnixNanos,
     end: UnixNanos,
+    trading_end: UnixNanos,
     option: bool,
 }
 
@@ -52,7 +53,16 @@ impl ContractWindow {
         let end = lifetime.end;
         let option = matches!(instrument, InstrumentAny::OptionContract(_));
         anyhow::ensure!(start < end, "Invalid contract lifetime for {id}");
-        Ok(Some(Self { start, end, option }))
+        let trading_end = instrument
+            .moex_trading_window()
+            .map_or(end, |window| window.end);
+        anyhow::ensure!(start < trading_end, "Invalid trading window for {id}");
+        Ok(Some(Self {
+            start,
+            end,
+            trading_end,
+            option,
+        }))
     }
 
     pub(crate) fn check_refresh(self, next: Option<Self>, id: InstrumentId) -> anyhow::Result<()> {
@@ -71,7 +81,7 @@ impl ContractWindow {
         let time = match row {
             DataRef::Bar(bar) => {
                 return Ok(self.start < bar.ts_event
-                    && bar.ts_event <= self.end
+                    && bar.ts_event <= self.trading_end
                     && bar.ts_event <= bar.ts_init);
             }
             DataRef::Quote(q) => q.ts_event,
@@ -119,7 +129,7 @@ impl ContractWindow {
     }
 
     pub(crate) fn contains_time(self, time: UnixNanos) -> bool {
-        (self.start..self.end).contains(&time)
+        (self.start..self.trading_end).contains(&time)
     }
 
     /// Tests one observation against the definition selected by its instrument ID.

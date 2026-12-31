@@ -1835,7 +1835,7 @@ impl MoexSpread {
 
             let instrument = cache.try_instrument(id)?;
             let window = instrument
-                .moex_derivative_lifetime()
+                .moex_trading_window()
                 .ok_or_else(|| anyhow::anyhow!("Missing MOEX contract lifetime for {id}"))?;
             anyhow::ensure!(
                 window.contains(&at) && instrument.ts_init() <= at,
@@ -1858,7 +1858,7 @@ impl MoexSpread {
                     at < end
                         && cache.instrument(id).is_some_and(|instrument| {
                             instrument.ts_init() <= at
-                                && instrument.moex_derivative_lifetime() == Some(start..end)
+                                && instrument.moex_trading_window() == Some(start..end)
                         })
                 })
             })
