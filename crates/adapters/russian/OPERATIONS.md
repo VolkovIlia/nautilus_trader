@@ -314,9 +314,29 @@ at the trigger.
 
 For a standalone bond strategy in BacktestEngine, BacktestNode or the
 local SandboxExecutionClient, use the strategy and execution client
-registered on the bond route. Submit a GTD stop-limit or limit-if-touched
-order with a future expiry and local bid/ask emulation on the same listing.
-Use whole lots and clean percentage prices on the bond grid.
+registered on the bond route. Submit a stop-limit or limit-if-touched
+order with local bid/ask emulation on the same listing. Use whole lots and
+clean percentage prices on the bond grid. GTD needs a future explicit expiry.
+
+For DAY, omit the expiry and supply the listing's validity windows. A
+dedicated replay accepts a `day_sessions` array in its JSON configuration.
+In Rust, set `BondStrategyReplayConfig.day_sessions` to a vector of
+`BondDaySession` values. Use an empty vector for GTD-only replay. For a
+local simulated wallet pass the array encoded as JSON to the provider's
+`sandbox_bond_routes(..., day_sessions_json=...)` in Python or call
+`sandbox_bond_routes_with_sessions` in Rust.
+
+Each row requires `instrument`, `opens_at`, `closes_at`, `available_at`
+and `source_sha256`. Use UTC nanoseconds and the lowercase SHA-256 digest
+of the source. Supply the actual DAY order validity windows for the issue
+in chronological order. Each must be published by its opening and must
+not overlap another window. An issue without windows retains GTD only.
+
+The active window is selected at admission of a direct limit or at
+release of a local trigger. The close must fall no later than settlement.
+A trigger held in the emulator has no DAY reservation until it releases.
+The ledger expires any remainder at the exclusive close before fills at
+that time. The native order retains DAY without an explicit GTD timestamp.
 
 The emulator holds the stop without reserving cash. Enable
 `StrategyConfig(manage_gtd_expiry=True)` in Python or set
@@ -355,8 +375,7 @@ To use DAY for the released limit in mixed replay, supply a
 expiry. Use the same strategy and client ID as the mixed route. The
 session applies when the trigger releases. A release outside a published
 session is denied. Any unfilled quantity expires at the exclusive session
-close before matching depth at that timestamp. The standalone calculated
-route still requires GTD.
+close before matching depth at that timestamp.
 
 For an immediate bond limit in mixed replay, select IOC or FOK without
 an expiry. A direct limit or a released stop gets one matching pass
@@ -370,7 +389,7 @@ Empty or stale books cause immediate cancellation. Later updates cannot
 fill a canceled order. After a partial sale, wait for settlement before
 reserving the same position again. Check
 `portfolio.closable_bond_positions` for the strategy's eligible cycles.
-Standalone calculated routes still require GTD.
+Standalone calculated routes do not provide IOC or FOK matching.
 
 For broker orders, use the guarded route below.
 

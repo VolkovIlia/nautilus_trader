@@ -11,8 +11,8 @@ use anyhow::Context;
 use nautilus_common::messages::execution::{
     CancelOrder, SubmitOrder,
     bond::{
-        BondCommandLane, BondExecutionCandidate, BondStrategyEvidence, BondSubmissionEvidence,
-        NativeBondExecution, SandboxBondRoute,
+        BondCommandLane, BondDaySchedule, BondDaySession, BondExecutionCandidate,
+        BondStrategyEvidence, BondSubmissionEvidence, NativeBondExecution, SandboxBondRoute,
     },
 };
 use nautilus_core::{UUID4, UnixNanos};
@@ -35,6 +35,7 @@ struct PublishedEvidence {
     book: Rc<TermsBook>,
     fee: ExactMoney,
     max_age_ns: u64,
+    schedule: Option<BondDaySchedule>,
 }
 
 impl PublishedEvidence {
@@ -69,6 +70,10 @@ impl PublishedEvidence {
 }
 
 impl BondStrategyEvidence for PublishedEvidence {
+    fn day_schedule(&self) -> Option<&BondDaySchedule> {
+        self.schedule.as_ref()
+    }
+
     fn limit_terms(
         &self,
         instrument: InstrumentId,
@@ -209,6 +214,46 @@ impl TBankInstrumentUniverse {
         commission: ExactMoney,
         max_age_ns: u64,
     ) -> anyhow::Result<Vec<SandboxBondRoute>> {
+        self.sandbox_bond_routes_with_sessions(
+            instruments,
+            account,
+            projection,
+            lane,
+            commission,
+            max_age_ns,
+            Vec::new(),
+        )
+    }
+
+    /// Build calculated routes with explicit DAY validity windows per listing.
+    /// Issues without a schedule retain GTD support only.
+    ///
+    /// # Errors
+    /// Returns an error if the route, listing or schedule is invalid.
+    #[expect(clippy::too_many_arguments)]
+    pub fn sandbox_bond_routes_with_sessions(
+        &self,
+        instruments: &[InstrumentId],
+        account: AccountId,
+        projection: &Rc<RefCell<FinancialProjection>>,
+        lane: &BondCommandLane,
+        commission: ExactMoney,
+        max_age_ns: u64,
+        day_sessions: Vec<BondDaySession>,
+    ) -> anyhow::Result<Vec<SandboxBondRoute>> {
+        let mut grouped = HashMap::<_, Vec<_>>::new();
+
+        for row in day_sessions {
+            anyhow::ensure!(
+                instruments.contains(&row.instrument),
+                "unknown sandbox DAY instrument"
+            );
+            grouped.entry(row.instrument).or_default().push(row);
+        }
+        let mut schedules = grouped
+            .into_iter()
+            .map(|(id, rows)| BondDaySchedule::new(id, rows).map(|schedule| (id, schedule)))
+            .collect::<anyhow::Result<HashMap<_, _>>>()?;
         let ledger = projection.try_borrow()?;
         anyhow::ensure!(
             !instruments.is_empty()
@@ -262,6 +307,7 @@ impl TBankInstrumentUniverse {
                     instrument,
                     book: book.clone(),
                     fee: commission,
+                    schedule: schedules.remove(&instrument),
                     max_age_ns,
                 }),
                 max_age_ns,

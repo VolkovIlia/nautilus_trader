@@ -30,7 +30,7 @@ use nautilus_common::{
     clock::Clock,
     messages::execution::{
         CancelOrder, ModifyOrder, SubmitOrder, SubmitOrderList,
-        bond::{BondCommandClock, BondCommandLane},
+        bond::{BondCommandClock, BondCommandLane, BondDaySchedule},
     },
     msgbus,
 };
@@ -1430,6 +1430,30 @@ impl DynamicBondSettlementModule {
         fee_bound: ExactMoney,
         source_sha256: String,
     ) -> anyhow::Result<super::bond_order_notifications::BondOrderNotification> {
+        self.submit_scheduled_order(
+            risk,
+            lane,
+            command,
+            bond,
+            &quote,
+            fee_bound,
+            source_sha256,
+            None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn submit_scheduled_order(
+        &self,
+        risk: &mut RiskEngine,
+        lane: &BondCommandLane,
+        command: &SubmitOrder,
+        bond: &Bond,
+        quote: &PublishedBondQuote,
+        fee_bound: ExactMoney,
+        source_sha256: String,
+        schedule: Option<&BondDaySchedule>,
+    ) -> anyhow::Result<super::bond_order_notifications::BondOrderNotification> {
         anyhow::ensure!(
             Rc::ptr_eq(risk.clock(), &self.clock)
                 && bond.id().venue == self.venue
@@ -1451,8 +1475,15 @@ impl DynamicBondSettlementModule {
             None
         };
         let command = resolved.as_ref().unwrap_or(command);
-        let event =
-            lane.submit_event(command, bond, &self.book, quote.clone(), fee_bound, &clock)?;
+        let event = lane.submit_event_with_schedule(
+            command,
+            bond,
+            &self.book,
+            quote.clone(),
+            fee_bound,
+            &clock,
+            schedule,
+        )?;
         let mut staged = state.projection.clone();
         let receipt = staged.apply(&self.book, event)?;
         anyhow::ensure!(
@@ -1466,7 +1497,7 @@ impl DynamicBondSettlementModule {
             command,
             bond,
             &self.book,
-            &quote,
+            quote,
             fee_bound,
         )?;
         let mut notifications = Vec::with_capacity(2);

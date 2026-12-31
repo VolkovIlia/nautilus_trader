@@ -2678,7 +2678,7 @@ mod tests {
 
         use nautilus_common::messages::execution::{
             CancelOrder, SubmitOrder,
-            bond::{BondCommandClock, BondCommandLane, BondExecutionCandidate},
+            bond::{BondCommandClock, BondCommandLane, BondDaySession, BondExecutionCandidate},
         };
         use nautilus_core::UUID4;
         use nautilus_model::{
@@ -2747,6 +2747,37 @@ mod tests {
             .is_err()
         );
         let route = routes(&[id], fee).unwrap().pop().unwrap();
+        assert!(route.evidence.day_schedule().is_none());
+        let scheduled = |sessions| {
+            universe.sandbox_bond_routes_with_sessions(
+                &[id],
+                account,
+                &ledger,
+                &lane,
+                fee,
+                10,
+                sessions,
+            )
+        };
+        let row = BondDaySession {
+            instrument: id,
+            opens_at: at,
+            closes_at: (at.as_u64() + 10).into(),
+            available_at: at,
+            source_sha256: "a".repeat(64),
+        };
+        let dated = scheduled(vec![row.clone()]).unwrap();
+        let schedule = dated[0].evidence.day_schedule().unwrap();
+        assert_eq!(schedule.session(id, at).unwrap().closes_at, row.closes_at);
+        assert!(schedule.session(id, row.closes_at).is_err());
+        assert!(scheduled(vec![row.clone(), row.clone()]).is_err());
+        assert!(
+            scheduled(vec![BondDaySession {
+                instrument: InstrumentId::from("OTHER.MOEX"),
+                ..row
+            }])
+            .is_err()
+        );
         let client_order_id = ClientOrderId::from("O-001");
         let init = OrderInitialized {
             trader_id: lane.trader_id,

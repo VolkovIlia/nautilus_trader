@@ -2542,6 +2542,10 @@ impl BacktestEngine {
             "register bond route before running the owning trader"
         );
         let id = bond.id();
+        anyhow::ensure!(
+            evidence.day_schedule().is_none_or(|s| s.instrument() == id),
+            "bond DAY schedule belongs to another instrument"
+        );
         let exchange = self
             .venues
             .get(&id.venue)
@@ -2583,14 +2587,15 @@ impl BacktestEngine {
                 Rc::new(move |risk, cmd| {
                     let now = risk.clock().borrow().timestamp_ns();
                     let input = submit_evidence.submission(cmd, now)?;
-                    submit_module.submit_native_order(
+                    submit_module.submit_scheduled_order(
                         risk,
                         &submit_lane,
                         cmd,
                         &bond,
-                        input.quote,
+                        &input.quote,
                         input.fee_bound,
                         input.source_sha256,
+                        submit_evidence.day_schedule(),
                     )?;
                     Ok(())
                 }),
@@ -2639,10 +2644,14 @@ impl BacktestEngine {
                     Ok(())
                 }),
             )?;
-        self.kernel
-            .cache
-            .borrow_mut()
-            .bind_calculated_bond_route(id, strategy, client);
+        {
+            let mut cache = self.kernel.cache.borrow_mut();
+            if preview_evidence.day_schedule().is_some() {
+                cache.bind_scheduled_bond_route(id, strategy, client);
+            } else {
+                cache.bind_calculated_bond_route(id, strategy, client);
+            }
+        }
         self.kernel
             .portfolio()
             .bind_bond_order_evidence(account, id, strategy, &preview_evidence);

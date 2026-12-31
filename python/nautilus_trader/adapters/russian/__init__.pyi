@@ -1277,6 +1277,7 @@ class TBankInstrumentProvider:
         opening_rub_nanos: int,
         commission_rub_nanos: int,
         max_age_ns: int,
+        day_sessions_json: str | None = None,
     ) -> common.SandboxBondRoutes: ...
     def preview_bond_limit(
         self,

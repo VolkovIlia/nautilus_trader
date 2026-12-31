@@ -4323,6 +4323,7 @@ for boundary in (3, 4):
                 amount_nanos: 4_000_000_000_000,
             },
             terms,
+            day_sessions: Vec::new(),
             settlements: [2_u64, 3, 4, 7, 8]
                 .into_iter()
                 .map(|at| MixedBondSettlementEvidence {

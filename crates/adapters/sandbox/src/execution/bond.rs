@@ -260,13 +260,19 @@ impl BondSession {
                     let Some(session) = session.upgrade() else {
                         return;
                     };
-                    let expiry = session
-                        .cache
-                        .borrow()
-                        .order(&accepted.client_order_id)
-                        .and_then(|o| o.expire_time());
-                    let result = expiry
-                        .ok_or_else(|| anyhow::anyhow!("missing accepted bond expiry"))
+                    // DAY orders have no explicit native expiry. The ledger owns the
+                    // validated deadline for both DAY and GTD reservations.
+                    let result = route
+                        .lane
+                        .financial_order_id(route.instrument, accepted.client_order_id)
+                        .and_then(|key| {
+                            route
+                                .projection
+                                .try_borrow()?
+                                .reserved_bond_order(&key)
+                                .and_then(|order| order.expires_at)
+                                .ok_or_else(|| anyhow::anyhow!("missing accepted bond expiry"))
+                        })
                         .and_then(|at| session.arm(&route, at));
                     if let Err(e) = result {
                         session.fail(&e);

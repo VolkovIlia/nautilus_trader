@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 
 use anyhow::Context;
 pub use nautilus_common::messages::execution::bond::{
-    BondExecutionCandidate, BondStrategyEvidence, BondSubmissionEvidence,
+    BondDaySchedule, BondDaySession, BondExecutionCandidate, BondStrategyEvidence,
+    BondSubmissionEvidence,
 };
 use nautilus_common::messages::execution::{CancelOrder, SubmitOrder, bond::NativeBondExecution};
 use nautilus_core::{UUID4, UnixNanos};
@@ -48,6 +49,8 @@ pub struct BondStrategyReplayConfig {
     pub opening: ExactMoney,
     pub terms: Vec<DatedTerms>,
     pub settlements: Vec<MixedBondSettlementEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub day_sessions: Vec<BondDaySession>,
     pub order_fee: ExactMoney,
     pub fee_available_at: UnixNanos,
     pub fee_source_sha256: String,
@@ -69,6 +72,7 @@ pub(crate) struct ReplayEvidence {
     book: TermsBook,
     instrument: InstrumentId,
     settlements: BTreeMap<UnixNanos, MixedBondSettlementEvidence>,
+    schedule: Option<BondDaySchedule>,
     fee: ExactMoney,
     source: String,
     max_age_ns: u64,
@@ -120,7 +124,11 @@ impl BondStrategyReplayConfig {
                 "invalid or duplicate bond settlement evidence"
             );
         }
+        let schedule = (!self.day_sessions.is_empty())
+            .then(|| BondDaySchedule::new(bond.id(), self.day_sessions.clone()))
+            .transpose()?;
         Ok(ReplayEvidence {
+            schedule,
             book,
             instrument: bond.id(),
             settlements,
@@ -143,6 +151,10 @@ impl ReplayEvidence {
 }
 
 impl BondStrategyEvidence for ReplayEvidence {
+    fn day_schedule(&self) -> Option<&BondDaySchedule> {
+        self.schedule.as_ref()
+    }
+
     fn limit_terms(
         &self,
         instrument: InstrumentId,

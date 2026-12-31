@@ -4876,7 +4876,7 @@ impl PyTBankInstrumentProvider {
         clippy::needless_pass_by_value,
         reason = "PyO3 extracts an owned sequence"
     )]
-    #[pyo3(signature=(instrument_ids, *, account_id,trader_id,strategy_id,client_id,dataset,opening_rub_nanos,commission_rub_nanos,max_age_ns))]
+    #[pyo3(signature=(instrument_ids, *, account_id,trader_id,strategy_id,client_id,dataset,opening_rub_nanos,commission_rub_nanos,max_age_ns,day_sessions_json=None))]
     fn sandbox_bond_routes(
         &self,
         instrument_ids: Vec<InstrumentId>,
@@ -4888,6 +4888,7 @@ impl PyTBankInstrumentProvider {
         opening_rub_nanos: i128,
         commission_rub_nanos: i128,
         max_age_ns: u64,
+        day_sessions_json: Option<&str>,
     ) -> PyResult<PySandboxBondRoutes> {
         use std::{cell::RefCell, rc::Rc};
 
@@ -4916,13 +4917,18 @@ impl PyTBankInstrumentProvider {
             client_id: Some(client_id),
         };
         self.universe
-            .sandbox_bond_routes(
+            .sandbox_bond_routes_with_sessions(
                 &instrument_ids,
                 account_id,
                 &Rc::new(RefCell::new(wallet)),
                 &lane,
                 rub(commission_rub_nanos),
                 max_age_ns,
+                day_sessions_json
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(to_pyvalue_err)?
+                    .unwrap_or_default(),
             )
             .map(PySandboxBondRoutes)
             .map_err(to_pyvalue_err)

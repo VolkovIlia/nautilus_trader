@@ -33,8 +33,8 @@ use nautilus_common::{
             BatchModifyOrders, ModifyOrder, PARAMS_CLOSE_POSITION, SubmitOrder, SubmitOrderList,
             TradingCommand,
             bond::{
-                BondCommandClock, BondCommandLane, BondStrategyEvidence, SandboxBondRoute,
-                publish_bond_observations,
+                BondCommandClock, BondCommandLane, BondDaySchedule, BondStrategyEvidence,
+                SandboxBondRoute, publish_bond_observations,
             },
         },
         system::trading::TradingStateChanged,
@@ -1162,6 +1162,7 @@ impl RiskEngine {
     /// # Errors
     /// Returns an error if the ledger is unbound or the route is incompatible or duplicated.
     pub fn register_sandbox_bond_route(&mut self, route: SandboxBondRoute) -> anyhow::Result<()> {
+        self.validate_sandbox_bond_route(&route)?;
         let SandboxBondRoute {
             instrument,
             account,
@@ -1171,17 +1172,6 @@ impl RiskEngine {
             evidence,
             max_age_ns,
         } = route;
-        {
-            let ledger = projection.try_borrow()?;
-            let (client, venue) = self.cache.borrow().sandbox_bond_owner(account, &ledger)?;
-            anyhow::ensure!(
-                lane.scope == *ledger.scope()
-                    && lane.client_id == Some(client)
-                    && instrument.venue == venue
-                    && (1..=120_000_000_000).contains(&max_age_ns),
-                "invalid sandbox bond strategy route"
-            );
-        }
         let list: BondListSubmitRoute = {
             let lane = lane.clone();
             let projection = Rc::clone(&projection);
@@ -1248,6 +1238,7 @@ impl RiskEngine {
                     input.fee_bound,
                     &clock,
                     max_age_ns,
+                    evidence.day_schedule(),
                 )?;
                 drop(ledger);
                 publish_bond_observations(&events);
@@ -1256,11 +1247,36 @@ impl RiskEngine {
         )?;
         self.register_bond_list_route(instrument, list)?;
         self.register_bond_modifications_route(instrument, modify)?;
-        self.cache
-            .borrow_mut()
-            .bind_calculated_bond_route(instrument, strategy, client);
+        {
+            let mut cache = self.cache.borrow_mut();
+            if source.day_schedule().is_some() {
+                cache.bind_scheduled_bond_route(instrument, strategy, client);
+            } else {
+                cache.bind_calculated_bond_route(instrument, strategy, client);
+            }
+        }
         self.portfolio
             .bind_bond_order_evidence(account, instrument, strategy, &source);
+        Ok(())
+    }
+
+    fn validate_sandbox_bond_route(&self, route: &SandboxBondRoute) -> anyhow::Result<()> {
+        let ledger = route.projection.try_borrow()?;
+        let (client, venue) = self
+            .cache
+            .borrow()
+            .sandbox_bond_owner(route.account, &ledger)?;
+        anyhow::ensure!(
+            route.lane.scope == *ledger.scope()
+                && route.lane.client_id == Some(client)
+                && route.instrument.venue == venue
+                && route
+                    .evidence
+                    .day_schedule()
+                    .is_none_or(|s| s.instrument() == route.instrument)
+                && (1..=120_000_000_000).contains(&route.max_age_ns),
+            "invalid sandbox bond strategy route"
+        );
         Ok(())
     }
 
@@ -1284,7 +1300,7 @@ impl RiskEngine {
         max_age_ns: u64,
     ) -> anyhow::Result<FinancialReceipt> {
         let (receipt, events) = self.commit_reserve_sandbox_bond_order(
-            account, projection, lane, command, book, quote, fee_bound, clock, max_age_ns,
+            account, projection, lane, command, book, quote, fee_bound, clock, max_age_ns, None,
         )?;
         publish_bond_observations(&events);
         Ok(receipt)
@@ -1302,6 +1318,7 @@ impl RiskEngine {
         fee_bound: ExactMoney,
         clock: &BondCommandClock,
         max_age_ns: u64,
+        schedule: Option<&BondDaySchedule>,
     ) -> anyhow::Result<(FinancialReceipt, Vec<OrderEventAny>)> {
         let now = self.clock.borrow().timestamp_ns();
         let (bond, resolved) = {
@@ -1314,7 +1331,6 @@ impl RiskEngine {
                     && clock.at <= now
                     && (1..=120_000_000_000).contains(&max_age_ns)
                     && now.as_u64() - clock.at.as_u64() <= max_age_ns
-                    && command.order_init.expire_time.is_some_and(|at| now < at)
                     && projection.next_bond_deadline().is_none_or(|at| now < at)
                     && fee_bound.amount_nanos >= 0,
                 "sandbox bond command outside owner, clock or fee bounds"
@@ -1348,9 +1364,23 @@ impl RiskEngine {
             }
             (bond.clone(), resolved)
         };
-        let event = lane.submit_event(&resolved, &bond, book, quote.clone(), fee_bound, clock)?;
+        let event = lane.submit_event_with_schedule(
+            &resolved,
+            &bond,
+            book,
+            quote.clone(),
+            fee_bound,
+            clock,
+            schedule,
+        )?;
         let mut staged = projection.clone();
         let receipt = staged.apply(book, event)?;
+        // The live clock can advance between the quote and risk checks. Check
+        // the resolved deadline, including a DAY close, before committing.
+        anyhow::ensure!(
+            staged.next_bond_deadline().is_some_and(|at| now < at),
+            "sandbox bond deadline elapsed during admission"
+        );
         anyhow::ensure!(
             receipt.revision > projection.revision(),
             "duplicate sandbox bond command"
@@ -1699,8 +1729,15 @@ impl RiskEngine {
             // The cache and evidence retain the list. The financial journal
             // reserves each independent child with its own position and expiry.
             order.order_init.order_list_id = None;
-            let event =
-                lane.submit_event(order, &bond, book, input.quote, input.fee_bound, &clock)?;
+            let event = lane.submit_event_with_schedule(
+                order,
+                &bond,
+                book,
+                input.quote,
+                input.fee_bound,
+                &clock,
+                evidence.day_schedule(),
+            )?;
             staged.apply(book, event)?;
 
             if command.client_id.is_none()

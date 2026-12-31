@@ -7837,14 +7837,16 @@ def _bond_stop_strategy(
     events: list[tuple[str, int]],
     *,
     touched: bool = False,
+    day: bool = False,
 ) -> Strategy:
     class BondStop(Strategy):
         def on_start(self) -> None:
             supports = self.cache.supports_bond_trigger_tif
             assert supports(bond.id, self.strategy_id, TimeInForce.GTD, client)
             assert not supports(bond.id, self.strategy_id, TimeInForce.GTD)
-            for tif in (TimeInForce.DAY, TimeInForce.IOC, TimeInForce.FOK):
-                assert not supports(bond.id, self.strategy_id, tif, client)
+            assert supports(bond.id, self.strategy_id, TimeInForce.DAY, client) == day
+            assert not supports(bond.id, self.strategy_id, TimeInForce.IOC, client)
+            assert not supports(bond.id, self.strategy_id, TimeInForce.FOK, client)
             self.subscribe_quotes(bond.id)
 
         def on_quote(self, quote: QuoteTick) -> None:
@@ -7863,8 +7865,8 @@ def _bond_stop_strategy(
                         trigger_price=Price.from_str("65.00"),
                         trigger_type=TriggerType.BID_ASK,
                         emulation_trigger=TriggerType.BID_ASK,
-                        time_in_force=TimeInForce.GTD,
-                        expire_time=108,
+                        time_in_force=TimeInForce.DAY if day else TimeInForce.GTD,
+                        expire_time=None if day else 108,
                     ),
                     client_id=client,
                 )
@@ -7878,6 +7880,9 @@ def _bond_stop_strategy(
         def on_order_accepted(self, event) -> None:
             events.append(("accepted", event.ts_event))
 
+        def on_order_expired(self, event) -> None:
+            events.append(("expired", event.ts_event))
+
         def on_order_denied(self, event) -> None:
             events.append(("denied", event.ts_event))
 
@@ -7889,9 +7894,11 @@ def _bond_stop_strategy(
 
 @pytest.mark.parametrize("runner", ["engine", "node", "stream", "missing_terms", "unfunded"])
 @pytest.mark.parametrize("touched", [False, True])
+@pytest.mark.parametrize("close", [None, 103, 104, 108, 111])
 def test_bond_stop_limit_reserves_at_release_and_fills_on_next_quote(
     runner: str,
     touched: bool,
+    close: int | None,
     tmp_path: Path,
 ) -> None:
     """
@@ -7927,6 +7934,17 @@ def test_bond_stop_limit_reserves_at_release_and_fills_on_next_quote(
         ],
     }
 
+    if close is not None:
+        replay["day_sessions"] = [
+            {
+                "instrument": str(bond.id),
+                "opens_at": 102,
+                "closes_at": close,
+                "available_at": 101,
+                "source_sha256": "c" * 64,
+            },
+        ]
+
     if runner == "missing_terms":
         replay["settlements"] = replay["settlements"][1:]
     elif runner == "unfunded":
@@ -7946,7 +7964,14 @@ def test_bond_stop_limit_reserves_at_release_and_fills_on_next_quote(
     ]
 
     events: list[tuple[str, int]] = []
-    strategy = _bond_stop_strategy(bond, client, strategy_id, events, touched=touched)
+    strategy = _bond_stop_strategy(
+        bond,
+        client,
+        strategy_id,
+        events,
+        touched=touched,
+        day=close is not None,
+    )
     wire = json.dumps(replay)
     config = BacktestEngineConfig(bypass_logging=True, run_analysis=False)
     if runner in ("engine", "missing_terms", "unfunded"):
@@ -7993,11 +8018,20 @@ def test_bond_stop_limit_reserves_at_release_and_fills_on_next_quote(
     assert wallet is not None
     rub = Currency.from_str("RUB")
 
-    if runner in ("missing_terms", "unfunded"):
+    if runner in ("missing_terms", "unfunded") or close in (103, 111):
         assert events == [("released", 103), ("denied", 103)]
         assert wallet.balance_total(rub) == Money.from_str(
             "1 RUB" if runner == "unfunded" else "10000 RUB",
         )
+    elif close == 104:
+        assert events == [
+            ("released", 103),
+            ("submitted", 103),
+            ("accepted", 103),
+            ("expired", 104),
+        ]
+        assert wallet.balance_total(rub) == Money.from_str("10000 RUB")
+        assert wallet.balance_free(rub) == Money.from_str("10000 RUB")
     else:
         assert events == [("released", 103), ("submitted", 103), ("accepted", 103), ("filled", 104)]
         assert wallet.balance_total(rub) == Money.from_str("3469.70 RUB")

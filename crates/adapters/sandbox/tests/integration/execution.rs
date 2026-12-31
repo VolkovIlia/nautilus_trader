@@ -25,13 +25,14 @@ use std::{
 
 use nautilus_common::{
     cache::Cache,
-    clients::ExecutionClient,
+    clients::{DataClient, ExecutionClient},
     clock::{Clock, VirtualClock},
     config::ConfigError,
     factories::SimulatedExecutionClientFactory,
     live::set_exec_event_sender,
     messages::{
         ExecutionEvent,
+        data::{SubscribeQuotes, UnsubscribeQuotes},
         execution::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
             GenerateOrderStatusReportBuilder, GenerateOrderStatusReportsBuilder, ModifyOrder,
@@ -43,12 +44,13 @@ use nautilus_common::{
         stubs::get_typed_into_message_saving_handler, switchboard, typed_handler::TypedIntoHandler,
     },
     runner::{
-        SyncTradingCommandSender, TimeEventMessage, TimeEventSender, drain_trading_cmd_queue,
-        replace_exec_cmd_sender, replace_time_event_sender,
+        SyncDataCommandSender, SyncTradingCommandSender, TimeEventMessage, TimeEventSender,
+        drain_data_cmd_queue, drain_trading_cmd_queue, get_data_cmd_sender,
+        replace_data_cmd_sender, replace_exec_cmd_sender, replace_time_event_sender,
     },
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos};
-use nautilus_data::engine::DataEngine;
+use nautilus_data::{client::DataClientAdapter, engine::DataEngine};
 #[cfg(feature = "python")]
 use nautilus_execution::python::{
     fee::{PythonFeeModel, fee_model_any_to_pyobject},
@@ -2413,6 +2415,75 @@ fn sandbox_bond_definition(id: InstrumentId) -> (Bond, TermsBook) {
     (bond, book)
 }
 
+// The emulator requests a quote stream even when the test supplies deterministic ticks.
+struct BondQuoteClient {
+    instrument: InstrumentId,
+    connected: bool,
+    subscribed: Rc<Cell<bool>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl DataClient for BondQuoteClient {
+    fn client_id(&self) -> ClientId {
+        ClientId::from("BOND-QUOTES")
+    }
+
+    fn venue(&self) -> Option<Venue> {
+        Some(self.instrument.venue)
+    }
+
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        self.connected = false;
+        Ok(())
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.stop()
+    }
+
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        self.stop()
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn is_disconnected(&self) -> bool {
+        !self.connected
+    }
+
+    async fn connect(&mut self) -> anyhow::Result<()> {
+        self.connected = true;
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.stop()
+    }
+
+    fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cmd.instrument_ids == [self.instrument],
+            "wrong bond quote listing"
+        );
+        self.subscribed.set(true);
+        Ok(())
+    }
+
+    fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cmd.instrument_ids == [self.instrument],
+            "wrong bond quote listing"
+        );
+        Ok(())
+    }
+}
+
 #[rstest]
 #[case::full(1, false, false)]
 #[case::partial(2, true, false)]
@@ -2420,19 +2491,19 @@ fn sandbox_bond_definition(id: InstrumentId) -> (Bond, TermsBook) {
 #[case::full_only(2, false, false)]
 #[tokio::test(flavor = "current_thread")]
 async fn test_live_node_sandbox_bond_route(
+    #[values(false, true)] day: bool,
     #[case] units: u32,
     #[case] allow_partial: bool,
     #[case] cancel_remainder: bool,
     #[values("single", "batch", "all", "stop")] group: &str,
-    trader_id: TraderId,
     account_id: AccountId,
     client_id: ClientId,
 ) {
     use nautilus_common::{
         enums::Environment,
         messages::execution::bond::{
-            BondCommandLane, BondExecutionCandidate, BondStrategyEvidence, BondSubmissionEvidence,
-            NativeBondExecution, SandboxBondRoute,
+            BondCommandLane, BondDaySchedule, BondDaySession, BondExecutionCandidate,
+            BondStrategyEvidence, BondSubmissionEvidence, NativeBondExecution, SandboxBondRoute,
         },
     };
     use nautilus_live::node::LiveNode;
@@ -2445,9 +2516,13 @@ async fn test_live_node_sandbox_bond_route(
         identifiers::Symbol,
     };
 
-    struct Evidence(bool);
+    struct Evidence(bool, Option<BondDaySchedule>);
 
     impl BondStrategyEvidence for Evidence {
+        fn day_schedule(&self) -> Option<&BondDaySchedule> {
+            self.1.as_ref()
+        }
+
         fn submission(
             &self,
             cmd: &SubmitOrder,
@@ -2552,6 +2627,7 @@ async fn test_live_node_sandbox_bond_route(
         &book,
     )
     .unwrap();
+    let trader_id = trader_id();
     let strategy_id = StrategyId::from("BOND-001");
     let scope = FinancialScope {
         dataset: "session".into(),
@@ -2566,6 +2642,26 @@ async fn test_live_node_sandbox_bond_route(
         FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![cash]).unwrap(),
     ));
     let book = Rc::new(book);
+    let open = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+    let close = UnixNanos::from(open.as_u64() + 60_000_000_000);
+    let schedule = day.then(|| {
+        BondDaySchedule::new(
+            id,
+            vec![BondDaySession {
+                instrument: id,
+                opens_at: open,
+                closes_at: close,
+                available_at: open,
+                source_sha256: "a".repeat(64),
+            }],
+        )
+        .unwrap()
+    });
+    let tif = if day {
+        TimeInForce::Day
+    } else {
+        TimeInForce::Gtd
+    };
     let route = SandboxBondRoute {
         instrument: id,
         account: account_id,
@@ -2577,7 +2673,7 @@ async fn test_live_node_sandbox_bond_route(
             client_id: Some(client_id),
         },
         book: book.clone(),
-        evidence: Rc::new(Evidence(allow_partial)),
+        evidence: Rc::new(Evidence(allow_partial, schedule)),
         max_age_ns: 1_000_000_000,
     };
     let mut config = create_config(trader_id, account_id, id.venue);
@@ -2598,10 +2694,36 @@ async fn test_live_node_sandbox_bond_route(
         .unwrap()
         .build()
         .unwrap();
+    let subscribed = Rc::new(Cell::new(false));
+    let quotes = BondQuoteClient {
+        instrument: id,
+        connected: false,
+        subscribed: subscribed.clone(),
+    };
+    let adapter = DataClientAdapter::new(
+        quotes.client_id(),
+        quotes.venue(),
+        false,
+        false,
+        Box::new(quotes),
+    );
+    node.kernel()
+        .data_engine
+        .borrow_mut()
+        .register_client(adapter, Some(id.venue));
     let cache = node.kernel().cache();
     cache.borrow_mut().add_bond_definition(bond, &book).unwrap();
     node.start().await.unwrap();
 
+    assert_eq!(
+        cache.borrow().supports_bond_trigger_tif(
+            id,
+            strategy_id,
+            Some(client_id),
+            TimeInForce::Day
+        ),
+        day
+    );
     let mut portfolio = node.kernel().portfolio().clone_shallow();
     let snapshots = portfolio.snapshots(&account_id);
     assert_eq!(snapshots.len(), 1);
@@ -2617,7 +2739,11 @@ async fn test_live_node_sandbox_bond_route(
             ("LIST-A", 1),
             ("LIST-B", if group == "batch" { 2 } else { 1 }),
         ] {
-            let order = OrderTestBuilder::new(OrderType::Limit)
+            let mut builder = OrderTestBuilder::new(OrderType::Limit);
+            if !day {
+                builder.expire_time((now.as_u64() + 60_000_000_000).into());
+            }
+            let order = builder
                 .trader_id(trader_id)
                 .strategy_id(strategy_id)
                 .instrument_id(id)
@@ -2626,8 +2752,7 @@ async fn test_live_node_sandbox_bond_route(
                 .side(OrderSide::Buy)
                 .quantity(Quantity::from(count))
                 .price(Price::from("99.00"))
-                .time_in_force(TimeInForce::Gtd)
-                .expire_time((now.as_u64() + 60_000_000_000).into())
+                .time_in_force(tif)
                 .ts_init(now)
                 .build();
             cache
@@ -2752,9 +2877,9 @@ async fn test_live_node_sandbox_bond_route(
             order_side: OrderSide::Buy,
             order_type: OrderType::Limit,
             quantity: Quantity::from(units),
-            time_in_force: TimeInForce::Gtd,
+            time_in_force: tif,
             price: Some(Price::from("99.00")),
-            expire_time: Some((now.as_u64() + 60_000_000_000).into()),
+            expire_time: (!day).then_some((now.as_u64() + 60_000_000_000).into()),
             event_id: UUID4::new(),
             ts_event: now,
             ts_init: now,
@@ -2795,8 +2920,17 @@ async fn test_live_node_sandbox_bond_route(
                 MessagingSwitchboard::risk_engine_queue_execute(),
                 handler,
             );
-            let mut emulator = node.kernel().order_emulator.get_emulator_mut();
-            emulator.handle_submit_order(&submit);
+            // This test drives the kernel between start and stop without running
+            // the async dispatch loop. Process the subscription before the quote.
+            let sender = get_data_cmd_sender();
+            replace_data_cmd_sender(Arc::new(SyncDataCommandSender));
+            node.kernel()
+                .order_emulator
+                .get_emulator_mut()
+                .handle_submit_order(&submit);
+            replace_data_cmd_sender(sender);
+            drain_data_cmd_queue();
+            assert!(subscribed.get());
             assert_eq!(
                 cache.borrow().order(&order_id).unwrap().status(),
                 OrderStatus::Emulated
@@ -2813,7 +2947,7 @@ async fn test_live_node_sandbox_bond_route(
                 at,
             );
             cache.borrow_mut().add_quote(trigger).unwrap();
-            emulator.on_quote_tick(trigger);
+            msgbus::publish_quote(switchboard::get_quotes_topic(id), &trigger);
             let commands = queued.get_messages();
             let [TradingCommand::SubmitOrder(released)] = commands.as_slice() else {
                 panic!("expected exactly one released bond limit");
@@ -2834,6 +2968,23 @@ async fn test_live_node_sandbox_bond_route(
         );
         assert_eq!(projection.borrow().reserved_bond_orders().count(), 1);
 
+        if day {
+            let cache = cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            assert_eq!(order.time_in_force(), TimeInForce::Day);
+            assert_eq!(order.expire_time(), None);
+            assert_eq!(
+                projection
+                    .borrow()
+                    .reserved_bond_orders()
+                    .next()
+                    .unwrap()
+                    .1
+                    .expires_at,
+                Some(close)
+            );
+        }
+
         if execute {
             let timestamp = node.kernel().clock().borrow().timestamp_ns();
             let tick = QuoteTick::new(
@@ -2845,7 +2996,7 @@ async fn test_live_node_sandbox_bond_route(
                 timestamp,
                 timestamp,
             );
-            msgbus::publish_quote(format!("data.quotes.{}.{id}", id.venue).into(), &tick);
+            msgbus::publish_quote(switchboard::get_quotes_topic(id), &tick);
 
             if units == 2 {
                 let status = if allow_partial {
@@ -2884,14 +3035,14 @@ async fn test_live_node_sandbox_bond_route(
                 let mut next = tick;
                 next.ts_event = node.kernel().clock().borrow().timestamp_ns();
                 next.ts_init = next.ts_event;
-                msgbus::publish_quote(format!("data.quotes.{}.{id}", id.venue).into(), &next);
+                msgbus::publish_quote(switchboard::get_quotes_topic(id), &next);
                 assert_eq!(cache.borrow().order(&order_id).unwrap().status(), status);
 
                 if !cancel_remainder {
                     next.ask_size = Quantity::from(2);
                     next.ts_event = node.kernel().clock().borrow().timestamp_ns();
                     next.ts_init = next.ts_event;
-                    msgbus::publish_quote(format!("data.quotes.{}.{id}", id.venue).into(), &next);
+                    msgbus::publish_quote(switchboard::get_quotes_topic(id), &next);
                 }
             }
 
@@ -3001,17 +3152,20 @@ async fn test_live_node_sandbox_bond_route(
     );
     assert_eq!(portfolio.net_position(&id), Decimal::from(quantity));
     node.stop().await.unwrap();
+    assert_eq!(subscribed.get(), group == "stop");
 }
 
 #[rstest]
-#[case::fill(OrderStatus::Filled, 1)]
-#[case::resize_sale(OrderStatus::Filled, 2)]
-#[case::cancel(OrderStatus::Canceled, 1)]
-#[case::expire(OrderStatus::Expired, 1)]
+#[case::fill(OrderStatus::Filled, 1, false)]
+#[case::resize_sale(OrderStatus::Filled, 2, false)]
+#[case::cancel(OrderStatus::Canceled, 1, false)]
+#[case::expire(OrderStatus::Expired, 1, false)]
+#[case::session_close(OrderStatus::Expired, 1, true)]
 #[tokio::test]
 async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     #[case] outcome: OrderStatus,
     #[case] units: u32,
+    #[case] day: bool,
     #[values(false, true)] implicit: bool,
     #[values(false, true)] reducing: bool,
     trader_id: TraderId,
@@ -3020,8 +3174,8 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     use nautilus_common::{
         cache::netting_position_id,
         messages::execution::bond::{
-            BondCommandClock, BondCommandLane, BondStrategyEvidence, BondSubmissionEvidence,
-            SandboxBondRoute,
+            BondCommandClock, BondCommandLane, BondDaySchedule, BondDaySession,
+            BondStrategyEvidence, BondSubmissionEvidence, SandboxBondRoute,
         },
     };
     use nautilus_model::{
@@ -3036,11 +3190,16 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
 
     struct Evidence {
+        schedule: Option<BondDaySchedule>,
         quote: RefCell<PublishedBondQuote>,
         fee: ExactMoney,
     }
 
     impl BondStrategyEvidence for Evidence {
+        fn day_schedule(&self) -> Option<&BondDaySchedule> {
+            self.schedule.as_ref()
+        }
+
         fn submission(
             &self,
             cmd: &SubmitOrder,
@@ -3129,9 +3288,13 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
         order_side: OrderSide::Buy,
         order_type: OrderType::Limit,
         quantity: Quantity::from(units),
-        time_in_force: TimeInForce::Gtd,
+        time_in_force: if day {
+            TimeInForce::Day
+        } else {
+            TimeInForce::Gtd
+        },
         price: Some(Price::from("99.00")),
-        expire_time: Some(5_u64.into()),
+        expire_time: (!day).then_some(5_u64.into()),
         ts_event: now,
         ts_init: now,
         ..Default::default()
@@ -3183,6 +3346,19 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
     };
     let ledger = Rc::new(RefCell::new(projection.clone()));
     let evidence = Rc::new(Evidence {
+        schedule: day.then(|| {
+            BondDaySchedule::new(
+                id,
+                vec![BondDaySession {
+                    instrument: id,
+                    opens_at: now,
+                    closes_at: 5.into(),
+                    available_at: 1.into(),
+                    source_sha256: "a".repeat(64),
+                }],
+            )
+            .unwrap()
+        }),
         quote: RefCell::new(quote.clone()),
         fee,
     });
@@ -3270,7 +3446,15 @@ async fn test_sandbox_bond_native_risk_quote_and_portfolio(
 
     if !implicit {
         let event = lane
-            .submit_event(&command, &bond, &book, quote.clone(), fee, &clock)
+            .submit_event_with_schedule(
+                &command,
+                &bond,
+                &book,
+                quote.clone(),
+                fee,
+                &clock,
+                evidence.day_schedule(),
+            )
             .unwrap();
         let mut staged = ledger.borrow().clone();
         staged.apply(&book, event).unwrap();

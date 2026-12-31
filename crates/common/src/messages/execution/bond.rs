@@ -133,6 +133,77 @@ pub struct BondExecutionCandidate<'a> {
     pub now: UnixNanos,
 }
 
+/// One published validity window for DAY orders in a single bond.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BondDaySession {
+    pub instrument: InstrumentId,
+    pub opens_at: UnixNanos,
+    pub closes_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub source_sha256: String,
+}
+
+/// Validated, ordered DAY windows for one calculated bond route.
+#[derive(Clone, Debug)]
+pub struct BondDaySchedule {
+    instrument: InstrumentId,
+    sessions: Vec<BondDaySession>,
+}
+
+impl BondDaySchedule {
+    /// Validate a single listing's published windows without assuming a trading calendar.
+    ///
+    /// # Errors
+    /// Returns an error if windows are absent, unsourced, late, unordered or overlapping.
+    pub fn new(instrument: InstrumentId, sessions: Vec<BondDaySession>) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !sessions.is_empty()
+                && sessions.iter().all(|row| {
+                    row.instrument == instrument
+                        && !row.available_at.is_zero()
+                        && row.available_at <= row.opens_at
+                        && row.opens_at < row.closes_at
+                        && row.source_sha256.len() == 64
+                        && row
+                            .source_sha256
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                && sessions
+                    .windows(2)
+                    .all(|pair| pair[0].closes_at <= pair[1].opens_at),
+            "invalid or overlapping bond DAY session"
+        );
+        Ok(Self {
+            instrument,
+            sessions,
+        })
+    }
+
+    /// Listing whose orders can use this schedule.
+    #[must_use]
+    pub fn instrument(&self) -> InstrumentId {
+        self.instrument
+    }
+
+    /// Return the published session that includes submission or trigger release.
+    ///
+    /// # Errors
+    /// Returns an error if the listing differs or the timestamp falls outside all sessions.
+    pub fn session(
+        &self,
+        instrument: InstrumentId,
+        at: UnixNanos,
+    ) -> anyhow::Result<&BondDaySession> {
+        let index = self.sessions.partition_point(|row| row.closes_at <= at);
+        self.sessions
+            .get(index)
+            .filter(|row| instrument == self.instrument && row.opens_at <= at)
+            .context("no published bond DAY session at submission")
+    }
+}
+
 /// Independently supplied settlement-date quote and fee ceiling.
 #[derive(Clone, Debug)]
 pub struct BondSubmissionEvidence {
@@ -145,6 +216,11 @@ pub struct BondSubmissionEvidence {
 /// Implementations must not use future publications or synthesize missing
 /// settlement terms. No broker interaction is authorized by this trait.
 pub trait BondStrategyEvidence {
+    /// Optional published DAY windows for this route. GTD needs no calendar.
+    fn day_schedule(&self) -> Option<&BondDaySchedule> {
+        None
+    }
+
     /// Resolve terms for an indicative limit without constructing an order.
     /// Only published evidence at the supplied simulation time is eligible.
     ///
@@ -215,7 +291,7 @@ pub trait BondStrategyEvidence {
 }
 
 impl BondCommandLane {
-    /// Resolve a cached direct limit or a locally released GTD stop for dated admission.
+    /// Resolve a cached direct limit or a locally released bond trigger for dated admission.
     /// The original stop and its release stay intact in the native cache.
     ///
     /// # Errors
@@ -414,6 +490,25 @@ impl BondCommandLane {
         fee_bound: ExactMoney,
         clock: &BondCommandClock,
     ) -> anyhow::Result<FinancialEvent> {
+        self.submit_event_with_schedule(command, bond, book, limit, fee_bound, clock, None)
+    }
+
+    /// Reserve a GTD or DAY limit using the route's published session at admission.
+    /// The native order retains its original time in force and explicit expiry.
+    ///
+    /// # Errors
+    /// Returns an error if instructions or evidence are invalid or expiry follows settlement.
+    #[expect(clippy::too_many_arguments)]
+    pub fn submit_event_with_schedule(
+        &self,
+        command: &SubmitOrder,
+        bond: &Bond,
+        book: &TermsBook,
+        limit: PublishedBondQuote,
+        fee_bound: ExactMoney,
+        clock: &BondCommandClock,
+        schedule: Option<&BondDaySchedule>,
+    ) -> anyhow::Result<FinancialEvent> {
         self.check_owner(command.trader_id, command.strategy_id, command.client_id)?;
         let init = &command.order_init;
         anyhow::ensure!(
@@ -458,13 +553,17 @@ impl BondCommandLane {
                 && init.exec_spawn_id.is_none(),
             "unsupported native bond instructions"
         );
-        anyhow::ensure!(
-            init.order_type == OrderType::Limit && init.time_in_force == TimeInForce::Gtd,
-            "only explicit GTD limit orders are supported"
-        );
-        let expiration = init
-            .expire_time
-            .context("missing explicit bond order expiration")?;
+        anyhow::ensure!(init.order_type == OrderType::Limit, "expected a bond limit");
+        let expiration = match (init.time_in_force, init.expire_time) {
+            (TimeInForce::Gtd, Some(at)) => at,
+            (TimeInForce::Day, None) => {
+                schedule
+                    .context("missing bond DAY schedule")?
+                    .session(command.instrument_id, clock.at)?
+                    .closes_at
+            }
+            _ => anyhow::bail!("bond limit requires DAY or an explicit GTD deadline"),
+        };
         anyhow::ensure!(
             clock.at < expiration && expiration <= limit.settlement_at,
             "bond order expires outside its settlement window"
@@ -766,6 +865,58 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::*;
+
+    #[rstest::rstest]
+    fn bond_day_sessions_require_published_disjoint_windows_for_one_issue() {
+        let id = InstrumentId::from("OFZ.MOEX");
+        let other = InstrumentId::from("OTHER.MOEX");
+        let window = |opens_at: u64, closes_at: u64| BondDaySession {
+            instrument: id,
+            opens_at: opens_at.into(),
+            closes_at: closes_at.into(),
+            available_at: 1.into(),
+            source_sha256: "f".repeat(64),
+        };
+        let build = |rows| BondDaySchedule::new(id, rows);
+        let schedule = build(vec![window(2, 4), window(4, 6), window(7, 9)]).unwrap();
+
+        for (at, close) in [(2_u64, 4_u64), (3, 4), (4, 6), (7, 9)] {
+            assert_eq!(
+                schedule.session(id, at.into()).unwrap().closes_at.as_u64(),
+                close
+            );
+        }
+
+        for at in [1_u64, 6, 9] {
+            assert!(schedule.session(id, at.into()).is_err());
+        }
+        assert!(schedule.session(other, 2.into()).is_err());
+
+        for invalid in [
+            vec![],
+            vec![window(2, 2)],
+            vec![window(2, 4), window(3, 5)],
+            vec![window(4, 6), window(2, 4)],
+            vec![BondDaySession {
+                instrument: other,
+                ..window(2, 4)
+            }],
+            vec![BondDaySession {
+                available_at: 0.into(),
+                ..window(2, 4)
+            }],
+            vec![BondDaySession {
+                available_at: 3.into(),
+                ..window(2, 4)
+            }],
+            vec![BondDaySession {
+                source_sha256: "z".repeat(64),
+                ..window(2, 4)
+            }],
+        ] {
+            assert!(build(invalid).is_err());
+        }
+    }
 
     #[rstest::rstest]
     fn everdeep_bond_native_commands_reserve_and_cancel() {

@@ -2835,7 +2835,7 @@ that cycle. Existing title, collateral, rate and monetary limits still apply.
 Pending bond purchases cannot fund a sale before settlement.
 
 On dedicated bond replays and simulated LiveNode cash accounts, use a GTD
-reduce-only sale in REDUCING. The risk engine requires a matching opening
+or scheduled DAY reduce-only sale in REDUCING. The risk engine requires a matching opening
 fill on the original route and enough settled, unreserved title in the same
 cycle. An existing reduce-only sale can be repriced or reduced in size.
 A halted engine denies new submissions. Cancels remain available in
@@ -5398,7 +5398,7 @@ orders are outside this direct mixed replay route.
 ### Independent lists on a dedicated simulated bond account
 
 In a dedicated bond backtest or local sandbox, submit independent GTD
-limits for one issue through the same list API. Each leg needs current
+or scheduled DAY limits for one issue through the same list API. Each leg needs current
 settlement evidence, a fee ceiling and a separate position cycle.
 Omit the position ID on a NETTING account to assign the same
 `P-<client_order_id>` identities as in mixed replay. The admission
