@@ -3199,6 +3199,14 @@ impl Cache {
         Ok(())
     }
 
+    fn accepts_price_time(&self, id: &InstrumentId, event: UnixNanos, received: UnixNanos) -> bool {
+        id.venue.as_str() != "MOEX"
+            || self
+                .instruments
+                .get(id)
+                .is_none_or(|instrument| instrument.accepts_price_time(event, received))
+    }
+
     fn accepts_lifecycle_time(
         &self,
         id: &InstrumentId,
@@ -3582,6 +3590,9 @@ impl Cache {
     ///
     /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_greeks(&mut self, greeks: GreeksData) -> anyhow::Result<()> {
+        if !self.accepts_price_time(&greeks.instrument_id, greeks.ts_event, greeks.ts_init) {
+            return Ok(());
+        }
         log::debug!("Adding `GreeksData` {}", greeks.instrument_id);
 
         if self
@@ -3601,11 +3612,17 @@ impl Cache {
 
     /// Gets the greeks data for the `instrument_id`.
     pub fn greeks(&self, instrument_id: &InstrumentId) -> Option<GreeksData> {
-        self.greeks.get(instrument_id).cloned()
+        self.greeks
+            .get(instrument_id)
+            .filter(|row| self.accepts_price_time(instrument_id, row.ts_event, row.ts_init))
+            .cloned()
     }
 
     /// Adds exchange-provided option greeks to the cache.
     pub fn add_option_greeks(&mut self, greeks: OptionGreeks) {
+        if !self.accepts_price_time(&greeks.instrument_id, greeks.ts_event, greeks.ts_init) {
+            return;
+        }
         log::debug!("Adding `OptionGreeks` {}", greeks.instrument_id);
         self.option_greeks.insert(greeks.instrument_id, greeks);
     }
@@ -3613,7 +3630,9 @@ impl Cache {
     /// Gets a reference to the exchange-provided option greeks for the `instrument_id`.
     #[must_use]
     pub fn option_greeks(&self, instrument_id: &InstrumentId) -> Option<&OptionGreeks> {
-        self.option_greeks.get(instrument_id)
+        self.option_greeks
+            .get(instrument_id)
+            .filter(|row| self.accepts_price_time(instrument_id, row.ts_event, row.ts_init))
     }
 
     /// Adds the `yield_curve` data to the cache.
@@ -8991,11 +9010,20 @@ impl Cache {
     /// belongs to another issue or its event follows its receipt.
     #[must_use]
     pub fn price(&self, instrument_id: &InstrumentId, price_type: PriceType) -> Option<Price> {
+        self.price_at_receipt(instrument_id, price_type, None)
+    }
+
+    // Apply the valuation cutoff to the same observation selected for price().
+    // Never replace a rejected observation with an older insertion.
+    pub(crate) fn price_at_receipt(
+        &self,
+        instrument_id: &InstrumentId,
+        price_type: PriceType,
+        cutoff: Option<UnixNanos>,
+    ) -> Option<Price> {
         let visible = |event, received| {
-            instrument_id.venue.as_str() != "MOEX"
-                || self
-                    .instrument(instrument_id)
-                    .is_none_or(|instrument| instrument.accepts_price_time(event, received))
+            self.accepts_price_time(instrument_id, event, received)
+                && cutoff.is_none_or(|at| event <= received && received <= at)
         };
         let quote = || {
             self.quote(instrument_id)

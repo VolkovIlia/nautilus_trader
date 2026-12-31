@@ -22685,3 +22685,51 @@ fn test_moex_contract_close_and_gap_before_definition(mut cache: Cache) {
         .unwrap();
     assert!(cache.trading_status_recovery(&id).is_none());
 }
+
+#[rstest]
+#[case::prior_issue(9, 12, false)]
+#[case::activation(10, 10, true)]
+#[case::delayed(19, 25, true)]
+#[case::expiration(20, 20, false)]
+#[case::inverted(15, 14, false)]
+fn test_moex_contract_greeks(
+    mut cache: Cache,
+    #[case] event: u64,
+    #[case] received: u64,
+    #[case] visible: bool,
+) {
+    let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+    option.id = InstrumentId::from("SR280CA7-SPBOPT.MOEX");
+    option.activation_ns = 10.into();
+    option.expiration_ns = 20.into();
+    let id = option.id;
+    let update = |cache: &mut Cache, event: u64, received: u64| {
+        cache.add_option_greeks(OptionGreeks {
+            instrument_id: id,
+            ts_event: event.into(),
+            ts_init: received.into(),
+            ..Default::default()
+        });
+        cache
+            .add_greeks(GreeksData {
+                instrument_id: id,
+                ts_event: event.into(),
+                ts_init: received.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    };
+
+    update(&mut cache, event, received);
+    cache
+        .add_instrument(InstrumentAny::OptionContract(option))
+        .unwrap();
+    assert_eq!(cache.greeks(&id).is_some(), visible);
+    assert_eq!(cache.option_greeks(&id).is_some(), visible);
+
+    update(&mut cache, 11, 11);
+    update(&mut cache, event, received);
+    let expected = UnixNanos::from(if visible { event } else { 11 });
+    assert_eq!(cache.greeks(&id).unwrap().ts_event, expected);
+    assert_eq!(cache.option_greeks(&id).unwrap().ts_event, expected);
+}

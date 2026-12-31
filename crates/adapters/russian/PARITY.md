@@ -388,9 +388,18 @@ too old for valuation. Portfolio filters match the exact raw underlying or
 the listing symbol including its board. Portfolio greeks include the signed
 position quantity and contract multiplier. For example, a single long contract
 with a multiplier of 100 contributes 100 times the instrument delta.
-Unmapped instruments retain the
-standard pricing and filtering behavior. This uses the platform's European
-pricing model and caller-supplied rates. It does not supply broker greeks.
+This uses the platform's European pricing model and caller-supplied rates.
+
+Pass `cache_greeks=True` to store the calculated sensitivities. In both
+Python strategies and Rust actors, read the calculated result with
+`self.cache.greeks(option_id)` (Rust takes a reference to the ID).
+Use `self.cache.option_greeks(option_id)` for the separate exchange feed.
+Either lookup can return `None`. A local calculation leaves the exchange
+feed unchanged. For registered MOEX derivatives both lookups check the
+event against the active issue and reject events later than receipt.
+When valuing a MOEX option at an explicit time, the calculator excludes
+later cached greeks and later direct premium and underlying observations.
+A previously stored result alone does not establish freshness.
 
 A change to the captured final trading time, futures delivery type or underlying
 position UID requires a reviewed reference. Existing snapshots without these

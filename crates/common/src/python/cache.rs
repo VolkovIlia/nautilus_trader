@@ -23,8 +23,9 @@ use nautilus_core::python::to_pyvalue_err;
 use nautilus_model::defi::{Pool, PoolProfiler};
 use nautilus_model::{
     data::{
-        Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentClose,
-        InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
+        Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
+        InstrumentClose, InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
+        option_chain::OptionGreeks,
     },
     enums::{AggregationSource, OmsType, OrderSide, PositionSide, PriceType, TimeInForce},
     identifiers::{
@@ -530,6 +531,18 @@ impl PyCache {
             .borrow()
             .funding_rate_at_index(&instrument_id, index)
             .copied()
+    }
+
+    /// Returns the latest calculated greeks for the current instrument, if available.
+    #[pyo3(name = "greeks")]
+    fn py_greeks(&self, instrument_id: InstrumentId) -> Option<GreeksData> {
+        self.0.borrow().greeks(&instrument_id)
+    }
+
+    /// Returns exchange-provided option greeks for the current instrument, if available.
+    #[pyo3(name = "option_greeks")]
+    fn py_option_greeks(&self, instrument_id: InstrumentId) -> Option<OptionGreeks> {
+        self.0.borrow().option_greeks(&instrument_id).copied()
     }
 
     /// Returns cached funding rate updates for the `instrument_id` in reverse insertion order.
@@ -2940,6 +2953,18 @@ impl Cache {
     #[pyo3(name = "funding_rate")]
     fn py_funding_rate(&self, instrument_id: InstrumentId) -> Option<FundingRateUpdate> {
         self.funding_rate(&instrument_id).copied()
+    }
+
+    /// Gets the greeks data for the `instrument_id`.
+    #[pyo3(name = "greeks")]
+    fn py_greeks(&self, instrument_id: InstrumentId) -> Option<GreeksData> {
+        self.greeks(&instrument_id)
+    }
+
+    /// Gets a reference to the exchange-provided option greeks for the `instrument_id`.
+    #[pyo3(name = "option_greeks")]
+    fn py_option_greeks(&self, instrument_id: InstrumentId) -> Option<OptionGreeks> {
+        self.option_greeks(&instrument_id).copied()
     }
 
     /// Returns cached funding rate updates for the `instrument_id` in reverse insertion order.

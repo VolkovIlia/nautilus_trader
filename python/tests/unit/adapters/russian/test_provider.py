@@ -112,6 +112,7 @@ from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OptionChainSlice
+from nautilus_trader.model import OptionGreeks
 from nautilus_trader.model import OptionSeriesId
 from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderBook
@@ -5416,6 +5417,48 @@ async def test_refresh_option_chain_rejects_bad_scope_before_io(conflict: str) -
         await history.refresh_active_derivatives(source)
 
 
+def test_option_greeks_strategy_cache() -> None:
+    """
+    Expose the same exchange observation through the callback and strategy cache.
+    """
+    listing = _premium_option_listing()
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["option", listing]]), 100)
+    key = provider.mappings[0][0]
+    leg = provider.load_reference(key, json.dumps({"instrument": listing}), 101)
+    seen = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_option_greeks(key)
+
+        def on_option_greeks(self, greeks: OptionGreeks) -> None:
+            cached = self.cache.option_greeks(key)
+            assert cached is not None
+            assert cached.ts_event == greeks.ts_event
+            assert cached.delta == greeks.delta
+            assert self.cache.greeks(key) is None
+            seen.append(cached.ts_init)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=key.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(leg)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data([OptionGreeks(key, -0.5, 0.1, 0.2, -0.3, ts_event=200, ts_init=201)])
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert seen == [201]
+
+
 class _OptionTradeReplay(Strategy):
     sources: dict[InstrumentId, tuple[InstrumentId, int]]
     valued: set[InstrumentId]
@@ -5459,6 +5502,11 @@ class _OptionTradeReplay(Strategy):
             assert greeks is not None
             assert greeks.underlying_price == float(trade.price.as_decimal())
             assert greeks.delta < 0
+            cached = self.cache.greeks(option_id)
+            assert cached is not None
+            assert cached.delta == greeks.delta
+            assert cached.ts_init == greeks.ts_init
+            assert self.cache.option_greeks(option_id) is None
 
             # A cached result cannot make a trade or quote visible before receipt.
             with pytest.raises(ValueError, match="invalid or stale underlying trade"):

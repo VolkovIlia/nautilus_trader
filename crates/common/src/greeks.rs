@@ -536,7 +536,7 @@ impl GreeksCalculator {
         // Unshocked cached greeks don't use the underlying, so skip resolving it
         if use_cached_greeks
             && !has_shocks
-            && let Some(mut cached_greeks) = self.cache.borrow().greeks(&instrument_id)
+            && let Some(mut cached_greeks) = self.cached_greeks_at(&instrument, valuation_time)
         {
             check_option_greeks_data(&cached_greeks)?;
             if let Some(pos) = position {
@@ -672,6 +672,16 @@ impl GreeksCalculator {
             )?,
             price_as_f64(trade.price, source, "underlying trade")?,
         ))
+    }
+
+    fn cached_greeks_at(
+        &self,
+        instrument: &InstrumentAny,
+        valuation_time: UnixNanos,
+    ) -> Option<GreeksData> {
+        self.cache.borrow().greeks(&instrument.id()).filter(|row| {
+            instrument.moex_derivative_lifetime().is_none() || row.ts_init <= valuation_time
+        })
     }
 
     fn check_option_valuation(
@@ -850,18 +860,18 @@ impl GreeksCalculator {
     ) -> anyhow::Result<(GreeksData, f64, bool)> {
         let instrument_id = instrument.id();
 
-        if use_cached_greeks {
+        if use_cached_greeks
+            && let Some(cached_greeks) = self.cached_greeks_at(instrument, valuation_time)
+        {
             let cache = self.cache.borrow();
-            if let Some(cached_greeks) = cache.greeks(&instrument_id) {
-                check_option_greeks_data(&cached_greeks)?;
-                let db_dr = f64::from(u8::from(
-                    flat_dividend_yield.is_some()
-                        || cache
-                            .yield_curve_for_instrument(&underlying_instrument_id)
-                            .is_some(),
-                ));
-                return Ok((cached_greeks, db_dr, false));
-            }
+            check_option_greeks_data(&cached_greeks)?;
+            let db_dr = f64::from(u8::from(
+                flat_dividend_yield.is_some()
+                    || cache
+                        .yield_curve_for_instrument(&underlying_instrument_id)
+                        .is_some(),
+            ));
+            return Ok((cached_greeks, db_dr, false));
         }
 
         let expiry_date = Offset::UTC.to_datetime(expiration.to_datetime_utc()).date();
@@ -898,10 +908,15 @@ impl GreeksCalculator {
         {
             self.trade_source_prices(instrument, source, UnixNanos::from(until), valuation_time)?
         } else {
-            let option_price = self
-                .get_price(&instrument_id)?
+            let cutoff = instrument
+                .moex_derivative_lifetime()
+                .map(|_| valuation_time);
+            let premium = self
+                .price_at_receipt(&instrument_id, cutoff)
                 .ok_or_else(|| anyhow::anyhow!("No price available for {instrument_id}"))?;
-            let underlying_price = self.get_underlying_price(underlying_instrument_id, currency)?;
+            let option_price = price_as_f64(premium, instrument_id, "cached price")?;
+            let underlying_price =
+                self.get_underlying_price(underlying_instrument_id, currency, cutoff)?;
 
             (option_price, underlying_price)
         };
@@ -912,9 +927,7 @@ impl GreeksCalculator {
         }
 
         let seed_vol = if update_vol {
-            self.cache
-                .borrow()
-                .greeks(&instrument_id)
+            self.cached_greeks_at(instrument, valuation_time)
                 .map(|greeks| greeks.vol)
         } else {
             None
@@ -1070,10 +1083,11 @@ impl GreeksCalculator {
         &self,
         underlying_instrument_id: InstrumentId,
         currency: Currency,
+        cutoff: Option<UnixNanos>,
     ) -> anyhow::Result<f64> {
         let cache = self.cache.borrow();
         let underlying = cache.instrument(&underlying_instrument_id);
-        let price = self.get_price_object(&underlying_instrument_id);
+        let price = self.price_at_receipt(&underlying_instrument_id, cutoff);
 
         if let Some(underlying) = underlying {
             check_price_currency(underlying.id(), underlying.quote_currency(), currency)?;
@@ -1635,10 +1649,18 @@ impl GreeksCalculator {
     }
 
     fn get_price_object(&self, instrument_id: &InstrumentId) -> Option<Price> {
+        self.price_at_receipt(instrument_id, None)
+    }
+
+    fn price_at_receipt(
+        &self,
+        instrument_id: &InstrumentId,
+        cutoff: Option<UnixNanos>,
+    ) -> Option<Price> {
         let cache = self.cache.borrow();
         let price = cache
-            .price(instrument_id, PriceType::Mid)
-            .or_else(|| cache.price(instrument_id, PriceType::Last));
+            .price_at_receipt(instrument_id, PriceType::Mid, cutoff)
+            .or_else(|| cache.price_at_receipt(instrument_id, PriceType::Last, cutoff));
 
         // For index-class futures, prefer tradable quotes over the published index
         // price since index price is the spot level and may diverge from futures basis.
@@ -1650,8 +1672,10 @@ impl GreeksCalculator {
                 return price;
             }
 
-            if let Some(index_price) = cache.index_price(instrument_id) {
-                return Some(index_price.value);
+            if let Some(index_price) =
+                cache.price_at_receipt(instrument_id, PriceType::Index, cutoff)
+            {
+                return Some(index_price);
             }
         }
 
@@ -1731,6 +1755,12 @@ fn option_expiration(
 
     if valuation_time >= expiration {
         return Err(OptionValuationError::Expired(instrument.id()));
+    }
+
+    if !instrument.accepts_price_time(valuation_time, valuation_time) {
+        return Err(OptionValuationError::InvalidInput(
+            "valuation before activation",
+        ));
     }
 
     Ok(expiration)
@@ -1986,6 +2016,84 @@ mod tests {
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         GreeksCalculator::new(cache, clock)
+    }
+
+    #[rstest]
+    fn test_moex_contract_greeks_index_fallback() {
+        let calculator = create_test_calculator();
+        let mut future = nautilus_model::instruments::stubs::futures_contract_es(
+            Some(10.into()),
+            Some(20.into()),
+        );
+        future.id = InstrumentId::from("MXM8-SPBFUT.MOEX");
+        let id = future.id;
+        let price = Price::from("100.00");
+        calculator
+            .cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::FuturesContract(future))
+            .unwrap();
+
+        for (event, received, valid) in [
+            (9_u64, 10_u64, false),
+            (10, 10, true),
+            (15, 14, false),
+            (20, 20, false),
+        ] {
+            calculator
+                .cache
+                .borrow_mut()
+                .add_index_price(IndexPriceUpdate::new(
+                    id,
+                    price,
+                    event.into(),
+                    received.into(),
+                ))
+                .unwrap();
+            assert_eq!(calculator.get_price_object(&id), valid.then_some(price));
+        }
+    }
+
+    #[rstest]
+    fn test_moex_contract_greeks_before_receipt() {
+        let now = UnixNanos::from(utc_timestamp(2025, 3, 8, 12, 0, 0));
+        let mut option =
+            option_with_expiration("SR280CA7-SPBOPT.MOEX", now + DurationNanos::from_days(30));
+        let id = option.id;
+        let underlying = InstrumentId::from("AAPL.OPRA");
+        option.underlying_instrument_id = Some(underlying);
+        let cache = setup_cache_with_option_and_quotes(option, underlying, now);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let calculator = GreeksCalculator::new(cache.clone(), clock);
+        let value = |at| {
+            InstrumentGreeksParams::builder()
+                .instrument_id(id)
+                .ts_event(at)
+                .cache_greeks(true)
+                .use_cached_greeks(true)
+                .build()
+                .calculate(&calculator)
+        };
+        let before = now - DurationNanos::from_secs(1);
+        assert!(value(before).is_err());
+        assert_eq!(value(now).unwrap().ts_init, now);
+        assert!(value(before).is_err());
+        assert_eq!(cache.borrow().greeks(&id).unwrap().ts_init, now);
+    }
+
+    #[rstest]
+    fn test_moex_contract_greeks_activation() {
+        let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+        option.id = InstrumentId::from("SR280CA7-SPBOPT.MOEX");
+        option.activation_ns = 10.into();
+        option.expiration_ns = 20.into();
+        let instrument = InstrumentAny::OptionContract(option);
+        assert!(option_expiration(&instrument, 9.into()).is_err());
+        assert_eq!(
+            option_expiration(&instrument, 10.into()).unwrap(),
+            UnixNanos::from(20)
+        );
+        assert!(option_expiration(&instrument, 20.into()).is_err());
     }
 
     #[rstest]
