@@ -739,3 +739,86 @@ async def test_history_trade_cache(feed: tuple[FastMCP, Mock], tmp_path: Path) -
             "cache_directory": tmp_path,
             "offline": True,
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "board", "route"),
+    [
+        ("Etfs", "TQBR", ("stock", "shares", "TQBR")),
+        ("Etfs", "TQTF", ("stock", "shares", "TQTF")),
+        ("Bonds", "TQOB", ("stock", "bonds", "TQOB")),
+        ("Bonds", "TQCB", ("stock", "bonds", "TQCB")),
+        ("Futures", "SPBFUT", ("futures", "forts", "RFUD")),
+        ("Options", "SPBOPT", ("futures", "options", "ROPD")),
+        ("Bonds", "TQBR", None),
+        ("Currencies", "CETS", None),
+        ("Options", "SPBFUT", None),
+    ],
+)
+async def test_history_bars_iss_listing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    board: str,
+    route: tuple[str, str, str] | None,
+) -> None:
+    """
+    Preserve board identity and restrict reused derivative tickers to one contract.
+    """
+    server, broker, provider = _derivative_feed(
+        tmp_path,
+        monkeypatch,
+        family=family,
+        ticker="TEST",
+        board=board,
+        uid="test",
+    )
+    minute = 60 * 10**9
+    end = NOW // minute * minute
+    start = end - minute
+
+    query = {
+        "uid": "test",
+        "interval": "1-MINUTE",
+        "source": "moex_iss",
+        "start_ns": str(start),
+        "end_ns": str(end),
+    }
+
+    security = Mock(wraps=market.MoexSecurity)
+    monkeypatch.setattr(market, "MoexSecurity", security)
+    history = Mock()
+    history.replay.return_value = []
+    history.to_archive.return_value = ("b" * 64, b"")
+    iss = Mock()
+    iss.history = AsyncMock(return_value=history)
+    monkeypatch.setattr(market, "MoexHistoryClient", Mock(return_value=iss))
+
+    async with create_connected_server_and_client_session(server) as client:
+        if route is None:
+            assert (await client.call_tool("market.history_bars", query)).isError
+            broker.moex_instruments_by_uid.assert_not_awaited()
+            security.assert_not_called()
+            return
+
+        if family in {"Futures", "Options"}:
+            for window in (
+                None,
+                (start + 1, end, end),
+                (start, end - 1, end),
+                (start, end, end - 1),
+            ):
+                provider.derivative_trading_window_ns.return_value = window
+                assert (await client.call_tool("market.history_bars", query)).isError
+            iss.history.assert_not_awaited()
+            provider.derivative_trading_window_ns.return_value = (start, end, end)
+
+        result = await client.call_tool("market.history_bars", query)
+        assert not result.isError
+        assert result.structuredContent is not None
+        assert result.structuredContent["rows"] == []
+        assert result.structuredContent["instrument_id"] == f"TEST-{board}.MOEX"
+        security.assert_called_with(*route, "TEST")
+        iss.history.assert_awaited_once()
+        broker.history.assert_not_called()

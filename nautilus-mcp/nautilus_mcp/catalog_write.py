@@ -48,6 +48,8 @@ from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import _series
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import Key
+from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.model import Bar
@@ -64,6 +66,7 @@ if TYPE_CHECKING:
     from nautilus_mcp.server import Reference
 
 
+HistorySource = Literal["tbank_sandbox", "moex_iss"]
 MAX_ROWS = 250_000
 MINUTE = 60_000_000_000
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -81,11 +84,12 @@ class Artifact(BaseModel, strict=True, extra="forbid"):
 
 class HistoryWindow(BaseModel, strict=True, extra="forbid"):
     """
-    Request sandbox history by inclusive UTC candle close times in nanoseconds.
+    Request share history by inclusive UTC candle close times in nanoseconds.
     """
 
     first_close_ns: Nanos
     last_close_ns: Nanos
+    source: HistorySource = "tbank_sandbox"
 
 
 class Header(BaseModel, strict=True, extra="forbid"):
@@ -105,7 +109,7 @@ class Publication(BaseModel):
     """
 
     series: str
-    source: Literal["catalog.export", "tbank_sandbox"]
+    source: Literal["catalog.export", "tbank_sandbox", "moex_iss"]
     sha256: Digest
     inserted: int
     first_init_ns: str
@@ -346,6 +350,7 @@ class Batch:
     bars: list[Bar]
     evidence: bytes
     delay: int | None
+    source: HistorySource | None = None
     repair: bool = False
 
 
@@ -443,7 +448,7 @@ class Journal:
 
             receipt = Publication(
                 series=series,
-                source="catalog.export" if delay is None else "tbank_sandbox",
+                source=batch.source or "catalog.export",
                 sha256=hashlib.sha256(evidence).hexdigest(),
                 inserted=inserted,
                 first_init_ns=str(bars[0].ts_init),
@@ -481,6 +486,12 @@ async def _history(
         or right + delay > time.time_ns()
     ):
         raise ValueError("Invalid share history range")
+    iss = window.source == "moex_iss"
+    if iss and (
+        reference.board != "TQBR" or reference.native_id != f"{reference.ticker}-TQBR.MOEX"
+    ):
+        raise ValueError("Expected a TQBR share for ISS")
+
     series = _series({reference.native_id}, reference.native_id, interval)
     symbol = InstrumentId.from_str(reference.native_id)
     provider, (instrument,) = await client.moex_shares([symbol])
@@ -498,16 +509,22 @@ async def _history(
         BarType.from_str(series),
         instrument.price_precision,
         instrument.size_precision,
-        str(instrument.lot_size),
+        "1" if iss else str(instrument.lot_size),
     )
 
-    history = await client.history(
-        reference.uid,
-        mapping,
-        datetime.fromtimestamp((left - period) // 10**9, UTC),
-        datetime.fromtimestamp(right // 10**9, UTC),
-        max_requests=2,
-    )
+    start = datetime.fromtimestamp((left - period) // 10**9, UTC)
+    end = datetime.fromtimestamp(right // 10**9, UTC)
+
+    if iss:
+        history = await MoexHistoryClient(timeout_secs=12).history(
+            MoexSecurity("stock", "shares", "TQBR", reference.ticker),
+            mapping,
+            start,
+            end,
+            max_pages=8,
+        )
+    else:
+        history = await client.history(reference.uid, mapping, start, end, max_requests=2)
     bars = history.replay(assumed_delay_ns=delay)
     if not bars or bars[0].ts_event < left or bars[-1].ts_event > right:
         raise ValueError("Unexpected history coverage")
@@ -570,7 +587,16 @@ class Publisher:
         bars, archive = await _history(self.client, reference, interval, window, self.delay_ns)
         if repair and (bars[0].ts_event != left or bars[-1].ts_event != right):
             raise ValueError("Missing source boundary bars")
-        return Batch(reference, period, bars, archive, self.delay_ns, repair=repair)
+
+        return Batch(
+            reference,
+            period,
+            bars,
+            archive,
+            self.delay_ns,
+            source=window.source,
+            repair=repair,
+        )
 
     async def publish(
         self,
@@ -601,7 +627,8 @@ class Publisher:
                 params = [
                     "repair" if repair else "history",
                     series,
-                    artifact.model_dump(),
+                    # Keep existing T-Bank request identities stable across upgrades.
+                    artifact.model_dump(exclude_defaults=True),
                     self.delay_ns,
                 ]
             request = json.dumps([*params, self.catalog.quality.sha256])
@@ -670,7 +697,7 @@ def register_publications(
         idempotency_key: Key,
     ) -> Publication:
         """
-        Import a trusted export or fetch a sandbox share history window.
+        Import a trusted export or fetch a share history window from T-Bank or ISS.
         """
         return await publisher.publish(instrument_id, interval, artifact, idempotency_key)
 
@@ -678,17 +705,19 @@ def register_publications(
         return
 
     @server.tool(name="market.gap_repair", annotations=online)
-    async def gap_repair(
+    async def gap_repair(  # noqa: PLR0913 - Preserve the flat MCP tool schema.
         instrument_id: str,
         interval: Interval,
         left_ns: Nanos,
         right_ns: Nanos,
         idempotency_key: Key,
+        *,
+        source: HistorySource = "tbank_sandbox",
     ) -> Publication:
         """
-        Recover share bars between stored UTC event times from sandbox history.
+        Recover share bars between stored UTC event times from T-Bank or ISS.
         """
-        window = HistoryWindow(first_close_ns=left_ns, last_close_ns=right_ns)
+        window = HistoryWindow(first_close_ns=left_ns, last_close_ns=right_ns, source=source)
         return await publisher.publish(
             instrument_id,
             interval,

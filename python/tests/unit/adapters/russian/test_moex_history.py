@@ -55,7 +55,7 @@ SECURITY = MoexSecurity("stock", "shares", "TQBR", "SBER")
 MAPPING = RussianBarMapping(BAR_TYPE, 2, 0, "1")
 
 
-def _archive(start=START, precision=2, multiplier="1", volume=30):
+def _archive(start=START, precision=2, multiplier="1", volume=30, *, last_second=3599):
     end = start + HOUR
     metadata = json.dumps(
         [
@@ -82,7 +82,7 @@ def _archive(start=START, precision=2, multiplier="1", volume=30):
         100,
         volume,
         local_start.strftime("%Y-%m-%d %H:00:00"),
-        local_start.strftime("%Y-%m-%d %H:59:59"),
+        (local_start + timedelta(seconds=last_second)).strftime("%Y-%m-%d %H:%M:%S"),
     ]
 
     received = int(end.timestamp()) * 10**9 + 1000
@@ -110,12 +110,20 @@ def _load(start=START, precision=2, multiplier="1", volume=30):
     )
 
 
-def test_iss_receipt_and_exclusive_close_are_distinct() -> None:
+@pytest.mark.parametrize("last_second", [3599, 1282, 0])
+def test_iss_receipt_and_exclusive_close_are_distinct(last_second: int) -> None:
     """
     Preserve the exchange close when modeling a different receipt time.
     """
-    history = _load()
-    archive, digest = _archive()
+    archive, digest = _archive(last_second=last_second)
+    history = MoexCandleHistory.from_archive(
+        archive,
+        digest,
+        security=SECURITY,
+        mapping=MAPPING,
+        start=START,
+        end=START + HOUR,
+    )
     assert history.to_archive() == (digest, archive)
     assert len(history.receipts) == 2
     close = int((START + HOUR).timestamp()) * 10**9

@@ -162,6 +162,10 @@ Use a delay from zero up to but excluding one minute. Actual receipt times
 are unknown. Supply an artifact with `first_close_ns` and `last_close_ns`
 as inclusive UTC event times in nanosecond strings spanning at most one
 day of candles. The server verifies the listing, lot and tick before replay.
+For TQBR shares set `source="moex_iss"` inside the import artifact or as a
+top-level argument to `market.gap_repair`. The default is `tbank_sandbox`.
+The journal retains the selected source's original archive alongside the
+receipt. Changing source requires a new key. No automatic fallback occurs.
 
 For `market.gap_repair`, replace the artifact with `left_ns` and `right_ns`
 from two stored boundary candles. Use `ts_event` for both. The source must
@@ -394,8 +398,15 @@ a local archive or catalog write permission. Supply the catalog `uid`,
 `interval` (`1-MINUTE` or `1-HOUR`), and whole-minute UTC nanosecond strings
 for `start_ns` and `end_ns`. Request up to 240 whole periods. The window
 excludes the starting close and includes the ending close. The default source
-is `tbank_sandbox`. Choose `moex_iss` for TQBR shares. Both paths verify the
-current broker listing and lot. Check changes to historical lot sizes
+is `tbank_sandbox`. Choose `moex_iss` for TQBR shares, TQBR or TQTF funds,
+TQOB or TQCB bonds, SPBFUT futures (RFUD) and SPBOPT options (ROPD).
+The ISS derivative window must fit inside the current contract lifetime.
+An empty board stays empty. For CETS use T-Bank because ISS can omit
+volume. Sparse ISS candles become available only after the full interval
+and receipt, even when the exchange reports an earlier end. Rebuild any
+derived datasets with the new decoder and assign a new dataset revision.
+
+Both paths verify the current broker listing and lot. Check changes to historical lot sizes
 separately. The response includes the source archive digest. The receipt
 clock reflects the download. For historical replay use a versioned catalog
 with an explicit availability policy. Remote reads leave it unchanged.

@@ -3119,6 +3119,29 @@ mod tests {
             CacheMutationRecoveryClass::SnapshotOwned,
             &[],
         ),
+        // Reported client registration restores the listing set and release policies.
+        // The default binding delegates to the same explicit stop route registration.
+        cache_mutation(
+            "bind_reported_bond_routes",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
+            "bind_reported_bond_stop_routes",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        // LiveNode registers sandbox risk routes with the configured expiry schedule.
+        cache_mutation(
+            "bind_calculated_bond_route",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
+            "bind_scheduled_bond_route",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
         cache_mutation(
             // The sandbox client binds its calculated ledger when registering the route.
             "bind_sandbox_bond_account",
@@ -3574,6 +3597,17 @@ mod tests {
                 PAYLOAD_TYPE_ORDER_FILLED,
                 PAYLOAD_TYPE_ORDER_FILL_VOIDED,
             ],
+        ),
+        // Only BacktestEngine registers immediate and atomic simulated bond releases.
+        cache_mutation(
+            "bind_immediate_bond_route",
+            CacheMutationRecoveryClass::BacktestOnly,
+            &[],
+        ),
+        cache_mutation(
+            "bind_fok_bond_route",
+            CacheMutationRecoveryClass::BacktestOnly,
+            &[],
         ),
         // The dated backtest modules own these order mirrors. Mixed backtests can restore
         // their mirrors from the dated module's checkpoint.

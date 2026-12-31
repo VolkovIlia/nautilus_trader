@@ -228,16 +228,39 @@ async def test_malformed_bar_import(tmp_path: Path, reference: Catalog) -> None:
     assert not list(target.rglob("*.parquet"))
 
 
+def _history_request(tool: str, origin: str | None) -> dict:
+    selection = {} if origin is None else {"source": origin}
+
+    if tool == "catalog.import":
+        return QUERY | {
+            "artifact": {
+                "first_close_ns": str(START),
+                "last_close_ns": str(START + 2 * STEP),
+                **selection,
+            },
+            "idempotency_key": "import",
+        }
+    return QUERY | {
+        "left_ns": str(START),
+        "right_ns": str(START + 2 * STEP),
+        "idempotency_key": "repair",
+        **selection,
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode",
     ["download", "omission", "inside", "between", "conflict", "changed_lot", "missing"],
 )
+@pytest.mark.parametrize("origin", ["tbank_sandbox", "moex_iss"])
 async def test_gap_repair(
     tmp_path: Path,
     reference: Catalog,
     share_definition: dict,
     mode: str,
+    origin: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Fill only missing bars with price, lot and receipt evidence from the source.
@@ -257,6 +280,9 @@ async def test_gap_repair(
     snapshot.replay.return_value = source
     snapshot.to_archive.return_value = (hashlib.sha256(b"native").hexdigest(), b"native")
     market.history = AsyncMock(return_value=snapshot)
+    iss = Mock()
+    iss.history = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(catalog_write, "MoexHistoryClient", Mock(return_value=iss))
     target = tmp_path / "stage"
     server = _server(target, reference, market)
     catalog = ParquetDataCatalog(str(target))
@@ -268,19 +294,9 @@ async def test_gap_repair(
     elif mode != "download":
         catalog.write_bars([_bar(0), _bar(2)] if mode != "missing" else [_bar(0)])
     before = catalog.query_bars([SERIES])
-    args = QUERY | {
-        "left_ns": str(START),
-        "right_ns": str(START + 2 * STEP),
-        "idempotency_key": "repair",
-    }
-    tool = "market.gap_repair"
+    tool = "catalog.import" if mode == "download" else "market.gap_repair"
+    args = _history_request(tool, None if origin == "tbank_sandbox" else origin)
 
-    if mode == "download":
-        tool = "catalog.import"
-        args = QUERY | {
-            "artifact": {"first_close_ns": str(START), "last_close_ns": str(START + 2 * STEP)},
-            "idempotency_key": "import",
-        }
     async with create_connected_server_and_client_session(server) as client:
         result = await client.call_tool(tool, args)
         if mode in {"conflict", "changed_lot", "missing", "omission"}:
@@ -289,7 +305,13 @@ async def test_gap_repair(
             return
         assert result.structuredContent is not None
         assert result.structuredContent["inserted"] == (3 if mode == "download" else 1)
-        assert (await client.call_tool(tool, args)).structuredContent == result.structuredContent
-        market.history.assert_awaited_once()
+        assert result.structuredContent["source"] == origin
+        assert (
+            await client.call_tool(tool, _history_request(tool, origin))
+        ).structuredContent == result.structuredContent
+        other = "moex_iss" if origin == "tbank_sandbox" else "tbank_sandbox"
+        assert (await client.call_tool(tool, _history_request(tool, other))).isError
+        assert market.history.await_count == int(origin == "tbank_sandbox")
+        assert iss.history.await_count == int(origin == "moex_iss")
         snapshot.replay.assert_called_once_with(assumed_delay_ns=DELAY)
     assert catalog.query_bars([SERIES]) == source

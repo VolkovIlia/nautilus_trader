@@ -74,6 +74,17 @@ Selection = Annotated[list[Uid], Field(min_length=1, max_length=8)]
 MaxAge = Annotated[int, Field(strict=True, ge=1, le=60)]
 SECOND = 1_000_000_000
 MAX_CANDLES = 240
+
+ISS_CANDLE_ROUTES = {
+    ("Shares", "TQBR"): ("stock", "shares", "TQBR"),
+    ("Etfs", "TQBR"): ("stock", "shares", "TQBR"),
+    ("Etfs", "TQTF"): ("stock", "shares", "TQTF"),
+    ("Bonds", "TQOB"): ("stock", "bonds", "TQOB"),
+    ("Bonds", "TQCB"): ("stock", "bonds", "TQCB"),
+    ("Futures", "SPBFUT"): ("futures", "forts", "RFUD"),
+    ("Options", "SPBOPT"): ("futures", "options", "ROPD"),
+}
+
 MOSCOW = ZoneInfo("Europe/Moscow")
 FIRST_DERIVATIVE_YEAR = 2015
 MAX_DERIVATIVE_DAYS = 31
@@ -514,8 +525,9 @@ class _MarketReader:
         Pull up to 240 completed candles in (start,end] by UTC close time.
 
         Use whole minute boundaries and a whole number of periods. MOEX ISS supports
-        TQBR shares here. T-Bank volumes use the current verified lot. Receipt times
-        reflect this download. No replay delay, catalog writes or trading.
+        shares, funds, bonds, futures and options on selected boards. T-Bank volumes use
+        the current verified lot. Receipt times reflect this download. No replay delay,
+        catalog writes or trading.
 
         """
         start, end = int(start_ns), int(end_ns)
@@ -532,12 +544,13 @@ class _MarketReader:
 
         row = _resolve(self.catalog, uid)
         iss = source == "moex_iss"
-        if iss and (
-            row.family != "Shares"
-            or row.board != "TQBR"
-            or row.native_id != f"{row.ticker}-TQBR.MOEX"
-        ):
-            raise ValueError("Expected a TQBR share for ISS")
+        security = None
+
+        if iss:
+            route = ISS_CANDLE_ROUTES.get((row.family, row.board))
+            if route is None or row.native_id != f"{row.ticker}-{row.board}.MOEX":
+                raise ValueError("Unsupported ISS listing")
+            security = MoexSecurity(*route, row.ticker)
 
         left = datetime.fromtimestamp(start // SECOND, UTC)
         right = datetime.fromtimestamp(end // SECOND, UTC)
@@ -545,9 +558,14 @@ class _MarketReader:
             ((_, _, price, size, lot),) = provider.mappings
             kind = BarType.from_str(f"{ids[0]}-{interval}-LAST-EXTERNAL")
             mapping = RussianBarMapping(kind, price, size, "1" if iss else str(lot))
-            if iss:
+
+            if security is not None:
+                if row.family in {"Futures", "Options"}:
+                    window = provider.derivative_trading_window_ns(ids[0])
+                    if window is None or start < window[0] or end > min(window[1], window[2]):
+                        raise ValueError("Outside derivative lifecycle")
                 history = await MoexHistoryClient(timeout_secs=12).history(
-                    MoexSecurity("stock", "shares", "TQBR", row.ticker),
+                    security,
                     mapping,
                     left,
                     right,

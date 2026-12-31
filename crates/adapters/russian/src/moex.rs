@@ -124,6 +124,7 @@ fn decode(
     to: Timestamp,
     received: UnixNanos,
 ) -> anyhow::Result<(usize, Vec<Bar>)> {
+    let period = i128::try_from(mapping.minutes()?)? * 60_000_000_000;
     let table = serde_json::from_slice::<Response>(body)?.candles;
     let col = |name: &str| -> anyhow::Result<usize> {
         let mut indices = table
@@ -148,8 +149,13 @@ fn decode(
         anyhow::ensure!(row.len() == table.columns.len(), "invalid ISS row width");
         let start = moscow_timestamp(row[b].as_str().context("missing begin")?)?;
         let inclusive_end = moscow_timestamp(row[e].as_str().context("missing end")?)?;
-        let end = Timestamp::from_nanosecond(inclusive_end.as_nanosecond() + 1_000_000_000)?;
-        anyhow::ensure!(start < end, "invalid ISS time interval");
+        // Sparse ISS bars can report an end inside the bucket. A fixed-period
+        // LAST bar is not complete until its scheduled close.
+        let end = Timestamp::from_nanosecond(start.as_nanosecond() + period)?;
+        anyhow::ensure!(
+            start <= inclusive_end && inclusive_end < end,
+            "invalid ISS time interval"
+        );
         anyhow::ensure!(
             previous.is_none_or(|p| start > p),
             "duplicate/out-of-order ISS rows"
@@ -1221,6 +1227,34 @@ mod tests {
             received.as_u64() - 60_000_000_000
         );
         assert_eq!(bars[0].ts_init, received);
+    }
+
+    #[rstest::rstest]
+    fn sparse_iss_hour_waits_for_scheduled_close_and_receipt() {
+        let body = br#"{"candles":{"columns":["volume","close","begin","open","end","low","high"],
+            "data":[[1,3.7,"2026-12-29 12:00:00",3.7,"2026-12-29 12:21:22",3.7,3.7]]}}"#;
+        let hour = BarMapping {
+            bar_type: "SR280CA7-SPBOPT.MOEX-1-HOUR-LAST-EXTERNAL".parse().unwrap(),
+            volume_multiplier: Decimal::ONE,
+            ..mapping()
+        };
+        let from: Timestamp = "2026-12-29T09:00:00Z".parse().unwrap();
+        let to: Timestamp = "2026-12-29T10:00:00Z".parse().unwrap();
+        let close = nautilus_core::datetime::try_datetime_to_unix_nanos(to).unwrap();
+        let earlier = Timestamp::from_nanosecond(to.as_nanosecond() - 1).unwrap();
+        let early_receipt = UnixNanos::from(close.as_u64() - 1);
+
+        for (limit, receipt) in [(earlier, close), (to, early_receipt)] {
+            let (count, bars) = decode(body, hour, from, limit, receipt).unwrap();
+            assert_eq!(count, 1);
+            assert!(bars.is_empty());
+        }
+
+        let (_, bars) = decode(body, hour, from, to, close).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].ts_event, close);
+        assert_eq!(bars[0].ts_init, close);
+        assert!(decode(body, mapping(), from, to, close).is_err());
     }
 
     #[rstest::rstest]
