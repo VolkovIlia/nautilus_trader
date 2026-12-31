@@ -73,6 +73,7 @@ class Settings(BaseModel):
     paper_control: Path | None = None
     paper_operators: set[str] = set()
     jobs: Path | None = None
+    job_archives: dict[str, Path] = {}
     dataset: str | None = None
 
 
@@ -205,7 +206,13 @@ def build_server(settings: Settings) -> FastMCP:
 
     queue = None
 
-    if settings.jobs or settings.dataset or settings.researchers or settings.reference_catalog:
+    if (
+        settings.jobs
+        or settings.job_archives
+        or settings.dataset
+        or settings.researchers
+        or settings.reference_catalog
+    ):
         if not (
             settings.jobs
             and settings.dataset
@@ -213,7 +220,13 @@ def build_server(settings: Settings) -> FastMCP:
             and settings.researchers <= settings.readers
         ):
             raise ValueError("Expected jobs, dataset and researchers included in readers")
-        queue = Queue(settings.jobs, settings.dataset, reference_catalog=settings.reference_catalog)
+
+        queue = Queue(
+            settings.jobs,
+            settings.dataset,
+            reference_catalog=settings.reference_catalog,
+            job_archives=settings.job_archives,
+        )
     register(
         server,
         Catalog(settings.catalog),

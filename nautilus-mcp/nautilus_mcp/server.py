@@ -438,6 +438,7 @@ def _research_configuration(queue: Queue | None, *, remote: bool) -> dict[str, s
 
     return {
         "research": queue.dataset if queue and allowed else "disabled",
+        "research_archives": json.dumps(sorted(queue.archives)) if queue and allowed else "[]",
         "research_access": "enabled"
         if allowed
         else ("permission_required" if queue else "not_configured"),
@@ -758,6 +759,13 @@ def main() -> None:
     parser.add_argument("--catalog-write", action="store_true")
     parser.add_argument("--repair-delay-ns", type=int)
     parser.add_argument("--jobs", type=Path)
+    parser.add_argument(
+        "--job-archive",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("DATASET", "FILE"),
+    )
     parser.add_argument("--weekly-worker", type=Path, help="Trusted weekly_worker.py path")
     parser.add_argument("--paper-control", type=Path)
     parser.add_argument("--archives", type=Path)
@@ -790,8 +798,16 @@ def main() -> None:
 
     if args.reference_catalog and not args.jobs:
         parser.error("--reference-catalog needs a research queue")
+    archives = {revision: Path(path) for revision, path in args.job_archive}
+    if len(archives) != len(args.job_archive) or (archives and not args.jobs):
+        parser.error("--job-archive needs distinct revisions and a research queue")
     queue = (
-        Queue(args.jobs, args.dataset, reference_catalog=args.reference_catalog)
+        Queue(
+            args.jobs,
+            args.dataset,
+            reference_catalog=args.reference_catalog,
+            job_archives=archives,
+        )
         if args.jobs
         else None
     )

@@ -113,3 +113,76 @@ async def test_repeat_is_idempotent_after_restart(tmp_path: Path) -> None:
         assert report.structuredContent is not None
         assert report.structuredContent["result"] == [incomplete.model_dump(mode="json")]
         assert queue.claim() is None
+
+
+@pytest.mark.asyncio
+async def test_archive_reads_are_scoped_and_immutable(tmp_path: Path) -> None:
+    """
+    Recover original jobs without exposing them to the new worker or other owners.
+    """
+    snapshot = tmp_path / "old ?#.sqlite"
+    old = Queue(snapshot, "previous")
+    first = _finish(old, "one", 0, _outcome("2"))
+    second = _finish(old, "two", 0, _outcome("1"))
+    hidden = _finish(old, "private", 0, _outcome("0"), owner="other")
+    original = snapshot.read_bytes()
+    queue = Queue(tmp_path / "active.db", "current", job_archives={"previous": snapshot})
+    current = _finish(queue, "one", 0, _outcome("3"))
+    revision = {"dataset": "previous"}
+
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        page = await client.call_tool("backtest.list", revision | {"limit": 1})
+        assert page.structuredContent is not None
+        assert [row["job_id"] for row in page.structuredContent["result"]] == [second]
+        page = await client.call_tool("backtest.list", revision | {"before": second})
+        assert page.structuredContent is not None
+        assert [row["job_id"] for row in page.structuredContent["result"]] == [first]
+        comparison = await client.call_tool(
+            "backtest.compare",
+            revision | {"left": first, "right": second},
+        )
+        assert comparison.structuredContent is not None
+        assert comparison.structuredContent["pnl_difference_rub"] == "1"
+
+        for job_id in (current, hidden):
+            assert (
+                await client.call_tool("backtest.result", revision | {"job_id": job_id})
+            ).isError
+            assert (
+                await client.call_tool(
+                    "backtest.batch_result",
+                    revision | {"job_ids": [first, job_id]},
+                )
+            ).isError
+        assert (await client.call_tool("backtest.result", {"job_id": first})).isError
+        assert (await client.call_tool("backtest.list", {"dataset": str(snapshot)})).isError
+        assert (
+            await client.call_tool(
+                "backtest.repeat",
+                {"job_id": first, "idempotency_key": "repeat-old"},
+            )
+        ).isError
+    assert queue.claim() is None
+    assert snapshot.read_bytes() == original
+
+
+def test_reject_unsafe_queue_snapshots(tmp_path: Path) -> None:
+    """
+    Reject missing files, revision aliases and live database sidecars.
+    """
+    snapshot = tmp_path / "old.db"
+    active = tmp_path / "new.db"
+    with pytest.raises(ValueError, match="frozen"):
+        Queue(active, "new", job_archives={"old": snapshot})
+    assert not snapshot.exists()
+    _finish(Queue(snapshot, "old"), "one", 0, _outcome("1"))
+
+    for label in ("new", "unknown", ""):
+        with pytest.raises(ValueError, match=r"distinct|Missing archived"):
+            Queue(active, "new", job_archives={label: snapshot})
+    with pytest.raises(ValueError, match="distinct"):
+        Queue(snapshot, "new", job_archives={"old": snapshot})
+    queue = Queue(active, "new", job_archives={"old": snapshot})
+    Path(f"{snapshot}-wal").touch()
+    with pytest.raises(ValueError, match="frozen"):
+        queue.revision("old").history("stdio", None, None, 1)

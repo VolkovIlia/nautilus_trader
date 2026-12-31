@@ -245,9 +245,9 @@ def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> N
     _register_grid(server, queue, instruments)
     _register_hypotheses(server, queue, instruments)
 
-    def completed(job_ids: list[str]) -> list[Job]:
+    def completed(job_ids: list[str], dataset: str | None) -> list[Job]:
         owner = research_principal(remote=remote)
-        jobs = queue.batch(owner, job_ids)
+        jobs = queue.revision(dataset).batch(owner, job_ids)
         if len({job.trial.instrument_id for job in jobs}) != 1:
             raise ValueError("Trials must cover one instrument")
 
@@ -256,17 +256,18 @@ def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> N
         return jobs
 
     @server.tool(name="research.walk_forward", annotations=READ)
-    def walk_forward(job_ids: Ids, training: Weeks) -> list[Fold]:
+    def walk_forward(job_ids: Ids, training: Weeks, dataset: str | None = None) -> list[Fold]:
         """
         Rank by prior net RUB PnL and evaluate on the following week.
         """
-        return _folds(completed(job_ids), training)
+        return _folds(completed(job_ids, dataset), training)
 
     @server.tool(name="research.monte_carlo", annotations=READ)
     async def monte_carlo(
         job_ids: Ids,
         seed: Annotated[int, Field(ge=0, le=4_294_967_295, strict=True)],
         simulations: Annotated[int, Field(ge=100, le=10_000, strict=True)] = 1000,
+        dataset: str | None = None,
     ) -> MonteCarlo:
         """
         Bootstrap consecutive completed weeks of one WeeklyCash configuration.
@@ -278,15 +279,15 @@ def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> N
 
         """
         owner = research_principal(remote=remote)
-        jobs = queue.batch(owner, job_ids)
+        jobs = queue.revision(dataset).batch(owner, job_ids)
         return await asyncio.to_thread(_bootstrap, jobs, seed, simulations)
 
     @server.tool(name="optimization.stability", annotations=READ)
-    def stability(job_ids: Ids) -> Stability:
+    def stability(job_ids: Ids, dataset: str | None = None) -> Stability:
         """
         Aggregate consecutive net RUB results for one parameter set.
         """
-        jobs = completed(job_ids)
+        jobs = completed(job_ids, dataset)
         dates = sorted(job.trial.monday for job in jobs)
         if len({_identity(job.trial) for job in jobs}) != 1 or dates != _weeks(dates[0], len(jobs)):
             raise ValueError("Expected one configuration on consecutive weeks")
@@ -301,11 +302,15 @@ def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> N
         )
 
     @server.tool(name="optimization.sensitivity", annotations=READ)
-    def sensitivity(job_ids: Ids, parameter: Literal["fast", "slow", "fee"]) -> Sensitivity:
+    def sensitivity(
+        job_ids: Ids,
+        parameter: Literal["fast", "slow", "fee"],
+        dataset: str | None = None,
+    ) -> Sensitivity:
         """
         Calculate net RUB changes versus the first job, varying just one parameter.
         """
-        jobs = completed(job_ids)
+        jobs = completed(job_ids, dataset)
         values = [job.trial.model_dump(exclude={parameter}) for job in jobs]
         if any(v != values[0] for v in values) or len({_identity(j.trial) for j in jobs}) != len(
             jobs,
@@ -435,7 +440,7 @@ def _register_hypotheses(server: FastMCP, queue: Queue, instruments: set[str]) -
         )
 
     @server.tool(name="research.evaluate", annotations=READ)
-    def evaluate(hypothesis_key: Key) -> Evaluation:
+    def evaluate(hypothesis_key: Key, dataset: str | None = None) -> Evaluation:
         """
         Compare all weeks with the original baseline and RUB threshold.
 
@@ -444,7 +449,8 @@ def _register_hypotheses(server: FastMCP, queue: Queue, instruments: set[str]) -
 
         """
         owner = research_principal(remote=remote)
-        threshold, jobs = queue.hypothesis(owner, hypothesis_key)
+        history = queue.revision(dataset)
+        threshold, jobs = history.hypothesis(owner, hypothesis_key)
         midpoint = len(jobs) // 2
         with localcontext(prec=50):
             weeks = [
@@ -454,7 +460,7 @@ def _register_hypotheses(server: FastMCP, queue: Queue, instruments: set[str]) -
             excess = sum((Decimal(week.excess_rub) for week in weeks), Decimal(0))
 
         return Evaluation(
-            dataset=queue.dataset,
+            dataset=history.dataset,
             candidate=jobs[0].trial,
             baseline=jobs[midpoint].trial,
             weeks=weeks,

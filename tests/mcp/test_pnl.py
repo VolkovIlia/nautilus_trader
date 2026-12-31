@@ -294,3 +294,41 @@ def test_native_commission_attribution(
     assert Decimal(results.total_net_pnl_rub) == 400 - Decimal(commission)
     assert results.metrics.annualized_sharpe_ratio is None
     assert results.metrics.compounded_calmar_ratio is None
+
+
+@pytest.mark.asyncio
+async def test_archive_analytics_match_original_revision(tmp_path: Path) -> None:
+    """
+    Recover identical reports while keeping all analysis within a single dataset.
+    """
+    from test_research_native import _server
+
+    old = Queue(tmp_path / "old.db", "previous")
+    ids = [_finish(old, str(i), i, _outcome(str(i))) for i in range(3)]
+    alternative = _finish(old, "alternative", 0, _outcome("2"), changes={"fast": 7})
+    active = Queue(tmp_path / "active.db", "new", job_archives={"previous": old.path})
+
+    reports = [
+        ("portfolio.pnl", {"job_ids": ids}),
+        ("optimization.stability", {"job_ids": ids}),
+        ("research.walk_forward", {"job_ids": ids, "training": 1}),
+        ("research.monte_carlo", {"job_ids": ids, "seed": 3}),
+        ("optimization.sensitivity", {"job_ids": [ids[0], alternative], "parameter": "fast"}),
+    ]
+
+    expected = []
+
+    for queue in (old, active):
+        server = _server(queue)
+        register_pnl(server, queue)
+        async with create_connected_server_and_client_session(server) as client:
+            for index, (name, args) in enumerate(reports):
+                result = await client.call_tool(name, args)
+                if queue is old:
+                    assert not result.isError, result.content
+                    assert result.structuredContent is not None
+                    expected.append(result.structuredContent)
+                else:
+                    assert result.isError
+                    recovered = await client.call_tool(name, args | {"dataset": "previous"})
+                    assert recovered.structuredContent == expected[index]

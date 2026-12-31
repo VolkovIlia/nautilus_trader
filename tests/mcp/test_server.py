@@ -149,6 +149,13 @@ async def test_http_authorization(capture: Path, account_config: Path) -> None:
         ),
     )
 
+    from nautilus_mcp.jobs import Queue
+    from test_pnl import _finish
+    from test_research_native import _outcome
+
+    snapshot = capture.with_suffix(".snapshot")
+    _finish(Queue(snapshot, "previous"), "one", 0, _outcome("1"))
+
     settings = Settings(
         issuer="https://issuer.example",
         resource="https://api.example/mcp",
@@ -159,6 +166,7 @@ async def test_http_authorization(capture: Path, account_config: Path) -> None:
         readers={"reader", "analyst"},
         sandbox_accounts=account_config,
         researchers={"analyst"},
+        job_archives={"previous": snapshot},
         jobs=capture.with_suffix(".db"),
         dataset="weekly",
     )
@@ -234,7 +242,6 @@ async def test_http_authorization(capture: Path, account_config: Path) -> None:
         granted = {"sub": "analyst", "scope": "read research"}
         assert (await research_call("backtest.create", args, scope="read research"))["isError"]
         assert (await research_call("backtest.create", args, sub="analyst"))["isError"]
-        from nautilus_mcp.jobs import Queue
 
         worker = Queue(capture.with_suffix(".db"), "weekly")
         assert not worker.last_poll_ns()
@@ -251,10 +258,20 @@ async def test_http_authorization(capture: Path, account_config: Path) -> None:
                 "structuredContent"
             ]
 
+            archived = await research_call(
+                "backtest.list",
+                {"dataset": "previous"},
+                **claims_override,
+            )
+
             if claims_override == granted:
+                assert archived["structuredContent"]["result"] == []
+                assert cfg["research_archives"] == '["previous"]'
                 assert cfg["research_access"] == "enabled"
                 assert cfg["research_worker_last_poll_ns"] == worker.last_poll_ns()
             else:
+                assert archived["isError"]
+                assert cfg["research_archives"] == "[]"
                 assert cfg["research_access"] == "permission_required"
                 assert cfg["research"] == "disabled"
                 assert not cfg["research_worker_last_poll_ns"]

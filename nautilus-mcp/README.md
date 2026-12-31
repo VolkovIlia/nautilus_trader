@@ -640,6 +640,22 @@ Supply the returned `job_id` and another key to `backtest.run`. Poll
 returns its original reply. A conflicting command fails. Use `backtest.stop`
 with a new key to cancel. A cancelled job cannot publish late results.
 Compare completed jobs from one instrument and week via `backtest.compare`.
+To keep earlier experiments readable after a dataset or engine upgrade, drain
+the old queue and stop writers. Use SQLite's backup API to create a private
+standalone snapshot. Keep the file immutable for the server lifetime, without
+WAL, shared memory or rollback journal files. Use a separate live database.
+Pass `--job-archive v1 /srv/research/v1.sqlite` once per revision or set
+`job_archives = { v1 = "/srv/research/v1.sqlite" }` in remote settings.
+Only install trusted snapshots from the same identity and access domain.
+
+Authorized researchers can parse `system.configuration.research_archives` as a
+JSON array of labels. Supply one label as `dataset` to `backtest.list`,
+`backtest.result`, `backtest.batch_result`, `backtest.compare`, `research.evaluate`,
+`research.walk_forward`, `research.monte_carlo`, `optimization.sensitivity`,
+`portfolio.pnl` and `optimization.stability`. All jobs in one call must belong to
+that revision and the caller. Omitting the label selects the current revision.
+Workers, replay, paper trading and other mutations only use the current queue.
+
 Use `backtest.list` to recover job IDs for the current identity and revision.
 Filter by `status` if needed. Pass the last ID as `before` to fetch the next
 page, with up to 64 jobs per page. To repeat a completed trial, pass its

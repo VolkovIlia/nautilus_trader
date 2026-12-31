@@ -194,19 +194,162 @@ class Tickets(BaseModel):
     job_ids: list[JobId]
 
 
-class Queue:
+class JobHistory:
+    """
+    Read one immutable offline SQLite snapshot scoped to a dataset and principal.
+    """
+
+    def __init__(self, path: Path, dataset: str) -> None:
+        """
+        Bind reads to the given revision without opening or creating a file.
+        """
+        self.path = path
+        self.dataset = dataset
+
+    def _connect(self) -> sqlite3.Connection:
+        if (
+            self.path.is_symlink()
+            or not self.path.is_file()
+            or any(Path(f"{self.path}-{suffix}").exists() for suffix in ("wal", "shm", "journal"))
+        ):
+            raise ValueError("Expected a frozen research snapshot")
+        return sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+
+    def validate_snapshot(self) -> None:
+        """
+        Require a populated revision before exposing the archive.
+        """
+        with closing(self._connect()) as db:
+            if not db.execute(
+                "SELECT 1 FROM jobs WHERE dataset=? LIMIT 1",
+                (self.dataset,),
+            ).fetchone():
+                raise ValueError("Missing archived revision")
+
+    def get(self, principal: str, job_id: str) -> Job:
+        """
+        Look up a job within the caller's dataset and identity.
+        """
+        with closing(self._connect()) as db:
+            return self._get(db, principal, job_id)
+
+    def history(
+        self,
+        principal: str,
+        before: str | None,
+        status: JobStatus | None,
+        limit: int,
+    ) -> list[Job]:
+        """
+        Page backward within one owner's revision using a stable time and ID cursor.
+        """
+        if not 1 <= limit <= MAX_TRIALS:
+            raise ValueError("Expected 1 to 64 jobs")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            anchor = self._get(db, principal, before) if before is not None else None
+            rows = db.execute(
+                """SELECT id FROM jobs
+                   WHERE principal=? AND dataset=? AND (? IS NULL OR status=?)
+                   AND (created,id) < (?,?)
+                   ORDER BY created DESC,id DESC LIMIT ?""",
+                (
+                    principal,
+                    self.dataset,
+                    status,
+                    status,
+                    int(anchor.created_ns) if anchor else 2**63 - 1,
+                    anchor.job_id if anchor else "",
+                    limit,
+                ),
+            ).fetchall()
+            return [self._get(db, principal, row[0]) for row in rows]
+
+    def batch(self, principal: str, job_ids: list[str]) -> list[Job]:
+        """
+        Read one ordered snapshot and reject the batch if any job is missing.
+        """
+        if not 1 <= len(job_ids) <= MAX_TRIALS or len(set(job_ids)) != len(job_ids):
+            raise ValueError("Expected 1 to 64 distinct job IDs")
+
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            return [self._get(db, principal, job_id) for job_id in job_ids]
+
+    def hypothesis(self, principal: str, key: str) -> tuple[str, list[Job]]:
+        """
+        Read this principal's original threshold and paired trials.
+        """
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT payload,response FROM commands WHERE principal=? AND key=?",
+                (principal, key),
+            ).fetchone()
+
+        if row is None:
+            raise ValueError("Unknown hypothesis")
+        payload = json.loads(row[0])
+        if payload[:2] != [self.dataset, "hypothesis"]:
+            raise ValueError("Unknown hypothesis")
+
+        jobs = self.batch(principal, Tickets.model_validate_json(row[1]).job_ids)
+        if [job.trial.model_dump_json() for job in jobs] != payload[2]:
+            raise ValueError("Stored trials do not match the hypothesis")
+        return payload[3], jobs
+
+    def _get(self, db: sqlite3.Connection, principal: str, job_id: str) -> Job:
+        row = db.execute(
+            "SELECT trial, created, status, result, digest FROM jobs "
+            "LEFT JOIN job_inputs ON job_inputs.job_id=jobs.id AND job_inputs.dataset=jobs.dataset "
+            "WHERE id=? AND principal=? AND jobs.dataset=?",
+            (job_id, principal, self.dataset),
+        ).fetchone()
+
+        if row is None:
+            raise ValueError("Unknown job")
+
+        return Job(
+            job_id=job_id,
+            dataset=self.dataset,
+            trial=Trial.model_validate_json(row[0]),
+            created_ns=str(row[1]),
+            status=row[2],
+            result=Outcome.model_validate_json(row[3]) if row[3] else None,
+            input_sha256=row[4],
+        )
+
+
+class Queue(JobHistory):
     """
     Coordinate independent servers and worker processes via a private SQLite file.
     """
 
-    def __init__(self, path: Path, dataset: str, *, reference_catalog: Path | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        dataset: str,
+        *,
+        reference_catalog: Path | None = None,
+        job_archives: dict[str, Path] | None = None,
+    ) -> None:
         """
         Bind this queue to an operator-defined immutable dataset revision.
         """
         if not dataset.strip():
             raise ValueError("Missing dataset revision")
-        self.path = path
-        self.dataset = dataset
+        super().__init__(path, dataset)
+        self.archives: dict[str, JobHistory] = {}
+
+        for revision, snapshot in (job_archives or {}).items():
+            if (
+                not revision.strip()
+                or revision == dataset
+                or (path.exists() and snapshot.exists() and path.samefile(snapshot))
+            ):
+                raise ValueError("Expected distinct archived revisions and files")
+            history = JobHistory(snapshot, revision)
+            history.validate_snapshot()
+            self.archives[revision] = history
         self.reference_catalog = (
             reference_catalog.resolve() if reference_catalog is not None else None
         )
@@ -263,101 +406,26 @@ class Queue:
                     ).fetchone()
                 ):
                     raise ValueError("Use a fresh revision for a reference catalog")
-                db.execute("INSERT INTO weekly_references VALUES(?,?)", (self.dataset, location))
+                db.execute(
+                    "INSERT INTO weekly_references VALUES(?,?)",
+                    (self.dataset, location),
+                )
             elif row[0] != location:
                 raise ValueError("Reference catalog policy differs for this dataset")
 
-    def get(self, principal: str, job_id: str) -> Job:
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.path)
+
+    def revision(self, dataset: str | None) -> JobHistory:
         """
-        Look up a job within the caller's dataset and identity.
+        Default to live jobs and resolve archived labels only from operator settings.
         """
-        with closing(sqlite3.connect(self.path)) as db:
-            return self._get(db, principal, job_id)
+        if dataset is None or dataset == self.dataset:
+            return self
 
-    def history(
-        self,
-        principal: str,
-        before: str | None,
-        status: JobStatus | None,
-        limit: int,
-    ) -> list[Job]:
-        """
-        Page backward within one owner's revision using a stable time and ID cursor.
-        """
-        if not 1 <= limit <= MAX_TRIALS:
-            raise ValueError("Expected 1 to 64 jobs")
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("BEGIN")
-            anchor = self._get(db, principal, before) if before is not None else None
-            rows = db.execute(
-                """SELECT id FROM jobs
-                   WHERE principal=? AND dataset=? AND (? IS NULL OR status=?)
-                   AND (created,id) < (?,?)
-                   ORDER BY created DESC,id DESC LIMIT ?""",
-                (
-                    principal,
-                    self.dataset,
-                    status,
-                    status,
-                    int(anchor.created_ns) if anchor else 2**63 - 1,
-                    anchor.job_id if anchor else "",
-                    limit,
-                ),
-            ).fetchall()
-            return [self._get(db, principal, row[0]) for row in rows]
-
-    def batch(self, principal: str, job_ids: list[str]) -> list[Job]:
-        """
-        Read one ordered snapshot and reject the batch if any job is missing.
-        """
-        if not 1 <= len(job_ids) <= MAX_TRIALS or len(set(job_ids)) != len(job_ids):
-            raise ValueError("Expected 1 to 64 distinct job IDs")
-
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("BEGIN")
-            return [self._get(db, principal, job_id) for job_id in job_ids]
-
-    def hypothesis(self, principal: str, key: str) -> tuple[str, list[Job]]:
-        """
-        Read this principal's original threshold and paired trials.
-        """
-        with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute(
-                "SELECT payload,response FROM commands WHERE principal=? AND key=?",
-                (principal, key),
-            ).fetchone()
-
-        if row is None:
-            raise ValueError("Unknown hypothesis")
-        payload = json.loads(row[0])
-        if payload[:2] != [self.dataset, "hypothesis"]:
-            raise ValueError("Unknown hypothesis")
-
-        jobs = self.batch(principal, Tickets.model_validate_json(row[1]).job_ids)
-        if [job.trial.model_dump_json() for job in jobs] != payload[2]:
-            raise ValueError("Stored trials do not match the hypothesis")
-        return payload[3], jobs
-
-    def _get(self, db: sqlite3.Connection, principal: str, job_id: str) -> Job:
-        row = db.execute(
-            "SELECT trial, created, status, result, digest FROM jobs "
-            "LEFT JOIN job_inputs ON job_inputs.job_id=jobs.id "
-            "WHERE id=? AND principal=? AND jobs.dataset=?",
-            (job_id, principal, self.dataset),
-        ).fetchone()
-
-        if row is None:
-            raise ValueError("Unknown job")
-
-        return Job(
-            job_id=job_id,
-            dataset=self.dataset,
-            trial=Trial.model_validate_json(row[0]),
-            created_ns=str(row[1]),
-            status=row[2],
-            result=Outcome.model_validate_json(row[3]) if row[3] else None,
-            input_sha256=row[4],
-        )
+        if dataset not in self.archives:
+            raise ValueError("Unknown research revision")
+        return self.archives[dataset]
 
     def command(self, principal: str, key: str, action: str, value: str | Trial) -> Job:
         """
@@ -610,14 +678,16 @@ def _register_history(
         before: JobId | None = None,
         status: JobStatus | None = None,
         limit: Annotated[int, Field(ge=1, le=MAX_TRIALS, strict=True)] = 20,
+        dataset: str | None = None,
     ) -> list[Job]:
         """
-        List owned jobs in this revision, newest first.
+        List owned jobs, newest first. Omit dataset for the current revision.
 
         Use the last returned job ID as the exclusive cursor for the next page.
 
         """
-        return queue.history(research_principal(remote=remote), before, status, limit)
+        owner = research_principal(remote=remote)
+        return queue.revision(dataset).history(owner, before, status, limit)
 
     @server.tool(name="backtest.repeat", annotations=WRITE)
     def repeat(job_id: JobId, idempotency_key: Key) -> Job:
@@ -665,28 +735,32 @@ def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remot
         return queue.command(research_principal(remote=remote), idempotency_key, "stop", job_id)
 
     @server.tool(name="backtest.result", annotations=READ)
-    def result(job_id: JobId) -> Job:
+    def result(job_id: JobId, dataset: str | None = None) -> Job:
         """
         Read current status and exact cash results for an owned trial.
         """
-        return queue.get(research_principal(remote=remote), job_id)
+        owner = research_principal(remote=remote)
+        return queue.revision(dataset).get(owner, job_id)
 
     @server.tool(name="backtest.batch_result", annotations=READ)
     def batch_result(
         job_ids: Annotated[list[JobId], Field(min_length=1, max_length=MAX_TRIALS)],
+        dataset: str | None = None,
     ) -> list[Job]:
         """
         Return one status snapshot for up to 64 distinct owned jobs in request order.
         """
-        return queue.batch(research_principal(remote=remote), job_ids)
+        owner = research_principal(remote=remote)
+        return queue.revision(dataset).batch(owner, job_ids)
 
     @server.tool(name="backtest.compare", annotations=READ)
-    def compare(left: JobId, right: JobId) -> Comparison:
+    def compare(left: JobId, right: JobId, dataset: str | None = None) -> Comparison:
         """
         Subtract right net PnL from left net PnL for two comparable cash trials.
         """
         owner = research_principal(remote=remote)
-        a, b = queue.get(owner, left), queue.get(owner, right)
+        history = queue.revision(dataset)
+        a, b = history.get(owner, left), history.get(owner, right)
 
         if (
             a.result is None

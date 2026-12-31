@@ -272,6 +272,7 @@ def register_pnl(server: FastMCP, queue: Queue) -> None:
     @server.tool(name="portfolio.pnl", annotations=READ)
     def pnl(
         job_ids: Annotated[list[JobId], Field(min_length=1, max_length=MAX_TRIALS)],
+        dataset: str | None = None,
     ) -> CashResults:
         """
         Sum net RUB P&L for consecutive WeeklyCash backtests with one configuration.
@@ -286,4 +287,4 @@ def register_pnl(server: FastMCP, queue: Queue) -> None:
 
         """
         owner = research_principal(remote=remote)
-        return weekly_cash_results(queue.batch(owner, job_ids))
+        return weekly_cash_results(queue.revision(dataset).batch(owner, job_ids))

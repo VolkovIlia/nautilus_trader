@@ -198,6 +198,12 @@ async def test_hypothesis_precommits_all_pairs(tmp_path: Path) -> None:
         assert [row["candidate_job_id"] for row in report["weeks"]] == ids[:2]
         assert [row["baseline_job_id"] for row in report["weeks"]] == ids[2:]
 
+    upgraded = Queue(tmp_path / "active.db", "v2", job_archives={"v1": db})
+    async with create_connected_server_and_client_session(_server(upgraded)) as client:
+        assert (await client.call_tool("research.evaluate", LOOKUP)).isError
+        recovered = await client.call_tool("research.evaluate", LOOKUP | {"dataset": "v1"})
+        assert recovered.structuredContent == report
+
 
 @pytest.mark.asyncio
 async def test_hypothesis_rejects_partial_results_and_unpaired_grids(tmp_path: Path) -> None:
