@@ -59,7 +59,11 @@ from nautilus_trader.model import Currency
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
 from nautilus_trader.model import FuturesContract
+from nautilus_trader.model import InstrumentClose
+from nautilus_trader.model import InstrumentCloseType
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import InstrumentStatus
+from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
@@ -995,7 +999,7 @@ async def test_reused_symbol_stream_matches_replay() -> None:
 @pytest.mark.asyncio
 async def test_live_cache_price_after_late_definition() -> None:
     """
-    Preserve the raw quote but exclude it from the current contract's reference prices.
+    Keep the old raw quote while isolating prices, sessions and permissions by issue.
     """
     identifier = InstrumentId.from_str("USDRUBF-SPBFUT.MOEX")
     received = 1_800_000_000_000_000_000
@@ -1015,6 +1019,25 @@ async def test_live_cache_price_after_late_definition() -> None:
 
         async def _subscribe_trades(self, command):
             assert command.instrument_ids == [identifier]
+            self._handle_data(
+                InstrumentStatus(
+                    identifier,
+                    MarketStatusAction.TRADING,
+                    EFFECTIVE[0],
+                    received,
+                    trading_event=InstrumentStatus.order_entry_event(limit=True, market=False),
+                    is_trading=True,
+                ),
+            )
+            self._handle_data(
+                InstrumentClose(
+                    identifier,
+                    old,
+                    InstrumentCloseType.CONTRACT_EXPIRED,
+                    EFFECTIVE[0],
+                    received,
+                ),
+            )
             self._handle_data(QuoteTick(identifier, old, old, size, size, EFFECTIVE[0], received))
             self._handle_instrument(contract)
             self._handle_data(
@@ -1046,6 +1069,9 @@ async def test_live_cache_price_after_late_definition() -> None:
                 (
                     self.cache.instrument(trade.instrument_id).activation_ns,
                     self.cache.quote(identifier).bid_price,
+                    self.cache.order_entry_permissions(identifier),
+                    self.cache.continuous_trading_session(identifier),
+                    self.cache.instrument_close(identifier),
                     self.cache.price(identifier, PriceType.BID),
                     self.cache.price(identifier, PriceType.LAST),
                 ),
@@ -1053,4 +1079,4 @@ async def test_live_cache_price_after_late_definition() -> None:
             self.shutdown_system("Observed the new contract")
 
     await _run_feed(Factory, Reader(StrategyConfig()))
-    assert observed == [(activation, old, None, fresh)]
+    assert observed == [(activation, old, None, None, None, None, fresh)]

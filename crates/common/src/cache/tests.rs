@@ -22554,3 +22554,134 @@ fn test_moex_contract_mixed_book(mut cache: Cache, #[case] event: u64, #[case] v
     assert_eq!(book.best_bid_price(), None);
     assert_eq!(book.best_ask_price(), Some(ask.price));
 }
+
+#[rstest]
+#[case::prior(9, false)]
+#[case::active(11, true)]
+#[case::later(21, false)]
+fn test_moex_contract_status_anchor(
+    #[case] event: u64,
+    #[case] valid: bool,
+    #[values(false, true)] define_first: bool,
+) {
+    let mut contract =
+        nautilus_model::instruments::stubs::futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let instrument = InstrumentAny::FuturesContract(contract);
+    let mut source = cache_with_data_capacity(1, 10);
+    let flags = OrderEntryPermissions {
+        limit: true,
+        market: false,
+    };
+    let mut status = instrument_status_with_ts(id, event);
+    status.trading_event = Some(flags.trading_event());
+    source.add_instrument_status(status).unwrap();
+    let mut neutral = instrument_status_with_ts(id, 15);
+    neutral.is_trading = None;
+    neutral.action = MarketStatusAction::NewPriceIndication;
+    source.add_instrument_status(neutral).unwrap();
+    let frame = source
+        .snapshot_position_encoded(&snapshot_test_position())
+        .unwrap();
+    let mut restored = Cache::default();
+    if define_first {
+        restored.add_instrument(instrument.clone()).unwrap();
+    }
+    restored
+        .restore_snapshot_blob(&frame.blob_ref, frame.blob)
+        .unwrap();
+
+    if !define_first {
+        restored.add_instrument(instrument).unwrap();
+    }
+    assert_eq!(
+        restored.order_entry_permissions(&id),
+        valid.then_some(flags)
+    );
+    assert_eq!(restored.continuous_trading_session(&id).is_some(), valid);
+    restored
+        .add_instrument_status(instrument_status_with_ts(id, 16))
+        .unwrap();
+    restored
+        .add_instrument_status(instrument_status_with_ts(id, 9))
+        .unwrap();
+    assert_eq!(
+        restored.continuous_trading_session(&id).unwrap().ts_event,
+        UnixNanos::from(16)
+    );
+}
+
+#[rstest]
+fn test_moex_contract_legacy_permissions_wait_for_fresh_status() {
+    let mut contract = nautilus_model::instruments::stubs::option_contract_appl();
+    contract.id = InstrumentId::from("SR280CA7-SPBOPT.MOEX");
+    contract.activation_ns = 10.into();
+    contract.expiration_ns = 20.into();
+    let id = contract.id;
+    let mut source = Cache::default();
+    let flags = OrderEntryPermissions {
+        limit: true,
+        market: true,
+    };
+    let mut status = instrument_status_with_ts(id, 12);
+    status.trading_event = Some(flags.trading_event());
+    source.add_instrument_status(status).unwrap();
+    let frame = source
+        .snapshot_position_encoded(&snapshot_test_position())
+        .unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&frame.blob).unwrap();
+    assert!(
+        legacy["order_entry_permissions"][0][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("observed")
+            .is_some()
+    );
+    let mut cache = Cache::default();
+    cache
+        .add_instrument(InstrumentAny::OptionContract(contract))
+        .unwrap();
+    cache
+        .restore_trading_status_checkpoint(&frame.blob_ref, &serde_json::to_vec(&legacy).unwrap())
+        .unwrap();
+    assert_eq!(
+        cache.order_entry_permissions(&id),
+        Some(OrderEntryPermissions {
+            limit: false,
+            market: false
+        })
+    );
+    cache.add_instrument_status(status).unwrap();
+    assert_eq!(cache.order_entry_permissions(&id), Some(flags));
+}
+
+#[rstest]
+fn test_moex_contract_close_and_gap_before_definition(mut cache: Cache) {
+    let mut contract =
+        nautilus_model::instruments::stubs::futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let old = instrument_close_with_ts(id, 9);
+    cache.add_instrument_close(old).unwrap();
+    let mut gap = instrument_status_with_ts(id, 9);
+    gap.action = MarketStatusAction::None;
+    gap.is_trading = None;
+    gap.reason = Some("STATUS_UNAVAILABLE".into());
+    cache.add_instrument_status(gap).unwrap();
+    assert!(cache.has_trading_status_gap(&id));
+    cache
+        .add_instrument(InstrumentAny::FuturesContract(contract))
+        .unwrap();
+    assert!(!cache.has_trading_status_gap(&id));
+    assert!(!cache.has_instrument_close(&id));
+    assert!(cache.instrument_close_ids().is_empty());
+    let close = instrument_close_with_ts(id, 20);
+    cache.add_instrument_close(close).unwrap();
+    cache.cache_instrument_close(old);
+    assert_eq!(cache.instrument_expiry_close(&id), Some(&close));
+    cache
+        .add_instrument_status(instrument_status_with_ts(id, 12))
+        .unwrap();
+    assert!(cache.trading_status_recovery(&id).is_none());
+}

@@ -3440,6 +3440,95 @@ mod tests {
     }
 
     #[rstest]
+    fn moex_contract_permissions_survive_only_for_the_original_issue(
+        #[values(false, true)] anchor: bool,
+        #[values(false, true)] original: bool,
+    ) {
+        use nautilus_model::{
+            data::{InstrumentStatus, status::OrderEntryPermissions},
+            enums::MarketStatusAction,
+            identifiers::PositionId,
+            instruments::{
+                Instrument, InstrumentAny,
+                stubs::{audusd_sim, futures_contract_es},
+            },
+            position::Position,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let instance_id = UUID4::new();
+        let mut store = EventStoreLifecycle::boot(
+            Some(make_config(tmp.path().to_path_buf())),
+            instance_id,
+            Rc::new(RefCell::new(VirtualClock::new())),
+        )
+        .unwrap();
+        store
+            .open(
+                instance_id,
+                &RegisteredComponents::default(),
+                Environment::Backtest,
+            )
+            .unwrap();
+        let run_id = store.run_id().unwrap().to_string();
+        let id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        let topic = msgbus::switchboard::get_instrument_status_topic(id);
+        let flags = OrderEntryPermissions {
+            limit: true,
+            market: false,
+        };
+        let status = InstrumentStatus::new(
+            id,
+            MarketStatusAction::Trading,
+            12.into(),
+            15.into(),
+            None,
+            Some(flags.trading_event()),
+            Some(true),
+            None,
+            None,
+        );
+        msgbus::publish_any(topic, &status);
+        let mut restored = Cache::default();
+
+        if anchor {
+            let mut source = Cache::default();
+            source.add_instrument_status(status).unwrap();
+            let other = InstrumentAny::CurrencyPair(audusd_sim());
+            let fill = OrderFilledSpec::builder()
+                .instrument_id(other.id())
+                .position_id(PositionId::from("P-DATED-STATUS"))
+                .build();
+            let frame = source
+                .snapshot_position_encoded(&Position::new(&other, fill))
+                .unwrap();
+            restored.add(&frame.blob_ref, frame.blob.clone()).unwrap();
+            store.snapshot_anchorer().unwrap()(frame).unwrap();
+        }
+        store.seal(20.into());
+
+        let start = if original { 10_u64 } else { 30 };
+        let mut contract = futures_contract_es(Some(start.into()), Some((start + 10).into()));
+        contract.id = id;
+        restored
+            .add_instrument(InstrumentAny::FuturesContract(contract))
+            .unwrap();
+        let report = restore_cache_from_sealed_run(
+            &mut restored,
+            tmp.path(),
+            &instance_id.to_string(),
+            &run_id,
+        )
+        .unwrap();
+        assert_eq!(report.cache.plan.anchor.is_some(), anchor);
+        assert_eq!(
+            restored.order_entry_permissions(&id),
+            original.then_some(flags)
+        );
+        assert_eq!(restored.continuous_trading_session(&id).is_some(), original);
+    }
+
+    #[rstest]
     fn status_gap_survives_sealed_run_and_position_anchor(
         #[values(false, true)] anchor: bool,
         #[values(false, true)] confirm: bool,

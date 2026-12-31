@@ -10542,3 +10542,82 @@ fn moex_delayed_submission_rechecks_release_after_submitted_event(
         }
     );
 }
+
+#[rstest]
+#[case::prior(9, 15, false, false, false)]
+#[case::activation(10, 15, true, false, true)]
+#[case::active(11, 15, true, true, true)]
+#[case::inverted(16, 15, false, false, false)]
+#[case::expiry(20, 20, false, true, true)]
+#[case::later(21, 21, false, false, false)]
+fn test_moex_contract_direct_observations(
+    #[case] event: u64,
+    #[case] receipt: u64,
+    #[case] mark: bool,
+    #[case] bar: bool,
+    #[case] status: bool,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let new_engine = || {
+        get_queue_engine(
+            InstrumentAny::FuturesContract(contract.clone()),
+            BookType::L1_MBP,
+        )
+        .0
+    };
+    let price = Price::from("100.00");
+    let mut engine = new_engine();
+    engine.process_mark_price(&MarkPriceUpdate::new(
+        id,
+        price,
+        event.into(),
+        receipt.into(),
+    ));
+    assert_eq!(engine.core.mark, mark.then_some(price));
+    let mut engine = new_engine();
+    engine.config.bar_execution = true;
+    engine.process_bar(&Bar::new(
+        BarType::from("SiM8-SPBFUT.MOEX-1-MINUTE-LAST-EXTERNAL"),
+        price,
+        price,
+        price,
+        price,
+        Quantity::from(4),
+        event.into(),
+        receipt.into(),
+    ));
+    assert_eq!(engine.execution_bar_types.contains_key(&id), bar);
+
+    let mut engine = new_engine();
+    let mut observation = entry_status(id, false, event);
+    observation.ts_init = receipt.into();
+    engine.process_instrument_status(&observation);
+    assert_eq!(engine.order_entry.is_some(), status);
+}
+
+#[rstest]
+#[case::prior(9, 15, false)]
+#[case::inverted(15, 14, false)]
+#[case::expiry(20, 21, true)]
+#[case::later(21, 21, false)]
+fn test_moex_contract_direct_expiration(
+    #[case] event: u64,
+    #[case] receipt: u64,
+    #[case] expired: bool,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let (mut engine, _) =
+        get_queue_engine(InstrumentAny::FuturesContract(contract), BookType::L1_MBP);
+    engine.process_instrument_close(InstrumentClose::new(
+        id,
+        Price::from("100.00"),
+        InstrumentCloseType::ContractExpired,
+        event.into(),
+        receipt.into(),
+    ));
+    assert_eq!(engine.is_expiration_processed(), expired);
+}

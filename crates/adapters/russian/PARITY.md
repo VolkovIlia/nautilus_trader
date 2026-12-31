@@ -2643,6 +2643,9 @@ engine skips out-of-window depth and rejects an entire delta batch when
 any row falls outside the contract lifetime.
 
 Live and pipeline observations use the same event and settlement bounds.
+For dated MOEX contracts, the exchange timestamp cannot exceed the receipt
+timestamp. Direct matching engine calls also enforce these bounds for mark
+prices, bars, status updates and expiration messages.
 The data engine drops out-of-window updates before publication or cache
 insertion. With delta buffering enabled, it checks the complete event
 at the last record so a rejected prefix cannot leave a partial update.
@@ -5503,6 +5506,11 @@ An encoded position anchor carries continuous session boundaries, effective
 order entry flags, pending gaps and recovery clocks for instruments including those
 outside the archived position. Restoring it does not invent a status
 callback. Duplicate or conflicting permissions or boundaries stop restoration.
+For SPBFUT and SPBOPT the flags carry exchange and receipt times. A later
+neutral indication cannot refresh the original permission. The cache checks
+both clocks against the registered issue, even when the checkpoint arrived
+before the definition. A legacy permission without clocks blocks both order
+types on these contracts until a status replaces or clears the permission.
 Older anchors may lack flags or boundaries. A new status observation
 establishes the missing values.
 Restoring the anchor requires the original cache blob. After repeated crashes,

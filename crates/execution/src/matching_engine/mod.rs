@@ -1533,7 +1533,11 @@ impl OrderMatchingEngine {
     ///
     /// After an explicit L1 or L2 reopening, stop triggers require a fresh mark.
     pub fn process_mark_price(&mut self, mark: &MarkPriceUpdate) {
-        if self.precedes_book_reopen(mark.ts_event, mark.ts_init) {
+        if !self
+            .instrument
+            .accepts_price_time(mark.ts_event, mark.ts_init)
+            || self.precedes_book_reopen(mark.ts_event, mark.ts_init)
+        {
             return;
         }
 
@@ -1566,7 +1570,11 @@ impl OrderMatchingEngine {
 
         log::debug!("Processing {bar}");
 
-        if self.precedes_book_reopen(bar.ts_event, bar.ts_init) {
+        if !self
+            .instrument
+            .accepts_bar_close_time(bar.ts_event, bar.ts_init)
+            || self.precedes_book_reopen(bar.ts_event, bar.ts_init)
+        {
             return;
         }
 
@@ -2174,6 +2182,14 @@ impl OrderMatchingEngine {
             );
             return;
         }
+
+        if !self
+            .instrument
+            .accepts_lifecycle_time(status.ts_event, status.ts_init)
+        {
+            return;
+        }
+
         self.trading_status_gap.observe(status);
         let previous = self.order_entry;
         self.order_entry = status.updated_order_entry_permissions(previous);
@@ -2308,6 +2324,13 @@ impl OrderMatchingEngine {
                 "Received instrument close for unknown instrument_id: {}",
                 close.instrument_id
             );
+            return;
+        }
+
+        if !self
+            .instrument
+            .accepts_lifecycle_time(close.ts_event, close.ts_init)
+        {
             return;
         }
 

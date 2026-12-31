@@ -234,6 +234,17 @@ impl ContinuousTradingSession {
     }
 }
 
+// Only reusable MOEX identifiers need clocks in a position anchor. Keep the
+// existing serialized shape for other markets and accept legacy checkpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntryCheckpoint {
+    limit: bool,
+    market: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed: Option<(UnixNanos, UnixNanos)>,
+}
+
 /// Tracks a loss of trading permission independently of bounded status history.
 /// The exchange simulator receives each observation before the shared cache.
 #[derive(Clone, Copy, Debug, Default)]
@@ -330,7 +341,7 @@ pub struct Cache {
     funding_rates: AHashMap<InstrumentId, BoundedVecDeque<FundingRateUpdate>>,
     instrument_statuses: AHashMap<InstrumentId, BoundedVecDeque<InstrumentStatus>>,
     trading_status_gaps: AHashMap<InstrumentId, TradingStatusGap>,
-    order_entry_permissions: AHashMap<InstrumentId, OrderEntryPermissions>,
+    order_entry_permissions: AHashMap<InstrumentId, EntryCheckpoint>,
     continuous_sessions: AHashMap<InstrumentId, ContinuousTradingSession>,
     bars: AHashMap<BarType, BoundedVecDeque<Bar>>,
     custom_data: AHashMap<DataType, BoundedVecDeque<CustomData>>,
@@ -3126,11 +3137,10 @@ impl Cache {
         log::debug!("Adding `InstrumentStatus` for {}", status.instrument_id);
 
         let id = status.instrument_id;
-        let mut gap = self
-            .trading_status_gaps
-            .get(&id)
-            .copied()
-            .unwrap_or_default();
+        if !self.accepts_lifecycle_time(&id, status.ts_event, status.ts_init) {
+            return Ok(());
+        }
+        let mut gap = self.trading_status_gap(&id);
         gap.observe(&status);
         if gap.is_pending() || gap.recovery.is_some() {
             self.trading_status_gaps.insert(id, gap);
@@ -3162,15 +3172,23 @@ impl Cache {
             _ => {}
         }
 
-        let previous = self.order_entry_permissions(&id);
-        let updated = status.updated_order_entry_permissions(previous);
-
-        if updated != previous {
-            if let Some(flags) = updated {
-                self.order_entry_permissions.insert(id, flags);
-            } else {
-                self.order_entry_permissions.remove(&id);
-            }
+        if let Some(flags) = status.order_entry_permissions() {
+            let dated = id.venue.as_str() == "MOEX"
+                && (id.symbol.as_str().ends_with("-SPBFUT")
+                    || id.symbol.as_str().ends_with("-SPBOPT"));
+            self.order_entry_permissions.insert(
+                id,
+                EntryCheckpoint {
+                    limit: flags.limit,
+                    market: flags.market,
+                    observed: dated.then_some((status.ts_event, status.ts_init)),
+                },
+            );
+        } else if status
+            .updated_order_entry_permissions(self.order_entry_permissions(&id))
+            .is_none()
+        {
+            self.order_entry_permissions.remove(&id);
         }
 
         let statuses_deque = self
@@ -3181,13 +3199,29 @@ impl Cache {
         Ok(())
     }
 
+    fn accepts_lifecycle_time(
+        &self,
+        id: &InstrumentId,
+        event: UnixNanos,
+        received: UnixNanos,
+    ) -> bool {
+        id.venue.as_str() != "MOEX"
+            || self
+                .instruments
+                .get(id)
+                .is_none_or(|instrument| instrument.accepts_lifecycle_time(event, received))
+    }
+
     /// Returns the last explicit session boundary independently of status history capacity.
     #[must_use]
     pub fn continuous_trading_session(
         &self,
         instrument_id: &InstrumentId,
     ) -> Option<ContinuousTradingSession> {
-        self.continuous_sessions.get(instrument_id).copied()
+        self.continuous_sessions
+            .get(instrument_id)
+            .copied()
+            .filter(|s| self.accepts_lifecycle_time(instrument_id, s.ts_event, s.ts_init))
     }
 
     /// Returns effective order type flags independently of bounded status history.
@@ -3197,7 +3231,27 @@ impl Cache {
         &self,
         instrument_id: &InstrumentId,
     ) -> Option<OrderEntryPermissions> {
-        self.order_entry_permissions.get(instrument_id).copied()
+        let checkpoint = self.order_entry_permissions.get(instrument_id)?;
+        if let Some((event, received)) = checkpoint.observed {
+            if !self.accepts_lifecycle_time(instrument_id, event, received) {
+                return None;
+            }
+        } else if self
+            .instruments
+            .get(instrument_id)
+            .and_then(InstrumentAny::moex_derivative_lifetime)
+            .is_some()
+        {
+            // An undated checkpoint cannot authorize entry on a reused symbol.
+            return Some(OrderEntryPermissions {
+                limit: false,
+                market: false,
+            });
+        }
+        Some(OrderEntryPermissions {
+            limit: checkpoint.limit,
+            market: checkpoint.market,
+        })
     }
 
     /// Returns the gap tracker, including the clocks needed to validate a late recovery.
@@ -3206,15 +3260,18 @@ impl Cache {
         self.trading_status_gaps
             .get(instrument_id)
             .copied()
+            .filter(|gap| {
+                gap.since.or(gap.recovery).is_none_or(|(event, received)| {
+                    self.accepts_lifecycle_time(instrument_id, event, received)
+                })
+            })
             .unwrap_or_default()
     }
 
     /// Returns whether the instrument lost its trading status and awaits confirmation.
     #[must_use]
     pub fn has_trading_status_gap(&self, instrument_id: &InstrumentId) -> bool {
-        self.trading_status_gaps
-            .get(instrument_id)
-            .is_some_and(TradingStatusGap::is_pending)
+        self.trading_status_gap(instrument_id).is_pending()
     }
 
     /// Returns the event and receipt times of the last confirmed recovery.
@@ -3223,7 +3280,7 @@ impl Cache {
         &self,
         instrument_id: &InstrumentId,
     ) -> Option<(UnixNanos, UnixNanos)> {
-        self.trading_status_gaps.get(instrument_id)?.recovery
+        self.trading_status_gap(instrument_id).recovery
     }
 
     /// Adds an instrument close to the cache.
@@ -3238,6 +3295,10 @@ impl Cache {
     pub fn add_instrument_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
         log::debug!("Adding `InstrumentClose` for {}", close.instrument_id);
 
+        if !self.accepts_lifecycle_time(&close.instrument_id, close.ts_event, close.ts_init) {
+            return Ok(());
+        }
+
         if let Some(database) = &self.database {
             handle_persistence_result(
                 format_args!("persist instrument close {}", close.instrument_id),
@@ -3251,7 +3312,9 @@ impl Cache {
 
     /// Stores the latest close in memory without writing it to the backing database.
     pub fn cache_instrument_close(&mut self, close: InstrumentClose) {
-        self.instrument_closes.insert(close.instrument_id, close);
+        if self.accepts_lifecycle_time(&close.instrument_id, close.ts_event, close.ts_init) {
+            self.instrument_closes.insert(close.instrument_id, close);
+        }
     }
 
     /// Adds the `quote` tick to the cache.
@@ -9381,7 +9444,9 @@ impl Cache {
     /// A later insertion replaces the cached close for the instrument; no history is kept.
     #[must_use]
     pub fn instrument_close(&self, instrument_id: &InstrumentId) -> Option<&InstrumentClose> {
-        self.instrument_closes.get(instrument_id)
+        self.instrument_closes.get(instrument_id).filter(|close| {
+            self.accepts_lifecycle_time(instrument_id, close.ts_event, close.ts_init)
+        })
     }
 
     /// Returns the cached contract expiry close for `instrument_id`, if present.
@@ -9397,7 +9462,10 @@ impl Cache {
     /// Returns references to all instrument IDs with a cached close.
     #[must_use]
     pub fn instrument_close_ids(&self) -> Vec<&InstrumentId> {
-        self.instrument_closes.keys().collect()
+        self.instrument_closes
+            .keys()
+            .filter(|id| self.has_instrument_close(id))
+            .collect()
     }
 
     /// Returns the most recent bar by `ts_event` for the `bar_type`, or `None` if absent.
@@ -9547,7 +9615,7 @@ impl Cache {
     /// Returns whether the cache contains a close for the `instrument_id`.
     #[must_use]
     pub fn has_instrument_close(&self, instrument_id: &InstrumentId) -> bool {
-        self.instrument_closes.contains_key(instrument_id)
+        self.instrument_close(instrument_id).is_some()
     }
 
     /// Returns whether the cache contains bars for the `bar_type`.

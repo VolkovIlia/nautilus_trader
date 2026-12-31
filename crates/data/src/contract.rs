@@ -18,7 +18,7 @@
 use jiff::{civil::Date, tz::TimeZone};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::DataRef,
+    data::{DataRef, HasTsInit},
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
@@ -69,18 +69,23 @@ impl ContractWindow {
 
     fn includes(self, row: DataRef<'_>) -> anyhow::Result<bool> {
         let time = match row {
-            DataRef::Bar(bar) => return Ok(self.start < bar.ts_event && bar.ts_event <= self.end),
+            DataRef::Bar(bar) => {
+                return Ok(self.start < bar.ts_event
+                    && bar.ts_event <= self.end
+                    && bar.ts_event <= bar.ts_init);
+            }
             DataRef::Quote(q) => q.ts_event,
             DataRef::Trade(t) => t.ts_event,
             DataRef::BookDepth(depth) => depth.ts_event,
             DataRef::BookDelta(delta) => delta.ts_event,
             DataRef::BookDeltas(book) => {
-                let inside = (self.start..self.end).contains(&book.ts_event);
+                let inside = self.contains_time(book.ts_event) && book.ts_event <= book.ts_init;
                 anyhow::ensure!(
                     book.deltas
                         .iter()
                         .all(|d| d.instrument_id == book.instrument_id
-                            && (self.start..self.end).contains(&d.ts_event) == inside),
+                            && (self.contains_time(d.ts_event) && d.ts_event <= d.ts_init)
+                                == inside),
                     "Book event spans contract boundaries for {}",
                     book.instrument_id
                 );
@@ -91,10 +96,12 @@ impl ContractWindow {
             DataRef::OptionGreeks(greeks) => greeks.ts_event,
             DataRef::FundingRate(rate) => rate.ts_event,
             DataRef::InstrumentStatus(status) => {
-                return Ok((self.start..=self.end).contains(&status.ts_event));
+                return Ok((self.start..=self.end).contains(&status.ts_event)
+                    && status.ts_event <= status.ts_init);
             }
             DataRef::InstrumentClose(close) => {
-                return Ok((self.start..=self.end).contains(&close.ts_event));
+                return Ok((self.start..=self.end).contains(&close.ts_event)
+                    && close.ts_event <= close.ts_init);
             }
             DataRef::Instrument(instrument) => {
                 anyhow::ensure!(
@@ -108,7 +115,7 @@ impl ContractWindow {
             #[cfg(feature = "defi")]
             DataRef::Defi(_) => return Ok(true),
         };
-        Ok(self.contains_time(time))
+        Ok(self.contains_time(time) && time <= row.ts_init())
     }
 
     pub(crate) fn contains_time(self, time: UnixNanos) -> bool {

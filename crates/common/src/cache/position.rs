@@ -31,7 +31,6 @@ use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    data::status::OrderEntryPermissions,
     enums::InstrumentClass,
     identifiers::{AccountId, InstrumentId, PositionId, StrategyId, Venue},
     position::{Position, PositionReplayEvent},
@@ -39,7 +38,7 @@ use nautilus_model::{
 };
 
 use super::{
-    Cache, ContinuousTradingSession, TradingStatusGap, handle_persistence_result,
+    Cache, ContinuousTradingSession, EntryCheckpoint, TradingStatusGap, handle_persistence_result,
     index::PositionPnlBound,
 };
 
@@ -98,7 +97,7 @@ struct AnchoredPosition<'a> {
     position: &'a Position,
     trading_status_gaps: Vec<(InstrumentId, StatusCheckpoint)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    order_entry_permissions: Vec<(InstrumentId, OrderEntryPermissions)>,
+    order_entry_permissions: Vec<(InstrumentId, EntryCheckpoint)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     continuous_sessions: Vec<(InstrumentId, ContinuousTradingSession)>,
 }
@@ -108,7 +107,7 @@ struct AnchorStatuses {
     #[serde(default)]
     trading_status_gaps: Vec<(InstrumentId, StatusCheckpoint)>,
     #[serde(default)]
-    order_entry_permissions: Vec<(InstrumentId, OrderEntryPermissions)>,
+    order_entry_permissions: Vec<(InstrumentId, EntryCheckpoint)>,
     #[serde(default)]
     continuous_sessions: Vec<(InstrumentId, ContinuousTradingSession)>,
 }
@@ -786,7 +785,7 @@ impl Cache {
 
     fn restore_anchor_statuses(
         gaps: &mut AHashMap<InstrumentId, TradingStatusGap>,
-        permissions: &mut AHashMap<InstrumentId, OrderEntryPermissions>,
+        permissions: &mut AHashMap<InstrumentId, EntryCheckpoint>,
         sessions: &mut AHashMap<InstrumentId, ContinuousTradingSession>,
         blob: &[u8],
     ) -> anyhow::Result<()> {

@@ -96,6 +96,13 @@ impl InstrumentAny {
             .is_none_or(|window| event <= received && window.start < event && event <= window.end)
     }
 
+    /// Includes both boundary instants for exchange status and settlement messages.
+    #[must_use]
+    pub fn accepts_lifecycle_time(&self, event: UnixNanos, received: UnixNanos) -> bool {
+        self.moex_derivative_lifetime()
+            .is_none_or(|window| event <= received && window.start <= event && event <= window.end)
+    }
+
     /// Checks the venue's mandatory price increment without rounding the observation.
     /// Venues with other tick rules retain their own validation.
     #[must_use]

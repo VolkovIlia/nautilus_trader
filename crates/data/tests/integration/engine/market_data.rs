@@ -443,3 +443,16 @@ fn test_moex_stream_rejects_conflicting_first_batch(
     );
     assert!(cache.borrow().instrument(&id).is_none());
 }
+
+#[rstest]
+fn test_moex_stream_inverted_quote(stub_msgbus: Rc<RefCell<MessageBus>>) {
+    let _ = stub_msgbus;
+    let (mut engine, id) = moex_stream_engine(false);
+    let (handler, saver) = get_typed_message_saving_handler::<QuoteTick>(None);
+    msgbus::subscribe_quotes(switchboard::get_quotes_topic(id).into(), handler, None);
+    let mut quote = quote_tick(id, "100", "101", 15);
+    quote.ts_init = 14.into();
+    engine.process_data(Data::Quote(quote));
+    assert!(saver.get_messages().is_empty());
+    assert!(engine.cache().borrow().quote(&id).is_none());
+}
