@@ -673,6 +673,14 @@ separately. The response includes the source archive digest. The receipt
 clock reflects the download. For historical replay use a versioned catalog
 with an explicit availability policy. Remote reads leave it unchanged.
 
+Use `market.share_history` with `secid`, `start` and `end` for up to 31
+past Moscow dates inclusive. The native ISS reader returns TQBR session 3
+prices, volume in shares, number of trades, turnover, both exchange dates,
+receipt time and the response digest. The close is the traded `CLOSE`.
+Consult the session calendar before comparing with intraday data. The
+weekend may belong to a later trading date. This query does not resolve
+a broker UID or certify the underlying sequence of trades.
+
 For exchange-only daily observations, call `derivatives.iss_history` with
 `board` (`RFUD` or `ROPD`), `secid`, `start` and `end` (up to 31 past Moscow
 dates inclusive). For example, request `ROPD` and `SR280CA7` from

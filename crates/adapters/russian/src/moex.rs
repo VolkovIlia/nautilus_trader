@@ -2,9 +2,11 @@
 mod amortization;
 mod board;
 mod bonds;
+mod daily;
 mod derivatives;
 mod full_orders;
 mod perpetual;
+mod shares;
 
 use anyhow::Context;
 pub use board::{IssShareBoard, ShareListing};
@@ -23,6 +25,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+pub use shares::{IssShareHistory, ShareSession};
 use url::Url;
 
 pub use crate::common::ReplayAvailability;

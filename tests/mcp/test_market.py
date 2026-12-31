@@ -164,10 +164,11 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 11
+        assert len(tools) == 12
         assert {tool.name for tool in tools} == {
             "market.history_bars",
             "market.history_trades",
+            "market.share_history",
             "market.current_quotes",
             "market.current_depth",
             "market.batch_status",
@@ -923,3 +924,83 @@ async def test_history_source_limits(feed: tuple[FastMCP, Mock]) -> None:
             assert not result.isError, result.content
             assert broker.history.await_args is not None
             assert broker.history.await_args.kwargs["max_requests"] == 21
+
+
+@pytest.mark.asyncio
+async def test_tqbr_daily_history(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Use the native ISS decoder and preserve decimal strings without a broker lookup.
+    """
+    from nautilus_trader.adapters.russian import MoexShareHistory
+
+    server, broker = feed
+    day = "2026-03-05"
+
+    columns = [
+        "BOARDID",
+        "SECID",
+        "TRADEDATE",
+        "TRADE_SESSION_DATE",
+        "TRADINGSESSION",
+        "OPEN",
+        "HIGH",
+        "LOW",
+        "CLOSE",
+        "VOLUME",
+        "NUMTRADES",
+        "VALUE",
+    ]
+
+    raw = json.dumps(
+        {
+            "history": {
+                "columns": columns,
+                "data": [
+                    [
+                        "TQBR",
+                        "SBER",
+                        day,
+                        day,
+                        3,
+                        311.45,
+                        315.8,
+                        311.22,
+                        314.68,
+                        21980101,
+                        143132,
+                        6901816206.31,
+                    ],
+                ],
+            },
+            "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 1, 100]]},
+        },
+    ).encode()
+    page = MoexShareHistory.from_response(raw, NOW, "SBER", day, day)
+    client = Mock(share_history=AsyncMock(return_value=page))
+    monkeypatch.setattr(market, "MoexHistoryClient", lambda timeout_secs: client)
+    query = {"secid": "SBER", "start": day, "end": day}
+    method = "market.share_history"
+
+    async with create_connected_server_and_client_session(server) as session:
+        assert (await session.call_tool(method, query | {"secid": "../other"})).isError
+        client.share_history.assert_not_awaited()
+        result = await session.call_tool(method, query)
+        data = result.structuredContent
+        assert data is not None
+        assert data["board"] == "TQBR"
+        assert data["trading_session"] == 3
+        assert not data["broker_verified"]
+        assert data["received_ns"] == str(NOW)
+        assert data["source_sha256"] == page.source_sha256
+        assert data["rows"][0]["turnover"] == "6901816206.31"
+        assert data["rows"][0]["volume"] == "21980101"
+        assert data["rows"][0]["close"] == "314.68"
+        assert (await session.call_tool(method, query | {"secid": "SBERP"})).isError
+        client.share_history.side_effect = RuntimeError("private diagnostic")
+        result = await session.call_tool(method, query)
+        assert result.isError
+        assert "private diagnostic" not in str(result.content)
+        broker.moex_instruments_by_uid.assert_not_awaited()

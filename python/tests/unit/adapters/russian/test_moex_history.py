@@ -35,6 +35,7 @@ from nautilus_trader.adapters.russian import MoexDataClientFactory
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import MoexShareBoard
+from nautilus_trader.adapters.russian import MoexShareHistory
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import RussianTradingCalendar
 from nautilus_trader.adapters.russian import TBankDataClientConfig
@@ -185,6 +186,52 @@ def test_confirm_sparse_minutes_requires_exact_independent_evidence() -> None:
     ]:
         with pytest.raises(ValueError, match=reason):
             MAPPING.confirm_from_minutes(hour, invalid, as_of_ns=cutoff)
+
+
+def test_tqbr_daily_confirmation_keeps_session_dates_and_receipts() -> None:
+    """
+    Include weekend bars only when supplied in the selected session window.
+    """
+    day = "2026-03-16"
+    first = "2026-03-15"
+    received = int((START + timedelta(days=1)).timestamp()) * 10**9
+    response = json.dumps(
+        {
+            "history": {
+                "columns": [
+                    "BOARDID",
+                    "SECID",
+                    "TRADEDATE",
+                    "TRADE_SESSION_DATE",
+                    "TRADINGSESSION",
+                    "OPEN",
+                    "HIGH",
+                    "LOW",
+                    "CLOSE",
+                    "VOLUME",
+                    "NUMTRADES",
+                    "VALUE",
+                ],
+                "data": [["TQBR", "SBER", day, day, 3, 100, 101, 99, 100, 60, 2, 6000]],
+            },
+            "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 1, 100]]},
+        },
+    ).encode()
+    totals = MoexShareHistory.from_response(response, received, "SBER", day, day)
+    monday = _load().replay()
+    sunday = _load(START - timedelta(days=1)).replay()
+    bars = sunday + monday
+    assert totals.matches_bars(day, first, bars, as_of_ns=received)
+    assert not totals.matches_bars(day, day, monday, as_of_ns=received)
+    assert not totals.matches_bars(day, first, [], as_of_ns=received)
+    with pytest.raises(ValueError, match="cutoff"):
+        totals.matches_bars(day, first, bars, as_of_ns=received - 1)
+    with pytest.raises(ValueError, match="session bar"):
+        totals.matches_bars(day, day, bars, as_of_ns=received)
+    with pytest.raises(ValueError, match="duplicate"):
+        totals.matches_bars(day, first, sunday + sunday, as_of_ns=received)
+    with pytest.raises(ValueError, match="missing TQBR"):
+        totals.matches_bars(first, first, sunday, as_of_ns=received)
 
 
 def test_compare_native_iss_candles_by_exchange_close() -> None:

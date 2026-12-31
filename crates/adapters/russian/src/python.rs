@@ -633,6 +633,48 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Download verified TQBR archive bytes and their SHA-256 digest.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
+    fn share_archive<'py>(
+        &self,
+        py: Python<'py>,
+        secid: String,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let from = derivative_date(start)?;
+        let till = derivative_date(end)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (digest, bytes) = client
+                .share_archive(&secid, from, till)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Python::attach(|py| (digest, PyBytes::new(py, &bytes)).into_py_any(py))
+        })
+    }
+
+    /// Retrieve up to 31 past Moscow dates of TQBR share totals, inclusive.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexShareHistory]", imports = ("typing",)))]
+    fn share_history<'py>(
+        &self,
+        py: Python<'py>,
+        secid: String,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let from = derivative_date(start)?;
+        let till = derivative_date(end)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .share_history(&secid, from, till)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyMoexShareHistory { inner })
+        })
+    }
+
     /// Discover all or selected bond references and settlement dates on one ISS board.
     #[pyo3(signature = (board, *, instrument_ids=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexBondBoard]", imports = ("typing",)))]
@@ -1185,6 +1227,126 @@ impl PyMoexOptionHistory {
                     row.traded_close.map(|v| v.to_string()),
                     row.volume,
                     row.num_trades,
+                )
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn secid(&self) -> &str {
+        &self.inner.secid
+    }
+
+    #[getter]
+    fn received_ns(&self) -> u64 {
+        self.inner.received_at.as_u64()
+    }
+
+    #[getter]
+    fn source_sha256(&self) -> &str {
+        &self.inner.source_sha256
+    }
+}
+
+type PyShareSession = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    u64,
+    u64,
+    String,
+);
+
+/// Daily TQBR history with traded share totals and original receipt clock.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "MoexShareHistory",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyMoexShareHistory {
+    inner: crate::moex::IssShareHistory,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexShareHistory {
+    /// Check aggregate OHLCV with the first Moscow date selected from the exchange schedule.
+    #[pyo3(signature=(trade_date,first_date,bars,*,as_of_ns))]
+    fn matches_bars(
+        &self,
+        py: Python<'_>,
+        trade_date: &str,
+        first_date: &str,
+        bars: Vec<Bar>,
+        as_of_ns: u64,
+    ) -> PyResult<bool> {
+        let day = derivative_date(trade_date)?;
+        let first = derivative_date(first_date)?;
+        py.detach(move || self.inner.matches_bars(day, first, &bars, as_of_ns.into()))
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Verify an archived TQBR response and restore its original receipt timestamp.
+    #[staticmethod]
+    fn from_archive(
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        expected: &str,
+        secid: &str,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Self> {
+        let inner = crate::moex::IssShareHistory::from_archive(
+            archive,
+            expected,
+            secid,
+            derivative_date(start)?,
+            derivative_date(end)?,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Decode a bounded TQBR response for the given inclusive Moscow dates.
+    #[staticmethod]
+    fn from_response(
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        secid: &str,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Self> {
+        let inner = crate::moex::IssShareHistory::from_response(
+            response,
+            received_ns.into(),
+            secid,
+            derivative_date(start)?,
+            derivative_date(end)?,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Trade date, session date, open, high, low, close, share volume, trades and turnover.
+    #[getter]
+    fn rows(&self) -> Vec<PyShareSession> {
+        self.inner
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.trade_date.to_string(),
+                    row.session_date.to_string(),
+                    row.open.map(|v| v.to_string()),
+                    row.high.map(|v| v.to_string()),
+                    row.low.map(|v| v.to_string()),
+                    row.close.map(|v| v.to_string()),
+                    row.volume,
+                    row.num_trades,
+                    row.turnover.to_string(),
                 )
             })
             .collect()
@@ -10598,6 +10760,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<PyMoexFuturesHistory>()?;
     m.add_class::<PyMoexOptionHistory>()?;
+    m.add_class::<PyMoexShareHistory>()?;
     m.add_class::<PyMoexShareBoard>()?;
     m.add_class::<PyMoexBondBoard>()?;
     m.add_class::<PyTBankCandleHistory>()?;

@@ -189,6 +189,39 @@ def option_rows(history: MoexOptionHistory) -> list[OptionSettlement]:
     ]
 
 
+class ShareSession(BaseModel):
+    """
+    Preserve the two ISS dates, traded prices and exact session totals.
+    """
+
+    trade_date: str
+    session_date: str
+    open: str | None
+    high: str | None
+    low: str | None
+    close: str | None
+    volume: str
+    num_trades: str
+    turnover: str
+
+
+class ShareHistory(BaseModel):
+    """
+    Return TQBR observations without identifying a broker contract.
+    """
+
+    source: Literal["moex_iss"] = "moex_iss"
+    broker_verified: Literal[False] = False
+    board: Literal["TQBR"] = "TQBR"
+    trading_session: Literal[3] = 3
+    secid: str
+    start: str
+    end: str
+    received_ns: str
+    source_sha256: str
+    rows: list[ShareSession]
+
+
 class ExchangeHistory(BaseModel):
     """
     Return exchange observations without attributing them to a broker contract.
@@ -336,6 +369,7 @@ def register_market(
     """
     reader = _MarketReader(catalog, client, lock, trade_cache)
     server.add_tool(reader.history_trades, name="market.history_trades", annotations=READ)
+    server.add_tool(reader.share_history, name="market.share_history", annotations=READ)
     server.add_tool(reader.iss_history, name="derivatives.iss_history", annotations=READ)
     server.add_tool(reader.option_model, name="derivatives.option_model", annotations=READ)
     server.add_tool(reader.option_history, name="derivatives.option_history", annotations=READ)
@@ -448,6 +482,54 @@ class _MarketReader:
             if first < first_day or last > last_day:
                 raise ValueError("Outside derivative lifecycle")
             yield row.ticker, ids[0], provider
+
+    async def share_history(
+        self,
+        secid: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")],
+        start: ExchangeDate,
+        end: ExchangeDate,
+    ) -> ShareHistory:
+        """
+        Read MOEX TQBR session 3 totals for up to 31 past Moscow dates inclusive.
+
+        Compare daily share volumes using exchange trading dates. Weekend activity may
+        contribute to a later date. A SECID alone does not verify broker identity. The
+        close is the traded CLOSE field, separate from LEGALCLOSEPRICE.
+
+        """
+        if self.lock.locked():
+            raise ValueError("Market data request in progress")
+
+        async with self.lock:
+            try:
+                history = await MoexHistoryClient(timeout_secs=12).share_history(secid, start, end)
+            except (OSError, ValueError, RuntimeError, TypeError):
+                raise ValueError("Invalid or unavailable MOEX share history") from None
+
+        if history.secid != secid:
+            raise ValueError("Changed ISS security")
+
+        return ShareHistory(
+            secid=secid,
+            start=start,
+            end=end,
+            received_ns=str(history.received_ns),
+            source_sha256=history.source_sha256,
+            rows=[
+                ShareSession(
+                    trade_date=day,
+                    session_date=session,
+                    open=opening,
+                    high=high,
+                    low=low,
+                    close=close,
+                    volume=str(volume),
+                    num_trades=str(count),
+                    turnover=value,
+                )
+                for day, session, opening, high, low, close, volume, count, value in history.rows
+            ],
+        )
 
     async def iss_history(
         self,

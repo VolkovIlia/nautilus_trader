@@ -25,6 +25,7 @@ __all__ = [
     "MoexOptionHistory",
     "MoexSecurity",
     "MoexShareBoard",
+    "MoexShareHistory",
     "RussianBarComparison",
     "RussianBarCoverage",
     "RussianBarMapping",
@@ -235,6 +236,12 @@ class MoexHistoryClient:
     def option_history(
         self, secid: str, start: str, end: str
     ) -> typing.Awaitable[MoexOptionHistory]: ...
+    def share_archive(
+        self, secid: str, start: str, end: str
+    ) -> typing.Awaitable[tuple[str, bytes]]: ...
+    def share_history(
+        self, secid: str, start: str, end: str
+    ) -> typing.Awaitable[MoexShareHistory]: ...
     def bond_board(
         self, board: str, *, instrument_ids: typing.Sequence[model.InstrumentId] | None = None
     ) -> typing.Awaitable[MoexBondBoard]: ...
@@ -321,6 +328,30 @@ class MoexShareBoard:
         security_types: typing.Sequence[str],
         statuses: typing.Sequence[str],
     ) -> MoexShareBoard: ...
+
+@typing.final
+class MoexShareHistory:
+    @property
+    def rows(
+        self,
+    ) -> list[tuple[str, str, str | None, str | None, str | None, str | None, int, int, str]]: ...
+    @property
+    def secid(self) -> str: ...
+    @property
+    def received_ns(self) -> int: ...
+    @property
+    def source_sha256(self) -> str: ...
+    def matches_bars(
+        self, trade_date: str, first_date: str, bars: typing.Sequence[model.Bar], *, as_of_ns: int
+    ) -> bool: ...
+    @staticmethod
+    def from_archive(
+        archive: bytes, expected: str, secid: str, start: str, end: str
+    ) -> MoexShareHistory: ...
+    @staticmethod
+    def from_response(
+        response: bytes, received_ns: int, secid: str, start: str, end: str
+    ) -> MoexShareHistory: ...
 
 @typing.final
 class RussianBarComparison:

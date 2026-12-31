@@ -868,6 +868,32 @@ binding. The client never automatically resends a trading command, payment
 or report generation request. For ambiguous trading outcomes, recover the
 original request using its journal identity.
 
+### Comparing TQBR daily totals
+
+Use `MoexIssClient::share_history` or `MoexHistoryClient.share_history`
+for a complete session 3 page covering at most 31 prior Moscow dates.
+Call `share_archive` to retain the response and its receipt time. Preserve
+the digest separately. The example assumes a complete set of native
+external LAST bars in shares and a session start from the exchange calendar.
+
+```python
+from nautilus_trader.adapters.russian import MoexHistoryClient, MoexShareHistory
+
+client = MoexHistoryClient()
+digest, raw = await client.share_archive("SBER", start, end)
+page = MoexShareHistory.from_archive(raw, digest, "SBER", start, end)
+matches = page.matches_bars(trade_date, first_date, bars, as_of_ns=cutoff)
+```
+
+The check uses Moscow dates including the first day of the selected
+session. Weekend prints may contribute to a later trading date. Supply
+the published schedule for that period when deciding which bars to select.
+The cutoff must include both the daily receipt and all bar receipts.
+A match verifies aggregate open, high, low, traded close and volume.
+It cannot establish tick completeness, individual execution prices or
+turnover from OHLCV alone. `TRADEDATE` and `TRADE_SESSION_DATE` remain
+separate. No broker listing or execution authority is inferred.
+
 ### Historical candles and receipt times
 
 T-Bank history, live closed bars and gap recovery share the same intraday

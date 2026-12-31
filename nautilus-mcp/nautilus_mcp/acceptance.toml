@@ -100,6 +100,7 @@ market = [
   "recent_trades",
   "history_bars",
   "history_trades",
+  "share_history",
   "order_log",
   "order_log_scan",
   "bars",
@@ -249,6 +250,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
   "GetOrderBook",
   "MarketDataServerSideStream",
 ]
+"market.share_history" = ["MoexHistoryClient.share_history"]
 "market.history_trades" = [
   "TBankHistoryClient.trade_history_ns",
   "GetLastTrades"
@@ -458,6 +460,7 @@ snapshots = [
   "market.recent_trades",
   "market.history_bars",
   "market.history_trades",
+  "market.share_history",
   "derivatives.futures_history",
   "derivatives.iss_history",
   "derivatives.option_history",

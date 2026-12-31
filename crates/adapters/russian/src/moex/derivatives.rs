@@ -1,18 +1,11 @@
 //! Dated RFUD and ROPD settlements with exchange funding and trading activity.
 use anyhow::Context;
-use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
+use jiff::civil::Date;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_network::http::HttpResponse;
 use rust_decimal::Decimal;
-use serde::Deserialize;
 use serde_json::Value;
-use url::Url;
 
-use super::{
-    BASE, MAX_PAGE_BYTES, MoexIssClient, Table, archive_field, archive_put, archive_take,
-    board::exact_number, digest,
-};
-use crate::common::segment;
+use super::{MoexIssClient, board::exact_number, daily::DailyBoard, digest};
 
 const COLUMNS: [&str; 7] = [
     "BOARDID",
@@ -36,29 +29,18 @@ const OPTION_COLUMNS: [&str; 9] = [
     "NUMTRADES",
 ];
 
-struct DailyBoard {
-    market: &'static str,
-    board: &'static str,
-    columns: &'static [&'static str],
-}
-
 const FUTURES: DailyBoard = DailyBoard {
+    engine: "futures",
     market: "forts",
     board: "RFUD",
     columns: &COLUMNS,
 };
 const OPTIONS: DailyBoard = DailyBoard {
+    engine: "futures",
     market: "options",
     board: "ROPD",
     columns: &OPTION_COLUMNS,
 };
-
-#[derive(Deserialize)]
-struct Response {
-    history: Table,
-    #[serde(rename = "history.cursor")]
-    cursor: Table,
-}
 
 /// Published RFUD values in exchange units. Swap amounts are not percentage rates.
 #[derive(Clone, Debug)]
@@ -77,21 +59,6 @@ pub struct IssFuturesHistory {
     pub rows: Vec<FuturesSettlement>,
     pub received_at: UnixNanos,
     pub source_sha256: String,
-}
-
-fn validate(secid: &str, from: Date, till: Date, received: UnixNanos) -> anyhow::Result<()> {
-    segment(secid)?;
-    let today = Timestamp::from_nanosecond(i128::from(received.as_u64()))?
-        .to_zoned(TimeZone::get("Europe/Moscow")?)
-        .date();
-    anyhow::ensure!(
-        from.year() >= 2015
-            && from <= till
-            && till < today
-            && till <= from.checked_add(30.days())?,
-        "expected up to 31 past Moscow dates from 2015"
-    );
-    Ok(())
 }
 
 fn amount(value: &Value) -> anyhow::Result<Option<Decimal>> {
@@ -123,131 +90,6 @@ fn interest(value: &Value) -> anyhow::Result<Option<u64>> {
     (!value.is_null())
         .then(|| value.as_u64().context("invalid open interest"))
         .transpose()
-}
-
-impl DailyBoard {
-    fn decode<T>(
-        &self,
-        bytes: &[u8],
-        received_at: UnixNanos,
-        secid: &str,
-        from: Date,
-        till: Date,
-        parse: impl Fn(Date, &[Value]) -> anyhow::Result<T>,
-    ) -> anyhow::Result<Vec<T>> {
-        validate(secid, from, till, received_at)?;
-        anyhow::ensure!(
-            bytes.len() <= MAX_PAGE_BYTES,
-            "oversized derivative response"
-        );
-        let Response { history, cursor } = serde_json::from_slice(bytes)?;
-        anyhow::ensure!(
-            history.columns == self.columns
-                && cursor.columns == ["INDEX", "TOTAL", "PAGESIZE"]
-                && cursor.data.len() == 1
-                && cursor.data[0].len() == 3,
-            "invalid derivative schema"
-        );
-        let page = &cursor.data[0];
-        let count = u64::try_from(history.data.len())?;
-        anyhow::ensure!(
-            page[0].as_u64() == Some(0)
-                && page[1].as_u64() == Some(count)
-                && page[2]
-                    .as_u64()
-                    .is_some_and(|size| size > 0 && size >= count),
-            "incomplete derivative page"
-        );
-        let mut rows = Vec::new();
-        let mut previous = None;
-
-        for row in history.data {
-            anyhow::ensure!(
-                row.len() == self.columns.len() && row[0] == self.board && row[1] == secid,
-                "unexpected derivative listing"
-            );
-            let text = row[2].as_str().context("missing derivative date")?;
-            let trade_date = text.parse::<Date>()?;
-            anyhow::ensure!(
-                trade_date.to_string() == text
-                    && (from..=till).contains(&trade_date)
-                    && previous.is_none_or(|date| date < trade_date),
-                "unexpected derivative date"
-            );
-            previous = Some(trade_date);
-            rows.push(parse(trade_date, &row)?);
-        }
-        Ok(rows)
-    }
-
-    fn archive(
-        &self,
-        body: &[u8],
-        received: UnixNanos,
-        secid: &str,
-        from: Date,
-        till: Date,
-    ) -> anyhow::Result<(String, Vec<u8>)> {
-        let mut bytes = b"ISSDAY01".to_vec();
-        archive_put(
-            &mut bytes,
-            &serde_json::to_vec(&(self.board, secid, from.to_string(), till.to_string()))?,
-        )?;
-        bytes.extend_from_slice(&received.as_u64().to_le_bytes());
-        archive_put(&mut bytes, body)?;
-        Ok((digest(&bytes), bytes))
-    }
-
-    fn unpack<'a>(
-        &self,
-        bytes: &'a [u8],
-        expected: &str,
-        secid: &str,
-        from: Date,
-        till: Date,
-    ) -> anyhow::Result<(&'a [u8], UnixNanos)> {
-        anyhow::ensure!(
-            bytes.len() <= MAX_PAGE_BYTES + 512 && digest(bytes) == expected,
-            "ISS settlement archive digest mismatch"
-        );
-        segment(secid)?;
-        let mut rest = bytes;
-        anyhow::ensure!(
-            archive_take(&mut rest, 8)? == b"ISSDAY01"
-                && archive_field(&mut rest, 256)?
-                    == serde_json::to_vec(&(
-                        self.board,
-                        secid,
-                        from.to_string(),
-                        till.to_string()
-                    ))?,
-            "ISS settlement archive request mismatch"
-        );
-        let received = UnixNanos::from(u64::from_le_bytes(archive_take(&mut rest, 8)?.try_into()?));
-        let body = archive_field(&mut rest, MAX_PAGE_BYTES)?;
-        anyhow::ensure!(rest.is_empty(), "trailing settlement archive data");
-        Ok((body, received))
-    }
-
-    async fn fetch(
-        &self,
-        client: &MoexIssClient,
-        secid: &str,
-        from: Date,
-        till: Date,
-    ) -> anyhow::Result<HttpResponse> {
-        validate(secid, from, till, get_atomic_clock_realtime().get_time_ns())?;
-        let mut url = Url::parse(&format!(
-            "{BASE}history/engines/futures/markets/{}/boards/{}/securities/{secid}.json",
-            self.market, self.board
-        ))?;
-        url.query_pairs_mut()
-            .append_pair("from", &from.to_string())
-            .append_pair("till", &till.to_string())
-            .append_pair("iss.meta", "off")
-            .append_pair("history.columns", &self.columns.join(","));
-        client.get_page(&url).await
-    }
 }
 
 impl IssFuturesHistory {
