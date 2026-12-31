@@ -1,7 +1,11 @@
 //! Dated MOEX indicative currency fixings for derivatives.
 
 use anyhow::Context;
-use jiff::civil::{Date, Time};
+use jiff::{
+    Timestamp, ToSpan,
+    civil::{Date, DateTime, Time},
+    tz::TimeZone,
+};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::custom_data;
 #[cfg(feature = "arrow")]
@@ -39,16 +43,32 @@ pub struct MoexIndicativeRate {
     pub ts_init: UnixNanos,
 }
 
-fn validate(base: &str, from: Date, till: Date, received: UnixNanos) -> anyhow::Result<()> {
+pub(super) fn validate_base(base: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         base.len() == 3 && base.bytes().all(|c| c.is_ascii_uppercase()) && base != "RUB",
         "expected a three-letter foreign currency"
     );
-    daily::validate(base, from, till, received)
+    Ok(())
+}
+
+fn validate(base: &str, from: Date, till: Date, received: UnixNanos) -> anyhow::Result<DateTime> {
+    validate_base(base)?;
+    // Fixings carry an explicit Moscow time, unlike daily settlement totals.
+    let cutoff = Timestamp::from_nanosecond(i128::from(received.as_u64()))?
+        .to_zoned(TimeZone::get("Europe/Moscow")?)
+        .datetime();
+    anyhow::ensure!(
+        from.year() >= 2015
+            && from <= till
+            && till <= cutoff.date()
+            && till <= from.checked_add(30.days())?,
+        "expected up to 31 Moscow dates from 2015 through receipt"
+    );
+    Ok(cutoff)
 }
 
 impl MoexIndicativeRate {
-    /// Decode one complete currency-specific ISS page for up to 31 past dates.
+    /// Decode one currency-specific ISS page through the Moscow receipt instant.
     ///
     /// # Errors
     /// Returns an error if the response is partial, unordered or out of scope.
@@ -59,7 +79,7 @@ impl MoexIndicativeRate {
         from: Date,
         till: Date,
     ) -> anyhow::Result<Vec<Self>> {
-        validate(base, from, till, received)?;
+        let cutoff = validate(base, from, till, received)?;
         anyhow::ensure!(
             bytes.len() <= MAX_PAGE_BYTES,
             "oversized ISS indicative response"
@@ -89,6 +109,7 @@ impl MoexIndicativeRate {
                 field(0)? == day.to_string()
                     && field(1)? == time.to_string()
                     && (from..=till).contains(&day)
+                    && DateTime::from_parts(day, time) <= cutoff
                     && previous.is_none_or(|stamp| stamp < (day, time))
                     && matches!(clearing, "tc" | "mc")
                     && rate > Decimal::ZERO,
@@ -111,7 +132,7 @@ impl MoexIndicativeRate {
 }
 
 impl MoexIssClient {
-    /// Read currency-specific indicative rates against RUB on past Moscow dates.
+    /// Read published indicative rates against RUB, including the current Moscow date.
     ///
     /// # Errors
     /// Returns an error if the range, transport or response cannot be validated.
@@ -167,6 +188,37 @@ mod tests {
             day,
             day,
         )
+    }
+
+    #[rstest]
+    fn indicative_fixings_use_moscow_receipt_including_current_day() {
+        let day = "2026-12-30".parse().unwrap();
+        let at = 1_798_646_400_000_000_000_u64; // 19:00 Moscow
+        let decode_at = |data: &Value, ns: u64, from, till| {
+            MoexIndicativeRate::from_response(
+                &serde_json::to_vec(data).unwrap(),
+                ns.into(),
+                "USD",
+                from,
+                till,
+            )
+        };
+        let page = page();
+        let rows = decode_at(&page, at, day, day).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.ts_init.as_u64() == at));
+        assert!(decode_at(&page, at - 1, day, day).is_err());
+        assert!(decode_at(&page, at, day, "2026-12-31".parse().unwrap()).is_err());
+        assert!(decode_at(&page, at, "2026-11-29".parse().unwrap(), day).is_err());
+        let mut morning = page;
+        morning["securities"]["data"].as_array_mut().unwrap().pop();
+        morning["securities.cursor"]["data"][0][1] = json!(1);
+        assert_eq!(decode_at(&morning, at - 1, day, day).unwrap().len(), 1);
+        morning["securities"]["data"] = json!([]);
+        morning["securities.cursor"]["data"][0][1] = json!(0);
+        let midnight = at - 19 * 3_600_000_000_000;
+        assert!(decode_at(&morning, midnight, day, day).unwrap().is_empty());
+        assert!(decode_at(&morning, midnight - 1, day, day).is_err());
     }
 
     #[rstest]

@@ -691,10 +691,11 @@ class _MarketReader:
         end: ExchangeDate,
     ) -> IndicativeRates:
         """
-        Read MOEX indicative rates against RUB for up to 31 past Moscow dates.
+        Read MOEX indicative rates against RUB for up to 31 Moscow dates.
 
-        Verify the applicable currency and clearing from the contract specification.
-        These observations alone cannot authorize a price or margin adjustment.
+        The current Moscow date includes only published fixings at receipt. Verify the
+        applicable currency and clearing from the contract specification. These
+        observations alone cannot authorize a price or margin adjustment.
 
         """
         if self.lock.locked():

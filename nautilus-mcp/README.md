@@ -732,7 +732,9 @@ weekend may belong to a later trading date. This query does not resolve
 a broker UID or certify the underlying sequence of trades.
 
 Call `derivatives.indicative_rates` with `base` (for example `USD`),
-`start` and `end` for up to 31 past Moscow dates. Each rate against RUB
+`start` and `end` for up to 31 Moscow dates through today. A request
+during a session may return an empty page or only the earlier fixing.
+Repeat the request after publication for a later fixing. Each rate against RUB
 retains its trading date, time, ISS clearing code, receipt and source digest.
 Use the applicable specification to select the fixing. Numerical agreement
 alone cannot confirm the currency or clearing convention for a contract.

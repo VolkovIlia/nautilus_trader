@@ -19,7 +19,7 @@ use rust_decimal::Decimal;
 
 use super::{
     IssFuturesHistory, IssOptionHistory, MoexContractSnapshot, MoexFuturesDescription,
-    MoexIndicativeRate, MoexOptionDescription, daily,
+    MoexIndicativeRate, MoexOptionDescription, daily, indicative,
 };
 
 /// An RFUD daily observation. Swap amounts are monetary values, not fractional rates.
@@ -91,12 +91,7 @@ pub fn register_moex_settlements() {
     }
 }
 
-fn validate(
-    secid: &str,
-    dates: impl Iterator<Item = Date>,
-    received: UnixNanos,
-    digest: &str,
-) -> anyhow::Result<()> {
+fn validate_digest(digest: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         digest.len() == 64
             && digest
@@ -104,6 +99,16 @@ fn validate(
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
         "invalid ISS source digest"
     );
+    Ok(())
+}
+
+fn validate(
+    secid: &str,
+    dates: impl Iterator<Item = Date>,
+    received: UnixNanos,
+    digest: &str,
+) -> anyhow::Result<()> {
+    validate_digest(digest)?;
     let mut first = None;
     let mut previous = None;
 
@@ -235,15 +240,12 @@ macro_rules! daily_variation {
                                 && row.trade_time == stamp.time().to_string()
                                 && matches!(row.clearing.as_str(), "mc" | "tc")
                                 && row.ts_event == row.ts_init
+                                && effective <= row.ts_init
                                 && row.ts_init <= as_of,
                             "unavailable or mismatched indicative fixing"
                         );
-                        validate(
-                            base,
-                            std::iter::once(stamp.date()),
-                            row.ts_init,
-                            &row.source_sha256,
-                        )?;
+                        indicative::validate_base(base)?;
+                        validate_digest(&row.source_sha256)?;
                         row.rate
                     }
                 };

@@ -3062,7 +3062,10 @@ self.request_data(
 ```
 
 The identifier is the three-letter base currency. The quote is RUB.
-The page covers up to 31 past Moscow dates inclusive. Published dates,
+The page covers up to 31 Moscow dates through the current date. A page
+can be empty or contain only the first fixing during a session. A fixing
+dated after the Moscow receipt instant invalidates the entire page.
+Daily settlement queries still require past dates. Published dates,
 times and clearing codes are separate from receipt. Both observation clocks
 record receipt. An offline ISS client declines the network lookup. Use
 `MoexIndicativeRate.from_response` to validate saved pages, then write

@@ -254,6 +254,11 @@ async def test_indicative_position_across_pages(
         assert result["broker_verified"] is False
         assert result["indicative_position_kopecks"] == "-1500"
         assert result["available_ns"] == cutoff
+        intraday = fixing | {"received_ns": last["effective_ns"]}
+        same_day = position | {"fixing": intraday}
+        response = await client.call_tool(tool, {"position": same_day})
+        assert response.structuredContent is not None
+        assert response.structuredContent["indicative_position_kopecks"] == "-1500"
         rub = position | {"currency": "RUB", "fixing": None, "contracts": 2}
         result = (await client.call_tool(tool, {"position": rub})).structuredContent
         assert result is not None
@@ -265,6 +270,7 @@ async def test_indicative_position_across_pages(
             {"fixing": fixing | {"base": "CNY"}},
             {"fixing": fixing | {"trade_time": "14:00:00"}},
             {"fixing": fixing | {"rate": "0"}},
+            {"fixing": fixing | {"received_ns": str(int(last["effective_ns"]) - 1)}},
             {"as_of_ns": first["available_at"]},
             {"previous": first | {"available_at": "1800000000000000003"}},
             {"current": last | {"tick_value": "79228162514264337593543950336"}},

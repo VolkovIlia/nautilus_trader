@@ -832,7 +832,9 @@ async def test_history_bars_iss_listing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("at", [1_798_646_400_000_000_000, 1_800_000_000_000_000_001])
 async def test_indicative_rates(
+    at: int,
     feed: tuple[FastMCP, Mock],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -848,7 +850,6 @@ async def test_indicative_rates(
         b'"securities.cursor":{"columns":["INDEX","TOTAL","PAGESIZE"],"data":[[0,1,100]]}}'
     )
     day = "2026-12-30"
-    at = 1_800_000_000_000_000_001
     rows = MoexIndicativeRate.from_response(body, at, "USD", day, day)
     client.indicative_rates = AsyncMock(return_value=rows)
     method = "derivatives.indicative_rates"

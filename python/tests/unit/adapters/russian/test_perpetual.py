@@ -539,11 +539,11 @@ def test_contract_snapshot_as_of_strategy_clock(tmp_path: Path, board: str) -> N
 
 
 @pytest.mark.parametrize("visible", [False, True])
-def test_indicative_rates_replay_on_receipt(tmp_path: Path, visible: bool) -> None:
+@pytest.mark.parametrize("at", [1_798_646_400_000_000_000, 1_800_000_000_000_000_001])
+def test_indicative_rates_replay_on_receipt(tmp_path: Path, visible: bool, at: int) -> None:
     """
     Filter currency fixings by trade date and receipt in a native request.
     """
-    at = 1_800_000_000_000_000_001
     day = "2026-12-30"
     body = json.dumps(
         {
@@ -1157,6 +1157,11 @@ def test_indicative_price_requires_visible_matching_fixing(
     ).encode()
     earlier, fixing = MoexIndicativeRate.from_response(body, received + 1, "USD", day, day)
     at = EFFECTIVE[1]
+    with pytest.raises(ValueError, match="fixing"):
+        MoexIndicativeRate.from_response(body, at - 1, "USD", day, day)
+    _, intraday = MoexIndicativeRate.from_response(body, at, "USD", day, day)
+    assert intraday.ts_init == at
+    assert price(foreign, at, received, intraday) == points * 1500
     assert price(terms, at, received) == points * 1200
     assert price(foreign, at, received + 1, fixing) == points * 1500
 
