@@ -27,7 +27,7 @@ use nautilus_model::{
         margin_model::{FUTURES_MARGIN_PER_LOT, MarginModel},
     },
     enums::{AccountType, OptionPremiumStyle, OrderSide, OrderType, PriceType},
-    events::{AccountState, OrderFilled},
+    events::{AccountState, OrderEventAny, OrderFilled},
     identifiers::{InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -756,6 +756,49 @@ impl AccountsManager {
         Some(self.generate_margin_account_state(account, ts_event))
     }
 
+    // The matching engine accepts and fills expiry legs at settlement
+    // receipt, potentially long after trading stopped. An acceptance alone
+    // must not release collateral. Require a full close of a visible position
+    // in the same issue, without trusting a client-supplied ID or tag.
+    fn is_expiry_close(
+        &self,
+        account: &MarginAccount,
+        instrument: &InstrumentAny,
+        order: &OrderAny,
+        at: UnixNanos,
+    ) -> bool {
+        let init = order.init_event();
+        if order.order_type() != OrderType::Market
+            || !order.is_reduce_only()
+            || order.is_quote_quantity()
+            || order.account_id() != Some(account.id())
+            || init.ts_event != at
+            || init.ts_init != at
+            || !matches!(
+                order.events_ref(),
+                [OrderEventAny::Initialized(_), OrderEventAny::Accepted(accepted)]
+                    if accepted.ts_event == at && accepted.ts_init == at
+            )
+            || instrument
+                .matching_expiration_ns()
+                .is_none_or(|end| at < end)
+        {
+            return false;
+        }
+        self.cache
+            .borrow()
+            .position_for_order_ref(&order.client_order_id())
+            .is_some_and(|position| {
+                position.account_id == account.id()
+                    && position.trader_id == order.trader_id()
+                    && position.strategy_id == order.strategy_id()
+                    && position.is_open()
+                    && position.is_opposite_side(order.order_side())
+                    && position.quantity == order.quantity()
+                    && position.history_visible_at(instrument, at)
+            })
+    }
+
     // Open orders and net positions share the initial collateral balance.
     // Rebuild both on either event so a fill cannot release the held lots.
     fn apply_initial_margin(
@@ -777,8 +820,9 @@ impl AccountsManager {
             && orders_open.iter().any(|order| {
                 let init = order.init_event();
                 order.is_open()
-                    && (!instrument.accepts_price_time(init.ts_event, init.ts_init)
-                        || !order.events_visible_at(at))
+                    && (!order.events_visible_at(at)
+                        || (!instrument.accepts_price_time(init.ts_event, init.ts_init)
+                            && !self.is_expiry_close(account, instrument, order, at)))
             })
         {
             log::error!(
@@ -5999,6 +6043,93 @@ mod tests {
                 .is_none()
         );
         assert_eq!(account.balance_locked(Some(Currency::USD())), Some(held));
+    }
+
+    #[rstest]
+    #[case::at_cutoff(20, 20, true, true, OrderSide::Sell, 1, true)]
+    #[case::delayed_settlement(40, 40, true, true, OrderSide::Sell, 1, true)]
+    #[case::missing_position(40, 40, true, false, OrderSide::Sell, 1, false)]
+    #[case::not_reduce_only(40, 40, false, true, OrderSide::Sell, 1, false)]
+    #[case::future_receipt(40, 41, true, true, OrderSide::Sell, 1, false)]
+    #[case::earlier_issue(9, 9, true, true, OrderSide::Sell, 1, false)]
+    #[case::same_side(40, 40, true, true, OrderSide::Buy, 1, false)]
+    #[case::excess_quantity(40, 40, true, true, OrderSide::Sell, 2, false)]
+    fn test_moex_expiry_acceptance_preserves_collateral(
+        #[case] created: u64,
+        #[case] received: u64,
+        #[case] reduce_only: bool,
+        #[case] link: bool,
+        #[case] side: OrderSide,
+        #[case] quantity: u64,
+        #[case] valid: bool,
+    ) {
+        let mut future = nautilus_model::instruments::stubs::futures_contract_es(
+            Some(10.into()),
+            Some(20.into()),
+        );
+        future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        let spec = r#"{"instrument":"SiM8-SPBFUT.MOEX","currency":"USD","lot_size":"1","buy":"10.001","sell":"15.002"}"#;
+        future.info = Some(nautilus_core::Params::new(
+            [(FUTURES_MARGIN_PER_LOT.to_string(), spec.parse().unwrap())]
+                .into_iter()
+                .collect(),
+        ));
+        let instrument = InstrumentAny::FuturesContract(future);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow().set_time(created.max(20).into());
+        let manager_clock = Rc::clone(&clock);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let manager = AccountsManager::new(manager_clock, Rc::clone(&cache));
+        let mut account = build_margin_account_usd(100.0);
+        account.base.calculate_account_state = true;
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .account_id(account.id())
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from(1))
+            .last_px(Price::from("100.00"))
+            .currency(Currency::USD())
+            .ts_event(11.into())
+            .ts_init(12.into())
+            .position_id(PositionId::new("OPEN"))
+            .build();
+        let open = Position::new(&instrument, fill);
+        cache
+            .borrow_mut()
+            .add_position_without_order(&open, OmsType::Hedging)
+            .unwrap();
+        let now = clock.borrow().timestamp_ns();
+        manager
+            .update_margin_init(&mut account, &instrument, &[], now)
+            .unwrap();
+        let held = account.initial_margin(instrument.id());
+        assert_eq!(held.as_decimal(), dec!(10.001));
+        let mut order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .trader_id(open.trader_id)
+            .strategy_id(open.strategy_id)
+            .client_order_id(ClientOrderId::new("EXPIRATION-MOEX-TEST"))
+            .ts_init(created.into())
+            .side(side)
+            .quantity(Quantity::from(quantity))
+            .reduce_only(reduce_only)
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), link.then_some(open.id), None, false)
+            .unwrap();
+        let mut accepted =
+            order_accepted_for_account(&order, VenueOrderId::new("V-1"), account.id());
+        accepted.ts_event = created.into();
+        accepted.ts_init = received.into();
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+        assert_eq!(
+            manager
+                .update_margin_init(&mut account, &instrument, &[&order], now)
+                .is_some(),
+            valid
+        );
+        assert_eq!(account.initial_margin(instrument.id()), held);
     }
 
     #[rstest]

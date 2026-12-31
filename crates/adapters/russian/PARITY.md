@@ -194,6 +194,12 @@ On restart, a held order past this cutoff is canceled before checking
 cached trigger prices. If only a separate trigger instrument expires,
 release is blocked and the order remains available for cancellation.
 
+At settlement receipt, Portfolio keeps collateral for the open position
+until the fill. A post-cutoff acceptance for a reduce-only market order
+must close the exact linked position on the same account and issue. Its
+initialization and acceptance must both be visible at the settlement
+timestamp. An expiration tag or order identifier alone is insufficient.
+
 Stopping the native emulator suspends market triggers and trailing updates.
 Starting it again rebuilds held stops and their timers from the cache.
 A cancellation received through the order event bus removes the stop
