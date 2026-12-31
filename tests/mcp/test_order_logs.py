@@ -181,3 +181,63 @@ def test_order_log_index_pins_replay_and_refuses_urls(tmp_path: Path) -> None:
         _server(tmp_path, [source | {"price_increment": "0"}])
     with pytest.raises(ValueError, match="Extra inputs"):
         _server(tmp_path, [source | {"url": "https://example.com"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("board", "member", "system"),
+    [
+        ("TQOB", "OrderLog_20241001_OFZ.txt", ""),
+        ("TQCB", "OrderLog_20241001_EuroBonds.txt", ""),
+        ("CETS", "OrderLog20241001.txt", ""),
+        ("SPBFUT", "OrderLog20241001_A/20241001_fut_ord.csv", "F"),
+        ("SPBOPT", "OrderLog20241001_A/20241001_opt_ord.csv", "C"),
+    ],
+)
+async def test_order_log_selects_board_member(
+    tmp_path: Path,
+    board: str,
+    member: str,
+    system: str,
+) -> None:
+    """
+    Read only the pinned market and retain event dates and exchange sequence semantics.
+    """
+    if system:
+        lines = [
+            "#SYMBOL,SYSTEM,TYPE,MOMENT,ID,ACTION,PRICE,VOLUME,ID_DEAL,PRICE_DEAL",
+            f"TEST,{system},S,20240930190500001,10,1,71.25,200,,",
+            f"TEST,{system},B,20240930190500002,11,1,71.20,30,,",
+            f"TEST,{system},B,20241001100000000,11,0,71.20,30,,",
+        ]
+    else:
+        lines = [
+            "NO,SECCODE,BUYSELL,TIME,ORDERNO,ACTION,PRICE,VOLUME,TRADENO,TRADEPRICE",
+            "1,TEST,S,100000000001,10,1,71.25,200,,",
+            "2,TEST,B,100000000002,11,1,71.20,30,,",
+            "3,TEST,B,100001000000,11,0,71.20,30,,",
+        ]
+    stream = io.BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr(member, "\n".join(lines))
+        if system:
+            archive.writestr(member.replace("_ord", "_deal"), "unused")
+        elif board != "CETS":
+            archive.writestr("OrderLog_20241001_Bonds.txt", "unused")
+    data = stream.getvalue()
+    source = _source(data) | {"instrument_id": f"TEST-{board}.MOEX"}
+    if board == "TQCB":
+        with pytest.raises(ValueError, match="corporate_member"):
+            _server(tmp_path, [source])
+        source["corporate_member"] = "EuroBonds"
+    (tmp_path / f"{source['archive_sha256']}.zip").write_bytes(data)
+    server = _server(tmp_path, [source])
+    async with create_connected_server_and_client_session(server) as client:
+        listing = await client.call_tool("catalog.order_logs", {})
+        assert listing.structuredContent
+        key = listing.structuredContent["result"][0]["log_id"]
+        result = await client.call_tool("market.order_log", {"log_id": key, "kind": "depth"})
+        assert result.structuredContent
+        (snapshot,) = result.structuredContent["rows"]
+        assert snapshot["sequence"] == ("0" if system else "2")
+        assert snapshot["asks"][0]["size"] == "200"

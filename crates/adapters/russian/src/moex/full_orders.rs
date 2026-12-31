@@ -1,4 +1,4 @@
-//! Extract exchange prints from a single equity's MOEX Full Orders Log (type A).
+//! Extract exchange prints from one instrument's MOEX Full Orders Log (type A).
 use std::collections::HashSet;
 
 use anyhow::Context;
@@ -37,7 +37,11 @@ fn time_ns(text: &str, micros: bool) -> anyhow::Result<u64> {
         (digits + 5..=digits + 6).contains(&text.len()),
         "invalid MOEX time width"
     );
-    let value = number(text)?;
+    anyhow::ensure!(
+        text.bytes().all(|c| c.is_ascii_digit()),
+        "invalid MOEX clock"
+    );
+    let value = text.parse::<u64>()?;
     let scale = if micros { 1_000_000 } else { 1_000 };
     let clock = value / scale;
     let (h, m, s) = (clock / 10000, clock / 100 % 100, clock % 100);
@@ -73,15 +77,114 @@ enum Action {
     Execute,
 }
 
-fn equity_ticker(name: &str) -> anyhow::Result<&str> {
-    let ticker = name
-        .strip_suffix("-TQBR.MOEX")
-        .context("expected TQBR equity")?;
-    crate::common::segment(ticker)?;
-    Ok(ticker)
+const FORTS: &str = "#SYMBOL,SYSTEM,TYPE,MOMENT,ID,ACTION,PRICE,VOLUME,ID_DEAL,PRICE_DEAL";
+
+struct Layout<'a> {
+    ticker: &'a str,
+    board: &'a str,
+    dated: bool,
+    day: String,
+    evening: Option<String>,
+    system: Option<u8>,
+    sequence: u64,
+    last_moment: u64,
 }
 
-/// Select a TQBR symbol from a single day's market-wide MOEX Full Orders Log CSV.
+impl<'a> Layout<'a> {
+    fn new(name: &'a str, header: &str, day: Date) -> anyhow::Result<Self> {
+        let (ticker, board) = name
+            .strip_suffix(".MOEX")
+            .and_then(|id| id.rsplit_once('-'))
+            .context("missing MOEX board")?;
+        crate::common::segment(ticker)?;
+        let valid = match board {
+            "TQBR" | "TQOB" | "TQCB" | "CETS" => {
+                header.strip_prefix("DATE,").unwrap_or(header) == HEADER
+            }
+            "SPBFUT" | "SPBOPT" => header == FORTS,
+            _ => false,
+        };
+        anyhow::ensure!(valid, "unexpected header or board");
+        Ok(Self {
+            ticker,
+            board,
+            dated: header.starts_with("DATE,"),
+            day: day.strftime("%Y%m%d").to_string(),
+            evening: if header == FORTS {
+                Some(day.yesterday()?.strftime("%Y%m%d").to_string())
+            } else {
+                None
+            },
+            system: None,
+            sequence: 0,
+            last_moment: 0,
+        })
+    }
+
+    // Normalize only the leading identity columns. FORTS has no exchange sequence.
+    fn fields<'b>(&mut self, line: &'b str) -> anyhow::Result<[&'b str; 9]> {
+        let mut fields = line.split(',');
+
+        if self.dated {
+            anyhow::ensure!(
+                fields.next() == Some(self.day.as_str()),
+                "wrong trading date"
+            );
+        }
+        let first = fields.next().context("missing identity")?;
+        let second = fields.next().context("missing security")?;
+        let code = if let Some(evening) = &self.evening {
+            let valid = matches!(
+                (self.board, second),
+                ("SPBFUT", "F") | ("SPBOPT", "C" | "P")
+            );
+            anyhow::ensure!(valid, "wrong FORTS system");
+
+            if first == self.ticker {
+                let system = second.as_bytes()[0];
+                let expected = *self.system.get_or_insert(system);
+                anyhow::ensure!(expected == system, "mixed contracts");
+            }
+            let moment = fields.clone().nth(1).context("missing moment")?;
+            let value = number(moment)?;
+            anyhow::ensure!(
+                moment.len() == 17
+                    && (moment.starts_with(&self.day)
+                        || (moment.starts_with(evening) && value % 1_000_000_000 >= 180_000_000)),
+                "wrong FORTS session"
+            );
+            time_ns(&moment[8..], false)?;
+            anyhow::ensure!(value >= self.last_moment, "unordered FORTS events");
+            self.last_moment = value;
+            first
+        } else {
+            let no = number(first)?;
+            anyhow::ensure!(no > self.sequence, "unordered market sequence");
+            self.sequence = no;
+            second
+        };
+        crate::common::segment(code)?;
+        let [
+            Some(side),
+            Some(time),
+            Some(order),
+            Some(action),
+            Some(limit),
+            Some(volume),
+            Some(trade),
+            Some(execution),
+            None,
+        ] = std::array::from_fn(|_| fields.next())
+        else {
+            anyhow::bail!("wrong column count");
+        };
+        Ok([
+            code, side, time, order, action, limit, volume, trade, execution,
+        ])
+    }
+}
+
+/// Select one symbol from a single day's market-wide MOEX Full Orders Log CSV.
 ///
 /// Accepts UTF-8 and BOM-marked UTF-16LE with ASCII fields. Returns UTF-8 CSV
 /// preserving the original sequence numbers for the single-symbol decoders.
@@ -97,7 +200,6 @@ pub fn select_full_order_log(
     day: Date,
 ) -> anyhow::Result<Vec<u8>> {
     let name = instrument_id.to_string();
-    let ticker = equity_ticker(&name)?;
     let decoded;
     let bytes = if let Some(data) = archive.strip_prefix(&[0xff, 0xfe]) {
         let (pairs, remainder) = data.as_chunks::<2>();
@@ -118,29 +220,12 @@ pub fn select_full_order_log(
     };
     let mut lines = std::str::from_utf8(bytes)?.lines();
     let header = lines.next().context("missing header")?;
-    let dated = header.starts_with("DATE,");
-    anyhow::ensure!(
-        header.strip_prefix("DATE,").unwrap_or(header) == HEADER,
-        "unexpected header"
-    );
-    let date = day.strftime("%Y%m%d").to_string();
-    let mut sequence = 0;
+    let mut layout = Layout::new(&name, header, day)?;
     let mut selected = header.as_bytes().to_vec();
     selected.push(b'\n');
 
     for line in lines {
-        let mut fields = line.split(',');
-        if dated {
-            anyhow::ensure!(fields.next() == Some(date.as_str()), "wrong trading date");
-        }
-        let no = number(fields.next().context("missing sequence")?)?;
-        anyhow::ensure!(no > sequence, "unordered market sequence");
-        sequence = no;
-        let code = fields.next().context("missing security")?;
-        crate::common::segment(code)?;
-        anyhow::ensure!(fields.count() == 8, "wrong column count");
-
-        if code == ticker {
+        if layout.fields(line)?[0] == layout.ticker {
             selected.extend_from_slice(line.as_bytes());
             selected.push(b'\n');
         }
@@ -152,9 +237,11 @@ pub fn select_full_order_log(
     Ok(selected)
 }
 
-/// Decode one TQBR share's daily Full Orders Log CSV, with or without a leading DATE column.
+/// Decode one instrument's daily Full Orders Log CSV.
 ///
-/// Supply the historical price increment and Moscow trading day. Volumes are shares.
+/// Supply the historical price increment and Moscow trading day. Preserve source units.
+/// FORTS accepts the session date and the preceding calendar evening from 18:00
+/// Moscow time. Cash files carry no board, so verify their market independently.
 /// Exchange sequence numbers can have gaps after filtering by symbol. Both sides of
 /// a print must agree, even when separated by an order event. No aggressor is inferred.
 /// Receipt time is modeled. Paired records do not establish session completeness.
@@ -189,7 +276,6 @@ fn decode(
     mut observe: impl FnMut(&Row) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<TradeTick>> {
     let name = instrument_id.to_string();
-    let ticker = equity_ticker(&name)?;
     let tick = price_increment.as_decimal();
     anyhow::ensure!(tick > Decimal::ZERO, "invalid tick");
     anyhow::ensure!(
@@ -204,56 +290,58 @@ fn decode(
         "ambiguous Moscow trading day"
     );
     let start = u64::try_from(midnight.timestamp().as_nanosecond())?;
-    let date = day.strftime("%Y%m%d").to_string();
     let mut lines = std::str::from_utf8(archive)?.lines();
     let header = lines.next().context("missing header")?;
-    let dated = header.starts_with("DATE,");
-    anyhow::ensure!(
-        header.strip_prefix("DATE,").unwrap_or(header) == HEADER,
-        "unexpected header"
-    );
-    let mut sequence = 0;
+    let mut layout = Layout::new(&name, header, day)?;
+    let evening_start = if layout.evening.is_some() {
+        let prior = day
+            .yesterday()?
+            .at(0, 0, 0, 0)
+            .to_zoned(TimeZone::get("Europe/Moscow")?)?;
+        anyhow::ensure!(
+            prior.offset() == midnight.offset(),
+            "ambiguous Moscow evening"
+        );
+        u64::try_from(prior.timestamp().as_nanosecond())?
+    } else {
+        start
+    };
     let mut pending = None;
     let mut seen = HashSet::new();
     let mut previous = 0;
     let mut ticks = Vec::new();
 
     for line in lines {
-        let mut fields = line.split(',');
-        if dated {
-            anyhow::ensure!(fields.next() == Some(date.as_str()), "wrong trading date");
-        }
         let [
-            Some(no),
-            Some(code),
-            Some(side),
-            Some(time),
-            Some(order),
-            Some(action),
-            Some(limit),
-            Some(volume),
-            Some(trade),
-            Some(execution),
-            None,
-        ] = std::array::from_fn(|_| fields.next())
-        else {
-            anyhow::bail!("wrong column count");
-        };
-        let no = number(no)?;
-        anyhow::ensure!(
-            no > sequence && code == ticker,
-            "invalid sequence or security"
-        );
-        sequence = no;
+            code,
+            side,
+            time,
+            order,
+            action,
+            limit,
+            volume,
+            trade,
+            execution,
+        ] = layout.fields(line)?;
+        anyhow::ensure!(code == layout.ticker, "wrong security");
         anyhow::ensure!(matches!(side, "B" | "S"), "unknown side");
         let order = number(order)?;
         let volume = number(volume)?;
-        let time = time_ns(time, micros)?;
+        let (start, time) = if layout.evening.is_some() {
+            let base = if time.starts_with(&layout.day) {
+                start
+            } else {
+                evening_start
+            };
+            (base, time_ns(&time[8..], false)?)
+        } else {
+            (start, time_ns(time, micros)?)
+        };
         let limit = price(limit, tick)?;
 
         let event = start.checked_add(time).context("event overflow")?;
         let row = Row {
-            sequence,
+            sequence: layout.sequence,
             time: event,
             buy: side == "B",
             order,
@@ -288,7 +376,7 @@ fn decode(
             "invalid execution price"
         );
         let print = Print {
-            time,
+            time: event,
             id: number(trade)?,
             price: value,
             volume,
@@ -302,8 +390,8 @@ fn decode(
             "mismatched execution pair"
         );
         anyhow::ensure!(seen.insert(print.id), "duplicate trade");
-        anyhow::ensure!(time >= previous, "unordered trades");
-        previous = time;
+        anyhow::ensure!(event >= previous, "unordered trades");
+        previous = event;
         let init = event
             .checked_add(assumed_delay_ns)
             .context("delay overflow")?;
@@ -318,7 +406,7 @@ fn decode(
         )?);
     }
     anyhow::ensure!(
-        sequence > 0 && pending.is_none(),
+        (layout.sequence > 0 || layout.last_moment > 0) && pending.is_none(),
         "empty log or unpaired execution"
     );
     Ok(ticks)
@@ -416,5 +504,36 @@ mod tests {
         ] {
             assert!(select_full_order_log(malformed.as_bytes(), id, day).is_err());
         }
+    }
+
+    #[rstest]
+    fn forts_uses_event_date_and_checks_contract_and_ordering() {
+        let id = InstrumentId::from("SiZ4-SPBFUT.MOEX");
+        let day = jiff::civil::date(2024, 10, 1);
+        let rows = format!(
+            "{FORTS}\nSiZ4,F,B,20240930190500001,1,2,10,1,77,10\nSiZ4,F,S,20240930190500001,2,2,10,1,77,10\nSiZ4,F,B,20241001100000000,3,1,9,1,,"
+        );
+        let ticks = full_order_log_trades(rows.as_bytes(), id, day, Price::from("1"), 0).unwrap();
+        assert_eq!(ticks[0].ts_event.as_u64(), 1_727_712_300_001_000_000);
+
+        for bad in [
+            rows.replace("190500001", "196000001"),
+            rows.replace("20240930", "20240929"),
+            rows.replace("190500001", "170500001"),
+            rows.replace("20241001100000000", "20240930190000000"),
+            rows.replace(",F,", ",P,"),
+            rows.replace("190500001", "19050001"),
+        ] {
+            assert!(select_full_order_log(bad.as_bytes(), id, day).is_err());
+        }
+        let mixed = rows.replace(",F,", ",C,").replacen(",C,", ",P,", 1);
+        assert!(
+            select_full_order_log(
+                mixed.as_bytes(),
+                InstrumentId::from("SiZ4-SPBOPT.MOEX"),
+                day
+            )
+            .is_err()
+        );
     }
 }

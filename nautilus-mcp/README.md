@@ -369,7 +369,21 @@ The example opts into visible-only reconstruction. Omit
 With `moex_file_id`, the server fetches the fixed HTTPS path
 `fs.moex.com/f/{id}/orderlogYYYYMMDD.zip` without redirects. For a local
 archive, omit that field and store `<archive_sha256>.zip` beside the index.
-The ZIP must contain a single `OrderLogYYYYMMDD.txt` member. Limits are
+The member depends on the instrument's board.
+
+- TQBR and CETS expect a single `OrderLogYYYYMMDD.txt`. Verify the market
+  before pinning the digest since cash rows have no board field.
+- TQOB uses `OrderLog_YYYYMMDD_OFZ.txt`. For TQCB set `corporate_member`
+  to `Bonds` or `EuroBonds` to choose that suffix in the same archive.
+  Bond prices remain in percent of face value.
+- SPBFUT and SPBOPT fetch `orderlogYYYYMMDD-a.zip` and read
+  `OrderLogYYYYMMDD_A/YYYYMMDD_fut_ord.csv` or the matching `opt_ord` file.
+  FORTS timestamps include a calendar date. The decoder accepts the session
+  date and the immediately preceding evening from 18:00 Moscow time.
+  Other dates fail validation. Sequence zero indicates no exchange sequence.
+
+Volumes and prices retain the source units. Check the historical lot and
+tick before comparing these records with broker data. Limits are
 128 MiB compressed and 384 MiB uncompressed. The server verifies the digest
 before decompression, keeps a bounded in-memory cache and leaves the weekly
 catalog untouched. The agent cannot specify a URL or filesystem path.

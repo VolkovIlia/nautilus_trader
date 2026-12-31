@@ -41,11 +41,11 @@ pub struct FullOrderLog {
     pub excess_executions: usize,
 }
 
-/// Replay a single TQBR equity day through a native L3 book.
+/// Replay one instrument's session through a native L3 book.
 ///
 /// A later event must establish that a bucket has closed. Empty intervals and the
 /// final incomplete interval are omitted. Snapshots carry the last exchange row's
-/// sequence and time. Their availability is the bucket end plus the modeled delay.
+/// sequence (zero for FORTS) and time. Their availability is the bucket end plus the modeled delay.
 /// Market orders consume liquidity without posting a zero-price level.
 ///
 /// # Errors

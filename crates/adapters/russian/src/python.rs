@@ -307,7 +307,7 @@ impl PyMoexHistoryClient {
         })
     }
 
-    /// Select a TQBR symbol from one daily UTF-8 or BOM-marked UTF-16LE market CSV.
+    /// Select one symbol from one daily UTF-8 or BOM-marked UTF-16LE market CSV.
     /// Returns UTF-8 bytes for the single-symbol decoders, preserving sequence numbers.
     #[staticmethod]
     fn select_full_order_log<'py>(
@@ -323,7 +323,7 @@ impl PyMoexHistoryClient {
         Ok(PyBytes::new(py, &bytes))
     }
 
-    /// Extract paired trades from a single TQBR equity day in MOEX Full Orders Log CSV.
+    /// Extract paired trades from one instrument's session in MOEX Full Orders Log CSV.
     ///
     /// Supply the Moscow date (YYYY-MM-DD), historical tick and modeled receipt delay.
     /// Volume is in shares. The archive does not identify aggressors or prove completeness.
@@ -352,7 +352,7 @@ impl PyMoexHistoryClient {
 
     /// Return trades, sampled depth, two-sided quotes and the excess execution count.
     ///
-    /// Supply a single TQBR equity day as Full Orders Log CSV with volume in shares.
+    /// Supply one instrument's session as Full Orders Log CSV in source units.
     /// The last incomplete bucket and intervals without events are omitted.
     /// Use the historical tick and a modeled delay. Allowing excess executions
     /// removes only the visible order and cannot recover hidden liquidity.

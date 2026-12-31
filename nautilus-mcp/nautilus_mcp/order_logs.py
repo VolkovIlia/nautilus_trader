@@ -13,7 +13,7 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-Read operator-pinned MOEX equity order logs independently of the trading catalog.
+Read operator-pinned MOEX order logs independently of the trading catalog.
 """
 
 import asyncio
@@ -60,7 +60,10 @@ from nautilus_trader.model import TradeTick
 
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Kind = Literal["depth", "quotes", "trades"]
-Instrument = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}-TQBR\.MOEX$")]
+Instrument = Annotated[
+    str,
+    Field(pattern=r"^[A-Za-z0-9_-]{1,64}-(TQBR|TQOB|TQCB|CETS|SPBFUT|SPBOPT)\.MOEX$"),
+]
 MAX_INDEX = 2 * 1024 * 1024
 MAX_ARCHIVE = 128 * 1024 * 1024
 MAX_CSV = 384 * 1024 * 1024
@@ -82,6 +85,18 @@ class Source(BaseModel, frozen=True, extra="forbid", strict=True):
     allow_excess_executions: bool = False
     sample: bool = False
     moex_file_id: Annotated[int, Field(gt=0, le=999999999)] | None = None
+
+    corporate_member: Literal["Bonds", "EuroBonds"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+
+    @property
+    def board(self) -> str:
+        """
+        Return the board bound to the approved instrument.
+        """
+        return self.instrument_id.removesuffix(".MOEX").rsplit("-", 1)[1]
 
 
 class Listing(Source):
@@ -108,8 +123,9 @@ class Page(BaseModel):
     rows: list[Quote] | list[Depth] | list[Trade]
 
 
-def _download(trading_date: date, file_id: int) -> bytes:
-    name = f"orderlog{trading_date:%Y%m%d}.zip"
+def _download(trading_date: date, file_id: int, *, forts: bool) -> bytes:
+    suffix = "-a" if forts else ""
+    name = f"orderlog{trading_date:%Y%m%d}{suffix}.zip"
     connection = HTTPSConnection("fs.moex.com", timeout=12)
     deadline = time.monotonic() + 45
     try:
@@ -132,7 +148,13 @@ def _download(trading_date: date, file_id: int) -> bytes:
         connection.close()
 
 
-def _archive(directory: Path, trading_date: date, digest: str, file_id: int | None) -> bytes:
+def _archive(
+    directory: Path,
+    trading_date: date,
+    digest: str,
+    file_id: int | None,
+    segment: str,
+) -> bytes:
     if file_id is None:
         path = directory / f"{digest}.zip"
         if path.is_symlink() or not path.is_file():
@@ -140,17 +162,41 @@ def _archive(directory: Path, trading_date: date, digest: str, file_id: int | No
         with path.open("rb") as stream:
             data = stream.read(MAX_ARCHIVE + 1)
     else:
-        data = _download(trading_date, file_id)
+        data = _download(trading_date, file_id, forts=segment in {"SPBFUT", "SPBOPT"})
 
     if len(data) > MAX_ARCHIVE or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("Order log archive mismatch")
 
     with ZipFile(io.BytesIO(data)) as archive:
         files = archive.infolist()
-        name = f"OrderLog{trading_date:%Y%m%d}.txt"
-        if len(files) != 1 or files[0].filename != name or files[0].file_size > MAX_CSV:
+        day = trading_date.strftime("%Y%m%d")
+        if segment in {"SPBFUT", "SPBOPT"}:
+            folder = f"OrderLog{day}_A/"
+            prefix = f"{folder}{day}_"
+            product = "fut" if segment == "SPBFUT" else "opt"
+            name = f"{prefix}{product}_ord.csv"
+            allowed = {folder} | {
+                f"{prefix}{market}_{kind}.csv"
+                for market in ("fut", "opt")
+                for kind in ("ord", "deal")
+            }
+        elif segment in {"OFZ", "Bonds", "EuroBonds"}:
+            name = f"OrderLog_{day}_{segment}.txt"
+            allowed = {f"OrderLog_{day}_{part}.txt" for part in ("OFZ", "Bonds", "EuroBonds")}
+        else:
+            name = f"OrderLog{day}.txt"
+            allowed = {name}
+
+        names = {item.filename for item in files}
+
+        if (
+            len(names) != len(files)
+            or name not in names
+            or not names <= allowed
+            or sum(item.file_size for item in files) > MAX_CSV
+        ):
             raise ValueError("Unexpected order log member")
-        return archive.read(files[0])
+        return archive.read(name)
 
 
 def _page(
@@ -197,6 +243,8 @@ def _listings(index: Path) -> dict[str, Listing]:
     entries: dict[str, Listing] = {}
 
     for source in TypeAdapter(list[Source]).validate_json(raw):
+        if (source.board == "TQCB") != (source.corporate_member is not None):
+            raise ValueError("Specify corporate_member only and always for TQCB")
         tick = Decimal(source.price_increment)
         if tick <= 0 or Price.from_str(source.price_increment).as_decimal() != tick:
             raise ValueError("Invalid price increment")
@@ -221,7 +269,14 @@ def register_order_logs(server: FastMCP, index: Path) -> None:
 
     @lru_cache(maxsize=1)
     def selected(source: Listing) -> bytes:
-        csv = archive(index.parent, source.trading_date, source.archive_sha256, source.moex_file_id)
+        segment = source.corporate_member or ("OFZ" if source.board == "TQOB" else source.board)
+        csv = archive(
+            index.parent,
+            source.trading_date,
+            source.archive_sha256,
+            source.moex_file_id,
+            segment,
+        )
         return MoexHistoryClient.select_full_order_log(
             csv,
             InstrumentId.from_str(source.instrument_id),
