@@ -310,6 +310,14 @@ async def test_archive_analytics_match_original_revision(tmp_path: Path) -> None
 
     reports = [
         ("portfolio.pnl", {"job_ids": ids}),
+        (
+            "optimization.bayesian",
+            {
+                "job_ids": [ids[0], alternative],
+                "candidates": [CANDIDATE | {"fast": 6}],
+                "evaluation_start": "2026-11-30",
+            },
+        ),
         ("optimization.stability", {"job_ids": ids}),
         ("research.walk_forward", {"job_ids": ids, "training": 1}),
         ("research.monte_carlo", {"job_ids": ids, "seed": 3}),

@@ -930,6 +930,31 @@ Supply completed `job_ids` to the following tools.
 - `optimization.sensitivity` reports net RUB differences relative to the first
   trial, varying only the requested `parameter` (`fast`, `slow` or `fee`).
 
+### Bayesian selection
+
+Use `optimization.bayesian` to choose one more period pair to backtest.
+Start with completed `job_ids` for at least two fast/slow settings, each
+tested once per training week. Set `evaluation_start` to the first held-out
+Monday. All jobs must precede that date and cover the same consecutive weeks,
+instrument, starting capital, signal and fee. Supported signals are `trend`,
+`reversion` and `breakout`. Rejected orders invalidate the sample.
+
+Supply 1 to 64 distinct untested `candidates` in the same trial format as
+`optimization.grid`, each dated the first training Monday. The response
+identifies the training jobs, best observed total net RUB, and a suggested
+candidate. To continue, pass that candidate to `optimization.grid` for
+the same training weeks and include the completed jobs in the next request.
+The 64-job input bound still applies. An optional `dataset` selects a
+readable archive. Keep observations from different datasets separate.
+
+Model `rbf-8-16-v1` uses a zero-mean Gaussian process on standardized totals.
+The unit-variance squared exponential kernel has length scales of 8 fast and
+16 slow periods and diagonal noise variance of 0.000001. Constant totals
+map to zero. The acquisition score measures expected improvement over the
+best observed standardized total. Ties favor smaller fast then slow periods.
+The score has no currency units. The method queues no work and estimates
+neither future performance nor the cost of trading.
+
 Choose the candidate set and training horizon before inspecting holdout
 outcomes. These tools enforce chronological splits within the requested grid.
 They cannot detect selection bias from earlier experiments.

@@ -150,7 +150,7 @@ backtest = [
   "result",
   "compare"
 ]
-optimization = ["grid", "sensitivity", "stability"]
+optimization = ["bayesian", "grid", "sensitivity", "stability"]
 strategy = ["register", "configure", "start", "pause", "stop"]
 node = ["status", "start", "stop", "diagnostics", "recovery"]
 accounts = ["cash_day", "transfers", "list", "balance", "margin", "limits"]
@@ -493,6 +493,7 @@ research = [
   "research.split",
   "research.walk_forward",
   "research.monte_carlo",
+  "optimization.bayesian",
   "optimization.grid",
   "optimization.stability",
   "optimization.sensitivity",

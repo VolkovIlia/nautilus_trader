@@ -161,6 +161,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "backtest.result": "Read status and report net RUB and drawdown when complete.",
         "backtest.compare": "Compare completed trials for one instrument and week.",
         "backtest.stop": "Cancel an unfinished job only when requested.",
+        "optimization.bayesian": "Suggest an untested period pair on training weeks only.",
         "optimization.grid": "Limit parameter selection to the training data.",
         "optimization.sensitivity": "Vary a single parameter against the baseline.",
         "optimization.stability": "Report variation across weeks.",

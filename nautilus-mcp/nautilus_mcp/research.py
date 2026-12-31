@@ -30,6 +30,8 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel
 from pydantic import Field
 
+from nautilus_mcp.bayesian import Proposal
+from nautilus_mcp.bayesian import propose
 from nautilus_mcp.history import READ
 from nautilus_mcp.jobs import MAX_TRIALS
 from nautilus_mcp.jobs import WRITE
@@ -335,6 +337,31 @@ def _register_grid(server: FastMCP, queue: Queue, instruments: set[str]) -> None
         research_principal(remote=remote)
         dates = _weeks(monday, training + evaluation)
         return Split(training=dates[:training], evaluation=dates[training:])
+
+    @server.tool(name="optimization.bayesian", annotations=READ)
+    def bayesian(
+        job_ids: Ids,
+        candidates: Annotated[list[Trial], Field(min_length=1, max_length=MAX_TRIALS)],
+        evaluation_start: date,
+        dataset: str | None = None,
+    ) -> Proposal:
+        """
+        Suggest one untested fast/slow pair for consecutive training weeks.
+
+        Provide a complete training grid of at least two period pairs and the first
+        held-out Monday. Use one instrument, fee and trend, reversion or breakout
+        signal. Candidates start on the first training Monday. The Gaussian process
+        score is dimensionless. This does not queue jobs or estimate future PnL.
+
+        """
+        owner = research_principal(remote=remote)
+        jobs = queue.revision(dataset).batch(owner, job_ids)
+        dates = sorted({job.trial.monday for job in jobs})
+        _weeks(evaluation_start, 1)
+
+        if dates != _weeks(dates[0], len(dates)):
+            raise ValueError("Expected consecutive training weeks")
+        return propose(jobs, candidates, dates, evaluation_start)
 
     @server.tool(name="optimization.grid", annotations=WRITE)
     def grid(
