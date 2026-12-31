@@ -15994,13 +15994,18 @@ fn test_margin_option_equity_converts_and_carries_exchange_rate(
 }
 
 #[rstest]
-#[case::prior_issue(9, false)]
-#[case::active_issue(10, true)]
-#[case::inverted_receipt(13, false)]
+#[case::prior_issue(9, 12, 14, false)]
+#[case::active_issue(10, 12, 14, true)]
+#[case::inverted_receipt(13, 12, 14, false)]
+#[case::not_received(10, 16, 14, false)]
+#[case::receipt_boundary(10, 15, 15, true)]
+#[case::quote_not_received(10, 12, 16, true)]
 fn test_moex_contract_open_position_valuation(
     simple_cache: Cache,
     clock: VirtualClock,
     #[case] opened: u64,
+    #[case] receipt: u64,
+    #[case] quote_receipt: u64,
     #[case] valid: bool,
 ) {
     clock.set_time(15.into());
@@ -16024,11 +16029,11 @@ fn test_moex_contract_open_position_valuation(
         PositionId::new("P-ISSUE"),
     );
     fill.ts_event = opened.into();
-    fill.ts_init = 12.into();
+    fill.ts_init = receipt.into();
     let position = Position::new(&instrument, fill);
     let mut quote = get_quote_tick(&instrument, 101.0, 102.0, 1.0, 1.0);
     quote.ts_event = 13.into();
-    quote.ts_init = 14.into();
+    quote.ts_init = quote_receipt.into();
     {
         let mut cache = portfolio.cache().borrow_mut();
         cache.add_instrument(instrument).unwrap();
@@ -16042,10 +16047,11 @@ fn test_moex_contract_open_position_valuation(
             .is_some(),
         valid
     );
-    assert_eq!(portfolio.unrealized_pnl(&id).is_some(), valid);
+    let priced = valid && quote_receipt <= 15;
+    assert_eq!(portfolio.unrealized_pnl(&id).is_some(), priced);
     assert_eq!(
         portfolio.net_exposure(&id, None, None, None).is_some(),
-        valid
+        priced
     );
     assert_eq!(
         portfolio

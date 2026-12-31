@@ -3331,7 +3331,7 @@ impl Portfolio {
         let mut native_currency: Option<Currency> = None;
 
         for position in &positions_open {
-            if !instrument.accepts_price_time(position.ts_opened, position.ts_init) {
+            if !self.position_visible(instrument, position) {
                 return None;
             }
 
@@ -3385,7 +3385,7 @@ impl Portfolio {
                 }
             }
 
-            let price = price.or_else(|| self.get_price(position))?;
+            let price = price.or_else(|| self.price_for_side(instrument_id, position.side))?;
             let notional_value = match position.try_notional_value(price) {
                 Ok(notional) => notional,
                 Err(e) => {
@@ -5083,13 +5083,13 @@ impl Portfolio {
                 continue; // Nothing to calculate
             }
 
-            if !instrument.accepts_price_time(position.ts_opened, position.ts_init) {
+            if !self.position_visible(instrument, &position) {
                 return Err(UnrealizedPnlError::Invalid);
             }
 
             let price = if let Some(price) = price.or_else(|| {
                 *prices[usize::from(position.side == PositionSide::Short)]
-                    .get_or_init(|| self.get_price(&position))
+                    .get_or_init(|| self.price_for_side(instrument_id, position.side))
             }) {
                 price
             } else {
@@ -5650,7 +5650,18 @@ impl Portfolio {
         Some(total)
     }
 
+    fn position_visible(&self, instrument: &InstrumentAny, position: &Position) -> bool {
+        instrument.moex_derivative_lifetime().is_none()
+            || position.history_visible_at(instrument, self.clock.borrow().timestamp_ns())
+    }
+
     fn get_price(&self, position: &Position) -> Option<Price> {
+        if position.instrument_id.venue.as_str() == "MOEX"
+            && let Some(instrument) = self.cache.borrow().instrument(&position.instrument_id)
+            && !self.position_visible(instrument, position)
+        {
+            return None;
+        }
         self.price_for_side(&position.instrument_id, position.side)
     }
 
@@ -5668,6 +5679,19 @@ impl Portfolio {
 
         // A price at or below zero is valid where the instrument allows it
         let instrument = cache.instrument(instrument_id);
+        let cutoff = instrument
+            .and_then(InstrumentAny::moex_derivative_lifetime)
+            .map(|_| self.clock.borrow().timestamp_ns());
+
+        if let (Some(at), Some(item)) = (cutoff, instrument)
+            && item.ts_init() > at
+        {
+            return None;
+        }
+
+        let visible = |price: &ValuationPrice| {
+            price.visible(instrument) && cutoff.is_none_or(|at| price.received <= at)
+        };
         let on_grid = |price: Price| {
             instrument.is_none_or(|item| item.matches_required_price_increment(price))
         };
@@ -5699,21 +5723,22 @@ impl Portfolio {
             })
         };
         let current = mark_price
-            .filter(|mark| mark.visible(instrument) && is_valid(&mark.value))
-            .or_else(quote_price)
+            .filter(|mark| visible(mark) && is_valid(&mark.value))
+            .or_else(|| quote_price().filter(visible))
             .or_else(|| {
                 cache
                     .trade(instrument_id)
                     .filter(|trade| instrument.is_none_or(|item| item.meets_trade_rules(trade)))
                     .filter(|trade| is_valid(&trade.price))
                     .map(|trade| ValuationPrice::point(trade.price, trade.ts_event, trade.ts_init))
+                    .filter(visible)
             })
             .or_else(|| {
                 self.inner
                     .borrow()
                     .bar_close_prices
                     .get(instrument_id)
-                    .filter(|price| price.visible(instrument) && valid_observation(&price.value))
+                    .filter(|price| visible(price) && valid_observation(&price.value))
                     .copied()
             });
 
@@ -5723,12 +5748,7 @@ impl Portfolio {
             inner.last_prices.insert(key, price);
             inner.stale_prices.remove(&key);
             Some(price.value)
-        } else if let Some(price) = inner
-            .last_prices
-            .get(&key)
-            .copied()
-            .filter(|last| last.visible(instrument))
-        {
+        } else if let Some(price) = inner.last_prices.get(&key).copied().filter(visible) {
             inner.stale_prices.insert(key);
             Some(price.value)
         } else {
@@ -7775,11 +7795,15 @@ mod tests {
     fn moex_contract_rechecks_cached_valuation(
         #[values("quote", "trade", "bar", "mark")] source: &str,
         #[values(PositionSide::Long, PositionSide::Short)] side: PositionSide,
+        #[values(false, true)] current_issue: bool,
     ) {
         use nautilus_model::{data::TradeTick, enums::AggressorSide};
         let cache = Rc::new(RefCell::new(Cache::default()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow().set_time(30.into());
+        let portfolio_clock = Rc::clone(&clock);
         let mut portfolio = Portfolio::new(
-            Rc::new(RefCell::new(VirtualClock::new())),
+            portfolio_clock,
             Rc::clone(&cache),
             Some(PortfolioConfig {
                 use_mark_prices: true,
@@ -7788,7 +7812,7 @@ mod tests {
         );
         let mut option = option_contract_appl();
         option.id = InstrumentId::from("SR280CA7-SPBOPT.MOEX");
-        option.activation_ns = 10.into();
+        option.activation_ns = if current_issue { 8.into() } else { 10.into() };
         option.expiration_ns = 20.into();
         let id = option.id;
         let price = Price::from("100.00");
@@ -7843,7 +7867,13 @@ mod tests {
             .borrow_mut()
             .add_instrument(InstrumentAny::OptionContract(option))
             .unwrap();
+        clock.borrow().set_time(29.into());
         assert_eq!(portfolio.price_for_side(&id, side), None);
+        clock.borrow().set_time(30.into());
+        assert_eq!(
+            portfolio.price_for_side(&id, side),
+            current_issue.then_some(price)
+        );
         let fresh = Price::from("101.00");
         cache
             .borrow_mut()
@@ -7857,7 +7887,17 @@ mod tests {
                 31.into(),
             ))
             .unwrap();
-        assert_eq!(portfolio.price_for_side(&id, side), Some(fresh));
+        assert_eq!(
+            portfolio.price_for_side(&id, side),
+            current_issue.then_some(price)
+        );
+        clock.borrow().set_time(31.into());
+        let expected = if current_issue && source == "mark" {
+            price
+        } else {
+            fresh
+        };
+        assert_eq!(portfolio.price_for_side(&id, side), Some(expected));
     }
 
     #[rstest]

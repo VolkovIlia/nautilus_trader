@@ -437,6 +437,13 @@ execution deny entry or amendment. Cancellation remains available. Pass
 to `Cache::has_contract_position_conflict_at` or `Cache::can_release_order_at`.
 Omitting the cutoff preserves the original issue check.
 
+For open MOEX derivatives, portfolio net exposure and unrealized PnL require
+the position history to be visible at the portfolio clock. An explicit
+price supplied for a scenario can replace a missing market observation
+only when that check passes. The standard market price lookup applies
+the receipt cutoff to marks, quotes, trades, bar closes and retained
+fallbacks. A visible earlier price may still be stale.
+
 For registered MOEX futures, `instrument_greeks` uses the strategy clock
 when you omit `ts_event`. A quote received after the valuation time or
 a contract outside its active lifetime cannot supply a price. The same
