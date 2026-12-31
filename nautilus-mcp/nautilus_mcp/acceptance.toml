@@ -27,6 +27,7 @@ python_exports = [
   "MoexContractSnapshot",
   "MoexDataClientConfig",
   "MoexDataClientFactory",
+  "MoexFuturesDescription",
   "MoexFuturesHistory",
   "MoexFuturesSettlement",
   "MoexHistoryClient",
@@ -181,6 +182,7 @@ derivatives = [
   "funding",
   "settlements",
   "contract_funding",
+  "indicative_position",
   "futures_history",
   "indicative_rates",
   "iss_contract",
@@ -362,6 +364,9 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.option_model" = [
   "TBankInstrumentProvider.equity_option_mark_greeks"
 ]
+"derivatives.indicative_position" = [
+  "MoexFuturesSettlement.indicative_position_kopecks"
+]
 "derivatives.contract_funding" = ["MoexFuturesHistory.funding_kopecks"]
 "derivatives.settlements" = ["DailyBoard.unpack"]
 "derivatives.indicative_rates" = ["MoexHistoryClient.indicative_rates"]
@@ -502,6 +507,7 @@ research = [
 order_logs = ["catalog.order_logs", "market.order_log", "market.order_log_scan"]
 settlements = [
   "derivatives.contract_funding",
+  "derivatives.indicative_position",
   "catalog.settlements",
   "derivatives.settlements"
 ]

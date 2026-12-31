@@ -16,7 +16,9 @@
 Read operator-pinned MOEX settlement pages without a broker connection.
 """
 
+import datetime as dt
 import json
+from itertools import pairwise
 from pathlib import Path
 from typing import Annotated
 from typing import Literal
@@ -34,6 +36,7 @@ from nautilus_mcp.market import futures_rows
 from nautilus_mcp.market import option_rows
 from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import MoexFuturesHistory
+from nautilus_trader.adapters.russian import MoexIndicativeRate
 from nautilus_trader.adapters.russian import MoexOptionHistory
 
 
@@ -105,6 +108,161 @@ class FundingHistory(Page):
     source_sha256: Digest
     specifications: Specifications
     rows: list[ContractFunding]
+
+
+PointAmount = Annotated[str, Field(pattern=r"^[0-9]{1,29}(\.[0-9]{1,28})?$", max_length=30)]
+CurrencyCode = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
+
+
+class MarkTerms(BaseModel, extra="forbid", frozen=True):
+    """
+    Caller-supplied point terms effective at one Moscow valuation instant.
+    """
+
+    archive_sha256: Digest
+    trade_date: ExchangeDate
+    effective_ns: Nanos
+    price_increment: PointAmount
+    tick_value: PointAmount
+    available_at: Nanos
+    source_sha256: Digest
+
+
+class PositionFixing(BaseModel, extra="forbid", frozen=True):
+    """
+    Bind an indicative_rates row to its original base currency.
+    """
+
+    base: CurrencyCode
+    trade_date: ExchangeDate
+    trade_time: Annotated[str, Field(pattern=r"^[0-9]{2}:[0-9]{2}:[0-9]{2}$")]
+    clearing: Literal["mc", "tc"]
+    rate: PointAmount
+    received_ns: Nanos
+    source_sha256: Digest
+
+
+class OpeningPosition(BaseModel, extra="forbid", frozen=True):
+    """
+    Identify consecutive settlements of one issue in its original quotation currency.
+    """
+
+    instrument_id: Annotated[str, Field(min_length=1, max_length=150)]
+    treatment: Literal["future", "margined_option"]
+    currency: CurrencyCode
+    contracts: Annotated[int, Field(strict=True, ge=-2_147_483_648, le=2_147_483_647)]
+    previous: MarkTerms
+    current: MarkTerms
+    as_of_ns: Nanos
+    fixing: PositionFixing | None = None
+
+
+class PositionEstimate(BaseModel):
+    """
+    Retain the supplied assumptions and the verified inputs separately from postings.
+    """
+
+    retrospective: Literal[True] = True
+    broker_verified: Literal[False] = False
+    assumptions: OpeningPosition
+    previous_price: str
+    current_price: str
+    available_ns: str
+    indicative_position_kopecks: str
+
+
+def _point_terms(query: OpeningPosition, mark: MarkTerms) -> dict[str, object]:
+    for value in (mark.price_increment, mark.tick_value):
+        _check_decimal(value)
+
+    return {
+        "instrument": query.instrument_id,
+        "id": mark.trade_date,
+        "effective_from": int(mark.effective_ns),
+        "available_at": int(mark.available_at),
+        "source_sha256": mark.source_sha256,
+        "money": {
+            "currency": query.currency,
+            "lot_size": "1",
+            "quantity_increment": "1",
+            "price_increment": mark.price_increment,
+            "quotation": {"Points": {"tick_value": mark.tick_value}},
+            "margin": {},
+        },
+    }
+
+
+def _check_decimal(value: str) -> None:
+    if not 0 < int(value.replace(".", "")) < 2**96:
+        raise ValueError("Invalid point amount")
+
+
+def _position(directory: Path, left: Page, right: Page, query: OpeningPosition) -> PositionEstimate:
+    if left.board != right.board or left.secid != right.secid:
+        raise ValueError("Changed instrument")
+
+    if (left.board == "RFUD") != (query.treatment == "future"):
+        raise ValueError("Wrong contract type")
+    decoder = MoexFuturesHistory if left.board == "RFUD" else MoexOptionHistory
+    rows = list(decoder.from_archive(*_archive_args(directory, left)).observations())
+    if left != right:
+        if (dt.date.fromisoformat(right.start) - dt.date.fromisoformat(left.end)).days != 1:
+            raise ValueError("Noncontiguous archive windows")
+        rows.extend(decoder.from_archive(*_archive_args(directory, right)).observations())
+
+    previous, current = query.previous, query.current
+    matches = [
+        (a, b)
+        for a, b in pairwise(rows)
+        if a.trade_date == previous.trade_date and b.trade_date == current.trade_date
+    ]
+    ((first, last),) = matches
+    if str(first.instrument_id) != query.instrument_id or not (
+        left.start <= first.trade_date <= left.end and right.start <= last.trade_date <= right.end
+    ):
+        raise ValueError("Wrong settlement identity")
+
+    terms = [_point_terms(query, previous), _point_terms(query, current)]
+    terms[0]["effective_to"] = int(current.effective_ns)
+    available = max(
+        first.ts_init,
+        last.ts_init,
+        int(previous.available_at),
+        int(current.available_at),
+    )
+    fixing = None
+
+    if row := query.fixing:
+        _check_decimal(row.rate)
+        received = int(row.received_ns)
+        available = max(available, received)
+
+        fixing = MoexIndicativeRate(
+            row.base,
+            row.trade_date,
+            row.trade_time,
+            row.clearing,
+            row.rate,
+            row.source_sha256,
+            received,
+            received,
+        )
+    amount = last.indicative_position_kopecks(
+        first,
+        json.dumps(terms),
+        query.contracts,
+        (int(previous.effective_ns), int(current.effective_ns)),
+        int(query.as_of_ns),
+        fixing,
+    )
+
+    return PositionEstimate(
+        assumptions=query,
+        previous_price=str(first.settle_price),
+        current_price=str(last.settle_price),
+        available_ns=str(available),
+        indicative_position_kopecks=str(amount),
+    )
 
 
 def _read(path: Path, limit: int) -> bytes:
@@ -251,3 +409,28 @@ def register_settlements(server: FastMCP, manifest: Path) -> None:
         if as_of_ns is not None and int(result.available_ns) > int(as_of_ns):
             raise ValueError("Funding inputs received after replay cutoff")
         return result
+
+    _register_position(server, manifest, index)
+
+
+def _register_position(server: FastMCP, manifest: Path, index: dict[str, Page]) -> None:
+    @server.tool(name="derivatives.indicative_position", annotations=READ)
+    def indicative_position(position: OpeningPosition) -> PositionEstimate:
+        """
+        Estimate opening position VM from two marks in RUB kopecks.
+
+        Use catalog.settlements digests and independently verified terms for one issue.
+        Supply a current derivatives.indicative_rates row with base for foreign ticks.
+        The cutoff applies to all observations. Excludes funding, fees and intraday
+        trades. This estimate never changes the ledger or verifies broker terms.
+
+        """
+        try:
+            return _position(
+                manifest.parent,
+                index[position.previous.archive_sha256],
+                index[position.current.archive_sha256],
+                position,
+            )
+        except (KeyError, OSError, ValueError, RuntimeError, OverflowError, TypeError):
+            raise ValueError("Invalid or unavailable indicative position inputs") from None

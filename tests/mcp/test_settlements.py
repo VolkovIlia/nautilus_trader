@@ -26,7 +26,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from nautilus_mcp.settlements import register_settlements
 
 
-def _archive(tmp_path: Path, board: str) -> dict[str, str]:
+def _archive(tmp_path: Path, board: str, *, split: str | None = None) -> dict[str, str]:
     identity = ["BOARDID", "SECID", "TRADEDATE", "SETTLEPRICE"]
     if board == "RFUD":
         columns = [*identity, "SWAPRATE", "SWAPRATE_CURR", "OPENPOSITION"]
@@ -36,6 +36,12 @@ def _archive(tmp_path: Path, board: str) -> dict[str, str]:
         row = [board, "SR280CA7", "2026-12-29", 3, 4, 10, 0, 0, 0]
     secid = str(row[1])
     start, end = "2026-12-28", "2026-12-29"
+    if split == "previous":
+        end = start
+        row[2] = start
+        row[3] = 80 if board == "RFUD" else 2
+    elif split == "current":
+        start = end
     metadata = json.dumps([board, secid, start, end], separators=(",", ":")).encode()
     body = json.dumps(
         {
@@ -173,3 +179,102 @@ async def test_contract_funding(tmp_path: Path) -> None:
             {"specifications": [spec | {"units_per_contract": 0}]},
         ]:
             assert (await client.call_tool(tool, query | change)).isError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("board", "identifier", "treatment"),
+    [
+        ("RFUD", "USDRUBF-SPBFUT.MOEX", "future"),
+        ("ROPD", "SR280CA7-SPBOPT.MOEX", "margined_option"),
+    ],
+)
+async def test_indicative_position_across_pages(
+    tmp_path: Path,
+    board: str,
+    identifier: str,
+    treatment: str,
+) -> None:
+    """
+    Verify both receipts and apply only the current fixing to both archived prices.
+    """
+    previous = _archive(tmp_path, board, split="previous")
+    current = _archive(tmp_path, board, split="current")
+    manifest = tmp_path / "index.json"
+    manifest.write_text(json.dumps([previous, current]), encoding="utf-8")
+    server = FastMCP("offline")
+    register_settlements(server, manifest)
+    tool = "derivatives.indicative_position"
+    source = "a" * 64
+    cutoff = "1800000000000000002"
+
+    first = {
+        "trade_date": previous["start"],
+        "effective_ns": "1798473600000000000",
+        "archive_sha256": previous["archive_sha256"],
+        "price_increment": "0.5",
+        "tick_value": "7",
+        "source_sha256": source,
+        "available_at": "1800000000000000001",
+    }
+
+    last = first | {
+        "trade_date": current["end"],
+        "effective_ns": "1798560000000000000",
+        "archive_sha256": current["archive_sha256"],
+        "tick_value": "2",
+    }
+
+    fixing = {
+        "base": "USD",
+        "trade_date": current["end"],
+        "trade_time": "19:00:00",
+        "rate": "1.25",
+        "clearing": "mc",
+        "received_ns": cutoff,
+        "source_sha256": source,
+    }
+
+    position = {
+        "instrument_id": identifier,
+        "contracts": -3,
+        "treatment": treatment,
+        "as_of_ns": cutoff,
+        "previous": first,
+        "current": last,
+        "currency": "USD",
+        "fixing": fixing,
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        response = await client.call_tool(tool, {"position": position})
+        result = response.structuredContent
+        assert result is not None, response
+        assert result["assumptions"] == position
+        assert result["broker_verified"] is False
+        assert result["indicative_position_kopecks"] == "-1500"
+        assert result["available_ns"] == cutoff
+        rub = position | {"currency": "RUB", "fixing": None, "contracts": 2}
+        result = (await client.call_tool(tool, {"position": rub})).structuredContent
+        assert result is not None
+        assert result["indicative_position_kopecks"] == "800"
+
+        for change in [
+            {"currency": "RUB"},
+            {"fixing": None},
+            {"fixing": fixing | {"base": "CNY"}},
+            {"fixing": fixing | {"trade_time": "14:00:00"}},
+            {"fixing": fixing | {"rate": "0"}},
+            {"as_of_ns": first["available_at"]},
+            {"previous": first | {"available_at": "1800000000000000003"}},
+            {"current": last | {"tick_value": "79228162514264337593543950336"}},
+            {"previous": last},
+            {"contracts": True},
+            {"instrument_id": "OTHER-SPBFUT.MOEX"},
+            {"treatment": "future" if board == "ROPD" else "margined_option"},
+        ]:
+            assert (await client.call_tool(tool, {"position": position | change})).isError, change
+        (tmp_path / (previous["archive_sha256"] + ".issday")).write_bytes(b"bad")
+        error = await client.call_tool(tool, {"position": position})
+        assert error.isError
+        assert str(tmp_path) not in str(error)

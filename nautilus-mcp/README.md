@@ -233,6 +233,30 @@ historical terms. The server checks their consistency and cannot authenticate
 them from a digest alone. Positive `funding_kopecks` debit a long. These
 amounts exclude dividend adjustments.
 
+Use `derivatives.indicative_position` to estimate the opening position
+component of variation margin. The read-only tool takes one `position`
+object. Supply `instrument_id`, `treatment` (`future` or `margined_option`),
+signed integer `contracts`, the original tick `currency` and an `as_of_ns`
+replay cutoff. Use UTC nanosecond strings for all clocks.
+
+For each of `previous` and `current`, pass the `archive_sha256` from
+`catalog.settlements`, Moscow `trade_date`, valuation instant `effective_ns`,
+and independently verified terms for that instant. Include `price_increment`
+and `tick_value` as decimal strings, the terms digest `source_sha256` and
+its publication clock `available_at`. Verify that both marks belong to
+consecutive sessions of one issue. The server requires adjacent rows
+within a page or across two contiguous page windows.
+
+For foreign ticks include `fixing` with the current
+`derivatives.indicative_rates` row and its `base` currency. Omit it for
+RUB. The native calculation converts both prices with the current
+fixing, rounds each price to kopecks, then applies the signed position.
+The result includes the caller's assumptions and the latest receipt or
+publication time. Only settlement pages are authenticated against the
+operator index. The estimate excludes funding, trading activity and fees.
+Use `derivatives.variation_margin` for actual recorded postings when
+authorized.
+
 With a Parquet catalog configured, use `market.quotes`, `market.trades`,
 `market.depth`, `market.status` and `derivatives.greeks` for native records.
 Supply a unique MOEX instrument ID and UTC nanosecond strings for `start_ns`
