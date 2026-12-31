@@ -495,6 +495,28 @@ cannot establish input identity. Start a fresh revision after upgrading all
 workers. This check covers the worker's files only. It does not verify the
 server's copy or strategy code.
 
+For a second feed, start a fresh dataset revision and pass
+`--reference-catalog /data/reference` to the stdio server. The managed
+worker inherits this setting. For HTTPS set `reference_catalog` in the
+server TOML and pass the same flag to the supervised weekly worker. Upgrade
+all workers before enabling this mode. Both catalogs must be read-only,
+distinct and expressed in the same units with the same receipt model.
+The queue binds each revision to the resolved reference location, so mount
+it at the same path for each process. Changing or removing it requires a
+new revision. Authorized researchers see `research_reference=required` in
+`system.configuration`. A trial cannot supply a path or disable the check.
+
+In this mode, `research.preflight` compares instrument terms and hourly bars
+including 14 days of warmup. Check `issues` for `reference_terms`,
+`no_shared_bars`, `reference_only`, `candidate_only`, `price_mismatch`,
+`volume_mismatch` and `receipt_mismatch`. The candidate is the primary
+Parquet catalog. A failed read yields `invalid_data`. The weekly worker
+checks its private copies even when preflight was skipped. Any discrepancy
+fails the fold before execution. The combined `input_sha256` hashes the
+UTF-8 string `weekly-reference-v1:<primary digest>:<reference digest>`
+using both full per-instrument file manifests. Screening via `research.scan`
+still reads the primary feed only.
+
 These are separate processes. For HTTPS set `jobs`, `dataset` and `researchers`
 in the server TOML. Each researcher must also be a reader and have both
 `read` and `research` token scopes. Jobs are private to issuer, subject and

@@ -329,6 +329,34 @@ async def test_hypothesis_runs_native_weekly_worker(
         assert Decimal(report["total_excess_rub"]) == -Decimal(week["baseline_pnl_rub"])
         assert report["exceeded_threshold"] is True
 
+    # A worker must reject the missing warmup bar even without a preflight call.
+    trial = jobs.Trial.model_validate(CANDIDATE)
+    strict = Queue(tmp_path / "jobs.db", "paired", reference_catalog=comparison)
+    job = strict.command("owner", "create", "create", trial)
+    strict.command("owner", "start", "run", job.job_id)
+    assert run_one(strict, root)
+    assert strict.get("owner", job.job_id).status == "failed"
+    assert strict.get("owner", job.job_id).input_sha256 is None
+
+    reference.write_bars(bars[:1])
+    strict = Queue(tmp_path / "jobs.db", "paired-v2", reference_catalog=comparison)
+    accepted = strict.command("owner", "complete", "create", trial)
+    strict.command("owner", "run-complete", "run", accepted.job_id)
+    assert run_one(strict, root)
+    saved = strict.get("owner", accepted.job_id)
+    assert saved.status == "completed"
+    assert saved.input_sha256
+
+    # A new reference file outside the requested fold also changes its identity.
+    later = ns(start + timedelta(days=14))
+    reference.write_bars(
+        [Bar(bar_type(instrument.id), price, price, price, price, size, later, later)],
+    )
+    changed = strict.command("owner", "again", "repeat", saved.job_id)
+    assert run_one(strict, root)
+    assert strict.get("owner", changed.job_id).status == "failed"
+    assert strict.get("owner", saved.job_id) == saved
+
 
 @pytest.mark.asyncio
 async def test_hypothesis_rejects_reordered_equivalent_rules(tmp_path: Path) -> None:
@@ -406,3 +434,21 @@ async def test_partial_capture_keeps_diagnostics_and_rejects_research(
     del complete["requested_tickers"]
     path.write_text(json.dumps(complete), encoding="utf-8")
     assert weekly_catalog.read_universe(args.output) == records
+
+
+def test_reference_policy_cannot_be_removed_or_repointed(tmp_path: Path) -> None:
+    """
+    Keep independent workers from changing a dataset's verification policy.
+    """
+    path = tmp_path / "queue.sqlite"
+    directory = tmp_path / "reference"
+    directory.mkdir()
+    Queue(path, "strict", reference_catalog=directory)
+    Queue(path, "strict", reference_catalog=directory)
+    with pytest.raises(ValueError, match="policy differs"):
+        Queue(path, "strict")
+    with pytest.raises(ValueError, match="policy differs"):
+        Queue(path, "strict", reference_catalog=tmp_path)
+    Queue(path, "unpaired")
+    with pytest.raises(ValueError, match="policy differs"):
+        Queue(path, "unpaired", reference_catalog=directory)

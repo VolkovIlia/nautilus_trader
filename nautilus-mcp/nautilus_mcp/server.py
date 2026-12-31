@@ -441,8 +441,20 @@ def _research_configuration(queue: Queue | None, *, remote: bool) -> dict[str, s
         "research_access": "enabled"
         if allowed
         else ("permission_required" if queue else "not_configured"),
+        "research_reference": "required"
+        if queue and allowed and queue.reference_catalog
+        else "disabled",
         "research_worker_last_poll_ns": queue.last_poll_ns() if queue and allowed else "",
     }
+
+
+def _validate_reference(queue: Queue, parquet: Path | None, sandbox: SandboxReads) -> None:
+    if queue.reference_catalog is not None:
+        if parquet is None or not parquet.is_dir() or parquet.samefile(queue.reference_catalog):
+            raise ValueError("Expected distinct primary and reference catalogs")
+
+        if isinstance(sandbox, ServerSources) and sandbox.catalog_write:
+            raise ValueError("Reference comparison requires a read-only catalog")
 
 
 def _register_workflows(
@@ -456,6 +468,7 @@ def _register_workflows(
     research = []
 
     if queue is not None:
+        _validate_reference(queue, parquet, sandbox)
         instruments = {
             r.native_id
             for r in catalog.rows
@@ -470,7 +483,12 @@ def _register_workflows(
         research.extend(MATRIX["mcp"]["research"])
 
         if parquet is not None:
-            register_screening(server, parquet, instruments)
+            register_screening(
+                server,
+                parquet,
+                instruments,
+                reference_catalog=queue.reference_catalog,
+            )
             research.extend(MATRIX["mcp"]["screening"])
 
     paper = sandbox.paper_control
@@ -736,6 +754,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("catalog", type=Path)
     parser.add_argument("--parquet", type=Path)
+    parser.add_argument("--reference-catalog", type=Path)
     parser.add_argument("--catalog-write", action="store_true")
     parser.add_argument("--repair-delay-ns", type=int)
     parser.add_argument("--jobs", type=Path)
@@ -769,7 +788,13 @@ def main() -> None:
             "--weekly-worker needs an absolute weekly_worker.py path, jobs and read-only Parquet",
         )
 
-    queue = Queue(args.jobs, args.dataset) if args.jobs else None
+    if args.reference_catalog and not args.jobs:
+        parser.error("--reference-catalog needs a research queue")
+    queue = (
+        Queue(args.jobs, args.dataset, reference_catalog=args.reference_catalog)
+        if args.jobs
+        else None
+    )
     server = FastMCP("nautilus-mcp", instructions=INSTRUCTIONS)
     register(
         server,
@@ -798,16 +823,18 @@ def main() -> None:
         server.run(transport="stdio")
         return
 
-    asyncio.run(_serve_weekly(server, worker, args.jobs, args.dataset, args.parquet))
+    if queue is None:
+        raise RuntimeError("Missing weekly queue")
+    asyncio.run(_serve_weekly(server, worker, queue, args.parquet))
 
 
 async def _serve_weekly(
     server: FastMCP,
     worker: Path,
-    jobs: Path,
-    dataset: str,
+    queue: Queue,
     catalog: Path,
 ) -> None:
+    reference_catalog = queue.reference_catalog
     # Only the operator can select the worker. Keep protocol stdout and broker
     # credentials out of the backtest process and its spawned children.
     keys = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
@@ -817,9 +844,10 @@ async def _serve_weekly(
         "-s",
         str(worker),
         "--until-stdin-closes",
+        *([f"--reference-catalog={reference_catalog}"] if reference_catalog else []),
         "--",
-        str(jobs),
-        dataset,
+        str(queue.path),
+        queue.dataset,
         str(catalog),
         env={key: os.environ[key] for key in keys if key in os.environ},
         stdin=asyncio.subprocess.PIPE,

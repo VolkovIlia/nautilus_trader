@@ -54,6 +54,7 @@ class Settings(BaseModel):
     private_key: Path
     catalog: Path
     parquet: Path | None = None
+    reference_catalog: Path | None = None
     catalog_writers: set[str] = set()
     repair_delay_ns: int | None = None
     sandbox_data_token_file: Path | None = None
@@ -204,7 +205,7 @@ def build_server(settings: Settings) -> FastMCP:
 
     queue = None
 
-    if settings.jobs or settings.dataset or settings.researchers:
+    if settings.jobs or settings.dataset or settings.researchers or settings.reference_catalog:
         if not (
             settings.jobs
             and settings.dataset
@@ -212,7 +213,7 @@ def build_server(settings: Settings) -> FastMCP:
             and settings.researchers <= settings.readers
         ):
             raise ValueError("Expected jobs, dataset and researchers included in readers")
-        queue = Queue(settings.jobs, settings.dataset)
+        queue = Queue(settings.jobs, settings.dataset, reference_catalog=settings.reference_catalog)
     register(
         server,
         Catalog(settings.catalog),

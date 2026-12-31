@@ -44,12 +44,13 @@ except ModuleNotFoundError as e:
     raise SystemExit("Install the optional nautilus-mcp package in python/.venv") from e
 
 
-def check_data(catalog: Path, trial: Trial) -> None:
+def check_data(catalog: Path, trial: Trial, reference: Path | None = None) -> None:
     """
     Reject missing warmup, ambiguous prices and windows without an exit mark.
     """
     data = ParquetDataCatalog(str(catalog))
-    coverage = weekly_coverage(data, trial)
+    other = ParquetDataCatalog(str(reference)) if reference else None
+    coverage = weekly_coverage(data, trial, other)
     if coverage.issues:
         raise ValueError(f"Insufficient weekly coverage: {', '.join(coverage.issues)}")
 
@@ -89,13 +90,29 @@ def _snapshot(source: Path, target: Path, trial: Trial) -> str:
     return hashlib.sha256(manifest.encode()).hexdigest()
 
 
-def evaluate(source: Path, catalog: Path, trial: Trial, sender) -> None:
+def evaluate(
+    source: Path,
+    directory: Path,
+    trial: Trial,
+    sender,
+    reference: Path | None,
+) -> None:
     """
     Run one native fold in a fresh process without accepting code or paths in the trial.
     """
     with sender:
+        catalog = directory / "primary"
         digest = _snapshot(source, catalog, trial)
-        check_data(catalog, trial)
+        other = None
+
+        if reference is not None:
+            if source.samefile(reference):
+                raise ValueError("Expected distinct primary and reference catalogs")
+            other = directory / "reference"
+            reference_digest = _snapshot(reference, other, trial)
+            pair = f"weekly-reference-v1:{digest}:{reference_digest}"
+            digest = hashlib.sha256(pair.encode()).hexdigest()
+        check_data(catalog, trial, other)
         result = run_fold(
             catalog,
             trial.instrument_id,
@@ -122,7 +139,11 @@ def run_one(queue: Queue, catalog: Path) -> bool:
     result = None
     digest = None
     with reader, writer, TemporaryDirectory(dir=queue.path.parent) as temp:
-        child = context.Process(target=evaluate, args=(catalog, Path(temp), job.trial, writer))
+        child = context.Process(
+            target=evaluate,
+            args=(catalog, Path(temp), job.trial, writer, queue.reference_catalog),
+        )
+
         child.start()
         writer.close()
         deadline = time.monotonic() + 180
@@ -162,13 +183,17 @@ def main() -> None:
     parser.add_argument("jobs", type=Path)
     parser.add_argument("dataset")
     parser.add_argument("catalog", type=Path)
+    parser.add_argument("--reference-catalog", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true")
     mode.add_argument("--until-stdin-closes", action="store_true")
     args = parser.parse_args()
     if not args.catalog.is_dir():
         parser.error("Expected a native catalog directory")
-    queue = Queue(args.jobs, args.dataset)
+
+    if args.reference_catalog and args.catalog.resolve() == args.reference_catalog.resolve():
+        parser.error("Expected distinct primary and reference catalogs")
+    queue = Queue(args.jobs, args.dataset, reference_catalog=args.reference_catalog)
     stop = Event()
     if args.until_stdin_closes:
         Thread(target=_watch_parent, args=(stop,), daemon=True).start()

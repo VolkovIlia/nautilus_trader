@@ -16,6 +16,7 @@
 Persist principal-scoped research commands and fence late worker results.
 """
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -198,7 +199,7 @@ class Queue:
     Coordinate independent servers and worker processes via a private SQLite file.
     """
 
-    def __init__(self, path: Path, dataset: str) -> None:
+    def __init__(self, path: Path, dataset: str, *, reference_catalog: Path | None = None) -> None:
         """
         Bind this queue to an operator-defined immutable dataset revision.
         """
@@ -206,8 +207,17 @@ class Queue:
             raise ValueError("Missing dataset revision")
         self.path = path
         self.dataset = dataset
+        self.reference_catalog = (
+            reference_catalog.resolve() if reference_catalog is not None else None
+        )
+
+        if self.reference_catalog is not None and not self.reference_catalog.is_dir():
+            raise ValueError("Expected a reference catalog directory")
         with closing(sqlite3.connect(path)) as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS weekly_references (
+                dataset TEXT PRIMARY KEY, location TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS worker_polls (
                 dataset TEXT PRIMARY KEY, polled_ns INTEGER NOT NULL
             );
@@ -229,6 +239,33 @@ class Queue:
                 response TEXT NOT NULL, PRIMARY KEY(principal, key)
             );
             """)
+
+            self._bind_reference(db)
+
+    def _bind_reference(self, db: sqlite3.Connection) -> None:
+        location = ""
+
+        if self.reference_catalog is not None:
+            location = hashlib.sha256(self.reference_catalog.as_uri().encode()).hexdigest()
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT location FROM weekly_references WHERE dataset=?",
+                (self.dataset,),
+            ).fetchone()
+
+            if row is None:
+                if (
+                    location
+                    and db.execute(
+                        "SELECT 1 FROM jobs WHERE dataset=? LIMIT 1",
+                        (self.dataset,),
+                    ).fetchone()
+                ):
+                    raise ValueError("Use a fresh revision for a reference catalog")
+                db.execute("INSERT INTO weekly_references VALUES(?,?)", (self.dataset, location))
+            elif row[0] != location:
+                raise ValueError("Reference catalog policy differs for this dataset")
 
     def get(self, principal: str, job_id: str) -> Job:
         """
@@ -492,6 +529,9 @@ class Queue:
         """
         Publish only current results with matching per-instrument inputs.
         """
+        if self.reference_catalog is not None and result is not None and input_sha256 is None:
+            raise ValueError("Missing combined input digest")
+
         if input_sha256 is not None and not re.fullmatch(r"[a-f0-9]{64}", input_sha256):
             raise ValueError("Invalid input digest")
 

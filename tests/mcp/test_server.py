@@ -690,7 +690,8 @@ TRIAL = {
 
 
 @pytest.mark.asyncio
-async def test_weekly_stdio_restart(capture: Path) -> None:
+@pytest.mark.parametrize("paired", [False, True])
+async def test_weekly_stdio_restart(capture: Path, paired: bool) -> None:
     """
     Start and stop a real worker and reclaim an offline submission on reconnect.
     """
@@ -700,7 +701,10 @@ async def test_weekly_stdio_restart(capture: Path) -> None:
     root = Path(__file__).parents[2]
     worker = root / "examples" / "live" / "russian" / "weekly_worker.py"
     db = capture.with_suffix(".db")
-    queue = Queue(db, "weekly")
+    reference = capture.parent / "reference" if paired else None
+    if reference is not None:
+        reference.mkdir()
+    queue = Queue(db, "weekly", reference_catalog=reference)
     catalog = capture.parent / "parquet"
     catalog.mkdir()
 
@@ -719,6 +723,7 @@ async def test_weekly_stdio_restart(capture: Path) -> None:
             str(catalog),
             "--weekly-worker",
             str(worker),
+            *(["--reference-catalog", str(reference)] if reference else []),
         ],
     )
 
@@ -729,6 +734,8 @@ async def test_weekly_stdio_restart(capture: Path) -> None:
                 await asyncio.sleep(0.1)
         cfg = _content(await client.call_tool("system.configuration", {}))
         assert cfg["research_access"] == "enabled"
+        assert cfg["research_reference"] == ("required" if paired else "disabled")
+        assert str(capture.parent) not in str(cfg)
         assert cfg["trading"] == "disabled"
 
     # No worker should consume the next job while disconnected.

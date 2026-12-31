@@ -252,3 +252,33 @@ async def test_preflight_rejects_overlapping_hourly_candles(
         )
         assert scan.structuredContent is not None
         assert scan.structuredContent["result"][0]["status"] == "invalid"
+
+
+@pytest.mark.asyncio
+async def test_reference_checks_warmup_and_native_values(
+    data: ParquetDataCatalog,
+    tmp_path: Path,
+) -> None:
+    """
+    Reject disagreements even when both sources cover entry and exit.
+    """
+    path = tmp_path / "source"
+    path.mkdir()
+    source = ParquetDataCatalog(str(path))
+    source.write_instruments(data.instruments([KEY]))
+    common = [_bar(20, 10), _bar(20, 11), _bar(20, 12)]
+    data.write_bars([*common, _bar(23, 10), _bar(27, 16)])
+    source.write_bars([_bar(19, 10), *common, _bar(23, 10, "101.00"), _bar(27, 16, volume=20)])
+    assert not weekly_coverage(data, TRIAL).issues
+    assert not weekly_coverage(source, TRIAL).issues
+    server = FastMCP("screen")
+    register_screening(server, tmp_path, {KEY}, reference_catalog=path)
+    async with create_connected_server_and_client_session(server) as client:
+        response = await client.call_tool(
+            "research.preflight",
+            {"trials": [TRIAL.model_dump(mode="json")]},
+        )
+        assert response.structuredContent
+        (result,) = response.structuredContent["result"]
+        assert result["issues"] == ["reference_only", "price_mismatch", "volume_mismatch"]
+        assert result["warmup"] == 3

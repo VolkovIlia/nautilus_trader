@@ -38,7 +38,9 @@ from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import _series
 from nautilus_mcp.jobs import Trial
 from nautilus_mcp.jobs import research_principal
+from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.model import Bar
+from nautilus_trader.model import BarType
 from nautilus_trader.model import Equity
 from nautilus_trader.persistence import ParquetDataCatalog
 
@@ -117,19 +119,50 @@ def _load(
     return bars
 
 
-def weekly_coverage(data: ParquetDataCatalog, trial: Trial) -> Coverage:
+def _reference_issues(
+    data: ParquetDataCatalog,
+    reference: ParquetDataCatalog,
+    instrument_id: str,
+    bars: list[Bar],
+    bounds: tuple[int, int],
+) -> list[str]:
+    start, end = bounds
+    other = _load(reference, instrument_id, start, end)
+    (actual,) = data.instruments([instrument_id])
+    (expected,) = reference.instruments([instrument_id])
+    fields = ("lot_size", "price_increment", "size_increment", "quote_currency")
+    if any(getattr(actual, key) != getattr(expected, key) for key in fields):
+        return ["reference_terms"]
+    kind = BarType.from_str(_series({instrument_id}, instrument_id, "1-HOUR"))
+    mapping = RussianBarMapping(kind, actual.price_precision, actual.size_precision, "1")
+    report = mapping.compare_bars(other, bars, start_ns=0, end_ns=end, as_of_ns=end)
+
+    differences = {
+        "no_shared_bars": not report.shared,
+        "reference_only": bool(report.reference_only),
+        "candidate_only": bool(report.candidate_only),
+        "price_mismatch": bool(report.price_mismatches),
+        "volume_mismatch": bool(report.volume_mismatches),
+        "receipt_mismatch": bool(report.receipt_mismatches),
+    }
+
+    return [issue for issue, found in differences.items() if found]
+
+
+def weekly_coverage(
+    data: ParquetDataCatalog,
+    trial: Trial,
+    reference: ParquetDataCatalog | None = None,
+) -> Coverage:
     """
     Check the same Moscow trading window and indicator history as WeeklyCash.
     """
     start, end = trial.window()
     first = datetime.fromisoformat(start).replace(tzinfo=MOSCOW)
     last = datetime.fromisoformat(end).replace(tzinfo=MOSCOW, hour=19)
-    bars = _load(
-        data,
-        trial.instrument_id,
-        int((first - timedelta(days=14)).timestamp()) * SECOND,
-        int(last.timestamp()) * SECOND,
-    )
+    lower = int((first - timedelta(days=14)).timestamp()) * SECOND
+    upper = int(last.timestamp()) * SECOND
+    bars = _load(data, trial.instrument_id, lower, upper)
     warmup = entry = exit_bars = 0
     first_ns = int(first.timestamp()) * SECOND
     for bar in bars:
@@ -156,6 +189,9 @@ def weekly_coverage(data: ParquetDataCatalog, trial: Trial) -> Coverage:
 
     if not exit_bars:
         issues.append("exit")
+
+    if reference is not None:
+        issues.extend(_reference_issues(data, reference, trial.instrument_id, bars, (lower, upper)))
 
     return Coverage(
         instrument_id=trial.instrument_id,
@@ -204,7 +240,13 @@ def _signal(instrument_id: str, bars: list[Bar], cutoff: int, lookback: int) -> 
     return result
 
 
-def register_screening(server: FastMCP, directory: Path, instruments: set[str]) -> None:
+def register_screening(
+    server: FastMCP,
+    directory: Path,
+    instruments: set[str],
+    *,
+    reference_catalog: Path | None = None,
+) -> None:
     """
     Bind read-only checks to this server's Parquet catalog.
     """
@@ -224,8 +266,9 @@ def register_screening(server: FastMCP, directory: Path, instruments: set[str]) 
         """
         Check 1 to 32 share trials for warmup, entry and Friday exit coverage.
 
-        This inspects the full week. Never use it to generate historical signals.
-        Results apply to the server catalog. Workers recheck their own inputs.
+        This inspects the full week. Never use it to generate historical signals. An
+        optional reference checks terms, closes, OHLCV and receipt clocks. Workers
+        repeat these checks on private copies before running a fold.
 
         """
         data = select(list(dict.fromkeys(t.instrument_id for t in trials)))
@@ -234,7 +277,10 @@ def register_screening(server: FastMCP, directory: Path, instruments: set[str]) 
         for trial in trials:
             trial.window()
             try:
-                result.append(weekly_coverage(data, trial))
+                reference = (
+                    ParquetDataCatalog(str(reference_catalog)) if reference_catalog else None
+                )
+                result.append(weekly_coverage(data, trial, reference))
             except (OSError, ValueError, RuntimeError, ArithmeticError):
                 result.append(
                     Coverage(
