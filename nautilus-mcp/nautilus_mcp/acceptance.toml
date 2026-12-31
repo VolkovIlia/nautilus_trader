@@ -134,6 +134,7 @@ research = [
   "evaluate",
   "data",
   "hypothesis",
+  "hypotheses",
   "split",
   "walk_forward",
   "monte_carlo",
@@ -488,6 +489,7 @@ screening = ["research.preflight", "research.scan"]
 research = [
   "portfolio.pnl",
   "research.hypothesis",
+  "research.hypotheses",
   "research.evaluate",
   "backtest.batch_result",
   "research.split",

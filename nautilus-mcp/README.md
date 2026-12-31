@@ -1231,6 +1231,16 @@ no trading authority.
 
 ## Paired research
 
+Recover previous paired experiments with `research.hypotheses`. Each page
+returns up to 16 records for the caller in ascending key order. Pass the
+last `hypothesis_key` as `after` for the next page. Repeat the scan from
+the beginning to see newly added keys that sort before the cursor.
+Select an archived revision with `dataset`. Records include the original
+candidate, baseline, threshold and job IDs. The status `not_exceeded`
+includes ties. Failed, cancelled and incomparable runs are `invalid`.
+Neither pending nor invalid runs have a reported excess. These statuses
+describe the original experiment and carry no permission to trade.
+
 Call `research.hypothesis` with a candidate and a baseline using the trial
 schema above, a common instrument, fee and Monday, 1 to 32 weeks, a unique
 `idempotency_key` and an optional `minimum_excess_rub` decimal string.

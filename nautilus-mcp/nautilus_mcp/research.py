@@ -33,6 +33,7 @@ from pydantic import Field
 from nautilus_mcp.bayesian import Proposal
 from nautilus_mcp.bayesian import propose
 from nautilus_mcp.history import READ
+from nautilus_mcp.jobs import MAX_HYPOTHESES
 from nautilus_mcp.jobs import MAX_TRIALS
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import Job
@@ -77,6 +78,23 @@ class Evaluation(BaseModel):
     total_excess_rub: str
     minimum_excess_rub: str
     exceeded_threshold: bool
+
+
+class HypothesisRecord(BaseModel):
+    """
+    Summarize a paired experiment against its original threshold.
+    """
+
+    dataset: str
+    hypothesis_key: Key
+    candidate: Trial
+    baseline: Trial
+    weeks: int
+    created_ns: str
+    minimum_excess_rub: str
+    total_excess_rub: str | None
+    status: Literal["pending", "invalid", "exceeded", "not_exceeded"]
+    job_ids: list[JobId]
 
 
 class Split(BaseModel):
@@ -246,6 +264,7 @@ def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> N
 
     _register_grid(server, queue, instruments)
     _register_hypotheses(server, queue, instruments)
+    _register_memory(server, queue)
 
     def completed(job_ids: list[str], dataset: str | None) -> list[Job]:
         owner = research_principal(remote=remote)
@@ -478,21 +497,88 @@ def _register_hypotheses(server: FastMCP, queue: Queue, instruments: set[str]) -
         owner = research_principal(remote=remote)
         history = queue.revision(dataset)
         threshold, jobs = history.hypothesis(owner, hypothesis_key)
-        midpoint = len(jobs) // 2
-        with localcontext(prec=50):
-            weeks = [
-                _paired_week(candidate, baseline)
-                for candidate, baseline in zip(jobs[:midpoint], jobs[midpoint:], strict=True)
-            ]
-            excess = sum((Decimal(week.excess_rub) for week in weeks), Decimal(0))
+        return _evaluate(history.dataset, threshold, jobs)
 
-        return Evaluation(
-            dataset=history.dataset,
-            candidate=jobs[0].trial,
-            baseline=jobs[midpoint].trial,
-            weeks=weeks,
-            outperforming_weeks=sum(Decimal(week.excess_rub) > 0 for week in weeks),
-            total_excess_rub=format(excess, "f"),
-            minimum_excess_rub=threshold,
-            exceeded_threshold=excess > Decimal(threshold),
-        )
+
+def _evaluate(dataset: str, threshold: str, jobs: list[Job]) -> Evaluation:
+    midpoint = len(jobs) // 2
+    candidate = weekly_cash_results(jobs[:midpoint])
+    baseline = weekly_cash_results(jobs[midpoint:])
+
+    if (
+        candidate.instrument_id != baseline.instrument_id
+        or Decimal(candidate.fee_rate) != Decimal(baseline.fee_rate)
+        or Decimal(candidate.implied_weekly_starting_cash_rub)
+        != Decimal(baseline.implied_weekly_starting_cash_rub)
+        or [week.monday for week in candidate.weeks] != [week.monday for week in baseline.weeks]
+    ):
+        raise ValueError("Expected paired weeks with equal capital, instrument and fee")
+    with localcontext(prec=50):
+        weeks = [
+            _paired_week(candidate, baseline)
+            for candidate, baseline in zip(jobs[:midpoint], jobs[midpoint:], strict=True)
+        ]
+        excess = sum((Decimal(week.excess_rub) for week in weeks), Decimal(0))
+
+    return Evaluation(
+        dataset=dataset,
+        candidate=jobs[0].trial,
+        baseline=jobs[midpoint].trial,
+        weeks=weeks,
+        outperforming_weeks=sum(Decimal(week.excess_rub) > 0 for week in weeks),
+        total_excess_rub=format(excess, "f"),
+        minimum_excess_rub=threshold,
+        exceeded_threshold=excess > Decimal(threshold),
+    )
+
+
+def _record(key: str, threshold: str, jobs: list[Job]) -> HypothesisRecord:
+    midpoint = len(jobs) // 2
+    status: Literal["pending", "invalid", "exceeded", "not_exceeded"] = "pending"
+    excess = None
+
+    if any(job.status in ("failed", "cancelled") for job in jobs):
+        status = "invalid"
+    elif all(job.status == "completed" for job in jobs):
+        try:
+            result = _evaluate(jobs[0].dataset, threshold, jobs)
+        except ValueError:
+            status = "invalid"
+        else:
+            status = "exceeded" if result.exceeded_threshold else "not_exceeded"
+            excess = result.total_excess_rub
+
+    return HypothesisRecord(
+        dataset=jobs[0].dataset,
+        hypothesis_key=key,
+        candidate=jobs[0].trial,
+        baseline=jobs[midpoint].trial,
+        weeks=midpoint,
+        created_ns=jobs[0].created_ns,
+        minimum_excess_rub=threshold,
+        total_excess_rub=excess,
+        status=status,
+        job_ids=[job.job_id for job in jobs],
+    )
+
+
+def _register_memory(server: FastMCP, queue: Queue) -> None:
+    remote = server.settings.auth is not None
+
+    @server.tool(name="research.hypotheses", annotations=READ)
+    def hypotheses(
+        after: Key | None = None,
+        limit: Annotated[int, Field(ge=1, le=MAX_HYPOTHESES, strict=True)] = 8,
+        dataset: str | None = None,
+    ) -> list[HypothesisRecord]:
+        """
+        List this caller's paired experiments by ascending key within one dataset.
+
+        Use the last hypothesis_key as the exclusive after cursor. Only completed
+        comparable runs can exceed the original threshold. An invalid run provides no
+        evidence for or against the hypothesis.
+
+        """
+        owner = research_principal(remote=remote)
+        rows = queue.revision(dataset).hypotheses(owner, after, limit)
+        return [_record(key, threshold, jobs) for key, threshold, jobs in rows]

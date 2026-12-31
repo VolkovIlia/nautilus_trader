@@ -524,3 +524,59 @@ async def test_confirm_hours_retains_sources_and_existing_disagreements(tmp_path
     evidence.replay.return_value = [bar(minute, at, 10)]
     with pytest.raises(ValueError, match="OHLCV"):
         await _confirm_hours(*inputs)
+
+
+@pytest.mark.asyncio
+async def test_hypothesis_pages_and_archive(tmp_path: Path) -> None:
+    """
+    Recover prior decisions in key order for a single owner and revision.
+    """
+    db = tmp_path / "jobs.db"
+    queue = Queue(db, "v1")
+    method = "research.hypotheses"
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        for key in ["tie", "capital", "best", "failed"]:
+            args = EXPERIMENT | {"weeks": 1, "idempotency_key": key, "minimum_excess_rub": "1"}
+            assert not (await client.call_tool("research.hypothesis", args)).isError
+
+        page = await client.call_tool(method, {"limit": 1})
+        assert page.structuredContent is not None
+        (first,) = page.structuredContent["result"]
+        assert first["hypothesis_key"] == "best"
+        assert first["status"] == "pending"
+        assert first["total_excess_rub"] is None
+
+        for invalid in [0, 17, True]:
+            assert (await client.call_tool(method, {"limit": invalid})).isError
+
+    for index, net in enumerate(["1", "0", "2", "0", "2", "0", "0", "0"]):
+        job, lease = _claim(queue)
+        value = _outcome(net)
+        if index == 2:
+            value.final_cash_rub = "500002"
+        assert queue.finish(job.job_id, lease, None if index == 6 else value)
+
+    assert queue.hypotheses("other", None, 1) == []
+    assert Queue(db, "v2").hypotheses("stdio", None, 1) == []
+    active = Queue(tmp_path / "new.db", "new", job_archives={"v1": db})
+    async with create_connected_server_and_client_session(_server(active)) as client:
+        empty = await client.call_tool(method, {})
+        assert empty.structuredContent == {"result": []}
+        archived = await client.call_tool(method, {"dataset": "v1"})
+        assert archived.structuredContent is not None
+        records = archived.structuredContent["result"]
+        assert [(row["hypothesis_key"], row["status"]) for row in records] == [
+            ("best", "exceeded"),
+            ("capital", "invalid"),
+            ("failed", "invalid"),
+            ("tie", "not_exceeded"),
+        ]
+        assert [row["total_excess_rub"] for row in records] == ["2", None, None, "1"]
+        assert records[0]["job_ids"] == first["job_ids"]
+        rest = await client.call_tool(method, {"dataset": "v1", "after": "best"})
+        assert rest.structuredContent == {"result": records[1:]}
+        invalid_report = await client.call_tool(
+            "research.evaluate",
+            {"hypothesis_key": "capital", "dataset": "v1"},
+        )
+        assert invalid_report.isError

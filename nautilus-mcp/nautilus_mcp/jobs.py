@@ -104,6 +104,7 @@ class Rules(BaseModel, extra="forbid", frozen=True):
 
 
 MAX_TRIALS = 64
+MAX_HYPOTHESES = 16
 Signal = Literal["passive", "trend", "reversion", "breakout"] | Rules
 Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9._-]{1,128}$")]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -280,22 +281,60 @@ class JobHistory:
         """
         Read this principal's original threshold and paired trials.
         """
-        with closing(self._connect()) as db:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
             row = db.execute(
                 "SELECT payload,response FROM commands WHERE principal=? AND key=?",
                 (principal, key),
             ).fetchone()
 
-        if row is None:
-            raise ValueError("Unknown hypothesis")
-        payload = json.loads(row[0])
+            if row is None:
+                raise ValueError("Unknown hypothesis")
+            return self._paired_jobs(db, principal, row[0], row[1])
+
+    def _paired_jobs(
+        self,
+        db: sqlite3.Connection,
+        principal: str,
+        raw: str,
+        response: str,
+    ) -> tuple[str, list[Job]]:
+        payload = json.loads(raw)
         if payload[:2] != [self.dataset, "hypothesis"]:
             raise ValueError("Unknown hypothesis")
-
-        jobs = self.batch(principal, Tickets.model_validate_json(row[1]).job_ids)
+        ids = Tickets.model_validate_json(response).job_ids
+        if not ids or len(ids) % 2 or len(ids) > MAX_TRIALS or len(set(ids)) != len(ids):
+            raise ValueError("Invalid hypothesis tickets")
+        jobs = [self._get(db, principal, job_id) for job_id in ids]
         if [job.trial.model_dump_json() for job in jobs] != payload[2]:
             raise ValueError("Stored trials do not match the hypothesis")
         return payload[3], jobs
+
+    def hypotheses(
+        self,
+        principal: str,
+        after: str | None,
+        limit: int,
+    ) -> list[tuple[str, str, list[Job]]]:
+        """
+        Page immutable hypothesis keys and associated jobs from one SQLite snapshot.
+        """
+        if not 1 <= limit <= MAX_HYPOTHESES:
+            raise ValueError("Expected 1 to 16 hypotheses")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            rows = db.execute(
+                """SELECT key,payload,response FROM commands
+                   WHERE principal=? AND key>?
+                   AND json_extract(payload,'$[0]')=?
+                   AND json_extract(payload,'$[1]')='hypothesis'
+                   ORDER BY key LIMIT ?""",
+                (principal, after or "", self.dataset, limit),
+            ).fetchall()
+            return [
+                (key, *self._paired_jobs(db, principal, raw, response))
+                for key, raw, response in rows
+            ]
 
     def _get(self, db: sqlite3.Connection, principal: str, job_id: str) -> Job:
         row = db.execute(

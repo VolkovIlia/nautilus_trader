@@ -150,6 +150,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "research.scan": "Scan closed hourly bars strictly before the chosen cutoff.",
         "research.preflight": "Check trial coverage separately from signal selection.",
         "research.split": "Reserve separate Moscow calendar weeks for evaluation.",
+        "research.hypotheses": "Recover prior experiments and their original thresholds.",
         "research.hypothesis": "Fix the instrument, weeks, fees and net RUB threshold first.",
         "backtest.batch_result": "Check all candidate and baseline jobs for completion.",
         "portfolio.pnl": "Use consecutive completed weeks. Capital resets each week.",
