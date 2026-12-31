@@ -518,8 +518,11 @@ last index and snapshot ID. Recovery from the backing requires this
 checkpoint if any indexed frame survives. A checkpoint without its final
 frame also stops recovery. Purging the position from memory retains the
 account and instrument binding of its durable archive. Replay must match
-the original bytes of each retained frame after a purge. Looking up an
-EventStore anchor preserves general cache entries during verification.
+the original bytes of each retained frame after a purge. Staging a frame
+through `Cache.add` checks its identity and preserves existing bytes,
+including frames awaiting their first encoding. Staging does not advance
+the checkpoint or publish a position. EventStore still verifies the
+anchor hash before restoring the frame.
 
 These writes use the cache's existing best-effort persistence. The checkpoint
 is not a durability guarantee or a content hash. Legacy archives without

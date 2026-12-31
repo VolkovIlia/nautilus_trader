@@ -80,7 +80,6 @@ impl CacheSnapshotRef {
     /// # Errors
     ///
     /// Returns an error if the JSON is malformed or the instrument ID is missing or invalid.
-    #[cfg(feature = "defi")]
     pub fn position_instrument_id(blob: &[u8]) -> anyhow::Result<InstrumentId> {
         #[derive(serde::Deserialize)]
         struct Identity {
@@ -361,7 +360,7 @@ impl Cache {
             let index = frame.index;
             let snapshot_id = frame.position.id;
             self.persist_archive_head(position, index, snapshot_id)?;
-            self.add(&blob_ref, encoded.clone())?;
+            self.add_general(&blob_ref, encoded.clone())?;
             return Ok(CacheSnapshotRef::new(blob_ref, encoded));
         }
 
@@ -407,7 +406,7 @@ impl Cache {
         };
 
         self.persist_archive_head(position, index, snapshot.id)?;
-        self.add(&blob_ref, encoded.clone())?;
+        self.add_general(&blob_ref, encoded.clone())?;
         self.store_position_snapshot(position.id, index, snapshot, Some(encoded.clone()));
 
         Ok(CacheSnapshotRef::new(blob_ref, encoded))
@@ -845,6 +844,61 @@ impl Cache {
     fn position_snapshot_frame(&self, blob_ref: &str) -> Option<&PositionSnapshotFrame> {
         let (position_id, offset) = self.position_snapshot_location(blob_ref)?;
         self.position_snapshots.get(&position_id)?.get(offset)
+    }
+
+    // EventStore may stage the bytes before it checks the anchor hash. Staging
+    // must not replace a retained frame or advance the financial checkpoint.
+    pub(super) fn validate_staged_snapshot(&self, key: &str, value: &Bytes) -> anyhow::Result<()> {
+        let is_moex = |blob: &Bytes| {
+            CacheSnapshotRef::position_instrument_id(blob).is_ok_and(moex_derivative_id)
+        };
+        let incoming = is_moex(value);
+        if let Some(retained) = self.general.get(key) {
+            if incoming || is_moex(retained) {
+                anyhow::ensure!(
+                    retained == value,
+                    "MOEX snapshot {key} already exists with different bytes"
+                );
+                return Ok(());
+            }
+        } else if let Some(frame) = self.position_snapshot_frame(key)
+            && (incoming || moex_derivative(&frame.position))
+        {
+            anyhow::ensure!(
+                frame.encoded()? == *value,
+                "MOEX snapshot {key} already exists with different bytes"
+            );
+            return Ok(());
+        }
+
+        if !incoming {
+            let Some(path) = key.strip_prefix(CacheSnapshotRef::POSITION_PREFIX) else {
+                return Ok(());
+            };
+            let parent = path.rsplit_once('/').map_or(path, |(parent, _)| parent);
+            let Ok(id) = PositionId::new_checked(parent) else {
+                return Ok(());
+            };
+            let bound = self
+                .positions
+                .get(&id)
+                .is_some_and(|p| moex_derivative(&p.borrow()))
+                || self
+                    .position_snapshots
+                    .get(&id)
+                    .and_then(|frames| frames.last())
+                    .is_some_and(|frame| moex_derivative(&frame.position))
+                || self
+                    .general
+                    .contains_key(&format!("{MOEX_ARCHIVE_PREFIX}{id}"));
+
+            if !bound {
+                return Ok(());
+            }
+        }
+        let (id, index) = parse_position_snapshot_blob_ref(key)?;
+        let (snapshot, _) = decode_position_snapshot_blob(&id, index, value)?;
+        self.validate_snapshot_owner(id, &snapshot)
     }
 
     /// Loads the cache-owned snapshot blob stored under `blob_ref`.
@@ -1366,7 +1420,10 @@ fn same_close(snapshot: &Position, cycle: &Position) -> bool {
 }
 
 fn moex_derivative(position: &Position) -> bool {
-    let id = position.instrument_id;
+    moex_derivative_id(position.instrument_id)
+}
+
+fn moex_derivative_id(id: InstrumentId) -> bool {
     id.venue.as_str() == "MOEX"
         && (id.symbol.as_str().ends_with("-SPBFUT") || id.symbol.as_str().ends_with("-SPBOPT"))
 }

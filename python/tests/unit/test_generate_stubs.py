@@ -1269,6 +1269,25 @@ def test_stub_preserves_required_nullable_parameter() -> None:
     )
 
 
+def test_cache_get_stub_matches_snapshot_bytes() -> None:
+    """
+    Match the binary return type used for snapshot recovery.
+    """
+    from nautilus_trader.common import Cache
+
+    stub = _stub_class(_read_stub("common"), "Cache")
+    (getter,) = _stub_methods_by_name(stub)["get"]
+    assert getter.returns is not None
+    assert ast.unparse(getter.returns) == "bytes | None"
+
+    cache = Cache()
+    assert cache.get("snapshot") is None
+    cache.add("snapshot", b"\x00\xff")
+    value = cache.get("snapshot")
+    assert isinstance(value, bytes)
+    assert value == b"\x00\xff"
+
+
 def test_generated_account_id_stub_matches_runtime() -> None:
     """
     Match the macro-generated identifier declarations to the runtime.

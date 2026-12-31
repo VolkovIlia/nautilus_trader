@@ -2984,6 +2984,7 @@ impl Cache {
     ///
     /// The cache stores only raw bytes; interpretation is the caller's responsibility.
     /// Position OMS metadata, archive checkpoints, execution observations and fee corrections use reserved keys.
+    /// Staging a MOEX derivative snapshot for replay cannot replace a retained frame.
     ///
     /// Persistence failures are logged without failing the operation.
     ///
@@ -3000,6 +3001,10 @@ impl Cache {
             key != "execution.fact_index.v1" && !key.starts_with("execution.fact_index.v2:"),
             "execution observations require the dedicated cache path"
         );
+
+        if key.starts_with(CacheSnapshotRef::POSITION_PREFIX) {
+            self.validate_staged_snapshot(key, &value)?;
+        }
         self.add_general(key, value)
     }
 

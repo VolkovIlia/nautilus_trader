@@ -19540,6 +19540,104 @@ fn test_moex_snapshot_replay_preserves_purged_archive() {
 }
 
 #[rstest]
+fn test_moex_snapshot_general_write_preserves_reference(
+    #[values("lazy", "encoded", "purged", "staged")] mode: &str,
+) {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let mut cache = Cache::default();
+    let key = position_snapshot_blob_ref(&position.id, 0);
+    let bytes = match mode {
+        "lazy" => {
+            cache.snapshot_position(&position).unwrap();
+            cache.load_snapshot_blob(&key).unwrap().unwrap()
+        }
+        "encoded" => cache.snapshot_position_encoded(&position).unwrap().blob,
+        "purged" => {
+            let frame = cache.snapshot_position_encoded(&position).unwrap();
+            cache.purge_position(position.id, false).unwrap();
+            frame.blob
+        }
+        "staged" => {
+            let frame = Cache::default()
+                .snapshot_position_encoded(&position)
+                .unwrap();
+            cache.add(&key, frame.blob.clone()).unwrap();
+            frame.blob
+        }
+        _ => unreachable!(),
+    };
+    let other = Cache::default()
+        .snapshot_position_encoded(&position)
+        .unwrap();
+    let before = cache.general.clone();
+    assert!(cache.add(&key, other.blob).is_err());
+    assert!(cache.add(&key, Bytes::from_static(b"bad")).is_err());
+    assert_eq!(cache.general, before);
+    assert_eq!(cache.load_snapshot_blob(&key).unwrap().unwrap(), bytes);
+    cache.add(&key, bytes.clone()).unwrap();
+    assert_eq!(cache.get(&key).unwrap(), Some(&bytes));
+}
+
+#[rstest]
+fn test_moex_snapshot_general_write_validates_staged_identity() {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("TEST-SPBOPT.MOEX");
+    let mut source = Cache::default();
+    let first = source.snapshot_position_encoded(&position).unwrap();
+    let last = source.snapshot_position_encoded(&position).unwrap();
+    let mut cache = Cache::default();
+    assert!(cache.add(&last.blob_ref, first.blob.clone()).is_err());
+    assert!(
+        cache
+            .add(&format!("{}0", first.blob_ref), first.blob.clone())
+            .is_err()
+    );
+    assert!(cache.general.is_empty());
+    cache
+        .restore_snapshot_blob(&first.blob_ref, first.blob)
+        .unwrap();
+    let before = cache.general.clone();
+    position.account_id = AccountId::from("MOEX-FOREIGN");
+    let mut foreign = Cache::default();
+    foreign.snapshot_position_encoded(&position).unwrap();
+    let other = foreign.snapshot_position_encoded(&position).unwrap();
+    assert!(cache.add(&last.blob_ref, other.blob).is_err());
+    assert_eq!(cache.general, before);
+    cache.add(&last.blob_ref, last.blob).unwrap();
+    assert_eq!(cache.position_snapshot_count(&position.id), 1);
+}
+
+#[rstest]
+fn test_moex_snapshot_general_write_before_first_checkpoint(#[values(true, false)] held: bool) {
+    let mut position = snapshot_test_position();
+    let mut cache = Cache::default();
+    let mut source = Cache::default();
+    let first = source.snapshot_position_encoded(&position).unwrap();
+    let last = source.snapshot_position_encoded(&position).unwrap();
+    cache.add(&first.blob_ref, first.blob).unwrap();
+    cache.add(&first.blob_ref, last.blob.clone()).unwrap();
+    cache = Cache::default();
+    position.instrument_id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+
+    if held {
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+    } else {
+        cache.snapshot_position(&position).unwrap();
+    }
+    let before = cache.general.clone();
+    assert!(cache.add(&last.blob_ref, last.blob).is_err());
+    assert!(
+        cache
+            .add(&last.blob_ref, Bytes::from_static(b"bad"))
+            .is_err()
+    );
+    assert_eq!(cache.general, before);
+}
+
+#[rstest]
 fn test_legacy_moex_snapshot_without_checkpoint_remains_readable() {
     let mut position = snapshot_test_position();
     position.instrument_id = InstrumentId::from("SiM8-SPBFUT.MOEX");

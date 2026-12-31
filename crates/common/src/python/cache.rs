@@ -329,6 +329,7 @@ impl PyCache {
             .map_err(to_pyvalue_err)
     }
 
+    #[gen_stub(override_return_type(type_repr = "bytes | None"))]
     #[pyo3(name = "get")]
     fn py_get(&self, key: &str) -> PyResult<Option<Vec<u8>>> {
         match self.0.borrow().get(key).map_err(to_pyvalue_err)? {

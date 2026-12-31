@@ -7922,6 +7922,8 @@ mod tests {
 
         if present {
             cache.add(&last.blob_ref, last.blob.clone()).unwrap();
+            assert!(cache.add(&last.blob_ref, first.blob.clone()).is_err());
+            assert_eq!(cache.position_snapshot_count(&position.id), 1);
         }
         let result = restore_cache_from_sealed_run(&mut cache, tmp.path(), "trader-001", run_id);
 

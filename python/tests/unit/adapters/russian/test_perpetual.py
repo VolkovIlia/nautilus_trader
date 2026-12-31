@@ -1575,6 +1575,28 @@ def test_moex_resting_order_excludes_late_quote(receipt: int) -> None:
     assert events == [("accepted", 100), terminal]
 
 
+def _assert_snapshot_staging(
+    cache: Cache,
+    replay: Cache,
+    frame: tuple[str, bytes],
+    later: tuple[str, bytes],
+) -> None:
+    for target in (cache, replay):
+        with pytest.raises(ValueError, match="different bytes"):
+            target.add(frame[0], later[1])
+        assert target.get(frame[0]) == frame[1]
+    with pytest.raises(ValueError, match="MOEX snapshot index mismatch"):
+        Cache().add(frame[0], later[1])
+    staged = Cache()
+    staged.add(*frame)
+    blob = staged.get(frame[0])
+    assert blob is not None
+    assert staged.position_snapshot_location(frame[0]) is None
+    staged.restore_snapshot_blob(frame[0], blob)
+    expected = replay.position_snapshot_location(frame[0])
+    assert staged.position_snapshot_location(frame[0]) == expected
+
+
 @pytest.mark.parametrize("settled", [False, True])
 def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
     """
@@ -1696,6 +1718,7 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
             assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == 7
             engine.cache.snapshot_position(delayed)
             later = engine.cache.snapshot_position_encoded(delayed)
+            _assert_snapshot_staging(engine.cache, replay, frame, later)
             with pytest.raises(ValueError, match="MOEX snapshot index mismatch"):
                 Cache().restore_snapshot_blob(frame[0], later[1])
             with pytest.raises(ValueError, match="MOEX snapshot index mismatch"):
