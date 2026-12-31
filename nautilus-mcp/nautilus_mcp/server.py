@@ -59,6 +59,7 @@ from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import register_jobs
 from nautilus_mcp.market import register_market
 from nautilus_mcp.market_orders import register_market_orders
+from nautilus_mcp.order_logs import register_order_logs
 from nautilus_mcp.paper import paper_principal
 from nautilus_mcp.paper import register_paper
 from nautilus_mcp.pnl import register_pnl
@@ -281,6 +282,7 @@ class ServerSources(SandboxReads):
     recovery: Path | None = None
     trade_cache: Path | None = None
     settlements: Path | None = None
+    order_logs: Path | None = None
 
 
 def _register_sandbox(
@@ -519,6 +521,11 @@ def register(
     """
     settlements = sandbox.settlements if isinstance(sandbox, ServerSources) else None
     available = _register_history(server, catalog, parquet, settlements)
+    order_logs = sandbox.order_logs if isinstance(sandbox, ServerSources) else None
+    if order_logs is not None:
+        register_order_logs(server, order_logs)
+        available.extend(MATRIX["mcp"]["order_logs"])
+
     admin = (
         register_admin(server, sandbox.sandbox_admin)
         if isinstance(sandbox, ServerSources) and sandbox.sandbox_admin
@@ -567,6 +574,7 @@ def register(
             "trade_cache": "enabled"
             if isinstance(sandbox, ServerSources) and sandbox.trade_cache is not None
             else "disabled",
+            "order_logs": "enabled" if order_logs is not None else "disabled",
             "settlements": "enabled" if settlements is not None else "disabled",
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
@@ -740,6 +748,7 @@ def main() -> None:
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
     parser.add_argument("--settlements", type=Path)
+    parser.add_argument("--order-logs", type=Path)
     parser.add_argument("--trade-cache", type=Path)
     parser.add_argument("--sandbox-accounts", type=Path)
     parser.add_argument("--sandbox-admin", type=Path)
@@ -774,6 +783,7 @@ def main() -> None:
             args.archives,
             stream_token_file=args.sandbox_data_token_file,
             settlements=args.settlements,
+            order_logs=args.order_logs,
             trade_cache=args.trade_cache,
             broker_reports=args.broker_reports,
             production_accounts=args.production_accounts,

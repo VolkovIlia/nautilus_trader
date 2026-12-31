@@ -99,6 +99,7 @@ market = [
   "recent_trades",
   "history_bars",
   "history_trades",
+  "order_log",
   "bars",
   "quotes",
   "depth",
@@ -111,7 +112,15 @@ market = [
   "last_price",
   "session_close",
 ]
-catalog = ["series", "settlements", "import", "export", "coverage", "quality"]
+catalog = [
+  "series",
+  "order_logs",
+  "settlements",
+  "import",
+  "export",
+  "coverage",
+  "quality"
+]
 research = [
   "evaluate",
   "data",
@@ -230,6 +239,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 ]
 "instruments.schedule" = ["TBankClient.trading_schedule", "TradingSchedules"]
 "market.bars" = ["DataClient.request_bars", "GetCandles"]
+"market.order_log" = ["MoexHistoryClient.full_order_log"]
 "market.quotes" = ["DataClient.subscribe_quotes", "MarketDataServerSideStream"]
 "market.depth" = [
   "DataClient.subscribe_book_depth",
@@ -472,6 +482,7 @@ research = [
   "backtest.result",
   "backtest.compare",
 ]
+order_logs = ["catalog.order_logs", "market.order_log"]
 settlements = [
   "derivatives.contract_funding",
   "catalog.settlements",

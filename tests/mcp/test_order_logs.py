@@ -1,0 +1,183 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Check on-demand MOEX data without broker or network credentials.
+"""
+
+import hashlib
+import io
+import json
+from pathlib import Path
+from unittest.mock import Mock
+from zipfile import ZipFile
+
+import pytest
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import order_logs
+from nautilus_mcp.order_logs import register_order_logs
+
+
+def _zip(member: str = "OrderLog20241001.txt") -> bytes:
+    lines = [
+        "NO,SECCODE,BUYSELL,TIME,ORDERNO,ACTION,PRICE,VOLUME,TRADENO,TRADEPRICE",
+        "1,SBER,S,100000000001,10,1,71.25,200,,",
+        "2,SBER,B,100000000002,11,1,71.20,30,,",
+        "3,SBERP,S,100000000003,10,1,51.25,200,,",
+    ]
+
+    for n in range(101):
+        lines.extend(
+            [
+                f"{4 + n * 3},SBER,B,100001000000,{20 + n},1,0,1,,",
+                f"{5 + n * 3},SBER,B,100001000000,{20 + n},2,0,1,{1000 + n},71.25",
+                f"{6 + n * 3},SBER,S,100001000000,10,2,71.25,1,{1000 + n},71.25",
+            ],
+        )
+    lines.append("401,SBER,B,100002000000,11,0,71.20,30,,")
+    stream = io.BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr(member, b"\xff\xfe" + "\r\n".join(lines).encode("utf-16-le"))
+    return stream.getvalue()
+
+
+def _source(data: bytes) -> dict[str, object]:
+    return {
+        "instrument_id": "SBER-TQBR.MOEX",
+        "trading_date": "2024-10-01",
+        "archive_sha256": hashlib.sha256(data).hexdigest(),
+        "price_increment": "0.01",
+        "interval_secs": 1,
+        "levels": 10,
+        "assumed_delay_ns": "10",
+    }
+
+
+def _server(path: Path, sources: list[dict[str, object]]) -> FastMCP:
+    index = path / "index.json"
+    index.write_text(json.dumps(sources), encoding="utf-8")
+    server = FastMCP("order-logs")
+    register_order_logs(server, index)
+    return server
+
+
+@pytest.mark.asyncio
+async def test_market_order_log_lazy_download_and_exact_concurrent_prints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Check the host, cutoffs and pagination of equal-time prints.
+    """
+    data = _zip()
+    connect = Mock()
+    response = connect.return_value.getresponse.return_value
+    response.status = 200
+    response.length = len(data)
+    response.read1.side_effect = [data, b""]
+    monkeypatch.setattr(order_logs, "HTTPSConnection", connect)
+    source = _source(data) | {"moex_file_id": 21686, "sample": True}
+    other = source | {"instrument_id": "SBERP-TQBR.MOEX"}
+    server = _server(tmp_path, [source, other])
+
+    async with create_connected_server_and_client_session(server) as client:
+        listing = await client.call_tool("catalog.order_logs", {})
+        assert listing.structuredContent
+        first, second = listing.structuredContent["result"]
+        args = {"log_id": first["log_id"], "kind": "depth"}
+        invalid = await client.call_tool("market.order_log", args | {"log_id": "0" * 64})
+        assert invalid.isError
+        connect.assert_not_called()
+        result = await client.call_tool("market.order_log", args)
+        page = result.structuredContent
+        assert page
+        assert page["count"] == 2
+        assert page["excess_executions"] == 0
+        assert not page["completeness_verified"]
+        assert page["source"]["sample"]
+        assert [row["asks"][0]["size"] for row in page["rows"]] == ["200", "99"]
+        assert [row["sequence"] for row in page["rows"]] == ["2", "306"]
+        cut = page["last_init_ns"]
+        quotes = await client.call_tool(
+            "market.order_log",
+            args | {"kind": "quotes", "end_ns": cut},
+        )
+        assert quotes.structuredContent
+        assert quotes.structuredContent["count"] == 1
+        assert quotes.structuredContent["rows"][0]["ask_size"] == "200"
+        trades = args | {"kind": "trades", "start_ns": page["first_init_ns"]}
+        events = await client.call_tool("market.order_log", trades)
+        batch = events.structuredContent
+        assert batch
+        assert batch["count"] == 101
+        assert batch["next_offset"] == 100
+        assert batch["excess_executions"] is None
+        assert len(batch["rows"]) == 100
+        tail = await client.call_tool("market.order_log", trades | {"offset": 100})
+        assert tail.structuredContent
+        assert tail.structuredContent["next_offset"] is None
+        assert tail.structuredContent["rows"][0]["trade_id"] == "1100"
+        empty = await client.call_tool("market.order_log", args | {"log_id": second["log_id"]})
+        assert empty.structuredContent
+        assert empty.structuredContent["count"] == 0
+        connect.assert_called_once_with("fs.moex.com", timeout=12)
+        assert connect.return_value.request.call_args.args == (
+            "GET",
+            "/f/21686/orderlog20241001.zip",
+        )
+        connect.return_value.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["digest", "date", "missing", "limit", None])
+async def test_local_order_log_rejects_unverified_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | None,
+) -> None:
+    """
+    Reject tampering, missing files, date mismatches and oversized uncompressed members.
+    """
+    data = _zip("OrderLog20241002.txt") if failure == "date" else _zip()
+    source = _source(data)
+
+    if failure == "limit":
+        monkeypatch.setattr(order_logs, "MAX_CSV", 8)
+
+    if failure != "missing":
+        path = tmp_path / f"{source['archive_sha256']}.zip"
+        path.write_bytes(data + b"x" if failure == "digest" else data)
+    server = _server(tmp_path, [source])
+
+    async with create_connected_server_and_client_session(server) as client:
+        listing = await client.call_tool("catalog.order_logs", {})
+        assert listing.structuredContent
+        key = listing.structuredContent["result"][0]["log_id"]
+        result = await client.call_tool("market.order_log", {"log_id": key, "kind": "depth"})
+        assert result.isError == (failure is not None)
+        assert str(tmp_path) not in str(result.content)
+
+
+def test_order_log_index_pins_replay_and_refuses_urls(tmp_path: Path) -> None:
+    """
+    Fail startup for duplicate policies, arbitrary network sources or invalid grids.
+    """
+    source = _source(_zip())
+    with pytest.raises(ValueError, match="Duplicate"):
+        _server(tmp_path, [source, source])
+    with pytest.raises(ValueError, match="price increment"):
+        _server(tmp_path, [source | {"price_increment": "0"}])
+    with pytest.raises(ValueError, match="Extra inputs"):
+        _server(tmp_path, [source | {"url": "https://example.com"}])

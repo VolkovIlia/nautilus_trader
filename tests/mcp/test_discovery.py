@@ -465,6 +465,7 @@ async def test_all_configured_tools_match_workflow(
             accounts=account_config,
             archives=archive,
             settlements=manifest,
+            order_logs=manifest,
             recovery=_recovery_config(tmp_path),
             broker_reports=_report_config(tmp_path, provider_snapshot),
             production_accounts=_spot_config(tmp_path, provider_snapshot),

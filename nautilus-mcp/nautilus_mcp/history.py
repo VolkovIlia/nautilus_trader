@@ -508,6 +508,45 @@ class EventReader:
         return records[offset : offset + PAGE_SIZE]
 
 
+def quote_row(row: QuoteTick) -> Quote:
+    """
+    Preserve native QuoteTick fields for archive and Parquet queries.
+    """
+    return Quote(
+        **_timestamps(row),
+        bid_price=str(row.bid_price),
+        ask_price=str(row.ask_price),
+        bid_size=str(row.bid_size),
+        ask_size=str(row.ask_size),
+    )
+
+
+def trade_row(row: TradeTick) -> Trade:
+    """
+    Preserve native TradeTick fields for archive and Parquet queries.
+    """
+    return Trade(
+        **_timestamps(row),
+        trade_id=str(row.trade_id),
+        price=str(row.price),
+        size=str(row.size),
+        aggressor_side=row.aggressor_side.name,
+    )
+
+
+def depth_row(row: OrderBookDepth) -> Depth:
+    """
+    Preserve native OrderBookDepth fields for archive and Parquet queries.
+    """
+    return Depth(
+        **_timestamps(row),
+        bids=_levels(row.bids, row.bid_counts),
+        asks=_levels(row.asks, row.ask_counts),
+        flags=row.flags,
+        sequence=str(row.sequence),
+    )
+
+
 def _register_events(server: FastMCP, reader: EventReader) -> None:
     @server.tool(name="market.quotes", annotations=READ)
     def quotes(
@@ -520,13 +559,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
         Read 100 archived quotes by ts_init in [start,end), UTC ns, up to 60 seconds.
         """
         return [
-            Quote(
-                **_timestamps(row),
-                bid_price=str(row.bid_price),
-                ask_price=str(row.ask_price),
-                bid_size=str(row.bid_size),
-                ask_size=str(row.ask_size),
-            )
+            quote_row(row)
             for row in reader.page(
                 ParquetDataCatalog.query_quotes,
                 instrument_id,
@@ -546,13 +579,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
         Read 100 archived trades by ts_init in [start,end), UTC ns, up to 60 seconds.
         """
         return [
-            Trade(
-                **_timestamps(row),
-                trade_id=str(row.trade_id),
-                price=str(row.price),
-                size=str(row.size),
-                aggressor_side=row.aggressor_side.name,
-            )
+            trade_row(row)
             for row in reader.page(
                 ParquetDataCatalog.query_trades,
                 instrument_id,
@@ -572,13 +599,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
         Read 100 archived books by ts_init in [start,end), UTC ns, up to 60 seconds.
         """
         return [
-            Depth(
-                **_timestamps(row),
-                bids=_levels(row.bids, row.bid_counts),
-                asks=_levels(row.asks, row.ask_counts),
-                flags=row.flags,
-                sequence=str(row.sequence),
-            )
+            depth_row(row)
             for row in reader.page(
                 ParquetDataCatalog.query_order_book_depths,
                 instrument_id,

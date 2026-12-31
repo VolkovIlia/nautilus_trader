@@ -326,6 +326,59 @@ cannot establish hidden sizes, queue position or exchange completeness.
 Keep the count with the dataset and independently verify reconstructed
 levels before using `market.depth` or `market.quotes` for execution research.
 
+### Pull a pinned MOEX order log on demand
+
+The stdio option `--order-logs /absolute/path/index.json` and the HTTP setting
+`order_logs` enable two read tools for all readers of that server. Configure
+only files those readers may access. No broker token, trading permission or
+catalog write access is needed. The index is a JSON array, for example
+
+```json
+[
+  {
+    "instrument_id": "SBER-TQBR.MOEX",
+    "trading_date": "2024-10-01",
+    "archive_sha256": "941c58c975597a0706270cc0a023f426a11989b67b0f8e776aa9b6da430846e0",
+    "moex_file_id": 21686,
+    "sample": true,
+    "price_increment": "0.01",
+    "interval_secs": 1,
+    "levels": 10,
+    "assumed_delay_ns": "1000000000",
+    "allow_excess_executions": true
+  }
+]
+```
+
+This [shortened MOEX equity sample](https://www.moex.com/ru/orders?orderlogs)
+covers only the opening seconds. The tick and replay delay are operator inputs.
+The example opts into visible-only reconstruction. Omit
+`allow_excess_executions` for strict validation.
+
+1. Call `catalog.order_logs` with an optional `instrument_id`. It lists up to
+   100 approved entries per page without fetching them.
+2. Pass the selected `log_id` and `kind` (`depth`, `quotes` or `trades`) to
+   `market.order_log`. The ID pins the archive digest and replay settings.
+   Optional `start_ns` and `end_ns` filter modeled UTC receipt times in
+   `[start_ns,end_ns)`. Continue with `offset=next_offset` until null.
+3. Check `source.sample`, `count`, `first_init_ns` and `last_init_ns`.
+   `excess_executions` counts the entire selected instrument log for depth
+   and quotes. It is null for independent trade replay. The exchange session
+   coverage remains unverified even if the count of excess executions is zero.
+
+With `moex_file_id`, the server fetches the fixed HTTPS path
+`fs.moex.com/f/{id}/orderlogYYYYMMDD.zip` without redirects. For a local
+archive, omit that field and store `<archive_sha256>.zip` beside the index.
+The ZIP must contain a single `OrderLogYYYYMMDD.txt` member. Limits are
+128 MiB compressed and 384 MiB uncompressed. The server verifies the digest
+before decompression, keeps a bounded in-memory cache and leaves the weekly
+catalog untouched. The agent cannot specify a URL or filesystem path.
+
+For a market-wide CSV in UTF-8 or BOM-marked UTF-16LE, use the public Rust
+`nautilus_russian::moex::select_full_order_log` or Python
+`MoexHistoryClient.select_full_order_log(csv_bytes, instrument_id, date)`.
+Pass its UTF-8 output to either single-symbol decoder above.
+
 ## Weekly cash research
 
 Use an immutable native RUB equity catalog from the weekly workflow. Assign

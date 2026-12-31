@@ -10,7 +10,10 @@ use anyhow::Context;
 pub use board::{IssShareBoard, ShareListing};
 pub use bonds::{BondListing, IssBondBoard};
 pub use derivatives::{FuturesSettlement, IssFuturesHistory, IssOptionHistory, OptionSettlement};
-pub use full_orders::{FullOrderLog, FullOrderLogSampling, full_order_log, full_order_log_trades};
+pub use full_orders::{
+    FullOrderLog, FullOrderLogSampling, full_order_log, full_order_log_trades,
+    select_full_order_log,
+};
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};

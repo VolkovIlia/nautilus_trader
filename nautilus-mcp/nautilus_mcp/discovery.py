@@ -73,6 +73,8 @@ _OBJECTIVES: dict[Topic, str] = {
 }
 
 _ARCHIVED_MARKET_DATA = {
+    "catalog.order_logs": "Find pinned TQBR order logs by trading date and instrument.",
+    "market.order_log": "Pull historical trades, quotes or sampled depth. Check excess executions.",
     "catalog.series": "List archived market series by kind before requesting a range.",
     "catalog.coverage": "Check file ranges by native ID and data kind. Gaps can remain.",
     "market.bars": "Use UTC nanosecond strings and an exclusive end for historical bars.",

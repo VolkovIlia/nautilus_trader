@@ -73,6 +73,85 @@ enum Action {
     Execute,
 }
 
+fn equity_ticker(name: &str) -> anyhow::Result<&str> {
+    let ticker = name
+        .strip_suffix("-TQBR.MOEX")
+        .context("expected TQBR equity")?;
+    crate::common::segment(ticker)?;
+    Ok(ticker)
+}
+
+/// Select a TQBR symbol from a single day's market-wide MOEX Full Orders Log CSV.
+///
+/// Accepts UTF-8 and BOM-marked UTF-16LE with ASCII fields. Returns UTF-8 CSV
+/// preserving the original sequence numbers for the single-symbol decoders.
+/// For undated files the caller must verify the archive's trading date.
+///
+/// # Errors
+///
+/// Returns an error if encoding, header, date, record layout or market sequence
+/// is invalid, or the selected symbol is absent.
+pub fn select_full_order_log(
+    archive: &[u8],
+    instrument_id: InstrumentId,
+    day: Date,
+) -> anyhow::Result<Vec<u8>> {
+    let name = instrument_id.to_string();
+    let ticker = equity_ticker(&name)?;
+    let decoded;
+    let bytes = if let Some(data) = archive.strip_prefix(&[0xff, 0xfe]) {
+        let (pairs, remainder) = data.as_chunks::<2>();
+        anyhow::ensure!(remainder.is_empty(), "truncated UTF-16LE order log");
+        decoded = pairs
+            .iter()
+            .map(|pair| {
+                anyhow::ensure!(
+                    pair[1] == 0 && pair[0].is_ascii(),
+                    "invalid UTF-16LE order field"
+                );
+                Ok(pair[0])
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        &decoded[..]
+    } else {
+        archive.strip_prefix(b"\xef\xbb\xbf").unwrap_or(archive)
+    };
+    let mut lines = std::str::from_utf8(bytes)?.lines();
+    let header = lines.next().context("missing header")?;
+    let dated = header.starts_with("DATE,");
+    anyhow::ensure!(
+        header.strip_prefix("DATE,").unwrap_or(header) == HEADER,
+        "unexpected header"
+    );
+    let date = day.strftime("%Y%m%d").to_string();
+    let mut sequence = 0;
+    let mut selected = header.as_bytes().to_vec();
+    selected.push(b'\n');
+
+    for line in lines {
+        let mut fields = line.split(',');
+        if dated {
+            anyhow::ensure!(fields.next() == Some(date.as_str()), "wrong trading date");
+        }
+        let no = number(fields.next().context("missing sequence")?)?;
+        anyhow::ensure!(no > sequence, "unordered market sequence");
+        sequence = no;
+        let code = fields.next().context("missing security")?;
+        crate::common::segment(code)?;
+        anyhow::ensure!(fields.count() == 8, "wrong column count");
+
+        if code == ticker {
+            selected.extend_from_slice(line.as_bytes());
+            selected.push(b'\n');
+        }
+    }
+    anyhow::ensure!(
+        selected.len() > header.len() + 1,
+        "missing selected security"
+    );
+    Ok(selected)
+}
+
 /// Decode one TQBR share's daily Full Orders Log CSV, with or without a leading DATE column.
 ///
 /// Supply the historical price increment and Moscow trading day. Volumes are shares.
@@ -110,10 +189,7 @@ fn decode(
     mut observe: impl FnMut(&Row) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<TradeTick>> {
     let name = instrument_id.to_string();
-    let ticker = name
-        .strip_suffix("-TQBR.MOEX")
-        .context("expected TQBR equity")?;
-    crate::common::segment(ticker)?;
+    let ticker = equity_ticker(&name)?;
     let tick = price_increment.as_decimal();
     anyhow::ensure!(tick > Decimal::ZERO, "invalid tick");
     anyhow::ensure!(
@@ -313,5 +389,32 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[rstest]
+    fn selects_market_rows_without_renumbering_or_mixing_securities() {
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let day = jiff::civil::date(2026, 3, 2);
+        let rows =
+            format!("{HEADER}\r\n{BUY}\r\n5,SBERP,S,70007839855,19,1,11.20,50,,\r\n{SELL}\r\n");
+        let expected = format!("{HEADER}\n{BUY}\n{SELL}\n");
+        let mut wide = vec![255, 254];
+        wide.extend(rows.encode_utf16().flat_map(u16::to_le_bytes));
+        for data in [rows.as_bytes(), wide.as_slice()] {
+            assert_eq!(
+                select_full_order_log(data, id, day).unwrap(),
+                expected.as_bytes()
+            );
+        }
+        wide.pop();
+        assert!(select_full_order_log(&wide, id, day).is_err());
+        for malformed in [
+            rows.replace("SBER,", "OTHER,"),
+            rows.replace("5,SBERP", "8,SBERP"),
+            rows.replace("5,SBERP", "5,SBERP,"),
+            format!("DATE,{HEADER}\n20260301,{BUY}"),
+        ] {
+            assert!(select_full_order_log(malformed.as_bytes(), id, day).is_err());
+        }
     }
 }

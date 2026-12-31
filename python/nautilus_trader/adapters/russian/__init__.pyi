@@ -194,6 +194,10 @@ class MoexFuturesHistory:
 class MoexHistoryClient:
     def __new__(cls, timeout_secs: int = 30) -> MoexHistoryClient: ...
     @staticmethod
+    def select_full_order_log(
+        archive: bytes, instrument_id: model.InstrumentId, date: str
+    ) -> bytes: ...
+    @staticmethod
     def full_order_log_trades(
         archive: bytes,
         instrument_id: model.InstrumentId,

@@ -62,6 +62,7 @@ class Settings(BaseModel):
     archives: Path | None = None
     recovery: Path | None = None
     settlements: Path | None = None
+    order_logs: Path | None = None
     trade_cache: Path | None = None
     broker_reports: Path | None = None
     production_accounts: Path | None = None
@@ -224,6 +225,7 @@ def build_server(settings: Settings) -> FastMCP:
             settings.archives,
             stream_token_file=settings.sandbox_data_token_file,
             settlements=settings.settlements,
+            order_logs=settings.order_logs,
             trade_cache=settings.trade_cache,
             broker_reports=settings.broker_reports,
             production_accounts=settings.production_accounts,

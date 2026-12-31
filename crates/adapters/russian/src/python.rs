@@ -307,6 +307,22 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Select a TQBR symbol from one daily UTF-8 or BOM-marked UTF-16LE market CSV.
+    /// Returns UTF-8 bytes for the single-symbol decoders, preserving sequence numbers.
+    #[staticmethod]
+    fn select_full_order_log<'py>(
+        py: Python<'py>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        instrument_id: InstrumentId,
+        date: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let day = derivative_date(date)?;
+        let bytes = py
+            .detach(|| crate::moex::select_full_order_log(archive, instrument_id, day))
+            .map_err(to_pyvalue_err)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
     /// Extract paired trades from a single TQBR equity day in MOEX Full Orders Log CSV.
     ///
     /// Supply the Moscow date (YYYY-MM-DD), historical tick and modeled receipt delay.
