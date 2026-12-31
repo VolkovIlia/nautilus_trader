@@ -3,7 +3,7 @@
 //! can have no trades in an otherwise open session.
 use anyhow::Context;
 use nautilus_core::UnixNanos;
-use nautilus_model::{data::Bar, identifiers::InstrumentId};
+use nautilus_model::{data::Bar, identifiers::InstrumentId, types::Quantity};
 
 /// An actual published trading window, excluding breaks and auctions not
 /// represented by the chosen candle feed. Half-open UTC nanosecond interval.
@@ -62,6 +62,100 @@ impl BarComparison {
 }
 
 impl crate::BarMapping {
+    /// Confirm one intraday reference candle with independent native minute prints.
+    ///
+    /// The caller selects the missing interval and supplies both sources in the same
+    /// instrument units. Sparse minutes are allowed. The output becomes available
+    /// only when both the reference and the last constituent have been received.
+    ///
+    /// # Errors
+    /// Returns an error if OHLCV, clocks, instrument terms or minute boundaries disagree.
+    pub fn confirm_from_minutes(
+        self,
+        reference: Bar,
+        minutes: &[Bar],
+        as_of: UnixNanos,
+    ) -> anyhow::Result<Bar> {
+        const MINUTE: u64 = 60_000_000_000;
+        let width = self.minutes()?;
+        anyhow::ensure!(
+            (2..=240).contains(&width) && !minutes.is_empty() && minutes.len() <= width,
+            "expected minute evidence for one interval of 2 to 240 minutes"
+        );
+        let close = reference.ts_event.as_u64();
+        let start = close
+            .checked_sub(u64::try_from(width)? * MINUTE)
+            .context("invalid interval start")?;
+        anyhow::ensure!(
+            reference.bar_type == self.bar_type && close.is_multiple_of(MINUTE),
+            "unexpected reference bar type or close"
+        );
+        let mut previous = start;
+        let mut received = reference.ts_init;
+        let first = &minutes[0];
+        let mut high = first.high;
+        let mut low = first.low;
+        let mut volume = Quantity::from_raw_checked(0, self.size_precision)?;
+
+        for bar in std::iter::once(&reference).chain(minutes) {
+            anyhow::ensure!(
+                bar.ts_event <= bar.ts_init && bar.ts_init <= as_of,
+                "invalid bar clock or information cutoff"
+            );
+            anyhow::ensure!(
+                [bar.open, bar.high, bar.low, bar.close]
+                    .iter()
+                    .all(|p| !p.is_sentinel()
+                        && p.precision == self.price_precision
+                        && bar.low <= *p
+                        && *p <= bar.high)
+                    && !bar.volume.is_undefined()
+                    && !bar.volume.is_zero()
+                    && bar.volume.precision == self.size_precision,
+                "inconsistent bar values or precision"
+            );
+        }
+
+        for bar in minutes {
+            let at = bar.ts_event.as_u64();
+            let minute = Self {
+                bar_type: bar.bar_type,
+                ..self
+            };
+            anyhow::ensure!(
+                minute.minutes()? == 1
+                    && bar.bar_type.instrument_id() == self.bar_type.instrument_id()
+                    && at.is_multiple_of(MINUTE)
+                    && previous < at
+                    && at <= close,
+                "unexpected instrument, interval or minute order"
+            );
+            previous = at;
+            received = received.max(bar.ts_init);
+            high = high.max(bar.high);
+            low = low.min(bar.low);
+            volume = volume
+                .checked_add(bar.volume)
+                .context("minute volume overflow")?;
+        }
+        let last = minutes.last().context("missing minute evidence")?;
+        anyhow::ensure!(
+            (first.open, high, low, last.close, volume)
+                == (
+                    reference.open,
+                    reference.high,
+                    reference.low,
+                    reference.close,
+                    reference.volume
+                ),
+            "minute OHLCV differs from reference"
+        );
+        Ok(Bar {
+            ts_init: received,
+            ..reference
+        })
+    }
+
     /// Compare two ordered native series by close in (from, to] through an information cutoff.
     /// Each source must already use the same price and volume units.
     ///
@@ -423,10 +517,7 @@ impl HistoricalCalendar {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{
-        data::BarType,
-        types::{Price, Quantity},
-    };
+    use nautilus_model::{data::BarType, types::Price};
     use rust_decimal::Decimal;
 
     use super::*;
@@ -440,6 +531,76 @@ mod tests {
             size_precision: 0,
             volume_multiplier: Decimal::ONE,
         }
+    }
+
+    #[rstest::rstest]
+    fn confirms_single_auction_minute_without_backdating() {
+        let hourly = crate::BarMapping {
+            bar_type: "SBER.MOEX-1-HOUR-LAST-EXTERNAL".parse().unwrap(),
+            ..mapping()
+        };
+        let price = Price::from("100.01");
+        let minute = Bar::new_checked(
+            mapping().bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from(30),
+            (60 * M).into(),
+            (61 * M).into(),
+        )
+        .unwrap();
+        let reference = Bar {
+            bar_type: hourly.bar_type,
+            ts_init: (62 * M).into(),
+            ..minute
+        };
+        let confirm = |bar| hourly.confirm_from_minutes(reference, &[bar], (62 * M).into());
+        assert_eq!(confirm(minute).unwrap().ts_init, reference.ts_init);
+        assert!(
+            confirm(Bar {
+                open: Price::from("99.99"),
+                low: Price::from("99.99"),
+                ..minute
+            })
+            .is_err()
+        );
+        assert!(
+            confirm(Bar {
+                volume: Quantity::from(31),
+                ..minute
+            })
+            .is_err()
+        );
+        assert!(
+            confirm(Bar {
+                ts_event: (60 * M - 1).into(),
+                ..minute
+            })
+            .is_err()
+        );
+        assert!(
+            confirm(Bar {
+                ts_event: (61 * M).into(),
+                ..minute
+            })
+            .is_err()
+        );
+        assert!(
+            confirm(Bar {
+                ts_init: (59 * M).into(),
+                ..minute
+            })
+            .is_err()
+        );
+        assert!(
+            confirm(Bar {
+                bar_type: "OTHER.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap(),
+                ..minute
+            })
+            .is_err()
+        );
     }
 
     #[rstest::rstest]

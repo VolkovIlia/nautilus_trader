@@ -18,9 +18,13 @@ Exercise paired research with authenticated job boundaries and the native weekly
 
 import json
 from argparse import Namespace
+from datetime import UTC
+from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 import pytest
 from mcp.server.auth.provider import AccessToken
@@ -409,6 +413,8 @@ async def test_partial_capture_keeps_diagnostics_and_rejects_research(
         reference=reference,
         output=tmp_path / "first",
         sandbox_token_file=None,
+        confirm_missing_hours=False,
+        history_cache=None,
     )
 
     with pytest.raises(RuntimeError, match="Incomplete weekly capture for BBB"):
@@ -452,3 +458,63 @@ def test_reference_policy_cannot_be_removed_or_repointed(tmp_path: Path) -> None
     Queue(path, "unpaired")
     with pytest.raises(ValueError, match="policy differs"):
         Queue(path, "unpaired", reference_catalog=directory)
+
+
+@pytest.mark.asyncio
+async def test_confirm_hours_retains_sources_and_existing_disagreements(tmp_path: Path) -> None:
+    """
+    Query minutes only for missing hours and keep both independent archives.
+    """
+    from examples.live.russian.weekly_catalog import _confirm_hours
+    from nautilus_trader.adapters.russian import MoexCandleHistory
+    from nautilus_trader.adapters.russian import RussianBarMapping
+    from nautilus_trader.adapters.russian import TBankCandleHistory
+    from nautilus_trader.model import Bar
+    from nautilus_trader.model import BarType
+    from nautilus_trader.model import Price
+    from nautilus_trader.model import Quantity
+
+    kind = BarType.from_str("ABC-TQBR.MOEX-1-HOUR-LAST-EXTERNAL")
+    minute = BarType.from_str("ABC-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL")
+    instrument = Mock(id=kind.instrument_id, price_precision=2, size_precision=0, lot_size=10)
+    broker = Mock(spec=TBankCandleHistory)
+    broker.start = datetime(2026, 1, 17, 6, tzinfo=UTC)
+    broker.end = broker.start + timedelta(hours=2)
+    broker.instrument_id = "abc"
+    broker.mapping = RussianBarMapping(kind, 2, 0, "10")
+    at = int(broker.start.timestamp() + 3600) * 10**9
+    price = Price.from_str("101.10")
+
+    def bar(interval: BarType, close: int, size: int) -> Bar:
+        return Bar(
+            interval,
+            price,
+            price,
+            price,
+            price,
+            Quantity.from_int(size),
+            close,
+            close + 10**9,
+        )
+
+    missing = bar(kind, at, 20)
+    existing = bar(kind, at + 3600 * 10**9, 40)
+    iss = Mock(spec=MoexCandleHistory)
+    iss.replay.return_value = [missing, bar(kind, existing.ts_event, 30)]
+    iss.to_archive.return_value = ("a" * 64, b"hourly")
+    evidence = Mock(spec=TBankCandleHistory)
+    evidence.to_archive.return_value = ("b" * 64, b"minute")
+    evidence.replay.return_value = [bar(minute, at, 20)]
+    client = Mock(history=AsyncMock(return_value=evidence))
+    inputs = (client, instrument, broker, iss, [existing], tmp_path, None)
+    bars, metadata = await _confirm_hours(*inputs)
+    assert bars == [missing, existing]
+    assert metadata["volume_mismatches"] == [existing.ts_event]
+    assert metadata["minute_sha256_by_close_ns"] == {str(at): "b" * 64}
+    assert (tmp_path / ("b" * 64 + ".tbhist")).read_bytes() == b"minute"
+    assert (tmp_path / ("a" * 64 + ".isshist")).read_bytes() == b"hourly"
+    client.history.assert_awaited_once()
+    assert client.history.await_args.args[2:] == (broker.start, broker.end - timedelta(hours=1))
+    evidence.replay.return_value = [bar(minute, at, 10)]
+    with pytest.raises(ValueError, match="OHLCV"):
+        await _confirm_hours(*inputs)

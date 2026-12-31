@@ -41,8 +41,10 @@ from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
+from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import Quantity
 from nautilus_trader.model import TraderId
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
@@ -133,6 +135,56 @@ def _load(start=START, precision=2, multiplier="1", volume=30):
         start=start,
         end=start + HOUR,
     )
+
+
+def test_confirm_sparse_minutes_requires_exact_independent_evidence() -> None:
+    """
+    Retain the latest receipt and reject partial, stale or misaligned evidence.
+    """
+    (hour,) = _load().replay()
+    kind = BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL")
+    cutoff = hour.ts_init + 100
+    step = 60 * 10**9
+
+    first = Bar(
+        kind,
+        hour.open,
+        hour.high,
+        hour.open,
+        hour.high,
+        Quantity.from_int(10),
+        hour.ts_event - 59 * step,
+        cutoff,
+    )
+
+    last = Bar(
+        kind,
+        hour.high,
+        hour.high,
+        hour.low,
+        hour.close,
+        Quantity.from_int(20),
+        hour.ts_event,
+        hour.ts_event,
+    )
+
+    confirmed = MAPPING.confirm_from_minutes(hour, [first, last], as_of_ns=cutoff)
+    assert confirmed.ts_init == cutoff
+    assert confirmed.ts_event == hour.ts_event
+    assert confirmed.volume == hour.volume
+    assert hour.ts_init < cutoff
+    with pytest.raises(ValueError, match="cutoff"):
+        MAPPING.confirm_from_minutes(hour, [first, last], as_of_ns=cutoff - 1)
+
+    for invalid, reason in [
+        ([], "minute evidence"),
+        ([first], "OHLCV"),
+        ([last, first], "minute order"),
+        ([first, first, last], "minute order"),
+        ([hour], "interval"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            MAPPING.confirm_from_minutes(hour, invalid, as_of_ns=cutoff)
 
 
 def test_compare_native_iss_candles_by_exchange_close() -> None:

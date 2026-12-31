@@ -361,6 +361,9 @@ class RussianBarMapping:
         size_precision: int,
         volume_multiplier: str,
     ) -> RussianBarMapping: ...
+    def confirm_from_minutes(
+        self, reference: model.Bar, minutes: typing.Sequence[model.Bar], *, as_of_ns: int
+    ) -> model.Bar: ...
     def compare_bars(
         self,
         reference: typing.Sequence[model.Bar],

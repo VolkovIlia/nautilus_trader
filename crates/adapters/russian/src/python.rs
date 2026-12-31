@@ -225,6 +225,21 @@ impl PyRussianBarMapping {
         Ok(Self { inner })
     }
 
+    /// Verify a 2 to 240 minute reference bar against independent minute OHLCV in the same units.
+    /// The returned bar carries the latest receipt across both sources.
+    #[pyo3(signature=(reference,minutes,*,as_of_ns))]
+    fn confirm_from_minutes(
+        &self,
+        py: Python<'_>,
+        reference: Bar,
+        minutes: Vec<Bar>,
+        as_of_ns: u64,
+    ) -> PyResult<Bar> {
+        let mapping = self.inner;
+        py.detach(move || mapping.confirm_from_minutes(reference, &minutes, as_of_ns.into()))
+            .map_err(to_pyvalue_err)
+    }
+
     /// Compare ordered native series by close in `(start_ns, end_ns]` without filling gaps.
     #[pyo3(signature=(reference,candidate,*,start_ns,end_ns,as_of_ns))]
     fn compare_bars(

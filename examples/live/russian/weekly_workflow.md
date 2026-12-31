@@ -42,6 +42,21 @@ python/.venv/bin/python examples/live/russian/weekly_catalog.py \
   --start 2026-12-03T00:00:00+03:00 --end 2026-12-12T00:00:00+03:00
 ```
 
+Add `--confirm-missing-hours` to a sandbox capture to check gaps against
+hourly ISS candles. The client requests exchange minutes from T-Bank for
+each missing hour, with a limit of 1,000 gaps per listing. At least one
+hour must be shared. Sparse minutes can confirm an auction print. Each
+added bar must match the independent hour exactly in open, high, low,
+close and total quantity. Unconfirmed gaps fail the capture. Existing
+broker bars remain unchanged. Review the price and volume differences
+and broker-only timestamps in `confirmation` before using the data.
+Keep the ISS and per-close minute archives listed there alongside the
+original broker archive. Use `--history-cache /path/to/cache` to reuse
+verified native responses on subsequent captures into fresh directories.
+The weekly example models one second of delay for both feeds. For actual
+receipt clocks, call `RussianBarMapping.confirm_from_minutes` on unmodified
+replay data and supply the information cutoff in `as_of_ns`.
+
 The example checks the current UID, lot, tick and currency against the
 retained reference. It assumes these terms held over the requested period.
 Use [dated history](../../../crates/adapters/russian/PARITY.md#historical-candles-and-receipt-times)
