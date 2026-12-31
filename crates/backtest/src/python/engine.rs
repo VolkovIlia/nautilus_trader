@@ -2464,6 +2464,7 @@ mod model_tests {
                     id: "day".into(),
                     at: 6_u64.into(),
                     marks: vec![FuturesClearingMark {
+                        perpetual: None,
                         instrument: future,
                         terms_id: "future".into(),
                         source_sha256: "a".repeat(64),
@@ -4697,6 +4698,7 @@ for chunk, sampled, skip, partial in (
                     id: "day".into(),
                     at: 5_u64.into(),
                     marks: vec![FuturesClearingMark {
+                        perpetual: None,
                         instrument,
                         terms_id: "future".into(),
                         source_sha256: "a".repeat(64),

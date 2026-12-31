@@ -204,7 +204,7 @@ pub fn value_account_with_fx(
     anyhow::ensure!(fx_index.is_empty(), "unused FX mark");
     anyhow::ensure!(!projection.committed_events().iter().any(|(event, _)|
         !match &event.action {
-            FinancialAction::Fill { .. } | FinancialAction::Clearing { .. }
+            FinancialAction::Fill { .. } | FinancialAction::Clearing { .. } | FinancialAction::PerpetualClearing { .. }
                 | FinancialAction::DeferredOptionFill(_) | FinancialAction::PayPremium { .. } => true,
             FinancialAction::ExternalCash { money, .. } =>
                 money.currency == currency && event.available_at <= at && money.amount_nanos != 0,
@@ -539,6 +539,7 @@ mod tests {
                 id: "session".into(),
                 at: 3_u64.into(),
                 marks: vec![FuturesClearingMark {
+                    perpetual: None,
                     instrument,
                     terms_id: "future".into(),
                     source_sha256: "a".repeat(64),

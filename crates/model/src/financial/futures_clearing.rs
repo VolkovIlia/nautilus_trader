@@ -39,6 +39,38 @@ pub struct FuturesClearingMark {
     pub available_at: UnixNanos,
     pub price: Decimal,
     pub formula: VariationFormula,
+    /// Additional evidence for daily MOEX perpetual clearing only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perpetual: Option<PerpetualSettlement>,
+}
+
+/// Final, sourced daily RUB adjustments per native contract, in kopecks.
+/// A positive funding amount debits a long held at this boundary. A positive
+/// dividend credits a long carried from the previous boundary, even if closed.
+/// Supply explicit zeroes for days without payments. The source must cover
+/// contract identity, lot conversion and the applicable rounding convention.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerpetualSettlement {
+    pub instrument: InstrumentId,
+    pub at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub source_sha256: String,
+    pub funding_kopecks: i64,
+    pub dividend_kopecks: i64,
+}
+
+impl PerpetualSettlement {
+    pub(super) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.instrument.venue.as_str() == "MOEX"
+                && !self.available_at.is_zero()
+                && self.available_at <= self.at
+                && valid_digest(&self.source_sha256),
+            "invalid perpetual settlement evidence"
+        );
+        Ok(())
+    }
 }
 
 /// All open futures in the scoped account must be covered at this boundary.
@@ -115,6 +147,7 @@ impl FuturesClearingSchedule {
         );
         sessions.sort_unstable_by_key(|s| s.at);
         let mut ids = HashSet::new();
+        let mut perpetuals = BTreeMap::new();
         let mut prior = None;
 
         for session in &sessions {
@@ -137,6 +170,18 @@ impl FuturesClearingSchedule {
             let mut instruments = HashSet::new();
 
             for mark in &session.marks {
+                if let Some(row) = &mark.perpetual {
+                    row.validate()?;
+                    anyhow::ensure!(
+                        row.at == session.at && row.instrument == mark.instrument,
+                        "perpetual settlement does not match clearing mark"
+                    );
+                }
+                let perpetual = mark.perpetual.is_some();
+                anyhow::ensure!(
+                    *perpetuals.entry(mark.instrument).or_insert(perpetual) == perpetual,
+                    "inconsistent perpetual settlement coverage"
+                );
                 anyhow::ensure!(
                     instruments.insert(mark.instrument)
                         && !mark.terms_id.is_empty()
@@ -291,7 +336,11 @@ impl FuturesClearingSchedule {
                 .committed_events()
                 .iter()
                 .any(|(event, _)| event.effective_at == at
-                    && matches!(&event.action, FinancialAction::Clearing { .. })),
+                    && matches!(
+                        &event.action,
+                        FinancialAction::Clearing { .. }
+                            | FinancialAction::PerpetualClearing { .. }
+                    )),
             "clearing already posted at this timestamp"
         );
 
@@ -318,7 +367,7 @@ impl FuturesClearingSchedule {
         let mut positions: Vec<_> = projection
             .positions()
             .filter(|(_, p)| {
-                !p.quantity().is_zero()
+                (!p.quantity().is_zero() || p.has_pending_carry())
                     && matches!(
                         p.treatment(),
                         PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)
@@ -345,7 +394,9 @@ impl FuturesClearingSchedule {
                 "clearing variation formula differs from retained position"
             );
             let terms = book.resolve(mark.instrument, at, mark.available_at)?;
-            let (_, effects) = position.prepare_clearing(terms.money, at, mark.price)?;
+            let settlement = mark.perpetual.as_ref();
+            let (_, effects) =
+                position.prepare_settlement(terms.money, at, mark.price, settlement)?;
             variation = variation.checked_add(effects.consideration)?;
             sequence = sequence
                 .checked_add(1)
@@ -359,11 +410,20 @@ impl FuturesClearingSchedule {
                 available_at: at,
                 sequence,
                 expected_revision: revision,
-                action: FinancialAction::Clearing {
-                    position_id: id.to_owned(),
-                    instrument: mark.instrument,
-                    terms_id: mark.terms_id.clone(),
-                    price: mark.price,
+                action: if let Some(row) = settlement {
+                    FinancialAction::PerpetualClearing {
+                        position_id: id.to_owned(),
+                        terms_id: mark.terms_id.clone(),
+                        price: mark.price,
+                        settlement: Box::new(row.clone()),
+                    }
+                } else {
+                    FinancialAction::Clearing {
+                        position_id: id.to_owned(),
+                        instrument: mark.instrument,
+                        terms_id: mark.terms_id.clone(),
+                        price: mark.price,
+                    }
                 },
             });
             revision = revision
@@ -504,6 +564,7 @@ mod tests {
             id: format!("session-{at}"),
             at: at.into(),
             marks: vec![FuturesClearingMark {
+                perpetual: None,
                 instrument,
                 terms_id: "future".into(),
                 source_sha256: "a".repeat(64),
@@ -512,6 +573,140 @@ mod tests {
                 formula: VariationFormula::PriceDifferenceCurrentPointValue,
             }],
         }
+    }
+
+    fn daily(
+        instrument: InstrumentId,
+        at: u64,
+        funding: i64,
+        dividend: i64,
+    ) -> FuturesClearingSession {
+        let mut day = session(instrument, at, 100);
+        day.marks[0].perpetual = Some(PerpetualSettlement {
+            instrument,
+            at: at.into(),
+            available_at: at.into(),
+            source_sha256: "c".repeat(64),
+            funding_kopecks: funding,
+            dividend_kopecks: dividend,
+        });
+        day
+    }
+
+    #[rstest::rstest]
+    fn perpetual_dividend_survives_close_and_restore_without_reposting() {
+        let (scope, instrument, book) = fixture();
+        let currency = money(0).currency;
+        let sessions = vec![
+            daily(instrument, 3, 150, 500),
+            daily(instrument, 5, -200, 320),
+            daily(instrument, 7, 100, 400),
+        ];
+        let build = |days| FuturesClearingSchedule::new(scope.clone(), currency, days).unwrap();
+        let mut schedule = build(sessions.clone());
+        let mut projection =
+            FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(1000)])
+                .unwrap();
+        projection
+            .apply(&book, fill(&scope, instrument, 1, 2, "long", 2, 100))
+            .unwrap();
+        let first = schedule
+            .advance(&mut projection, &book, 3_u64.into())
+            .unwrap();
+        assert_eq!(first.variation, money(-3));
+        projection
+            .apply(&book, fill(&scope, instrument, 3, 4, "long", -2, 100))
+            .unwrap();
+        projection
+            .apply(&book, fill(&scope, instrument, 4, 4, "short", -1, 100))
+            .unwrap();
+        let archive = crate::financial::capture_financial_archive(&projection, &book).unwrap();
+        let (mut restored, terms) = crate::financial::restore_financial_archive(
+            &archive.bytes,
+            &archive.blake3,
+            &scope,
+            CashAuthority::Calculated,
+            archive.revision,
+        )
+        .unwrap();
+        let checkpoint = schedule
+            .checkpoint(&projection, &book, 4_u64.into())
+            .unwrap();
+        let mut recovery = build(sessions.clone());
+        recovery
+            .restore_checkpoint(&checkpoint, &restored, &terms, 4_u64.into())
+            .unwrap();
+        let mut changed = sessions;
+        changed[1].marks[0]
+            .perpetual
+            .as_mut()
+            .unwrap()
+            .dividend_kopecks += 1;
+        assert!(
+            build(changed)
+                .restore_checkpoint(&checkpoint, &restored, &terms, 4_u64.into())
+                .is_err()
+        );
+        let expected = schedule
+            .advance(&mut projection, &book, 5_u64.into())
+            .unwrap();
+        let second = recovery
+            .advance(&mut restored, &terms, 5_u64.into())
+            .unwrap();
+        assert_eq!(second, expected);
+        assert_eq!(second.variation.amount_nanos, 4_400_000_000);
+        assert_eq!(
+            restored.position("long").unwrap().realized(currency),
+            3_400_000_000
+        );
+        assert_eq!(
+            restored.position("short").unwrap().realized(currency),
+            -2_000_000_000
+        );
+        assert!(
+            recovery
+                .advance(&mut restored, &terms, 5_u64.into())
+                .is_err()
+        );
+        let third = recovery
+            .advance(&mut restored, &terms, 7_u64.into())
+            .unwrap();
+        assert_eq!(third.receipts.len(), 1);
+        assert_eq!(third.variation, money(-3));
+        assert_eq!(third.cash_after.amount_nanos, 998_400_000_000);
+        assert_eq!(
+            restored
+                .posted_variation_margin(currency, 7_u64.into())
+                .unwrap()
+                .amount_nanos(Some(instrument)),
+            Some(-1_600_000_000)
+        );
+    }
+
+    #[rstest::rstest]
+    fn perpetual_marks_require_consistent_evidence_and_full_coverage() {
+        let (scope, instrument, _) = fixture();
+        let build = |days| FuturesClearingSchedule::new(scope.clone(), money(0).currency, days);
+        let day = daily(instrument, 3, 0, 0);
+        assert!(build(vec![day.clone(), session(instrument, 4, 100)]).is_err());
+        let mut invalid = day.clone();
+        invalid.marks[0].perpetual.as_mut().unwrap().available_at = 4_u64.into();
+        assert!(build(vec![invalid]).is_err());
+        let mut invalid = day.clone();
+        invalid.marks[0]
+            .perpetual
+            .as_mut()
+            .unwrap()
+            .source_sha256
+            .clear();
+        assert!(build(vec![invalid]).is_err());
+        let mut invalid = day.clone();
+        invalid.marks[0].perpetual.as_mut().unwrap().instrument = "OTHER.MOEX".parse().unwrap();
+        assert!(build(vec![invalid]).is_err());
+        let mut invalid = day;
+        invalid.marks[0].perpetual.as_mut().unwrap().at = 4_u64.into();
+        assert!(build(vec![invalid]).is_err());
+        assert!(build(vec![daily("FUT.OTHER".parse().unwrap(), 3, 0, 0)]).is_err());
     }
 
     #[rstest::rstest]

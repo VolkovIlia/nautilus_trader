@@ -55,6 +55,8 @@ pub struct FinancialPosition {
     clean_basis: i128,
     accrued_basis: i128,
     clearing_basis: i128,
+    // Eligibility survives a close or a flip until the following daily clearing.
+    perpetual_snapshot: Option<(UnixNanos, Decimal)>,
     clearing_tick: Option<(Decimal, Decimal)>,
     realized: HashMap<Currency, i128>,
     opening_trade: String,
@@ -149,6 +151,7 @@ impl FinancialPosition {
             clean_basis: 0,
             accrued_basis: 0,
             clearing_basis: 0,
+            perpetual_snapshot: None,
             clearing_tick: None,
             realized: HashMap::new(),
             opening_trade: String::new(),
@@ -506,6 +509,72 @@ impl FinancialPosition {
     /// Returns an error if it encounters flat/non-futures positions, incompatible terms and
     /// inexact arithmetic.
     pub fn prepare_clearing(
+        &self,
+        terms: MoneyTerms,
+        at: UnixNanos,
+        price: Decimal,
+    ) -> anyhow::Result<(Self, PositionEffects)> {
+        self.prepare_settlement(terms, at, price, None)
+    }
+
+    pub(super) fn has_pending_carry(&self) -> bool {
+        self.perpetual_snapshot
+            .is_some_and(|(_, qty)| !qty.is_zero())
+    }
+
+    pub(super) fn prepare_settlement(
+        &self,
+        terms: MoneyTerms,
+        at: UnixNanos,
+        price: Decimal,
+        settlement: Option<&super::PerpetualSettlement>,
+    ) -> anyhow::Result<(Self, PositionEffects)> {
+        let Some(row) = settlement else {
+            anyhow::ensure!(
+                self.perpetual_snapshot.is_none(),
+                "missing perpetual settlement"
+            );
+            return self.prepare_revaluation(terms, at, price);
+        };
+        row.validate()?;
+        anyhow::ensure!(
+            row.instrument == self.instrument
+                && row.at == at
+                && self.last_at <= at
+                && self.currency.code.as_str() == "RUB"
+                && terms.currency == self.currency
+                && matches!(self.treatment, PositionTreatment::Futures(_))
+                && self.quantity.fract().is_zero()
+                && self.perpetual_snapshot.is_none_or(|(prior, _)| prior < at),
+            "invalid perpetual position or settlement clock"
+        );
+        let previous = self
+            .perpetual_snapshot
+            .map_or(Decimal::ZERO, |(_, qty)| qty);
+        let (mut next, mut effects) = if self.quantity.is_zero() {
+            anyhow::ensure!(!previous.is_zero(), "no remaining perpetual entitlement");
+            terms.consideration(price, Decimal::ONE, QuantityUnit::Native)?;
+            (
+                self.clone(),
+                PositionEffects {
+                    consideration: self.money(0),
+                    commission: None,
+                },
+            )
+        } else {
+            self.prepare_revaluation(terms, at, price)?
+        };
+        let funding = scaled(&[self.quantity, Decimal::from(row.funding_kopecks)], &[], 7)?;
+        let dividend = scaled(&[previous, Decimal::from(row.dividend_kopecks)], &[], 7)?;
+        let adjustment = self.money(sub(dividend, funding)?);
+        next.add_realized(adjustment)?;
+        next.perpetual_snapshot = Some((at, self.quantity));
+        next.last_at = at;
+        effects.consideration = effects.consideration.checked_add(adjustment)?;
+        Ok((next, effects))
+    }
+
+    fn prepare_revaluation(
         &self,
         terms: MoneyTerms,
         at: UnixNanos,

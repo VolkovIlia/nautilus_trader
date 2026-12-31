@@ -1605,6 +1605,7 @@ impl FuturesOrderReservations {
             }
             FinancialAction::FlipFill { .. }
             | FinancialAction::Clearing { .. }
+            | FinancialAction::PerpetualClearing { .. }
             | FinancialAction::SettleDerivative(_) => {
                 anyhow::bail!("mixed event requires dedicated derivative transition")
             }

@@ -360,3 +360,130 @@ def test_posted_variation_margin_excludes_closing_fill_and_commissions(direction
         assert wallet.total == Money(1_000 + 200 * direction - 4, Currency.from_str("RUB"))
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_perpetual_daily_clearing_reconciles_engine_and_node(direction: int) -> None:
+    """
+    Replay the MOEX IMOEXF example and its opposite side on a compressed clock.
+    """
+    instrument = "IMOEXF-SPBFUT.MOEX"
+
+    terms = {
+        "id": "index",
+        "instrument": instrument,
+        "effective_from": 1,
+        "available_at": 1,
+        "source_sha256": "a" * 64,
+        "money": {
+            "currency": "RUB",
+            "lot_size": "1",
+            "quantity_increment": "1",
+            "price_increment": "0.5",
+            "quotation": {"Points": {"tick_value": "5"}},
+            "margin": {
+                "initial_buy": "150",
+                "initial_sell": "180",
+                "maintenance_buy": "100",
+                "maintenance_sell": "120",
+            },
+        },
+    }
+
+    contract = {
+        "instrument": instrument,
+        "terms_id": "index",
+        "formula": "PriceDifferenceCurrentPointValue",
+    }
+
+    fills = [
+        {
+            **contract,
+            "source_sha256": "b" * 64,
+            "id": name,
+            "at": at,
+            "available_at": at,
+            "position_id": "index-cycle",
+            "delta": str(direction * delta),
+            "price": str(price),
+            "commission": {"currency": "RUB", "amount_nanos": 0},
+        }
+        for name, at, delta, price in [
+            ("open", 2, 1, 2802),
+            ("add", 4, 1, 2797),
+            ("close", 6, -2, 2861),
+        ]
+    ]
+    # MOEX perpetual futures guide, December 2026, pp. 13-14. Final RUB
+    # payments per contract after lot conversion and rounding to kopecks.
+    sessions = []
+
+    for at, price, funding, dividend in [
+        (3, "2773", 3027, 0),
+        (5, "2824.5", 3005, 7860),
+        (7, "2866", 2962, 0),
+    ]:
+        mark = {
+            **contract,
+            "price": price,
+            "source_sha256": "a" * 64,
+            "available_at": at,
+            "perpetual": {
+                "instrument": instrument,
+                "at": at,
+                "available_at": at,
+                "source_sha256": "c" * 64,
+                "funding_kopecks": funding,
+                "dividend_kopecks": dividend,
+            },
+        }
+
+        sessions.append({"id": str(at), "at": at, "marks": [mark]})
+    config = json.dumps(
+        {
+            "schema": "nautilus-historical-futures-replay/v1",
+            "venue": "MOEX",
+            "dataset": "index-perpetual",
+            "opening_cash_nanos": "10000000000000",
+            "terms": [terms],
+            "fills": fills,
+            "sessions": sessions,
+            "equity_sampling": {"marks": [], "max_age_ns": 0},
+        },
+    )
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_historical_futures_replay_json(config)
+        engine.run(start=1, end=8)
+        report = json.loads(engine.futures_run_reports_json())["accounts"][0]
+        equity = 10_000_000_000_000 + direction * 1_218_230_000_000
+        assert report["valuation"]["equity_nanos"] == str(equity)
+        account = AccountId("MOEX-001")
+        # Closing fills realize the final 730 RUB separately from clearing receipts.
+        assert engine.portfolio.posted_variation_margin(
+            account,
+            InstrumentId.from_str(instrument),
+        ) == (
+            Currency.from_str("RUB"),
+            direction * 488_230_000_000,
+        )
+        wallet = engine.portfolio.account(account_id=account).last_event.balances[0]
+        assert wallet.total == Money.from_str(f"{Decimal(equity).scaleb(-9):.2f} RUB")
+    finally:
+        engine.dispose()
+
+    run = BacktestRunConfig(
+        venues=[],
+        data=[],
+        start=1,
+        end=8,
+        raise_exception=True,
+        historical_futures=config,
+    )
+
+    node = BacktestNode([run])
+    try:
+        (result,) = node.run()
+        assert json.loads(result.summary["futures_run_reports_json"])["accounts"][0] == report
+    finally:
+        node.dispose()

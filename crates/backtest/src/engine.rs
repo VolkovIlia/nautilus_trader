@@ -10173,6 +10173,7 @@ mod tests {
             id: "day".into(),
             at: clearing,
             marks: vec![FuturesClearingMark {
+                perpetual: None,
                 instrument,
                 terms_id: "future".into(),
                 source_sha256: "a".repeat(64),
@@ -10447,6 +10448,7 @@ mod tests {
             id: "stress".into(),
             at: 4_u64.into(),
             marks: vec![FuturesClearingMark {
+                perpetual: None,
                 instrument,
                 terms_id: "future".into(),
                 source_sha256: "a".repeat(64),
@@ -10769,6 +10771,7 @@ mod tests {
                 id: "day".into(),
                 at: 3_u64.into(),
                 marks: vec![FuturesClearingMark {
+                    perpetual: None,
                     instrument,
                     terms_id: "future".into(),
                     source_sha256: "a".repeat(64),
@@ -11082,6 +11085,7 @@ mod tests {
                     id: "day".into(),
                     at: 3_u64.into(),
                     marks: vec![FuturesClearingMark {
+                        perpetual: None,
                         instrument,
                         terms_id: "option".into(),
                         source_sha256: "a".repeat(64),
@@ -11393,6 +11397,7 @@ mod tests {
                 id: "option-day".into(),
                 at: 3_u64.into(),
                 marks: vec![FuturesClearingMark {
+                    perpetual: None,
                     instrument,
                     terms_id: "option".into(),
                     source_sha256: "a".repeat(64),
@@ -11408,6 +11413,7 @@ mod tests {
                 id: "future-day".into(),
                 at: 6_u64.into(),
                 marks: vec![FuturesClearingMark {
+                    perpetual: None,
                     instrument: underlying,
                     terms_id: "underlying".into(),
                     source_sha256: "a".repeat(64),
@@ -11659,6 +11665,7 @@ mod tests {
             id: "day".into(),
             at: 3_u64.into(),
             marks: vec![FuturesClearingMark {
+                perpetual: None,
                 instrument,
                 terms_id: "future".into(),
                 source_sha256: "a".repeat(64),
@@ -11862,6 +11869,7 @@ mod tests {
             id: "day".into(),
             at: 5_u64.into(),
             marks: vec![FuturesClearingMark {
+                perpetual: None,
                 instrument,
                 terms_id: "future".into(),
                 source_sha256: "a".repeat(64),
@@ -12161,6 +12169,7 @@ mod tests {
             id: "day".into(),
             at: 5_u64.into(),
             marks: vec![FuturesClearingMark {
+                perpetual: None,
                 instrument,
                 terms_id: "future".into(),
                 source_sha256: "a".repeat(64),
@@ -12604,6 +12613,7 @@ mod tests {
             id: "day".into(),
             at: 5_u64.into(),
             marks: vec![FuturesClearingMark {
+                perpetual: None,
                 instrument,
                 terms_id: "future".into(),
                 source_sha256: "a".repeat(64),

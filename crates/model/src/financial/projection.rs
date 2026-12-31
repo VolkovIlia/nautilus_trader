@@ -78,6 +78,13 @@ pub enum FinancialAction {
         terms_id: String,
         price: Decimal,
     },
+    /// Rebase and settle the current funding and prior dividend entitlement atomically.
+    PerpetualClearing {
+        position_id: String,
+        terms_id: String,
+        price: Decimal,
+        settlement: Box<super::PerpetualSettlement>,
+    },
     Principal {
         position_id: String,
         instrument: InstrumentId,
@@ -2038,10 +2045,28 @@ impl FinancialProjection {
             }
             FinancialAction::Clearing {
                 position_id,
-                instrument,
                 terms_id,
                 price,
+                ..
+            }
+            | FinancialAction::PerpetualClearing {
+                position_id,
+                terms_id,
+                price,
+                ..
             } => {
+                let (instrument, settlement) = match &event.action {
+                    FinancialAction::Clearing { instrument, .. } => (instrument, None),
+                    FinancialAction::PerpetualClearing { settlement, .. } => {
+                        anyhow::ensure!(
+                            self.scope.environment == "backtest"
+                                && self.authority == CashAuthority::Calculated,
+                            "perpetual adjustments require calculated backtest cash"
+                        );
+                        (&settlement.instrument, Some(settlement.as_ref()))
+                    }
+                    _ => anyhow::bail!("unexpected clearing action"),
+                };
                 let prior = self
                     .positions
                     .get(position_id)
@@ -2055,10 +2080,12 @@ impl FinancialProjection {
                     &terms.id == terms_id && terms.source_sha256 == event.source_sha256,
                     "clearing terms/source mismatch"
                 );
-                let (state, effect) =
-                    prior
-                        .state
-                        .prepare_clearing(terms.money, event.effective_at, *price)?;
+                let (state, effect) = prior.state.prepare_settlement(
+                    terms.money,
+                    event.effective_at,
+                    *price,
+                    settlement,
+                )?;
                 replacements.push((
                     position_id.clone(),
                     PositionRecord {
@@ -3213,6 +3240,7 @@ impl FinancialProjection {
         // None of these exceptions authorizes a new exposure or a withdrawal.
         let mandatory_or_recovery = match &event.action {
             FinancialAction::Clearing { .. }
+            | FinancialAction::PerpetualClearing { .. }
             | FinancialAction::PayPremium { .. }
             | FinancialAction::StockSplit { .. }
             | FinancialAction::BondIndexation { .. }
@@ -3302,8 +3330,14 @@ impl FinancialProjection {
 
         let mut clearing = None;
 
+        let cleared = match &event.action {
+            FinancialAction::Clearing { instrument, .. } => Some(instrument),
+            FinancialAction::PerpetualClearing { settlement, .. } => Some(&settlement.instrument),
+            _ => None,
+        };
+
         if self.authority == CashAuthority::Calculated
-            && let FinancialAction::Clearing { instrument, .. } = &event.action
+            && let Some(instrument) = cleared
         {
             let [payment] = changes.as_slice() else {
                 anyhow::bail!("invalid clearing effects");

@@ -1164,6 +1164,7 @@ mod tests {
                 id: "session".into(),
                 at: 3_u64.into(),
                 marks: vec![FuturesClearingMark {
+                    perpetual: None,
                     instrument: future,
                     terms_id: "future".into(),
                     source_sha256: "a".repeat(64),

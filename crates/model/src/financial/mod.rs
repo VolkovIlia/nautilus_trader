@@ -42,7 +42,7 @@ pub use claims::{
 };
 pub use futures_clearing::{
     ClearingCheckpoint, FuturesClearingMark, FuturesClearingResult, FuturesClearingSchedule,
-    FuturesClearingSession,
+    FuturesClearingSession, PerpetualSettlement,
 };
 pub use futures_risk::{
     CashOrderIntent, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent,

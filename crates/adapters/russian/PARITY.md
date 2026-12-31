@@ -2251,6 +2251,50 @@ unrealized PnL include detached coupons attributed to their original
 issue. A price override cannot replace settlement evidence. Between
 samples the portfolio withholds the current valuation.
 
+### Daily perpetual futures clearing
+
+Supply daily `FuturesClearingMark.perpetual` evidence for a MOEX perpetual
+in a calculated RUB backtest. The same mark works in the native futures and
+mixed schedules. Existing JSON without this field keeps ordinary clearing
+and the original schedule digest. For Rust struct literals use
+`perpetual: None` for standard futures and margined options.
+
+Each daily settlement must identify its instrument and session timestamp.
+Include the original publication clock and a separate source digest covering
+the contract specification and final payments. The parent mark continues
+to identify the dated monetary terms. Provide both signed amounts in
+**kopecks per contract** after applying the lot and exchange rounding.
+Check the historical specification and dividend eligibility. A missing
+observation cannot establish a zero payment. Treat an archive downloaded
+after a clearing as retrospective evidence only.
+
+```python
+mark["perpetual"] = {
+    "instrument": mark["instrument"],
+    "at": session["at"],
+    "available_at": publication_ns,
+    "source_sha256": settlement_digest,
+    "funding_kopecks": 3005,
+    "dividend_kopecks": 7860,
+}
+```
+
+Include the field consistently for every daily mark of that instrument.
+Use one boundary per clearing day. Start with a flat book and include the
+next daily publication after closing a carried position. The journal
+subtracts funding on the current signed quantity and adds the dividend
+adjustment on the previous clearing quantity. This pays an eligible closed
+cycle once. Same-day additions earn no prior dividend. A reversal starts a
+new cycle with its own funding exposure.
+
+The [MOEX perpetual futures guide](https://www.moex.com/media/files/rynki/4643-gid-vechnye-fyuchersy-dekabr-2026.pdf#page=13)
+gives an IMOEXF example with a three-day gain of RUB 1,218.23. The native
+wallet realizes RUB 730 on the closing fills and RUB 488.23 through
+clearing. `Portfolio.posted_variation_margin` reports the latter amount.
+Adding the closing gain again to wallet equity would double count it.
+The Python engine and node test covers both sides of this example in
+`python/tests/unit/backtest/test_backtest_engine_statistics.py`.
+
 ### Futures wallet transfers
 
 For an isolated derivatives account use
