@@ -2783,6 +2783,29 @@ the conversion rounds RUB per point to five decimal places before
 multiplying by the price and rounding to kopecks. The result estimates
 one contract and leaves broker margin, balances and order checks unchanged.
 
+For the [opening position component](https://fs.moex.com/f/23732/algoritm-rascheta-indikativnoy-varmarzhi.pdf#page=6)
+use `indicative_position_kopecks` on either observation type in Rust or Python.
+
+```python
+opening_vm = current.indicative_position_kopecks(
+    previous,
+    terms_json,
+    signed_contracts,
+    (previous_effective_ns, current_effective_ns),
+    self.clock.timestamp_ns(),
+    fixing,
+)
+```
+
+Supply consecutive settlements for the same issue of a future or margined
+option. The caller verifies the session sequence and contract type. The
+calculation requires dated terms at both instants in the same currency.
+It converts both prices with the current point value and current fixing,
+rounds each to kopecks, then multiplies the difference by the signed
+opening position. An unchanged price in points yields zero even when
+the exchange rate changes. This historical estimate excludes intraday
+trades, funding and fees and makes no ledger postings.
+
 ### Price variation between published settlements
 
 For a constant signed number of native contracts, use

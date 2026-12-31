@@ -380,6 +380,15 @@ class MoexFuturesSettlement:
         as_of_ns: int,
         fixing: MoexIndicativeRate | None = None,
     ) -> int: ...
+    def indicative_position_kopecks(
+        self,
+        previous: MoexFuturesSettlement,
+        terms_json: str,
+        contracts: int,
+        effective_ns: tuple[int, int],
+        as_of_ns: int,
+        fixing: MoexIndicativeRate | None = None,
+    ) -> int: ...
     def variation_margin_nanos(
         self,
         previous: MoexFuturesSettlement,
@@ -617,6 +626,15 @@ class MoexOptionSettlement:
         self,
         terms_json: str,
         effective_ns: int,
+        as_of_ns: int,
+        fixing: MoexIndicativeRate | None = None,
+    ) -> int: ...
+    def indicative_position_kopecks(
+        self,
+        previous: MoexOptionSettlement,
+        terms_json: str,
+        contracts: int,
+        effective_ns: tuple[int, int],
         as_of_ns: int,
         fixing: MoexIndicativeRate | None = None,
     ) -> int: ...

@@ -246,6 +246,7 @@ def test_daily_settlements_reach_strategy(
     funding = []
     observed = []
     variation = []
+    indicative = []
     book = _variation_terms(identifier, received)
     treatment = "Futures" if board == "RFUD" else "MarginedOption"
     difference = json.dumps({treatment: "DifferenceOfMonetaryValues"})
@@ -259,6 +260,15 @@ def test_daily_settlements_reach_strategy(
             row = data.data
 
             if observed:
+                indicative.append(
+                    row.indicative_position_kopecks(
+                        observed[0].data,
+                        book,
+                        -2,
+                        EFFECTIVE,
+                        self.clock.timestamp_ns(),
+                    ),
+                )
                 variation.extend(
                     row.variation_margin_nanos(
                         observed[0].data,
@@ -331,6 +341,7 @@ def test_daily_settlements_reach_strategy(
     assert str(first.instrument_id) == identifier
     assert first.source_sha256 == history.source_sha256
 
+    assert indicative == ([-2400] if board == "RFUD" else [0])
     expected = [344, -344, 24, -24] if board == "RFUD" else [12, -12, 0, 0]
     assert [(str(currency), amount) for currency, amount in variation] == [
         ("RUB", value * 1_000_000_000) for value in expected
@@ -1099,7 +1110,9 @@ def test_indicative_price_requires_visible_matching_fixing(
     Convert synthetic point terms at the exact clearing instant.
     """
     received = 1_800_000_000_000_000_001
-    price = _history(board, received).observations()[-1].indicative_price_kopecks
+    previous, current = _history(board, received).observations()
+    price = current.indicative_price_kopecks
+    position = current.indicative_position_kopecks
     terms = _variation_terms(identifier, received)
     foreign = terms.replace('"RUB"', '"USD"')
     day = "2026-12-29"
@@ -1123,6 +1136,13 @@ def test_indicative_price_requires_visible_matching_fixing(
     assert price(terms, at, received) == points * 1200
     assert price(foreign, at, received + 1, fixing) == points * 1500
 
+    expected = 1500 if board == "RFUD" else 0
+
+    for contracts in (0, 5, -5):
+        assert position(previous, foreign, contracts, EFFECTIVE, received + 1, fixing) == (
+            expected * contracts
+        )
+
     for book, clock, rate in [
         (terms, received + 1, fixing),
         (foreign, received, fixing),
@@ -1132,6 +1152,31 @@ def test_indicative_price_requires_visible_matching_fixing(
     ]:
         with pytest.raises(ValueError, match="fixing"):
             price(book, at, clock, rate)
+        with pytest.raises(ValueError, match="fixing"):
+            position(previous, book, 2, EFFECTIVE, clock, rate)
+
+
+def test_indicative_position_rounds_each_price_before_subtraction() -> None:
+    """
+    At 0.0049 RUB/point, 80 and 81 points round to 39 and 40 kopecks.
+    """
+    received = 1_800_000_000_000_000_001
+    previous, current = _history("RFUD", received).observations()
+    position = current.indicative_position_kopecks
+    terms = json.loads(_variation_terms(str(current.instrument_id), received))
+    tick = terms[1]["money"]["quotation"]["Points"]
+    tick["tick_value"] = "0.001225"
+    book = json.dumps(terms)
+    assert position(previous, book, -5, EFFECTIVE, received) == -5
+    with pytest.raises(ValueError, match="ordered settlement"):
+        position(current, book, 2, EFFECTIVE, received)
+    with pytest.raises(ValueError, match="coverage"):
+        position(previous, json.dumps(terms[1:]), 2, EFFECTIVE, received)
+    with pytest.raises(ValueError, match="incompatible indicative"):
+        position(previous, book.replace('"RUB"', '"USD"', 1), 2, EFFECTIVE, received)
+    tick["tick_value"] = "1000000000000000000"
+    with pytest.raises(ValueError, match="position overflow"):
+        position(previous, json.dumps(terms), 2**63 - 1, EFFECTIVE, received)
 
 
 def test_moex_spread_expires_with_option_pair() -> None:

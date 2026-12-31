@@ -200,6 +200,17 @@ macro_rules! daily_variation {
                 fixing: Option<&MoexIndicativeRate>,
             ) -> anyhow::Result<i128> {
                 let points = self.valuation_price(effective, as_of)?;
+                let (step, tick, rate) = self.indicative_factors(book, effective, as_of, fixing)?;
+                indicative_kopecks(points, step, tick, rate)
+            }
+
+            fn indicative_factors(
+                &self,
+                book: &TermsBook,
+                effective: UnixNanos,
+                as_of: UnixNanos,
+                fixing: Option<&MoexIndicativeRate>,
+            ) -> anyhow::Result<(Decimal, Decimal, Decimal)> {
                 let terms = book.resolve(self.instrument_id, effective, as_of)?.money;
                 let QuoteConvention::Points { tick_value } = terms.quotation else {
                     anyhow::bail!("expected derivative point terms");
@@ -230,7 +241,63 @@ macro_rules! daily_variation {
                         row.rate
                     }
                 };
-                indicative_kopecks(points, terms.price_increment, tick_value, rate)
+                Ok((terms.price_increment, tick_value, rate))
+            }
+
+            fn settlement_pair(
+                &self,
+                previous: &Self,
+                effective: (UnixNanos, UnixNanos),
+                as_of: UnixNanos,
+            ) -> anyhow::Result<(Decimal, Decimal)> {
+                anyhow::ensure!(
+                    self.instrument_id == previous.instrument_id
+                        && previous.trade_date < self.trade_date
+                        && effective.0 < effective.1,
+                    "expected ordered settlement dates for one instrument"
+                );
+                let prior = previous.valuation_price(effective.0, as_of)?;
+                let current = self.valuation_price(effective.1, as_of)?;
+                Ok((prior, current))
+            }
+
+            /// Estimate the opening position component of indicative VM in RUB kopecks.
+            ///
+            /// Supply consecutive settlements of one issue and a signed contract count.
+            /// Both prices use the current point value and fixing. Excludes trades,
+            /// funding and fees. For options this applies only to margined contracts.
+            ///
+            /// # Errors
+            /// Returns an error if observations conflict, terms are missing or units are
+            /// incompatible, the fixing is unavailable or arithmetic overflows.
+            pub fn indicative_position_kopecks(
+                &self,
+                previous: &Self,
+                book: &TermsBook,
+                contracts: i64,
+                effective: (UnixNanos, UnixNanos),
+                as_of: UnixNanos,
+                fixing: Option<&MoexIndicativeRate>,
+            ) -> anyhow::Result<i128> {
+                let (prior, current) = self.settlement_pair(previous, effective, as_of)?;
+                let old = book.resolve(self.instrument_id, effective.0, as_of)?.money;
+                let new = book.resolve(self.instrument_id, effective.1, as_of)?.money;
+                anyhow::ensure!(
+                    matches!(old.quotation, QuoteConvention::Points { .. })
+                        && old.currency == new.currency
+                        && old.quantity_increment == Decimal::ONE
+                        && new.quantity_increment == Decimal::ONE
+                        && old.lot_size == new.lot_size,
+                    "incompatible indicative position terms"
+                );
+                let (step, tick, rate) =
+                    self.indicative_factors(book, effective.1, as_of, fixing)?;
+                let opening = indicative_kopecks(prior, step, tick, rate)?;
+                let closing = indicative_kopecks(current, step, tick, rate)?;
+                closing
+                    .checked_sub(opening)
+                    .and_then(|amount| amount.checked_mul(i128::from(contracts)))
+                    .context("indicative position overflow")
             }
 
             /// Revalue a constant signed position between two published settlement prices.
@@ -255,14 +322,7 @@ macro_rules! daily_variation {
                 let PositionTreatment::$treatment(formula) = treatment else {
                     anyhow::bail!("incompatible ISS variation margin treatment");
                 };
-                anyhow::ensure!(
-                    self.instrument_id == previous.instrument_id
-                        && previous.trade_date < self.trade_date
-                        && effective.0 < effective.1,
-                    "expected ordered settlement dates for one instrument"
-                );
-                let prior = previous.valuation_price(effective.0, as_of)?;
-                let current = self.valuation_price(effective.1, as_of)?;
+                let (prior, current) = self.settlement_pair(previous, effective, as_of)?;
                 let old = book.resolve(self.instrument_id, effective.0, as_of)?;
                 let new = book.resolve(self.instrument_id, effective.1, as_of)?;
                 variation_margin(

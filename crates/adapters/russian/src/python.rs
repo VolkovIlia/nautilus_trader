@@ -1261,6 +1261,25 @@ macro_rules! daily_variation_methods {
                     .map_err(to_pyvalue_err)
             }
 
+            /// Estimate opening position VM in RUB kopecks using the current fixing.
+            /// Supply consecutive settlements of one futures or margined option issue.
+            #[pyo3(name = "indicative_position_kopecks", signature = (previous, terms_json, contracts, effective_ns, as_of_ns, fixing=None))]
+            fn py_indicative_position_kopecks(
+                &self,
+                previous: &$row,
+                terms_json: &str,
+                contracts: i64,
+                effective_ns: (u64, u64),
+                as_of_ns: u64,
+                fixing: Option<&MoexIndicativeRate>,
+            ) -> PyResult<i128> {
+                let book = TermsBook::new(parse_terms(terms_json)?).map_err(to_pyvalue_err)?;
+                self.indicative_position_kopecks(
+                    previous, &book, contracts, (effective_ns.0.into(), effective_ns.1.into()),
+                    as_of_ns.into(), fixing,
+                ).map_err(to_pyvalue_err)
+            }
+
             /// Return the currency and exact settlement price variation in nanounits.
             fn variation_margin_nanos(
                 &self,
