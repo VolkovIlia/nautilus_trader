@@ -317,6 +317,15 @@ class MoexFuturesHistory:
     def received_ns(self) -> int: ...
     @property
     def source_sha256(self) -> str: ...
+    def si_expiration_close(
+        self,
+        card: MoexFuturesDescription,
+        contract: model.FuturesContract,
+        usd_rub: str,
+        effective: str,
+        rate_received_ns: int,
+        as_of_ns: int,
+    ) -> model.InstrumentClose: ...
     def observations_for(
         self, card: MoexFuturesDescription, as_of_ns: int
     ) -> list[MoexFuturesSettlement]: ...

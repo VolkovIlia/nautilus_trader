@@ -452,6 +452,36 @@ to the exact close price without simulated slippage. Delivery of the same
 close again produces no additional fill. This models a price settlement.
 Physical delivery and broker cash adjustments require independent evidence.
 
+For quarterly Si contracts following the
+[SiZ6 specification](https://www.moex.com/ru/derivatives/futures-on-currency/siz6),
+use `IssFuturesHistory::si_expiration_close` or its Python equivalent below.
+Check the specification for the particular issuance before selecting this rule.
+Obtain the official RUB per USD rate from the
+[Bank of Russia](https://www.cbr.ru/currency_base/daily/) and retain its
+effective date and actual receipt time. The caller supplies this evidence.
+The method checks the rate against the final RFUD publication and requires a
+1,000 USD lot, a one RUB quotation step and a unit native multiplier. It
+rejects an inconsistent trading window or a different contract issue.
+The rate times 1,000 rounds to the nearest integer with halves rounded up.
+
+```python
+close = history.si_expiration_close(
+    card,
+    future,
+    usd_rub="83.2852",
+    effective="2026-12-18",
+    rate_received_ns=rate_received_ns,
+    as_of_ns=as_of_ns,
+)
+engine.add_data([close])
+```
+
+The example requires the SiZ6 security card and its December 17 history.
+The native contract supplies the precise expiration time. The close is
+available only after the history, contract, card and rate have all arrived.
+Keep their original receipt times for point-in-time research. An archive
+downloaded after expiration cannot establish earlier availability.
+
 Check `BacktestResult.summary` in Rust or Python before comparing runs.
 For each MOEX derivative awaiting expiry settlement, the key
 `settlement.unresolved.<instrument_id>` identifies the missing input, for

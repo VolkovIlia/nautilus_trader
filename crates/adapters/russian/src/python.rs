@@ -37,7 +37,7 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
         TradeId, TraderId, Venue, VenueOrderId,
     },
-    instruments::{Bond, Equity, OptionContract},
+    instruments::{Bond, Equity, FuturesContract, OptionContract},
     python::instruments::instrument_any_to_pyobject,
     reports::{ExecutionFeeCorrectionDraft, ExecutionFillFact, FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
@@ -1338,6 +1338,28 @@ struct PyMoexFuturesHistory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyMoexFuturesHistory {
+    /// Verify the quarterly Si expiry price against the next day's official USD rate.
+    fn si_expiration_close(
+        &self,
+        card: &MoexFuturesDescription,
+        contract: &FuturesContract,
+        usd_rub: &str,
+        effective: &str,
+        rate_received_ns: u64,
+        as_of_ns: u64,
+    ) -> PyResult<InstrumentClose> {
+        self.inner
+            .si_expiration_close(
+                card,
+                contract,
+                Decimal::from_str_exact(usd_rub).map_err(to_pyvalue_err)?,
+                effective.parse().map_err(to_pyvalue_err)?,
+                rate_received_ns.into(),
+                as_of_ns.into(),
+            )
+            .map_err(to_pyvalue_err)
+    }
+
     /// Bind the whole page to one contract at the later of the two receipt clocks.
     fn observations_for(
         &self,

@@ -5,8 +5,12 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     custom_data,
+    data::InstrumentClose,
+    enums::InstrumentCloseType,
     financial::{ExactMoney, PositionTreatment, QuoteConvention, TermsBook, variation_margin},
     identifiers::InstrumentId,
+    instruments::FuturesContract,
+    types::{Currency, Price},
 };
 #[cfg(feature = "arrow")]
 use nautilus_serialization::arrow_custom_data;
@@ -342,6 +346,85 @@ daily_variation!(MoexFuturesSettlement, "-SPBFUT.MOEX", Futures);
 daily_variation!(MoexOptionSettlement, "-SPBOPT.MOEX", MarginedOption);
 
 impl IssFuturesHistory {
+    /// Confirm a quarterly Si close against the caller's official Bank of Russia
+    /// USD rate effective the next calendar day. The contract supplies the exact
+    /// expiry instant. Receipt is the latest of all four inputs.
+    ///
+    /// # Errors
+    /// Returns an error if issue terms, dates, clocks or prices disagree.
+    pub fn si_expiration_close(
+        &self,
+        card: &MoexFuturesDescription,
+        contract: &FuturesContract,
+        usd_rub: Decimal,
+        effective: Date,
+        rate_received: UnixNanos,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<InstrumentClose> {
+        let (first, last) = card.trading_dates(as_of)?;
+        let zone = TimeZone::get("Europe/Moscow")?;
+        let day = |at: UnixNanos| -> anyhow::Result<Date> {
+            Ok(Timestamp::from_nanosecond(i128::from(at.as_u64()))?
+                .to_zoned(zone.clone())
+                .date())
+        };
+        let month = match last.month() {
+            3 => 'H',
+            6 => 'M',
+            9 => 'U',
+            12 => 'Z',
+            _ => anyhow::bail!("expected a quarterly Si expiration"),
+        };
+        let expiry = contract.expiration_ns;
+        anyhow::ensure!(
+            card.asset_code == "Si"
+                && card.face_unit == "RUB"
+                && card.contract_lot == Decimal::from(1000)
+                && card.last_delivery_date == card.last_trade_date
+                && self.secid == format!("Si{month}{}", last.year() % 10)
+                && contract.id == card.instrument_id
+                && contract.currency == Currency::RUB()
+                && contract.multiplier.as_decimal() == Decimal::ONE
+                && contract.lot_size.as_decimal() == Decimal::ONE
+                && contract.price_increment.as_decimal() == Decimal::ONE
+                && contract.activation_ns < expiry
+                && day(contract.activation_ns)? == first
+                && day(expiry)? == last,
+            "inconsistent Si contract terms or trading dates"
+        );
+        anyhow::ensure!(
+            effective == last.tomorrow()?
+                && day(rate_received)? >= last
+                && rate_received <= as_of
+                && contract.ts_event <= contract.ts_init
+                && contract.ts_init <= as_of
+                && self.received_at >= expiry,
+            "unavailable Si close or inconsistent fixing date"
+        );
+        let rows = self.observations_for(card, as_of)?;
+        let row = rows.last().context("missing final Si observation")?;
+        let price = row.valuation_price(expiry, as_of)?;
+        // https://www.moex.com/ru/derivatives/futures-on-currency/siz6
+        let expected = usd_rub
+            .checked_mul(card.contract_lot)
+            .context("Si settlement price overflow")?
+            .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+        anyhow::ensure!(
+            usd_rub > Decimal::ZERO
+                && usd_rub.normalize().scale() <= 4
+                && price > Decimal::ZERO
+                && price == expected,
+            "Si settlement conflicts with the official USD rate"
+        );
+        Ok(InstrumentClose::new(
+            contract.id,
+            Price::from_decimal_dp(price, contract.price_precision)?,
+            InstrumentCloseType::ContractExpired,
+            expiry,
+            row.ts_init.max(rate_received).max(contract.ts_init),
+        ))
+    }
+
     /// Bind an entire page to one visible contract, including archived pages.
     ///
     /// # Errors
@@ -441,6 +524,82 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::down("83.2852", 83285, true)]
+    #[case::tie("83.2855", 83286, true)]
+    #[case::wrong_price("83.2855", 83285, false)]
+    #[case::invalid_scale("83.28501", 83285, false)]
+    #[case::negative("-83.2852", 83285, false)]
+    fn si_close_checks_final_rate_and_receipts(
+        #[case] usd_rub: Decimal,
+        #[case] price: i64,
+        #[case] accepted: bool,
+    ) {
+        use crate::moex::FuturesSettlement;
+
+        let expiry = 1_797_523_200_000_000_000_u64;
+        let archived = expiry + 86_400_000_000_000;
+        let mut contract = nautilus_model::instruments::stubs::futures_contract_es(
+            Some((expiry - 86_400_000_000_000).into()),
+            Some(expiry.into()),
+        );
+        contract.id = InstrumentId::from("SiZ6-SPBFUT.MOEX");
+        contract.currency = Currency::RUB();
+        contract.price_precision = 0;
+        contract.price_increment = Price::from("1");
+        let card = MoexFuturesDescription {
+            instrument_id: contract.id,
+            asset_code: "Si".into(),
+            face_unit: "RUB".into(),
+            quotation: "RUB".into(),
+            contract_lot: Decimal::from(1000),
+            listed_from: "2026-12-16".into(),
+            first_trade_date: "2026-12-16".into(),
+            last_trade_date: "2026-12-17".into(),
+            last_delivery_date: "2026-12-17".into(),
+            source_sha256: "a".repeat(64),
+            ts_event: (archived + 2).into(),
+            ts_init: (archived + 2).into(),
+        };
+        let history = IssFuturesHistory {
+            secid: "SiZ6".into(),
+            received_at: (archived + 1).into(),
+            source_sha256: "b".repeat(64),
+            rows: vec![FuturesSettlement {
+                trade_date: "2026-12-17".parse().unwrap(),
+                settle_price: Some(Decimal::from(price)),
+                swap_rate_rub: None,
+                swap_rate_curr: None,
+                open_position: Some(0),
+            }],
+        };
+        let effective = "2026-12-18".parse().unwrap();
+        let receipt = (archived + 3).into();
+        let result =
+            history.si_expiration_close(&card, &contract, usd_rub, effective, receipt, receipt);
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+
+        if accepted {
+            let close = result.unwrap();
+            assert_eq!(close.close_price.as_decimal(), Decimal::from(price));
+            assert_eq!(close.ts_event, contract.expiration_ns);
+            assert_eq!(close.ts_init, receipt);
+            assert_eq!(close.close_type, InstrumentCloseType::ContractExpired);
+            assert!(
+                history
+                    .si_expiration_close(
+                        &card,
+                        &contract,
+                        usd_rub,
+                        effective,
+                        receipt,
+                        card.ts_init
+                    )
+                    .is_err()
+            );
+        }
+    }
 
     #[rstest]
     #[case("48895", "1", "0.001", "82.081", 401_330)]

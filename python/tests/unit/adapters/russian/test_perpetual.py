@@ -1642,3 +1642,84 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
     if settled:
         expected.append((510, final_price, fee))
     assert fills == expected
+
+
+def test_si_expiry_reconciles_final_price_and_four_receipts() -> None:
+    """
+    Reject invalid Si prices before emitting a native close.
+    """
+    expiry = 1_797_523_200_000_000_000
+    day = 86_400_000_000_000
+    archived = expiry + day
+    identifier = InstrumentId.from_str("SiZ6-SPBFUT.MOEX")
+
+    card = MoexFuturesDescription(
+        identifier,
+        "Si",
+        "RUB",
+        "RUB",
+        "1000",
+        "2026-12-15",
+        "2026-12-16",
+        "2026-12-17",
+        "2026-12-17",
+        "a" * 64,
+        archived + 2,
+        archived + 2,
+    )
+
+    def contract(start: int, step: str = "1") -> FuturesContract:
+        return FuturesContract(
+            identifier,
+            Symbol("SiZ6"),
+            AssetClass.FX,
+            "USD/RUB",
+            start,
+            expiry,
+            Currency.from_str("RUB"),
+            0,
+            Price.from_str(step),
+            Quantity.from_int(1),
+            Quantity.from_int(1),
+            start,
+            archived + 3,
+        )
+
+    columns = "BOARDID SECID TRADEDATE SETTLEPRICE SWAPRATE SWAPRATE_CURR OPENPOSITION"
+    last = "2026-12-17"
+
+    page = {
+        "history": {
+            "columns": columns.split(),
+            "data": [["RFUD", "SiZ6", last, 83285, 0, None, 0]],
+        },
+        "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 1, 100]]},
+    }
+
+    body = json.dumps(page).encode()
+    with pytest.raises(ValueError, match="past Moscow dates"):
+        MoexFuturesHistory.from_response(body, expiry, "SiZ6", last, last)
+    history = MoexFuturesHistory.from_response(body, archived + 1, "SiZ6", last, last)
+    confirm = history.si_expiration_close
+    future = contract(expiry - day)
+    effective = "2026-12-18"
+    rate = "83.2852"
+    now = archived + 4
+    close = confirm(card, future, rate, effective, expiry, now)
+    assert close.instrument_id == identifier
+    assert close.close_type == InstrumentCloseType.CONTRACT_EXPIRED
+    assert close.close_price == Price.from_str("83285")
+    assert close.ts_event == expiry
+    assert close.ts_init == archived + 3
+    assert confirm(card, future, rate, effective, now, now).ts_init == now
+
+    for instrument, value, date, receipt, cutoff in [
+        (future, "83.2855", effective, now, now),
+        (future, rate, last, now, now),
+        (future, rate, effective, now + 1, now),
+        (future, rate, effective, expiry, archived + 2),
+        (contract(expiry - 2 * day), rate, effective, now, now),
+        (contract(expiry - day, "5"), rate, effective, now, now),
+    ]:
+        with pytest.raises(ValueError, match="Si"):
+            confirm(card, instrument, value, date, receipt, cutoff)
