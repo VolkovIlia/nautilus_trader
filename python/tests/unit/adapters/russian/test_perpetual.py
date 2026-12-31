@@ -1206,3 +1206,42 @@ def test_moex_spread_expires_with_option_pair() -> None:
         engine.dispose()
 
     assert seen == [Price.from_str("102"), None]
+
+
+def test_moex_future_greeks_use_strategy_clock_and_quote_receipt() -> None:
+    """
+    Exclude a delayed quote before delivery and stop valuing at expiry.
+    """
+    contract = _reused_contract(InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"), 1, 400)
+    price = Price.from_str("100")
+    size = Quantity.from_int(1)
+    seen = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(contract.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            calculator = GreeksCalculator(self.cache, self.clock)
+            for at in (quote.ts_init - 1, 0, quote.ts_init, contract.expiration_ns):
+                result = calculator.instrument_greeks(contract.id, ts_event=at)
+                seen.append(result.ts_event if result is not None else None)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=contract.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data([QuoteTick(contract.id, price, price, size, size, 100, 200)])
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert seen == [None, 200, 200, None]

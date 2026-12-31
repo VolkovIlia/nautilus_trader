@@ -401,6 +401,15 @@ When valuing a MOEX option at an explicit time, the calculator excludes
 later cached greeks and later direct premium and underlying observations.
 A previously stored result alone does not establish freshness.
 
+For registered MOEX futures, `instrument_greeks` uses the strategy clock
+when you omit `ts_event`. A quote received after the valuation time or
+a contract outside its active lifetime cannot supply a price. The same
+receipt cutoff applies to requested beta and volatility index prices for
+MOEX derivatives. The calculator rejects a position from a different
+issue or one containing fills, adjustments or voids unavailable at that
+time. Replay the position history up to the valuation time to obtain
+the corresponding position.
+
 For a futures spread derived from put-call parity, register both options,
 the reference future and the target future before calling
 `calculator.cache_futures_spread(call_id, put_id, reference_id)`.

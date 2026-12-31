@@ -505,12 +505,25 @@ impl GreeksCalculator {
             return Err(OptionValuationError::UnsupportedSpread(instrument_id).into());
         }
 
+        let cutoff = instrument.moex_derivative_lifetime().map(|_| {
+            if ts_event.is_zero() {
+                self.clock.borrow().timestamp_ns()
+            } else {
+                ts_event
+            }
+        });
+
+        if let (Some(at), Some(pos)) = (cutoff, &position) {
+            check_position_at(&instrument, pos, at)?;
+        }
+
         if instrument.instrument_class() != InstrumentClass::Option {
             return self.calculate_non_option_greeks(
                 &instrument,
                 instrument_id,
                 spot_shock,
                 ts_event,
+                cutoff,
                 position,
                 percent_greeks,
                 index_instrument_id,
@@ -520,17 +533,24 @@ impl GreeksCalculator {
 
         let (valuation_time, expiration) = self.check_option_valuation(
             &instrument,
-            ts_event,
+            cutoff.unwrap_or(ts_event),
             spot_shock,
             vol_shock,
             time_to_expiry_shock,
         )?;
         let currency = option_valuation_currency(&instrument)?;
+        let prices = IndexPrices {
+            index: self.index_at(index_instrument_id, cutoff)?,
+            volatility: self.index_at(vol_index_instrument_id, cutoff)?,
+        };
 
         let has_shocks = spot_shock != 0.0 || vol_shock != 0.0 || time_to_expiry_shock != 0.0;
 
         let source = self.option_chain_trade_sources.get(&instrument_id).copied();
-        let use_cached_greeks = use_cached_greeks && source.is_none();
+        let use_cached_greeks = use_cached_greeks
+            && source.is_none()
+            && prices.index.is_none()
+            && prices.volatility.is_none();
         let update_vol = update_vol && source.is_none();
 
         // Unshocked cached greeks don't use the underlying, so skip resolving it
@@ -569,6 +589,7 @@ impl GreeksCalculator {
             vega_time_weight_base,
             vol_index_instrument_id,
             vol_beta_weights,
+            prices,
         )?;
 
         let shocked_greeks = if has_shocks {
@@ -586,6 +607,7 @@ impl GreeksCalculator {
                 vega_time_weight_base,
                 vol_index_instrument_id,
                 vol_beta_weights,
+                prices,
             )?;
             check_option_greeks_data(&shocked)?;
             Some(shocked)
@@ -798,6 +820,7 @@ impl GreeksCalculator {
         instrument_id: InstrumentId,
         spot_shock: f64,
         ts_event: UnixNanos,
+        cutoff: Option<UnixNanos>,
         position: Option<Position>,
         percent_greeks: bool,
         index_instrument_id: Option<InstrumentId>,
@@ -807,9 +830,10 @@ impl GreeksCalculator {
         check_float_precision(multiplier.precision)
             .map_err(|e| anyhow::anyhow!("Cannot convert multiplier for {instrument_id}: {e}"))?;
         let underlying_instrument_id = instrument.id();
-        let underlying_price = self
-            .get_price(&underlying_instrument_id)?
+        let price = self
+            .price_at_receipt(&underlying_instrument_id, cutoff)
             .ok_or_else(|| anyhow::anyhow!("No price available for {underlying_instrument_id}"))?;
+        let underlying_price = price_as_f64(price, underlying_instrument_id, "cached price")?;
         let (delta, _, _) = self.modify_greeks(
             1.0,
             0.0,
@@ -826,11 +850,13 @@ impl GreeksCalculator {
             0.0,
             None,
             None,
-            None,
+            self.index_at(index_instrument_id, cutoff)?,
             None,
         )?;
         let multiplier = multiplier.as_f64();
-        let mut greeks_data = GreeksData::from_delta(instrument_id, delta, multiplier, ts_event);
+        let mut greeks_data =
+            GreeksData::from_delta(instrument_id, delta, multiplier, cutoff.unwrap_or(ts_event));
+
         if let Some(pos) = position {
             greeks_data.pnl = (underlying_price + spot_shock) - pos.avg_px_open.as_f64();
             greeks_data.price = greeks_data.pnl;
@@ -857,6 +883,7 @@ impl GreeksCalculator {
         vega_time_weight_base: Option<i32>,
         vol_index_instrument_id: Option<InstrumentId>,
         vol_beta_weights: Option<&HashMap<InstrumentId, f64>>,
+        prices: IndexPrices,
     ) -> anyhow::Result<(GreeksData, f64, bool)> {
         let instrument_id = instrument.id();
         let cutoff = instrument
@@ -925,7 +952,9 @@ impl GreeksCalculator {
             (option_price, underlying_price)
         };
 
-        if let Some(vol_index_id) = vol_index_instrument_id {
+        if prices.volatility.is_none()
+            && let Some(vol_index_id) = vol_index_instrument_id
+        {
             self.get_price(&vol_index_id)?
                 .ok_or_else(|| anyhow::anyhow!("No price available for {vol_index_id}"))?;
         }
@@ -965,8 +994,8 @@ impl GreeksCalculator {
             greeks.vol,
             vol_index_instrument_id,
             vol_beta_weights,
-            None,
-            None,
+            prices.index,
+            prices.volatility,
         )?;
 
         let multiplier = multiplier.as_f64();
@@ -1019,6 +1048,7 @@ impl GreeksCalculator {
         vega_time_weight_base: Option<i32>,
         vol_index_instrument_id: Option<InstrumentId>,
         vol_beta_weights: Option<&HashMap<InstrumentId, f64>>,
+        prices: IndexPrices,
     ) -> anyhow::Result<GreeksData> {
         let underlying_price = greeks_data.underlying_price;
         let shocked_underlying_price = underlying_price + spot_shock;
@@ -1052,8 +1082,8 @@ impl GreeksCalculator {
             greeks_data.vol,
             vol_index_instrument_id,
             vol_beta_weights,
-            None,
-            None,
+            prices.index,
+            prices.volatility,
         )?;
         Ok(GreeksData::new(
             greeks_data.instrument_id,
@@ -1675,6 +1705,20 @@ impl GreeksCalculator {
             })
     }
 
+    fn index_at(
+        &self,
+        id: Option<InstrumentId>,
+        cutoff: Option<UnixNanos>,
+    ) -> anyhow::Result<Option<f64>> {
+        let (Some(id), Some(at)) = (id, cutoff) else {
+            return Ok(None);
+        };
+        let price = self
+            .price_at_receipt(&id, Some(at))
+            .ok_or_else(|| anyhow::anyhow!("No price available for {id}"))?;
+        price_as_f64(price, id, "cached price").map(Some)
+    }
+
     fn get_price_object(&self, instrument_id: &InstrumentId) -> Option<Price> {
         self.price_at_receipt(instrument_id, None)
     }
@@ -1685,6 +1729,15 @@ impl GreeksCalculator {
         cutoff: Option<UnixNanos>,
     ) -> Option<Price> {
         let cache = self.cache.borrow();
+
+        if let Some(at) = cutoff
+            && let Some(instrument) = cache.instrument(instrument_id)
+            && let Some(window) = instrument.moex_derivative_lifetime()
+            && (!window.contains(&at) || instrument.ts_init() > at)
+        {
+            return None;
+        }
+
         let price = cache
             .price_at_receipt(instrument_id, PriceType::Mid, cutoff)
             .or_else(|| cache.price_at_receipt(instrument_id, PriceType::Last, cutoff));
@@ -1739,6 +1792,40 @@ impl GreeksCalculator {
             msgbus::subscribe_greeks(pattern, typed_handler, None);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IndexPrices {
+    index: Option<f64>,
+    volatility: Option<f64>,
+}
+
+fn check_position_at(
+    instrument: &InstrumentAny,
+    position: &Position,
+    at: UnixNanos,
+) -> anyhow::Result<()> {
+    let visible = |event, receipt| instrument.accepts_price_time(event, receipt) && receipt <= at;
+    anyhow::ensure!(
+        position.instrument_id == instrument.id()
+            && visible(position.ts_opened, position.ts_init)
+            && position.ts_last <= at
+            && position
+                .events
+                .iter()
+                .all(|fill| visible(fill.ts_event, fill.ts_init))
+            && position
+                .adjustments
+                .iter()
+                .all(|item| visible(item.ts_event, item.ts_init))
+            && position
+                .fill_voids
+                .iter()
+                .all(|item| visible(item.event.ts_event, item.event.ts_init)),
+        "Position unavailable at MOEX valuation time for {}",
+        instrument.id()
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2120,6 +2207,95 @@ mod tests {
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         GreeksCalculator::new(cache, clock)
+    }
+
+    #[rstest]
+    fn test_moex_contract_future_greeks_clock() {
+        let now = spread_now_ns();
+        let future = future_with_expiration("MXM8-SPBFUT.MOEX", "MXM8", spread_expiry_ns());
+        let id = future.id;
+        let calculator =
+            spread_calculator(vec![future.into_any()], vec![spread_quote(id, "100.00")]);
+        let value = |at| {
+            InstrumentGreeksParams::builder()
+                .instrument_id(id)
+                .maybe_ts_event(at)
+                .build()
+                .calculate(&calculator)
+        };
+        assert!(value(Some(now - DurationNanos::from_secs(1))).is_err());
+        assert_eq!(value(None).unwrap().ts_event, now);
+        assert_eq!(value(Some(now)).unwrap().ts_event, now);
+        assert!(value(Some(spread_expiry_ns())).is_err());
+    }
+
+    #[rstest]
+    #[case::before_activation(-1, 0, false)]
+    #[case::activation(0, 0, true)]
+    #[case::late_fill(0, 1, false)]
+    fn test_moex_contract_portfolio_position_clock(
+        #[case] offset: i64,
+        #[case] lag: u64,
+        #[case] valid: bool,
+    ) {
+        let now = spread_now_ns();
+        let mut future = future_with_expiration("MXM8-SPBFUT.MOEX", "MXM8", spread_expiry_ns());
+        future.activation_ns = now;
+        let id = future.id;
+        let instrument = future.into_any();
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from("O-ISSUE"))
+            .trade_id(TradeId::from("T-ISSUE"))
+            .position_id(PositionId::from("P-ISSUE"))
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from(1))
+            .last_px(Price::from("98.00"))
+            .currency(Currency::USD())
+            .ts_event(UnixNanos::from(now.as_u64().saturating_add_signed(offset)))
+            .ts_init(now + DurationNanos::new(lag))
+            .build();
+        let position = Position::new(&instrument, fill);
+        let calculator = spread_calculator(vec![instrument], vec![spread_quote(id, "100.00")]);
+        calculator
+            .cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+        let result = calculate_portfolio_greeks(&calculator, None);
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            assert_eq!(result.unwrap().delta, 1.0);
+        }
+    }
+
+    #[rstest]
+    #[case::index(false)]
+    #[case::volatility(true)]
+    fn test_moex_contract_greeks_index_cutoff(#[case] volatility: bool) {
+        let now = spread_now_ns();
+        let mut option = option_with_expiration("SR280CA7-SPBOPT.MOEX", spread_expiry_ns());
+        let id = option.id;
+        let underlying = InstrumentId::from("AAPL.OPRA");
+        option.underlying_instrument_id = Some(underlying);
+        let cache = setup_cache_with_option_and_quotes(option, underlying, now);
+        let calculator =
+            GreeksCalculator::new(cache.clone(), Rc::new(RefCell::new(VirtualClock::new())));
+        let index = InstrumentId::from("INDEX.MOEX");
+        let mut quote = spread_quote(index, "120.00");
+        quote.ts_init = now + DurationNanos::from_secs(1);
+        cache.borrow_mut().add_quote(quote).unwrap();
+        let value = |at| {
+            InstrumentGreeksParams::builder()
+                .instrument_id(id)
+                .ts_event(at)
+                .maybe_index_instrument_id((!volatility).then_some(index))
+                .maybe_vol_index_instrument_id(volatility.then_some(index))
+                .build()
+                .calculate(&calculator)
+        };
+        assert!(value(now).is_err());
+        assert!(value(quote.ts_init).is_ok());
     }
 
     #[rstest]
