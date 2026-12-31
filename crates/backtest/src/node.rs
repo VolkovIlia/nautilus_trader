@@ -848,6 +848,7 @@ fn run_streaming(
         .iter()
         .map(|config| create_catalog(config, catalog_factories))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut queued_books = AHashSet::new();
     let mut streams = Vec::with_capacity(catalogs.len());
     let (start, end) = (config.start(), config.end());
 
@@ -871,10 +872,31 @@ fn run_streaming(
         let mut stream = result.peekable();
 
         match stream.peek() {
-            Some(Ok(_)) => streams.push((
-                format!("config {index} ({:?})", data_config.data_type()),
-                stream,
-            )),
+            Some(Ok(batch)) => {
+                // A trade or quote can precede the first book by several chunks.
+                // Count only instruments actually present in the buffered book rows.
+                match batch {
+                    ReplayBatch::Typed(DataBatch::BookDepth(rows)) => {
+                        queued_books.extend(rows.iter().map(|row| row.instrument_id));
+                    }
+                    ReplayBatch::Typed(DataBatch::BookDelta(rows)) => {
+                        queued_books.extend(rows.iter().map(|row| row.instrument_id));
+                    }
+                    ReplayBatch::Typed(DataBatch::BookDeltas(rows)) => {
+                        queued_books.extend(rows.iter().map(|row| row.instrument_id));
+                    }
+                    ReplayBatch::BookDeltas {
+                        data: Some(rows), ..
+                    } => {
+                        queued_books.insert(rows.instrument_id);
+                    }
+                    _ => {}
+                }
+                streams.push((
+                    format!("config {index} ({:?})", data_config.data_type()),
+                    stream,
+                ));
+            }
             // Surface a failed query in config order, before opening later ones
             Some(Err(_)) => {
                 stream.next().transpose()?;
@@ -883,7 +905,44 @@ fn run_streaming(
         }
     }
 
-    stream_chunks(run, config, merge_streams(streams)?.peekable(), chunk_size)
+    let merged = merge_streams(streams)?.peekable();
+    stream_chunks(run, config, merged, chunk_size, |id| {
+        if queued_books.contains(&id) {
+            return Ok(true);
+        }
+
+        // A multi-instrument stream may start with another instrument's book.
+        // Probe just this ID under the original time and row filters.
+        for data in data_configs {
+            if !matches!(
+                data.data_type(),
+                NautilusDataType::OrderBookDepth | NautilusDataType::OrderBookDelta
+            ) {
+                continue;
+            }
+            let ids = data.get_instrument_ids()?;
+
+            if ids.len() == 1 || (!ids.is_empty() && !ids.contains(&id)) {
+                continue;
+            }
+            let mut catalog = create_catalog(data, catalog_factories)?;
+            let query = build_catalog_query(data, start, end, QueryMode::Replay)
+                .with_identifiers(Some(vec![id.to_string()]));
+            let mut session = catalog.query_batch_session(&query, Some(1))?;
+
+            while let Some(batch) = session.next_batch()? {
+                if let Some(row) = batch.get(0) {
+                    anyhow::ensure!(
+                        row.is_order_book_data() && row.instrument_id() == id,
+                        "unexpected book query result"
+                    );
+                    queued_books.insert(id);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })
 }
 
 fn merge_streams<I: Iterator<Item = anyhow::Result<ReplayBatch>> + 'static>(
@@ -936,6 +995,7 @@ fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
     config: &BacktestRunConfig,
     mut iter: Peekable<I>,
     chunk_size: usize,
+    mut book_available: impl FnMut(InstrumentId) -> anyhow::Result<bool>,
 ) -> anyhow::Result<()> {
     let scheduled = config.bond_strategy().is_some()
         || config.mixed_strategy().is_some()
@@ -977,6 +1037,10 @@ fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
         if !started {
             run.register_pending_instruments(next_start)?;
         }
+
+        run.engine
+            .check_streaming_books(&mut book_available)
+            .map_err(|e| end_after_load_failure(&mut run.engine, started, e))?;
 
         let engine = &mut run.engine;
         // Scheduled modules register deadlines for the full horizon at startup.

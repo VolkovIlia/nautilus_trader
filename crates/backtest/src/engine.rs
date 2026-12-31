@@ -3596,6 +3596,37 @@ impl BacktestEngine {
         Ok(())
     }
 
+    // A catalog can contain trades before the first depth update. Confirm a
+    // matching book source without exposing its prices or advancing the clock.
+    #[cfg(feature = "streaming")]
+    pub(crate) fn check_streaming_books(
+        &mut self,
+        mut available: impl FnMut(InstrumentId) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        let metadata = &mut self.replay_metadata;
+
+        for id in &metadata.has_data {
+            if metadata.has_book_data.contains(id)
+                || metadata.status_only.contains(id)
+                || self.has_book_processed.contains(id)
+            {
+                continue;
+            }
+
+            let Some(exchange) = self.venues.get(&id.venue) else {
+                continue;
+            };
+            let exchange = exchange.borrow();
+            if exchange.book_type() != BookType::L1_MBP
+                && !exchange.is_observation_bond(id)
+                && available(*id)?
+            {
+                metadata.queued_books.insert(*id);
+            }
+        }
+        Ok(())
+    }
+
     fn validate_run_data(&mut self, streaming: bool) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.replay_metadata.unsorted,
@@ -3619,9 +3650,11 @@ impl BacktestEngine {
                     && !self.has_book_processed.contains(instrument_id);
 
                 if has_data && missing_book_data {
-                    // A status can precede the opening book in a separate catalog
-                    // chunk. Require actual depth before the stream completes.
-                    if streaming && self.replay_metadata.status_only.contains(instrument_id) {
+                    // Require actual replay of the book before the stream completes.
+                    if streaming
+                        && (self.replay_metadata.status_only.contains(instrument_id)
+                            || self.replay_metadata.queued_books.contains(instrument_id))
+                    {
                         self.pending_depth.insert(*instrument_id);
                         continue;
                     }
@@ -4139,7 +4172,7 @@ impl BacktestEngine {
         for id in &self.pending_depth {
             anyhow::ensure!(
                 self.has_book_processed.contains(id),
-                "No order book data found for instrument '{id}' after streaming instrument status"
+                "No order book data found for instrument '{id}' after streaming instrument status or market data"
             );
         }
 
@@ -4666,6 +4699,7 @@ impl BacktestEngine {
         let metadata = &mut self.replay_metadata;
         metadata.has_data.clear();
         metadata.has_book_data.clear();
+        metadata.queued_books.clear();
         metadata.status_only.clear();
         self.data_iterator = BacktestDataIterator::new();
         metadata.len = 0;
@@ -6414,6 +6448,7 @@ pub(crate) struct ReplayDataMetadata {
     has_data: AHashSet<InstrumentId>,
     status_only: AHashSet<InstrumentId>,
     has_book_data: AHashSet<InstrumentId>,
+    queued_books: AHashSet<InstrumentId>,
     len: usize,
     stream_count: usize,
     ts_first: Option<UnixNanos>,

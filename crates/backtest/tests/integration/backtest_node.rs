@@ -3139,6 +3139,116 @@ fn test_l2_venue_with_book_data_accepted(#[case] data_type: NautilusDataType) {
 }
 
 #[rstest]
+#[case::assembled(true)]
+#[case::individual(false)]
+fn test_l2_streaming_quotes_before_buffered_book(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] batch_deltas: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let id = instrument.id();
+    let (dir, catalog) = create_instrument_catalog(vec![instrument]);
+    let path = dir.path().to_str().unwrap();
+    let quotes = [quote_at(id, 1_000), quote_at(id, 2_000)];
+    let delta = book_delta(
+        id,
+        BookAction::Add,
+        OrderSide::Buy,
+        "1000.00",
+        RecordFlag::F_LAST as u8,
+        1,
+        3_000,
+    );
+    catalog.write_to_parquet(&quotes, None, None, None).unwrap();
+    catalog
+        .write_to_parquet(&[delta], None, None, None)
+        .unwrap();
+    let book = BacktestDataConfig::builder()
+        .data_type(NautilusDataType::OrderBookDelta)
+        .catalog(DataCatalogConfig::new(path.to_string(), None, None))
+        .instrument_id(id)
+        .batch_deltas(batch_deltas)
+        .build()
+        .unwrap();
+    let config = BacktestRunConfig::builder()
+        .venues(vec![l2_venue_config()])
+        .data(vec![data_config(path, id), book])
+        .chunk_size(1)
+        .raise_exception(true)
+        .build()
+        .unwrap();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    let results = node.run().unwrap();
+    assert_eq!(results[0].iterations, 3);
+    assert_eq!(results[0].backtest_start, Some(1_000.into()));
+    assert_eq!(results[0].backtest_end, Some(3_000.into()));
+}
+
+#[rstest]
+#[case::second_book_in_range(4_000, true)]
+#[case::second_book_outside_range(3_000, false)]
+fn test_l2_streaming_checks_later_instrument_in_shared_book_stream(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] end: u64,
+    #[case] covered: bool,
+) {
+    let first = crypto_perpetual_ethusdt.clone();
+    let mut second = crypto_perpetual_ethusdt;
+    second.id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let (a, b) = (first.id, second.id);
+    let (dir, catalog) = create_instrument_catalog(vec![
+        InstrumentAny::CryptoPerpetual(first),
+        InstrumentAny::CryptoPerpetual(second),
+    ]);
+    let path = dir.path().to_str().unwrap();
+
+    for (id, at) in [(a, 2_000), (b, 4_000)] {
+        let delta = book_delta(
+            id,
+            BookAction::Add,
+            OrderSide::Buy,
+            "1000.00",
+            RecordFlag::F_LAST as u8,
+            1,
+            at,
+        );
+        catalog
+            .write_to_parquet(&[delta], None, None, None)
+            .unwrap();
+    }
+    catalog
+        .write_to_parquet(&[quote_at(b, 1_000)], None, None, None)
+        .unwrap();
+    let book = BacktestDataConfig::builder()
+        .data_type(NautilusDataType::OrderBookDelta)
+        .catalog(DataCatalogConfig::new(path.to_string(), None, None))
+        .instrument_ids(vec![a, b])
+        .end_time(UnixNanos::from(end))
+        .build()
+        .unwrap();
+    let config = BacktestRunConfig::builder()
+        .venues(vec![l2_venue_config()])
+        .data(vec![data_config(path, b), book])
+        .chunk_size(1)
+        .raise_exception(true)
+        .build()
+        .unwrap();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    let results = node.run();
+
+    if covered {
+        assert_eq!(results.unwrap()[0].iterations, 3);
+    } else {
+        assert!(
+            results
+                .unwrap_err()
+                .to_string()
+                .starts_with(&format!("No order book data found for instrument '{b}'",))
+        );
+    }
+}
+
+#[rstest]
 fn test_l2_streaming_accepts_quote_chunk_after_book_chunk(
     crypto_perpetual_ethusdt: CryptoPerpetual,
 ) {

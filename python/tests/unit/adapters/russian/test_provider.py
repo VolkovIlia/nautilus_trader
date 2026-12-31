@@ -19869,9 +19869,11 @@ def test_moex_full_order_log_replays_native_depth_quotes_and_trades(tmp_path: Pa
 
 
 @pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("early_trade", [False, True])
 def test_moex_full_order_log_reaches_strategy_at_bucket_close(
     tmp_path: Path,
     chunk_size: int | None,
+    early_trade: bool,
 ) -> None:
     """
     Replay sampled L2 data into the managed cache and a standard strategy.
@@ -19896,11 +19898,35 @@ def test_moex_full_order_log_reaches_strategy_at_bucket_close(
     catalog = ParquetDataCatalog(str(tmp_path))
     catalog.write_instruments([equity])
     catalog.write_order_book_depths(depths)
+    kinds = [NautilusDataType.OrderBookDepth]
+
+    if early_trade:
+        first = depths[0].ts_init - 500_000_000
+
+        trade = TradeTick(
+            equity.id,
+            Price.from_str("71.25"),
+            Quantity.from_int(10),
+            AggressorSide.NO_AGGRESSOR,
+            TradeId("55"),
+            first - 456,
+            first,
+        )
+
+        catalog.write_trades([trade])
+        kinds.append(NautilusDataType.TradeTick)
+    before_book = []
     seen = []
 
     class DepthProbe(Strategy):
         def on_start(self) -> None:
             self.subscribe_book_depth(equity.id, BookType.L2_MBP, depth=10, managed=True)
+            self.subscribe_trades(equity.id)
+
+        def on_trade(self, event: TradeTick) -> None:
+            book = self.cache.order_book(equity.id)
+            assert book is None or (book.best_bid_price() is None and book.best_ask_price() is None)
+            before_book.append((event.ts_init, self.clock.timestamp_ns()))
 
         def on_book_depth(self, depth: OrderBookDepth) -> None:
             book = self.cache.order_book(equity.id)
@@ -19921,10 +19947,11 @@ def test_moex_full_order_log_reaches_strategy_at_bucket_close(
         ],
         data=[
             BacktestDataConfig(
-                data_type=NautilusDataType.OrderBookDepth,
+                data_type=kind,
                 catalog=DataCatalogConfig(path=str(tmp_path)),
                 instrument_id=equity.id,
-            ),
+            )
+            for kind in kinds
         ],
         engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
         chunk_size=chunk_size,
@@ -19937,6 +19964,7 @@ def test_moex_full_order_log_reaches_strategy_at_bucket_close(
         node.build()
         node.add_strategy(config.id, DepthProbe(StrategyConfig()))
         assert len(node.run()) == 1
+        assert before_book == ([(first, first)] if early_trade else [])
         assert seen == [
             (2, 1_772_434_801_000_000_456, Price.from_str("71.20")),
             (3, 1_772_434_802_000_000_456, None),
