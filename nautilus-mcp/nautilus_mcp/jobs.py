@@ -93,6 +93,9 @@ class Outcome(BaseModel):
     commission_rub: str | None = None
 
 
+JobStatus = Literal["created", "queued", "running", "cancelled", "completed", "failed"]
+
+
 class Job(BaseModel):
     """
     Describe the stored trial, current status and any completed result.
@@ -102,7 +105,7 @@ class Job(BaseModel):
     dataset: str
     trial: Trial
     created_ns: str
-    status: Literal["created", "queued", "running", "cancelled", "completed", "failed"]
+    status: JobStatus
     result: Outcome | None
 
 
@@ -147,6 +150,8 @@ class Queue:
                 trial TEXT NOT NULL, created INTEGER NOT NULL, status TEXT NOT NULL,
                 lease TEXT, expires INTEGER, result TEXT
             );
+            CREATE INDEX IF NOT EXISTS jobs_by_owner
+                ON jobs(principal, dataset, created DESC, id DESC);
             CREATE TABLE IF NOT EXISTS commands (
                 principal TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
                 response TEXT NOT NULL, PRIMARY KEY(principal, key)
@@ -159,6 +164,38 @@ class Queue:
         """
         with closing(sqlite3.connect(self.path)) as db:
             return self._get(db, principal, job_id)
+
+    def history(
+        self,
+        principal: str,
+        before: str | None,
+        status: JobStatus | None,
+        limit: int,
+    ) -> list[Job]:
+        """
+        Page backward within one owner's revision using a stable time and ID cursor.
+        """
+        if not 1 <= limit <= MAX_TRIALS:
+            raise ValueError("Expected 1 to 64 jobs")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN")
+            anchor = self._get(db, principal, before) if before is not None else None
+            rows = db.execute(
+                """SELECT id FROM jobs
+                   WHERE principal=? AND dataset=? AND (? IS NULL OR status=?)
+                   AND (created,id) < (?,?)
+                   ORDER BY created DESC,id DESC LIMIT ?""",
+                (
+                    principal,
+                    self.dataset,
+                    status,
+                    status,
+                    int(anchor.created_ns) if anchor else 2**63 - 1,
+                    anchor.job_id if anchor else "",
+                    limit,
+                ),
+            ).fetchall()
+            return [self._get(db, principal, row[0]) for row in rows]
 
     def batch(self, principal: str, job_ids: list[str]) -> list[Job]:
         """
@@ -236,6 +273,23 @@ class Queue:
                     "INSERT INTO jobs(id,principal,dataset,trial,created,status) "
                     "VALUES(?,?,?,?,?,'created')",
                     (job_id, principal, self.dataset, argument, time.time_ns()),
+                )
+            elif isinstance(value, str) and action == "repeat":
+                source = self._get(db, principal, value)
+                if source.status != "completed" or source.result is None:
+                    raise ValueError("Expected a completed source job")
+                source.trial.window()
+                job_id = uuid.uuid4().hex
+                db.execute(
+                    "INSERT INTO jobs(id,principal,dataset,trial,created,status) "
+                    "VALUES(?,?,?,?,?,'queued')",
+                    (
+                        job_id,
+                        principal,
+                        self.dataset,
+                        source.trial.model_dump_json(),
+                        time.time_ns(),
+                    ),
                 )
             elif isinstance(value, str) and action in {"run", "stop"}:
                 job_id = value
@@ -396,10 +450,46 @@ def research_principal(*, remote: bool) -> str:
     return json.dumps([issuer, token.subject, token.client_id])
 
 
+def _register_history(
+    server: FastMCP,
+    queue: Queue,
+    instruments: set[str],
+    *,
+    remote: bool,
+) -> None:
+    @server.tool(name="backtest.list", annotations=READ)
+    def list_jobs(
+        before: JobId | None = None,
+        status: JobStatus | None = None,
+        limit: Annotated[int, Field(ge=1, le=MAX_TRIALS, strict=True)] = 20,
+    ) -> list[Job]:
+        """
+        List owned jobs in this revision, newest first.
+
+        Use the last returned job ID as the exclusive cursor for the next page.
+
+        """
+        return queue.history(research_principal(remote=remote), before, status, limit)
+
+    @server.tool(name="backtest.repeat", annotations=WRITE)
+    def repeat(job_id: JobId, idempotency_key: Key) -> Job:
+        """
+        Queue an independent rerun of an owned completed trial in this revision.
+
+        Retain both IDs for backtest.compare. The original result is unchanged.
+
+        """
+        owner = research_principal(remote=remote)
+        if queue.get(owner, job_id).trial.instrument_id not in instruments:
+            raise ValueError("Unsupported cash instrument")
+        return queue.command(owner, idempotency_key, "repeat", job_id)
+
+
 def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remote: bool) -> None:
     """
     Expose only the installed weekly cash strategy and operator-owned dataset.
     """
+    _register_history(server, queue, instruments, remote=remote)
 
     @server.tool(name="backtest.create", annotations=WRITE)
     def create(trial: Trial, idempotency_key: Key) -> Job:

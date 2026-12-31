@@ -115,9 +115,20 @@ research = [
   "hypothesis",
   "split",
   "walk_forward",
-  "monte_carlo"
+  "monte_carlo",
+  "preflight",
+  "scan"
 ]
-backtest = ["batch_result", "create", "run", "stop", "result", "compare"]
+backtest = [
+  "batch_result",
+  "list",
+  "repeat",
+  "create",
+  "run",
+  "stop",
+  "result",
+  "compare"
+]
 optimization = ["grid", "sensitivity", "stability"]
 strategy = ["register", "configure", "start", "pause", "stop"]
 node = ["status", "start", "stop", "diagnostics", "recovery"]
@@ -415,6 +426,7 @@ snapshots = [
   "market.batch_status",
   "market.session_close",
 ]
+screening = ["research.preflight", "research.scan"]
 research = [
   "portfolio.pnl",
   "research.hypothesis",
@@ -426,6 +438,8 @@ research = [
   "optimization.grid",
   "optimization.stability",
   "optimization.sensitivity",
+  "backtest.list",
+  "backtest.repeat",
   "backtest.create",
   "backtest.run",
   "backtest.stop",

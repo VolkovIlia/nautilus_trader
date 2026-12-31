@@ -64,6 +64,7 @@ from nautilus_mcp.recovery import RecoveryAccess
 from nautilus_mcp.recovery import register_recovery
 from nautilus_mcp.research import register_research
 from nautilus_mcp.sandbox_admin import register_admin
+from nautilus_mcp.screening import register_screening
 from nautilus_mcp.snapshots import register_snapshots
 from nautilus_mcp.snapshots import sandbox_data
 from nautilus_mcp.subscriptions import register_subscriptions
@@ -437,8 +438,10 @@ def _register_workflows(
     catalog: Catalog,
     queue: Queue | None,
     sandbox: SandboxReads,
-) -> None:
+    parquet: Path | None,
+) -> list[str]:
     instruments: set[str] = set()
+    research = []
 
     if queue is not None:
         instruments = {
@@ -452,10 +455,16 @@ def _register_workflows(
         register_jobs(server, queue, instruments, remote=server.settings.auth is not None)
         register_research(server, queue, instruments)
         register_pnl(server, queue)
+        research.extend(MATRIX["mcp"]["research"])
+
+        if parquet is not None:
+            register_screening(server, parquet, instruments)
+            research.extend(MATRIX["mcp"]["screening"])
 
     paper = sandbox.paper_control
     if paper is not None:
         register_paper(server, paper, queue=queue, instruments=instruments)
+    return research
 
 
 def register(
@@ -503,8 +512,7 @@ def register(
         if isinstance(sandbox, ServerSources) and sandbox.broker_reports is not None
         else None
     )
-    _register_workflows(server, catalog, queue, sandbox)
-    research = MATRIX["mcp"]["research"] if queue is not None else []
+    research = _register_workflows(server, catalog, queue, sandbox, parquet)
     remote = server.settings.auth is not None
     paper = sandbox.paper_control
 

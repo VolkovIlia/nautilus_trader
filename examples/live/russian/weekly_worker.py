@@ -19,15 +19,11 @@ Run approved WeeklyCash jobs against an operator-selected read-only dataset.
 import argparse
 import multiprocessing
 import time
-from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from weekly_backtest import instant
-from weekly_backtest import ns
 from weekly_backtest import run_fold
 
-from nautilus_trader.model import Equity
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
@@ -35,6 +31,7 @@ try:
     from nautilus_mcp.jobs import Outcome
     from nautilus_mcp.jobs import Queue
     from nautilus_mcp.jobs import Trial
+    from nautilus_mcp.screening import weekly_coverage
 except ModuleNotFoundError as e:
     raise SystemExit("Install the optional nautilus-mcp package in python/.venv") from e
 
@@ -44,32 +41,9 @@ def check_data(catalog: Path, trial: Trial) -> None:
     Reject missing warmup, ambiguous prices and windows without an exit mark.
     """
     data = ParquetDataCatalog(str(catalog))
-    (instrument,) = data.instruments([trial.instrument_id])
-
-    if (
-        not isinstance(instrument, Equity)
-        or str(instrument.id) != trial.instrument_id
-        or instrument.quote_currency.code != "RUB"
-    ):
-        raise ValueError("Expected one RUB equity")
-    start, end = trial.window()
-    first = ns(instant(start))
-    exit_time = ns(instant(end, 16))
-    series = f"{trial.instrument_id}-1-HOUR-LAST-EXTERNAL"
-    bars = data.query_bars([series], ns(instant(start) - timedelta(days=14)), ns(instant(end, 19)))
-    previous = 0
-    warmup = 0
-    active = False
-
-    for bar in bars:
-        if str(bar.bar_type) != series or not previous < bar.ts_event <= bar.ts_init:
-            raise ValueError("Invalid bar chronology")
-        previous = bar.ts_event
-        warmup += int(bar.ts_init < first)
-        active |= first <= bar.ts_event < exit_time
-
-    if warmup < trial.slow or not active or previous < exit_time:
-        raise ValueError("Insufficient warmup or weekly coverage")
+    coverage = weekly_coverage(data, trial)
+    if coverage.issues:
+        raise ValueError(f"Insufficient weekly coverage: {', '.join(coverage.issues)}")
 
 
 def evaluate(catalog: Path, trial: Trial, sender) -> None:

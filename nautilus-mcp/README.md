@@ -219,6 +219,25 @@ including from one-shot workers. An active fold can take up to 180 seconds.
 Use `backtest.result` to verify actual completion. Market data, paper and
 account access are configured separately.
 
+When research and Parquet are both enabled, `research.preflight` accepts
+1 to 32 `trials` and returns one coverage report per trial in request order.
+Check for missing warmup, weekday entry bars and Friday exits at 16:00
+through 18:00 Moscow time. The worker repeats these checks on its own
+catalog. An empty issue list cannot guarantee fills or complete exchange
+coverage. Keep the two catalogs on the same immutable revision.
+This check inspects the full week and must stay outside signal selection.
+
+For point-in-time screening, pass up to 32 distinct `instrument_ids` and an
+exclusive `as_of_ns` cutoff to `research.scan`. Only hourly bars received in
+the preceding 14 days are eligible. Set `lookback` from 2 to 64 (default 20).
+The change in basis points compares the last two closes. The latest volume
+is compared with the mean of the preceding window, excluding the current
+bar. A zero mean yields a null ratio. Flags identify volume at least twice
+that mean and closes strictly above or below the preceding high-low range.
+Gaps include scheduled breaks. Review them before interpreting any signal.
+A last close older than one hour produces no signal. This tool uses the
+catalog's instrument definitions and assumes no intervening grid changes.
+
 Call `backtest.create` with a fresh `idempotency_key` and this example `trial`.
 
 ```json
@@ -242,6 +261,13 @@ Supply the returned `job_id` and another key to `backtest.run`. Poll
 returns its original reply. A conflicting command fails. Use `backtest.stop`
 with a new key to cancel. A cancelled job cannot publish late results.
 Compare completed jobs from one instrument and week via `backtest.compare`.
+Use `backtest.list` to recover job IDs for the current identity and revision.
+Filter by `status` if needed. Pass the last ID as `before` to fetch the next
+page, with up to 64 jobs per page. To repeat a completed trial, pass its
+`job_id` and a new `idempotency_key` to `backtest.repeat`. This immediately
+queues a new run with the saved parameters. The original result is preserved.
+Poll the new ID and compare both results before relying on reproducibility.
+
 Workers stop a fold after 180 seconds and reclaim interrupted work after
 five minutes. Check private worker logs on failure. Restart against the same
 database and revision after a crash. Back up the database with SQLite backup
