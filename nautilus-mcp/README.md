@@ -681,6 +681,12 @@ Consult the session calendar before comparing with intraday data. The
 weekend may belong to a later trading date. This query does not resolve
 a broker UID or certify the underlying sequence of trades.
 
+Use `derivatives.iss_contract` with `board` and `secid` to read current
+RFUD or ROPD price steps, step values, contract dates and margin fields.
+Check `last_trade_date` and `im_time_moscow` separately from `received_ns`.
+Expired contracts and stale margin values can still be published. These
+fields cannot establish historical terms or broker margin requirements.
+
 For exchange-only daily observations, call `derivatives.iss_history` with
 `board` (`RFUD` or `ROPD`), `secid`, `start` and `end` (up to 31 past Moscow
 dates inclusive). For example, request `ROPD` and `SR280CA7` from

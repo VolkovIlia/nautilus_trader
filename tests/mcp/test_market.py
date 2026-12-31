@@ -30,6 +30,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from nautilus_mcp import market
 from nautilus_mcp.server import Catalog
 
+from nautilus_trader.adapters.russian import MoexContractSnapshot
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.model import AggressorSide
@@ -164,7 +165,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 12
+        assert len(tools) == 13
         assert {tool.name for tool in tools} == {
             "market.history_bars",
             "market.history_trades",
@@ -175,6 +176,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
             "market.session_close",
             "market.recent_trades",
             "derivatives.futures_history",
+            "derivatives.iss_contract",
             "derivatives.iss_history",
             "derivatives.option_history",
             "derivatives.option_model",
@@ -824,6 +826,49 @@ async def test_history_bars_iss_listing(
         security.assert_called_with(*route, "TEST")
         iss.history.assert_awaited_once()
         broker.history.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_exchange_contract(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Return exact margin fields without asserting broker identity.
+    """
+    server, broker = feed
+    client = Mock()
+    monkeypatch.setattr(market, "MoexHistoryClient", lambda timeout_secs: client)
+    body = (
+        b'{"securities":{"columns":["SECID","BOARDID","MINSTEP","STEPPRICE","LASTTRADEDATE",'
+        b'"LASTDELDATE","IMTIME","INITIALMARGIN"],"data":[["SiH7","RFUD",1,1,"2027-03-18",'
+        b'"2027-03-18","2026-12-30 06:50:03",13174.43]]}}'
+    )
+    received = 1_800_000_000_000_000_001
+    row = MoexContractSnapshot.from_response(body, received, "RFUD", "SiH7")
+    client.contract_snapshot = AsyncMock(return_value=row)
+    method = "derivatives.iss_contract"
+    query = {"board": "RFUD", "secid": "SiH7"}
+    async with create_connected_server_and_client_session(server) as session:
+        for bad in [{"secid": "../other"}, {"board": "SPBFUT"}]:
+            assert (await session.call_tool(method, query | bad)).isError
+
+        client.contract_snapshot.assert_not_awaited()
+        result = await session.call_tool(method, query)
+        data = result.structuredContent
+        assert data is not None
+        assert not data["broker_verified"]
+        assert data["received_ns"] == str(received)
+        assert data["source_sha256"] == row.source_sha256
+        assert data["initial_margin"] == "13174.43"
+        assert data["im_time_moscow"] == "2026-12-30 06:50:03"
+        assert data["imbuy"] is None
+        assert (await session.call_tool(method, query | {"board": "ROPD"})).isError
+        client.contract_snapshot.side_effect = RuntimeError("private diagnostic")
+        result = await session.call_tool(method, query)
+        assert result.isError
+        assert "private diagnostic" not in str(result.content)
+        broker.moex_instruments_by_uid.assert_not_awaited()
 
 
 @pytest.mark.asyncio

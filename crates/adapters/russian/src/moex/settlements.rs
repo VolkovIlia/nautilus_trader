@@ -12,7 +12,7 @@ use nautilus_model::{
 use nautilus_serialization::arrow_custom_data;
 use rust_decimal::Decimal;
 
-use super::{IssFuturesHistory, IssOptionHistory, daily};
+use super::{IssFuturesHistory, IssOptionHistory, MoexContractSnapshot, daily};
 
 /// An RFUD daily observation. Swap amounts are monetary values, not fractional rates.
 #[cfg_attr(
@@ -60,15 +60,17 @@ pub struct MoexOptionSettlement {
     pub ts_init: UnixNanos,
 }
 
-/// Register the daily observations for native custom data decoding.
+/// Register the derivative observations for native custom data decoding.
 pub fn register_moex_settlements() {
     #[cfg(feature = "arrow")]
     {
+        nautilus_serialization::ensure_custom_data_registered::<MoexContractSnapshot>();
         nautilus_serialization::ensure_custom_data_registered::<MoexFuturesSettlement>();
         nautilus_serialization::ensure_custom_data_registered::<MoexOptionSettlement>();
     }
     #[cfg(not(feature = "arrow"))]
     {
+        let _ = nautilus_model::data::ensure_custom_data_json_registered::<MoexContractSnapshot>();
         let _ = nautilus_model::data::ensure_custom_data_json_registered::<MoexFuturesSettlement>();
         let _ = nautilus_model::data::ensure_custom_data_json_registered::<MoexOptionSettlement>();
     }

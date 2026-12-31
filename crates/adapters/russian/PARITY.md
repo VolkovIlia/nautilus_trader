@@ -2463,6 +2463,46 @@ It returns signed kopecks per contract. The history method remains
 retrospective. Both require caller-authenticated perpetual terms.
 A missing swap amount is distinct from a published zero.
 
+### Current derivative contract snapshots
+
+Use `MoexIssClient::contract_snapshot` in Rust or
+`await MoexHistoryClient().contract_snapshot("RFUD", "USDRUBF")` in Python.
+For a market scan, call `contract_board("RFUD")` or `contract_board("ROPD")`
+on either client. A single projected securities table supplies all listings in
+response order with a shared receipt and source digest. The decoder rejects an
+empty board, duplicate codes and malformed rows. Decode retained bytes with
+`MoexContractSnapshot.from_board_response(body, received_ns, board)`.
+
+For an instrument already mapped to the ISS data client, the same strategy
+can request a single observation in LiveNode and in catalog replay.
+
+```python
+kind = DataType("MoexContractSnapshot", None, "USDRUBF-SPBFUT.MOEX")
+self.request_data(kind, MOEX_ISS_CLIENT_ID, params={"current_snapshot": True})
+```
+
+With a live client, the engine forwards this request once, even with a
+catalog attached. An offline ISS client rejects network retrieval. For
+replay without a client, persist each observation as instrument-scoped
+`CustomData` using `ParquetDataCatalog.write_custom_data`. The catalog returns
+the latest visible receipt, an empty result before the first receipt, or an
+error for a tie at the latest timestamp. Use one identifier without metadata,
+dates, limits or other parameters. In Rust, register the types using
+`register_moex_settlements()` before decoding catalog data.
+
+Both clocks record receipt. The source digest identifies the projected
+securities response. The exchange fields `MINSTEP`, `STEPPRICE`,
+`LASTTRADEDATE` and `LASTDELDATE` describe the listing. Preserve the published
+dates even for perpetual contracts. RFUD provides `INITIALMARGIN`. ROPD
+provides `IMNP`, `IMP`, `IMBUY`, strike, call or put code and underlying.
+Missing margin values stay absent. `IMTIME` records the source's Moscow
+margin timestamp and can predate receipt by days. Expired listings may
+still be returned. Check dates and freshness separately before use.
+
+A snapshot alone establishes neither broker collateral requirements nor
+option payment treatment. Never use a fresh listing to backfill earlier
+monetary terms or infer clearing times.
+
 ### Price variation between published settlements
 
 For a constant signed number of native contracts, use

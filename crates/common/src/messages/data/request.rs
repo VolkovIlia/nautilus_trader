@@ -68,6 +68,33 @@ impl RequestCustomData {
         }
     }
 
+    /// Select a single current observation from the client or the latest visible
+    /// catalog version when replaying without a connected client.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot is ambiguous or combined with a range.
+    pub fn current_snapshot(&self) -> anyhow::Result<bool> {
+        let Some(params) = &self.params else {
+            return Ok(false);
+        };
+
+        if !params.contains_key("current_snapshot") {
+            return Ok(false);
+        }
+
+        anyhow::ensure!(
+            params.get_bool("current_snapshot") == Some(true)
+                && params.len() == 1
+                && self.start.is_none()
+                && self.end.is_none()
+                && self.limit.is_none()
+                && self.data_type.identifier().is_some_and(|id| !id.is_empty())
+                && self.data_type.metadata().is_none_or(Params::is_empty),
+            "current snapshot requires one identifier without ranges or other parameters"
+        );
+        Ok(true)
+    }
+
     /// Returns the inclusive civil dates of an instrument-scoped daily request.
     ///
     /// The pair of parameters selects a page of up to 31 calendar dates. Its

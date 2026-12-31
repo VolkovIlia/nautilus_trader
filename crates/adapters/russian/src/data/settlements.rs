@@ -1,10 +1,10 @@
-//! Request complete ISS daily publications through the native custom data path.
+//! Request ISS derivative observations through the native custom data path.
 
 use jiff::civil::Date;
 use nautilus_model::data::{CustomData, CustomDataTrait, DataType};
 
 use super::*;
-use crate::moex::{MoexFuturesSettlement, MoexOptionSettlement};
+use crate::moex::{MoexContractSnapshot, MoexFuturesSettlement, MoexOptionSettlement};
 
 fn dates(request: &RequestCustomData) -> anyhow::Result<(Date, Date)> {
     request
@@ -16,9 +16,15 @@ fn selection(
     selections: &HashMap<BarType, Selection>,
     kind: &DataType,
 ) -> anyhow::Result<Security> {
-    let (market, board, suffix) = if kind.type_name() == MoexFuturesSettlement::type_name_static() {
+    let id = kind.identifier().context("missing derivative identifier")?;
+    let snapshot = kind.type_name() == MoexContractSnapshot::type_name_static();
+    let (market, board, suffix) = if kind.type_name() == MoexFuturesSettlement::type_name_static()
+        || (snapshot && id.ends_with("-SPBFUT.MOEX"))
+    {
         ("forts", "RFUD", "SPBFUT")
-    } else if kind.type_name() == MoexOptionSettlement::type_name_static() {
+    } else if kind.type_name() == MoexOptionSettlement::type_name_static()
+        || (snapshot && id.ends_with("-SPBOPT.MOEX"))
+    {
         ("options", "ROPD", "SPBOPT")
     } else {
         anyhow::bail!("unsupported ISS daily observation");
@@ -27,7 +33,6 @@ fn selection(
         kind.metadata().is_none_or(Params::is_empty),
         "unexpected settlement metadata"
     );
-    let id = kind.identifier().context("missing settlement identifier")?;
     let mut selected = None;
 
     for (bar_type, source) in selections {
@@ -53,9 +58,19 @@ async fn read(
     client: &MoexIssClient,
     security: &Security,
     kind: &DataType,
-    (from, to): (Date, Date),
+    range: Option<(Date, Date)>,
     policy: Option<&HistoricalCachePolicy>,
 ) -> anyhow::Result<Vec<CustomData>> {
+    let Some((from, to)) = range else {
+        anyhow::ensure!(
+            !policy.is_some_and(|p| p.offline),
+            "offline ISS client cannot fetch current contracts"
+        );
+        let row = client
+            .contract_snapshot(&security.board, &security.secid)
+            .await?;
+        return Ok(vec![CustomData::new(Arc::new(row), kind.clone())]);
+    };
     let archive: Option<(String, Vec<u8>)> = match policy {
         #[cfg(unix)]
         Some(policy) => Some(
@@ -115,7 +130,16 @@ impl RussianHistoryDataClient {
             anyhow::bail!("daily observations require ISS");
         };
         let security = selection(&self.selections, &request.data_type)?;
-        let range = dates(&request)?;
+        let snapshot = request.data_type.type_name() == MoexContractSnapshot::type_name_static();
+        anyhow::ensure!(
+            snapshot == request.current_snapshot()?,
+            "expected current_snapshot only for contract snapshots"
+        );
+        let range = if snapshot {
+            None
+        } else {
+            Some(dates(&request)?)
+        };
         let client = client.clone();
         let cancel = self.tasks.cancellation_token();
         self.spawn_request(request.request_id, None, |sender| async move {
@@ -143,7 +167,7 @@ impl RussianHistoryDataClient {
                 ))),
                 Err(_) => DataEvent::RequestFailed(DataRequestFailed {
                     request_id: request.request_id,
-                    reason: "ISS daily settlement request failed".to_owned(),
+                    reason: "ISS derivative request failed".to_owned(),
                     response: None,
                 }),
             };

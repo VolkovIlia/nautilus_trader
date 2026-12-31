@@ -16,6 +16,7 @@
 Check the public conversion of MOEX unit publications to clearing inputs.
 """
 
+import hashlib
 import json
 from datetime import datetime
 from decimal import Decimal
@@ -24,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
+from nautilus_trader.adapters.russian import MoexContractSnapshot
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexFuturesSettlement
 from nautilus_trader.adapters.russian import MoexOptionHistory
@@ -386,3 +388,92 @@ def test_daily_request_respects_trade_date_and_receipt(
 
     assert completed == [(True, None)]
     assert observed == ([("2026-12-29", received)] if available else [])
+
+
+@pytest.mark.parametrize("board", ["RFUD", "ROPD"])
+def test_contract_snapshot_as_of_strategy_clock(tmp_path: Path, board: str) -> None:
+    """
+    Replay the latest visible version and preserve each margin field.
+    """
+    columns = [
+        "SECID",
+        "BOARDID",
+        "MINSTEP",
+        "STEPPRICE",
+        "LASTTRADEDATE",
+        "LASTDELDATE",
+        "IMTIME",
+    ]
+
+    if board == "RFUD":
+        secid, suffix = "USDRUBF", "SPBFUT"
+        columns.append("INITIALMARGIN")
+    else:
+        secid, suffix = "SR280CA7", "SPBOPT"
+        columns.extend(["IMNP", "IMP", "IMBUY", "STRIKE", "OPTIONTYPE", "UNDERLYINGASSET"])
+
+    identifier = f"{secid}-{suffix}.MOEX"
+    kind = DataType("MoexContractSnapshot", None, identifier)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    received = 1_800_000_000_000_000_001
+    versions = []
+
+    for index in range(3):
+        date = "2100-01-01" if board == "RFUD" else "2027-01-20"
+        values = [secid, board, 0.01, 10, date, date, "2026-12-30 06:50:03", index]
+        if board == "ROPD":
+            values.extend([89.19, 3.76, 280, "C", "SBER"])
+
+        body = json.dumps({"securities": {"columns": columns, "data": [values]}}).encode()
+        snapshot = MoexContractSnapshot.from_response(body, received + index, board, secid)
+        assert snapshot.source_sha256 == hashlib.sha256(body).hexdigest()
+        (listing,) = MoexContractSnapshot.from_board_response(body, received + index, board)
+        assert listing.source_sha256 == snapshot.source_sha256
+        assert listing.instrument_id == snapshot.instrument_id
+        versions.append(CustomData(kind, snapshot))
+
+    catalog.write_custom_data(versions)
+    observed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.request_data(kind, MOEX_ISS_CLIENT_ID, params={"current_snapshot": True})
+
+        def on_historical_data(self, data: list[CustomData]) -> None:
+            observed.extend(data)
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            catalogs=[DataCatalogConfig(path=str(tmp_path))],
+        ),
+    )
+
+    try:
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data([versions[1]])
+        engine.run()
+    finally:
+        engine.dispose()
+
+    (result,) = observed
+    assert custom_data_backend_kind(result) == "native"
+    assert result.ts_init == result.ts_event == received + 1
+    row = result.data
+    assert str(row.instrument_id) == identifier
+    assert row.im_time == "2026-12-30 06:50:03"
+    assert Decimal(row.min_step) == Decimal("0.01")
+    assert Decimal(row.step_price) == 10
+    assert row.source_sha256 == versions[1].data.source_sha256
+    if board == "RFUD":
+        assert Decimal(row.initial_margin) == 1
+        assert row.imnp is row.imp is row.imbuy is row.strike is None
+    else:
+        assert row.initial_margin is None
+        assert Decimal(row.imnp) == 1
+        assert Decimal(row.imp) == Decimal("89.19")
+        assert Decimal(row.imbuy) == Decimal("3.76")
+        assert Decimal(row.strike) == 280
+        assert row.option_type == "C"
+        assert row.underlying_asset == "SBER"

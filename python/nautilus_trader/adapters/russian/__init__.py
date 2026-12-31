@@ -27,6 +27,7 @@ __all__ = [
     "TBANK_VENUE",
     "MoexBondBoard",
     "MoexCandleHistory",
+    "MoexContractSnapshot",
     "MoexDataClientConfig",
     "MoexDataClientFactory",
     "MoexFuturesHistory",

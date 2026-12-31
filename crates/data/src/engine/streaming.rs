@@ -446,12 +446,13 @@ impl DataEngine {
 
         // A daily page is atomic. Gaps between receipt timestamps cannot
         // determine which trading dates to fetch from an online client.
-        let trade_dates = match &req {
-            RequestCommand::Data(cmd) => cmd.trade_date_range()?,
-            _ => None,
+        // A live snapshot also requires a single client request.
+        let (trade_dates, snapshot) = match &req {
+            RequestCommand::Data(cmd) => (cmd.trade_date_range()?, cmd.current_snapshot()?),
+            _ => (None, false),
         };
 
-        if trade_dates.is_some() && self.get_client(req.client_id(), None).is_some() {
+        if (snapshot || trade_dates.is_some()) && self.get_client(req.client_id(), None).is_some() {
             return self.dispatch_request_to_client(req).map(|_| ());
         }
 
@@ -1031,9 +1032,23 @@ impl DataEngine {
                     .with_range(Some(start_ns), Some(end_ns))
                     .with_where_clause(where_clause),
                 )?;
+                let mut observations = custom_data_from_query_result(data)?;
+
+                let snapshot = cmd
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get_bool("current_snapshot"));
+
+                if snapshot == Some(true)
+                    && let Some(latest) = observations.iter().map(|row| row.data.ts_init()).max()
+                {
+                    observations.retain(|row| row.data.ts_init() == latest);
+                    anyhow::ensure!(observations.len() == 1, "ambiguous current snapshot");
+                }
+
                 Ok(build_custom_data_catalog_response(
                     cmd,
-                    custom_data_from_query_result(data)?,
+                    observations,
                     start_ns,
                     end_ns,
                     ts_init,

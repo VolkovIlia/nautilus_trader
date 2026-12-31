@@ -73,8 +73,8 @@ use crate::{
     history_cache::HistoryCache,
     market::{MarketMapping, TradeHistory, TradingStatus},
     moex::{
-        IssHistory, IssVolumeUnit, MoexFuturesSettlement, MoexIssClient, MoexOptionSettlement,
-        Security, register_moex_settlements,
+        IssHistory, IssVolumeUnit, MoexContractSnapshot, MoexFuturesSettlement, MoexIssClient,
+        MoexOptionSettlement, Security, register_moex_settlements,
     },
     order_journal::{OpeningOrderCoverage, OrderJournal, OrderSubmission, SubmissionSource},
     production_cash::{
@@ -671,6 +671,35 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Fetch a projected board with all RFUD or ROPD listings.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[MoexContractSnapshot]]", imports = ("typing",)))]
+    fn contract_board<'py>(&self, py: Python<'py>, board: String) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .contract_board(&board)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Fetch one current RFUD or ROPD reference observation.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexContractSnapshot]", imports = ("typing",)))]
+    fn contract_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        board: String,
+        secid: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .contract_snapshot(&board, &secid)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Download verified TQBR archive bytes and their SHA-256 digest.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
     fn share_archive<'py>(
@@ -1070,6 +1099,35 @@ type PySettlement = (
     Option<String>,
     Option<u64>,
 );
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl MoexContractSnapshot {
+    /// Decode all listings in a projected ISS securities response.
+    #[staticmethod]
+    #[pyo3(name = "from_board_response")]
+    fn py_from_board_response(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        board: &str,
+    ) -> PyResult<Vec<Self>> {
+        py.detach(|| Self::from_board_response(response, received_ns.into(), board))
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Decode a projected ISS securities table with the original receipt time.
+    #[staticmethod]
+    #[pyo3(name = "from_response")]
+    fn py_from_response(
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        board: &str,
+        secid: &str,
+    ) -> PyResult<Self> {
+        Self::from_response(response, received_ns.into(), board, secid).map_err(to_pyvalue_err)
+    }
+}
 
 macro_rules! daily_variation_methods {
     ($row:ident) => {
@@ -10855,13 +10913,16 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexDataClientFactory>()?;
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
+    m.add_class::<MoexContractSnapshot>()?;
     m.add_class::<MoexFuturesSettlement>()?;
     m.add_class::<MoexOptionSettlement>()?;
     register_moex_settlements();
+    ensure_rust_extractor_registered::<MoexContractSnapshot>().map_err(to_pyruntime_err)?;
     ensure_rust_extractor_registered::<MoexFuturesSettlement>().map_err(to_pyruntime_err)?;
     ensure_rust_extractor_registered::<MoexOptionSettlement>().map_err(to_pyruntime_err)?;
 
     for name in [
+        MoexContractSnapshot::type_name_static(),
         MoexFuturesSettlement::type_name_static(),
         MoexOptionSettlement::type_name_static(),
     ] {

@@ -1663,6 +1663,61 @@ fn test_request_funding_rates_dispatches_straight_to_client_with_no_catalog_regi
 
 #[cfg(feature = "streaming")]
 #[rstest]
+fn test_current_snapshot_selects_latest_visible_receipt(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = InstrumentId::from("RUST.TEST");
+    let data_type = DataType::new("RustTestCustomData", None, Some("RUST.TEST".to_owned()));
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    advance_clock_to(&clock, 2_000);
+    let mut engine = DataEngine::new(clock, cache, None);
+    let _dir = register_custom_catalog_with_data(
+        &mut engine,
+        "current-snapshot",
+        vec![
+            split_custom(data_type.clone(), instrument_id, 1_000, 1.0),
+            split_custom(data_type.clone(), instrument_id, 2_000, 2.0),
+            split_custom(data_type.clone(), instrument_id, 3_000, 3.0),
+        ],
+        Some((1_000, 3_000)),
+    );
+
+    let id = UUID4::new();
+    let (handler, saver) =
+        get_response_saving_handler::<CustomDataResponse>(Some(Ustr::from("current-snapshot")));
+    msgbus::register_response_handler(&id, handler);
+    let mut request = RequestCustomData::new(
+        client_id,
+        data_type,
+        None,
+        None,
+        None,
+        id,
+        UnixNanos::default(),
+        Some(params_from_json(json!({"current_snapshot": true}))),
+    );
+    assert!(request.current_snapshot().unwrap());
+    request.end = Some(UnixNanos::from(1_000).to_datetime_utc());
+    assert!(request.current_snapshot().is_err());
+    request.end = None;
+    engine
+        .execute_request(RequestCommand::Data(request))
+        .unwrap();
+
+    let received = saver.get_messages();
+    assert_eq!(received.len(), 1);
+    assert_eq!(
+        custom_values(&custom_response_payload(&received[0])),
+        vec![2.0]
+    );
+    assert_eq!(engine.request_pipeline_count(), 0);
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
 fn test_request_custom_data_catalog_only_serves_from_disk(
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,

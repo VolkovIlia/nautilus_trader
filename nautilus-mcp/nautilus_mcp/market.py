@@ -222,6 +222,31 @@ class ShareHistory(BaseModel):
     rows: list[ShareSession]
 
 
+class ExchangeContract(BaseModel):
+    """
+    Preserve current exchange fields independently of broker requirements.
+    """
+
+    source: Literal["moex_iss"] = "moex_iss"
+    broker_verified: Literal[False] = False
+    board: Literal["RFUD", "ROPD"]
+    secid: str
+    received_ns: str
+    source_sha256: str
+    min_step: str
+    step_price: str
+    last_trade_date: str
+    last_delivery_date: str
+    im_time_moscow: str | None
+    initial_margin: str | None
+    imnp: str | None
+    imp: str | None
+    imbuy: str | None
+    strike: str | None
+    option_type: str | None
+    underlying_asset: str | None
+
+
 class ExchangeHistory(BaseModel):
     """
     Return exchange observations without attributing them to a broker contract.
@@ -370,6 +395,7 @@ def register_market(
     reader = _MarketReader(catalog, client, lock, trade_cache)
     server.add_tool(reader.history_trades, name="market.history_trades", annotations=READ)
     server.add_tool(reader.share_history, name="market.share_history", annotations=READ)
+    server.add_tool(reader.iss_contract, name="derivatives.iss_contract", annotations=READ)
     server.add_tool(reader.iss_history, name="derivatives.iss_history", annotations=READ)
     server.add_tool(reader.option_model, name="derivatives.option_model", annotations=READ)
     server.add_tool(reader.option_history, name="derivatives.option_history", annotations=READ)
@@ -529,6 +555,52 @@ class _MarketReader:
                 )
                 for day, session, opening, high, low, close, volume, count, value in history.rows
             ],
+        )
+
+    async def iss_contract(
+        self,
+        board: Literal["RFUD", "ROPD"],
+        secid: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")],
+    ) -> ExchangeContract:
+        """
+        Read the current MOEX grid, contract dates and margin fields.
+
+        Check last_trade_date and im_time_moscow separately. Expired contracts and stale
+        margin values may remain listed. Do not infer past terms, broker requirements or
+        option payment treatment.
+
+        """
+        if self.lock.locked():
+            raise ValueError("Market data request in progress")
+
+        async with self.lock:
+            try:
+                client = MoexHistoryClient(timeout_secs=12)
+                row = await client.contract_snapshot(board, secid)
+            except (OSError, ValueError, RuntimeError, TypeError):
+                raise ValueError("Invalid or unavailable MOEX contract") from None
+
+        suffix = "SPBFUT" if board == "RFUD" else "SPBOPT"
+        if row.board != board or str(row.instrument_id) != f"{secid}-{suffix}.MOEX":
+            raise ValueError("Changed ISS contract")
+
+        return ExchangeContract(
+            board=board,
+            secid=secid,
+            received_ns=str(row.ts_init),
+            source_sha256=row.source_sha256,
+            min_step=row.min_step,
+            step_price=row.step_price,
+            last_trade_date=row.last_trade_date,
+            last_delivery_date=row.last_delivery_date,
+            im_time_moscow=row.im_time,
+            initial_margin=row.initial_margin,
+            imnp=row.imnp,
+            imp=row.imp,
+            imbuy=row.imbuy,
+            strike=row.strike,
+            option_type=row.option_type,
+            underlying_asset=row.underlying_asset,
         )
 
     async def iss_history(
