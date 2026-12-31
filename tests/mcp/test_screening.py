@@ -211,3 +211,44 @@ async def test_screening_requires_research_scope(
 
         for tool, params in requests:
             assert (await client.call_tool(tool, params)).isError
+
+
+@pytest.mark.asyncio
+async def test_preflight_rejects_overlapping_hourly_candles(
+    data: ParquetDataCatalog,
+    tmp_path: Path,
+) -> None:
+    """
+    Reject an old ISS series containing a premature hourly close.
+    """
+    from nautilus_mcp.history import register_history
+
+    data.write_bars(
+        [_bar(20, 10), _bar(20, 11), _bar(20, 12, offset=-(10**9)), _bar(23, 10), _bar(27, 16)],
+    )
+    with pytest.raises(ValueError, match="Invalid bar chronology"):
+        weekly_coverage(data, TRIAL)
+
+    server = FastMCP("screen")
+    register_history(server, tmp_path, {KEY})
+    register_screening(server, tmp_path, {KEY})
+    cutoff = str(_at(20, 13))
+
+    query = {
+        "instrument_id": KEY,
+        "interval": "1-HOUR",
+        "start_ns": str(_at(20, 9)),
+        "end_ns": cutoff,
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        raw = await client.call_tool("market.bars", query)
+        assert raw.structuredContent is not None
+        assert len(raw.structuredContent["result"]) == 3
+        assert (await client.call_tool("research.data", query | {"as_of_ns": cutoff})).isError
+        scan = await client.call_tool(
+            "research.scan",
+            {"instrument_ids": [KEY], "as_of_ns": cutoff, "lookback": 2},
+        )
+        assert scan.structuredContent is not None
+        assert scan.structuredContent["result"][0]["status"] == "invalid"

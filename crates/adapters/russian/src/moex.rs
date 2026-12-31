@@ -180,6 +180,19 @@ fn decode(
     Ok((table.data.len(), out))
 }
 
+fn validate_intervals(bars: &[Bar], minutes: usize) -> anyhow::Result<()> {
+    ordered(bars)?;
+    let period = u64::try_from(minutes)?
+        .checked_mul(60_000_000_000)
+        .context("ISS interval overflow")?;
+    anyhow::ensure!(
+        bars.windows(2)
+            .all(|pair| pair[1].ts_event.as_u64() - pair[0].ts_event.as_u64() >= period),
+        "overlapping ISS candles"
+    );
+    Ok(())
+}
+
 /// Explicit ISS volume semantics, sourced from the selected market and board.
 /// Never infer lots versus securities from the ticker.
 #[derive(Clone, Copy, Debug)]
@@ -644,7 +657,7 @@ impl MoexIssClient {
             });
 
             if count == 0 {
-                ordered(&all)?;
+                validate_intervals(&all, minutes)?;
                 return Ok(IssHistory { bars: all, pages });
             }
             offset = offset
@@ -1057,7 +1070,7 @@ impl IssHistory {
             offset = offset.checked_add(count).context("ISS offset overflow")?;
             result.append(&mut bars);
         }
-        ordered(&result)?;
+        validate_intervals(&result, minutes)?;
         anyhow::ensure!(
             result == self.bars,
             "normalized ISS history differs from retained bytes"
@@ -1255,6 +1268,19 @@ mod tests {
         assert_eq!(bars[0].ts_event, close);
         assert_eq!(bars[0].ts_init, close);
         assert!(decode(body, mapping(), from, to, close).is_err());
+    }
+
+    #[rstest::rstest]
+    fn rejects_overlapping_iss_intervals_across_pages() {
+        let body = br#"{"candles":{"columns":["volume","close","begin","open","end","low","high"],
+            "data":[[1,100,"2025-02-03 10:00:00",100,"2025-02-03 10:00:10",100,100]]}}"#;
+        let (from, to, received) = window();
+        let (_, first) = decode(body, mapping(), from, to, received).unwrap();
+        let mut next = first[0];
+        next.ts_event = UnixNanos::from(next.ts_event.as_u64() + 59_000_000_000);
+        assert!(validate_intervals(&[first[0], next], 1).is_err());
+        next.ts_event = received;
+        assert!(validate_intervals(&[first[0], next], 1).is_ok());
     }
 
     #[rstest::rstest]

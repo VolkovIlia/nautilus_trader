@@ -298,9 +298,9 @@ def _register_extracts(
             raise ValueError("Bar observed before its event")
 
         steps = [int(b.ts_event) - int(a.ts_event) for a, b in pairwise(rows)]
-        if any(step <= 0 for step in steps):
-            raise ValueError("Non-monotone event times")
         period = (60 if interval == "1-MINUTE" else 3600) * 10**9
+        if any(step < period for step in steps):
+            raise ValueError("Overlapping or unordered candle intervals")
 
         return Dataset(
             series=_series(identifiers, instrument_id, interval),

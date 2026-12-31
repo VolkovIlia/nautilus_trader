@@ -55,8 +55,16 @@ SECURITY = MoexSecurity("stock", "shares", "TQBR", "SBER")
 MAPPING = RussianBarMapping(BAR_TYPE, 2, 0, "1")
 
 
-def _archive(start=START, precision=2, multiplier="1", volume=30, *, last_second=3599):
-    end = start + HOUR
+def _archive(
+    start=START,
+    precision=2,
+    multiplier="1",
+    volume=30,
+    *,
+    last_second=3599,
+    second_start=None,
+):
+    end = start + (HOUR if second_start is None else 3 * HOUR)
     metadata = json.dumps(
         [
             "stock",
@@ -72,7 +80,6 @@ def _archive(start=START, precision=2, multiplier="1", volume=30, *, last_second
         ],
         separators=(",", ":"),
     ).encode()
-    archive = b"ISSHIST1" + struct.pack("<I", len(metadata)) + metadata + struct.pack("<I", 2)
     local_start = start + timedelta(hours=3)
 
     row = [
@@ -87,7 +94,25 @@ def _archive(start=START, precision=2, multiplier="1", volume=30, *, last_second
 
     received = int(end.timestamp()) * 10**9 + 1000
 
-    for offset, rows in enumerate(([row], [])):
+    pages = [[row]]
+
+    if second_start is not None:
+        second = local_start + timedelta(seconds=second_start)
+        pages.append(
+            [
+                [
+                    *row[:5],
+                    second.strftime("%Y-%m-%d %H:%M:%S"),
+                    (second + HOUR - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S"),
+                ],
+            ],
+        )
+    pages.append([])
+    archive = (
+        b"ISSHIST1" + struct.pack("<I", len(metadata)) + metadata + struct.pack("<I", len(pages))
+    )
+
+    for offset, rows in enumerate(pages):
         page = json.dumps(
             {
                 "candles": {
@@ -133,6 +158,34 @@ def test_iss_receipt_and_exclusive_close_are_distinct(last_second: int) -> None:
     assert observed.ts_init == history.receipts[0][0] == close + 1000
     assert modeled.ts_init == close + 10**9
     assert history.replay() == [observed]
+
+
+@pytest.mark.parametrize("second_start", [3599, 3600, 7200])
+def test_iss_hourly_page_boundaries(second_start: int) -> None:
+    """
+    Reject overlapping hourly pages while allowing adjacent or missing hours.
+    """
+    archive, digest = _archive(second_start=second_start)
+
+    def decode() -> MoexCandleHistory:
+        return MoexCandleHistory.from_archive(
+            archive,
+            digest,
+            security=SECURITY,
+            mapping=MAPPING,
+            start=START,
+            end=START + 3 * HOUR,
+        )
+
+    if second_start < 3600:
+        with pytest.raises(ValueError, match="overlapping ISS candles"):
+            decode()
+        return
+
+    history = decode()
+    assert history.to_archive() == (digest, archive)
+    first, second = history.replay()
+    assert second.ts_event - first.ts_event == second_start * 10**9
 
 
 def test_iss_rejects_tampering_and_wrong_board() -> None:

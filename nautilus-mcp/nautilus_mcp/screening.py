@@ -103,7 +103,8 @@ def _load(
     for bar in bars:
         if (
             str(bar.bar_type) != series
-            or not previous < bar.ts_event <= bar.ts_init
+            or not 0 < bar.ts_event <= bar.ts_init
+            or (previous and bar.ts_event - previous < HOUR)
             or not start <= bar.ts_init <= end
         ):
             raise ValueError("Invalid bar chronology")
