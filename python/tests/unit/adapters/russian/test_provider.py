@@ -1252,6 +1252,37 @@ def _future_listing(asset_type: str, underlying: str) -> dict:
     return row
 
 
+@pytest.mark.parametrize(
+    ("last", "end"),
+    [
+        (None, 31_536_000_000_000_000),
+        ("1970-12-31T16:00:00Z", 31_507_200_000_000_000),
+        ("1971-01-01T21:00:00Z", 31_536_000_000_000_000),
+    ],
+)
+def test_archived_future_trading_cutoff(last: str | None, end: int) -> None:
+    """
+    Preserve broker dates while limiting native matching to the trading window.
+    """
+    row = _future_listing("TYPE_SECURITY", "SBER")
+    if last is not None:
+        row["lastTradeDate"] = last
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
+    restored = TBankInstrumentProvider.from_snapshot_json(provider.snapshot_json())
+    key = restored.mappings[0][0]
+    size = Quantity.from_int(1)
+    quote = QuoteTick(key, Price.from_str("100.00"), Price.from_str("100.01"), size, size, 100, 101)
+    future = restored.load_futures_reference(json.dumps({"instrument": row}), 101, quote)
+    assert future.expiration_ns == end
+    window = restored.derivative_trading_window_ns(key)
+    if last is None:
+        assert window is None
+    else:
+        assert window is not None
+        assert window[2] == 31_536_000_000_000_000
+        assert min(window[1:]) == end
+
+
 def test_confirmed_future_margin_deadline(tmp_path: Path) -> None:
     """
     Expire additional exposure without releasing existing collateral.
@@ -1358,6 +1389,9 @@ def test_confirmed_future_margin_deadline(tmp_path: Path) -> None:
         load(observed, quote(start + 1), at, 25, 100)
 
     future = load(observed, ref, at, 500, 100)
+    window = provider.derivative_trading_window_ns(key)
+    assert window is not None
+    assert future.expiration_ns == window[1] < window[2]
     deadline = start + 100
     assert provider.confirmed_futures_margin(observed, at, 500, 100) == ("10.001", "15", deadline)
     assert provider.confirmed_futures_margin(observed, at, 20, 100)[2] == at
@@ -1370,6 +1404,7 @@ def test_confirmed_future_margin_deadline(tmp_path: Path) -> None:
     (stored,) = catalog.instruments([str(key)])
     assert isinstance(stored, FuturesContract)
     assert stored.info == future.info
+    assert stored.expiration_ns == window[1]
     denials = []
 
     class Reader(Strategy):

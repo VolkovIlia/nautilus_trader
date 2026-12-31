@@ -166,6 +166,13 @@ earlier of the two remaining boundaries. Session status and broker permissions
 are separate checks. Non-derivatives and snapshots lacking the last trade
 time return `None`. Unknown instrument IDs raise an error.
 
+The provider sets native `FuturesContract.expiration_ns` to the earlier of
+the last trading time and broker expiry. When the listing omits the last
+trading time, the native contract retains the broker expiry. Confirmed RFUD
+loads require both timestamps. The provider keeps the original pair for
+reconciliation. Regenerate older catalog definitions from their original
+listings before replaying expiration sessions.
+
 Rust `TBankInstrumentUniverse::derivative_underlying_id(id)` and Python
 `provider.derivative_underlying_id(id)` resolve the broker's
 `basicAssetPositionUid` to a unique selected listing. Missing position

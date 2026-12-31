@@ -230,6 +230,17 @@ pub(crate) fn definition(
                     == Some(tick_value),
                 "inexact futures price multiplier"
             );
+            // Matching must stop at the trading cutoff even when the broker
+            // dates expiration to the following day. Keep both in the provider.
+            let expiry = manifest.expected_expiry.context("missing futures expiry")?;
+            let listing = &verified.source["instrument"];
+            let end = if listing.get("lastTradeDate").is_some() {
+                DerivativeTradingWindow::from_listing(listing)?
+                    .last_trade
+                    .min(expiry)
+            } else {
+                expiry
+            };
             InstrumentAny::FuturesContract(
                 FuturesContract::builder()
                     .instrument_id(mapping.instrument)
@@ -246,7 +257,7 @@ pub(crate) fn definition(
                             .expected_activation
                             .context("missing futures activation")?,
                     )
-                    .expiration_ns(manifest.expected_expiry.context("missing futures expiry")?)
+                    .expiration_ns(end)
                     .currency(currency)
                     .price_precision(mapping.price_precision)
                     .price_increment(tick)
