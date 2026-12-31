@@ -26,6 +26,7 @@ import pytest
 
 from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexContractSnapshot
+from nautilus_trader.adapters.russian import MoexFuturesDescription
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexFuturesSettlement
 from nautilus_trader.adapters.russian import MoexIndicativeRate
@@ -552,3 +553,60 @@ def test_indicative_rates_replay_on_receipt(tmp_path: Path, visible: bool) -> No
     assert [(r.data.clearing, Decimal(r.data.rate)) for r in observed] == (
         [("tc", Decimal("82.081")), ("mc", Decimal("83.0028"))] if visible else []
     )
+
+
+def test_futures_description_preserves_units_at_receipt(tmp_path: Path) -> None:
+    """
+    Keep the currency of execution distinct from the unit used to quote an index.
+    """
+    fields = {
+        "SECID": "BTF7",
+        "GROUP": "futures_forts",
+        "TYPE": "futures",
+        "ASSETCODE": "BTC",
+        "FACEUNIT": "USD",
+        "UNIT": "Index level in USD",
+        "LOTSIZE": "1",
+        "FRSTTRADE": "2026-10-22",
+        "LSTTRADE": "2027-01-29",
+        "LSTDELDATE": "2027-01-29",
+    }
+
+    names = "name title value type sort_order is_hidden precision"
+    boards = (
+        "secid boardid title board_group_id market_id market engine_id engine is_traded "
+        "decimals history_from history_till listed_from listed_till is_primary currencyid unit"
+    )
+    board = ["BTF7", "RFUD", None, 45, 22, "forts", 4, "futures", 1, 0]
+
+    page = {
+        "description": {
+            "columns": names.split(),
+            "data": [[k, None, v, None, None, None, None] for k, v in fields.items()],
+        },
+        "boards": {
+            "columns": boards.split(),
+            "data": [[*board, None, None, "2026-10-21", None, 1, None, "P"]],
+        },
+    }
+
+    body = json.dumps(page).encode()
+    received = 1_798_000_000_000_000_001
+    card = MoexFuturesDescription.from_response(body, received, "BTF7")
+    kind = DataType("MoexFuturesDescription", None, str(card.instrument_id))
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_custom_data([CustomData(kind, card)])
+    (stored,) = catalog.query_custom_data(
+        NautilusDataType.Custom(kind.type_name),
+        [str(card.instrument_id)],
+    )
+    assert custom_data_backend_kind(stored) == "native"
+    assert stored.data.ts_init == stored.data.ts_event == received
+    assert stored.data.source_sha256 == hashlib.sha256(body).hexdigest()
+    assert stored.data.listed_from == "2026-10-21"
+    assert stored.data.first_trade_date == "2026-10-22"
+    assert stored.data.quotation == fields["UNIT"]
+    assert stored.data.face_unit == "USD"
+    assert stored.data.contract_lot == "1"
+    with pytest.raises(ValueError, match="unexpected ISS board identity"):
+        MoexFuturesDescription.from_response(body, received, "BTH7")

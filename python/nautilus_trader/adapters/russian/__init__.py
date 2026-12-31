@@ -30,6 +30,7 @@ __all__ = [
     "MoexContractSnapshot",
     "MoexDataClientConfig",
     "MoexDataClientFactory",
+    "MoexFuturesDescription",
     "MoexFuturesHistory",
     "MoexFuturesSettlement",
     "MoexHistoryClient",

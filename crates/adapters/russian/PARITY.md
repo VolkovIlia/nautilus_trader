@@ -2553,6 +2553,30 @@ records the valuation time in `ts_init`. Reference freshness is checked
 when building the definition. Refresh it before reuse. This check does
 not validate option margin or infer a broker permission to trade.
 
+### Futures quotation units
+
+Call `MoexIssClient::futures_description` or
+`await MoexHistoryClient().futures_description("APM7")` for the RFUD
+security card. A strategy with the corresponding ISS mapping can request
+the current or latest visible archived observation.
+
+```python
+kind = DataType("MoexFuturesDescription", None, "APM7-SPBFUT.MOEX")
+self.request_data(kind, MOEX_ISS_CLIENT_ID, params={"current_snapshot": True})
+```
+
+`MoexFuturesDescription.from_response(body, received_ns, secid)` verifies
+the RFUD board and security identity. Archive the resulting custom data
+with its original receipt time. Compare the instrument, last trade and
+delivery dates with the RFUD snapshot before using the card. The fields
+`face_unit`, `contract_lot` and `quotation` preserve FACEUNIT, LOTSIZE and
+the original UNIT text. The RFUD board listing date (`listed_from`) and
+the first trading date in the card (`first_trade_date`) may differ.
+Preserve each independently of broker activation. Execution currency can differ from the currency
+of broker cash postings. Keep the exchange lot distinct from broker
+basicAssetSize, especially for index contracts. A dated specification
+must establish how each quoted unit converts to a monetary tick.
+
 ### Indicative currency fixings
 
 Call `MoexIssClient::indicative_rates` in Rust or
