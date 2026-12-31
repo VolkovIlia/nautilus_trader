@@ -44,6 +44,7 @@ from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.common import DataResponse
 from nautilus_trader.common import Environment
+from nautilus_trader.common import GreeksCalculator
 from nautilus_trader.config import DataClientConfig
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.live import LiveNode
@@ -67,6 +68,8 @@ from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import OptionContract
+from nautilus_trader.model import OptionKind
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
@@ -1128,3 +1131,78 @@ def test_indicative_price_requires_visible_matching_fixing(
     ]:
         with pytest.raises(ValueError, match="fixing"):
             price(book, at, clock, rate)
+
+
+def test_moex_spread_expires_with_option_pair() -> None:
+    """
+    Reject an expired spread even when the reference and target futures still trade.
+    """
+    rub = Currency.from_str("RUB")
+    size = Quantity.from_int(1)
+    target = _reused_contract(InstrumentId.from_str("SiH7-SPBFUT.MOEX"), 1, 400)
+    reference = _reused_contract(InstrumentId.from_str("SiM7-SPBFUT.MOEX"), 1, 400)
+
+    def option(code: str, kind: OptionKind) -> OptionContract:
+        return OptionContract(
+            instrument_id=InstrumentId.from_str(f"{code}-SPBOPT.MOEX"),
+            raw_symbol=Symbol(code),
+            asset_class=AssetClass.FX,
+            underlying="SiH7",
+            underlying_instrument_id=target.id,
+            option_kind=kind,
+            strike_price=Price.from_str("100"),
+            strike_currency=rub,
+            quote_currency=rub,
+            settlement_currency=rub,
+            activation_ns=1,
+            expiration_ns=300,
+            price_precision=0,
+            price_increment=Price.from_str("1"),
+            multiplier=size,
+            lot_size=size,
+            ts_event=1,
+            ts_init=1,
+        )
+
+    call = option("SiC", OptionKind.CALL)
+    put = option("SiP", OptionKind.PUT)
+    seen = []
+
+    class Reader(Strategy):
+        calculator: GreeksCalculator
+
+        def on_start(self) -> None:
+            self.calculator = GreeksCalculator(self.cache, self.clock)
+            self.subscribe_quotes(reference.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == 200:
+                self.calculator.cache_futures_spread(call.id, put.id, reference.id)
+            seen.append(self.calculator.get_cached_futures_spread_price(target.id))
+
+    def quote(key: InstrumentId, value: str, at: int) -> QuoteTick:
+        price = Price.from_str(value)
+        return QuoteTick(key, price, price, size, size, at, at)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=target.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=rub,
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+
+        for instrument in (target, reference, call, put):
+            engine.add_instrument(instrument)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data([quote(call.id, "5", 110)])
+        engine.add_data([quote(put.id, "3", 120)])
+        engine.add_data([quote(reference.id, "105", 200), quote(reference.id, "106", 301)])
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert seen == [Price.from_str("102"), None]

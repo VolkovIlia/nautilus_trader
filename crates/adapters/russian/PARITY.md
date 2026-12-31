@@ -401,6 +401,17 @@ When valuing a MOEX option at an explicit time, the calculator excludes
 later cached greeks and later direct premium and underlying observations.
 A previously stored result alone does not establish freshness.
 
+For a futures spread derived from put-call parity, register both options,
+the reference future and the target future before calling
+`calculator.cache_futures_spread(call_id, put_id, reference_id)`.
+All four MOEX contracts must be active. A directly quoted target price
+is optional. The calculator checks the receipt times of both premiums,
+the reference price and any applicable yield curve. Read the implied
+price with `calculator.get_cached_futures_spread_price(target_id)`.
+A valuation before capture, an expired leg, a missing MOEX definition
+or a changed contract lifetime makes the stored spread unavailable.
+Recompute the spread with the appropriate contracts after a roll.
+
 A change to the captured final trading time, futures delivery type or underlying
 position UID requires a reviewed reference. Existing snapshots without these
 fields retain their original publication times. A legacy explicit live pin can

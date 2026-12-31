@@ -26,7 +26,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{
-        QuoteTick,
+        QuoteTick, YieldCurve,
         greeks::{
             GreeksData, OPTION_PRICING_YEAR, OptionGreekValues, OptionValuationError,
             PortfolioGreeks, black_scholes_greeks_checked, check_option_inputs,
@@ -859,6 +859,9 @@ impl GreeksCalculator {
         vol_beta_weights: Option<&HashMap<InstrumentId, f64>>,
     ) -> anyhow::Result<(GreeksData, f64, bool)> {
         let instrument_id = instrument.id();
+        let cutoff = instrument
+            .moex_derivative_lifetime()
+            .map(|_| valuation_time);
 
         if use_cached_greeks
             && let Some(cached_greeks) = self.cached_greeks_at(instrument, valuation_time)
@@ -867,9 +870,11 @@ impl GreeksCalculator {
             check_option_greeks_data(&cached_greeks)?;
             let db_dr = f64::from(u8::from(
                 flat_dividend_yield.is_some()
-                    || cache
-                        .yield_curve_for_instrument(&underlying_instrument_id)
-                        .is_some(),
+                    || curve_at_receipt(
+                        cache.yield_curve_for_instrument(&underlying_instrument_id),
+                        cutoff,
+                    )?
+                    .is_some(),
             ));
             return Ok((cached_greeks, db_dr, false));
         }
@@ -882,13 +887,15 @@ impl GreeksCalculator {
         let expiry_in_days = remaining.as_days().max(1) as i32;
         let expiry_in_years = remaining.as_secs_f64() / SECONDS_PER_YEAR;
         let cache = self.cache.borrow();
-        let interest_rate = cache
-            .yield_curve_ref(currency.code.as_str())
-            .map_or(flat_interest_rate, |curve| curve.get_rate(expiry_in_years));
-        let dividend_yield = cache
-            .yield_curve_for_instrument(&underlying_instrument_id)
-            .map(|curve| curve.get_rate(expiry_in_years))
-            .or(flat_dividend_yield);
+        let interest_rate =
+            curve_at_receipt(cache.yield_curve_ref(currency.code.as_str()), cutoff)?
+                .map_or(flat_interest_rate, |curve| curve.get_rate(expiry_in_years));
+        let dividend_yield = curve_at_receipt(
+            cache.yield_curve_for_instrument(&underlying_instrument_id),
+            cutoff,
+        )?
+        .map(|curve| curve.get_rate(expiry_in_years))
+        .or(flat_dividend_yield);
         drop(cache);
 
         let (cost_of_carry, db_dr) =
@@ -908,9 +915,6 @@ impl GreeksCalculator {
         {
             self.trade_source_prices(instrument, source, UnixNanos::from(until), valuation_time)?
         } else {
-            let cutoff = instrument
-                .moex_derivative_lifetime()
-                .map(|_| valuation_time);
             let premium = self
                 .price_at_receipt(&instrument_id, cutoff)
                 .ok_or_else(|| anyhow::anyhow!("No price available for {instrument_id}"))?;
@@ -1098,7 +1102,7 @@ impl GreeksCalculator {
         }
 
         if let Some((underlying_price, spread_currency)) =
-            self.cached_futures_spread_price(underlying_instrument_id)?
+            self.cached_futures_spread_price(underlying_instrument_id, cutoff)?
         {
             check_price_currency(underlying_instrument_id, spread_currency, currency)?;
             return price_as_f64(
@@ -1463,26 +1467,37 @@ impl GreeksCalculator {
             )?;
         }
 
-        let reference_future_price = self.get_price_object(&futures_instrument_id).ok_or_else(|| {
+        let now = self.clock.borrow().timestamp_ns();
+        let contracts = [
+            call_instrument_id,
+            put_instrument_id,
+            futures_instrument_id,
+            underlying_instrument_id,
+        ];
+        let binding = MoexSpread::capture(&cache, contracts, now)?;
+        let cutoff = binding.map(|_| now);
+        let reference_future_price = self.price_at_receipt(&futures_instrument_id, cutoff).ok_or_else(|| {
             anyhow::anyhow!(
                 "Cannot cache futures spread: no reference futures price for {futures_instrument_id}"
             )
         })?;
 
-        let call_price = self.get_price(&call_instrument_id)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "Cannot cache futures spread: missing option price for {call_instrument_id}"
-            )
-        })?;
+        let premium = |id| {
+            let price = self.price_at_receipt(&id, cutoff).ok_or_else(|| {
+                anyhow::anyhow!("Cannot cache futures spread: missing option price for {id}")
+            })?;
+            price_as_f64(price, id, "cached price")
+        };
+        let call_price = premium(call_instrument_id)?;
+        let put_price = premium(put_instrument_id)?;
 
-        let put_price = self.get_price(&put_instrument_id)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "Cannot cache futures spread: missing option price for {put_instrument_id}"
-            )
-        })?;
-
-        let implied_future_price =
-            self.calculate_implied_future_price(call_instrument, currency, call_price, put_price)?;
+        let implied_future_price = self.calculate_implied_future_price(
+            call_instrument,
+            currency,
+            call_price,
+            put_price,
+            now,
+        )?;
         let spread = implied_future_price
             - price_as_f64(
                 reference_future_price,
@@ -1511,6 +1526,7 @@ impl GreeksCalculator {
                 reference_id: futures_instrument_id,
                 spread: spread_price,
                 currency,
+                binding,
             },
         );
 
@@ -1560,17 +1576,17 @@ impl GreeksCalculator {
         currency: Currency,
         call_price: f64,
         put_price: f64,
+        now: UnixNanos,
     ) -> anyhow::Result<f64> {
-        let now = self.clock.borrow().timestamp_ns();
         let expiration = option_expiration(call_instrument, now)?;
         let expiry_in_years = (expiration - now).as_secs_f64() / SECONDS_PER_YEAR;
-        let interest_rate = self
-            .cache
-            .borrow()
-            .yield_curve_ref(currency.code.as_str())
-            .map_or(DEFAULT_INTEREST_RATE, |curve| {
-                curve.get_rate(expiry_in_years)
-            });
+        let cache = self.cache.borrow();
+        let cutoff = call_instrument.moex_derivative_lifetime().map(|_| now);
+        let interest_rate =
+            curve_at_receipt(cache.yield_curve_ref(currency.code.as_str()), cutoff)?
+                .map_or(DEFAULT_INTEREST_RATE, |curve| {
+                    curve.get_rate(expiry_in_years)
+                });
 
         let strike = price_as_f64(
             call_instrument.strike_price().unwrap_or_default(),
@@ -1591,7 +1607,7 @@ impl GreeksCalculator {
         &self,
         underlying_instrument_id: InstrumentId,
     ) -> Option<Price> {
-        match self.cached_futures_spread_price(underlying_instrument_id) {
+        match self.cached_futures_spread_price(underlying_instrument_id, None) {
             Ok(price) => price.map(|(price, _)| price),
             Err(e) => {
                 log::warn!(
@@ -1605,11 +1621,13 @@ impl GreeksCalculator {
     fn cached_futures_spread_price(
         &self,
         underlying_instrument_id: InstrumentId,
+        cutoff: Option<UnixNanos>,
     ) -> anyhow::Result<Option<(Price, Currency)>> {
         let Some(FuturesSpreadPrice {
             reference_id,
             spread,
             currency,
+            binding,
         }) = self
             .cached_futures_spreads
             .borrow()
@@ -1625,7 +1643,16 @@ impl GreeksCalculator {
             return Ok(None);
         }
 
-        let Some(reference_price) = self.get_price_object(&reference_id) else {
+        let cutoff = if let Some(binding) = binding {
+            let at = cutoff.unwrap_or_else(|| self.clock.borrow().timestamp_ns());
+            if !binding.visible(&cache, at) {
+                return Ok(None);
+            }
+            Some(at)
+        } else {
+            cutoff
+        };
+        let Some(reference_price) = self.price_at_receipt(&reference_id, cutoff) else {
             return Ok(None);
         };
 
@@ -1719,6 +1746,69 @@ struct FuturesSpreadPrice {
     reference_id: InstrumentId,
     spread: Price,
     currency: Currency,
+    binding: Option<MoexSpread>,
+}
+
+// A spread depends on two options, a reference future, and the target future.
+// A reused exchange symbol can outlive any one of those four definitions.
+#[derive(Clone, Copy, Debug)]
+struct MoexSpread {
+    at: UnixNanos,
+    contracts: [InstrumentId; 4],
+    windows: [Option<(UnixNanos, UnixNanos)>; 4],
+}
+
+impl MoexSpread {
+    fn capture(
+        cache: &Cache,
+        contracts: [InstrumentId; 4],
+        at: UnixNanos,
+    ) -> anyhow::Result<Option<Self>> {
+        if !contracts.iter().any(|id| {
+            id.venue.as_str() == "MOEX"
+                && (id.symbol.as_str().ends_with("-SPBFUT")
+                    || id.symbol.as_str().ends_with("-SPBOPT"))
+        }) {
+            return Ok(None);
+        }
+
+        let mut windows = [None; 4];
+
+        for (index, id) in contracts.iter().enumerate() {
+            if id.venue.as_str() != "MOEX" {
+                continue;
+            }
+
+            let instrument = cache.try_instrument(id)?;
+            let window = instrument
+                .moex_derivative_lifetime()
+                .ok_or_else(|| anyhow::anyhow!("Missing MOEX contract lifetime for {id}"))?;
+            anyhow::ensure!(
+                window.contains(&at) && instrument.ts_init() <= at,
+                "Inactive MOEX spread contract {id}"
+            );
+            windows[index] = Some((window.start, window.end));
+        }
+
+        Ok(Some(Self {
+            at,
+            contracts,
+            windows,
+        }))
+    }
+
+    fn visible(&self, cache: &Cache, at: UnixNanos) -> bool {
+        self.at <= at
+            && self.contracts.iter().zip(self.windows).all(|(id, window)| {
+                window.is_none_or(|(start, end)| {
+                    at < end
+                        && cache.instrument(id).is_some_and(|instrument| {
+                            instrument.ts_init() <= at
+                                && instrument.moex_derivative_lifetime() == Some(start..end)
+                        })
+                })
+            })
+    }
 }
 
 fn explicit_underlying_id(instrument: &InstrumentAny) -> Option<InstrumentId> {
@@ -1856,6 +1946,20 @@ fn option_valuation_currency(instrument: &InstrumentAny) -> Result<Currency, Opt
         instrument.id(),
         reason,
     ))
+}
+
+fn curve_at_receipt(
+    curve: Option<&YieldCurve>,
+    cutoff: Option<UnixNanos>,
+) -> anyhow::Result<Option<&YieldCurve>> {
+    if let (Some(curve), Some(at)) = (curve, cutoff) {
+        anyhow::ensure!(
+            curve.ts_event <= curve.ts_init && curve.ts_init <= at,
+            "Yield curve unavailable at MOEX valuation time"
+        );
+    }
+
+    Ok(curve)
 }
 
 fn check_futures_spread_reference(
@@ -5888,6 +5992,135 @@ mod tests {
         GreeksCalculator::new(cache, clock)
     }
 
+    fn moex_spread() -> (GreeksCalculator, [InstrumentId; 4]) {
+        let expiry = spread_expiry_ns();
+        let mut call = spread_call();
+        let mut put = spread_put();
+        call.id = InstrumentId::from("MIXC-SPBOPT.MOEX");
+        put.id = InstrumentId::from("MIXP-SPBOPT.MOEX");
+        let target = future_with_expiration("MXH4-SPBFUT.MOEX", "MXH4", expiry);
+        let reference = future_with_expiration("MXM4-SPBFUT.MOEX", "MXM4", expiry);
+        call.underlying_instrument_id = Some(target.id);
+        put.underlying_instrument_id = Some(target.id);
+        let ids = [call.id, put.id, reference.id, target.id];
+        let calculator = spread_calculator(
+            vec![
+                call.into_any(),
+                put.into_any(),
+                reference.into_any(),
+                target.into_any(),
+            ],
+            vec![
+                spread_quote(ids[0], "8.50"),
+                spread_quote(ids[1], "3.33"),
+                spread_quote(ids[2], "155.00"),
+            ],
+        );
+        (calculator, ids)
+    }
+
+    #[rstest]
+    #[case::call(0)]
+    #[case::put(1)]
+    #[case::reference(2)]
+    #[case::target(3)]
+    fn test_moex_spread_rejects_replaced_definition(#[case] changed: usize) {
+        let (calculator, ids) = moex_spread();
+        let [call, put, reference, target] = ids;
+        let price = calculator
+            .cache_futures_spread(call, put, reference)
+            .unwrap();
+        assert_eq!(
+            calculator.get_cached_futures_spread_price(target),
+            Some(price)
+        );
+        let mut cache = calculator.cache.borrow_mut();
+        let mut replacement = cache.instrument(&ids[changed]).unwrap().clone();
+        let revised = spread_expiry_ns() + DurationNanos::from_days(1);
+
+        match &mut replacement {
+            InstrumentAny::FuturesContract(f) => f.expiration_ns = revised,
+            InstrumentAny::OptionContract(o) => o.expiration_ns = revised,
+            _ => unreachable!(),
+        }
+        cache.add_instrument(replacement).unwrap();
+        drop(cache);
+        assert!(calculator.get_cached_futures_spread_price(target).is_none());
+    }
+
+    #[rstest]
+    #[case::call(0)]
+    #[case::put(1)]
+    #[case::reference(2)]
+    fn test_moex_spread_rejects_future_receipt(#[case] changed: usize) {
+        let (calculator, ids) = moex_spread();
+        let [call, put, reference, target] = ids;
+        let mut quote = spread_quote(ids[changed], "12.00");
+        quote.ts_init = spread_now_ns() + DurationNanos::from_secs(1);
+        calculator.cache.borrow_mut().add_quote(quote).unwrap();
+        assert!(
+            calculator
+                .cache_futures_spread(call, put, reference)
+                .is_err()
+        );
+        assert!(calculator.get_cached_futures_spread_price(target).is_none());
+    }
+
+    #[rstest]
+    fn test_moex_spread_rejects_future_reference_after_capture() {
+        let (calculator, [call, put, reference, target]) = moex_spread();
+        calculator
+            .cache_futures_spread(call, put, reference)
+            .unwrap();
+        let mut quote = spread_quote(reference, "154.00");
+        quote.ts_init = spread_now_ns() + DurationNanos::from_secs(1);
+        calculator.cache.borrow_mut().add_quote(quote).unwrap();
+        assert!(calculator.get_cached_futures_spread_price(target).is_none());
+    }
+
+    #[rstest]
+    fn test_moex_spread_obeys_valuation_window() {
+        let (calculator, [call, put, reference, target]) = moex_spread();
+        let now = spread_now_ns();
+        let implied = calculator
+            .cache_futures_spread(call, put, reference)
+            .unwrap();
+        let price_at = |at| {
+            calculator
+                .cached_futures_spread_price(target, Some(at))
+                .unwrap()
+        };
+        assert!(price_at(now - DurationNanos::from_secs(1)).is_none());
+        assert_eq!(price_at(now), Some((implied, Currency::USD())));
+        assert!(price_at(spread_expiry_ns()).is_none());
+    }
+
+    #[rstest]
+    fn test_moex_spread_rejects_late_curve() {
+        let (calculator, [call, put, reference, target]) = moex_spread();
+        let now = spread_now_ns();
+        let curve = YieldCurve::new(
+            "USD".to_string(),
+            vec![0.0, 0.1, 0.2],
+            vec![0.1, 0.2, 0.3],
+            now,
+            now + DurationNanos::from_secs(1),
+        );
+        calculator
+            .cache
+            .borrow_mut()
+            .add_yield_curve(curve)
+            .unwrap();
+        assert!(
+            calculator
+                .cache_futures_spread(call, put, reference)
+                .unwrap_err()
+                .to_string()
+                .contains("Yield curve unavailable")
+        );
+        assert!(calculator.get_cached_futures_spread_price(target).is_none());
+    }
+
     fn spread_instruments() -> Vec<InstrumentAny> {
         vec![
             InstrumentAny::OptionContract(spread_call()),
@@ -5945,7 +6178,7 @@ mod tests {
             .unwrap();
 
         let price = calculator
-            .calculate_implied_future_price(&call, Currency::USD(), 8.50, 3.33)
+            .calculate_implied_future_price(&call, Currency::USD(), 8.50, 3.33, now)
             .unwrap();
         let cached_price = calculator
             .cache_futures_spread(call_id, put_id, reference_id)
