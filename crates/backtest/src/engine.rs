@@ -937,7 +937,7 @@ pub struct BacktestEngine {
     venues: IndexMap<Venue, Rc<RefCell<SimulatedExchange>>>,
     exec_clients: Vec<BacktestExecutionClient>,
     initial_instruments: Option<AHashMap<InstrumentId, InitialInstrument>>,
-    pending_depth: AHashSet<InstrumentId>,
+    pending_depth: AHashMap<InstrumentId, PendingDepth>,
     has_book_processed: AHashSet<InstrumentId>,
     data_iterator: BacktestDataIterator,
     replay_metadata: ReplayDataMetadata,
@@ -1041,7 +1041,7 @@ impl BacktestEngine {
             venues: IndexMap::new(),
             exec_clients: Vec::new(),
             initial_instruments: None,
-            pending_depth: AHashSet::new(),
+            pending_depth: AHashMap::new(),
             has_book_processed: AHashSet::new(),
             data_iterator: BacktestDataIterator::new(),
             replay_metadata: ReplayDataMetadata::default(),
@@ -3606,10 +3606,7 @@ impl BacktestEngine {
         let metadata = &mut self.replay_metadata;
 
         for id in &metadata.has_data {
-            if metadata.has_book_data.contains(id)
-                || metadata.status_only.contains(id)
-                || self.has_book_processed.contains(id)
-            {
+            if metadata.has_book_data.contains(id) || self.has_book_processed.contains(id) {
                 continue;
             }
 
@@ -3634,6 +3631,11 @@ impl BacktestEngine {
              `engine.add_data(..., sort=true)` before running"
         );
 
+        // A failed startup can be retried with a different catalog selection.
+        if self.run_id.is_none() {
+            self.pending_depth.clear();
+        }
+
         for exchange in self.venues.values() {
             let exchange = exchange.borrow();
             let book_type_has_depth = exchange.book_type() as u8 > BookType::L1_MBP as u8;
@@ -3650,12 +3652,16 @@ impl BacktestEngine {
                     && !self.has_book_processed.contains(instrument_id);
 
                 if has_data && missing_book_data {
-                    // Require actual replay of the book before the stream completes.
-                    if streaming
-                        && (self.replay_metadata.status_only.contains(instrument_id)
-                            || self.replay_metadata.queued_books.contains(instrument_id))
-                    {
-                        self.pending_depth.insert(*instrument_id);
+                    if streaming && self.replay_metadata.queued_books.contains(instrument_id) {
+                        self.pending_depth
+                            .insert(*instrument_id, PendingDepth::Queued);
+                        continue;
+                    }
+
+                    if streaming && self.replay_metadata.status_only.contains(instrument_id) {
+                        self.pending_depth
+                            .entry(*instrument_id)
+                            .or_insert(PendingDepth::Unconfirmed);
                         continue;
                     }
                     anyhow::bail!(
@@ -4147,6 +4153,8 @@ impl BacktestEngine {
             anyhow::bail!("{error}");
         }
 
+        // Capture the replay stop before shutdown callbacks can request one.
+        let interrupted = self.kernel.is_shutdown_requested();
         self.end_impl().map_err(|e| {
             if is_catalog_read_timeout(&e) {
                 self.abort_catalog_read(&e);
@@ -4169,9 +4177,12 @@ impl BacktestEngine {
 
         self.kernel.seal_event_store()?;
 
-        for id in &self.pending_depth {
+        for (id, depth) in &self.pending_depth {
+            // A strategy can stop before the first confirmed book. Never
+            // consume a future update to satisfy this validation.
             anyhow::ensure!(
-                self.has_book_processed.contains(id),
+                self.has_book_processed.contains(id)
+                    || (interrupted && matches!(depth, PendingDepth::Queued)),
                 "No order book data found for instrument '{id}' after streaming instrument status or market data"
             );
         }
@@ -6440,6 +6451,11 @@ impl BacktestEngine {
 enum ReplayMode {
     OneShot,
     Streaming,
+}
+
+enum PendingDepth {
+    Unconfirmed,
+    Queued,
 }
 
 #[cfg_attr(feature = "streaming", derive(Clone))]

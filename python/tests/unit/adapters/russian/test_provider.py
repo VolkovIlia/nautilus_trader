@@ -19971,3 +19971,92 @@ def test_moex_full_order_log_reaches_strategy_at_bucket_close(
         ]
     finally:
         node.dispose()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("with_depth", [False, True])
+def test_cash_equity_shutdown_before_opening_depth(
+    tmp_path: Path,
+    chunk_size: int | None,
+    with_depth: bool,
+) -> None:
+    """
+    Stop on opening status without exposing future liquidity or hiding missing L2.
+    """
+    equity = _cash_equity("share")
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([equity])
+    catalog.write_instrument_statuses(
+        [InstrumentStatus(equity.id, MarketStatusAction.TRADING, 150, 150, is_trading=True)],
+    )
+
+    if with_depth:
+        bid = BookOrder(OrderSide.BUY, Price.from_str("99.00"), Quantity.from_int(10), 0)
+        catalog.write_order_book_depths(
+            [
+                OrderBookDepth(
+                    equity.id,
+                    [bid],
+                    [],
+                    [1],
+                    [],
+                    RecordFlag.F_SNAPSHOT.value | RecordFlag.F_LAST.value,
+                    1,
+                    200,
+                    300,
+                ),
+            ],
+        )
+
+    observed = []
+
+    class OpeningProbe(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_instrument_status(equity.id)
+            self.subscribe_book_depth(equity.id, BookType.L2_MBP, depth=10, managed=True)
+
+        def on_instrument_status(self, event: InstrumentStatus) -> None:
+            observed.append(event.ts_init)
+            self.shutdown_system("Stop at the opening status")
+
+        def on_book_depth(self, depth: OrderBookDepth) -> None:
+            observed.append(depth.ts_init)
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                book_type=BookType.L2_MBP,
+                base_currency=Currency.from_str("RUB"),
+                starting_balances=["2000 RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=kind,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=equity.id,
+            )
+            for kind in (NautilusDataType.InstrumentStatus, NautilusDataType.OrderBookDepth)
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        node.add_strategy(config.id, OpeningProbe(StrategyConfig()))
+        if with_depth:
+            assert len(node.run()) == 1
+            assert observed == [150]
+        else:
+            with pytest.raises(RuntimeError, match="No order book data found"):
+                node.run()
+    finally:
+        node.dispose()
