@@ -2452,6 +2452,17 @@ monetary values. Keep them separate from fractional `FundingRateUpdate`
 observations. These rows alone cannot establish clearing times or authorize
 cash movements.
 
+For a perpetual contract, call
+`row.funding_kopecks(specifications_json, self.clock.timestamp_ns())`
+on the `MoexFuturesSettlement` payload in a strategy. In Rust pass
+a slice of `PerpetualSpecification` and the current `UnixNanos`.
+Supply the same dated specifications as for `MoexFuturesHistory.funding_kopecks`.
+The event method requires a received observation and exactly one
+specification covering that date and visible at the supplied time.
+It returns signed kopecks per contract. The history method remains
+retrospective. Both require caller-authenticated perpetual terms.
+A missing swap amount is distinct from a published zero.
+
 ### Daily perpetual futures clearing
 
 Supply daily `FuturesClearingMark.perpetual` evidence for a MOEX perpetual

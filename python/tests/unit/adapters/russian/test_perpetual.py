@@ -25,6 +25,7 @@ import pytest
 
 from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexFuturesHistory
+from nautilus_trader.adapters.russian import MoexFuturesSettlement
 from nautilus_trader.adapters.russian import MoexOptionHistory
 from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngine
@@ -168,6 +169,17 @@ def test_daily_settlements_reach_strategy(
     assert not catalog.query_custom_data(lookup, [identifier], end=received - 1)
     loaded = catalog.query_custom_data(lookup, [identifier], start=received, end=received)
     assert len(loaded) == 2
+
+    terms = {
+        **SPEC,
+        "secid": "USDRUBF",
+        "from": "2026-12-01",
+        "till": "2026-12-31",
+        "available_at": received,
+    }
+
+    specifications = json.dumps([terms])
+    funding = []
     observed = []
 
     class Reader(Strategy):
@@ -176,6 +188,9 @@ def test_daily_settlements_reach_strategy(
 
         def on_data(self, data: CustomData) -> None:
             observed.append(data)
+            row = data.data
+            if isinstance(row, MoexFuturesSettlement) and row.swap_rate_rub is not None:
+                funding.append(row.funding_kopecks(specifications, self.clock.timestamp_ns()))
 
     engine_config = BacktestEngineConfig(bypass_logging=True, run_analysis=False)
     strategy = Reader(StrategyConfig())
@@ -230,7 +245,15 @@ def test_daily_settlements_reach_strategy(
     assert last.trade_date == "2026-12-29"
     assert str(first.instrument_id) == identifier
     assert first.source_sha256 == history.source_sha256
+
     if board == "RFUD":
+        assert funding == [-123]
+        with pytest.raises(ValueError, match="unavailable RFUD"):
+            first.funding_kopecks(specifications, received - 1)
+        with pytest.raises(ValueError, match="missing RFUD funding"):
+            last.funding_kopecks(specifications, received)
+        with pytest.raises(ValueError, match="missing dated"):
+            first.funding_kopecks(json.dumps([{**terms, "available_at": received + 1}]), received)
         assert Decimal(first.swap_rate_rub) == Decimal("-0.12285")
         assert first.swap_rate_curr == "0"
         assert last.swap_rate_rub is None

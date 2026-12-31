@@ -485,13 +485,15 @@ async def test_live_node_delivers_iss_history_after_request_end(
         _load(volume=40).publish_to_cache(tmp_path)
     expected = history.replay()
     end = START + HOUR
-    options = {}
+    terms_json = None
+    volume_units = None
 
     if dated:
         second = _load(end, 3, "10")
         second.publish_to_cache(tmp_path)
         expected.extend(second.replay())
-        options = {"terms_json": _dated_terms(), "volume_units": ["lots"]}
+        terms_json = _dated_terms()
+        volume_units = ["lots"]
         end += HOUR
 
     received = []
@@ -514,7 +516,8 @@ async def test_live_node_delivers_iss_history_after_request_end(
         [(MAPPING, SECURITY)],
         cache_directory=tmp_path,
         offline=True,
-        **options,
+        terms_json=terms_json,
+        volume_units=volume_units,
     )
 
     assert config.cache_directory == tmp_path
@@ -605,7 +608,9 @@ def test_data_config_readback_preserves_calendar_policy() -> None:
         calendars = source.calendars
         assert calendars is not None
         restored = calendars.pop()
-        assert len(source.calendars) == 1
+        fresh = source.calendars
+        assert fresh is not None
+        assert len(fresh) == 1
         report = restored.assess(
             [],
             board="TQBR",
@@ -700,7 +705,9 @@ def test_tbank_minute_calendar_keeps_only_the_final_auction_minute() -> None:
         calendars=[calendar],
     )
 
-    restored = config.calendars[0]
+    calendars = config.calendars
+    assert calendars is not None
+    restored = calendars[0]
     report = restored.assess([], board="TQBR", start_ns=_ns(0), end_ns=_ns(2), as_of_ns=_ns(2))
     assert report.missing_full_slots == [_ns(0) + minute * i for i in [1, 2, 60, 61, 62]]
 
@@ -794,7 +801,8 @@ async def test_live_node_calendar_policy_controls_outside_session_delivery(
     """
     history = _load()
     history.publish_to_cache(tmp_path)
-    options = {}
+    terms_json = None
+    volume_units = None
     end = START + HOUR
     expected = history.replay()
 
@@ -802,7 +810,8 @@ async def test_live_node_calendar_policy_controls_outside_session_delivery(
         # The first bar is outside the session, even though only the second is requested.
         second = _load(end, 3, "10")
         second.publish_to_cache(tmp_path)
-        options = {"terms_json": _dated_terms(), "volume_units": ["lots"]}
+        terms_json = _dated_terms()
+        volume_units = ["lots"]
         expected = second.replay()
         end += HOUR
 
@@ -832,7 +841,8 @@ async def test_live_node_calendar_policy_controls_outside_session_delivery(
         cache_directory=tmp_path,
         offline=True,
         calendars=[calendar],
-        **options,
+        terms_json=terms_json,
+        volume_units=volume_units,
     )
 
     node = (

@@ -1071,6 +1071,19 @@ type PySettlement = (
     Option<u64>,
 );
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl MoexFuturesSettlement {
+    /// Calculate signed funding per contract using only evidence visible at the strategy clock.
+    #[pyo3(name = "funding_kopecks")]
+    fn py_funding_kopecks(&self, specifications_json: &str, as_of_ns: u64) -> PyResult<i64> {
+        let specs: Vec<crate::moex::PerpetualSpecification> =
+            serde_json::from_str(specifications_json).map_err(to_pyvalue_err)?;
+        self.funding_kopecks(&specs, as_of_ns.into())
+            .map_err(to_pyvalue_err)
+    }
+}
+
 /// Daily RFUD history with signed exchange funding amounts and original receipt clock.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(

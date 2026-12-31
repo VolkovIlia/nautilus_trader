@@ -6,7 +6,7 @@ use nautilus_model::financial::PerpetualSettlement;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{IssFuturesHistory, digest};
+use super::{IssFuturesHistory, MoexFuturesSettlement, daily, digest};
 use crate::common::segment;
 
 /// Explicit tie rule for funding at exactly half a kopeck.
@@ -149,6 +149,69 @@ impl PerpetualSpecification {
     }
 }
 
+fn validate_specs(secid: &str, specifications: &[PerpetualSpecification]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=31).contains(&specifications.len()),
+        "expected one to 31 perpetual specifications"
+    );
+
+    for spec in specifications {
+        spec.check(secid, spec.from)?;
+    }
+    Ok(())
+}
+
+fn contract_funding(
+    specifications: &[PerpetualSpecification],
+    date: Date,
+    amount: Option<Decimal>,
+    as_of: Option<UnixNanos>,
+) -> anyhow::Result<i64> {
+    let mut matching = specifications.iter().filter(|s| {
+        (s.from..=s.till).contains(&date) && as_of.is_none_or(|at| s.available_at <= at)
+    });
+    let spec = matching
+        .next()
+        .context("missing dated perpetual specification")?;
+    anyhow::ensure!(
+        matching.next().is_none(),
+        "ambiguous perpetual specification"
+    );
+    spec.kopecks(amount.context("missing RFUD funding")?, true)
+}
+
+impl MoexFuturesSettlement {
+    /// Calculate signed funding per contract from evidence visible at the strategy clock.
+    /// The caller authenticates the specifications. This calculation has no cash effect.
+    ///
+    /// # Errors
+    /// Returns an error if the observation is invalid or unavailable, the visible
+    /// specification is missing or ambiguous, or the amount cannot be converted.
+    pub fn funding_kopecks(
+        &self,
+        specifications: &[PerpetualSpecification],
+        as_of: UnixNanos,
+    ) -> anyhow::Result<i64> {
+        evidence(self.ts_init, &self.source_sha256)?;
+        anyhow::ensure!(
+            self.ts_event == self.ts_init && self.ts_init <= as_of,
+            "invalid or unavailable RFUD receipt"
+        );
+        let id = self.instrument_id.to_string();
+        let secid = id
+            .strip_suffix("-SPBFUT.MOEX")
+            .context("expected MOEX futures identifier")?;
+        let date = self.trade_date.parse::<Date>()?;
+        anyhow::ensure!(
+            date.to_string() == self.trade_date,
+            "invalid RFUD trade date"
+        );
+        daily::validate(secid, date, date, self.ts_init)?;
+        validate_specs(secid, specifications)?;
+        contract_funding(specifications, date, self.swap_rate_rub, Some(as_of))
+    }
+}
+
 impl IssFuturesHistory {
     /// Calculate retrospective signed RUB funding per native contract on every RFUD date.
     /// Each row requires exactly one operator-authenticated specification.
@@ -160,28 +223,12 @@ impl IssFuturesHistory {
         &self,
         specifications: &[PerpetualSpecification],
     ) -> anyhow::Result<Vec<(Date, i64)>> {
-        anyhow::ensure!(
-            (1..=31).contains(&specifications.len()),
-            "expected one to 31 perpetual specifications"
-        );
-
-        for spec in specifications {
-            spec.check(&self.secid, spec.from)?;
-        }
+        validate_specs(&self.secid, specifications)?;
         let mut result = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
-            let mut matching = specifications
-                .iter()
-                .filter(|s| (s.from..=s.till).contains(&row.trade_date));
-            let spec = matching
-                .next()
-                .context("missing dated perpetual specification")?;
-            anyhow::ensure!(
-                matching.next().is_none(),
-                "ambiguous perpetual specification"
-            );
-            let funding = row.swap_rate_rub.context("missing RFUD funding")?;
-            result.push((row.trade_date, spec.kopecks(funding, true)?));
+            let funding =
+                contract_funding(specifications, row.trade_date, row.swap_rate_rub, None)?;
+            result.push((row.trade_date, funding));
         }
         Ok(result)
     }
@@ -281,6 +328,52 @@ mod tests {
         assert!(terms.settlement(&row, at).is_err());
         assert!(terms.kopecks(Decimal::MAX, true).is_err());
         assert!(terms.kopecks(Decimal::MIN, true).is_err());
+    }
+
+    #[rstest]
+    fn event_funding_requires_visible_source_and_unique_terms() {
+        let terms = spec();
+        let receipt = UnixNanos::from(1_740_000_000_000_000_001_u64);
+        let mut row = MoexFuturesSettlement {
+            instrument_id: "IMOEXF-SPBFUT.MOEX".parse().unwrap(),
+            trade_date: "2025-01-10".to_owned(),
+            settle_price: None,
+            swap_rate_rub: Some(Decimal::new(-30269, 4)),
+            swap_rate_curr: None,
+            open_position: None,
+            source_sha256: "c".repeat(64),
+            ts_event: receipt,
+            ts_init: receipt,
+        };
+        let specs = std::slice::from_ref(&terms);
+        let before = UnixNanos::from(receipt.as_u64() - 1);
+        assert!(row.funding_kopecks(specs, before).is_err());
+        assert_eq!(row.funding_kopecks(specs, receipt).unwrap(), -3027);
+
+        let mut later = terms.clone();
+        later.available_at = UnixNanos::from(receipt.as_u64() + 1);
+        later.units_per_contract = 100;
+        let both = [terms.clone(), later.clone()];
+        assert_eq!(row.funding_kopecks(&both, receipt).unwrap(), -3027);
+        assert!(row.funding_kopecks(&both, later.available_at).is_err());
+        assert!(
+            row.funding_kopecks(std::slice::from_ref(&later), receipt)
+                .is_err()
+        );
+        assert_eq!(
+            row.funding_kopecks(std::slice::from_ref(&later), later.available_at)
+                .unwrap(),
+            -30269
+        );
+
+        row.ts_event = before;
+        assert!(row.funding_kopecks(specs, receipt).is_err());
+        row.ts_event = receipt;
+        row.instrument_id = "IMOEXF-SPBOPT.MOEX".parse().unwrap();
+        assert!(row.funding_kopecks(specs, receipt).is_err());
+        row.instrument_id = "IMOEXF-SPBFUT.MOEX".parse().unwrap();
+        row.source_sha256.clear();
+        assert!(row.funding_kopecks(specs, receipt).is_err());
     }
 
     #[rstest]
