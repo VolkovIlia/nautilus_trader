@@ -553,6 +553,40 @@ impl PyMoexHistoryClient {
         Ok((log.trades, log.depths, log.quotes, log.excess_executions))
     }
 
+    /// Verify and index an existing RFUD or ROPD page for offline `LiveNode` requests.
+    #[staticmethod]
+    fn publish_derivative_archive(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        expected: &str,
+        security: &PyMoexSecurity,
+        start: &str,
+        end: &str,
+        directory: PathBuf,
+    ) -> PyResult<String> {
+        #[cfg(unix)]
+        {
+            let from = derivative_date(start)?;
+            let till = derivative_date(end)?;
+            py.detach(|| {
+                MoexIssClient::publish_derivative_archive(
+                    &HistoryCache::new(directory)?,
+                    &security.inner,
+                    from,
+                    till,
+                    archive,
+                    expected,
+                )
+            })
+            .map_err(to_pyvalue_err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (py, archive, expected, security, start, end, directory);
+            Err(to_pyvalue_err("historical disk cache requires Unix"))
+        }
+    }
+
     /// Download verified RFUD archive bytes and their SHA-256 digest.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
     fn futures_archive<'py>(

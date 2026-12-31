@@ -2403,6 +2403,31 @@ Check both `response.completed` and `response.failure_reason is None`
 in `on_data_response` before accepting the result. A failed request
 also emits a terminal response.
 
+For previously archived pages, use the public import API before starting
+the node. Supply the digest retained when downloading the archive,
+separate from the digest of the ISS response body. The destination must
+be an existing directory. Import checks the original board, listing,
+dates, page completeness, receipt and archive digest. A repeat import
+verifies the existing file. Conflicting or damaged entries fail closed.
+
+```python
+from nautilus_trader.adapters.russian import MoexHistoryClient, MoexSecurity
+
+security = MoexSecurity("futures", "forts", "RFUD", "USDRUBF")
+MoexHistoryClient.publish_derivative_archive(
+    archive_path.read_bytes(),
+    archive_sha256,
+    security,
+    "2026-12-01",
+    "2026-12-30",
+    cache_directory,
+)
+```
+
+In Rust call `MoexIssClient::publish_derivative_archive` with the
+`HistoryCache`, `Security`, inclusive dates, original bytes and digest.
+Use this cache with `HistoricalCachePolicy` and the matching ISS mapping.
+
 To run the same historical request in a backtest, register the settlement
 catalog in `BacktestEngineConfig(catalogs=[DataCatalogConfig(path=path)])`.
 Use this engine configuration in `BacktestRunConfig` for a node. Include

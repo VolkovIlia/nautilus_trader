@@ -204,6 +204,15 @@ impl IssOptionHistory {
 #[cfg(unix)]
 fn daily_key(security: &super::Security, from: Date, till: Date) -> anyhow::Result<String> {
     security.validate()?;
+    let board = match security.board.as_str() {
+        "RFUD" => &FUTURES,
+        "ROPD" => &OPTIONS,
+        _ => anyhow::bail!("unsupported ISS derivatives board"),
+    };
+    anyhow::ensure!(
+        security.engine == board.engine && security.market == board.market,
+        "inconsistent ISS derivative market"
+    );
     crate::history_cache::HistoryCache::key(
         "moex-iss-day-v1",
         &(
@@ -218,6 +227,59 @@ fn daily_key(security: &super::Security, from: Date, till: Date) -> anyhow::Resu
 }
 
 impl MoexIssClient {
+    /// Index an existing ISS daily archive for offline settlement requests.
+    ///
+    /// The caller supplies the original inclusive dates and separately retained
+    /// archive digest. Repeating the same import verifies the stored observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the archive, request or receipt is invalid, storage
+    /// fails or the cache has pinned a different observation.
+    #[cfg(unix)]
+    pub fn publish_derivative_archive(
+        cache: &crate::history_cache::HistoryCache,
+        security: &super::Security,
+        from: Date,
+        till: Date,
+        archive: &[u8],
+        expected: &str,
+    ) -> anyhow::Result<String> {
+        use super::ArchiveFormat;
+
+        let key = daily_key(security, from, till)?;
+        let secid = &security.secid;
+        let received = match security.board.as_str() {
+            "RFUD" => {
+                IssFuturesHistory::from_archive(archive, expected, secid, from, till)?.received_at
+            }
+            "ROPD" => {
+                IssOptionHistory::from_archive(archive, expected, secid, from, till)?.received_at
+            }
+            _ => anyhow::bail!("unsupported ISS derivatives board"),
+        };
+        anyhow::ensure!(
+            received <= get_atomic_clock_realtime().get_time_ns(),
+            "cannot cache a future ISS daily receipt"
+        );
+
+        if let Some(pinned) = cache.lookup(&key)? {
+            anyhow::ensure!(
+                pinned == expected
+                    && ArchiveFormat::DAILY.read(cache.directory(), &pinned)? == archive,
+                "conflicting ISS daily cache observation"
+            );
+            return Ok(pinned);
+        }
+
+        let hash = ArchiveFormat::DAILY.persist(cache.directory(), expected, archive)?;
+        anyhow::ensure!(
+            cache.publish(&key, &hash)? == hash,
+            "conflicting ISS daily cache observation"
+        );
+        Ok(hash)
+    }
+
     #[cfg(unix)]
     pub(crate) async fn cached_derivative_archive(
         &self,
@@ -517,6 +579,53 @@ mod tests {
                 .persist(directory.path(), &hash, &bytes)
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn importing_a_daily_archive_requires_complete_and_intact_evidence() {
+        use crate::{history_cache::HistoryCache, moex::Security};
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = HistoryCache::new(directory.path().to_owned()).unwrap();
+        let security = Security {
+            engine: "futures".to_owned(),
+            market: "forts".to_owned(),
+            board: "RFUD".to_owned(),
+            secid: "USDRUBF".to_owned(),
+        };
+        let from = "2024-12-10".parse().unwrap();
+        let received = UnixNanos::from(1_740_000_000_000_000_001_u64);
+        let archive = |count| {
+            let body = json!({
+                "history": {"columns": COLUMNS, "data": []},
+                "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0,count,100]]}
+            });
+            FUTURES
+                .archive(
+                    &serde_json::to_vec(&body).unwrap(),
+                    received,
+                    &security.secid,
+                    from,
+                    from,
+                )
+                .unwrap()
+        };
+        let publish = |(hash, bytes): &(String, Vec<u8>)| {
+            MoexIssClient::publish_derivative_archive(&cache, &security, from, from, bytes, hash)
+        };
+        assert!(publish(&archive(1)).is_err());
+        assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+
+        let page = archive(0);
+        assert_eq!(publish(&page).unwrap(), page.0);
+        let path = directory.path().join(format!("{}.issday", page.0));
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(publish(&page).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        std::fs::remove_file(&path).unwrap();
+        assert!(publish(&page).is_err());
+        assert!(!path.exists());
     }
 
     fn option_page() -> Value {

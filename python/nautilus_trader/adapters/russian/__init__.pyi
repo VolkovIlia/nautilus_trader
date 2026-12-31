@@ -268,6 +268,15 @@ class MoexHistoryClient:
         assumed_delay_ns: int,
         allow_excess_executions: bool = False,
     ) -> tuple[list[model.TradeTick], list[model.OrderBookDepth], list[model.QuoteTick], int]: ...
+    @staticmethod
+    def publish_derivative_archive(
+        archive: bytes,
+        expected: str,
+        security: MoexSecurity,
+        start: str,
+        end: str,
+        directory: str | os.PathLike | pathlib.Path,
+    ) -> str: ...
     def futures_archive(
         self, secid: str, start: str, end: str
     ) -> typing.Awaitable[tuple[str, bytes]]: ...
