@@ -3364,6 +3364,16 @@ impl Cache {
                 .is_none_or(|instrument| instrument.accepts_price_time(event, received))
     }
 
+    /// Tests an instrument close against the selected MOEX contract issue.
+    #[must_use]
+    pub fn accepts_instrument_close(&self, close: &InstrumentClose) -> bool {
+        close.instrument_id.venue.as_str() != "MOEX"
+            || self
+                .instruments
+                .get(&close.instrument_id)
+                .is_none_or(|instrument| instrument.accepts_instrument_close(close))
+    }
+
     fn accepts_lifecycle_time(
         &self,
         id: &InstrumentId,
@@ -3460,7 +3470,7 @@ impl Cache {
     pub fn add_instrument_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
         log::debug!("Adding `InstrumentClose` for {}", close.instrument_id);
 
-        if !self.accepts_lifecycle_time(&close.instrument_id, close.ts_event, close.ts_init) {
+        if !self.accepts_instrument_close(&close) {
             return Ok(());
         }
 
@@ -3477,7 +3487,7 @@ impl Cache {
 
     /// Stores the latest close in memory without writing it to the backing database.
     pub fn cache_instrument_close(&mut self, close: InstrumentClose) {
-        if self.accepts_lifecycle_time(&close.instrument_id, close.ts_event, close.ts_init) {
+        if self.accepts_instrument_close(&close) {
             self.instrument_closes.insert(close.instrument_id, close);
         }
     }
@@ -9657,9 +9667,9 @@ impl Cache {
     /// A later insertion replaces the cached close for the instrument; no history is kept.
     #[must_use]
     pub fn instrument_close(&self, instrument_id: &InstrumentId) -> Option<&InstrumentClose> {
-        self.instrument_closes.get(instrument_id).filter(|close| {
-            self.accepts_lifecycle_time(instrument_id, close.ts_event, close.ts_init)
-        })
+        self.instrument_closes
+            .get(instrument_id)
+            .filter(|close| self.accepts_instrument_close(close))
     }
 
     /// Returns the cached contract expiry close for `instrument_id`, if present.

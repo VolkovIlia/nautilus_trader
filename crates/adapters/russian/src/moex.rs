@@ -6,6 +6,7 @@ mod contract;
 mod daily;
 mod derivatives;
 mod description;
+mod equity_expiry;
 mod full_orders;
 mod indicative;
 mod perpetual;

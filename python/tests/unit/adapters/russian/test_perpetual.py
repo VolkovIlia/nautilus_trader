@@ -32,7 +32,9 @@ from nautilus_trader.adapters.russian import MoexDataClientConfig
 from nautilus_trader.adapters.russian import MoexFuturesDescription
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexFuturesSettlement
+from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexIndicativeRate
+from nautilus_trader.adapters.russian import MoexOptionDescription
 from nautilus_trader.adapters.russian import MoexOptionHistory
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
@@ -62,6 +64,7 @@ from nautilus_trader.model import BookType
 from nautilus_trader.model import Currency
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
+from nautilus_trader.model import ExerciseStyle
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentClose
 from nautilus_trader.model import InstrumentCloseType
@@ -73,11 +76,13 @@ from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OptionContract
 from nautilus_trader.model import OptionKind
+from nautilus_trader.model import OptionPremiumStyle
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import SettlementType
 from nautilus_trader.model import Symbol
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
@@ -1723,3 +1728,222 @@ def test_si_expiry_reconciles_final_price_and_four_receipts() -> None:
     ]:
         with pytest.raises(ValueError, match="Si"):
             confirm(card, instrument, value, date, receipt, cutoff)
+
+
+def _equity_expiry(
+    kind: OptionKind = OptionKind.CALL,
+) -> tuple[OptionContract, MoexOptionDescription, int]:
+    rub = Currency.from_str("RUB")
+    activation = int(datetime(2026, 12, 8, tzinfo=UTC).timestamp()) * 1_000_000_000
+    expiry = int(datetime(2026, 12, 30, 16, tzinfo=UTC).timestamp()) * 1_000_000_000
+
+    contract = OptionContract(
+        instrument_id=InstrumentId.from_str("TEST-SPBOPT.MOEX"),
+        raw_symbol=Symbol("TEST"),
+        asset_class=AssetClass.EQUITY,
+        underlying="SVCB",
+        option_kind=kind,
+        strike_price=Price.from_str("9.50"),
+        strike_currency=rub,
+        quote_currency=rub,
+        settlement_currency=rub,
+        activation_ns=activation,
+        expiration_ns=expiry + 8 * 3600 * 1_000_000_000,
+        price_precision=2,
+        price_increment=Price.from_str("0.01"),
+        multiplier=Quantity.from_int(100),
+        lot_size=Quantity.from_int(1),
+        ts_event=activation,
+        ts_init=activation,
+        premium_style=OptionPremiumStyle.UPFRONT,
+        exercise_style=ExerciseStyle.EUROPEAN,
+        settlement_type=SettlementType.CASH,
+        info={"moex_last_trade_ns": expiry},
+    )
+
+    receipt = contract.expiration_ns + 100
+
+    card = MoexOptionDescription(
+        contract.id,
+        "SVCB",
+        "C" if kind == OptionKind.CALL else "P",
+        "9.50",
+        "100",
+        "RUB",
+        False,
+        "2026-12-08",
+        "2026-12-30",
+        "2026-12-08",
+        "2026-12-30",
+        "2026-12-30",
+        "19:00:00",
+        "a" * 64,
+        receipt,
+        receipt,
+    )
+
+    return contract, card, expiry
+
+
+def _official_price(price: str | int | None, security: str = "SVCB", session: int = 3) -> bytes:
+    return (
+        json.dumps(
+            {
+                "history": {
+                    "columns": [
+                        "BOARDID",
+                        "SECID",
+                        "TRADEDATE",
+                        "TRADE_SESSION_DATE",
+                        "TRADINGSESSION",
+                        "LEGALCLOSEPRICE",
+                    ],
+                    "data": [["TQBR", security, "2026-12-30", "2026-12-30", session, "PRICE"]],
+                },
+                "history.cursor": {
+                    "columns": ["INDEX", "TOTAL", "PAGESIZE"],
+                    "data": [[0, 1, 100]],
+                },
+            },
+        )
+        .replace('"PRICE"', str(price) if price is not None else "null")
+        .encode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "spot", "expected"),
+    [
+        (OptionKind.CALL, "10.205", "0.705"),
+        (OptionKind.PUT, "8.75", "0.75"),
+        (OptionKind.CALL, "9.5", "0"),
+        (OptionKind.PUT, "10.205", "0"),
+    ],
+)
+def test_moex_equity_expiry_uses_official_price(kind: OptionKind, spot: str, expected: str) -> None:
+    """
+    Price calls and puts in underlying units, including worthless contracts.
+    """
+    contract, card, expiry = _equity_expiry(kind)
+    calculate = MoexHistoryClient.equity_expiration_close_from_response
+    now = card.ts_init + 1
+    close = calculate(card, contract, _official_price(spot), now, now)
+    assert close.close_price == Price.from_str(expected)
+    assert close.instrument_id == contract.id
+    assert close.ts_init == now
+    assert close.ts_event == expiry
+    assert close.close_type == InstrumentCloseType.CONTRACT_EXPIRED
+
+
+def test_moex_equity_expiry_rejects_unconfirmed_close() -> None:
+    """
+    Require a matching issue, official price, session and visible receipts.
+    """
+    contract, card, _ = _equity_expiry()
+    calculate = MoexHistoryClient.equity_expiration_close_from_response
+    now = card.ts_init
+
+    for response in (
+        _official_price(None),
+        _official_price(0),
+        _official_price(10, "SBER"),
+        _official_price(10, session=1),
+        _official_price(10).replace(b"LEGALCLOSEPRICE", b"CLOSE"),
+        _official_price(10).replace(b"12-30", b"12-29"),
+    ):
+        with pytest.raises(ValueError, match=r"ISS|TQBR|official"):
+            calculate(card, contract, response, now, now)
+    with pytest.raises(ValueError, match="unavailable TQBR"):
+        calculate(card, contract, _official_price(10), now + 1, now)
+    with pytest.raises(ValueError, match="unavailable ROPD"):
+        calculate(card, contract, _official_price(10), now - 1, now - 1)
+    put, _, _ = _equity_expiry(OptionKind.PUT)
+    with pytest.raises(ValueError, match="conflicts"):
+        calculate(card, put, _official_price(10), now, now)
+
+
+@pytest.mark.parametrize("spot", [None, "10.205", "9.25"])
+def test_moex_equity_option_cash_expiry(spot: str | None) -> None:
+    """
+    Settle once on receipt, ignoring an early close and preserving fractional payouts.
+    """
+    contract, card, expiry = _equity_expiry()
+    size = Quantity.from_int(1)
+    price = Price.from_str("0.50")
+    fills = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(contract.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == expiry - 100:
+                self.submit_order(self.order_factory.market(contract.id, OrderSide.BUY, size))
+
+        def on_order_filled(self, event) -> None:
+            fills.append((event.ts_init, event.last_px))
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=contract.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=FixedFeeModel(Money.from_str("1 RUB")),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(
+            [
+                QuoteTick(contract.id, price, price, size, size, min(t, expiry - 1), t)
+                for t in (expiry - 100, contract.expiration_ns + 1)
+            ],
+        )
+
+        closes = [
+            InstrumentClose(
+                contract.id,
+                price,
+                InstrumentCloseType.CONTRACT_EXPIRED,
+                expiry - 101,
+                expiry - 101,
+            ),
+        ]
+
+        if spot is not None:
+            closes.extend(
+                MoexHistoryClient.equity_expiration_close_from_response(
+                    card,
+                    contract,
+                    _official_price(spot),
+                    t,
+                    max(t, card.ts_init),
+                )
+                for t in (card.ts_init - 1, card.ts_init + 1)
+            )
+        engine.add_data(closes)
+        engine.run()
+        key = f"settlement.unresolved.{contract.id}"
+        assert fills[0] == (expiry - 100, price)
+        account = engine.cache.account_for_venue(contract.id.venue)
+        if spot is None:
+            assert engine.get_result().summary[key] == "missing-option-close"
+            assert account.balance_total() == Money.from_str("9949 RUB")
+            assert len(fills) == 1
+            assert engine.portfolio.net_position(contract.id) == 1
+        else:
+            assert key not in engine.get_result().summary
+            assert fills[1:] == [
+                (card.ts_init, Price.from_str("0.705" if Decimal(spot) > Decimal("9.5") else "0")),
+            ]
+            assert engine.portfolio.net_position(contract.id) == 0
+            assert account.balance_total() == Money.from_str(
+                "10019.50 RUB" if Decimal(spot) > Decimal("9.5") else "9949 RUB",
+            )
+            assert engine.portfolio.realized_pnl(contract.id) == Money.from_str(
+                "19.50 RUB" if Decimal(spot) > Decimal("9.5") else "-51 RUB",
+            )
+    finally:
+        engine.dispose()

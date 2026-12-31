@@ -2813,6 +2813,36 @@ kind = DataType("MoexOptionDescription", None, "GK80CM7B-SPBOPT.MOEX")
 self.request_data(kind, MOEX_ISS_CLIENT_ID, params={"current_snapshot": True})
 ```
 
+### Cash exercise of premium options on shares
+
+For a European RUB premium option on a TQBR share, retain the native
+option definition and its last trading timestamp. After the Moscow day
+ends, request the option card and the underlying official closing price.
+
+```python
+card = await client.option_description(contract.raw_symbol.value)
+close = await client.equity_expiration_close(card, contract)
+engine.add_data([close])
+```
+
+The Rust entry point is `MoexIssClient::equity_expiration_close`. The
+daily history request selects one TQBR trading date and the columns
+`BOARDID,SECID,TRADEDATE,TRADE_SESSION_DATE,TRADINGSESSION,LEGALCLOSEPRICE`
+with the ISS cursor. Replay the original response bytes and receipt time
+through `MoexOptionDescription::equity_expiration_close` in Rust or
+`MoexHistoryClient.equity_expiration_close_from_response(card, contract,
+response, received_ns, as_of_ns)` in Python.
+
+The explicit contract close records the intrinsic value per share,
+floored at zero. The position applies the contract multiplier. The event
+uses the exchange expiry time and becomes visible at the latest receipt
+of the definition, card and official price. Include that receipt in the
+replay interval. A missing payoff leaves an open position unresolved at
+expiry with reason `missing-option-close`. An evening trade, a ROPD daily
+settlement or a missing official price cannot establish a zero payout.
+This calculation models automatic exercise. Reconcile broker cash flows
+and any exceptions to exercise separately.
+
 ### Futures quotation units
 
 Call `MoexIssClient::futures_description` or

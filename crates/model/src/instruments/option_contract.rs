@@ -127,6 +127,35 @@ impl OptionContract {
     /// Exclusive last trading time in UNIX nanoseconds for a MOEX option series.
     pub const MOEX_LAST_TRADE_NS: &str = "moex_last_trade_ns";
 
+    /// Whether this contract uses the MOEX equity option closing auction reference.
+    #[must_use]
+    pub fn requires_moex_equity_close(&self) -> bool {
+        self.id.venue.as_str() == "MOEX"
+            && self.id.symbol.as_str().ends_with("-SPBOPT")
+            && self.asset_class == AssetClass::Equity
+            && self.premium_style == Some(OptionPremiumStyle::Upfront)
+            && self.settlement_type == Some(SettlementType::Cash)
+    }
+
+    /// Returns the validated exercise instant for a RUB premium equity option.
+    #[must_use]
+    pub fn moex_equity_expiry(&self) -> Option<UnixNanos> {
+        let expiry = UnixNanos::from(
+            self.info
+                .as_ref()?
+                .get(Self::MOEX_LAST_TRADE_NS)?
+                .as_u64()?,
+        );
+        (self.requires_moex_equity_close()
+            && self.exercise_style == Some(ExerciseStyle::European)
+            && self.quote_currency == Currency::RUB()
+            && self.strike_currency == Currency::RUB()
+            && self.settlement_currency == Currency::RUB()
+            && self.activation_ns < expiry
+            && expiry <= self.expiration_ns)
+            .then_some(expiry)
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn new_checked(
         instrument_id: InstrumentId,

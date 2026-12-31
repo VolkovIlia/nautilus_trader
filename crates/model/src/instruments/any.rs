@@ -30,8 +30,8 @@ use super::{
     tokenized_asset::TokenizedAsset,
 };
 use crate::{
-    data::{QuoteTick, TradeTick},
-    enums::OptionPremiumStyle,
+    data::{InstrumentClose, QuoteTick, TradeTick},
+    enums::{InstrumentCloseType, OptionKind, OptionPremiumStyle},
     events::{OrderDeniedReason, OrderPriceField},
     types::{Currency, Price, Quantity},
 };
@@ -133,6 +133,28 @@ impl InstrumentAny {
     pub fn accepts_lifecycle_time(&self, event: UnixNanos, received: UnixNanos) -> bool {
         self.moex_derivative_lifetime()
             .is_none_or(|window| event <= received && window.start <= event && event <= window.end)
+    }
+
+    /// Checks the lifecycle and the exercise time and payout of MOEX equity options.
+    #[must_use]
+    pub fn accepts_instrument_close(&self, close: &InstrumentClose) -> bool {
+        if self.id() != close.instrument_id
+            || !self.accepts_lifecycle_time(close.ts_event, close.ts_init)
+        {
+            return false;
+        }
+
+        if close.close_type == InstrumentCloseType::ContractExpired
+            && let Self::OptionContract(option) = self
+            && option.requires_moex_equity_close()
+        {
+            let price = close.close_price;
+            return option.moex_equity_expiry() == Some(close.ts_event)
+                && !price.is_sentinel()
+                && price.raw >= 0
+                && (option.option_kind != OptionKind::Put || price < option.strike_price);
+        }
+        true
     }
 
     /// Checks the venue's mandatory price increment without rounding the observation.

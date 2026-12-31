@@ -2344,10 +2344,7 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if !self
-            .instrument
-            .accepts_lifecycle_time(close.ts_event, close.ts_init)
-        {
+        if !self.instrument.accepts_instrument_close(&close) {
             return;
         }
 

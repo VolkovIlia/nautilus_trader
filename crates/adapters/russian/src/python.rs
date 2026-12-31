@@ -704,6 +704,36 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Compute an equity option close from an archived TQBR official price response.
+    #[staticmethod]
+    fn equity_expiration_close_from_response(
+        card: &MoexOptionDescription,
+        contract: &OptionContract,
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        as_of_ns: u64,
+    ) -> PyResult<InstrumentClose> {
+        card.equity_expiration_close(contract, response, received_ns.into(), as_of_ns.into())
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Fetch the official equity close and build a cash exercise event for a past session.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.InstrumentClose]", imports = ("typing", "nautilus_trader.model")))]
+    fn equity_expiration_close<'py>(
+        &self,
+        py: Python<'py>,
+        card: MoexOptionDescription,
+        contract: OptionContract,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .equity_expiration_close(&card, &contract)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Fetch one premium option security card, including inactive listings.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexOptionDescription]", imports = ("typing",)))]
     fn option_description<'py>(

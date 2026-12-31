@@ -27,6 +27,15 @@ use super::{
 use crate::contract::ContractWindow;
 
 pub(super) fn accepts_observation(cache: &RefCell<Cache>, row: DataRef<'_>) -> bool {
+    if let DataRef::InstrumentClose(close) = row
+        && !cache.borrow().accepts_instrument_close(close)
+    {
+        log::warn!(
+            "Dropping invalid contract close for {}",
+            close.instrument_id
+        );
+        return false;
+    }
     let result = ContractWindow::accepts(row, |id| {
         if id.venue.as_str() != "MOEX" {
             return Ok(None);

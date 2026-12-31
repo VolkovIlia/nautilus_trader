@@ -128,6 +128,47 @@ impl OrderMatchingEngine {
             return Ok(true);
         }
 
+        if let InstrumentAny::OptionContract(option) = &self.instrument
+            && option.requires_moex_equity_close()
+        {
+            // A last trade can include evening trading. Only the explicit payoff
+            // from the official equity close can settle this cash option.
+            let Some(close) = self.instrument_close else {
+                return Ok(self.settlement_retry(
+                    "missing-option-close",
+                    &format!("No contract close for {instrument_id}"),
+                ));
+            };
+            let now = ts_now.min(self.clock.borrow().timestamp_ns());
+            let price = close.close_price;
+            if !self.instrument.accepts_instrument_close(&close) {
+                return Ok(self.settlement_retry(
+                    "invalid-option-close",
+                    &format!("Invalid contract close for {instrument_id}"),
+                ));
+            }
+
+            if close.ts_init > now
+                || !self.instrument.definition_visible_at(now)
+                || positions.iter().any(|position| {
+                    position.ts_last > close.ts_event
+                        || !position.history_visible_at(&self.instrument, now)
+                })
+            {
+                return Ok(self.settlement_retry(
+                    "pending-option-close",
+                    &format!("Incomplete close evidence for {instrument_id}"),
+                ));
+            }
+            let tag = if price.is_positive() { "CASH" } else { "OTM" };
+            let legs = positions
+                .iter()
+                .map(|position| self.plan_close(position, price, now, tag))
+                .collect();
+            self.apply_settlement_plan(SettlementPlan { legs })?;
+            return Ok(true);
+        }
+
         let (underlying_id, settlement_type) = match &self.instrument {
             InstrumentAny::OptionContract(option) => {
                 (option.underlying_instrument_id, option.settlement_type)

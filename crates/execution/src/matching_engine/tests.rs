@@ -10852,3 +10852,69 @@ fn test_moex_contract_direct_expiration(
     ));
     assert_eq!(engine.is_expiration_processed(), expired);
 }
+
+#[rstest]
+#[case::early(9, 10, "1.00", false)]
+#[case::late(11, 12, "1.00", false)]
+#[case::receipt_before_event(10, 9, "1.00", false)]
+#[case::negative(10, 12, "-1.00", false)]
+#[case::impossible_put(10, 12, "150.00", false)]
+#[case::worthless(10, 12, "0.00", true)]
+#[case::delayed(10, 22, "1.005", true)]
+fn test_moex_equity_expiry_cache_and_matching(
+    #[case] event: u64,
+    #[case] receipt: u64,
+    #[case] payout: &str,
+    #[case] accepted: bool,
+) {
+    use nautilus_core::Params;
+    use nautilus_model::{
+        enums::{ExerciseStyle, OptionPremiumStyle},
+        instruments::OptionContract,
+    };
+
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("TEST-SPBOPT.MOEX");
+    option.option_kind = OptionKind::Put;
+    option.exercise_style = Some(ExerciseStyle::European);
+    option.premium_style = Some(OptionPremiumStyle::Upfront);
+    option.settlement_type = Some(SettlementType::Cash);
+    option.strike_currency = Currency::RUB();
+    option.quote_currency = Currency::RUB();
+    option.settlement_currency = Currency::RUB();
+    option.activation_ns = 1.into();
+    option.expiration_ns = 20.into();
+    option.info = Some(Params::new(
+        [(
+            OptionContract::MOEX_LAST_TRADE_NS.to_owned(),
+            serde_json::json!(10),
+        )]
+        .into_iter()
+        .collect(),
+    ));
+    let id = option.id;
+    let (mut engine, _) = get_queue_engine(option.into(), BookType::L1_MBP);
+    engine
+        .cache
+        .borrow_mut()
+        .add_instrument(engine.instrument.clone())
+        .unwrap();
+    let close = InstrumentClose::new(
+        id,
+        Price::from(payout),
+        InstrumentCloseType::ContractExpired,
+        event.into(),
+        receipt.into(),
+    );
+    engine
+        .cache
+        .borrow_mut()
+        .add_instrument_close(close)
+        .unwrap();
+    assert_eq!(
+        engine.cache.borrow().instrument_expiry_close(&id).is_some(),
+        accepted
+    );
+    engine.process_instrument_close(close);
+    assert_eq!(engine.is_expiration_processed(), accepted);
+}
