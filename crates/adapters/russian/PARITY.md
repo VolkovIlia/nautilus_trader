@@ -428,6 +428,14 @@ the latest fill was already visible. MOEX derivative greeks, option expiry
 and physical delivery into an existing MOEX futures position apply this
 check. Purged history cannot be reconstructed by this method.
 
+For MOEX currency conversion, each leg of a windowed rate requires a
+currency definition and both prices by the cutoff. Risk checks, collateral,
+fees and portfolio valuations enforce the receipt cutoff even without an
+age limit. Undated mark rates cannot establish visibility. A recorded close
+uses the position's last event time as its cutoff. If the latest quotes
+are newer, the cache cannot reconstruct an earlier rate. The unbounded
+`get_xrate` lookup retains its existing behavior.
+
 Risk admission, dispatch and emulated release check the routed account's
 MOEX derivative positions at their own clocks. If a position event is
 unavailable, the emulator holds the order for another trigger. Risk and

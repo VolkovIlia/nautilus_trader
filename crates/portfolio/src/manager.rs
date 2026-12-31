@@ -28,7 +28,7 @@ use nautilus_model::{
     },
     enums::{AccountType, OptionPremiumStyle, OrderSide, OrderType, PriceType},
     events::{AccountState, OrderFilled},
-    identifiers::InstrumentId,
+    identifiers::{InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     position::{Position, fold_net_position},
@@ -1048,7 +1048,7 @@ impl AccountsManager {
             };
 
             if let Some(base_curr) = account.base_currency() {
-                if let Some(xrate) = self.cache.borrow().get_xrate(
+                if let Some(xrate) = self.account_xrate(
                     instrument.id().venue,
                     locked.currency,
                     base_curr,
@@ -1131,7 +1131,7 @@ impl AccountsManager {
         if let Some(ref mut comm) = commission
             && comm.currency != base_currency
         {
-            let xrate = self.cache.borrow().get_xrate(
+            let xrate = self.account_xrate(
                 fill.instrument_id.venue,
                 comm.currency,
                 base_currency,
@@ -1166,7 +1166,7 @@ impl AccountsManager {
         }
 
         if pnl.currency != base_currency {
-            let xrate = self.cache.borrow().get_xrate(
+            let xrate = self.account_xrate(
                 fill.instrument_id.venue,
                 pnl.currency,
                 base_currency,
@@ -1642,6 +1642,32 @@ impl AccountsManager {
         }
     }
 
+    fn account_xrate(
+        &self,
+        venue: Venue,
+        source: Currency,
+        target: Currency,
+        side: PriceType,
+    ) -> Option<Decimal> {
+        let cache = self.cache.borrow();
+        if venue.as_str() == "MOEX" {
+            return cache
+                .try_get_xrate_in_window(
+                    venue,
+                    source,
+                    target,
+                    side,
+                    UnixNanos::default(),
+                    self.clock.borrow().timestamp_ns(),
+                )
+                .unwrap_or_else(|e| {
+                    log::error!("Failed to calculate account exchange rate: {e}");
+                    None
+                });
+        }
+        cache.get_xrate(venue, source, target, side)
+    }
+
     fn calculate_xrate_to_base(
         &self,
         base_currency: Option<Currency>,
@@ -1652,7 +1678,7 @@ impl AccountsManager {
         match base_currency {
             None => Some(Decimal::ONE),
             Some(base_curr) if source_currency == base_curr => Some(Decimal::ONE),
-            Some(base_curr) => self.cache.borrow().get_xrate(
+            Some(base_curr) => self.account_xrate(
                 instrument.id().venue,
                 source_currency,
                 base_curr,
@@ -3467,6 +3493,74 @@ mod tests {
                 Money::zero(currency),
                 expected
             )),
+        );
+    }
+
+    #[rstest]
+    #[case::commission("1 USD", "100 RUB", "1018 RUB")]
+    #[case::pnl("1 RUB", "2 USD", "1163 RUB")]
+    fn test_moex_cash_conversion_waits_for_quote(
+        #[case] fee: &str,
+        #[case] pnl: &str,
+        #[case] expected: &str,
+    ) {
+        let pair = default_fx_ccy(Symbol::from("USD/RUB"), Some(Venue::from("MOEX")));
+        let id = pair.id;
+        let rub = pair.quote_currency;
+        let total = Money::from("1000 RUB");
+        let state = AccountState::new(
+            AccountId::new("MOEX-001"),
+            AccountType::Cash,
+            vec![AccountBalance::new(total, Money::zero(rub), total)],
+            Vec::new(),
+            true,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+            Some(rub),
+        );
+        let mut account = AccountAny::Cash(CashAccount::new(state, true, false));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut cache = Cache::default();
+        cache
+            .add_instrument(InstrumentAny::CurrencyPair(pair))
+            .unwrap();
+        cache
+            .add_quote(QuoteTick::new(
+                id,
+                Price::from("80.00000"),
+                Price::from("82.00000"),
+                Quantity::from(1),
+                Quantity::from(1),
+                10.into(),
+                20.into(),
+            ))
+            .unwrap();
+        let manager_clock = Rc::clone(&clock);
+        let manager = AccountsManager::new(manager_clock, Rc::new(RefCell::new(cache)));
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(id)
+            .order_side(OrderSide::Buy)
+            .commission(Money::from(fee))
+            .build();
+
+        clock.borrow().set_time(19.into());
+        assert!(
+            !manager
+                .update_balance_single_currency(&mut account, &fill, Money::from(pnl))
+                .unwrap()
+        );
+        assert_eq!(account.balance_total(Some(rub)), Some(total));
+        assert_eq!(base_account(&account).commission(&rub), None);
+        clock.borrow().set_time(20.into());
+        assert!(
+            manager
+                .update_balance_single_currency(&mut account, &fill, Money::from(pnl))
+                .unwrap()
+        );
+        assert_eq!(
+            account.balance_total(Some(rub)),
+            Some(Money::from(expected))
         );
     }
 

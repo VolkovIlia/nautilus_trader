@@ -9946,7 +9946,12 @@ impl Cache {
         let mut pair_buffer = String::new();
 
         for (instrument_id, instrument) in &self.instruments {
-            if instrument_id.venue != *venue {
+            if instrument_id.venue != *venue
+                || (venue.as_str() == "MOEX"
+                    && window.is_some_and(|(_, to)| {
+                        instrument.ts_event() > instrument.ts_init() || instrument.ts_init() > to
+                    }))
+            {
                 continue;
             }
 

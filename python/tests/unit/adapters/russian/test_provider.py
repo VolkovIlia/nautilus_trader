@@ -15094,13 +15094,18 @@ def test_native_moex_price_grid_currency_risk(limit: int | None, invalid: str) -
 
 
 @pytest.mark.parametrize("source", ["quote", "bars", "crossed_bars"])
-def test_native_moex_xrate_requires_both_sides_received(source: str) -> None:
+@pytest.mark.parametrize("definition", [100, 1200])
+def test_native_moex_xrate_requires_both_sides_received(source: str, definition: int) -> None:
     """
-    Exclude a later receipt from historical FX lookups even when event time qualifies.
+    Require both sides and the currency definition by the valuation cutoff.
     """
     row = currency_listing("kzt", 100)
     provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
-    pair = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 100)
+    pair = provider.load_reference(
+        provider.mappings[0][0],
+        json.dumps({"instrument": row}),
+        definition,
+    )
     assert isinstance(pair, CurrencyPair)
     rub = Currency.from_str("RUB")
     kzt = Currency.from_str("KZT")
@@ -15127,9 +15132,10 @@ def test_native_moex_xrate_requires_both_sides_received(source: str) -> None:
 
         engine.run()
         rate = engine.cache.get_xrate_in_window
-        assert rate(pair.id.venue, kzt, rub, PriceType.BID, 500, 999) is None
+        cutoff = max(1000, definition)
+        assert rate(pair.id.venue, kzt, rub, PriceType.BID, 500, cutoff - 1) is None
         expected = None if source == "crossed_bars" else Decimal("0.1845")
-        assert rate(pair.id.venue, kzt, rub, PriceType.BID, 500, 1000) == expected
+        assert rate(pair.id.venue, kzt, rub, PriceType.BID, 500, cutoff) == expected
     finally:
         engine.dispose()
 

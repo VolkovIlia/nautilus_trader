@@ -6592,7 +6592,15 @@ impl AccountRisk<'_> {
         };
 
         let key = (amount.currency, side);
-        let xrate = if let Some((start, end)) = self.engine.market_price_window() {
+        let window = self.engine.market_price_window().or_else(|| {
+            (self.instrument.id().venue.as_str() == "MOEX").then(|| {
+                (
+                    UnixNanos::default(),
+                    self.engine.clock.borrow().timestamp_ns(),
+                )
+            })
+        });
+        let xrate = if let Some((start, end)) = window {
             // A rate cached by an earlier order may have expired before this check.
             self.engine.cache.borrow().try_get_xrate_in_window(
                 self.instrument.id().venue,

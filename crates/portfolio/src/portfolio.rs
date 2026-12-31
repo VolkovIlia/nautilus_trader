@@ -5838,6 +5838,17 @@ impl Portfolio {
             );
         }
 
+        // Undated marks cannot establish when a MOEX conversion became observable.
+        if venue.as_str() == "MOEX" {
+            return self.valuation_xrate(
+                venue,
+                source_currency,
+                target_currency,
+                u64::MAX,
+                allow_stale,
+            );
+        }
+
         let cache = self.cache.borrow();
         let mark_xrate = if self.config.use_mark_xrates {
             cache
@@ -7396,7 +7407,27 @@ fn realized_pnl_conversion(
         return None;
     }
 
-    let xrate = if config.use_mark_xrates {
+    let venue = position.instrument_id.venue;
+    let xrate = if venue.as_str() == "MOEX" {
+        // A replayed close must never acquire a later session's exchange rate.
+        let end = position.ts_last;
+        let start = config
+            .max_valuation_xrate_age_ns
+            .map_or_else(UnixNanos::default, |age| {
+                UnixNanos::from(end.as_u64().saturating_sub(age.get()))
+            });
+        cache_ref
+            .try_get_xrate_in_window(
+                venue,
+                realized_pnl.currency,
+                base_currency,
+                PriceType::Mid,
+                start,
+                end,
+            )
+            .ok()
+            .flatten()
+    } else if config.use_mark_xrates {
         cache_ref
             .get_mark_xrate(realized_pnl.currency, base_currency)
             .and_then(|xrate| Decimal::try_from(xrate).ok())
@@ -7790,6 +7821,111 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case(10, true)]
+    #[case(11, false)]
+    fn test_moex_realized_xrate_at_last_event(#[case] received: u64, #[case] available: bool) {
+        use nautilus_model::{accounts::CashAccount, instruments::stubs::default_fx_ccy};
+        use rust_decimal_macros::dec;
+
+        let (bond, fill, _) = reported_bond_with_terms();
+        let account = fill.account_id;
+        let pair = default_fx_ccy(Symbol::from("USD/RUB"), Some(fill.instrument_id.venue));
+        let id = pair.id;
+        let usd = pair.base_currency;
+        let cash = Money::from("100 USD");
+        let event = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![AccountBalance::new(cash, Money::zero(usd), cash)],
+            vec![],
+            true,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+            Some(usd),
+        );
+        let position = Position::from_reported_bond_fill(&bond, fill).unwrap();
+        let mut cache = Cache::default();
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(event, false, false)))
+            .unwrap();
+        cache
+            .add_instrument(InstrumentAny::CurrencyPair(pair))
+            .unwrap();
+        let price = Price::from("80.00000");
+        cache
+            .add_quote(QuoteTick::new(
+                id,
+                price,
+                price,
+                Quantity::from(1),
+                Quantity::from(1),
+                9.into(),
+                received.into(),
+            ))
+            .unwrap();
+        let rate = realized_pnl_conversion(
+            &cache,
+            PortfolioConfig::default(),
+            &position,
+            account,
+            Money::from("80 RUB"),
+        );
+        assert_eq!(rate, available.then_some((usd, dec!(0.0125))));
+    }
+
+    #[rstest]
+    #[case::late_pair(20, 10)]
+    #[case::late_quote(10, 20)]
+    fn test_moex_xrate_observation_clock(#[case] definition: u64, #[case] receipt: u64) {
+        use nautilus_model::instruments::stubs::default_fx_ccy;
+        use rust_decimal_macros::dec;
+
+        let venue = Venue::from("MOEX");
+        let mut pair = default_fx_ccy(Symbol::from("USD/RUB"), Some(venue));
+        pair.ts_init = definition.into();
+        let id = pair.id;
+        let usd = pair.base_currency;
+        let rub = pair.quote_currency;
+        let mut cache = Cache::default();
+        cache
+            .add_instrument(InstrumentAny::CurrencyPair(pair))
+            .unwrap();
+        cache.set_mark_xrate(usd, rub, 100.0);
+        cache
+            .add_quote(QuoteTick::new(
+                id,
+                Price::from("80.00000"),
+                Price::from("82.00000"),
+                Quantity::from(1),
+                Quantity::from(1),
+                10.into(),
+                receipt.into(),
+            ))
+            .unwrap();
+        assert_eq!(
+            cache.get_xrate(venue, usd, rub, PriceType::Mid),
+            Some(dec!(81))
+        );
+        let cache = Rc::new(RefCell::new(cache));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let portfolio_clock = Rc::clone(&clock);
+        let portfolio = Portfolio::new(
+            portfolio_clock,
+            cache,
+            Some(PortfolioConfig {
+                use_mark_xrates: true,
+                ..Default::default()
+            }),
+        );
+
+        for (now, expected) in [(19_u64, None), (20, Some(dec!(81))), (19, None)] {
+            clock.borrow().set_time(now.into());
+            assert_eq!(portfolio.calculate_xrate(venue, usd, rub, true), expected);
+        }
+    }
 
     #[rstest]
     fn moex_contract_rechecks_cached_valuation(
