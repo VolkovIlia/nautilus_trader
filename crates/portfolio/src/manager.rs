@@ -251,7 +251,7 @@ impl AccountsManager {
             log::error!("Bond maintenance margin requires dated settlement accounting");
             return None;
         }
-        let (net_signed_qty, net_avg_px) = Self::net_position(instrument, positions);
+        let (net_signed_qty, net_avg_px) = Self::net_position(instrument, positions)?;
 
         let mut currency = account
             .base_currency
@@ -657,7 +657,10 @@ impl AccountsManager {
         Some(self.generate_unleveraged_account_state(account, ts_event))
     }
 
-    fn net_position(instrument: &InstrumentAny, positions: Vec<&Position>) -> (Decimal, Decimal) {
+    fn net_position(
+        instrument: &InstrumentAny,
+        positions: Vec<&Position>,
+    ) -> Option<(Decimal, Decimal)> {
         let mut ordered: Vec<&Position> = positions;
         ordered.sort_by_key(|p| (p.ts_opened, p.id));
 
@@ -670,11 +673,19 @@ impl AccountsManager {
                     "Position not for instrument {}",
                     instrument.id()
                 );
-                (p.signed_decimal_qty(), p.avg_px_open, p.ts_opened.as_u64())
-            })
-            .collect();
 
-        fold_net_position(&legs)
+                if !instrument.accepts_price_time(p.ts_opened, p.ts_init) {
+                    log::error!(
+                        "Position {} opened outside the registered contract lifetime",
+                        p.id
+                    );
+                    return None;
+                }
+                Some((p.signed_decimal_qty(), p.avg_px_open, p.ts_opened.as_u64()))
+            })
+            .collect::<Option<_>>()?;
+
+        Some(fold_net_position(&legs))
     }
 
     /// Returns whether this account reserves per-lot collateral for net futures
@@ -733,7 +744,7 @@ impl AccountsManager {
             Self::net_position(
                 instrument,
                 positions.iter().map(|position| &**position).collect(),
-            )
+            )?
         } else {
             (Decimal::ZERO, Decimal::ZERO)
         };
@@ -5831,6 +5842,47 @@ mod tests {
                 .collect(),
         ));
         InstrumentAny::FuturesContract(future)
+    }
+
+    #[rstest]
+    fn test_moex_contract_margin_rejects_previous_issue_before_netting() {
+        let mut future = nautilus_model::instruments::stubs::futures_contract_es(
+            Some(10.into()),
+            Some(20.into()),
+        );
+        future.margin_maint = dec!(0.05);
+        future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        let instrument = InstrumentAny::FuturesContract(future);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let manager = AccountsManager::new(clock, cache);
+        let mut account = build_margin_account_usd(1_000_000.0);
+        let open = build_hedging_position_at(
+            &instrument,
+            OrderSide::Buy,
+            "1",
+            "100.00",
+            "OPEN",
+            10.into(),
+        );
+        let prior =
+            build_hedging_position_at(&instrument, OrderSide::Sell, "1", "100.00", "OLD", 9.into());
+        manager
+            .update_positions_in_place(&mut account, &instrument, vec![&open], 15.into())
+            .unwrap();
+        let held = account.balance_locked(Some(Currency::USD())).unwrap();
+        assert!(held.is_positive());
+        assert!(
+            manager
+                .update_positions_in_place(
+                    &mut account,
+                    &instrument,
+                    vec![&open, &prior],
+                    15.into()
+                )
+                .is_none()
+        );
+        assert_eq!(account.balance_locked(Some(Currency::USD())), Some(held));
     }
 
     #[rstest]

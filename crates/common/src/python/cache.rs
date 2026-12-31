@@ -684,6 +684,18 @@ impl PyCache {
             .map(|flags| (flags.limit, flags.market))
     }
 
+    /// Checks open positions against the registered MOEX issue across one or all accounts.
+    #[pyo3(name = "has_contract_position_conflict", signature = (instrument_id, account_id=None))]
+    fn py_has_contract_position_conflict(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: Option<AccountId>,
+    ) -> bool {
+        self.0
+            .borrow()
+            .has_contract_position_conflict(&instrument_id, account_id.as_ref())
+    }
+
     /// Returns whether the instrument lost its trading status and awaits confirmation.
     #[pyo3(name = "has_trading_status_gap")]
     fn py_has_trading_status_gap(&self, instrument_id: InstrumentId) -> bool {
@@ -2840,6 +2852,17 @@ impl Cache {
     fn py_order_entry_permissions(&self, instrument_id: InstrumentId) -> Option<(bool, bool)> {
         self.order_entry_permissions(&instrument_id)
             .map(|flags| (flags.limit, flags.market))
+    }
+
+    /// Returns whether an open position belongs to a different MOEX contract issue.
+    /// Without a resolved account, check every account holding the symbol.
+    #[pyo3(name = "has_contract_position_conflict", signature = (instrument_id, account_id=None))]
+    fn py_has_contract_position_conflict(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: Option<AccountId>,
+    ) -> bool {
+        self.has_contract_position_conflict(&instrument_id, account_id.as_ref())
     }
 
     /// Returns whether the instrument lost its trading status and awaits confirmation.

@@ -30664,15 +30664,18 @@ fn nack_order_fill_void(fill: &OrderFilled, voided_qty: Quantity) -> OrderFillVo
 }
 
 #[rstest]
-#[case::early(9, 10, false)]
-#[case::future_decision(17, 16, false)]
-#[case::activation(10, 10, true)]
-#[case::active(10, 19, true)]
-#[case::queued_at_expiry(19, 20, false)]
+#[case::early(9, 10, false, None)]
+#[case::future_decision(17, 16, false, None)]
+#[case::activation(10, 10, true, None)]
+#[case::active(10, 19, true, None)]
+#[case::queued_at_expiry(19, 20, false, None)]
+#[case::prior_position(11, 12, false, Some(9))]
+#[case::current_position(11, 12, true, Some(10))]
 fn test_moex_contract_lifetime_before_dispatch(
     #[case] decision: u64,
     #[case] arrival: u64,
     #[case] allowed: bool,
+    #[case] opened: Option<u64>,
 ) {
     let clock = VirtualClock::new();
     clock.set_time(UnixNanos::from(arrival));
@@ -30706,7 +30709,27 @@ fn test_moex_contract_lifetime_before_dispatch(
     ));
     {
         let mut cache = engine.cache().borrow_mut();
-        cache.add_instrument(option.into()).unwrap();
+        let instrument = InstrumentAny::OptionContract(option);
+
+        if let Some(at) = opened {
+            let fill = OrderFilledSpec::builder()
+                .instrument_id(id)
+                .client_order_id(ClientOrderId::from("OPEN"))
+                .position_id(PositionId::from("P-OPTION"))
+                .trade_id(TradeId::from("T-OPTION"))
+                .account_id(AccountId::from("TBANK-001"))
+                .order_side(OrderSide::Buy)
+                .last_qty(Quantity::from(1))
+                .last_px(Price::from("5.00"))
+                .currency(Currency::USD())
+                .ts_event(at.into())
+                .ts_init(12.into())
+                .build();
+            cache
+                .add_position_without_order(&Position::new(&instrument, fill), OmsType::Netting)
+                .unwrap();
+        }
+        cache.add_instrument(instrument).unwrap();
         cache.add_order(order.clone(), None, None, true).unwrap();
     }
     let cancel = TradingCommand::CancelOrder(CancelOrder::new(
@@ -30728,6 +30751,10 @@ fn test_moex_contract_lifetime_before_dispatch(
             &cancel,
             Some(arrival.into())
         ),
+        None
+    );
+    assert_eq!(
+        ExecutionEngine::conflicting_contract_position(&engine.cache().borrow(), &cancel),
         None
     );
     engine.execute(command);

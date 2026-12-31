@@ -410,6 +410,17 @@ issue or one containing fills, adjustments or voids unavailable at that
 time. Replay the position history up to the valuation time to obtain
 the corresponding position.
 
+Before reusing a MOEX derivative symbol, check
+`self.cache.has_contract_position_conflict(instrument_id, account_id)`.
+Omitting the account checks all accounts. An open position with an opening
+fill outside the registered issue or received before its event prevents
+native valuation and margin netting for that account. Risk and execution
+reject submissions and amendments on the affected route. An unresolved
+route checks all accounts. Cancellations remain available. Reconcile
+the open position with the broker before resuming. A missing definition
+cannot identify a conflict, so a false result alone does not establish
+readiness.
+
 For a futures spread derived from put-call parity, register both options,
 the reference future and the target future before calling
 `calculator.cache_futures_spread(call_id, put_id, reference_id)`.

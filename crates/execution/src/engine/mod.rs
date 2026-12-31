@@ -5028,6 +5028,16 @@ impl ExecutionEngine {
             return;
         }
 
+        let conflict = Self::conflicting_contract_position(&self.cache.borrow(), &command);
+
+        if let Some(id) = conflict {
+            self.deny_routed_command(
+                command,
+                &format!("Open position outside contract lifetime for {id}"),
+            );
+            return;
+        }
+
         let restricted = Self::restricted_order_entry(&self.cache.borrow(), &command);
 
         if let Some(id) = restricted {
@@ -5483,6 +5493,52 @@ impl ExecutionEngine {
                     .then_some(child.instrument_id)
                 })
             }
+            _ => None,
+        }
+    }
+
+    /// Checks open positions on the routed account before entry or amendment.
+    /// A reused derivative symbol cannot offset exposure from an earlier issue.
+    #[must_use]
+    pub fn conflicting_contract_position(
+        cache: &Cache,
+        command: &TradingCommand,
+    ) -> Option<InstrumentId> {
+        let account = std::cell::OnceCell::new();
+        let conflict = |id: InstrumentId| {
+            if id.venue.as_str() != "MOEX" {
+                return None;
+            }
+            let owner = account.get_or_init(|| {
+                let client = Self::retained_client_for_command(cache, command)
+                    .ok()?
+                    .or_else(|| {
+                        Self::routed_client(
+                            cache,
+                            command,
+                            |id| cache.account_id_for_client(&id).is_some(),
+                            |venue| cache.client_route_for_venue(&venue).copied(),
+                            cache.default_client_id(),
+                        )
+                    })?;
+                cache.account_id_for_client(&client)
+            });
+            cache
+                .has_contract_position_conflict(&id, *owner)
+                .then_some(id)
+        };
+
+        match command {
+            TradingCommand::SubmitOrder(cmd) => conflict(cmd.instrument_id),
+            TradingCommand::ModifyOrder(cmd) => conflict(cmd.instrument_id),
+            TradingCommand::SubmitOrderList(cmd) => cmd
+                .order_inits
+                .iter()
+                .find_map(|init| conflict(init.instrument_id)),
+            TradingCommand::ModifyOrders(cmd) => cmd
+                .modifies
+                .iter()
+                .find_map(|child| conflict(child.instrument_id)),
             _ => None,
         }
     }

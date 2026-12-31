@@ -1109,6 +1109,26 @@ impl Cache {
         }
     }
 
+    /// Returns whether an open position belongs to a different MOEX contract issue.
+    /// Without a resolved account, check every account holding the symbol.
+    #[must_use]
+    pub fn has_contract_position_conflict(
+        &self,
+        id: &InstrumentId,
+        account: Option<&AccountId>,
+    ) -> bool {
+        let Some(instrument) = self.instrument(id) else {
+            return false;
+        };
+        instrument.moex_derivative_lifetime().is_some()
+            && self
+                .positions_open_refs(None, Some(id), None, account, None)
+                .iter()
+                .any(|position| {
+                    !instrument.accepts_price_time(position.ts_opened, position.ts_init)
+                })
+    }
+
     /// Checks the routed client's current order release conditions.
     ///
     /// Reported bond stops require their original account and a release guard.
@@ -1135,13 +1155,25 @@ impl Cache {
             return false;
         }
 
-        if self.client_release_checks.is_empty() && !self.has_execution_stream_checks() {
+        if order.instrument_id().venue.as_str() != "MOEX"
+            && self.client_release_checks.is_empty()
+            && !self.has_execution_stream_checks()
+        {
             return true;
         }
+
         let client = client_id
             .as_ref()
             .or_else(|| self.client_id(&order.client_order_id()))
             .or_else(|| self.client_id_for_venue(&order.instrument_id().venue));
+
+        if self.has_contract_position_conflict(
+            &order.instrument_id(),
+            client.and_then(|id| self.account_id_for_client(id)),
+        ) {
+            return false;
+        }
+
         client.is_none_or(|id| {
             self.execution_streams_ready(*id) != Some(false)
                 && self
@@ -2266,6 +2298,13 @@ impl Cache {
         };
 
         let instrument = self.instrument(instrument_id);
+
+        if instrument
+            .is_some_and(|item| !item.accepts_price_time(position.ts_opened, position.ts_init))
+        {
+            return None;
+        }
+
         let allows_negative_price = instrument
             .map(Instrument::allows_negative_price)
             .or(position.allows_negative_price);

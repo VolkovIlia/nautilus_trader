@@ -19973,3 +19973,56 @@ fn test_moex_contract_lifetime_before_risk_bypass(
     );
     assert_eq!(order_list_denials(&events[3..]).len(), 2);
 }
+
+#[rstest]
+#[case::same_account("SIM-002", false)]
+#[case::other_account("SIM-001", true)]
+fn test_moex_contract_prior_position_before_risk_bypass(
+    #[case] owner: &str,
+    #[case] allowed: bool,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let instrument = InstrumentAny::FuturesContract(contract);
+    let (registered, orders, mut list) =
+        submit_order_list_for_accounts(&instrument, None, Some("BRAVO"));
+    list.ts_init = 11.into();
+    add_position_for_account(
+        &mut registered.cache().borrow_mut(),
+        &instrument,
+        AccountId::from(owner),
+        Quantity::from(1),
+        PositionId::from("P-OLD"),
+        PositionSide::Short,
+    );
+    {
+        let cache = registered.cache().borrow();
+        let client = ClientId::from("BRAVO");
+        assert!(cache.has_contract_position_conflict(&instrument.id(), None));
+        assert_eq!(cache.can_release_order(Some(client), &orders[0]), allowed);
+        assert!(
+            cache.has_contract_position_conflict(&instrument.id(), Some(&AccountId::from(owner)))
+        );
+    }
+    let clock = VirtualClock::new();
+    clock.set_time(UnixNanos::from(11));
+    let mut risk = get_risk_engine(
+        Some(Rc::clone(registered.cache())),
+        None,
+        Some(Rc::new(RefCell::new(clock))),
+        true,
+    );
+    risk.execute(TradingCommand::SubmitOrderList(list));
+    let commands = get_execute_order_event_handler_messages(&execute_order_event_handler);
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    for (_, reason) in order_list_denials(&events) {
+        assert!(reason.as_str().contains("outside contract lifetime"));
+    }
+    assert_eq!(commands.len(), usize::from(allowed));
+    assert_eq!(
+        order_list_denials(&events).len(),
+        if allowed { 0 } else { 2 }
+    );
+}

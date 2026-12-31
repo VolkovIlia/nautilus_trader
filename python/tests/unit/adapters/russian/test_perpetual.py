@@ -70,6 +70,7 @@ from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OptionContract
 from nautilus_trader.model import OptionKind
+from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
@@ -1245,3 +1246,55 @@ def test_moex_future_greeks_use_strategy_clock_and_quote_receipt() -> None:
         engine.dispose()
 
     assert seen == [None, 200, 200, None]
+
+
+def test_moex_contract_open_position_valuation() -> None:
+    """
+    Keep an active issue available to a strategy after a native fill.
+    """
+    contract = _reused_contract(InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"), 1, 400)
+    size = Quantity.from_int(1)
+    seen = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(contract.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == 100:
+                self.submit_order(self.order_factory.market(contract.id, OrderSide.BUY, size))
+                return
+
+            (position,) = self.cache.positions_open(instrument_id=contract.id)
+            seen.append(
+                (
+                    self.cache.has_contract_position_conflict(contract.id),
+                    self.cache.has_contract_position_conflict(contract.id, position.account_id),
+                    self.portfolio.unrealized_pnl(contract.id, quote.bid_price),
+                    self.portfolio.net_exposure(contract.id, quote.bid_price),
+                ),
+            )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=contract.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        ticks = []
+
+        for at, value in [(100, "100"), (200, "102")]:
+            price = Price.from_str(value)
+            ticks.append(QuoteTick(contract.id, price, price, size, size, at, at))
+        engine.add_data(ticks)
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert seen == [(False, False, Money.from_str("2 RUB"), Money.from_str("102 RUB"))]

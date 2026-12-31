@@ -1598,6 +1598,21 @@ impl<'a> CacheApi<'a> {
         self.cache().continuous_trading_session(instrument_id)
     }
 
+    /// Checks open positions against the registered MOEX issue across one or all accounts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache is already mutably borrowed.
+    #[must_use]
+    pub fn has_contract_position_conflict(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: Option<&AccountId>,
+    ) -> bool {
+        self.cache()
+            .has_contract_position_conflict(instrument_id, account_id)
+    }
+
     /// Returns effective order type flags independently of bounded status history.
     ///
     /// # Panics

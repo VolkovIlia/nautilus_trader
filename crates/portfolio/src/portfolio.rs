@@ -3331,6 +3331,10 @@ impl Portfolio {
         let mut native_currency: Option<Currency> = None;
 
         for position in &positions_open {
+            if !instrument.accepts_price_time(position.ts_opened, position.ts_init) {
+                return None;
+            }
+
             let sign = match position.side {
                 PositionSide::Long => Decimal::ONE,
                 PositionSide::Short => Decimal::NEGATIVE_ONE,
@@ -5077,6 +5081,10 @@ impl Portfolio {
 
             if position.side == PositionSide::Flat {
                 continue; // Nothing to calculate
+            }
+
+            if !instrument.accepts_price_time(position.ts_opened, position.ts_init) {
+                return Err(UnrealizedPnlError::Invalid);
             }
 
             let price = if let Some(price) = price.or_else(|| {

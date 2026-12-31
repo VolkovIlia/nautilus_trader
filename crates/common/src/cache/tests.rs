@@ -22495,7 +22495,12 @@ fn test_moex_contract_pnl_skips_previous_issue_and_recovers(mut cache: Cache) {
         None,
         None,
     );
-    let position = Position::new(&instrument, fill.into());
+    let mut fill: OrderFilled = fill.into();
+    fill.ts_event = 10.into();
+    fill.ts_init = 11.into();
+    let position = Position::new(&instrument, fill.clone());
+    fill.ts_event = 9.into();
+    let previous = Position::new(&instrument, fill);
     let size = Quantity::from(1);
     let old = Price::from("101.00");
     let kind = BarType::from("SiM8-SPBFUT.MOEX-1-MINUTE-LAST-EXTERNAL");
@@ -22515,6 +22520,7 @@ fn test_moex_contract_pnl_skips_previous_issue_and_recovers(mut cache: Cache) {
     assert_eq!(cache.calculate_unrealized_pnl(&position), None);
     let close = bar(kind, 20.into(), "102.00");
     cache.add_bar(close).unwrap();
+    assert_eq!(cache.calculate_unrealized_pnl(&previous), None);
     assert_eq!(
         cache.calculate_unrealized_pnl(&position),
         Some(position.unrealized_pnl(close.close).unwrap())

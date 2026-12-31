@@ -15992,3 +15992,65 @@ fn test_margin_option_equity_converts_and_carries_exchange_rate(
         IndexMap::from([(Currency::EUR(), Money::from("10090 EUR"))])
     );
 }
+
+#[rstest]
+#[case::prior_issue(9, false)]
+#[case::active_issue(10, true)]
+#[case::inverted_receipt(13, false)]
+fn test_moex_contract_open_position_valuation(
+    simple_cache: Cache,
+    clock: VirtualClock,
+    #[case] opened: u64,
+    #[case] valid: bool,
+) {
+    clock.set_time(15.into());
+    let account_id = AccountId::new("MOEX-001");
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let instrument = InstrumentAny::FuturesContract(contract);
+    let mut portfolio = Portfolio::new(
+        Rc::new(RefCell::new(clock)),
+        Rc::new(RefCell::new(simple_cache)),
+        None,
+    );
+    portfolio.update_account(&get_margin_account(Some(account_id.as_str())));
+    let mut fill = make_fill_for_account(
+        &instrument,
+        account_id,
+        OrderSide::Buy,
+        Quantity::from(1),
+        Price::from("100.00"),
+        PositionId::new("P-ISSUE"),
+    );
+    fill.ts_event = opened.into();
+    fill.ts_init = 12.into();
+    let position = Position::new(&instrument, fill);
+    let mut quote = get_quote_tick(&instrument, 101.0, 102.0, 1.0, 1.0);
+    quote.ts_event = 13.into();
+    quote.ts_init = 14.into();
+    {
+        let mut cache = portfolio.cache().borrow_mut();
+        cache.add_instrument(instrument).unwrap();
+        cache.add_position(&position, OmsType::Hedging).unwrap();
+        cache.add_quote(quote).unwrap();
+    }
+
+    assert_eq!(
+        portfolio
+            .unrealized_pnl_for_account(&id, Some(quote.bid_price), None, None)
+            .is_some(),
+        valid
+    );
+    assert_eq!(portfolio.unrealized_pnl(&id).is_some(), valid);
+    assert_eq!(
+        portfolio.net_exposure(&id, None, None, None).is_some(),
+        valid
+    );
+    assert_eq!(
+        portfolio
+            .net_exposure(&id, Some(quote.bid_price), None, None)
+            .is_some(),
+        valid
+    );
+}
