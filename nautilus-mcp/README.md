@@ -426,6 +426,15 @@ separately. The response includes the source archive digest. The receipt
 clock reflects the download. For historical replay use a versioned catalog
 with an explicit availability policy. Remote reads leave it unchanged.
 
+For exchange-only daily observations, call `derivatives.iss_history` with
+`board` (`RFUD` or `ROPD`), `secid`, `start` and `end` (up to 31 past Moscow
+dates inclusive). For example, request `ROPD` and `SR280CA7` from
+`2026-12-01` through `2026-12-30`. The server needs its market reader
+enabled. This call queries MOEX directly even if a broker lookup returns
+404. It reports `broker_verified=false` and omits broker identifiers.
+Exchange codes may be reused. Verify contract identity and dates separately.
+UID-based requests still require a matching current broker listing.
+
 Use `derivatives.option_history` with a current SPBOPT option `uid` and
 inclusive `start` and `end` dates (YYYY-MM-DD, up to 31 past Moscow dates).
 Each ROPD row keeps the settlement and theoretical price separate from

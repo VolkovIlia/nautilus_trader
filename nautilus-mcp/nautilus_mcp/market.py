@@ -183,6 +183,22 @@ def option_rows(history: MoexOptionHistory) -> list[OptionSettlement]:
     ]
 
 
+class ExchangeHistory(BaseModel):
+    """
+    Return exchange observations without attributing them to a broker contract.
+    """
+
+    source: Literal["moex_iss"] = "moex_iss"
+    broker_verified: Literal[False] = False
+    board: Literal["RFUD", "ROPD"]
+    secid: str
+    start: str
+    end: str
+    received_ns: str
+    source_sha256: str
+    rows: list[Settlement] | list[OptionSettlement]
+
+
 class HistoricalBars(BaseModel):
     """
     Return exchange close times and actual download timestamps.
@@ -314,6 +330,7 @@ def register_market(
     """
     reader = _MarketReader(catalog, client, lock, trade_cache)
     server.add_tool(reader.history_trades, name="market.history_trades", annotations=READ)
+    server.add_tool(reader.iss_history, name="derivatives.iss_history", annotations=READ)
     server.add_tool(reader.option_model, name="derivatives.option_model", annotations=READ)
     server.add_tool(reader.option_history, name="derivatives.option_history", annotations=READ)
     server.add_tool(reader.futures_history, name="derivatives.futures_history", annotations=READ)
@@ -370,7 +387,15 @@ class _MarketReader:
         async with self.lock:
             try:
                 async with asyncio.timeout(30):
-                    provider = await self.client.with_direct_lookups().moex_instruments_by_uid(uids)
+                    try:
+                        direct = self.client.with_direct_lookups()
+                        provider = await direct.moex_instruments_by_uid(uids)
+                    except RuntimeError as e:
+                        if str(e) == "T-Bank HTTP 404":
+                            raise LookupError(
+                                "Broker listing unavailable for UID selection",
+                            ) from None
+                        raise
                     yield provider, _instrument_ids(provider, rows)
             except (OSError, ValueError, RuntimeError, KeyError, TypeError) as e:
                 if str(e) == "T-Bank order book unavailable: empty book without exchange timestamp":
@@ -417,6 +442,48 @@ class _MarketReader:
             if first < first_day or last > last_day:
                 raise ValueError("Outside derivative lifecycle")
             yield row.ticker, ids[0], provider
+
+    async def iss_history(
+        self,
+        board: Literal["RFUD", "ROPD"],
+        secid: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")],
+        start: ExchangeDate,
+        end: ExchangeDate,
+    ) -> ExchangeHistory:
+        """
+        Pull MOEX daily RFUD or ROPD history by exchange code only.
+
+        Request up to 31 past Moscow dates inclusive. Codes can be reused. No broker
+        identity or lifecycle is verified. Do not bind these rows to orders.
+
+        """
+        if self.lock.locked():
+            raise ValueError("Market data request in progress")
+
+        async with self.lock:
+            try:
+                client = MoexHistoryClient(timeout_secs=12)
+                if board == "RFUD":
+                    history = await client.futures_history(secid, start, end)
+                    rows = futures_rows(history)
+                else:
+                    history = await client.option_history(secid, start, end)
+                    rows = option_rows(history)
+            except (OSError, ValueError, RuntimeError, TypeError):
+                raise ValueError("Invalid or unavailable MOEX daily history") from None
+
+        if history.secid != secid:
+            raise ValueError("Changed ISS security")
+
+        return ExchangeHistory(
+            board=board,
+            secid=secid,
+            start=start,
+            end=end,
+            received_ns=str(history.received_ns),
+            source_sha256=history.source_sha256,
+            rows=rows,
+        )
 
     async def futures_history(
         self,

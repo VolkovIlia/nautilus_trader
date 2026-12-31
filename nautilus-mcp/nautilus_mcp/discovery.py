@@ -95,6 +95,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "market.subscriptions": "Collect a bounded live sample. Empty streams are inconclusive.",
         "market.current_quotes": "Check the bid and ask age before using the spread.",
         "derivatives.option_model": "Estimate retrospective per-share Greeks with explicit rates.",
+        "derivatives.iss_history": "Read daily RFUD or ROPD rows by SECID directly from MOEX.",
         "derivatives.option_history": "Check ROPD marks, trade activity and open interest.",
         "catalog.settlements": "Find archived RFUD and ROPD requests by board and SECID.",
         "derivatives.contract_funding": "Calculate RFUD funding per contract with dated lots.",
@@ -121,6 +122,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
     "research": {
         "catalog.series": "Select an archived bar series. Check coverage before replay.",
         "derivatives.option_model": "Estimate retrospective per-share Greeks with explicit rates.",
+        "derivatives.iss_history": "Read daily RFUD or ROPD rows by SECID directly from MOEX.",
         "derivatives.option_history": "Check ROPD marks, trade activity and open interest.",
         "catalog.settlements": "Find archived RFUD and ROPD requests by board and SECID.",
         "derivatives.contract_funding": "Calculate RFUD funding per contract with dated lots.",

@@ -165,6 +165,7 @@ derivatives = [
   "settlements",
   "contract_funding",
   "futures_history",
+  "iss_history",
   "option_history",
   "option_model",
   "variation_margin",
@@ -341,6 +342,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 ]
 "derivatives.contract_funding" = ["MoexFuturesHistory.funding_kopecks"]
 "derivatives.settlements" = ["DailyBoard.unpack"]
+"derivatives.iss_history" = ["MoexHistoryClient"]
 "derivatives.option_history" = ["MoexHistoryClient.option_history"]
 "derivatives.futures_history" = ["MoexHistoryClient.futures_history"]
 "derivatives.expiry" = ["OptionExpirationPosting.from_account_state"]
@@ -444,6 +446,7 @@ snapshots = [
   "market.history_bars",
   "market.history_trades",
   "derivatives.futures_history",
+  "derivatives.iss_history",
   "derivatives.option_history",
   "derivatives.option_model",
   "market.batch_status",

@@ -164,7 +164,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 10
+        assert len(tools) == 11
         assert {tool.name for tool in tools} == {
             "market.history_bars",
             "market.history_trades",
@@ -174,6 +174,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
             "market.session_close",
             "market.recent_trades",
             "derivatives.futures_history",
+            "derivatives.iss_history",
             "derivatives.option_history",
             "derivatives.option_model",
         }
@@ -822,3 +823,64 @@ async def test_history_bars_iss_listing(
         security.assert_called_with(*route, "TEST")
         iss.history.assert_awaited_once()
         broker.history.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_exchange_daily_history(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Keep exchange-only observations separate from UID-bound requests.
+    """
+    server, broker = feed
+    broker.moex_instruments_by_uid.side_effect = RuntimeError("T-Bank HTTP 404")
+    client = Mock()
+    monkeypatch.setattr(market, "MoexHistoryClient", lambda timeout_secs: client)
+    day = "2026-12-29"
+    query = {"board": "ROPD", "secid": "SR280CA7", "start": day, "end": day}
+    method = "derivatives.iss_history"
+    metadata = {"received_ns": NOW, "source_sha256": "a" * 64}
+
+    option = SimpleNamespace(
+        secid="SR280CA7",
+        rows=[(day, "3.56", "3.51", 100, None, 0, 0)],
+        **metadata,
+    )
+
+    client.option_history = AsyncMock(return_value=option)
+
+    future = SimpleNamespace(
+        secid="USDRUBF",
+        rows=[(day, "82", "-0.013", "0", 10)],
+        **metadata,
+    )
+
+    client.futures_history = AsyncMock(return_value=future)
+
+    async with create_connected_server_and_client_session(server) as session:
+        for bad in [{"secid": "../other"}, {"board": "SPBFUT"}, {"start": "yesterday"}]:
+            assert (await session.call_tool(method, query | bad)).isError
+        client.option_history.assert_not_awaited()
+        result = await session.call_tool(method, query)
+        data = result.structuredContent
+        assert data is not None
+        assert not data["broker_verified"]
+        assert "uid" not in data
+        assert "instrument_id" not in data
+        assert data["rows"][0]["traded_close"] is None
+        assert data["source_sha256"] == option.source_sha256
+
+        result = await session.call_tool(method, query | {"board": "RFUD", "secid": "USDRUBF"})
+        assert result.structuredContent is not None
+        assert result.structuredContent["rows"][0]["swap_rate_rub"] == "-0.013"
+        assert (await session.call_tool(method, query | {"secid": "OTHER"})).isError
+        client.option_history.side_effect = RuntimeError("private diagnostic")
+        result = await session.call_tool(method, query)
+        assert result.isError
+        assert "private diagnostic" not in str(result.content)
+        broker.moex_instruments_by_uid.assert_not_awaited()
+        result = await session.call_tool("market.current_quotes", {"uids": ["share"]})
+        assert result.isError
+        assert "Broker listing unavailable" in str(result.content)
+        client.option_history.assert_awaited_with("SR280CA7", day, day)
