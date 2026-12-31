@@ -3610,6 +3610,19 @@ impl OrderMatchingEngine {
             return;
         }
 
+        let init = order.init_event();
+        if self.instrument.id() != order.instrument_id()
+            || !self
+                .instrument
+                .accepts_price_time(init.ts_event, init.ts_init)
+        {
+            log::error!(
+                "Cannot restore order {} into a different contract issue",
+                order.client_order_id()
+            );
+            return;
+        }
+
         if self.core.order_exists(order.client_order_id()) {
             return;
         }

@@ -1655,6 +1655,33 @@ impl SandboxInner {
                 )),
                 "cannot restore sandbox bond orders without dated settlement"
             );
+
+            let now = self.clock.borrow().timestamp_ns();
+
+            for (order, _) in &open_orders {
+                let init = order.init_event();
+                for id in std::iter::once(init.instrument_id).chain(init.trigger_instrument_id) {
+                    if id.venue.as_str() != "MOEX"
+                        || !(id.symbol.as_str().ends_with("-SPBFUT")
+                            || id.symbol.as_str().ends_with("-SPBOPT"))
+                    {
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        cache.instrument(&id).is_some_and(|instrument| {
+                            instrument.moex_derivative_lifetime().is_some()
+                                && instrument.definition_visible_at(now)
+                                && instrument.accepts_price_time(init.ts_event, init.ts_init)
+                                && self.matching_engines.get(&id).is_none_or(|engine| {
+                                    engine.instrument.moex_derivative_lifetime()
+                                        == instrument.moex_derivative_lifetime()
+                                })
+                        }) && order.events_visible_at(now),
+                        "cannot restore sandbox order {} without matching MOEX issue {id}",
+                        order.client_order_id(),
+                    );
+                }
+            }
         }
 
         open_orders.sort_by(|(a, _), (b, _)| {
@@ -1714,7 +1741,7 @@ impl SandboxInner {
                 continue;
             }
 
-            let key = last_price_key(self.account_id, *instrument_id);
+            let key = last_price_key(self.account_id, &engine.instrument);
             let data = match cache.get(&key) {
                 Ok(Some(data)) => data,
                 Ok(_) => continue,
@@ -1749,7 +1776,7 @@ impl SandboxInner {
                 continue;
             }
 
-            let key = last_price_key(self.account_id, *instrument_id);
+            let key = last_price_key(self.account_id, &engine.instrument);
             let (last, last_stale) = engine.last_price_state();
             let value = last.map_or_else(|| NO_LAST_PRICE.to_owned(), |price| price.to_string());
 
@@ -1767,6 +1794,20 @@ impl SandboxInner {
 
     fn ensure_matching_engine(&mut self, instrument: &InstrumentAny) {
         let instrument_id = instrument.id();
+
+        // A catalog can retire an issue before the periodic sandbox sweep.
+        // Never seed a new issue into the old matching book.
+        if instrument_id.venue.as_str() == "MOEX"
+            && let Some(next) = instrument.moex_derivative_lifetime()
+            && let Some(previous) = self
+                .matching_engines
+                .get(&instrument_id)
+                .and_then(|engine| engine.instrument.moex_derivative_lifetime())
+            && previous.end <= next.start
+            && instrument.contract_available_at(self.clock.borrow().timestamp_ns())
+        {
+            self.sync_expired_cleanup(instrument_id);
+        }
 
         if !self.matching_engines.contains_key(&instrument_id) {
             let engine_config = self.config.to_matching_engine_config();
@@ -1901,18 +1942,20 @@ impl SandboxInner {
     fn process_instrument_status(&mut self, status: &InstrumentStatus) {
         let instrument_id = status.instrument_id;
 
-        if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
-            engine.process_instrument_status(status);
-            return;
+        // The first event for a reused symbol may be a halt. Resolve the
+        // cached issue before delivering it to a possibly retired book.
+        if !self.matching_engines.contains_key(&instrument_id)
+            || self.is_moex_derivative(instrument_id)
+        {
+            let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
+
+            if let Some(instrument) = instrument {
+                self.ensure_matching_engine(&instrument);
+            }
         }
 
-        let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
-        if let Some(instrument) = instrument {
-            self.ensure_matching_engine(&instrument);
-
-            if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
-                engine.process_instrument_status(status);
-            }
+        if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
+            engine.process_instrument_status(status);
         } else {
             log::warn!(
                 "Ignoring instrument status for {instrument_id}: instrument missing from cache",
@@ -1971,7 +2014,15 @@ impl SandboxInner {
 
     fn sync_expired_cleanup(&mut self, instrument_id: InstrumentId) {
         if !self.is_expired_now(instrument_id)
-            || (self.is_moex_derivative(instrument_id) && self.has_open_orders(instrument_id))
+            || (self.is_moex_derivative(instrument_id)
+                && (self.has_open_orders(instrument_id)
+                    || self.cache.borrow().has_orders_inflight(
+                        Some(&self.config.venue),
+                        Some(&instrument_id),
+                        None,
+                        None,
+                        None,
+                    )))
         {
             return;
         }
@@ -1996,11 +2047,23 @@ impl SandboxInner {
             return;
         }
 
-        self.matching_engines.remove(&instrument_id);
+        let Some(engine) = self.matching_engines.remove(&instrument_id) else {
+            return;
+        };
         self.awaiting_market_data.remove(&instrument_id);
-        self.cache
-            .borrow_mut()
-            .purge_instrument_skip_order_guard(instrument_id);
+        let mut cache = self.cache.borrow_mut();
+
+        if let Some(previous) = engine.instrument.moex_derivative_lifetime() {
+            if cache
+                .instrument(&instrument_id)
+                .and_then(InstrumentAny::moex_derivative_lifetime)
+                == Some(previous)
+            {
+                cache.purge_instrument(instrument_id);
+            }
+        } else {
+            cache.purge_instrument_skip_order_guard(instrument_id);
+        }
     }
 
     fn sync_expired_cleanup_many(&mut self, instrument_ids: &[InstrumentId]) {
@@ -2843,8 +2906,19 @@ fn has_last_price_orders(engine: &OrderMatchingEngine) -> bool {
     })
 }
 
-fn last_price_key(account_id: AccountId, instrument_id: InstrumentId) -> String {
+fn last_price_key(account_id: AccountId, instrument: &InstrumentAny) -> String {
+    let instrument_id = instrument.id();
     let account_id = account_id.as_str();
+    // An unversioned checkpoint cannot establish which issue produced the trade.
+    if let Some(window) = instrument.moex_trading_window() {
+        return format!(
+            "sandbox:moex_last_price:{}:{account_id}:{instrument_id}:{}:{}",
+            account_id.len(),
+            window.start.as_u64(),
+            window.end.as_u64()
+        );
+    }
+
     format!(
         "sandbox:last_price:{}:{account_id}:{instrument_id}",
         account_id.len()
@@ -2906,6 +2980,29 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn test_moex_last_price_checkpoint_separates_issues_and_accounts() {
+        use nautilus_model::instruments::stubs::futures_contract_es;
+
+        let account = AccountId::from("MOEX-001");
+        let mut future = futures_contract_es(Some(1.into()), Some(100.into()));
+        let other = InstrumentAny::FuturesContract(future.clone());
+        assert_eq!(
+            last_price_key(account, &other),
+            "sandbox:last_price:8:MOEX-001:ESZ21.GLBX"
+        );
+        future.id = InstrumentId::from("SiH8-SPBFUT.MOEX");
+        let first = InstrumentAny::FuturesContract(future.clone());
+        let key = last_price_key(account, &first);
+        assert_ne!(key, "sandbox:last_price:8:MOEX-001:SiH8-SPBFUT.MOEX");
+        assert_ne!(key, last_price_key(AccountId::from("MOEX-002"), &first));
+        future.ts_init = 20.into();
+        assert_eq!(key, last_price_key(account, &future.clone().into()));
+        future.activation_ns = 101.into();
+        future.expiration_ns = 200.into();
+        assert_ne!(key, last_price_key(account, &future.into()));
+    }
 
     #[rstest]
     #[case::before_dispatch(false)]

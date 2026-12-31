@@ -10918,3 +10918,32 @@ fn test_moex_equity_expiry_cache_and_matching(
     engine.process_instrument_close(close);
     assert_eq!(engine.is_expiration_processed(), accepted);
 }
+
+#[rstest]
+#[case::prior_issue(9, false)]
+#[case::activation(10, true)]
+#[case::expiry(20, false)]
+fn test_moex_restore_open_order_checks_contract_issue(
+    #[case] created: u64,
+    #[case] restored: bool,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let (mut engine, cache) = get_queue_engine(contract.into(), BookType::L1_MBP);
+    let account = AccountId::from("MOEX-001");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from(1))
+        .ts_init(created.into())
+        .submit(true)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    engine.restore_open_order(&order, account);
+    assert_eq!(engine.order_exists(order.client_order_id()), restored);
+}

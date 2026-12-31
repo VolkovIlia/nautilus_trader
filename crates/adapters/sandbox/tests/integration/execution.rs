@@ -14861,3 +14861,230 @@ fn test_moex_sweep_cancels_resting_option_before_broker_expiration(trader_id: Tr
     assert!(harness.settle().is_empty());
     assert!(harness.cache.borrow().instrument(&id).is_none());
 }
+
+#[rstest]
+fn test_moex_sandbox_roll_preserves_new_issue(
+    trader_id: TraderId,
+    #[values(false, true)] sweep_before_quote: bool,
+    #[values(false, true)] halted: bool,
+) {
+    let id = InstrumentId::from("SiH8-SPBFUT.MOEX");
+    let issue = |start: u64, end: u64| {
+        let mut future = futures_contract_es(Some(start.into()), Some(end.into()));
+        future.id = id;
+        InstrumentAny::FuturesContract(future)
+    };
+    let old = issue(1, 100);
+    let next = issue(200, 180_000_000_000);
+    let (context, mut rx) =
+        setup_channel_context(trader_id, AccountId::from("MOEX-001"), id.venue, &old, None);
+    let quote = |at: u64, ask: &str| {
+        QuoteTick::new(
+            id,
+            Price::from("90.00"),
+            Price::from(ask),
+            Quantity::from(2),
+            Quantity::from(2),
+            at.into(),
+            at.into(),
+        )
+    };
+    advance_and_fire(&context.test_clock, 50.into());
+    context
+        .client
+        .process_quote_tick(&quote(50, "91.00"))
+        .unwrap();
+    advance_and_fire(&context.test_clock, 200.into());
+    // The catalog has already retired the earlier issue, but the client
+    // still owns the previous book until its next periodic sweep.
+    context.cache.borrow_mut().purge_instrument(id);
+    assert!(context.cache.borrow().instrument(&id).is_none());
+    context
+        .cache
+        .borrow_mut()
+        .add_instrument(next.clone())
+        .unwrap();
+    let at = if sweep_before_quote {
+        60_000_000_001
+    } else {
+        201
+    };
+    advance_and_fire(&context.test_clock, at.into());
+    assert_eq!(
+        context
+            .cache
+            .borrow()
+            .instrument(&id)
+            .unwrap()
+            .activation_ns(),
+        next.activation_ns()
+    );
+    let status = InstrumentStatus::new(
+        id,
+        MarketStatusAction::NotAvailableForTrading,
+        if halted { at } else { 51 }.into(),
+        at.into(),
+        None,
+        None,
+        Some(false),
+        None,
+        None,
+    );
+    msgbus::publish_any(
+        nautilus_common::msgbus::switchboard::get_instrument_status_topic(id),
+        &status,
+    );
+    context
+        .client
+        .process_quote_tick(&quote(at, "95.00"))
+        .unwrap();
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .client_order_id("NEXT-ISSUE".into())
+        .ts_init(at.into())
+        .build();
+    submit_to_client(&context, trader_id, &order);
+    let events = drain_order_events(&mut rx);
+
+    if halted {
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, OrderEventAny::Rejected(rejection)
+            if rejection.reason.as_str().contains("cannot accept order"))),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, OrderEventAny::Filled(_)))
+        );
+        return;
+    }
+
+    let fills: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill.last_px),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills, [Price::from("95.00")]);
+}
+
+#[rstest]
+#[case::same_issue(10, 100, true, 100, true, false)]
+#[case::earlier_issue(30, 100, true, 100, false, false)]
+#[case::pending_definition(10, 101, true, 100, false, false)]
+#[case::missing_definition(10, 100, false, 100, false, false)]
+#[case::unreceived_acceptance(10, 100, true, 101, false, false)]
+#[case::retained_previous_book(10, 100, true, 100, false, true)]
+fn test_moex_sandbox_restart_checks_entire_account(
+    trader_id: TraderId,
+    #[case] activation: u64,
+    #[case] received: u64,
+    #[case] available: bool,
+    #[case] accepted_at: u64,
+    #[case] valid: bool,
+    #[case] previous_book: bool,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let account = AccountId::from("MOEX-001");
+    let mut context = create_test_context(trader_id, account, Venue::from("MOEX"));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    set_exec_event_sender(tx);
+
+    if previous_book {
+        let id = InstrumentId::from("SiH8-SPBFUT.MOEX");
+        let mut old = futures_contract_es(Some(1.into()), Some(9.into()));
+        old.id = id;
+        context
+            .cache
+            .borrow_mut()
+            .add_instrument(old.into())
+            .unwrap();
+        advance_and_fire(&context.test_clock, 5.into());
+        context.client.start().unwrap();
+        context
+            .client
+            .process_quote_tick(&QuoteTick::new(
+                id,
+                Price::from("90.00"),
+                Price::from("91.00"),
+                Quantity::from(2),
+                Quantity::from(2),
+                5.into(),
+                5.into(),
+            ))
+            .unwrap();
+        context.client.stop().unwrap();
+        context.cache.borrow_mut().purge_instrument(id);
+    }
+    advance_and_fire(&context.test_clock, 100.into());
+
+    for (symbol, first, receipt, add, created) in [
+        ("SiM8-SPBFUT.MOEX", 1, 1, true, 5_u64),
+        ("SiH8-SPBFUT.MOEX", activation, received, available, 20),
+    ] {
+        let id = InstrumentId::from(symbol);
+        let mut future = futures_contract_es(Some(first.into()), Some(300.into()));
+        future.id = id;
+        future.ts_init = receipt.into();
+        let mut cache = context.cache.borrow_mut();
+        if add {
+            cache.add_instrument(future.into()).unwrap();
+        }
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .price(Price::from("100.00"))
+            .quantity(Quantity::from(1))
+            .client_order_id(format!("O-{created}").as_str().into())
+            .ts_init(UnixNanos::from(created))
+            .build();
+        cache
+            .add_order(order.clone(), None, Some(context.client.client_id()), false)
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::submitted(&order, account))
+            .unwrap();
+        let mut accepted = TestOrderEventStubs::accepted(
+            &order,
+            account,
+            VenueOrderId::from(format!("V-{created}").as_str()),
+        );
+
+        if let OrderEventAny::Accepted(event) = &mut accepted {
+            event.ts_event = created.into();
+            event.ts_init = if created == 20 { accepted_at } else { created }.into();
+        }
+        cache.update_order(&accepted).unwrap();
+    }
+    let result = context.client.start();
+    if valid {
+        result.unwrap();
+        assert_eq!(context.client.matching_engine_count(), 2);
+    } else {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("matching MOEX issue")
+        );
+        assert_eq!(
+            context.client.matching_engine_count(),
+            usize::from(previous_book)
+        );
+    }
+    assert!(drain_order_events(&mut rx).is_empty());
+    assert_eq!(
+        context
+            .cache
+            .borrow()
+            .orders_open(None, None, None, Some(&account), None)
+            .len(),
+        2
+    );
+}

@@ -448,6 +448,25 @@ impl OrderEmulator {
             return; // No longer emulated
         }
 
+        // A reused target symbol may already refer to the next issue after
+        // restart. Never re-arm the previous order against the new deadline.
+        let prior_issue = order.instrument_id().venue.as_str() == "MOEX"
+            && self
+                .cache
+                .borrow()
+                .instrument(&order.instrument_id())
+                .is_some_and(|target| {
+                    target.definition_visible_at(self.clock.borrow().timestamp_ns())
+                        && target
+                            .moex_derivative_lifetime()
+                            .is_some_and(|issue| order.init_event().ts_event < issue.start)
+                });
+
+        if prior_issue {
+            self.cancel_managed_order(&order, None);
+            return;
+        }
+
         // A crash can persist a sibling fill before the local cancellation.
         if self.oco_action(&order) == OcoAction::Cancel {
             self.cancel_managed_order(&order, None);
@@ -4805,9 +4824,13 @@ mod tests {
     }
 
     #[rstest]
+    #[case::timer(false, false)]
+    #[case::restart(true, false)]
+    #[case::restart_after_roll(true, true)]
     fn test_moex_target_expiry_without_quotes(
         mut instrument: CryptoPerpetual,
-        #[values(false, true)] restart: bool,
+        #[case] restart: bool,
+        #[case] roll: bool,
     ) {
         use nautilus_model::instruments::stubs::futures_contract_es;
 
@@ -4851,6 +4874,12 @@ mod tests {
         if restart {
             emulator.borrow_mut().on_reset();
             set_trigger_time(&clock, 111);
+
+            if roll {
+                let mut next = futures_contract_es(Some(111.into()), Some(220.into()));
+                next.id = instrument.id;
+                cache.borrow_mut().add_instrument(next.into()).unwrap();
+            }
             emulator.borrow_mut().on_start().unwrap();
         } else {
             let handlers = {

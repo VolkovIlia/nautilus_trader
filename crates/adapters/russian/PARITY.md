@@ -194,6 +194,20 @@ On restart, a held order past this cutoff is canceled before checking
 cached trigger prices. If only a separate trigger instrument expires,
 release is blocked and the order remains available for cancellation.
 
+During sandbox restart, all working orders on the account are checked
+before the first order enters a matching engine. For MOEX derivatives,
+the original order timestamp must belong to both the target and any
+derivative trigger issue. A missing definition, a future receipt or a
+different issue aborts recovery with the cached orders intact. A held
+local stop from an earlier target issue is canceled on reactivation.
+
+Sandbox last-price checkpoints for reusable MOEX derivatives are scoped
+to the account, symbol and trading window. Legacy symbol-only checkpoints
+are ignored. After the cache retires an expired contract, its sandbox
+book can be removed without purging the next issue. A trading halt for
+the next issue applies even before its first quote. Open orders, fills
+awaiting application and open positions still require resolution first.
+
 Rust `TBankInstrumentUniverse::derivative_underlying_id(id)` and Python
 `provider.derivative_underlying_id(id)` resolve the broker's
 `basicAssetPositionUid` to a unique selected listing. Missing position
