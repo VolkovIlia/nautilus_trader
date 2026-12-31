@@ -149,11 +149,12 @@ impl RussianHistoryDataClient {
             ChainReference::resolve(provider.universe(), &store, &request)?
         };
         let client = client.clone();
-        let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
         let client_id = self.id;
-        self.tasks
-            .spawn_named("tbank-option-chain-reference", async move {
+        self.spawn_request(
+            request.request_id,
+            Some("tbank-option-chain-reference"),
+            |sender| async move {
                 let _slot = slot;
                 let result = tokio::select! {
                     biased;
@@ -202,7 +203,8 @@ impl RussianHistoryDataClient {
                 {
                     log::error!("option chain response receiver closed");
                 }
-            })?;
+            },
+        )?;
         Ok(())
     }
 }

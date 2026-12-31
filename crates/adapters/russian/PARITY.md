@@ -470,6 +470,20 @@ The standard DataEngine writes the returned definitions. By default it
 skips existing instrument IDs. Use `force_instrument_update` to request
 a write even when a definition is present.
 
+### Disconnecting with pending data requests
+
+An accepted asynchronous request keeps its original correlation ID while
+waiting for a request slot and during the read. On disconnect or forced
+stop, a dropped request emits one `DataRequestFailed` while the data
+channel remains open. This applies to bars, trades, current quotes, books,
+instrument refresh and option chain reference prices. The data engine can
+release the request without recording a completed catalog interval.
+
+An admission error returns synchronously. An already published response
+remains final. Reconnecting starts a fresh generation after the previous
+tasks drain. Applications can request missing ranges again using fresh
+request IDs.
+
 ### MOEX ISS history in LiveNode
 
 Use the native ISS data factory for bounded 1, 10 or 60 minute requests.

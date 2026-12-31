@@ -14,7 +14,10 @@ use std::{
     num::NonZeroU64,
     ops::Range,
     rc::Rc,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -31,7 +34,8 @@ use nautilus_common::{
     providers::{InstrumentProvider, InstrumentStore},
 };
 use nautilus_core::{
-    DurationNanos, Params, UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime,
+    DurationNanos, Params, UUID4, UnixNanos, string::secret::SecretString,
+    time::get_atomic_clock_realtime,
 };
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
@@ -50,6 +54,45 @@ use crate::{
     subscriptions::{Consumer, Subscriptions, candles, snapshot::Kind},
     tbank::{Environment, TBankClient},
 };
+
+// The task can be dropped before its first poll or while queued for a slot.
+// Keep a second owner through admission so a synchronous rejection never
+// generates a second failure through the data channel.
+struct PendingResponse {
+    request_id: UUID4,
+    sender: EventSender<DataEvent>,
+    finished: AtomicBool,
+}
+
+impl PendingResponse {
+    fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    fn send(&self, event: DataEvent) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.finished.swap(true, Ordering::AcqRel),
+            "request already completed"
+        );
+        self.sender
+            .send(event)
+            .map_err(|_| anyhow::anyhow!("data receiver closed"))
+    }
+}
+
+impl Drop for PendingResponse {
+    fn drop(&mut self) {
+        if !*self.finished.get_mut() {
+            let _ = self
+                .sender
+                .send(DataEvent::RequestFailed(DataRequestFailed {
+                    request_id: self.request_id,
+                    reason: "Russian data request terminated before completion".to_owned(),
+                    response: None,
+                }));
+        }
+    }
+}
 
 // Catalog intervals are inclusive and indexed by availability. Broker bar
 // requests instead start at the opening of the first complete candle.
@@ -524,6 +567,38 @@ impl RussianHistoryDataClient {
         })
     }
 
+    // Named snapshot tasks already hold a slot. History waits for one under
+    // the same cancellation policy as its subsequent network or archive read.
+    fn spawn_request<F>(
+        &self,
+        request_id: UUID4,
+        name: Option<&'static str>,
+        work: impl FnOnce(Arc<PendingResponse>) -> F,
+    ) -> anyhow::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let pending = Arc::new(PendingResponse {
+            request_id,
+            sender: self.sender.clone(),
+            finished: AtomicBool::new(false),
+        });
+        let task = work(Arc::clone(&pending));
+        let result = match name {
+            Some(name) => self
+                .tasks
+                .spawn_named(name, task)
+                .map(|_| ())
+                .map_err(Into::into),
+            None => self.spawn_history(task),
+        };
+
+        if result.is_err() {
+            pending.finished.store(true, Ordering::Release);
+        }
+        result
+    }
+
     // One catalog request can fan out into a separate missing interval per
     // instrument. Bound queued work independently of concurrent broker calls.
     fn spawn_history(&self, work: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
@@ -986,12 +1061,12 @@ impl DataClient for RussianHistoryDataClient {
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.connected = false;
-        self.streams.disconnect().await?;
         self.tasks.begin_shutdown();
+        let streams = self.streams.disconnect().await;
         self.tasks
             .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
             .await?;
-        Ok(())
+        streams
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
@@ -1090,9 +1165,8 @@ impl DataClient for RussianHistoryDataClient {
         }
         let client_id = request.client_id.unwrap_or(self.id);
         let provider = self.provider.clone();
-        let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
-        self.spawn_history(async move {
+        self.spawn_request(request.request_id, None, |sender| async move {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -1226,42 +1300,47 @@ impl DataClient for RussianHistoryDataClient {
             .collect::<anyhow::Result<Vec<_>>>()?;
         crate::market::validate_snapshot_selection(&mappings)?;
         let client = client.clone();
-        let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
         let client_id = self.id;
-        self.tasks.spawn_named("tbank-quote-request", async move {
-            let _slot = slot;
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                result = client.current_quotes(&mappings) => result,
-            };
+        self.spawn_request(
+            request.request_id,
+            Some("tbank-quote-request"),
+            |sender| async move {
+                let _slot = slot;
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    result = client.current_quotes(&mappings) => result,
+                };
 
-            if cancel.is_cancelled() {
-                return;
-            }
-            let event = match result {
-                Ok((init, quotes)) => completed_history(DataResponse::Quotes(QuotesResponse::new(
-                    request.request_id,
-                    client_id,
-                    request.instrument_ids,
-                    quotes,
-                    None,
-                    None,
-                    init,
-                    request.params,
-                ))),
-                Err(e) => DataEvent::RequestFailed(DataRequestFailed {
-                    request_id: request.request_id,
-                    reason: format!("T-Bank current quotes failed: {e:#}"),
-                    response: None,
-                }),
-            };
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let event = match result {
+                    Ok((init, quotes)) => {
+                        completed_history(DataResponse::Quotes(QuotesResponse::new(
+                            request.request_id,
+                            client_id,
+                            request.instrument_ids,
+                            quotes,
+                            None,
+                            None,
+                            init,
+                            request.params,
+                        )))
+                    }
+                    Err(e) => DataEvent::RequestFailed(DataRequestFailed {
+                        request_id: request.request_id,
+                        reason: format!("T-Bank current quotes failed: {e:#}"),
+                        response: None,
+                    }),
+                };
 
-            if sender.send(event).is_err() {
-                log::error!("quote response receiver closed");
-            }
-        })?;
+                if sender.send(event).is_err() {
+                    log::error!("quote response receiver closed");
+                }
+            },
+        )?;
         Ok(())
     }
 
@@ -1299,11 +1378,10 @@ impl DataClient for RussianHistoryDataClient {
         let history = self.history_cache.clone();
         let terms = self.historical_terms.clone();
         let client = client.clone();
-        let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
         let client_id = request.client_id.unwrap_or(self.id);
 
-        self.spawn_history(async move {
+        self.spawn_request(request.request_id, None, |sender| async move {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -1876,8 +1954,9 @@ impl DataClientFactory for TBankDataClientFactory {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use nautilus_common::live::runner::set_data_event_sender;
-    use nautilus_core::UUID4;
     use nautilus_model::instruments::{Instrument, InstrumentAny};
     use serde_json::json;
 
@@ -2020,6 +2099,169 @@ mod tests {
             .unwrap();
         assert!(receiver.try_recv().is_err());
         assert_eq!(client.request_slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn disconnect_fails_queued_bars_and_trades_once() {
+        let (mut client, mut events) = history_client();
+        let held = Arc::clone(&client.request_slots)
+            .try_acquire_many_owned(4)
+            .unwrap();
+        let kind: BarType = "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap();
+        let from = Some(Timestamp::from_second(600).unwrap());
+        let to = Some(Timestamp::from_second(720).unwrap());
+        let bars = UUID4::new();
+        let trades = UUID4::new();
+        client
+            .request_bars(RequestBars::new(
+                kind,
+                from,
+                to,
+                None,
+                None,
+                bars,
+                1.into(),
+                None,
+            ))
+            .unwrap();
+        client
+            .request_trades(RequestTrades::new(
+                kind.instrument_id(),
+                from,
+                to,
+                None,
+                None,
+                trades,
+                1.into(),
+                None,
+            ))
+            .unwrap();
+        client.disconnect().await.unwrap();
+        drop(held);
+        let mut missing = vec![bars, trades];
+
+        for _ in 0..2 {
+            let DataEvent::RequestFailed(failure) = events.try_recv().unwrap() else {
+                panic!("cancelled history cannot certify catalog coverage");
+            };
+            assert!(failure.response.is_none());
+            assert!(failure.reason.contains("terminated"));
+            let index = missing
+                .iter()
+                .position(|id| *id == failure.request_id)
+                .unwrap();
+            missing.swap_remove(index);
+        }
+        assert!(events.try_recv().is_err());
+        assert_eq!(client.request_slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn abort_completes_only_admitted_history_requests() {
+        let (mut client, mut events) = history_client();
+        let held = Arc::clone(&client.request_slots)
+            .try_acquire_many_owned(4)
+            .unwrap();
+        let kind: BarType = "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap();
+        let request = |id| {
+            RequestBars::new(
+                kind,
+                Some(Timestamp::from_second(600).unwrap()),
+                Some(Timestamp::from_second(720).unwrap()),
+                None,
+                None,
+                id,
+                1.into(),
+                None,
+            )
+        };
+        let mut admitted = HashSet::new();
+
+        for _ in 0..64 {
+            let id = UUID4::new();
+            client.request_bars(request(id)).unwrap();
+            admitted.insert(id);
+        }
+        let rejected = client.request_bars(request(UUID4::new())).unwrap_err();
+        assert_eq!(
+            rejected.to_string(),
+            "historical request admission exhausted"
+        );
+        // No yield between admission and abort on the current-thread runtime.
+        client.stop().unwrap();
+        client.disconnect().await.unwrap();
+        drop(held);
+
+        while let Ok(event) = events.try_recv() {
+            let DataEvent::RequestFailed(failure) = event else {
+                panic!("unexpected response to cancelled history");
+            };
+            assert!(admitted.remove(&failure.request_id));
+        }
+        assert!(admitted.is_empty());
+        assert_eq!(client.request_slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn stopped_snapshot_terminates_without_replaying_into_reconnect() {
+        let (mut client, mut events) = history_client();
+        let cancelled = UUID4::new();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        client
+            .spawn_request(cancelled, Some("snapshot"), |reply| async move {
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(reply);
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        client.stop().unwrap();
+        assert!(
+            client
+                .spawn_request(UUID4::new(), Some("rejected"), |reply| async move {
+                    drop(reply);
+                })
+                .is_err()
+        );
+        // A mapping-only connection can restart without network discovery.
+        client.instruments = None;
+        client.connect().await.unwrap();
+        let DataEvent::RequestFailed(failure) = events.try_recv().unwrap() else {
+            panic!("expected terminal cancellation");
+        };
+        assert_eq!(failure.request_id, cancelled);
+        assert!(events.try_recv().is_err());
+
+        let next = UUID4::new();
+        let kind: BarType = "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap();
+        client
+            .spawn_request(next, None, |reply| async move {
+                let response = DataResponse::Bars(BarsResponse::new(
+                    next,
+                    ClientId::from("TBANK"),
+                    kind,
+                    vec![],
+                    None,
+                    None,
+                    1.into(),
+                    None,
+                ));
+                reply.send(completed_history(response)).unwrap();
+            })
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let DataEvent::ResponseEnvelope(envelope) = event else {
+            panic!("expected response after reconnect");
+        };
+        assert_eq!(envelope.correlation_id(), &next);
+        client.disconnect().await.unwrap();
+        assert!(events.try_recv().is_err());
     }
 
     #[rstest::rstest]

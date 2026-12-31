@@ -166,36 +166,39 @@ impl RussianHistoryDataClient {
         };
         let mapping = self.market_mapping(request.instrument)?;
         let client = client.clone();
-        let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
         let client_id = self.id;
         let request_id = request.request_id;
 
-        self.tasks.spawn_named("tbank-book-request", async move {
-            let _slot = slot;
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                result = client.order_book(&mapping, request.depth) => result,
-            };
+        self.spawn_request(
+            request_id,
+            Some("tbank-book-request"),
+            |sender| async move {
+                let _slot = slot;
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    result = client.order_book(&mapping, request.depth) => result,
+                };
 
-            if cancel.is_cancelled() {
-                return;
-            }
-            let event = result
-                .and_then(|image| request.response(client_id, image))
-                .unwrap_or_else(|e| {
-                    DataEvent::RequestFailed(DataRequestFailed {
-                        request_id,
-                        reason: format!("T-Bank snapshot failed: {e:#}"),
-                        response: None,
-                    })
-                });
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let event = result
+                    .and_then(|image| request.response(client_id, image))
+                    .unwrap_or_else(|e| {
+                        DataEvent::RequestFailed(DataRequestFailed {
+                            request_id,
+                            reason: format!("T-Bank snapshot failed: {e:#}"),
+                            response: None,
+                        })
+                    });
 
-            if sender.send(event).is_err() {
-                log::error!("market data receiver closed");
-            }
-        })?;
+                if sender.send(event).is_err() {
+                    log::error!("market data receiver closed");
+                }
+            },
+        )?;
         Ok(())
     }
 }

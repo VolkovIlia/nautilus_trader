@@ -113,10 +113,11 @@ impl RussianHistoryDataClient {
         };
         let provider = TBankInstrumentProvider::new(client.clone(), source.universe().clone());
         let definitions = Arc::clone(&self.definitions);
-        let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
-        self.tasks
-            .spawn_named("tbank-instrument-request", async move {
+        self.spawn_request(
+            request.request_id,
+            Some("tbank-instrument-request"),
+            |sender| async move {
                 let _slot = slot;
                 let result = tokio::select! {
                     biased;
@@ -139,9 +140,7 @@ impl RussianHistoryDataClient {
                         store.add(item.clone());
                     }
                     // Queue while holding the same store lock as subscription publications.
-                    sender
-                        .send(completed_history(response))
-                        .map_err(|_| anyhow::anyhow!("instrument receiver closed"))
+                    sender.send(completed_history(response))
                 });
 
                 if let Err(e) = result
@@ -153,7 +152,8 @@ impl RussianHistoryDataClient {
                         response: None,
                     }));
                 }
-            })?;
+            },
+        )?;
         Ok(())
     }
 }
