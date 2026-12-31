@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import FiniteFloat
 
 from nautilus_mcp.history import DAY_NS
 from nautilus_mcp.history import READ
@@ -39,6 +40,9 @@ from nautilus_mcp.history import _series
 from nautilus_mcp.jobs import Trial
 from nautilus_mcp.jobs import research_principal
 from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.indicators import DonchianChannel
+from nautilus_trader.indicators import ExponentialMovingAverage
+from nautilus_trader.indicators import RelativeStrengthIndex
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Equity
@@ -78,6 +82,84 @@ class Signal(BaseModel):
     volume_multiple: str | None = None
     gaps: int | None = None
     flags: list[str] = Field(default_factory=list)
+
+
+class FeatureRow(BaseModel):
+    """
+    Expose the native indicator inputs to a weekly rule after warmup.
+    """
+
+    event_ns: str
+    observed_ns: str
+    close: str
+    ema_fast: FiniteFloat
+    ema_slow: FiniteFloat
+    rsi: FiniteFloat
+    prior_upper: FiniteFloat
+    prior_lower: FiniteFloat
+
+
+class FeatureWindow(BaseModel):
+    """
+    Identify the replay start and any gaps between received hourly bars.
+    """
+
+    instrument_id: str
+    fast: int
+    slow: int
+    start_ns: str
+    as_of_ns: str
+    bars: int
+    gaps: int
+    rows: list[FeatureRow]
+
+
+def _features(data: ParquetDataCatalog, trial: Trial, cutoff: int) -> FeatureWindow:
+    start, end = trial.window()
+    first = datetime.fromisoformat(start).replace(tzinfo=MOSCOW)
+    last = datetime.fromisoformat(end).replace(tzinfo=MOSCOW, hour=19)
+    lower = int((first - timedelta(days=14)).timestamp()) * SECOND
+    first_ns = int(first.timestamp()) * SECOND
+    if not first_ns < cutoff <= int(last.timestamp()) * SECOND + 1:
+        raise ValueError("Expected a cutoff within the weekly replay window")
+    bars = _load(data, trial.instrument_id, lower, cutoff - 1)
+    fast = ExponentialMovingAverage(trial.fast)
+    slow = ExponentialMovingAverage(trial.slow)
+    channel = DonchianChannel(trial.slow)
+    rsi = RelativeStrengthIndex(trial.fast)
+    rows = []
+
+    for bar in bars:
+        prior = (channel.upper, channel.lower) if channel.initialized else None
+        fast.handle_bar(bar)
+        slow.handle_bar(bar)
+        rsi.handle_bar(bar)
+        channel.handle_bar(bar)
+        if bar.ts_event < first_ns or prior is None:
+            continue
+        rows.append(
+            FeatureRow(
+                event_ns=str(bar.ts_event),
+                observed_ns=str(bar.ts_init),
+                close=str(bar.close),
+                ema_fast=fast.value,
+                ema_slow=slow.value,
+                rsi=rsi.value,
+                prior_upper=prior[0],
+                prior_lower=prior[1],
+            ),
+        )
+
+    return FeatureWindow(
+        instrument_id=trial.instrument_id,
+        fast=trial.fast,
+        slow=trial.slow,
+        start_ns=str(lower),
+        as_of_ns=str(cutoff),
+        bars=len(bars),
+        gaps=sum(b.ts_event - a.ts_event > HOUR for a, b in pairwise(bars)),
+        rows=rows,
+    )
 
 
 def _load(
@@ -240,6 +322,25 @@ def _signal(instrument_id: str, bars: list[Bar], cutoff: int, lookback: int) -> 
     return result
 
 
+def _scan(
+    data: ParquetDataCatalog,
+    instrument_ids: list[str],
+    cutoff: int,
+    lookback: int,
+) -> list[Signal]:
+    if not 0 < cutoff < 2**63:
+        raise ValueError("Invalid scan cutoff")
+    result = []
+
+    for key in instrument_ids:
+        try:
+            rows = _load(data, key, max(0, cutoff - 14 * DAY_NS), cutoff - 1)
+            result.append(_signal(key, rows, cutoff, lookback))
+        except (OSError, ValueError, RuntimeError, ArithmeticError):
+            result.append(Signal(instrument_id=key, status="invalid"))
+    return result
+
+
 def register_screening(
     server: FastMCP,
     directory: Path,
@@ -293,6 +394,18 @@ def register_screening(
                 )
         return result
 
+    @server.tool(name="research.features", annotations=READ)
+    def features(trial: Trial, as_of_ns: Nanos) -> FeatureWindow:
+        """
+        Replay native weekly indicators using bars received strictly before as_of_ns.
+
+        The prior Donchian bounds exclude the current bar. EMA and RSI include it. Rows
+        can span session gaps. They describe features without testing whether an order
+        could execute.
+
+        """
+        return _features(select([trial.instrument_id]), trial, int(as_of_ns))
+
     @server.tool(name="research.scan", annotations=READ)
     def scan(
         instrument_ids: Selection,
@@ -307,15 +420,4 @@ def register_screening(
 
         """
         data = select(instrument_ids)
-        cutoff = int(as_of_ns)
-        if not 0 < cutoff < 2**63:
-            raise ValueError("Invalid scan cutoff")
-        result = []
-
-        for key in instrument_ids:
-            try:
-                rows = _load(data, key, max(0, cutoff - 14 * DAY_NS), cutoff - 1)
-                result.append(_signal(key, rows, cutoff, lookback))
-            except (OSError, ValueError, RuntimeError, ArithmeticError):
-                result.append(Signal(instrument_id=key, status="invalid"))
-        return result
+        return _scan(data, instrument_ids, int(as_of_ns), lookback)

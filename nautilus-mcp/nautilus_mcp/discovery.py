@@ -147,6 +147,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "market.history_bars": "Pull T-Bank or MOEX ISS bars by UID outside the replay dataset.",
         "research.data": "Set an exclusive receipt cutoff. Use time_basis=close for closes.",
         "catalog.export": "Retain the digest of the input series.",
+        "research.features": "Inspect weekly indicator values visible before the cutoff.",
         "research.scan": "Scan closed hourly bars strictly before the chosen cutoff.",
         "research.preflight": "Check trial coverage separately from signal selection.",
         "research.split": "Reserve separate Moscow calendar weeks for evaluation.",

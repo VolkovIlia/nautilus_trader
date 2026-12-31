@@ -175,12 +175,13 @@ def test_preflight_rejects_late_exit_and_early_entry(data: ParquetDataCatalog) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("data")
 async def test_screening_requires_research_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Reject both reads when a researcher loses access.
+    Reject all screening reads when a researcher loses access.
     """
     from mcp.server.auth.provider import AccessToken
     from nautilus_mcp import jobs
@@ -202,6 +203,10 @@ async def test_screening_requires_research_scope(
     requests = [
         ("research.scan", {"instrument_ids": [KEY], "as_of_ns": str(_at(23, 11))}),
         ("research.preflight", {"trials": [TRIAL.model_dump(mode="json")]}),
+        (
+            "research.features",
+            {"trial": TRIAL.model_dump(mode="json"), "as_of_ns": str(_at(23, 11))},
+        ),
     ]
 
     async with create_connected_server_and_client_session(server) as client:
@@ -282,3 +287,54 @@ async def test_reference_checks_warmup_and_native_values(
         (result,) = response.structuredContent["result"]
         assert result["issues"] == ["reference_only", "price_mismatch", "volume_mismatch"]
         assert result["warmup"] == 3
+
+
+@pytest.mark.asyncio
+async def test_visible_weekly_features(data: ParquetDataCatalog, tmp_path: Path) -> None:
+    """
+    Exclude unseen receipts and keep the current high outside prior bounds.
+    """
+    data.write_bars(
+        [
+            _bar(20, 10),
+            _bar(20, 11),
+            _bar(23, 10),
+            _bar(23, 11, "103.00"),
+            _bar(23, 12, "91.00"),
+        ],
+    )
+    server = FastMCP("features")
+    register_screening(server, tmp_path, {KEY})
+    async with create_connected_server_and_client_session(server) as client:
+
+        async def replay(at: int) -> dict:
+            response = await client.call_tool(
+                "research.features",
+                {"trial": TRIAL.model_dump(mode="json"), "as_of_ns": str(at)},
+            )
+            assert response.structuredContent is not None, response.content
+            return response.structuredContent
+
+        before = await replay(_at(23, 11) + 1)
+        assert before["bars"] == 3
+        assert before["rows"] == []
+        observed = await replay(_at(23, 11) + 2)
+        assert observed["bars"] == 4
+        assert observed["gaps"] == 1
+        (row,) = observed["rows"]
+        assert row["close"] == "103.00"
+        assert row["ema_fast"] == pytest.approx(102)
+        assert row["ema_slow"] == pytest.approx(101.5)
+        assert row["prior_upper"] == row["prior_lower"] == 100
+        assert row["rsi"] == pytest.approx(100)
+        following = await replay(_at(23, 12) + 2)
+        assert following["rows"][0] == row
+        assert following["rows"][1]["prior_upper"] == 103
+        assert following["rows"][1]["prior_lower"] == 100
+
+        for at in [_at(22, 23), _at(27, 20)]:
+            response = await client.call_tool(
+                "research.features",
+                {"trial": TRIAL.model_dump(mode="json"), "as_of_ns": str(at)},
+            )
+            assert response.isError

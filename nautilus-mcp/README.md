@@ -593,6 +593,16 @@ Gaps include scheduled breaks. Review them before interpreting any signal.
 A last close older than one hour produces no signal. This tool uses the
 catalog's instrument definitions and assumes no intervening grid changes.
 
+For a single weekly `trial`, call `research.features` with an exclusive
+`as_of_ns` after Monday midnight and through Friday 19:00 Moscow time
+(plus one nanosecond to include that instant). Replay starts 14 days before
+Monday. Only hourly bars received before the cutoff can contribute.
+Rows start after a full prior Donchian channel is available. The upper and
+lower bounds exclude the current bar. Fast and slow EMA and fast RSI include
+it. The returned gap count includes overnight and weekend breaks.
+These are native indicator values before order and session checks. The
+catalog supplies the instrument definition for the entire replay.
+
 Call `backtest.create` with a fresh `idempotency_key` and this example `trial`.
 
 ```json

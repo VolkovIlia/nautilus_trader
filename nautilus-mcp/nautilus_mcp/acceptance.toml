@@ -139,7 +139,8 @@ research = [
   "walk_forward",
   "monte_carlo",
   "preflight",
-  "scan"
+  "scan",
+  "features"
 ]
 backtest = [
   "batch_result",
@@ -485,7 +486,7 @@ snapshots = [
   "market.batch_status",
   "market.session_close",
 ]
-screening = ["research.preflight", "research.scan"]
+screening = ["research.preflight", "research.scan", "research.features"]
 research = [
   "portfolio.pnl",
   "research.hypothesis",
