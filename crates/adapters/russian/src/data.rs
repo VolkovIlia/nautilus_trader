@@ -400,7 +400,7 @@ impl ClientConfig for TBankDataConfig {
     }
 }
 
-/// Cache policy for historical bar requests. Offline also disables live
+/// Cache policy for historical bars and ISS daily observations. Offline also disables live
 /// market subscriptions and snapshots on this data client.
 #[derive(Clone, Debug)]
 pub struct HistoricalCachePolicy {

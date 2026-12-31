@@ -2367,7 +2367,7 @@ samples the portfolio withholds the current valuation.
 
 ### Daily derivatives observations
 
-Configure an online MOEX ISS bar mapping for the requested contract. Use
+Configure a MOEX ISS bar mapping for the requested contract. Use
 `futures/forts/RFUD` for `USDRUBF-SPBFUT.MOEX` or `futures/options/ROPD`
 for `SR280CA7-SPBOPT.MOEX`. Request up to 31 completed Moscow calendar
 dates inclusive from a strategy. Omit timestamps, limits and metadata.
@@ -2391,6 +2391,28 @@ history and write `catalog.write_custom_data([CustomData(kind, obs) for obs in h
 Rust callers enable the adapter's `arrow` feature and call
 `nautilus_russian::moex::register_moex_settlements()` before configuring
 catalog replay. Python registers both types on adapter import.
+
+On Unix, configure `MoexDataClientConfig(cache_directory=...)` alongside
+the mappings to retain the first validated ISS page for each board,
+contract and exact date pair. A repeated request reads the original
+`.issday` archive. Set `offline=True` to prohibit downloads. A missing
+index, damaged archive or changed date pair without a matching archive
+fails offline. Retain the archive digest separately for independent
+verification. Use a new directory when collecting revised publications.
+Check both `response.completed` and `response.failure_reason is None`
+in `on_data_response` before accepting the result. A failed request
+also emits a terminal response.
+
+To run the same historical request in a backtest, register the settlement
+catalog in `BacktestEngineConfig(catalogs=[DataCatalogConfig(path=path)])`.
+Use this engine configuration in `BacktestRunConfig` for a node. Include
+the adapter import to register the observation types. The request returns
+only rows within both inclusive trade dates that have reached the catalog
+by the current simulation time. A successful empty response is possible
+before the first receipt. If an archive includes revisions, each visible
+observation retains its own receipt and digest. A registered online client
+receives the original page request once, even with a catalog attached.
+Intervals between receipts do not represent gaps in trading dates.
 
 For `BacktestNode`, set `BacktestDataConfig.data_type` to
 `NautilusDataType.Custom("MoexFuturesSettlement")` or its option equivalent

@@ -1967,6 +1967,55 @@ fn test_request_custom_data_dispatches_straight_to_client_with_no_catalog_regist
 
 #[cfg(feature = "streaming")]
 #[rstest]
+fn test_request_custom_data_keeps_daily_client_page_intact_with_catalog(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let data_type = DataType::new("Daily", None, Some("RUST.TEST".to_owned()));
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    let mut data_engine = DataEngine::new(Rc::clone(&clock), Rc::clone(&cache), None);
+
+    let _catalog_dir = register_empty_catalog(&mut data_engine, "daily-client");
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let mock_client = MockDataClient::new_with_recorder(
+        clock,
+        cache,
+        client_id,
+        Some(venue),
+        Some(Rc::clone(&recorder)),
+    );
+    let adapter = DataClientAdapter::new(client_id, Some(venue), true, true, Box::new(mock_client));
+    data_engine.register_client(adapter, None);
+
+    let parent_id = UUID4::new();
+    let req = RequestCommand::Data(RequestCustomData::new(
+        client_id,
+        data_type,
+        None,
+        None,
+        None,
+        parent_id,
+        UnixNanos::default(),
+        Some(params_from_json(json!({
+            "trade_date_from": "2026-12-01",
+            "trade_date_to": "2026-12-30"
+        }))),
+    ));
+    data_engine.execute_request(req).unwrap();
+
+    let recorded = recorded_request_data(&recorder);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].request_id, parent_id);
+    assert!(recorded[0].start.is_none() && recorded[0].end.is_none());
+    assert!(recorded[0].trade_date_range().unwrap().is_some());
+    assert_eq!(data_engine.request_pipeline_count(), 0);
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
 fn test_request_instruments_no_client_no_catalog_emits_empty(
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,

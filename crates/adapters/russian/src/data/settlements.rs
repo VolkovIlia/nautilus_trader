@@ -7,22 +7,9 @@ use super::*;
 use crate::moex::{MoexFuturesSettlement, MoexOptionSettlement};
 
 fn dates(request: &RequestCustomData) -> anyhow::Result<(Date, Date)> {
-    anyhow::ensure!(
-        request.start.is_none() && request.end.is_none() && request.limit.is_none(),
-        "use inclusive Moscow trade dates for daily settlements"
-    );
-    let params = request
-        .params
-        .as_ref()
-        .context("missing settlement dates")?;
-    anyhow::ensure!(params.len() == 2, "unexpected settlement parameters");
-    let date = |key| -> anyhow::Result<Date> {
-        let value = params.get_str(key).context("missing settlement date")?;
-        let parsed = value.parse::<Date>()?;
-        anyhow::ensure!(parsed.to_string() == value, "invalid settlement date");
-        Ok(parsed)
-    };
-    Ok((date("trade_date_from")?, date("trade_date_to")?))
+    request
+        .trade_date_range()?
+        .context("missing settlement dates")
 }
 
 fn selection(
@@ -67,16 +54,48 @@ async fn read(
     security: &Security,
     kind: &DataType,
     (from, to): (Date, Date),
+    policy: Option<&HistoricalCachePolicy>,
 ) -> anyhow::Result<Vec<CustomData>> {
+    let archive: Option<(String, Vec<u8>)> = match policy {
+        #[cfg(unix)]
+        Some(policy) => Some(
+            client
+                .cached_derivative_archive(&policy.cache, security, from, to, policy.offline)
+                .await?,
+        ),
+        #[cfg(not(unix))]
+        Some(_) => anyhow::bail!("ISS daily cache requires Unix"),
+        None => None,
+    };
+    let secid = &security.secid;
+
     if security.board == "RFUD" {
-        let history = client.futures_history(&security.secid, from, to).await?;
+        let history = match archive {
+            Some((hash, bytes)) => {
+                crate::moex::IssFuturesHistory::from_archive(&bytes, &hash, secid, from, to)?
+            }
+            None => client.futures_history(secid, from, to).await?,
+        };
+        anyhow::ensure!(
+            history.received_at <= get_atomic_clock_realtime().get_time_ns(),
+            "future ISS futures observation"
+        );
         Ok(history
             .observations()?
             .into_iter()
             .map(|row| CustomData::new(Arc::new(row), kind.clone()))
             .collect())
     } else {
-        let history = client.option_history(&security.secid, from, to).await?;
+        let history = match archive {
+            Some((hash, bytes)) => {
+                crate::moex::IssOptionHistory::from_archive(&bytes, &hash, secid, from, to)?
+            }
+            None => client.option_history(secid, from, to).await?,
+        };
+        anyhow::ensure!(
+            history.received_at <= get_atomic_clock_realtime().get_time_ns(),
+            "future ISS option observation"
+        );
         Ok(history
             .observations()?
             .into_iter()
@@ -88,14 +107,10 @@ async fn read(
 impl RussianHistoryDataClient {
     pub(super) fn request_settlements(&self, request: RequestCustomData) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.connected
-                && request.client_id == self.id
-                && !self
-                    .history_cache
-                    .as_ref()
-                    .is_some_and(|policy| policy.offline),
-            "daily observations require the configured online ISS client"
+            self.connected && request.client_id == self.id,
+            "daily observations require the configured ISS client"
         );
+        let policy = self.history_cache.clone();
         let Provider::Moex(client, _) = &self.provider else {
             anyhow::bail!("daily observations require ISS");
         };
@@ -107,7 +122,7 @@ impl RussianHistoryDataClient {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                result = read(&client, &security, &request.data_type, range) => result,
+                result = read(&client, &security, &request.data_type, range, policy.as_ref()) => result,
             };
 
             if cancel.is_cancelled() {
@@ -184,7 +199,11 @@ mod tests {
     fn settlement_dates_reject_conflicting_ranges_and_writeback() {
         let mut request = RequestCustomData {
             client_id: ClientId::from("MOEX_ISS"),
-            data_type: DataType::new("MoexOptionSettlement", None, None),
+            data_type: DataType::new(
+                "MoexOptionSettlement",
+                None,
+                Some("SR280CA7-SPBOPT.MOEX".to_owned()),
+            ),
             start: None,
             end: None,
             limit: None,

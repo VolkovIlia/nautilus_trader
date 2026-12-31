@@ -444,6 +444,17 @@ impl DataEngine {
             return self.dispatch_batch_catalog_request(req);
         }
 
+        // A daily page is atomic. Gaps between receipt timestamps cannot
+        // determine which trading dates to fetch from an online client.
+        let trade_dates = match &req {
+            RequestCommand::Data(cmd) => cmd.trade_date_range()?,
+            _ => None,
+        };
+
+        if trade_dates.is_some() && self.get_client(req.client_id(), None).is_some() {
+            return self.dispatch_request_to_client(req).map(|_| ());
+        }
+
         let Some(key) = request_identifier(&req) else {
             return self.dispatch_request_to_client(req).map(|_| ());
         };
@@ -507,8 +518,20 @@ impl DataEngine {
         let mut plan = Vec::new();
 
         if let Some(catalog) = winning_catalog {
-            let request =
+            let mut request =
                 with_dates_for_pipeline(&req, Some(catalog_start_dt), Some(end_dt), now_ns);
+
+            if let (Some((from, to)), RequestCommand::Data(cmd)) = (trade_dates, &mut request) {
+                // Only canonical civil dates reach the predicate. The catalog
+                // also bounds ts_init by the strategy clock.
+                let mut params = cmd.params.as_ref().map_or_default(|p| IndexMap::clone(p));
+                params.insert(
+                    "filter_expr".to_string(),
+                    format!("trade_date >= '{from}' AND trade_date <= '{to}'").into(),
+                );
+                cmd.params = Some(Params::new(params));
+            }
+
             plan.push(RequestLeg::Catalog { request, catalog });
         }
 

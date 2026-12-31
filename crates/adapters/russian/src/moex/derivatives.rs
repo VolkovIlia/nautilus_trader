@@ -201,7 +201,56 @@ impl IssOptionHistory {
     }
 }
 
+#[cfg(unix)]
+fn daily_key(security: &super::Security, from: Date, till: Date) -> anyhow::Result<String> {
+    security.validate()?;
+    crate::history_cache::HistoryCache::key(
+        "moex-iss-day-v1",
+        &(
+            &security.engine,
+            &security.market,
+            &security.board,
+            &security.secid,
+            from.to_string(),
+            till.to_string(),
+        ),
+    )
+}
+
 impl MoexIssClient {
+    #[cfg(unix)]
+    pub(crate) async fn cached_derivative_archive(
+        &self,
+        cache: &crate::history_cache::HistoryCache,
+        security: &super::Security,
+        from: Date,
+        till: Date,
+        offline: bool,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        use super::ArchiveFormat;
+
+        let key = daily_key(security, from, till)?;
+        cache
+            .resolve(
+                key,
+                |cache, hash| {
+                    let bytes = ArchiveFormat::DAILY.read(cache.directory(), hash)?;
+                    Ok((hash.to_owned(), bytes))
+                },
+                async {
+                    anyhow::ensure!(!offline, "offline ISS daily cache miss");
+
+                    match security.board.as_str() {
+                        "RFUD" => self.futures_archive(&security.secid, from, till).await,
+                        "ROPD" => self.option_archive(&security.secid, from, till).await,
+                        _ => anyhow::bail!("unsupported ISS derivatives board"),
+                    }
+                },
+                |cache, (hash, bytes)| ArchiveFormat::DAILY.persist(cache.directory(), hash, bytes),
+            )
+            .await
+    }
+
     /// Download and validate one RFUD page, retaining the request, receipt clock and original bytes.
     /// Keep the returned SHA-256 digest independently of the archive.
     ///
@@ -406,6 +455,68 @@ mod tests {
         assert_eq!(restored.received_at, received);
         assert_eq!(restored.rows[0].traded_close, None);
         assert_eq!(restored.source_sha256, digest(&option));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daily_cache_preserves_receipt_and_rejects_misses_and_corruption() {
+        use crate::{
+            history_cache::HistoryCache,
+            moex::{ArchiveFormat, Security},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = HistoryCache::new(directory.path().to_owned()).unwrap();
+        let received = UnixNanos::from(1_800_000_000_000_000_000_u64);
+        let from = "2026-12-28".parse().unwrap();
+        let till = "2026-12-30".parse().unwrap();
+        let security = Security {
+            engine: "futures".to_owned(),
+            market: "forts".to_owned(),
+            board: "RFUD".to_owned(),
+            secid: "USDRUBF".to_owned(),
+        };
+        let client = MoexIssClient::new(1).unwrap();
+        let load = |end| client.cached_derivative_archive(&cache, &security, from, end, true);
+        let key = daily_key(&security, from, till).unwrap();
+        let (hash, bytes) = FUTURES
+            .archive(
+                &serde_json::to_vec(&page()).unwrap(),
+                received,
+                &security.secid,
+                from,
+                till,
+            )
+            .unwrap();
+        assert!(load(till).await.is_err());
+        assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+
+        for _ in 0..2 {
+            ArchiveFormat::DAILY
+                .persist(directory.path(), &hash, &bytes)
+                .unwrap();
+        }
+
+        cache.publish(&key, &hash).unwrap();
+        let (winner, original) = load(till).await.unwrap();
+        assert_eq!(winner, hash);
+        let restored =
+            IssFuturesHistory::from_archive(&original, &winner, &security.secid, from, till)
+                .unwrap();
+        assert_eq!(restored.received_at, received);
+        assert!(load(from).await.is_err());
+        assert!(
+            ArchiveFormat::CANDLES
+                .read(directory.path(), &hash)
+                .is_err()
+        );
+        std::fs::write(directory.path().join(format!("{hash}.issday")), b"damaged").unwrap();
+        assert!(load(till).await.is_err());
+        assert!(
+            ArchiveFormat::DAILY
+                .persist(directory.path(), &hash, &bytes)
+                .is_err()
+        );
     }
 
     fn option_page() -> Value {

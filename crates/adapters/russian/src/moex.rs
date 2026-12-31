@@ -754,30 +754,118 @@ fn archive_field<'a>(rest: &mut &'a [u8], limit: usize) -> anyhow::Result<&'a [u
 }
 
 #[cfg(unix)]
-fn read_archive(directory: &std::path::Path, expected: &str) -> anyhow::Result<Vec<u8>> {
-    use std::{fs, io::Read};
-    anyhow::ensure!(
-        expected.len() == 64
-            && expected
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "invalid ISS archive digest"
-    );
-    let path = directory.join(format!("{expected}.isshist"));
-    let meta = fs::symlink_metadata(&path)?;
-    anyhow::ensure!(
-        meta.file_type().is_file() && meta.len() <= MAX_ARCHIVE_BYTES as u64,
-        "invalid ISS archive file"
-    );
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_ARCHIVE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() <= MAX_ARCHIVE_BYTES && digest(&bytes) == expected,
-        "ISS archive digest mismatch"
-    );
-    Ok(bytes)
+#[derive(Clone, Copy)]
+struct ArchiveFormat {
+    extension: &'static str,
+    max_bytes: usize,
+}
+
+#[cfg(unix)]
+impl ArchiveFormat {
+    const CANDLES: Self = Self {
+        extension: "isshist",
+        max_bytes: MAX_ARCHIVE_BYTES,
+    };
+    const DAILY: Self = Self {
+        extension: "issday",
+        max_bytes: MAX_PAGE_BYTES + 512,
+    };
+
+    fn read(self, directory: &std::path::Path, expected: &str) -> anyhow::Result<Vec<u8>> {
+        use std::{fs, io::Read};
+        anyhow::ensure!(
+            expected.len() == 64
+                && expected
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid ISS archive digest"
+        );
+        let path = directory.join(format!("{expected}.{}", self.extension));
+        let meta = fs::symlink_metadata(&path)?;
+        anyhow::ensure!(
+            meta.file_type().is_file() && meta.len() <= self.max_bytes as u64,
+            "invalid ISS archive file"
+        );
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(self.max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= self.max_bytes && digest(&bytes) == expected,
+            "ISS archive digest mismatch"
+        );
+        Ok(bytes)
+    }
+
+    fn persist(
+        self,
+        directory: &std::path::Path,
+        expected: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<String> {
+        use std::{
+            fs,
+            io::Write,
+            os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        anyhow::ensure!(
+            bytes.len() <= self.max_bytes && digest(bytes) == expected,
+            "invalid ISS archive content"
+        );
+        let dir = fs::File::open(directory)?;
+        anyhow::ensure!(
+            dir.metadata()?.is_dir(),
+            "ISS archive destination must be a directory"
+        );
+        let target = directory.join(format!("{expected}.{}", self.extension));
+        let (temporary, mut file) = (0..128)
+            .find_map(|_| {
+                let path = directory.join(format!(
+                    ".{}-{}-{}.tmp",
+                    self.extension,
+                    std::process::id(),
+                    NONCE.fetch_add(1, Ordering::Relaxed)
+                ));
+
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                {
+                    Ok(file) => Some(Ok((path, file))),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .context("ISS temporary filename exhausted")??;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+
+            match fs::hard_link(&temporary, &target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    anyhow::ensure!(
+                        self.read(directory, expected)? == bytes,
+                        "existing ISS archive differs"
+                    );
+                    fs::File::open(&target)?.sync_all()?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            dir.sync_all()?;
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(&temporary);
+        result?;
+        cleanup?;
+        dir.sync_all()?;
+        Ok(expected.to_owned())
+    }
 }
 
 impl IssHistory {
@@ -848,64 +936,8 @@ impl IssHistory {
         from: Timestamp,
         to: Timestamp,
     ) -> anyhow::Result<String> {
-        use std::{
-            fs,
-            io::Write,
-            os::unix::fs::OpenOptionsExt,
-            sync::atomic::{AtomicU64, Ordering},
-        };
-        static NONCE: AtomicU64 = AtomicU64::new(0);
         let (expected, bytes) = self.to_archive(security, mapping, from, to)?;
-        let dir = fs::File::open(directory)?;
-        anyhow::ensure!(
-            dir.metadata()?.is_dir(),
-            "ISS archive destination must be a directory"
-        );
-        let target = directory.join(format!("{expected}.isshist"));
-        let (temporary, mut file) = (0..128)
-            .find_map(|_| {
-                let path = directory.join(format!(
-                    ".isshist-{}-{}.tmp",
-                    std::process::id(),
-                    NONCE.fetch_add(1, Ordering::Relaxed)
-                ));
-
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                {
-                    Ok(file) => Some(Ok((path, file))),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(e) => Some(Err(e)),
-                }
-            })
-            .context("ISS temporary filename exhausted")??;
-        let result = (|| -> anyhow::Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-
-            match fs::hard_link(&temporary, &target) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    anyhow::ensure!(
-                        read_archive(directory, &expected)? == bytes,
-                        "existing ISS archive differs"
-                    );
-                    fs::File::open(&target)?.sync_all()?;
-                }
-                Err(e) => return Err(e.into()),
-            }
-            dir.sync_all()?;
-            Ok(())
-        })();
-        let cleanup = fs::remove_file(&temporary);
-        result?;
-        cleanup?;
-        dir.sync_all()?;
-        Ok(expected)
+        ArchiveFormat::CANDLES.persist(directory, &expected, &bytes)
     }
 
     /// Reconstruct original page identities and native bars without networking.
@@ -918,7 +950,7 @@ impl IssHistory {
         from: Timestamp,
         to: Timestamp,
     ) -> anyhow::Result<Self> {
-        let bytes = read_archive(directory, expected)?;
+        let bytes = ArchiveFormat::CANDLES.read(directory, expected)?;
         Self::decode_archive(&bytes, security, mapping, from, to)
     }
 

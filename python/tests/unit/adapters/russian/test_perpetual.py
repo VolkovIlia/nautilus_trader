@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexOptionHistory
 from nautilus_trader.backtest import BacktestDataConfig
@@ -31,6 +32,7 @@ from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
+from nautilus_trader.common import DataResponse
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import BookType
@@ -237,3 +239,62 @@ def test_daily_settlements_reach_strategy(
         assert first.traded_close is None
         assert first.theoretical_price == "4"
         assert last.traded_close == "2"
+
+
+@pytest.mark.parametrize(
+    ("board", "name", "identifier"),
+    [
+        ("RFUD", "MoexFuturesSettlement", "USDRUBF-SPBFUT.MOEX"),
+        ("ROPD", "MoexOptionSettlement", "SR280CA7-SPBOPT.MOEX"),
+    ],
+)
+@pytest.mark.parametrize("available", [False, True])
+def test_daily_request_respects_trade_date_and_receipt(
+    tmp_path: Path,
+    board: str,
+    name: str,
+    identifier: str,
+    available: bool,
+) -> None:
+    """
+    Filter by trade date and expose each row at its exact receipt.
+    """
+    received = 1_800_000_000_000_000_001
+    kind = DataType(name, None, identifier)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    earlier = CustomData(kind, _history(board, received - 1).observations()[0])
+    target = CustomData(kind, _history(board, received).observations()[1])
+    catalog.write_custom_data([earlier, target])
+    observed = []
+    completed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.request_data(
+                kind,
+                MOEX_ISS_CLIENT_ID,
+                params={"trade_date_from": "2026-12-29", "trade_date_to": "2026-12-29"},
+            )
+
+        def on_historical_data(self, data: list[CustomData]) -> None:
+            observed.extend((row.data.trade_date, row.ts_init) for row in data)
+
+        def on_data_response(self, response: DataResponse) -> None:
+            completed.append((response.completed, response.failure_reason))
+
+    config = BacktestEngineConfig(
+        bypass_logging=True,
+        run_analysis=False,
+        catalogs=[DataCatalogConfig(path=str(tmp_path))],
+    )
+
+    engine = BacktestEngine(config)
+    try:
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data([target if available else earlier])
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert completed == [(True, None)]
+    assert observed == ([("2026-12-29", received)] if available else [])

@@ -15,7 +15,8 @@
 
 use std::num::NonZeroUsize;
 
-use jiff::Timestamp;
+use anyhow::Context;
+use jiff::{Timestamp, ToSpan, civil::Date};
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::{BarType, DataType},
@@ -65,6 +66,51 @@ impl RequestCustomData {
             ts_init,
             params,
         }
+    }
+
+    /// Returns the inclusive civil dates of an instrument-scoped daily request.
+    ///
+    /// The pair of parameters selects a page of up to 31 calendar dates. Its
+    /// boundaries are independent of when the observations reached a catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if dates are missing, malformed, reversed or too far apart,
+    /// the identifier is missing or other request parameters conflict.
+    pub fn trade_date_range(&self) -> anyhow::Result<Option<(Date, Date)>> {
+        let Some(params) = &self.params else {
+            return Ok(None);
+        };
+
+        if !params.contains_key("trade_date_from") && !params.contains_key("trade_date_to") {
+            return Ok(None);
+        }
+
+        anyhow::ensure!(
+            self.start.is_none() && self.end.is_none() && self.limit.is_none() && params.len() == 2,
+            "trade dates require an independent daily request"
+        );
+        anyhow::ensure!(
+            self.data_type.identifier().is_some_and(|id| !id.is_empty())
+                && self.data_type.metadata().is_none_or(Params::is_empty),
+            "trade dates require one identifier without metadata"
+        );
+        let parse = |key| -> anyhow::Result<Date> {
+            let value = params.get_str(key).context("missing trade date")?;
+            let date = value.parse::<Date>()?;
+            anyhow::ensure!(
+                value.len() == 10 && date.to_string() == value,
+                "expected a YYYY-MM-DD trade date"
+            );
+            Ok(date)
+        };
+        let from = parse("trade_date_from")?;
+        let to = parse("trade_date_to")?;
+        anyhow::ensure!(
+            from <= to && to <= from.checked_add(30.days())?,
+            "expected up to 31 consecutive calendar dates"
+        );
+        Ok(Some((from, to)))
     }
 }
 
@@ -663,6 +709,47 @@ mod tests {
 
     use super::*;
     use crate::messages::data::IdentifierCountError;
+
+    #[rstest]
+    #[case::single("2026-12-01", "2026-12-01", true)]
+    #[case::full("2026-12-01", "2026-12-31", true)]
+    #[case::reversed("2026-12-02", "2026-12-01", false)]
+    #[case::oversized("2026-12-01", "2027-01-01", false)]
+    #[case::invalid("2026-02-29", "2026-03-01", false)]
+    #[case::timestamp("2026-12-01T00:00:00", "2026-12-31", false)]
+    #[case::expression("2026-12-01' OR TRUE", "2026-12-31", false)]
+    fn test_daily_request_range(#[case] from: &str, #[case] to: &str, #[case] valid: bool) {
+        let mut request = RequestCustomData::new(
+            ClientId::from("HISTORY"),
+            DataType::new("Daily", None, Some("A.TEST".to_owned())),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        );
+        assert_eq!(request.trade_date_range().unwrap(), None);
+        request.params = Some(Params::new(
+            [("trade_date_from".into(), from.into())].into(),
+        ));
+        assert!(request.trade_date_range().is_err());
+        request.params = Some(Params::new(
+            [
+                ("trade_date_from".into(), from.into()),
+                ("trade_date_to".into(), to.into()),
+            ]
+            .into(),
+        ));
+
+        if valid {
+            let (start, end) = request.trade_date_range().unwrap().unwrap();
+            assert_eq!(start.to_string(), from);
+            assert_eq!(end.to_string(), to);
+        } else {
+            assert!(request.trade_date_range().is_err());
+        }
+    }
 
     macro_rules! instrument_request_tests {
         ($test:ident, $request:ident, $($field:ident = $value:expr),* $(,)?) => {
