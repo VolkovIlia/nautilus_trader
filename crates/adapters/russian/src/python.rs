@@ -1071,6 +1071,42 @@ type PySettlement = (
     Option<u64>,
 );
 
+macro_rules! daily_variation_methods {
+    ($row:ident) => {
+        #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pymethods]
+        impl $row {
+            /// Return the currency and exact settlement price variation in nanounits.
+            fn variation_margin_nanos(
+                &self,
+                previous: &$row,
+                terms_json: &str,
+                treatment_json: &str,
+                contracts: i64,
+                effective_ns: (u64, u64),
+                as_of_ns: u64,
+            ) -> PyResult<(Currency, i128)> {
+                let book = TermsBook::new(parse_terms(terms_json)?).map_err(to_pyvalue_err)?;
+                let treatment = serde_json::from_str(treatment_json).map_err(to_pyvalue_err)?;
+                let amount = self
+                    .variation_margin(
+                        previous,
+                        &book,
+                        treatment,
+                        contracts,
+                        (effective_ns.0.into(), effective_ns.1.into()),
+                        as_of_ns.into(),
+                    )
+                    .map_err(to_pyvalue_err)?;
+                Ok((amount.currency, amount.amount_nanos))
+            }
+        }
+    };
+}
+
+daily_variation_methods!(MoexFuturesSettlement);
+daily_variation_methods!(MoexOptionSettlement);
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl MoexFuturesSettlement {

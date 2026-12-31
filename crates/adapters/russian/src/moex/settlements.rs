@@ -1,8 +1,13 @@
 //! Native observations of daily exchange publications, without inferred clearing times.
 
-use jiff::civil::Date;
+use anyhow::Context;
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nautilus_core::UnixNanos;
-use nautilus_model::{custom_data, identifiers::InstrumentId};
+use nautilus_model::{
+    custom_data,
+    financial::{ExactMoney, PositionTreatment, TermsBook, variation_margin},
+    identifiers::InstrumentId,
+};
 #[cfg(feature = "arrow")]
 use nautilus_serialization::arrow_custom_data;
 use rust_decimal::Decimal;
@@ -95,6 +100,88 @@ fn validate(
     }
     Ok(())
 }
+
+macro_rules! daily_variation {
+    ($row:ty, $suffix:literal, $treatment:ident) => {
+        impl $row {
+            fn valuation_price(
+                &self,
+                effective: UnixNanos,
+                as_of: UnixNanos,
+            ) -> anyhow::Result<Decimal> {
+                let id = self.instrument_id.to_string();
+                let secid = id
+                    .strip_suffix($suffix)
+                    .context("invalid ISS derivative identifier")?;
+                let day = Timestamp::from_nanosecond(i128::from(effective.as_u64()))?
+                    .to_zoned(TimeZone::get("Europe/Moscow")?)
+                    .date();
+                anyhow::ensure!(
+                    day.to_string() == self.trade_date,
+                    "valuation time outside ISS trade date"
+                );
+                anyhow::ensure!(
+                    self.ts_event == self.ts_init
+                        && effective <= self.ts_init
+                        && self.ts_init <= as_of,
+                    "invalid or unavailable ISS receipt"
+                );
+                validate(
+                    secid,
+                    std::iter::once(day),
+                    self.ts_init,
+                    &self.source_sha256,
+                )?;
+                self.settle_price.context("missing ISS settlement price")
+            }
+
+            /// Revalue a constant signed position between two published settlement prices.
+            ///
+            /// Supply the monetary terms and effective times for each Moscow trade date.
+            /// Only terms visible at `as_of` are eligible. This price component excludes
+            /// funding, dividends and fees and does not post a clearing event.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if the observations, position treatment, clocks, prices
+            /// or terms are inconsistent, missing or unavailable.
+            pub fn variation_margin(
+                &self,
+                previous: &Self,
+                book: &TermsBook,
+                treatment: PositionTreatment,
+                contracts: i64,
+                effective: (UnixNanos, UnixNanos),
+                as_of: UnixNanos,
+            ) -> anyhow::Result<ExactMoney> {
+                let PositionTreatment::$treatment(formula) = treatment else {
+                    anyhow::bail!("incompatible ISS variation margin treatment");
+                };
+                anyhow::ensure!(
+                    self.instrument_id == previous.instrument_id
+                        && previous.trade_date < self.trade_date
+                        && effective.0 < effective.1,
+                    "expected ordered settlement dates for one instrument"
+                );
+                let prior = previous.valuation_price(effective.0, as_of)?;
+                let current = self.valuation_price(effective.1, as_of)?;
+                let old = book.resolve(self.instrument_id, effective.0, as_of)?;
+                let new = book.resolve(self.instrument_id, effective.1, as_of)?;
+                variation_margin(
+                    old.money,
+                    new.money,
+                    prior,
+                    current,
+                    Decimal::from(contracts),
+                    formula,
+                )
+            }
+        }
+    };
+}
+
+daily_variation!(MoexFuturesSettlement, "-SPBFUT.MOEX", Futures);
+daily_variation!(MoexOptionSettlement, "-SPBOPT.MOEX", MarginedOption);
 
 impl IssFuturesHistory {
     /// Preserve the source receipt as both observation clocks for every daily row.

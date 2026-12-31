@@ -235,6 +235,15 @@ class MoexFuturesSettlement:
     def to_json(self) -> str: ...
     @classmethod
     def from_json(cls, data: typing.Any) -> typing.Any: ...
+    def variation_margin_nanos(
+        self,
+        previous: MoexFuturesSettlement,
+        terms_json: str,
+        treatment_json: str,
+        contracts: int,
+        effective_ns: tuple[int, int],
+        as_of_ns: int,
+    ) -> tuple[model.Currency, int]: ...
     def funding_kopecks(self, specifications_json: str, as_of_ns: int) -> int: ...
 
 @typing.final
@@ -409,6 +418,15 @@ class MoexOptionSettlement:
     def to_json(self) -> str: ...
     @classmethod
     def from_json(cls, data: typing.Any) -> typing.Any: ...
+    def variation_margin_nanos(
+        self,
+        previous: MoexOptionSettlement,
+        terms_json: str,
+        treatment_json: str,
+        contracts: int,
+        effective_ns: tuple[int, int],
+        as_of_ns: int,
+    ) -> tuple[model.Currency, int]: ...
 
 @typing.final
 class MoexSecurity:

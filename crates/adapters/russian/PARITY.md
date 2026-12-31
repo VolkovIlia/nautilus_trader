@@ -2463,6 +2463,37 @@ It returns signed kopecks per contract. The history method remains
 retrospective. Both require caller-authenticated perpetual terms.
 A missing swap amount is distinct from a published zero.
 
+### Price variation between published settlements
+
+For a constant signed number of native contracts, use
+`MoexFuturesSettlement::variation_margin` or `MoexOptionSettlement::variation_margin`
+with a dated `TermsBook`. Both Python observation classes expose the same operation.
+
+```python
+currency, nanos = current.variation_margin_nanos(
+    previous,
+    terms_json,
+    treatment_json,
+    contracts,
+    (previous_effective_ns, current_effective_ns),
+    self.clock.timestamp_ns(),
+)
+```
+
+Supply the effective valuation times on the respective Moscow trade dates.
+Both receipts must be visible to the strategy clock. Each observation requires
+its own published `SETTLEPRICE`. The two sets of monetary terms are resolved
+at their respective effective times using information available at the same
+strategy clock. Later revisions may therefore affect retrospective calculations.
+Use the applicable contract specification to select the treatment and formula,
+for example `{"MarginedOption":"DifferenceOfMonetaryValues"}`. RFUD requires
+`Futures`, ROPD requires `MarginedOption`, and premium options are rejected.
+`PriceDifferenceCurrentPointValue` values the price change at today's point value.
+`DifferenceOfMonetaryValues` compares the two separately valued amounts.
+
+This calculation does not establish a clearing schedule, reconstruct intervening
+fills or marks, include funding, dividends or fees, or book cash to the account.
+
 ### Daily perpetual futures clearing
 
 Supply daily `FuturesClearingMark.perpetual` evidence for a MOEX perpetual

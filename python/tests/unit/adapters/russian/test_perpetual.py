@@ -142,6 +142,33 @@ def _history(board: str, received: int) -> MoexFuturesHistory | MoexOptionHistor
     return decoder(body.encode(), received, secid, first, last)
 
 
+EFFECTIVE = (1_798_473_600_000_000_000, 1_798_560_000_000_000_000)
+
+
+def _variation_terms(identifier: str, available: int) -> str:
+    return json.dumps(
+        [
+            {
+                "instrument": identifier,
+                "id": str(index),
+                "effective_from": EFFECTIVE[index],
+                "effective_to": EFFECTIVE[1] if index == 0 else None,
+                "available_at": available,
+                "source_sha256": "a" * 64,
+                "money": {
+                    "currency": "RUB",
+                    "lot_size": "1",
+                    "quantity_increment": "1",
+                    "price_increment": step,
+                    "quotation": {"Points": {"tick_value": value}},
+                    "margin": {},
+                },
+            }
+            for index, (step, value) in enumerate([("0.5", "5"), ("0.25", "3")])
+        ],
+    )
+
+
 @pytest.mark.parametrize(
     ("board", "name", "identifier"),
     [
@@ -181,14 +208,35 @@ def test_daily_settlements_reach_strategy(
     specifications = json.dumps([terms])
     funding = []
     observed = []
+    variation = []
+    book = _variation_terms(identifier, received)
+    treatment = "Futures" if board == "RFUD" else "MarginedOption"
+    difference = json.dumps({treatment: "DifferenceOfMonetaryValues"})
+    points = json.dumps({treatment: "PriceDifferenceCurrentPointValue"})
 
     class Reader(Strategy):
         def on_start(self) -> None:
             self.subscribe_data(kind)
 
         def on_data(self, data: CustomData) -> None:
-            observed.append(data)
             row = data.data
+
+            if observed:
+                variation.extend(
+                    row.variation_margin_nanos(
+                        observed[0].data,
+                        book,
+                        formula,
+                        quantity,
+                        EFFECTIVE,
+                        self.clock.timestamp_ns(),
+                    )
+                    for formula in (difference, points)
+                    for quantity in (2, -2)
+                )
+
+            observed.append(data)
+
             if isinstance(row, MoexFuturesSettlement) and row.swap_rate_rub is not None:
                 funding.append(row.funding_kopecks(specifications, self.clock.timestamp_ns()))
 
@@ -245,6 +293,23 @@ def test_daily_settlements_reach_strategy(
     assert last.trade_date == "2026-12-29"
     assert str(first.instrument_id) == identifier
     assert first.source_sha256 == history.source_sha256
+
+    expected = [344, -344, 24, -24] if board == "RFUD" else [12, -12, 0, 0]
+    assert [(str(currency), amount) for currency, amount in variation] == [
+        ("RUB", value * 1_000_000_000) for value in expected
+    ]
+
+    calculate = last.variation_margin_nanos
+    with pytest.raises(ValueError, match="incompatible ISS"):
+        calculate(first, book, json.dumps("PremiumOption"), 1, EFFECTIVE, received)
+    with pytest.raises(ValueError, match="unavailable ISS"):
+        calculate(first, book, points, 1, EFFECTIVE, received - 1)
+    with pytest.raises(ValueError, match="ordered settlement"):
+        calculate(last, book, points, 1, EFFECTIVE, received)
+    with pytest.raises(ValueError, match="outside ISS trade date"):
+        calculate(first, book, points, 1, (EFFECTIVE[0], received), received)
+    with pytest.raises(ValueError, match="coverage"):
+        calculate(first, _variation_terms(identifier, received + 1), points, 1, EFFECTIVE, received)
 
     if board == "RFUD":
         assert funding == [-123]

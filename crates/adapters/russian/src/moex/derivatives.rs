@@ -390,6 +390,7 @@ impl MoexIssClient {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::financial::{PositionTreatment, TermsBook, VariationFormula};
     use rstest::rstest;
     use serde_json::json;
 
@@ -413,6 +414,26 @@ mod tests {
             "2026-12-28".parse()?,
             "2026-12-29".parse()?,
         )
+    }
+
+    #[rstest]
+    fn variation_requires_both_published_prices() {
+        let history = decode(&page()).unwrap();
+        let data = history.observations().unwrap();
+        let error = data[1]
+            .variation_margin(
+                &data[0],
+                &TermsBook::new(Vec::new()).unwrap(),
+                PositionTreatment::Futures(VariationFormula::DifferenceOfMonetaryValues),
+                1,
+                (
+                    UnixNanos::from(1_798_473_600_000_000_000_u64),
+                    UnixNanos::from(1_798_560_000_000_000_000_u64),
+                ),
+                history.received_at,
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "missing ISS settlement price");
     }
 
     #[rstest]
