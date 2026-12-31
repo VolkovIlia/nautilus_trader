@@ -1874,6 +1874,11 @@ impl DataEngine {
 
     fn handle_option_greeks(&mut self, greeks: &OptionGreeks) {
         self.drain_deferred_commands();
+
+        if !dispatch::accepts_observation(&self.cache, DataRef::OptionGreeks(greeks)) {
+            return;
+        }
+
         self.cache.borrow_mut().add_option_greeks(*greeks);
         self.feed_option_greeks_to_pre_bootstrap_chain(greeks);
         let topic = switchboard::get_option_greeks_topic(greeks.instrument_id);
@@ -1999,6 +2004,12 @@ impl DataEngine {
 
         self.data_count += 1;
 
+        if !matches!(data, Data::Instrument(_))
+            && !dispatch::accepts_observation(&self.cache, DataRef::from(&data))
+        {
+            return;
+        }
+
         match data {
             Data::Instrument(instrument) => self.handle_instrument(&instrument, false),
             Data::BookDelta(delta) => self.handle_delta_pipeline(delta),
@@ -2115,7 +2126,7 @@ impl DataEngine {
         #[cfg(not(feature = "streaming"))]
         let _ = (catalog_writeback, clipped);
 
-        let accepted = match envelope.response() {
+        let result = match envelope.response() {
             Some(response @ DataResponse::Instrument(value)) => {
                 let is_bounded =
                     self.response_is_bounded(response, envelope.correlation_id(), request.as_ref());
@@ -2126,14 +2137,12 @@ impl DataEngine {
                     self.response_is_bounded(response, envelope.correlation_id(), request.as_ref());
                 self.apply_instrument_response(&value.data, is_bounded)
             }
-            _ => true,
+            _ => Ok(()),
         };
 
-        if !accepted {
-            envelope = DataResponseEnvelope::terminal(
-                *envelope.correlation_id(),
-                Some("Instrument currency integrity check failed".into()),
-            );
+        if let Err(e) = result {
+            envelope =
+                DataResponseEnvelope::terminal(*envelope.correlation_id(), Some(e.to_string()));
         }
 
         #[cfg(feature = "streaming")]

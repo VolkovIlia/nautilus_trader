@@ -2633,6 +2633,20 @@ reconstructing a partial book. If the caller requests catalog write-back,
 a clipped client response reports a write-back failure and leaves coverage
 unchanged. Without a cached definition the history remains symbol-scoped.
 
+Live and pipeline observations use the same event and settlement bounds.
+The data engine drops out-of-window updates before publication or cache
+insertion. With delta buffering enabled, it checks the complete event
+at the last record so a rejected prefix cannot leave a partial update.
+This also covers prices, Greeks, status and close messages. Status and
+close events may occur exactly at expiration.
+
+When the data engine receives a definition for a cached derivative, it
+accepts corrections within an overlapping lifetime. A disjoint lifetime
+or a change of contract kind requires a separate cache. An unbounded
+instrument response with conflicting issues fails before the data engine
+applies any of its definitions. A bounded historical instrument request
+can still return an earlier issue without replacing the active definition.
+
 ### Indicative currency fixings
 
 Call `MoexIssClient::indicative_rates` in Rust or

@@ -13,16 +13,47 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use ahash::AHashMap;
 #[cfg(feature = "defi")]
 use nautilus_common::defi::cache::IntegrityError;
 use nautilus_model::enums::InstrumentCloseType;
 
 use super::{
-    Bar, Cache, CustomData, DataEngine, Display, FundingRateUpdate, IndexPriceUpdate, Instrument,
-    InstrumentAny, InstrumentClose, InstrumentStatus, MarkPriceUpdate, MarketStatusAction,
-    OptionGreeks, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, Rc, RecordFlag,
-    RefCell, TradeTick, book, mem, msgbus, switchboard,
+    Bar, Cache, CustomData, DataEngine, DataRef, Display, FundingRateUpdate, IndexPriceUpdate,
+    Instrument, InstrumentAny, InstrumentClose, InstrumentStatus, MarkPriceUpdate,
+    MarketStatusAction, OptionGreeks, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick,
+    Rc, RecordFlag, RefCell, TradeTick, book, mem, msgbus, switchboard,
 };
+use crate::contract::ContractWindow;
+
+pub(super) fn accepts_observation(cache: &RefCell<Cache>, row: DataRef<'_>) -> bool {
+    let result = ContractWindow::accepts(row, |id| {
+        if id.venue.as_str() != "MOEX" {
+            return Ok(None);
+        }
+        cache
+            .borrow()
+            .instrument(&id)
+            .map(ContractWindow::from_instrument)
+            .transpose()
+            .map(Option::flatten)
+    });
+
+    match result {
+        Ok(true) => true,
+        Ok(false) => {
+            log::warn!(
+                "Dropping observation outside contract lifetime for {}",
+                row.instrument_id()
+            );
+            false
+        }
+        Err(e) => {
+            log::error!("Dropping inconsistent contract observation: {e}");
+            false
+        }
+    }
+}
 
 impl DataEngine {
     #[inline]
@@ -32,6 +63,11 @@ impl DataEngine {
 
     pub(crate) fn handle_instrument(&mut self, instrument: &InstrumentAny, is_live: bool) {
         if is_live && Self::newer_instrument(&self.cache.borrow(), instrument).is_some() {
+            return;
+        }
+
+        if let Err(e) = self.validate_contract_refresh(std::slice::from_ref(instrument)) {
+            log::error!("Dropping instrument update: {e}");
             return;
         }
 
@@ -68,11 +104,42 @@ impl DataEngine {
         true
     }
 
-    pub(crate) fn apply_instrument_response(
+    fn validate_contract_refresh(&self, instruments: &[InstrumentAny]) -> anyhow::Result<()> {
+        let mut pending = AHashMap::new();
+
+        for instrument in instruments {
+            let id = instrument.id();
+
+            if id.venue.as_str() != "MOEX" {
+                continue;
+            }
+
+            let next = ContractWindow::from_instrument(instrument)?;
+
+            if let Some(current) = self.cache.borrow().instrument(&id)
+                && let Some(previous) = ContractWindow::from_instrument(current)?
+            {
+                previous.check_refresh(next, id)?;
+            }
+
+            if instruments.len() > 1 {
+                if let Some(previous) = pending.get(&id).copied() {
+                    ContractWindow::check_refresh(previous, next, id)?;
+                }
+
+                if let Some(window) = next {
+                    pending.insert(id, window);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_instrument_response(
         &mut self,
         instruments: &[InstrumentAny],
         is_bounded: bool,
-    ) -> bool {
+    ) -> anyhow::Result<()> {
         if is_bounded {
             #[cfg(feature = "defi")]
             if let Err(e) = self
@@ -81,12 +148,13 @@ impl DataEngine {
                 .validate_instrument_currency_integrity(instruments)
             {
                 log_error_on_cache_insert(&e);
-                return false;
+                anyhow::bail!("Instrument currency integrity check failed");
             }
 
-            return true;
+            return Ok(());
         }
 
+        self.validate_contract_refresh(instruments)?;
         let mut accepted = true;
 
         for instrument in instruments {
@@ -94,7 +162,8 @@ impl DataEngine {
             accepted &= has_newer || self.cache_instrument(instrument);
         }
 
-        accepted
+        anyhow::ensure!(accepted, "Instrument currency integrity check failed");
+        Ok(())
     }
 
     fn newer_instrument<'a>(
@@ -129,8 +198,7 @@ impl DataEngine {
             self.single_delta_batch(delta)
         };
 
-        let topic = switchboard::get_book_deltas_topic(deltas.instrument_id);
-        msgbus::publish_deltas(topic, &deltas);
+        self.publish_live_deltas(&deltas);
         self.reclaim_deltas_frame(mem::take(&mut deltas.deltas));
     }
 
@@ -147,18 +215,29 @@ impl DataEngine {
                         .buffered_deltas_map
                         .remove(&instrument_id)
                         .expect("buffered deltas exist");
-                    let topic = switchboard::get_book_deltas_topic(instrument_id);
-                    msgbus::publish_deltas(topic, &deltas_to_publish);
+                    self.publish_live_deltas(&deltas_to_publish);
                     self.reclaim_deltas_frame(mem::take(&mut deltas_to_publish.deltas));
                 }
             }
         } else {
+            self.publish_live_deltas(deltas);
+        }
+    }
+
+    fn publish_live_deltas(&self, deltas: &OrderBookDeltas) {
+        // Check the completed frame. Dropping just one out-of-window update
+        // would expose a partial event or splice its prefix into the next one.
+        if accepts_observation(&self.cache, DataRef::BookDeltas(deltas)) {
             let topic = switchboard::get_book_deltas_topic(deltas.instrument_id);
             msgbus::publish_deltas(topic, deltas);
         }
     }
 
     pub(super) fn handle_depth(&self, depth: &OrderBookDepth) {
+        if !accepts_observation(&self.cache, DataRef::BookDepth(depth)) {
+            return;
+        }
+
         let topic = switchboard::get_book_depth_topic(depth.instrument_id);
         msgbus::publish_depth(topic, depth);
 
@@ -170,6 +249,10 @@ impl DataEngine {
     }
 
     pub(super) fn handle_quote(&mut self, quote: QuoteTick) {
+        if !accepts_observation(&self.cache, DataRef::Quote(&quote)) {
+            return;
+        }
+
         if let Err(e) = self.cache.as_ref().borrow_mut().add_quote(quote) {
             log_error_on_cache_insert(&e);
         }
@@ -181,6 +264,10 @@ impl DataEngine {
     }
 
     pub(super) fn handle_trade(&mut self, trade: TradeTick) {
+        if !accepts_observation(&self.cache, DataRef::Trade(&trade)) {
+            return;
+        }
+
         if let Err(e) = self.cache.as_ref().borrow_mut().add_trade(trade) {
             log_error_on_cache_insert(&e);
         }
@@ -196,6 +283,10 @@ impl DataEngine {
     }
 
     pub(super) fn handle_mark_price(&self, mark_price: MarkPriceUpdate) {
+        if !accepts_observation(&self.cache, DataRef::MarkPrice(&mark_price)) {
+            return;
+        }
+
         if let Err(e) = self.cache.as_ref().borrow_mut().add_mark_price(mark_price) {
             log_error_on_cache_insert(&e);
         }
@@ -205,6 +296,10 @@ impl DataEngine {
     }
 
     pub(super) fn handle_index_price(&self, index_price: IndexPriceUpdate) {
+        if !accepts_observation(&self.cache, DataRef::IndexPrice(&index_price)) {
+            return;
+        }
+
         if let Err(e) = self
             .cache
             .as_ref()
@@ -220,6 +315,10 @@ impl DataEngine {
 
     /// Handles a funding rate update by adding it to the cache and publishing to the message bus.
     pub fn handle_funding_rate(&mut self, funding_rate: FundingRateUpdate) {
+        if !accepts_observation(&self.cache, DataRef::FundingRate(&funding_rate)) {
+            return;
+        }
+
         if let Err(e) = self
             .cache
             .as_ref()
@@ -234,6 +333,10 @@ impl DataEngine {
     }
 
     pub(super) fn handle_instrument_status(&mut self, status: InstrumentStatus) {
+        if !accepts_observation(&self.cache, DataRef::InstrumentStatus(&status)) {
+            return;
+        }
+
         if let Err(e) = self
             .cache
             .as_ref()
@@ -282,12 +385,20 @@ impl DataEngine {
     }
 
     pub(super) fn handle_instrument_close(&self, close: InstrumentClose) {
+        if !accepts_observation(&self.cache, DataRef::InstrumentClose(&close)) {
+            return;
+        }
+
         self.cache_session_close(close);
         let topic = switchboard::get_instrument_close_topic(close.instrument_id);
         msgbus::publish_any(topic, &close);
     }
 
     pub(super) fn handle_custom_data(&self, custom: &CustomData) {
+        if !accepts_observation(&self.cache, DataRef::Custom(custom)) {
+            return;
+        }
+
         log::debug!("Processing custom data: {}", custom.data.type_name());
         self.cache.borrow_mut().add_custom_data(custom.clone());
         let topic = switchboard::get_custom_topic(&custom.data_type);
@@ -532,7 +643,9 @@ pub(super) fn process_engine_bar(
         "bars must be published and cached under the standard bar type"
     );
 
-    if !validate_bar_sequence(cache, validate_sequence, &bar) {
+    if !accepts_observation(cache, DataRef::Bar(&bar))
+        || !validate_bar_sequence(cache, validate_sequence, &bar)
+    {
         return;
     }
 

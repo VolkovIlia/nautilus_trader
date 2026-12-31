@@ -34,8 +34,6 @@ struct Settlement {
 pub struct ContractWindow {
     start: UnixNanos,
     end: UnixNanos,
-    first: Date,
-    last: Date,
     option: bool,
 }
 
@@ -44,7 +42,7 @@ impl ContractWindow {
     ///
     /// # Errors
     ///
-    /// Returns an error if the lifetime is invalid or the Moscow time zone is unavailable.
+    /// Returns an error if the lifetime is invalid.
     pub fn from_instrument(instrument: &InstrumentAny) -> anyhow::Result<Option<Self>> {
         let id = instrument.id();
 
@@ -61,14 +59,19 @@ impl ContractWindow {
             _ => return Ok(None),
         };
         anyhow::ensure!(start < end, "Invalid contract lifetime for {id}");
-        let zone = TimeZone::get("Europe/Moscow")?;
-        Ok(Some(Self {
-            start,
-            end,
-            option,
-            first: start.to_datetime_utc().to_zoned(zone.clone()).date(),
-            last: end.to_datetime_utc().to_zoned(zone).date(),
-        }))
+        Ok(Some(Self { start, end, option }))
+    }
+
+    pub(crate) fn check_refresh(self, next: Option<Self>, id: InstrumentId) -> anyhow::Result<()> {
+        // A provider can correct the trading cutoff. A disjoint lifetime is
+        // another issue and must not inherit the active cache and subscriptions.
+        anyhow::ensure!(
+            next.is_some_and(|other| self.option == other.option
+                && self.start < other.end
+                && other.start < self.end),
+            "Conflicting MOEX derivative issue for {id}"
+        );
+        Ok(())
     }
 
     fn includes(self, row: DataRef<'_>) -> anyhow::Result<bool> {
@@ -153,7 +156,11 @@ impl ContractWindow {
                     issue.option == option,
                     "Unexpected settlement type for {id}"
                 );
-                return Ok((issue.first..=issue.last).contains(&day));
+                // Resolve civil dates only for daily reports, never on the tick path.
+                let zone = TimeZone::get("Europe/Moscow")?;
+                let first = issue.start.to_datetime_utc().to_zoned(zone.clone()).date();
+                let last = issue.end.to_datetime_utc().to_zoned(zone).date();
+                return Ok((first..=last).contains(&day));
             }
             return Ok(true);
         }

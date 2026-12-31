@@ -16,6 +16,7 @@
 Check the public conversion of MOEX unit publications to clearing inputs.
 """
 
+import asyncio
 import hashlib
 import json
 from datetime import UTC
@@ -42,7 +43,12 @@ from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.common import DataResponse
+from nautilus_trader.common import Environment
+from nautilus_trader.config import DataClientConfig
 from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.live import LiveNode
+from nautilus_trader.live.clients import DataClientFactory
+from nautilus_trader.live.clients import MarketDataClient
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import AssetClass
 from nautilus_trader.model import Bar
@@ -60,6 +66,7 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import Symbol
+from nautilus_trader.model import TraderId
 from nautilus_trader.model import custom_data_backend_kind
 from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
@@ -886,3 +893,92 @@ def test_reused_symbol_history_filters_before_cache_and_strategy(
         assert all(row.ts_event >= activation for row in engine.cache.quotes(identifier) or [])
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reused_symbol_stream_matches_replay() -> None:
+    """
+    Run the same subscription against replay and a delayed live data feed.
+    """
+    identifier = InstrumentId.from_str("USDRUBF-SPBFUT.MOEX")
+    received = 1_800_000_000_000_000_000
+    activation = EFFECTIVE[1]
+    contract = _reused_contract(identifier, activation, received)
+    price = Price.from_str("81")
+    size = Quantity.from_int(1)
+    events = [activation, EFFECTIVE[0], activation + 1]
+    quotes = [
+        QuoteTick(identifier, price, price, size, size, event, received + i)
+        for i, event in enumerate(events)
+    ]
+
+    class Feed(MarketDataClient):
+        async def _connect(self):
+            self._handle_instrument(contract)
+
+        async def _disconnect(self):
+            pass
+
+        async def _subscribe_quotes(self, command):
+            assert command.instrument_ids == [identifier]
+
+            for quote in quotes:
+                self._handle_data(quote)
+
+        async def _unsubscribe_quotes(self, command):
+            pass
+
+    class Factory(DataClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> object:
+            return Feed(**kwargs, venue=identifier.venue)
+
+    class Reader(Strategy):
+        def on_start(self):
+            self.subscribe_quotes(identifier)
+
+        def on_quote(self, quote):
+            observed.append((quote.ts_event, self.cache.quote(identifier).ts_event))
+
+            if quote.ts_event == events[-1]:
+                self.shutdown_system("Received the last quote")
+
+    expected = [(activation, activation), (activation + 1, activation + 1)]
+    observed = []
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=identifier.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            book_type=BookType.L1_MBP,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("100000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(quotes)
+        engine.run()
+        assert observed == expected
+    finally:
+        engine.dispose()
+
+    observed.clear()
+    node = (
+        LiveNode.builder("MOEX", TraderId("MOEX-001"), Environment.SANDBOX)
+        .with_reconciliation(False)
+        .with_timeout_portfolio_secs(0)
+        .with_delay_post_stop_secs(0)
+        .with_timeout_disconnection_secs(1)
+        .add_data_client("MOEX", Factory, DataClientConfig())
+        .build()
+    )
+    node.add_strategy(Reader(StrategyConfig()))
+    timeout = asyncio.get_running_loop().call_later(5, node.handle().stop)
+    try:
+        await node.run_async()
+        assert observed == expected
+    finally:
+        timeout.cancel()
+        node.dispose()
