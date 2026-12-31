@@ -7080,6 +7080,26 @@ def test_candle_archive_rejects_non_exchange_source(source: str) -> None:
         TBankCandleHistory.from_archive(archive, digest, **request)
 
 
+@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.parametrize("second", ["07:00:59.999999999", "07:01:00"])
+def test_candle_archive_checks_interval_before_filtering(complete: bool, second: str) -> None:
+    """
+    Reject even a nanosecond of overlap before dropping provisional rows.
+    """
+    archive, _, request, body, _ = _candle_archive()
+    first = json.loads(body)["candles"][0]
+    following = first | {"time": f"2026-03-16T{second}Z", "isComplete": complete}
+    page = json.dumps({"candles": [first, following]}).encode()
+    payload = archive[: -len(body) - 4] + struct.pack("<I", len(page)) + page
+    digest = hashlib.sha256(payload).hexdigest()
+    if second == "07:01:00":
+        history = TBankCandleHistory.from_archive(payload, digest, **request)
+        assert len(history.replay()) == 1 + int(complete)
+    else:
+        with pytest.raises(ValueError, match="overlapping T-Bank candles"):
+            TBankCandleHistory.from_archive(payload, digest, **request)
+
+
 def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) -> None:
     """
     Decode a portable TBHIST01 record independently of the Rust archive writer.

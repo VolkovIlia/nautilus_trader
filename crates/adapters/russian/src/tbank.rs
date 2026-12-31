@@ -681,7 +681,8 @@ fn decode_candles(
     let mut pending = Vec::new();
     let mut out = Vec::new();
     let minutes = mapping.minutes()?;
-    let mut previous = None;
+    let period_ns = i128::try_from(minutes)? * 60_000_000_000;
+    let mut previous: Option<Timestamp> = None;
 
     let dfa = mapping.bar_type.instrument_id().venue.as_str() == crate::catalog::dfa::DFA_ROUTE;
 
@@ -696,17 +697,19 @@ fn decode_candles(
             },
             "expected T-Bank exchange candle source"
         );
-        anyhow::ensure!(
-            previous.is_none_or(|p| candle.time > p),
-            "duplicate/out-of-order T-Bank rows"
-        );
+        // Check the source sequence before provisional or clipped rows disappear.
+        if let Some(start) = previous {
+            anyhow::ensure!(candle.time > start, "duplicate/out-of-order T-Bank rows");
+            anyhow::ensure!(
+                candle.time.as_nanosecond() - start.as_nanosecond() >= period_ns,
+                "overlapping T-Bank candles"
+            );
+        }
         previous = Some(candle.time);
         if candle.time < from {
             continue;
         }
-        let end = Timestamp::from_nanosecond(
-            candle.time.as_nanosecond() + i128::try_from(minutes)? * 60_000_000_000,
-        )?;
+        let end = Timestamp::from_nanosecond(candle.time.as_nanosecond() + period_ns)?;
 
         if end > to || end.as_nanosecond() > i128::from(received.as_u64()) {
             continue;
@@ -3111,6 +3114,42 @@ mod tests {
         }
         let empty = decode_page(br#"{"candles":[]}"#, mapping(), from, to, received).unwrap();
         assert!(empty.pending.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case("2025-02-03T08:59:59.999999999Z", false)]
+    #[case("2025-02-03T09:00:00Z", true)]
+    #[case("2025-02-03T11:00:00Z", true)]
+    fn multi_hour_history_checks_shifted_intervals(#[case] next: &str, #[case] valid: bool) {
+        let row = |time| {
+            json!({
+                "time": time, "volume": "1", "isComplete": true,
+                "open": {"units":"100"}, "high": {"units":"100"},
+                "low": {"units":"100"}, "close": {"units":"100"},
+            })
+        };
+        let body = json!({"candles": [row("2025-02-03T07:00:00Z"), row(next)]});
+        let (from, _, _) = window();
+        let to = "2025-02-03T13:00:00Z".parse::<Timestamp>().unwrap();
+        let received = nautilus_core::datetime::try_datetime_to_unix_nanos(to).unwrap();
+        let mut mapping = mapping();
+        mapping.bar_type = "SBER.MOEX-2-HOUR-LAST-EXTERNAL".parse().unwrap();
+        let result = decode(
+            &serde_json::to_vec(&body).unwrap(),
+            mapping,
+            from,
+            to,
+            received,
+        );
+
+        if valid {
+            assert_eq!(result.unwrap().len(), 2);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "overlapping T-Bank candles"
+            );
+        }
     }
 
     #[rstest::rstest]
