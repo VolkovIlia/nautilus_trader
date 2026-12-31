@@ -43,6 +43,10 @@ from nautilus_mcp.history import Observation
 from nautilus_mcp.history import Quote
 from nautilus_mcp.history import Trade
 from nautilus_mcp.history import _levels
+from nautilus_mcp.option_model import Mark
+from nautilus_mcp.option_model import OptionModel
+from nautilus_mcp.option_model import Scenarios
+from nautilus_mcp.option_model import estimate
 from nautilus_mcp.snapshots import READ
 from nautilus_mcp.snapshots import Uid
 from nautilus_mcp.snapshots import _resolve
@@ -214,6 +218,7 @@ def register_market(
     Restrict broker reads to unique catalog listings with matching native lot sizes.
     """
     reader = _MarketReader(catalog, client, lock)
+    server.add_tool(reader.option_model, name="derivatives.option_model", annotations=READ)
     server.add_tool(reader.option_history, name="derivatives.option_history", annotations=READ)
     server.add_tool(reader.futures_history, name="derivatives.futures_history", annotations=READ)
     server.add_tool(reader.history_bars, name="market.history_bars", annotations=READ)
@@ -278,7 +283,8 @@ class _MarketReader:
         start: str,
         end: str,
         family: Literal["Futures", "Options"],
-    ) -> AsyncGenerator[tuple[str, InstrumentId]]:
+        underlying_uid: str | None = None,
+    ) -> AsyncGenerator[tuple[str, InstrumentId, TBankInstrumentProvider]]:
         board = "SPBFUT" if family == "Futures" else "SPBOPT"
         row = _resolve(self.catalog, uid)
         first = date.fromisoformat(start)
@@ -295,7 +301,10 @@ class _MarketReader:
         ):
             raise ValueError("Expected a matching derivative and up to 31 past Moscow dates")
 
-        async with self._selection([uid]) as (provider, ids):
+        uids = [uid] if underlying_uid is None else [uid, underlying_uid]
+        async with self._selection(uids) as (provider, ids):
+            if underlying_uid is not None and provider.derivative_underlying_id(ids[0]) != ids[1]:
+                raise ValueError("Underlying mismatch")
             window = provider.derivative_trading_window_ns(ids[0])
             if window is None:
                 raise ValueError("Missing derivative lifecycle")
@@ -304,7 +313,7 @@ class _MarketReader:
             last_day = datetime.fromtimestamp((min(stop, expiry) - 1) // SECOND, MOSCOW).date()
             if first < first_day or last > last_day:
                 raise ValueError("Outside derivative lifecycle")
-            yield row.ticker, ids[0]
+            yield row.ticker, ids[0], provider
 
     async def futures_history(
         self,
@@ -321,7 +330,7 @@ class _MarketReader:
         replay, especially for reused tickers.
 
         """
-        async with self._derivative(uid, start, end, "Futures") as (ticker, instrument_id):
+        async with self._derivative(uid, start, end, "Futures") as (ticker, instrument_id, _):
             history = await MoexHistoryClient(timeout_secs=12).futures_history(
                 ticker,
                 start,
@@ -349,6 +358,40 @@ class _MarketReader:
                 ],
             )
 
+    async def option_model(
+        self,
+        uid: Uid,
+        underlying_uid: Uid,
+        premium_source: Mark,
+        scenarios: Scenarios,
+    ) -> OptionModel:
+        """
+        Estimate retrospective European RUB equity option Greeks per share.
+
+        Supply one scenario per Moscow date in increasing order. Enter annual continuous
+        rates as fractions. Daily marks and the current listing can postdate
+        valuation_ns. Never use these estimates as point-in-time signals. Missing marks
+        or invalid model prices fail the entire request.
+
+        """
+        days = [scenario.trade_date() for scenario in scenarios]
+        if days != sorted(set(days)):
+            raise ValueError("Expected distinct increasing dates")
+
+        if _resolve(self.catalog, underlying_uid).family != "Shares":
+            raise ValueError("Expected a share underlying")
+        async with self._derivative(uid, days[0], days[-1], "Options", underlying_uid) as selection:
+            ticker, instrument_id, provider = selection
+            history = await MoexHistoryClient(timeout_secs=12).option_history(
+                ticker,
+                days[0],
+                days[-1],
+            )
+
+            if history.secid != ticker:
+                raise ValueError("Changed ISS security")
+            return estimate(provider, instrument_id, history, scenarios, premium_source)
+
     async def option_history(
         self,
         uid: Uid,
@@ -362,7 +405,7 @@ class _MarketReader:
         trades. Settlement and theoretical prices are exchange marks.
 
         """
-        async with self._derivative(uid, start, end, "Options") as (ticker, instrument_id):
+        async with self._derivative(uid, start, end, "Options") as (ticker, instrument_id, _):
             history = await MoexHistoryClient(timeout_secs=12).option_history(ticker, start, end)
             if history.secid != ticker:
                 raise ValueError("Changed ISS security")

@@ -164,7 +164,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 8
+        assert len(tools) == 9
         assert {tool.name for tool in tools} == {
             "market.history_bars",
             "market.current_quotes",
@@ -174,6 +174,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
             "market.recent_trades",
             "derivatives.futures_history",
             "derivatives.option_history",
+            "derivatives.option_model",
         }
 
         for tool in tools:

@@ -344,6 +344,46 @@ ISS sends a zero placeholder. Check `volume`, `num_trades` and `open_position`
 before using a mark. A daily mark cannot establish fills or historical Greeks.
 The server checks the contract's trading window before requesting the series.
 
+For retrospective sensitivity analysis of a European RUB premium option
+on a share, pass its `uid`, the share's `underlying_uid`, a `premium_source`
+and a list of `scenarios` to `derivatives.option_model`. For example, the
+following assumptions use a hypothetical share price and annual rates.
+
+```json
+{
+  "uid": "<option-uid>",
+  "underlying_uid": "<share-uid>",
+  "premium_source": "settle_price",
+  "scenarios": [
+    {
+      "valuation_ns": "1798642800000000000",
+      "spot_rub": "275.00",
+      "rate": "0.10",
+      "dividend_yield": "0.05"
+    }
+  ]
+}
+```
+
+Supply one UTC nanosecond clock per past Moscow date in increasing order
+within a 31-day span. The provider verifies the underlying position UID,
+contract currency, exercise style and trading window. Choose `settle_price`,
+`theoretical_price` or `traded_close` explicitly. A missing price or unsolvable
+implied volatility fails the request. The server never substitutes another mark.
+
+The native `equity_option_mark_greeks` method uses the retained contract,
+its expiration and the platform's checked implied volatility solver. Rates
+are continuously compounded annual fractions. Carry is the interest rate
+minus dividend yield. Time uses a fixed 365-day year. Results are per share
+before the multiplier. Theta is daily. Vega and rho measure sensitivity per
+percentage point, with dividend yield held fixed for rho.
+
+The valuation clock sets time to expiry. A daily mark, the current contract
+publication and the assumed spot can come from different times. Keep the
+returned assumptions and digests for comparison. Never feed these estimates
+into point-in-time strategy decisions. Use `derivatives.greeks` to inspect
+separately archived observations with availability timestamps.
+
 Use `derivatives.futures_history` with a current SPBFUT futures `uid` and
 inclusive `start` and `end` dates (YYYY-MM-DD, up to 31 past Moscow dates).
 The native client requests the corresponding RFUD security on MOEX ISS.

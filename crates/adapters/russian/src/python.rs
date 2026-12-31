@@ -25,7 +25,10 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, InstrumentClose, InstrumentStatus, QuoteTick, TradeTick},
+    data::{
+        Bar, BarType, BlackScholesGreeksResult, InstrumentClose, InstrumentStatus, QuoteTick,
+        TradeTick,
+    },
     enums::OrderSide,
     events::{AccountState, OrderInitialized, OrderSubmitted},
     financial::{DatedTerms, ExactMoney, TermsBook},
@@ -33,7 +36,7 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
         TradeId, TraderId, Venue, VenueOrderId,
     },
-    instruments::{Bond, Equity},
+    instruments::{Bond, Equity, OptionContract},
     python::instruments::instrument_any_to_pyobject,
     reports::{ExecutionFeeCorrectionDraft, ExecutionFillFact, FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
@@ -4948,6 +4951,28 @@ impl PyTBankInstrumentProvider {
                 .select_option_chain(underlying, expiration_ns.map(Into::into))
                 .map_err(to_pyvalue_err)?,
         })
+    }
+
+    /// Reprice a European RUB option per share using explicit mark and carry inputs.
+    fn equity_option_mark_greeks(
+        &self,
+        instrument_id: InstrumentId,
+        valuation_ns: u64,
+        spot: Decimal,
+        premium: Decimal,
+        rate: f64,
+        dividend_yield: f64,
+    ) -> PyResult<(OptionContract, BlackScholesGreeksResult)> {
+        self.universe
+            .equity_option_mark_greeks(
+                instrument_id,
+                valuation_ns.into(),
+                spot,
+                premium,
+                rate,
+                dividend_yield,
+            )
+            .map_err(to_pyvalue_err)
     }
 
     /// Map selected option IDs to underlying listings and exclusive trading cutoffs.

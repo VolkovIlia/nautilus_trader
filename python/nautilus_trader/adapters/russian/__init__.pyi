@@ -1275,6 +1275,15 @@ class TBankInstrumentProvider:
     def select_option_chain(
         self, underlying: model.InstrumentId, *, expiration_ns: int | None = None
     ) -> TBankInstrumentProvider: ...
+    def equity_option_mark_greeks(
+        self,
+        instrument_id: model.InstrumentId,
+        valuation_ns: int,
+        spot: decimal.Decimal,
+        premium: decimal.Decimal,
+        rate: float,
+        dividend_yield: float,
+    ) -> tuple[model.OptionContract, model.BlackScholesGreeksResult]: ...
     def option_chain_trade_sources(
         self, option_ids: typing.Sequence[model.InstrumentId]
     ) -> dict[model.InstrumentId, tuple[model.InstrumentId, int]]: ...

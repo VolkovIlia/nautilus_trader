@@ -3,12 +3,19 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use nautilus_core::UnixNanos;
 use nautilus_model::{
-    enums::OrderSide,
+    data::{
+        BlackScholesGreeksResult,
+        greeks::{OPTION_PRICING_YEAR, imply_vol_and_greeks_checked},
+    },
+    enums::{AssetClass, ExerciseStyle, OptionKind, OrderSide},
     financial::{DatedTerms, MoneyTerms, QuantityUnit, QuoteConvention},
+    identifiers::InstrumentId,
+    instruments::{InstrumentAny, OptionContract},
     types::{Currency, Money},
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde_json::Value;
 
 use super::{
@@ -52,6 +59,75 @@ pub(crate) fn premium_terms(
 }
 
 impl TBankInstrumentUniverse {
+    /// Reprice an observed premium per underlying share using the selected contract.
+    ///
+    /// This retrospective scenario uses the retained listing and explicit annual rates.
+    /// The valuation time determines the remaining term. It does not assert that
+    /// either the listing or the supplied prices were available for trading then.
+    /// The result is per share, before applying the contract multiplier.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying, contract, time or pricing inputs are invalid.
+    pub fn equity_option_mark_greeks(
+        &self,
+        id: InstrumentId,
+        valuation: UnixNanos,
+        spot: Decimal,
+        premium: Decimal,
+        rate: f64,
+        dividend_yield: f64,
+    ) -> anyhow::Result<(OptionContract, BlackScholesGreeksResult)> {
+        let underlying = self.derivative_underlying_id(id)?;
+        let asset = self.manifest(&underlying)?;
+        let window = self
+            .derivative_trading_window(id)?
+            .context("missing option lifecycle")?;
+        let mut publications = self.book.publications(underlying).peekable();
+        anyhow::ensure!(
+            self.manifest(&id)?.family == InstrumentFamily::Option
+                && asset.family == InstrumentFamily::Share
+                && window.contains(valuation)
+                && publications.peek().is_some()
+                && publications.all(|terms| terms.money.currency == Currency::RUB()),
+            "expected a RUB share option within its trading window"
+        );
+        let source = self
+            .derivative_source(id)?
+            .context("missing option listing")?;
+        let (item, book) = self.archived_contract(source)?;
+        let definition = crate::live_instruments::definition(&item, &book, None)?;
+        let InstrumentAny::OptionContract(mut leg) = definition.instrument else {
+            anyhow::bail!("expected an option contract");
+        };
+        anyhow::ensure!(
+            leg.id == id
+                && leg.asset_class == AssetClass::Equity
+                && leg.underlying.as_str() == asset.ticker
+                && leg.exercise_style == Some(ExerciseStyle::European)
+                && leg.quote_currency == Currency::RUB()
+                && leg.strike_currency == Currency::RUB()
+                && leg.settlement_currency == Currency::RUB(),
+            "expected a European RUB premium option on the selected share"
+        );
+        leg.underlying_instrument_id = Some(underlying);
+        let years = (window.expiry - valuation).as_secs_f64() / OPTION_PRICING_YEAR.as_secs_f64();
+        let result = imply_vol_and_greeks_checked(
+            spot.to_f64().context("invalid underlying price")?,
+            rate,
+            rate - dividend_yield,
+            leg.option_kind == OptionKind::Call,
+            leg.strike_price
+                .as_decimal()
+                .to_f64()
+                .context("invalid strike")?,
+            years,
+            premium.to_f64().context("invalid option price")?,
+            1.0,
+            None,
+        )?;
+        Ok((leg, result))
+    }
+
     /// Return premium option publications for native risk, valuation and backtests.
     /// Contract quantities stay in native units. The monetary tick includes the
     /// underlying multiplier exactly once. Original observation dates are retained.

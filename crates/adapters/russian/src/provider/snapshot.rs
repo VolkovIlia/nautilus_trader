@@ -612,6 +612,51 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn retrospective_option_marks_require_a_linked_european_share_contract() {
+        let mut leg = option("CALL", 20);
+        leg["expirationDate"] = json!("1971-01-01T00:00:00Z");
+        leg["lastTradeDate"] = json!("1970-12-31T16:00:00Z");
+        let catalog = |row| {
+            TBankInstrumentUniverse::from_listings(
+                &[
+                    (InstrumentFamily::Share, listing()),
+                    (InstrumentFamily::Option, row),
+                ],
+                5.into(),
+            )
+            .unwrap()
+        };
+        let provider = catalog(leg.clone());
+        let id = provider.id_by_uid("CALL").unwrap();
+        let price = |provider: &TBankInstrumentUniverse, at: u64, premium: u64| {
+            provider.equity_option_mark_greeks(
+                id,
+                at.into(),
+                270.into(),
+                premium.into(),
+                0.05,
+                0.05,
+            )
+        };
+        let (contract, result) = price(&provider, 2, 20).unwrap();
+        assert_eq!(
+            contract.underlying_instrument_id,
+            Some(provider.id_by_uid("uid").unwrap())
+        );
+        assert!((result.price - 20.0).abs() < 0.002);
+        assert!(result.delta > 0.0 && result.vol > 0.0 && result.rho > 0.0);
+        assert!(price(&provider, 0, 20).is_err());
+        assert!(price(&provider, 31_536_000_000_000_000, 20).is_err());
+        assert!(price(&provider, 2, 0).is_err());
+        assert!(price(&provider, 2, 300).is_err());
+        leg["style"] = json!("OPTION_STYLE_AMERICAN");
+        assert!(price(&catalog(leg.clone()), 2, 20).is_err());
+        leg["style"] = json!("OPTION_STYLE_EUROPEAN");
+        leg["basicAssetPositionUid"] = json!("other-position");
+        assert!(price(&catalog(leg), 2, 20).is_err());
+    }
+
+    #[rstest::rstest]
     fn option_chain_from_separate_catalogs_preserves_scope_and_publications() {
         let asset = TBankInstrumentUniverse::from_listings(
             &[(InstrumentFamily::Share, listing())],
