@@ -6174,6 +6174,26 @@ impl PyTBankInstrumentProvider {
             .map_err(to_pyvalue_err)
     }
 
+    /// Return exact RFUD and broker terms, evidence clocks and all conflicts as JSON.
+    fn compare_futures_terms_json(
+        &self,
+        snapshot: &MoexContractSnapshot,
+        as_of_ns: u64,
+        max_reference_age_ns: u64,
+        max_margin_age_ns: u64,
+    ) -> PyResult<String> {
+        let report = self
+            .universe
+            .compare_futures_terms(
+                snapshot,
+                as_of_ns.into(),
+                max_reference_age_ns,
+                max_margin_age_ns,
+            )
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&report).map_err(to_pyvalue_err)
+    }
+
     /// Return confirmed buy and sell margin in RUB and the inclusive deadline.
     fn confirmed_futures_margin(
         &self,

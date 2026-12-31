@@ -1307,6 +1307,36 @@ def test_confirmed_future_margin_deadline(tmp_path: Path) -> None:
     at = start + 30
     observed = snapshot()
 
+    compare = provider.compare_futures_terms_json
+    report = json.loads(compare(observed, at, 20, 30))
+    assert report["instrument_id"] == str(key)
+    assert report["conflicts"] == []
+    assert report["deadline_ns"] == at
+    assert report["exchange_source_sha256"] == observed.source_sha256
+    assert report["broker_received_ns"] == start + 10
+    assert report["exchange_received_ns"] == start + 15
+    assert report["margin_published_ns"] == start
+    assert isinstance(report["broker_buy_margin_rub"], str)
+    assert Decimal(report["broker_buy_margin_rub"]) == Decimal("10.001")
+    assert Decimal(report["exchange_tick_rub"]) == Decimal("0.01")
+    different = snapshot(STEPPRICE=0.01001, INITIALMARGIN=None)
+    issues = json.loads(compare(different, at, 15, 29))
+    assert issues["conflicts"] == [
+        "tick_value",
+        "initial_margin",
+        "stale_broker_reference",
+        "stale_margin",
+    ]
+    assert Decimal(issues["exchange_tick_rub"]) == Decimal("0.01001")
+    assert Decimal(issues["broker_tick_rub"]) == Decimal("0.01")
+    assert issues["exchange_initial_margin_rub"] is None
+    with pytest.raises(ValueError, match="observation clocks"):
+        compare(observed, start + 14, 500, 100)
+    with pytest.raises(ValueError, match="window mismatch"):
+        compare(snapshot(LASTTRADEDATE="1970-12-30"), at, 500, 100)
+    with pytest.raises(ValueError, match="grid mismatch"):
+        provider.confirmed_futures_margin(different, at, 500, 100)
+
     for changes, reason in [
         ({"IMTIME": None}, "missing RFUD"),
         ({"INITIALMARGIN": 10.001}, "margin mismatch"),

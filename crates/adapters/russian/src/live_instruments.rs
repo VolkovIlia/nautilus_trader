@@ -22,7 +22,8 @@ use crate::{
     market::FuturesMark,
     moex::MoexContractSnapshot,
     provider::{
-        DerivativeTradingWindow, InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument,
+        DerivativeTradingWindow, FuturesTermsComparison, FuturesTermsConflict, InstrumentFamily,
+        TBankInstrumentUniverse, VerifiedInstrument,
     },
     tbank::{Quotation, TBankClient},
 };
@@ -429,12 +430,71 @@ fn margin_amounts(raw: &Value) -> anyhow::Result<(Decimal, Decimal)> {
     Ok((buy, sell))
 }
 
-struct ConfirmedMargin {
+fn rfud_margin_at(
+    snapshot: &MoexContractSnapshot,
+    zone: jiff::tz::TimeZone,
+    as_of: UnixNanos,
+) -> anyhow::Result<UnixNanos> {
+    let margin_time = snapshot
+        .im_time
+        .as_deref()
+        .context("missing RFUD margin time")?
+        .parse::<jiff::civil::DateTime>()?
+        .to_zoned(zone)?
+        .timestamp();
+    let margin_at = try_datetime_to_unix_nanos(margin_time)?;
+    anyhow::ensure!(
+        !margin_at.is_zero()
+            && margin_at <= snapshot.ts_init
+            && snapshot.ts_event == snapshot.ts_init
+            && snapshot.ts_init <= as_of
+            && snapshot.source_sha256.len() == 64
+            && snapshot
+                .source_sha256
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "invalid RFUD evidence or observation clocks"
+    );
+    Ok(margin_at)
+}
+
+impl FuturesTermsComparison {
+    fn check(mut self) -> Self {
+        if self.broker_price_increment != self.exchange_price_increment {
+            self.conflicts.push(FuturesTermsConflict::PriceIncrement);
+        }
+
+        if self.broker_tick_rub != self.exchange_tick_rub {
+            self.conflicts.push(FuturesTermsConflict::TickValue);
+        }
+
+        if self.exchange_initial_margin_rub
+            != Some(self.broker_buy_margin_rub.max(self.broker_sell_margin_rub))
+        {
+            self.conflicts.push(FuturesTermsConflict::InitialMargin);
+        }
+
+        if self.as_of_ns - self.broker_received_ns > self.max_reference_age_ns {
+            self.conflicts
+                .push(FuturesTermsConflict::StaleBrokerReference);
+        }
+
+        if self.as_of_ns - self.exchange_received_ns > self.max_reference_age_ns {
+            self.conflicts
+                .push(FuturesTermsConflict::StaleExchangeReference);
+        }
+
+        if self.as_of_ns - self.margin_published_ns > self.max_margin_age_ns {
+            self.conflicts.push(FuturesTermsConflict::StaleMargin);
+        }
+        self
+    }
+}
+
+struct FuturesEvidence {
     verified: VerifiedInstrument,
     book: TermsBook,
-    amounts: (Decimal, Decimal),
-    margin_at: UnixNanos,
-    deadline: u64,
+    comparison: FuturesTermsComparison,
 }
 
 impl TBankInstrumentUniverse {
@@ -452,7 +512,29 @@ impl TBankInstrumentUniverse {
     ) -> anyhow::Result<(Decimal, Decimal, UnixNanos)> {
         let terms =
             self.confirm_margin(snapshot, as_of, max_reference_age_ns, max_margin_age_ns)?;
-        Ok((terms.amounts.0, terms.amounts.1, terms.deadline.into()))
+        let report = terms.comparison;
+        Ok((
+            report.broker_buy_margin_rub,
+            report.broker_sell_margin_rub,
+            report.deadline_ns.into(),
+        ))
+    }
+
+    /// Compare the retained listing and RFUD observation before requesting a quote.
+    /// Report all pricing, margin and freshness conflicts together.
+    ///
+    /// # Errors
+    /// Returns an error if the issue, observation clocks or required evidence are invalid.
+    pub fn compare_futures_terms(
+        &self,
+        snapshot: &MoexContractSnapshot,
+        as_of: UnixNanos,
+        max_reference_age_ns: u64,
+        max_margin_age_ns: u64,
+    ) -> anyhow::Result<FuturesTermsComparison> {
+        Ok(self
+            .futures_evidence(snapshot, as_of, max_reference_age_ns, max_margin_age_ns)?
+            .comparison)
     }
 
     fn confirm_margin(
@@ -461,7 +543,33 @@ impl TBankInstrumentUniverse {
         as_of: UnixNanos,
         max_reference_age_ns: u64,
         max_margin_age_ns: u64,
-    ) -> anyhow::Result<ConfirmedMargin> {
+    ) -> anyhow::Result<FuturesEvidence> {
+        let evidence =
+            self.futures_evidence(snapshot, as_of, max_reference_age_ns, max_margin_age_ns)?;
+
+        if let Some(reason) = evidence.comparison.conflicts.first() {
+            match reason {
+                FuturesTermsConflict::PriceIncrement | FuturesTermsConflict::TickValue => {
+                    anyhow::bail!("RFUD futures grid mismatch")
+                }
+                FuturesTermsConflict::InitialMargin => anyhow::bail!("RFUD margin mismatch"),
+                FuturesTermsConflict::StaleBrokerReference
+                | FuturesTermsConflict::StaleExchangeReference
+                | FuturesTermsConflict::StaleMargin => {
+                    anyhow::bail!("stale RFUD margin or reference")
+                }
+            }
+        }
+        Ok(evidence)
+    }
+
+    fn futures_evidence(
+        &self,
+        snapshot: &MoexContractSnapshot,
+        as_of: UnixNanos,
+        max_reference_age_ns: u64,
+        max_margin_age_ns: u64,
+    ) -> anyhow::Result<FuturesEvidence> {
         let id = snapshot.instrument_id;
         let source = self
             .derivative_source(id)?
@@ -487,35 +595,20 @@ impl TBankInstrumentUniverse {
         let value =
             serde_json::from_value::<Quotation>(listing["minPriceIncrementAmount"].clone())?
                 .decimal()?;
+        let delivery = snapshot.last_delivery_date.parse::<jiff::civil::Date>()?;
         anyhow::ensure!(
-            verified.min_price_increment == snapshot.min_step && value == snapshot.step_price,
-            "RFUD futures grid mismatch"
-        );
-        anyhow::ensure!(
-            snapshot.initial_margin == Some(amounts.0.max(amounts.1)),
-            "RFUD margin mismatch"
-        );
-        let margin_time = snapshot
-            .im_time
-            .as_deref()
-            .context("missing RFUD margin time")?
-            .parse::<jiff::civil::DateTime>()?
-            .to_zoned(zone)?
-            .timestamp();
-        let margin_at = try_datetime_to_unix_nanos(margin_time)?;
-        anyhow::ensure!(
-            !margin_at.is_zero()
-                && margin_at <= snapshot.ts_init
-                && snapshot.ts_event == snapshot.ts_init
-                && snapshot.ts_init <= as_of
-                && verified.observed_at <= as_of
-                && max_reference_age_ns > 0
-                && max_margin_age_ns > 0
-                && snapshot.source_sha256.len() == 64
+            delivery >= last
+                && delivery.to_string() == snapshot.last_delivery_date
+                && snapshot.min_step > Decimal::ZERO
+                && snapshot.step_price > Decimal::ZERO
                 && snapshot
-                    .source_sha256
-                    .bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                    .initial_margin
+                    .is_none_or(|amount| amount >= Decimal::ZERO),
+            "invalid RFUD dates, grid or margin"
+        );
+        let margin_at = rfud_margin_at(snapshot, zone, as_of)?;
+        anyhow::ensure!(
+            verified.observed_at <= as_of && max_reference_age_ns > 0 && max_margin_age_ns > 0,
             "invalid RFUD evidence or observation clocks"
         );
         let oldest = verified.observed_at.min(snapshot.ts_init);
@@ -530,13 +623,38 @@ impl TBankInstrumentUniverse {
                     .context("RFUD margin age overflow")?,
             )
             .min(window.last_trade.min(window.expiry).as_u64() - 1);
-        anyhow::ensure!(as_of.as_u64() <= deadline, "stale RFUD margin or reference");
-        Ok(ConfirmedMargin {
+        let publication = book
+            .publications(id)
+            .next()
+            .context("missing futures publication")?;
+        let comparison = FuturesTermsComparison {
+            instrument_id: id,
+            as_of_ns: as_of.as_u64(),
+            broker_received_ns: verified.observed_at.as_u64(),
+            exchange_received_ns: snapshot.ts_init.as_u64(),
+            margin_published_ns: margin_at.as_u64(),
+            deadline_ns: deadline,
+            max_reference_age_ns,
+            max_margin_age_ns,
+            broker_source_sha256: publication.source_sha256.clone(),
+            exchange_source_sha256: snapshot.source_sha256.clone(),
+            last_trade_date: snapshot.last_trade_date.clone(),
+            exchange_last_delivery_date: snapshot.last_delivery_date.clone(),
+            broker_expiry_ns: window.expiry.as_u64(),
+            broker_price_increment: verified.min_price_increment,
+            exchange_price_increment: snapshot.min_step,
+            broker_tick_rub: value,
+            exchange_tick_rub: snapshot.step_price,
+            broker_buy_margin_rub: amounts.0,
+            broker_sell_margin_rub: amounts.1,
+            exchange_initial_margin_rub: snapshot.initial_margin,
+            conflicts: Vec::new(),
+        }
+        .check();
+        Ok(FuturesEvidence {
             verified,
             book,
-            amounts,
-            margin_at,
-            deadline,
+            comparison,
         })
     }
 
@@ -558,13 +676,16 @@ impl TBankInstrumentUniverse {
         max_reference_age_ns: u64,
         max_margin_age_ns: u64,
     ) -> anyhow::Result<InstrumentAny> {
-        let ConfirmedMargin {
+        let FuturesEvidence {
             verified,
             book,
-            amounts,
-            margin_at,
-            deadline,
+            comparison,
         } = self.confirm_margin(snapshot, as_of, max_reference_age_ns, max_margin_age_ns)?;
+        let amounts = (
+            comparison.broker_buy_margin_rub,
+            comparison.broker_sell_margin_rub,
+        );
+        let deadline = comparison.deadline_ns;
         anyhow::ensure!(
             quote.instrument_id == snapshot.instrument_id
                 && verified
@@ -599,7 +720,10 @@ impl TBankInstrumentUniverse {
                     "moex_rfud_received_ns".to_owned(),
                     json!(snapshot.ts_init.as_u64()),
                 ),
-                ("moex_rfud_im_time_ns".to_owned(), json!(margin_at.as_u64())),
+                (
+                    "moex_rfud_im_time_ns".to_owned(),
+                    json!(comparison.margin_published_ns),
+                ),
                 ("margin_price_source".to_owned(), json!("bid")),
                 (
                     "margin_price".to_owned(),

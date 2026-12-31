@@ -1595,6 +1595,30 @@ The result contains buy and sell amounts per contract in RUB and the inclusive
 deadline for those two sources. Loading the definition also applies the bid
 age limit.
 
+To inspect all conflicts before requesting a quote, call
+`TBankInstrumentUniverse::compare_futures_terms` in Rust. From Python,
+read the same comparison from the provider.
+
+```python
+report = json.loads(
+    provider.compare_futures_terms_json(
+        snapshot, self.clock.timestamp_ns(), max_reference_age_ns, max_margin_age_ns
+    )
+)
+if "tick_value" in report["conflicts"]:
+    broker_tick = Decimal(report["broker_tick_rub"])
+    exchange_tick = Decimal(report["exchange_tick_rub"])
+```
+
+The report separates `price_increment`, `tick_value`, `initial_margin`,
+`stale_broker_reference`, `stale_exchange_reference` and `stale_margin`.
+It includes both publication digests, the observation clocks, the age
+limits and the inclusive deadline. An empty conflict list concerns these
+terms only. Quote validation and order admission still apply. The broker
+expiry timestamp and the exchange last delivery date are separate fields.
+Invalid identities, mismatched last trading dates, missing publication
+times and observations unavailable at the valuation time raise errors.
+
 This opt-in policy accepts single-contract lots with identical price and
 monetary ticks and a matching last trading date in Moscow. It requires the
 published RFUD initial margin to equal the larger broker amount. This is a

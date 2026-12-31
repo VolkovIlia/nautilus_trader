@@ -147,6 +147,45 @@ pub struct InstrumentManifest {
     pub expected_underlying_units: Option<Decimal>,
 }
 
+/// Independent failures of the RFUD futures confirmation policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuturesTermsConflict {
+    PriceIncrement,
+    TickValue,
+    InitialMargin,
+    StaleBrokerReference,
+    StaleExchangeReference,
+    StaleMargin,
+}
+
+/// Read-only comparison before requesting a quote. All money amounts are RUB per contract.
+/// A matching comparison grants no trading authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct FuturesTermsComparison {
+    pub instrument_id: InstrumentId,
+    pub as_of_ns: u64,
+    pub broker_received_ns: u64,
+    pub exchange_received_ns: u64,
+    pub margin_published_ns: u64,
+    pub deadline_ns: u64,
+    pub max_reference_age_ns: u64,
+    pub max_margin_age_ns: u64,
+    pub broker_source_sha256: String,
+    pub exchange_source_sha256: String,
+    pub last_trade_date: String,
+    pub exchange_last_delivery_date: String,
+    pub broker_expiry_ns: u64,
+    pub broker_price_increment: Decimal,
+    pub exchange_price_increment: Decimal,
+    pub broker_tick_rub: Decimal,
+    pub exchange_tick_rub: Decimal,
+    pub broker_buy_margin_rub: Decimal,
+    pub broker_sell_margin_rub: Decimal,
+    pub exchange_initial_margin_rub: Option<Decimal>,
+    pub conflicts: Vec<FuturesTermsConflict>,
+}
+
 /// Validated observation. It does not grant execution authorization or establish
 /// historical terms, and is not a replacement for an `InstrumentAny` definition.
 #[derive(Clone, Debug)]
@@ -4692,6 +4731,67 @@ pub(crate) mod tests {
             }
             assert_eq!(restored.snapshot_json().unwrap(), saved);
         }
+    }
+
+    #[rstest::rstest]
+    fn rfud_futures_terms_keep_independent_conflicts_after_restore() {
+        use crate::moex::MoexContractSnapshot;
+
+        let mut row = share()["instrument"].clone();
+        row["classCode"] = json!("SPBFUT");
+        row["lot"] = json!(1);
+        row["realExchange"] = json!("REAL_EXCHANGE_MOEX");
+        row["futuresType"] = json!("DELIVERY_TYPE_CASH_SETTLEMENT");
+        row["minPriceIncrementAmount"] = json!({"nano":830_030_000});
+        row["initialMarginOnBuy"] = json!({"units":"12","currency":"rub"});
+        row["initialMarginOnSell"] = json!({"units":"15","currency":"rub"});
+        row["basicAssetSize"] = json!({"units":"100"});
+        row["basicAsset"] = json!("SBER");
+        row["assetType"] = json!("TYPE_SECURITY");
+        row["expirationDate"] = json!("1970-01-03T00:00:00Z");
+        row["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["lastTradeDate"] = json!("1970-01-02T12:00:00Z");
+        let start = 1_000_000_000_u64;
+        let catalog = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Future, row)],
+            (start + 10).into(),
+        )
+        .unwrap();
+        let saved = catalog.snapshot_json().unwrap();
+        let provider = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        let body = br#"{"securities":{"columns":["SECID","BOARDID","MINSTEP","STEPPRICE","LASTTRADEDATE","LASTDELDATE","IMTIME","INITIALMARGIN"],"data":[["SBER","RFUD",0.02,0.82081,"1970-01-02","1970-01-02","1970-01-01 03:00:01",16]]}}"#;
+        let snapshot =
+            MoexContractSnapshot::from_response(body, (start + 15).into(), "RFUD", "SBER").unwrap();
+        let at = (start + 30).into();
+        let report = provider
+            .compare_futures_terms(&snapshot, at, 14, 29)
+            .unwrap();
+        assert_eq!(
+            report.conflicts,
+            [
+                FuturesTermsConflict::PriceIncrement,
+                FuturesTermsConflict::TickValue,
+                FuturesTermsConflict::InitialMargin,
+                FuturesTermsConflict::StaleBrokerReference,
+                FuturesTermsConflict::StaleExchangeReference,
+                FuturesTermsConflict::StaleMargin,
+            ]
+        );
+        assert_eq!(report.deadline_ns, start + 24);
+        assert_eq!(report.exchange_source_sha256, evidence_digest(body));
+        assert_eq!(report.broker_tick_rub, Decimal::new(83003, 5));
+        assert_eq!(report.exchange_tick_rub, Decimal::new(82081, 5));
+        assert!(
+            provider
+                .confirmed_futures_margin(&snapshot, at, 500, 100)
+                .is_err()
+        );
+        assert!(
+            provider
+                .compare_futures_terms(&snapshot, (start + 14).into(), 500, 100)
+                .is_err()
+        );
+        assert_eq!(provider.snapshot_json().unwrap(), saved);
     }
 
     #[rstest::rstest]

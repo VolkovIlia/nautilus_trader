@@ -1811,6 +1811,13 @@ class TBankInstrumentProvider:
     def load_confirmed_option(
         self, snapshot: MoexContractSnapshot, as_of_ns: int, max_reference_age_ns: int
     ) -> model.OptionContract: ...
+    def compare_futures_terms_json(
+        self,
+        snapshot: MoexContractSnapshot,
+        as_of_ns: int,
+        max_reference_age_ns: int,
+        max_margin_age_ns: int,
+    ) -> str: ...
     def confirmed_futures_margin(
         self,
         snapshot: MoexContractSnapshot,
