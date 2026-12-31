@@ -40,6 +40,9 @@ Use [dated history](../../../crates/adapters/russian/PARITY.md#historical-candle
 for changes in lot or price increments. Both sources retain each instrument's
 original responses in `.isshist` (ISS) or `.tbhist` (T-Bank) files. The
 archive SHA-256 and modeled delay are recorded in `universe.json`. Preserve a trusted copy of this metadata separately.
+A failed listing leaves diagnostics in the manifest and causes a nonzero exit.
+Both launchers reject partial captures. To change the universe, explicitly
+select the tickers and dates in a fresh directory before ranking candidates.
 Times with offsets are converted to UTC. Dates without offsets use UTC.
 
 The comparison covers two EMA trend settings, two Donchian breakout settings,

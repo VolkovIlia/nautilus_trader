@@ -29,6 +29,7 @@ from statistics import median
 from typing import Any
 
 from weekly_catalog import bar_type
+from weekly_catalog import read_universe
 from weekly_strategy import MOSCOW
 from weekly_strategy import RUB
 from weekly_strategy import WeeklyCash
@@ -363,7 +364,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
-    metadata = json.loads((args.data / "universe.json").read_bytes())["instruments"]
+    metadata = read_universe(args.data)
     universe = [row["instrument_id"] for row in metadata]
     if args.instrument:
         if args.instrument not in universe:

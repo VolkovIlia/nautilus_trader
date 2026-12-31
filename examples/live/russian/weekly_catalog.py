@@ -176,13 +176,33 @@ def _utc(value: str) -> datetime:
     return timestamp.astimezone(UTC)
 
 
+def read_universe(directory: Path) -> list[dict[str, Any]]:
+    """
+    Reject incomplete captures before ranking or starting a forward run.
+    """
+    manifest = json.loads((directory / "universe.json").read_bytes())
+    records = manifest["instruments"]
+    if manifest["failures"] or not records:
+        raise ValueError("Incomplete weekly capture")
+    tickers = [row["ticker"] for row in records]
+    ids = {row["instrument_id"] for row in records}
+
+    if (
+        len(set(tickers)) != len(records)
+        or len(ids) != len(records)
+        or manifest.get("requested_tickers", tickers) != tickers
+    ):
+        raise ValueError("Weekly capture does not match the requested universe")
+    return records
+
+
 async def build(args) -> None:
     """
     Build the local catalog and record the MOEX universe metadata.
     """
     start = _utc(args.start)
     end = _utc(args.end)
-    if start >= end or len(set(args.tickers)) != len(args.tickers):
+    if start >= end or not args.tickers or len(set(args.tickers)) != len(args.tickers):
         raise ValueError("expected an increasing time window and distinct tickers")
     rows = json.loads(args.reference.read_bytes())
     args.output.mkdir(mode=0o700, exist_ok=True)
@@ -216,6 +236,7 @@ async def build(args) -> None:
             {
                 "start": start.isoformat(),
                 "end": end.isoformat(),
+                "requested_tickers": list(args.tickers),
                 "instruments": instruments,
                 "failures": failures,
             },
@@ -225,6 +246,9 @@ async def build(args) -> None:
 
     if not instruments:
         raise RuntimeError("all native historical captures failed")
+
+    if failures:
+        raise RuntimeError(f"Incomplete weekly capture for {', '.join(failures)}")
 
 
 if __name__ == "__main__":

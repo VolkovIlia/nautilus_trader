@@ -29,6 +29,7 @@ from weekly_backtest import instant
 from weekly_backtest import ns
 from weekly_backtest import write
 from weekly_catalog import bar_type
+from weekly_catalog import read_universe
 from weekly_strategy import MOSCOW
 from weekly_strategy import RUB
 from weekly_strategy import WeeklyCash
@@ -173,7 +174,7 @@ def _paper_execution(venue: Venue) -> SandboxExecutionClientConfig:
 def _configure_data(args, selection) -> tuple[Equity, BarType, TBankDataClientConfig]:
     catalog = ParquetDataCatalog(str(args.data / "catalog"))
     (instrument,) = catalog.instruments([selection["instrument"]])
-    records = json.loads((args.data / "universe.json").read_bytes())["instruments"]
+    records = read_universe(args.data)
     (metadata,) = (row for row in records if row["instrument_id"] == str(instrument.id))
     bars = bar_type(instrument.id)
 

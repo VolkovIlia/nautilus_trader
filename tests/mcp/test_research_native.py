@@ -16,6 +16,8 @@
 Exercise paired research with authenticated job boundaries and the native weekly worker.
 """
 
+import json
+from argparse import Namespace
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -341,3 +343,56 @@ async def test_hypothesis_rejects_reordered_equivalent_rules(tmp_path: Path) -> 
     async with create_connected_server_and_client_session(_server(queue)) as client:
         assert (await client.call_tool("research.hypothesis", duplicate)).isError
         assert not (await client.call_tool("research.hypothesis", experiment)).isError
+
+
+@pytest.mark.asyncio
+async def test_partial_capture_keeps_diagnostics_and_rejects_research(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Prevent silent universe selection when a single historical listing fails.
+    """
+    from examples.live.russian import weekly_catalog
+
+    async def capture(ticker: str, *args: object) -> dict[str, object]:
+        if ticker == "BBB":
+            raise ValueError("invalid tick")
+        return {"count": 1, "ticker": ticker, "instrument_id": f"{ticker}-TQBR.MOEX"}
+
+    monkeypatch.setattr(weekly_catalog, "capture", capture)
+    reference = tmp_path / "shares.json"
+    reference.write_text("[]", encoding="utf-8")
+
+    args = Namespace(
+        start="2026-01-01",
+        end="2026-07-06",
+        tickers=["AAA", "BBB"],
+        reference=reference,
+        output=tmp_path / "first",
+        sandbox_token_file=None,
+    )
+
+    with pytest.raises(RuntimeError, match="Incomplete weekly capture for BBB"):
+        await weekly_catalog.build(args)
+    manifest = json.loads((args.output / "universe.json").read_bytes())
+    assert manifest["requested_tickers"] == args.tickers
+    assert manifest["failures"] == {"BBB": "invalid tick"}
+    with pytest.raises(ValueError, match="Incomplete weekly capture"):
+        weekly_catalog.read_universe(args.output)
+
+    args.output = tmp_path / "second"
+    args.tickers = ["AAA", "CCC"]
+    await weekly_catalog.build(args)
+    records = weekly_catalog.read_universe(args.output)
+    assert [row["ticker"] for row in records] == args.tickers
+    path = args.output / "universe.json"
+    complete = json.loads(path.read_bytes())
+    for invalid in (records[:1], records[::-1], [records[0], records[0]]):
+        path.write_text(json.dumps({**complete, "instruments": invalid}), encoding="utf-8")
+        with pytest.raises(ValueError, match="requested universe"):
+            weekly_catalog.read_universe(args.output)
+
+    del complete["requested_tickers"]
+    path.write_text(json.dumps(complete), encoding="utf-8")
+    assert weekly_catalog.read_universe(args.output) == records
