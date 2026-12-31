@@ -103,11 +103,29 @@ enum StatusCheckpoint {
 struct AnchoredPosition<'a> {
     #[serde(flatten)]
     position: &'a Position,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moex_archive_index: Option<usize>,
     trading_status_gaps: Vec<(InstrumentId, StatusCheckpoint)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     order_entry_permissions: Vec<(InstrumentId, EntryCheckpoint)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     continuous_sessions: Vec<(InstrumentId, ContinuousTradingSession)>,
+}
+
+// Plain legacy snapshots contain only the position. Mark new derivative
+// frames even when no session checkpoint needs to be attached.
+fn encode_position_frame(position: &Position, index: usize) -> anyhow::Result<Bytes> {
+    if !moex_derivative(position) {
+        return Ok(Bytes::from(serde_json::to_vec(position)?));
+    }
+    let frame = AnchoredPosition {
+        position,
+        moex_archive_index: Some(index),
+        trading_status_gaps: Vec::new(),
+        order_entry_permissions: Vec::new(),
+        continuous_sessions: Vec::new(),
+    };
+    Ok(Bytes::from(serde_json::to_vec(&frame)?))
 }
 
 #[derive(serde::Deserialize)]
@@ -171,7 +189,7 @@ impl PositionSnapshotFrame {
             return Ok(encoded.clone());
         }
 
-        let encoded = Bytes::from(serde_json::to_vec(&self.position)?);
+        let encoded = encode_position_frame(&self.position, self.index)?;
         let _ = self.encoded.set(encoded.clone());
 
         Ok(encoded)
@@ -353,7 +371,7 @@ impl Cache {
             && self.order_entry_permissions.is_empty()
             && self.continuous_sessions.is_empty()
         {
-            Bytes::from(serde_json::to_vec(&snapshot)?)
+            encode_position_frame(&snapshot, index)?
         } else {
             let mut trading_status_gaps = Vec::with_capacity(self.trading_status_gaps.len());
 
@@ -380,6 +398,7 @@ impl Cache {
             continuous_sessions.sort_unstable_by_key(|(id, _)| *id);
             let frame = AnchoredPosition {
                 position: &snapshot,
+                moex_archive_index: moex_derivative(&snapshot).then_some(index),
                 trading_status_gaps,
                 order_entry_permissions,
                 continuous_sessions,
@@ -650,6 +669,25 @@ impl Cache {
 
         if let Some(held) = self.positions.get(&parent) {
             validate_moex_owner(&held.borrow(), position)?;
+        } else if !self.position_snapshots.contains_key(&parent)
+            && !self.general.is_empty()
+            && let Some(value) = self.general.get(&format!("{MOEX_ARCHIVE_PREFIX}{parent}"))
+        {
+            // Purging a position leaves its durable archive in the cache.
+            let head: MoexArchiveHead = serde_json::from_slice(value).map_err(|e| {
+                anyhow::anyhow!("invalid MOEX archive checkpoint for {parent}: {e}")
+            })?;
+            let key = position_snapshot_blob_ref(parent, head.index);
+            let blob = self
+                .general
+                .get(&key)
+                .ok_or_else(|| anyhow::anyhow!("missing MOEX archive tail for {parent}"))?;
+            let (last, _) = decode_position_snapshot_blob(&parent, head.index, blob)?;
+            anyhow::ensure!(
+                last.id == head.snapshot_id,
+                "MOEX archive tail mismatch for {parent}"
+            );
+            validate_moex_owner(&last, position)?;
         }
         Ok(())
     }
@@ -670,9 +708,15 @@ impl Cache {
             let mut frames = Vec::with_capacity(blobs.len());
 
             for (snapshot_index, blob) in blobs {
-                match decode_position_snapshot_blob(&position_id, blob.as_ref()) {
-                    Ok(snapshot) => {
+                match decode_position_snapshot_blob(&position_id, snapshot_index, blob.as_ref()) {
+                    Ok((snapshot, indexed)) => {
                         validate_moex_owner(owner, &snapshot)?;
+                        anyhow::ensure!(
+                            !indexed
+                                || general
+                                    .contains_key(&format!("{MOEX_ARCHIVE_PREFIX}{position_id}")),
+                            "missing MOEX archive checkpoint for {position_id}"
+                        );
                         let mut frame =
                             PositionSnapshotFrame::new(snapshot_index, snapshot, Some(blob));
                         frame.status_pending = true;
@@ -836,9 +880,18 @@ impl Cache {
     /// position snapshot.
     pub fn restore_snapshot_blob(&mut self, blob_ref: &str, blob: Bytes) -> anyhow::Result<()> {
         let (position_id, snapshot_index) = parse_position_snapshot_blob_ref(blob_ref)?;
-        let restored = decode_position_snapshot_blob(&position_id, blob.as_ref())?;
+        let (restored, _) =
+            decode_position_snapshot_blob(&position_id, snapshot_index, blob.as_ref())?;
         self.validate_snapshot_owner(position_id, &restored)?;
         let head = if moex_derivative(&restored) {
+            // Purging removes in-memory frames but leaves their references
+            // available to the event store. Replaying a prefix must preserve them.
+            if let Some(retained) = self.general.get(blob_ref) {
+                anyhow::ensure!(
+                    retained == &blob,
+                    "MOEX snapshot {blob_ref} already exists with different bytes"
+                );
+            }
             self.archive_head_entry(position_id, snapshot_index, restored.id)?
         } else {
             None
@@ -915,8 +968,8 @@ impl Cache {
         blob_ref: &str,
         blob: &[u8],
     ) -> anyhow::Result<()> {
-        let (position_id, _) = parse_position_snapshot_blob_ref(blob_ref)?;
-        decode_position_snapshot_blob(&position_id, blob)?;
+        let (position_id, index) = parse_position_snapshot_blob_ref(blob_ref)?;
+        decode_position_snapshot_blob(&position_id, index, blob)?;
         Self::restore_anchor_statuses(
             &mut self.trading_status_gaps,
             &mut self.order_entry_permissions,
@@ -1394,8 +1447,9 @@ fn parse_position_snapshot_blob_ref(blob_ref: &str) -> anyhow::Result<(PositionI
 
 fn decode_position_snapshot_blob(
     position_id: &PositionId,
+    index: usize,
     blob: &[u8],
-) -> anyhow::Result<Position> {
+) -> anyhow::Result<(Position, bool)> {
     let snapshot = serde_json::from_slice::<Position>(blob)?;
 
     if !snapshot.has_snapshot_id_for(*position_id) {
@@ -1405,5 +1459,19 @@ fn decode_position_snapshot_blob(
         );
     }
 
-    Ok(snapshot)
+    if moex_derivative(&snapshot) {
+        #[derive(serde::Deserialize)]
+        struct FrameIndex {
+            moex_archive_index: Option<usize>,
+        }
+
+        if let Some(recorded) = serde_json::from_slice::<FrameIndex>(blob)?.moex_archive_index {
+            anyhow::ensure!(
+                recorded == index,
+                "MOEX snapshot index mismatch for {position_id}"
+            );
+            return Ok((snapshot, true));
+        }
+    }
+    Ok((snapshot, false))
 }

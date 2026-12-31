@@ -19363,6 +19363,9 @@ fn test_restore_snapshot_blob_after_settling_to_nothing_requires_the_first_frame
 #[case::last_replaced("replace")]
 #[case::stale_checkpoint("stale")]
 #[case::unreadable_checkpoint("corrupt")]
+#[case::missing_checkpoint("missing_head")]
+#[case::missing_checkpoint_and_tail("missing_pair")]
+#[case::replaced_interior_frame("interior")]
 fn test_moex_snapshot_tail_recovery(
     #[case] change: &str,
     #[values(CacheLoad::Reload, CacheLoad::All, CacheLoad::Positions)] load: CacheLoad,
@@ -19392,6 +19395,21 @@ fn test_moex_snapshot_tail_recovery(
                 .insert(last.blob_ref.clone(), first.blob.clone());
         }
         "stale" => database.general.extend(old),
+        "missing_head" | "missing_pair" => {
+            database.general.retain(|key, _| {
+                !source.general.contains_key(key)
+                    || key.starts_with(CacheSnapshotRef::POSITION_PREFIX)
+            });
+
+            if change == "missing_pair" {
+                database.general.remove(&last.blob_ref);
+            }
+        }
+        "interior" => {
+            database
+                .general
+                .insert(first.blob_ref.clone(), last.blob.clone());
+        }
         "corrupt" => {
             for (key, value) in &mut database.general {
                 if source.general.contains_key(key)
@@ -19425,6 +19443,121 @@ fn test_moex_snapshot_tail_recovery(
         assert_eq!(cache.position_snapshot_count(&position.id), 1);
         assert_eq!(cache.get(&prior.blob_ref).unwrap(), Some(&prior.blob));
     }
+}
+
+#[rstest]
+fn test_moex_snapshot_index_survives_lazy_encoding_and_replay(#[values(false, true)] lazy: bool) {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("TEST-SPBOPT.MOEX");
+    let mut cache = Cache::default();
+
+    for _ in 0..2 {
+        if lazy {
+            cache.snapshot_position(&position).unwrap();
+        } else {
+            cache.snapshot_position_encoded(&position).unwrap();
+        }
+    }
+    let frames = cache.position_snapshot_bytes(&position.id).unwrap();
+    let first = position_snapshot_blob_ref(&position.id, 0);
+    let mut target = Cache::default();
+    assert!(
+        target
+            .restore_trading_status_checkpoint(&first, &frames[1])
+            .is_err()
+    );
+    assert!(
+        target
+            .restore_snapshot_blob(&first, Bytes::copy_from_slice(&frames[1]))
+            .is_err()
+    );
+    assert!(target.general.is_empty());
+    target
+        .restore_snapshot_blob(&first, Bytes::copy_from_slice(&frames[0]))
+        .unwrap();
+    assert_eq!(target.position_snapshot_count(&position.id), 1);
+}
+
+#[rstest]
+fn test_moex_snapshot_owner_survives_purge(#[values(true, false)] other_account: bool) {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("TEST-SPBOPT.MOEX");
+    let mut cache = Cache::default();
+    let frame = cache.snapshot_position_encoded(&position).unwrap();
+    cache.purge_position(position.id, false).unwrap();
+    let mut other = position.clone();
+
+    if other_account {
+        other.account_id = AccountId::from("MOEX-FOREIGN");
+    } else {
+        other.instrument_id = InstrumentId::from("OTHER-SPBFUT.MOEX");
+    }
+    let before = cache.general.clone();
+    assert!(
+        cache
+            .add_position_without_order(&other, OmsType::Netting)
+            .is_err()
+    );
+    assert!(cache.snapshot_position_encoded(&other).is_err());
+    assert_eq!(cache.general, before);
+    cache
+        .restore_snapshot_blob(&frame.blob_ref, frame.blob)
+        .unwrap();
+    cache
+        .add_position_without_order(&position, OmsType::Netting)
+        .unwrap();
+}
+
+#[rstest]
+fn test_moex_snapshot_replay_preserves_purged_archive() {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let mut cache = Cache::default();
+    let first = cache.snapshot_position_encoded(&position).unwrap();
+    let last = cache.snapshot_position_encoded(&position).unwrap();
+    let before = cache.general.clone();
+    cache.purge_position(position.id, false).unwrap();
+    let replacement = Cache::default()
+        .snapshot_position_encoded(&position)
+        .unwrap();
+    assert_eq!(replacement.blob_ref, first.blob_ref);
+    assert_ne!(replacement.blob, first.blob);
+    assert!(
+        cache
+            .restore_snapshot_blob(&replacement.blob_ref, replacement.blob)
+            .is_err()
+    );
+    assert_eq!(cache.position_snapshot_count(&position.id), 0);
+    assert_eq!(cache.general, before);
+
+    for frame in [first, last] {
+        cache
+            .restore_snapshot_blob(&frame.blob_ref, frame.blob)
+            .unwrap();
+    }
+    assert_eq!(cache.position_snapshot_count(&position.id), 2);
+    assert_eq!(cache.general, before);
+}
+
+#[rstest]
+fn test_legacy_moex_snapshot_without_checkpoint_remains_readable() {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let mut database =
+        SnapshotBlobTestDatabase::with_position_oms(position.clone(), OmsType::Netting);
+    let mut legacy = position.clone_for_snapshot();
+    legacy.id = PositionId::from(format!("{}-{}", position.id, UUID4::new()));
+    let blob = serde_json::to_vec(&legacy).unwrap();
+    database.general.insert(
+        position_snapshot_blob_ref(&position.id, 0),
+        Bytes::copy_from_slice(&blob),
+    );
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    CacheLoad::Reload.run(&mut cache);
+    assert_eq!(
+        cache.position_snapshot_bytes(&position.id).unwrap(),
+        vec![blob]
+    );
 }
 
 #[rstest]
@@ -19957,10 +20090,8 @@ fn persisted_position_snapshots(
         .collect();
     let mut database =
         SnapshotBlobTestDatabase::with_position_oms(position.clone(), OmsType::Netting);
-    database.general.extend(
-        refs.iter()
-            .map(|frame| (frame.blob_ref.clone(), frame.blob.clone())),
-    );
+    // Include the per-position archive checkpoint when the writer produced one.
+    database.general.extend(source.general);
 
     (refs, database)
 }

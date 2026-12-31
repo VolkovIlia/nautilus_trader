@@ -1695,6 +1695,14 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
             delayed.apply(OrderFilled.from_dict(exit_fill))
             assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == 7
             engine.cache.snapshot_position(delayed)
+            later = engine.cache.snapshot_position_encoded(delayed)
+            with pytest.raises(ValueError, match="MOEX snapshot index mismatch"):
+                Cache().restore_snapshot_blob(frame[0], later[1])
+            with pytest.raises(ValueError, match="MOEX snapshot index mismatch"):
+                replay.restore_snapshot_blob(later[0], frame[1])
+            assert replay.position_snapshot_bytes(original.id) == [frame[1]]
+            replay.restore_snapshot_blob(*later)
+            assert replay.position_snapshot_location(later[0]) == (original.id, 1)
             with pytest.raises(ValueError, match="unavailable MOEX snapshot history"):
                 engine.portfolio.statistics()
             with pytest.raises(RuntimeError, match="unavailable MOEX snapshot history"):

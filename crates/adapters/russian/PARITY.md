@@ -511,12 +511,15 @@ The cache binds archived MOEX derivative cycles to their account and
 instrument before appending or restoring a frame. Full reload, cache load
 and position-only recovery reject unreadable frames, noncanonical frame
 indices and gaps in a retained archive before replacing the live maps.
-Each encoded MOEX derivative snapshot records its index and unique snapshot
-ID under a separate per-position key in the cache backing. With this
-checkpoint, a missing or substituted last frame stops recovery even when
-the surviving archive has no gaps. This also covers a missing archive
-when the position and checkpoint remain. Looking up an EventStore anchor
-does not replace general cache entries before verification.
+Each new MOEX derivative frame carries its own archive index. The cache
+checks the index against the reference before restoring financial data
+or trading permissions. A separate per-position checkpoint records the
+last index and snapshot ID. Recovery from the backing requires this
+checkpoint if any indexed frame survives. A checkpoint without its final
+frame also stops recovery. Purging the position from memory retains the
+account and instrument binding of its durable archive. Replay must match
+the original bytes of each retained frame after a purge. Looking up an
+EventStore anchor preserves general cache entries during verification.
 
 These writes use the cache's existing best-effort persistence. The checkpoint
 is not a durability guarantee or a content hash. Legacy archives without
