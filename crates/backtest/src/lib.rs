@@ -103,6 +103,8 @@ pub mod execution_client;
 pub mod modules;
 pub mod result;
 
+mod contract;
+
 #[cfg(feature = "defi")]
 pub mod defi;
 

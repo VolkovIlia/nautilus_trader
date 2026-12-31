@@ -27,7 +27,9 @@ use nautilus_common::logging::logger::InheritedLoggingThread;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_data::replay::{DataIterator, ReplayBatch, ReplayPoll, ReplaySource};
 use nautilus_model::{
-    data::{Data, DataBatch, HasTsInit, NautilusDataType, OrderBookDelta, OrderBookDeltas},
+    data::{
+        Data, DataBatch, DataRef, HasTsInit, NautilusDataType, OrderBookDelta, OrderBookDeltas,
+    },
     enums::{BookType, RecordFlag},
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
@@ -493,7 +495,19 @@ fn build_engine(
     for data_config in config.data() {
         // A custom identifier scopes a subscription. Tradable definitions come
         // from instrument and market streams, which may use another catalog.
-        if matches!(data_config.data_type(), NautilusDataType::Custom { .. }) {
+        if let NautilusDataType::Custom { type_name } = data_config.data_type() {
+            if matches!(
+                type_name.as_str(),
+                "MoexFuturesSettlement" | "MoexOptionSettlement"
+            ) {
+                // A custom-only source can pin a lifetime without registering a
+                // tradable instrument. Standalone observation archives remain valid.
+                for instrument in load_catalog_instruments(data_config, catalog_factories)? {
+                    if let Some(issue) = engine.contract_windows.check_definition(&instrument)? {
+                        engine.contract_windows.insert(instrument.id(), issue);
+                    }
+                }
+            }
             continue;
         }
 
@@ -597,6 +611,7 @@ fn load_catalog_instruments(
 
     if let Some(ids) = query.instrument_ids
         && instruments.is_empty()
+        && !matches!(config.data_type(), NautilusDataType::Custom { .. })
     {
         anyhow::bail!(
             "No instruments found in catalog for requested IDs: [{}]",
@@ -854,6 +869,7 @@ fn run_streaming(
         .iter()
         .map(|config| create_catalog(config, catalog_factories))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let windows = run.engine.contract_windows.clone();
     let mut queued_books = AHashSet::new();
     let mut streams = Vec::with_capacity(catalogs.len());
     let (start, end) = (config.start(), config.end());
@@ -882,18 +898,25 @@ fn run_streaming(
                 // A trade or quote can precede the first book by several chunks.
                 // Count only instruments actually present in the buffered book rows.
                 match batch {
-                    ReplayBatch::Typed(DataBatch::BookDepth(rows)) => {
-                        queued_books.extend(rows.iter().map(|row| row.instrument_id));
-                    }
-                    ReplayBatch::Typed(DataBatch::BookDelta(rows)) => {
-                        queued_books.extend(rows.iter().map(|row| row.instrument_id));
-                    }
-                    ReplayBatch::Typed(DataBatch::BookDeltas(rows)) => {
-                        queued_books.extend(rows.iter().map(|row| row.instrument_id));
+                    ReplayBatch::Typed(batch)
+                        if matches!(
+                            batch,
+                            DataBatch::BookDepth(_)
+                                | DataBatch::BookDelta(_)
+                                | DataBatch::BookDeltas(_)
+                        ) =>
+                    {
+                        for i in 0..batch.len() {
+                            if let Some(row) = batch.get(i)
+                                && windows.includes(row)?
+                            {
+                                queued_books.insert(row.instrument_id());
+                            }
+                        }
                     }
                     ReplayBatch::BookDeltas {
                         data: Some(rows), ..
-                    } => {
+                    } if windows.includes(DataRef::BookDeltas(rows))? => {
                         queued_books.insert(rows.instrument_id);
                     }
                     _ => {}
@@ -911,7 +934,13 @@ fn run_streaming(
         }
     }
 
-    let merged = merge_streams(streams)?.peekable();
+    // Remove other issues before they can set chunk boundaries or advance the clock.
+    let merged = merge_streams(streams)?
+        .filter_map(|row| {
+            row.and_then(|data| Ok(windows.includes(DataRef::from(&data))?.then_some(data)))
+                .transpose()
+        })
+        .peekable();
     stream_chunks(run, config, merged, chunk_size, |id| {
         if queued_books.contains(&id) {
             return Ok(true);
@@ -928,7 +957,7 @@ fn run_streaming(
             }
             let ids = data.get_instrument_ids()?;
 
-            if ids.len() == 1 || (!ids.is_empty() && !ids.contains(&id)) {
+            if (ids.len() == 1 && windows.is_empty()) || (!ids.is_empty() && !ids.contains(&id)) {
                 continue;
             }
             let mut catalog = create_catalog(data, catalog_factories)?;
@@ -937,13 +966,16 @@ fn run_streaming(
             let mut session = catalog.query_batch_session(&query, Some(1))?;
 
             while let Some(batch) = session.next_batch()? {
-                if let Some(row) = batch.get(0) {
+                for row in (0..batch.len()).filter_map(|index| batch.get(index)) {
                     anyhow::ensure!(
                         row.is_order_book_data() && row.instrument_id() == id,
                         "unexpected book query result"
                     );
-                    queued_books.insert(id);
-                    return Ok(true);
+
+                    if windows.includes(row)? {
+                        queued_books.insert(id);
+                        return Ok(true);
+                    }
                 }
             }
         }

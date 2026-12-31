@@ -940,6 +940,7 @@ pub struct BacktestEngine {
     pending_depth: AHashMap<InstrumentId, PendingDepth>,
     has_book_processed: AHashSet<InstrumentId>,
     data_iterator: BacktestDataIterator,
+    pub(crate) contract_windows: crate::contract::ContractWindows,
     replay_metadata: ReplayDataMetadata,
     replay_observer: Option<Box<dyn FnMut()>>,
     iteration: usize,
@@ -1044,6 +1045,7 @@ impl BacktestEngine {
             pending_depth: AHashMap::new(),
             has_book_processed: AHashSet::new(),
             data_iterator: BacktestDataIterator::new(),
+            contract_windows: crate::contract::ContractWindows::default(),
             replay_metadata: ReplayDataMetadata::default(),
             replay_observer: None,
             iteration: 0,
@@ -2909,6 +2911,7 @@ impl BacktestEngine {
     /// - An instrument with the same ID is already registered with a different definition.
     /// - Attempting to add a `CurrencyPair` instrument for a single-currency CASH account.
     pub fn add_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
+        let issue = self.contract_windows.check_definition(instrument)?;
         let instrument_id = instrument.id();
         if let Some(exchange) = self.venues.get(&instrument.id().venue) {
             if exchange.borrow().is_instrument_registered(instrument)? {
@@ -2937,6 +2940,9 @@ impl BacktestEngine {
             )
         }
 
+        if let Some(issue) = issue {
+            self.contract_windows.insert(instrument_id, issue);
+        }
         self.add_market_data_client_if_not_exists(instrument.id().venue);
 
         self.kernel
@@ -3007,6 +3013,9 @@ impl BacktestEngine {
 
     /// Adds data to the engine for replay during the backtest run.
     ///
+    /// Registered MOEX SPBFUT and SPBOPT contracts exclude events from other
+    /// issues before replay bounds are computed, even with validation disabled.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
@@ -3024,6 +3033,14 @@ impl BacktestEngine {
         validate: bool,
         sort: bool,
     ) -> anyhow::Result<()> {
+        if !data.is_empty() && !self.contract_windows.is_empty() {
+            self.contract_windows.retain(&mut data)?;
+
+            if data.is_empty() {
+                return Ok(());
+            }
+        }
+
         if sort {
             data.sort_by_key(HasTsInit::ts_init);
         }
@@ -3038,8 +3055,9 @@ impl BacktestEngine {
 
     /// Adds a typed data batch to the engine for replay during the backtest run.
     ///
-    /// The batch keeps its typed storage through replay, so no per-item [`Data`] value is
-    /// constructed. Items are ordered by replay key as the batch is added; `sort` records whether
+    /// Contiguous selections keep their typed storage through replay. A disjoint
+    /// selection of contract events is compacted before registration.
+    /// Items are ordered by replay key as the batch is added. `sort` records whether
     /// the engine may run, matching [`add_data`](Self::add_data).
     ///
     /// # Errors
@@ -3052,6 +3070,9 @@ impl BacktestEngine {
         validate: bool,
         sort: bool,
     ) -> anyhow::Result<()> {
+        let Some(data) = self.contract_windows.filter_batch(data)? else {
+            return Ok(());
+        };
         let stream_name = self.register_added_data(
             (0..data.len()).filter_map(|index| data.get(index)),
             client_id,
@@ -3881,6 +3902,8 @@ impl BacktestEngine {
                 return Ok(false);
             };
 
+            // Data can be preloaded before the instrument is registered.
+            self.contract_windows.validate(data)?;
             let settlement_scope = Self::settlement_scope(data);
 
             if matches!(data, DataRef::Instrument(_)) {

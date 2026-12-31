@@ -43,13 +43,20 @@ from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.common import DataResponse
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import AssetClass
+from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import BookType
+from nautilus_trader.model import Currency
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
+from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import Symbol
 from nautilus_trader.model import custom_data_backend_kind
 from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
@@ -686,3 +693,108 @@ def test_contract_config_requires_exact_mapping_coverage() -> None:
     for cards in ([], [card, card], [card, other], [other]):
         with pytest.raises(ValueError, match="RFUD"):
             MoexDataClientConfig(instruments, futures=cards)
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("daily", [False, True])
+def test_reused_symbol_replay_excludes_prior_issue(
+    tmp_path: Path,
+    chunk_size: int | None,
+    daily: bool,
+) -> None:
+    """
+    Exclude a prior issue even when both observations arrived after activation.
+    """
+    identifier = InstrumentId.from_str("USDRUBF-SPBFUT.MOEX")
+    received = 1_800_000_000_000_000_001
+    activation = EFFECTIVE[1]
+
+    contract = FuturesContract(
+        identifier,
+        Symbol("USDRUBF"),
+        AssetClass.FX,
+        "USD/RUB",
+        activation,
+        received + 100,
+        Currency.from_str("RUB"),
+        0,
+        Price.from_str("1"),
+        Quantity.from_int(1),
+        Quantity.from_int(1),
+        activation,
+        activation,
+    )
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([contract])
+    bar_type = BarType.from_str(f"{identifier}-1-HOUR-LAST-EXTERNAL")
+    kind = DataType("MoexFuturesSettlement", None, str(identifier))
+    storage = DataCatalogConfig(path=str(tmp_path))
+
+    if daily:
+        history = _history("RFUD", received)
+        catalog.write_custom_data([CustomData(kind, row) for row in history.observations()])
+
+        source = BacktestDataConfig(
+            data_type=NautilusDataType.Custom(kind.type_name),
+            instrument_id=identifier,
+            catalog=storage,
+        )
+    else:
+        price = Price.from_str("81")
+        volume = Quantity.from_int(1)
+        catalog.write_bars(
+            [
+                Bar(bar_type, price, price, price, price, volume, event, received)
+                for event in [EFFECTIVE[0], activation + 3_600_000_000_000]
+            ],
+        )
+
+        source = BacktestDataConfig(
+            data_type=NautilusDataType.Bar,
+            bar_types=[str(bar_type)],
+            catalog=storage,
+        )
+
+    seen = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            if daily:
+                self.subscribe_data(kind)
+            else:
+                self.subscribe_bars(bar_type)
+
+        def on_data(self, data: CustomData) -> None:
+            seen.append(data.data.trade_date)
+
+        def on_bar(self, bar: Bar) -> None:
+            seen.append(bar.ts_event)
+
+    venue = BacktestVenueConfig(
+        name="MOEX",
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        book_type=BookType.L1_MBP,
+        base_currency=Currency.from_str("RUB"),
+        starting_balances=["100000 RUB"],
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+    )
+
+    config = BacktestRunConfig(
+        venues=[venue],
+        data=[source],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        chunk_size=chunk_size,
+        raise_exception=True,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        node.add_strategy(config.id, Reader(StrategyConfig()))
+        (result,) = node.run()
+        assert result.iterations == 1
+        assert seen == ["2026-12-29" if daily else activation + 3_600_000_000_000]
+    finally:
+        node.dispose()

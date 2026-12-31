@@ -2608,6 +2608,21 @@ catalog. Raw archives, `observations()` and clients without pinned cards
 remain symbol-scoped. Keep separate catalog roots for different issues
 under one identifier. These day bounds do not certify intraday sessions.
 
+When a native MOEX futures or option definition is registered, the backtest
+engine automatically excludes other issues of the same SPBFUT or SPBOPT
+symbol. Register the instrument before loading data. The node applies
+the same bounds in both full and chunked replay, before calculating the
+replay horizon. Quotes and trades use event time in the half-open lifetime.
+End-stamped bars exclude the activation instant and include expiration.
+Daily RFUD and ROPD settlements use the Moscow trade date, inclusive of
+both boundary dates. A settlement-only node can also read the definition
+from the observation catalog without enabling execution for the instrument.
+
+Provide one unambiguous issue per identifier. An instrument revision
+that changes the lifetime requires a separate run. A daily archive with
+no definition remains symbol-scoped. The lifetime guard does not validate
+sessions, infer an intraday trading cutoff or change direct catalog reads.
+
 ### Indicative currency fixings
 
 Call `MoexIssClient::indicative_rates` in Rust or
