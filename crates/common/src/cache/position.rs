@@ -300,6 +300,7 @@ impl Cache {
             return self.snapshot_position_encoded(position).map(drop);
         }
 
+        self.validate_snapshot_owner(position.id, position)?;
         if self.archived_position_cycle(position).is_none() {
             let (index, snapshot) = self.build_position_snapshot(position);
             self.store_position_snapshot(position.id, index, snapshot, None);
@@ -327,6 +328,7 @@ impl Cache {
         &mut self,
         position: &Position,
     ) -> anyhow::Result<CacheSnapshotRef> {
+        self.validate_snapshot_owner(position.id, position)?;
         if let Some(frame) = self.archived_position_cycle(position) {
             let blob_ref = position_snapshot_blob_ref(position.id, frame.index);
             let encoded = frame.encoded()?;
@@ -407,6 +409,11 @@ impl Cache {
         position: &Position,
         closed_cycles_pnl: Option<Money>,
     ) {
+        if let Err(e) = self.validate_snapshot_owner(position.id, position) {
+            log::error!("Cannot settle position snapshots: {e}");
+            return;
+        }
+
         let bond_cycles =
             if position.instrument_class == InstrumentClass::Bond && closed_cycles_pnl.is_none() {
                 match position.replay_closed_cycles() {
@@ -584,11 +591,35 @@ impl Cache {
             .push(PositionSnapshotFrame::new(index, snapshot, encoded));
     }
 
-    /// Replaces all frames with those of each cached position that has persisted entries.
-    pub(super) fn restore_position_snapshots(&mut self) {
-        let mut replaced = std::mem::take(&mut self.position_snapshots);
+    pub(super) fn validate_snapshot_owner(
+        &self,
+        parent: PositionId,
+        position: &Position,
+    ) -> anyhow::Result<()> {
+        if let Some(frame) = self
+            .position_snapshots
+            .get(&parent)
+            .and_then(|frames| frames.last())
+        {
+            validate_moex_owner(&frame.position, position)?;
+        }
 
-        for (position_id, blobs) in self.persisted_position_snapshots() {
+        if let Some(held) = self.positions.get(&parent) {
+            validate_moex_owner(&held.borrow(), position)?;
+        }
+        Ok(())
+    }
+
+    // Decode before replacing any cache maps. A partial MOEX archive would
+    // silently change realized PnL after restart.
+    pub(super) fn prepare_position_snapshots(
+        positions: &AHashMap<PositionId, Position>,
+        general: &AHashMap<String, Bytes>,
+    ) -> anyhow::Result<AHashMap<PositionId, Vec<PositionSnapshotFrame>>> {
+        let mut prepared = AHashMap::new();
+
+        for (position_id, blobs) in Self::persisted_position_snapshots(positions, general)? {
+            let owner = &positions[&position_id];
             let expected = blobs
                 .last_key_value()
                 .map_or(0, |(snapshot_index, _)| snapshot_index.saturating_add(1));
@@ -597,11 +628,15 @@ impl Cache {
             for (snapshot_index, blob) in blobs {
                 match decode_position_snapshot_blob(&position_id, blob.as_ref()) {
                     Ok(snapshot) => {
+                        validate_moex_owner(owner, &snapshot)?;
                         let mut frame =
                             PositionSnapshotFrame::new(snapshot_index, snapshot, Some(blob));
                         frame.status_pending = true;
                         frames.push(frame);
                     }
+                    Err(e) if moex_derivative(owner) => anyhow::bail!(
+                        "invalid MOEX snapshot {snapshot_index} for {position_id}: {e}"
+                    ),
                     Err(e) => log::error!(
                         "Cannot restore position snapshot {snapshot_index} for {position_id}: {e}"
                     ),
@@ -609,6 +644,10 @@ impl Cache {
             }
 
             if frames.len() < expected {
+                anyhow::ensure!(
+                    !moex_derivative(owner),
+                    "incomplete MOEX snapshot archive for {position_id}"
+                );
                 log::error!(
                     "Restored {} of {expected} position snapshots for {position_id}, \
                     historical realized PnL is incomplete",
@@ -616,6 +655,18 @@ impl Cache {
                 );
             }
 
+            prepared.insert(position_id, frames);
+        }
+        Ok(prepared)
+    }
+
+    pub(super) fn restore_position_snapshots(
+        &mut self,
+        prepared: AHashMap<PositionId, Vec<PositionSnapshotFrame>>,
+    ) {
+        let mut replaced = std::mem::take(&mut self.position_snapshots);
+
+        for (position_id, frames) in prepared {
             if !frames.is_empty() {
                 self.position_snapshots.insert(position_id, frames);
             }
@@ -630,27 +681,38 @@ impl Cache {
     }
 
     // Groups persisted entries by cached position, in index order
-    fn persisted_position_snapshots(&self) -> AHashMap<PositionId, BTreeMap<usize, Bytes>> {
+    fn persisted_position_snapshots(
+        positions: &AHashMap<PositionId, Position>,
+        general: &AHashMap<String, Bytes>,
+    ) -> anyhow::Result<AHashMap<PositionId, BTreeMap<usize, Bytes>>> {
         let mut persisted: AHashMap<_, BTreeMap<_, _>> = AHashMap::new();
 
-        for (blob_ref, blob) in &self.general {
-            if !blob_ref.starts_with(CacheSnapshotRef::POSITION_PREFIX) {
+        for (blob_ref, blob) in general {
+            let Some(path) = blob_ref.strip_prefix(CacheSnapshotRef::POSITION_PREFIX) else {
                 continue;
-            }
+            };
 
             match parse_position_snapshot_blob_ref(blob_ref) {
-                Ok((position_id, snapshot_index)) if self.positions.contains_key(&position_id) => {
+                Ok((position_id, snapshot_index)) if positions.contains_key(&position_id) => {
                     persisted
                         .entry(position_id)
                         .or_default()
                         .insert(snapshot_index, blob.clone());
                 }
                 Ok(_) => {}
-                Err(e) => log::error!("Cannot restore position snapshot: {e}"),
+                Err(e) => {
+                    let parent = path.rsplit_once('/').map_or(path, |(parent, _)| parent);
+                    if let Ok(id) = PositionId::new_checked(parent)
+                        && positions.get(&id).is_some_and(moex_derivative)
+                    {
+                        anyhow::bail!("invalid MOEX snapshot key: {e}");
+                    }
+                    log::error!("Cannot restore position snapshot: {e}");
+                }
             }
         }
 
-        persisted
+        Ok(persisted)
     }
 
     /// Resolves a durable blob reference to its position and current history offset.
@@ -704,6 +766,7 @@ impl Cache {
     pub fn restore_snapshot_blob(&mut self, blob_ref: &str, blob: Bytes) -> anyhow::Result<()> {
         let (position_id, snapshot_index) = parse_position_snapshot_blob_ref(blob_ref)?;
         let restored = decode_position_snapshot_blob(&position_id, blob.as_ref())?;
+        self.validate_snapshot_owner(position_id, &restored)?;
         let frames = self
             .position_snapshots
             .get_mut(&position_id)
@@ -1168,6 +1231,24 @@ fn same_close(snapshot: &Position, cycle: &Position) -> bool {
                 && a.last_px == b.last_px
                 && a.commission == b.commission
         })
+}
+
+fn moex_derivative(position: &Position) -> bool {
+    let id = position.instrument_id;
+    id.venue.as_str() == "MOEX"
+        && (id.symbol.as_str().ends_with("-SPBFUT") || id.symbol.as_str().ends_with("-SPBOPT"))
+}
+
+fn validate_moex_owner(owner: &Position, position: &Position) -> anyhow::Result<()> {
+    if moex_derivative(owner) || moex_derivative(position) {
+        anyhow::ensure!(
+            owner.instrument_id == position.instrument_id
+                && owner.account_id == position.account_id,
+            "MOEX position {} changes instrument or account",
+            position.id
+        );
+    }
+    Ok(())
 }
 
 fn snapshot_position_id(position_id: PositionId) -> PositionId {

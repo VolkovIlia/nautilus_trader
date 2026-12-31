@@ -1665,6 +1665,14 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
             # Append a different closed cycle whose last receipt is still pending.
             (original,) = engine.cache.positions_closed(instrument_id=contract.id)
             first, last = original.events()
+            foreign = first.to_dict()
+            foreign["account_id"] = "MOEX-FOREIGN"
+            other = Position(contract, OrderFilled.from_dict(foreign))
+            assert other.id == original.id
+            with pytest.raises(ValueError, match="changes instrument or account"):
+                engine.cache.snapshot_position(other)
+            assert len(engine.cache.position_snapshots(original.id)) == 1
+            assert engine.portfolio.realized_pnl(contract.id, account.id) == pnl
             entry = first.to_dict()
             exit_fill = last.to_dict()
             entry["event_id"] = str(UUID4())

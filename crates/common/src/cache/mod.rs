@@ -1490,7 +1490,8 @@ impl Cache {
     /// For each loaded position with persisted archived cycles, the readable cycles replace any frames
     /// held for it. They can include cycles superseded by a fill void, purge, or flush, because their
     /// persisted entries remain. An unreadable cycle or a gap in the archive is logged as an error, and
-    /// leaves the position's historical realized PnL incomplete.
+    /// leaves the position's historical realized PnL incomplete. For MOEX futures and options,
+    /// unreadable frames and gaps abort recovery before the cache maps are replaced.
     ///
     /// # Errors
     ///
@@ -1529,9 +1530,7 @@ impl Cache {
             );
         }
 
-        for (id, position) in &cache.positions {
-            anyhow::ensure!(*id == position.id, "recovered position key mismatch: {id}");
-        }
+        Self::validate_position_keys(&cache.positions)?;
 
         for (order_id, position_id) in &indexes.order_position {
             if let (Some(order), Some(position)) =
@@ -1548,6 +1547,13 @@ impl Cache {
                     "recovered order {order_id} links to position {position_id} for another account",
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn validate_position_keys(positions: &AHashMap<PositionId, Position>) -> anyhow::Result<()> {
+        for (id, position) in positions {
+            anyhow::ensure!(*id == position.id, "recovered position key mismatch: {id}");
         }
         Ok(())
     }
@@ -1595,6 +1601,8 @@ impl Cache {
             instrument.cash_asset_currency()?;
         }
 
+        let snapshots = Self::prepare_position_snapshots(&cache_map.positions, &general)?;
+
         if reload_general {
             self.clear_index();
             self.general = general;
@@ -1625,7 +1633,7 @@ impl Cache {
         self.orders_algorithm_handed_off.clear();
         self.orders_purged.clear();
         self.restore_order_lists();
-        self.restore_positions(cache_map.positions);
+        self.restore_positions(cache_map.positions, snapshots);
 
         if let Some(order_indexes) = order_indexes {
             self.index.order_position =
@@ -1822,31 +1830,37 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// Returns an error if loading positions or their OMS metadata fails.
+    /// Returns an error if loading positions, their OMS metadata or MOEX derivative archives fails.
     pub async fn cache_positions(&mut self) -> anyhow::Result<()> {
-        let positions = match &self.database {
+        let (positions, snapshots) = match &self.database {
             Some(db) => {
                 let (general, cache_map) = db.load_for_recovery(true).await?;
+                Self::validate_position_keys(&cache_map.positions)?;
+                let snapshots = Self::prepare_position_snapshots(&cache_map.positions, &general)?;
                 self.replace_position_entries(general);
-                cache_map.positions
+                (cache_map.positions, snapshots)
             }
-            None => AHashMap::new(),
+            None => (AHashMap::new(), AHashMap::new()),
         };
 
-        self.restore_positions(positions);
+        self.restore_positions(positions, snapshots);
         self.assign_position_ids_to_contingencies();
         log::info!("Cached {} positions from database", self.general.len());
         Ok(())
     }
 
-    fn restore_positions(&mut self, positions: AHashMap<PositionId, Position>) {
+    fn restore_positions(
+        &mut self,
+        positions: AHashMap<PositionId, Position>,
+        snapshots: AHashMap<PositionId, Vec<PositionSnapshotFrame>>,
+    ) {
         self.index.position_pnl_bounds.clear();
         self.positions = positions
             .into_iter()
             .map(|(id, position)| (id, SharedCell::new(position)))
             .collect();
         self.index_position_oms();
-        self.restore_position_snapshots();
+        self.restore_position_snapshots(snapshots);
     }
 
     fn replace_position_entries(&mut self, persisted: AHashMap<String, Bytes>) {
@@ -4927,6 +4941,7 @@ impl Cache {
         index_order: bool,
         carry_replay_state: bool,
     ) -> anyhow::Result<()> {
+        self.validate_snapshot_owner(position.id, &position)?;
         let oms_type = resolve_position_oms(&position, oms_type);
 
         // Validate and serialize the OMS entry up front: both are construction failures, and
@@ -6051,6 +6066,7 @@ impl Cache {
             anyhow::bail!("Cannot update position {}: not found in cache", position.id);
         };
 
+        self.validate_snapshot_owner(position.id, position)?;
         if position_cell.borrow().instrument_id != position.instrument_id {
             self.index.position_pnl_bounds.clear();
         }

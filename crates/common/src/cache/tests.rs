@@ -19323,6 +19323,154 @@ fn test_restore_snapshot_blob_after_settling_to_nothing_requires_the_first_frame
 }
 
 #[rstest]
+fn test_position_recovery_rejects_mismatched_parent_before_loading_snapshots() {
+    let position = snapshot_test_position();
+    let (refs, mut database) = persisted_position_snapshots(&position, 1);
+    database.positions.get_mut(&position.id).unwrap().id = PositionId::from("P-OTHER");
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    let err = futures::executor::block_on(cache.cache_positions()).unwrap_err();
+    assert!(err.to_string().contains("recovered position key mismatch"));
+    assert!(cache.position(&position.id).is_none());
+    assert!(cache.get(&refs[0].blob_ref).unwrap().is_none());
+}
+
+#[rstest]
+#[case::gap("gap")]
+#[case::corrupt("corrupt")]
+#[case::account("account")]
+#[case::instrument("instrument")]
+#[case::alias("alias")]
+#[case::valid("valid")]
+fn test_moex_snapshot_recovery_is_atomic(
+    #[case] change: &str,
+    #[values(CacheLoad::Reload, CacheLoad::All, CacheLoad::Positions)] load: CacheLoad,
+) {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let (refs, mut database) = persisted_position_snapshots(&position, 3);
+    let key = &refs[1].blob_ref;
+
+    match change {
+        "gap" => {
+            database.general.remove(key);
+        }
+        "corrupt" => {
+            database
+                .general
+                .insert(key.clone(), Bytes::from_static(b"bad"));
+        }
+        "account" | "instrument" => {
+            let mut other: Position = serde_json::from_slice(&refs[1].blob).unwrap();
+            if change == "account" {
+                other.account_id = AccountId::from("MOEX-002");
+            } else {
+                other.instrument_id = InstrumentId::from("SiU8-SPBFUT.MOEX");
+            }
+            database.general.insert(
+                key.clone(),
+                Bytes::from(serde_json::to_vec(&other).unwrap()),
+            );
+        }
+        "alias" => {
+            database.general.insert(
+                format!("{}01", key.strip_suffix('1').unwrap()),
+                refs[1].blob.clone(),
+            );
+        }
+        "valid" => {}
+        _ => unreachable!(),
+    }
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    let mut previous = position.clone();
+    previous.instrument_id = InstrumentId::from("OLD-SPBOPT.MOEX");
+    cache
+        .add_position_without_order(&previous, OmsType::Netting)
+        .unwrap();
+    let original = cache.snapshot_position_encoded(&previous).unwrap();
+    let result = futures::executor::block_on(async {
+        match load {
+            CacheLoad::Reload => cache.reload().await,
+            CacheLoad::All => cache.cache_all().await,
+            CacheLoad::Positions => cache.cache_positions().await,
+        }
+    });
+
+    if change == "valid" {
+        result.unwrap();
+        assert_eq!(cache.position_snapshot_count(&position.id), 3);
+        assert_eq!(
+            cache.position(&position.id).unwrap().instrument_id,
+            position.instrument_id
+        );
+    } else {
+        assert!(result.unwrap_err().to_string().contains("MOEX"));
+        assert_eq!(
+            cache.position(&position.id).unwrap().instrument_id,
+            previous.instrument_id
+        );
+        assert_eq!(cache.position_snapshot_count(&position.id), 1);
+        assert_eq!(cache.get(&original.blob_ref).unwrap(), Some(&original.blob));
+    }
+}
+
+#[rstest]
+fn test_moex_snapshot_identity_before_write_or_restore(
+    #[values(true, false)] other_account: bool,
+    #[values(true, false)] archive_first: bool,
+) {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("TEST-SPBOPT.MOEX");
+    let mut other = position.clone();
+    if other_account {
+        other.account_id = AccountId::from("MOEX-002");
+    } else {
+        other.instrument_id = InstrumentId::from("OTHER-SPBOPT.MOEX");
+    }
+    let mut cache = Cache::default();
+    let blob = Cache::default().snapshot_position_encoded(&other).unwrap();
+
+    if archive_first {
+        cache
+            .restore_snapshot_blob(&blob.blob_ref, blob.blob)
+            .unwrap();
+        assert!(
+            cache
+                .add_position_without_order(&position, OmsType::Netting)
+                .is_err()
+        );
+        assert!(cache.position(&position.id).is_none());
+        assert_eq!(cache.position_snapshot_count(&position.id), 1);
+    } else {
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+        assert!(
+            cache
+                .restore_snapshot_blob(&blob.blob_ref, blob.blob)
+                .is_err()
+        );
+        assert!(cache.snapshot_position(&other).is_err());
+        assert!(cache.snapshot_position_encoded(&other).is_err());
+        assert_eq!(cache.position_snapshot_count(&position.id), 0);
+        assert!(cache.get(&blob.blob_ref).unwrap().is_none());
+        cache.snapshot_position(&position).unwrap();
+        let revision = cache.position_snapshot_revision(&position.id);
+        cache.settle_position_snapshots(&other, Some(Money::from("1 USD")));
+        assert_eq!(cache.position_snapshot_count(&position.id), 1);
+        assert_eq!(cache.position_snapshot_revision(&position.id), revision);
+        assert!(cache.update_position(&other).is_err());
+        assert_eq!(
+            cache.position(&position.id).unwrap().account_id,
+            position.account_id
+        );
+        assert_eq!(
+            cache.position(&position.id).unwrap().instrument_id,
+            position.instrument_id
+        );
+    }
+}
+
+#[rstest]
 fn test_cache_load_restores_position_snapshots(
     #[values(CacheLoad::Reload, CacheLoad::All, CacheLoad::Positions)] load: CacheLoad,
     #[values(1, 2)] loads: usize,

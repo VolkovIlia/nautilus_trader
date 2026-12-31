@@ -502,6 +502,13 @@ snapshot frames have been received. An event dated after its receipt
 invalidates that history. Rewinding the simulation clock rechecks the
 receipt boundary even when the cached PnL amount has not changed.
 
+The cache binds archived MOEX derivative cycles to their account and
+instrument before appending or restoring a frame. Full reload, cache load
+and position-only recovery reject unreadable frames, noncanonical frame
+indices and gaps in a retained archive before replacing the live maps.
+An archive without a separate count cannot reveal a missing suffix or a
+completely absent history. Reconcile those against independent evidence.
+
 For reusable MOEX derivatives, risk and execution check the decision time
 against the contract lifetime. At dispatch and simulated venue admission,
 the contract must remain active and its definition must already have arrived.
