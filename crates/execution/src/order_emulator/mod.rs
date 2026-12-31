@@ -16,6 +16,7 @@
 //! Order emulation components for simulating order execution behavior.
 
 use nautilus_common::messages::execution::TradingCommand;
+use nautilus_core::UnixNanos;
 use nautilus_model::events::OrderEventAny;
 
 pub mod adapter;
@@ -29,6 +30,7 @@ pub mod handlers;
 /// or panic on the reentrant borrow).
 #[derive(Debug)]
 pub(crate) enum PendingMessage {
+    TradingCutoff(UnixNanos),
     Command(Box<TradingCommand>),
     Event(Box<OrderEventAny>),
 }

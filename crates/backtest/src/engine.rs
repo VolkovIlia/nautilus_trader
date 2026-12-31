@@ -2930,7 +2930,7 @@ impl BacktestEngine {
                 )
             }
             exchange.borrow_mut().add_instrument(instrument.clone())?;
-            if let Some(expiration_ns) = instrument.expiration_ns() {
+            if let Some(expiration_ns) = instrument.matching_expiration_ns() {
                 self.set_instrument_expiration_timer(exchange, instrument_id, expiration_ns)?;
             }
         } else {
@@ -4004,12 +4004,12 @@ impl BacktestEngine {
         let mut exchange_ref = exchange.borrow_mut();
         let previous_expiration = exchange_ref
             .get_matching_engine(&instrument_id)
-            .and_then(|engine| engine.instrument.expiration_ns());
+            .and_then(|engine| engine.instrument.matching_expiration_ns());
         exchange_ref.set_clock_time(ts_init);
         exchange_ref.update_instrument(instrument)?;
 
         if let Some(previous) = previous_expiration
-            && Some(previous) != instrument.expiration_ns()
+            && Some(previous) != instrument.matching_expiration_ns()
             && !exchange_ref
                 .instrument_expirations()
                 .iter()
@@ -4020,7 +4020,7 @@ impl BacktestEngine {
             self.accumulator.cancel_timer(&name);
         }
 
-        if let Some(expiration_ns) = instrument.expiration_ns()
+        if let Some(expiration_ns) = instrument.matching_expiration_ns()
             && expiration_ns >= ts_init
             && let Some(engine) = exchange_ref.get_matching_engine(&instrument_id)
             && !engine.is_expiration_processed()

@@ -13,7 +13,13 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::RefCell, collections::VecDeque, fmt::Debug, num::NonZeroU64, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt::Debug,
+    num::NonZeroU64,
+    rc::Rc,
+};
 
 use ahash::{AHashMap, AHashSet};
 use nautilus_common::{
@@ -36,6 +42,7 @@ use nautilus_common::{
             get_event_order_topic, get_order_canceled_topic, get_quotes_topic, get_trades_topic,
         },
     },
+    timer::{TimeEvent, TimeEventCallback},
 };
 use nautilus_core::{UUID4, UnixNanos, WeakCell};
 use nautilus_model::{
@@ -163,6 +170,8 @@ impl TriggerTimes {
 }
 
 pub struct OrderEmulator {
+    weak_self: Option<WeakCell<Self>>,
+    trading_cutoffs: RefCell<BTreeMap<UnixNanos, BTreeSet<ClientOrderId>>>,
     trigger_times: AHashMap<InstrumentId, TriggerTimes>,
     config: OrderEmulatorConfig,
     clock: Rc<RefCell<dyn Clock>>,
@@ -205,6 +214,8 @@ impl OrderEmulator {
         let manager = OrderManager::new(clock.clone(), cache.clone(), active_local);
 
         Self {
+            weak_self: None,
+            trading_cutoffs: RefCell::default(),
             config,
             clock,
             cache,
@@ -224,6 +235,7 @@ impl OrderEmulator {
 
     pub fn register_msgbus_handlers(emulator: &Rc<RefCell<Self>>) {
         let weak = WeakCell::from(Rc::downgrade(emulator));
+        emulator.borrow_mut().weak_self = Some(weak.clone());
         let pending_messages = emulator.borrow().pending_messages.clone();
 
         let execute_weak = weak.clone();
@@ -659,6 +671,7 @@ impl OrderEmulator {
         loop {
             let message = self.pending_messages.borrow_mut().pop_front();
             match message {
+                Some(PendingMessage::TradingCutoff(at)) => self.process_trading_cutoff(at),
                 Some(PendingMessage::Command(command)) => self.execute(*command),
                 Some(PendingMessage::Event(event)) => self.on_event(&event),
                 None => break,
@@ -666,9 +679,16 @@ impl OrderEmulator {
         }
     }
 
-    pub const fn on_stop(&self) {}
+    pub fn on_stop(&self) {
+        for cutoff in self.trading_cutoffs.take().into_keys() {
+            self.clock
+                .borrow_mut()
+                .cancel_timer(&Self::cutoff_timer_name(cutoff));
+        }
+    }
 
     pub fn on_reset(&mut self) {
+        self.on_stop();
         self.manager.reset();
         self.pending_messages.borrow_mut().clear();
         self.matching_cores.clear();
@@ -902,6 +922,13 @@ impl OrderEmulator {
         self.matching_cores
             .insert(trigger_instrument_id, matching_core);
 
+        if let Some(cutoff) = self.trading_cutoff(&order)
+            && let Err(e) = self.schedule_trading_cutoff(cutoff, client_order_id)
+        {
+            log::error!("Cannot schedule trading cutoff for {client_order_id}: {e}");
+            self.cancel_managed_order(&order, Some(command.command_id));
+            return;
+        }
         log::info!("Emulating {order}");
     }
 
@@ -1622,6 +1649,7 @@ impl OrderEmulator {
 
     fn cancel_order_with_causation(&mut self, order: &OrderAny, causation_id: Option<UUID4>) {
         log::info!("Canceling order {}", order.client_order_id());
+        self.forget_trading_cutoff(order.client_order_id());
 
         let trigger_instrument_id = trigger_instrument_id(order);
         if let Some(matching_core) = self.matching_cores.get_mut(&trigger_instrument_id)
@@ -1806,15 +1834,103 @@ impl OrderEmulator {
                 .is_some_and(|qty| qty.is_positive())
     }
 
+    fn trading_cutoff(&self, order: &OrderAny) -> Option<UnixNanos> {
+        // A separate trigger source expiring blocks release but does not
+        // terminate the target order. Its owner can still cancel it.
+        let id = order.instrument_id();
+        if id.venue.as_str() != "MOEX" {
+            return None;
+        }
+        self.cache
+            .borrow()
+            .instrument(&id)?
+            .moex_trading_window()
+            .map(|window| window.end)
+    }
+
+    fn cutoff_timer_name(at: UnixNanos) -> String {
+        format!("OrderEmulator-MOEX-{}", at.as_u64())
+    }
+
+    // One callback per distinct deadline, independent of order count and quote flow.
+    fn schedule_trading_cutoff(&mut self, at: UnixNanos, id: ClientOrderId) -> anyhow::Result<()> {
+        if let Some(ids) = self.trading_cutoffs.get_mut().get_mut(&at) {
+            ids.insert(id);
+            return Ok(());
+        }
+
+        let Some(weak) = self.weak_self.clone() else {
+            anyhow::bail!("Order emulator handlers are not registered");
+        };
+        let pending = self.pending_messages.clone();
+        let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+            if let Some(emulator) = weak.upgrade() {
+                match emulator.try_borrow_mut() {
+                    Ok(mut emulator) => {
+                        emulator.process_trading_cutoff(at);
+                        emulator.drain_pending_messages();
+                    }
+                    Err(_) => pending
+                        .borrow_mut()
+                        .push_back(PendingMessage::TradingCutoff(at)),
+                }
+            }
+        });
+        self.clock.borrow_mut().set_time_alert_ns(
+            &Self::cutoff_timer_name(at),
+            at,
+            Some(TimeEventCallback::from(callback)),
+            None,
+        )?;
+        self.trading_cutoffs
+            .get_mut()
+            .insert(at, BTreeSet::from([id]));
+        Ok(())
+    }
+
+    fn forget_trading_cutoff(&mut self, id: ClientOrderId) {
+        let cutoffs = self.trading_cutoffs.get_mut();
+        let empty = cutoffs
+            .iter_mut()
+            .find_map(|(&at, ids)| (ids.remove(&id) && ids.is_empty()).then_some(at));
+
+        if let Some(at) = empty {
+            cutoffs.remove(&at);
+            self.clock
+                .borrow_mut()
+                .cancel_timer(&Self::cutoff_timer_name(at));
+        }
+    }
+
+    fn process_trading_cutoff(&mut self, at: UnixNanos) {
+        let Some(ids) = self.trading_cutoffs.get_mut().remove(&at) else {
+            return;
+        };
+
+        // Preserve the original deadline even after the target symbol rolls.
+        for id in ids {
+            let Some(order) = self.cache.borrow().order_owned(&id) else {
+                continue;
+            };
+
+            if order.status() == OrderStatus::Emulated {
+                self.cancel_managed_order(&order, None);
+            }
+        }
+    }
+
     // The strategy's GTD timer is optional. Check the original deadline
     // before transforming a held GTD stop into a GTC market order.
     fn cancel_if_expired(&mut self, order: &OrderAny, causation_id: Option<UUID4>) -> bool {
         if matches!(
             order.status(),
             OrderStatus::Initialized | OrderStatus::Emulated
-        ) && order
+        ) && (order
             .expire_time()
             .is_some_and(|expiry| self.clock.borrow().timestamp_ns() > expiry)
+            || self
+                .trading_cutoff(order)
+                .is_some_and(|end| self.clock.borrow().timestamp_ns() >= end))
         {
             self.cancel_managed_order(order, causation_id);
             return true;
@@ -1940,6 +2056,7 @@ impl OrderEmulator {
             ReleaseType::Market => None,
         };
 
+        self.forget_trading_cutoff(client_order_id);
         let command = self.manager.pop_submit_order_command(client_order_id);
 
         let command = match release_type {
@@ -4685,6 +4802,81 @@ mod tests {
                 usize::from(now == 101)
             );
         }
+    }
+
+    #[rstest]
+    fn test_moex_target_expiry_without_quotes(
+        mut instrument: CryptoPerpetual,
+        #[values(false, true)] restart: bool,
+    ) {
+        use nautilus_model::instruments::stubs::futures_contract_es;
+
+        let (clock, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.quiet_cutoff");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.quiet_cutoff");
+        instrument.id = InstrumentId::from("SiH8-SPBFUT.MOEX");
+        instrument.lot_size = Quantity::from(1);
+        let mut source = instrument.clone();
+        source.id = InstrumentId::from("SOURCE.MOEX");
+        let source_id = source.id;
+        add_instrument_to_cache(&cache, &source);
+        let mut target = futures_contract_es(Some(90.into()), Some(110.into()));
+        target.id = instrument.id;
+        cache.borrow_mut().add_instrument(target.into()).unwrap();
+        set_trigger_time(&clock, 100);
+
+        for id in ["STOP-1", "STOP-2"] {
+            let order = OrderTestBuilder::new(OrderType::StopMarket)
+                .trader_id("TRADER-001".into())
+                .strategy_id(StrategyId::from("STRATEGY-001"))
+                .client_order_id(id.into())
+                .instrument_id(instrument.id)
+                .ts_init(100.into())
+                .trigger_instrument_id(source_id)
+                .side(OrderSide::Buy)
+                .trigger_price(Price::from("100.00"))
+                .quantity(Quantity::from(2))
+                .emulation_trigger(TriggerType::BidAsk)
+                .build();
+            submit_to_emulator(&cache, &emulator, &instrument, &order);
+            assert!(
+                cache
+                    .borrow()
+                    .order(&order.client_order_id())
+                    .unwrap()
+                    .is_emulated()
+            );
+        }
+
+        if restart {
+            emulator.borrow_mut().on_reset();
+            set_trigger_time(&clock, 111);
+            emulator.borrow_mut().on_start().unwrap();
+        } else {
+            let handlers = {
+                let mut clock = clock.borrow_mut();
+                let clock = clock.as_any_mut().downcast_mut::<VirtualClock>().unwrap();
+                let events = clock.advance_time(110.into(), true);
+                clock.match_handlers(events)
+            };
+            assert_eq!(handlers.len(), 1);
+            for handler in handlers {
+                handler.run();
+            }
+        }
+
+        for id in ["STOP-1", "STOP-2"] {
+            assert_eq!(
+                cache
+                    .borrow()
+                    .order(&ClientOrderId::from(id))
+                    .unwrap()
+                    .status(),
+                OrderStatus::Canceled
+            );
+        }
+        assert!(emulator.borrow().get_submit_order_commands().is_empty());
+        assert!(risk.get_messages().is_empty());
     }
 
     #[rstest]

@@ -14797,3 +14797,67 @@ fn test_moex_contract_depth_only_fills_on_current_issue(trader_id: TraderId) {
     harness.settle();
     assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Filled);
 }
+
+#[rstest]
+fn test_moex_sweep_cancels_resting_option_before_broker_expiration(trader_id: TraderId) {
+    use nautilus_core::Params;
+    use nautilus_model::{
+        enums::{ExerciseStyle, OptionPremiumStyle, SettlementType},
+        instruments::{OptionContract, stubs::option_contract_appl},
+    };
+
+    let cutoff = 60_000_000_000_u64;
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("TEST-SPBOPT.MOEX");
+    option.exercise_style = Some(ExerciseStyle::European);
+    option.premium_style = Some(OptionPremiumStyle::Upfront);
+    option.settlement_type = Some(SettlementType::Cash);
+    option.strike_currency = Currency::RUB();
+    option.quote_currency = Currency::RUB();
+    option.settlement_currency = Currency::RUB();
+    option.activation_ns = 1.into();
+    option.expiration_ns = (cutoff * 10).into();
+    option.info = Some(Params::new(
+        [(OptionContract::MOEX_LAST_TRADE_NS.to_owned(), cutoff.into())]
+            .into_iter()
+            .collect(),
+    ));
+    let id = option.id;
+    let instrument = InstrumentAny::OptionContract(option);
+    let mut harness = setup_engine_harness_with_config(trader_id, &instrument, None, |config| {
+        config.base_currency = Some(Currency::RUB());
+        config.starting_balances = vec![Money::from("10000 RUB")];
+    });
+    let at = UnixNanos::from(10);
+    advance_and_fire(&harness.test_clock, at);
+    let size = Quantity::from(1);
+    let quote = QuoteTick::new(
+        id,
+        Price::from("1.00"),
+        Price::from("1.10"),
+        size,
+        size,
+        at,
+        at,
+    );
+    msgbus::publish_quote(switchboard::get_quotes_topic(id), &quote);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .price(Price::from("0.90"))
+        .quantity(size)
+        .client_order_id("RESTING-MOEX".into())
+        .ts_init(at)
+        .build();
+    let order = send_through_engine(&harness, trader_id, order);
+    let _ = harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Accepted);
+    advance_and_fire(&harness.test_clock, cutoff.into());
+    assert!(harness.cache.borrow().instrument(&id).is_some());
+    let events = harness.settle();
+    assert!(matches!(events.as_slice(), [OrderEventAny::Canceled(_)]));
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Canceled);
+    advance_and_fire(&harness.test_clock, (cutoff * 2).into());
+    assert!(harness.settle().is_empty());
+    assert!(harness.cache.borrow().instrument(&id).is_none());
+}

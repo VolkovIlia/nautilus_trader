@@ -785,7 +785,10 @@ impl SimulatedExchange {
             self.instruments.insert(instrument_id, instrument.clone());
             let ts_now = self.clock.borrow().timestamp_ns();
 
-            if instrument.expiration_ns().is_some_and(|ns| ns < ts_now) {
+            if instrument
+                .matching_expiration_ns()
+                .is_some_and(|ns| ns < ts_now)
+            {
                 engine.process_instrument_expiration(ts_now);
             }
         }
@@ -1356,7 +1359,7 @@ impl SimulatedExchange {
         for matching_engine in self.matching_engines.values_mut() {
             if matching_engine
                 .instrument
-                .expiration_ns()
+                .matching_expiration_ns()
                 .is_some_and(|expiration_ns| ts_now >= expiration_ns)
             {
                 matching_engine.process_instrument_expiration(ts_now);
@@ -1375,7 +1378,7 @@ impl SimulatedExchange {
             .filter_map(|matching_engine| {
                 matching_engine
                     .instrument
-                    .expiration_ns()
+                    .matching_expiration_ns()
                     .filter(|expiration_ns| *expiration_ns > UnixNanos::default())
                     .map(|expiration_ns| (matching_engine.instrument.id(), expiration_ns))
             })

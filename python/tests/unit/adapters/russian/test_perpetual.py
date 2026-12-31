@@ -87,6 +87,7 @@ from nautilus_trader.model import Symbol
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TradeTick
+from nautilus_trader.model import TriggerType
 from nautilus_trader.model import custom_data_backend_kind
 from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
@@ -1945,5 +1946,74 @@ def test_moex_equity_option_cash_expiry(spot: str | None) -> None:
             assert engine.portfolio.realized_pnl(contract.id) == Money.from_str(
                 "19.50 RUB" if Decimal(spot) > Decimal("9.5") else "-51 RUB",
             )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("open_position", [False, True])
+@pytest.mark.parametrize("held", [False, True])
+def test_moex_option_expiry_without_market_data(open_position: bool, held: bool) -> None:
+    """
+    Expire resting orders and flag missing exercise proceeds during a quiet market.
+    """
+    contract, _, expiry = _equity_expiry()
+    size = Quantity.from_int(1)
+    price = Price.from_str("0.50")
+    events = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(contract.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if open_position:
+                self.submit_order(
+                    self.order_factory.market(quote.instrument_id, OrderSide.BUY, size),
+                )
+
+            if held:
+                order = self.order_factory.stop_market(
+                    contract.id,
+                    OrderSide.BUY,
+                    size,
+                    trigger_price=Price.from_str("0.60"),
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                )
+            else:
+                order = self.order_factory.limit(
+                    quote.instrument_id,
+                    OrderSide.BUY,
+                    size,
+                    Price.from_str("0.40"),
+                )
+
+            self.submit_order(order)
+
+        def on_order_canceled(self, event) -> None:
+            events.append(event.ts_init)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=contract.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=FixedFeeModel(Money.from_str("1 RUB")),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(
+            [QuoteTick(contract.id, price, price, size, size, expiry - 100, expiry - 100)],
+        )
+        engine.run(end=expiry + 1)
+        assert events == [expiry]
+        assert not engine.cache.orders_open(instrument_id=contract.id)
+        assert engine.portfolio.net_position(contract.id) == int(open_position)
+        issue = engine.get_result().summary.get(f"settlement.unresolved.{contract.id}")
+        assert issue == ("missing-option-close" if open_position else None)
+        assert engine.cache.instrument(contract.id).expiration_ns == contract.expiration_ns
     finally:
         engine.dispose()

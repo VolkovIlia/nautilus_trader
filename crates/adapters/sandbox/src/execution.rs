@@ -1947,8 +1947,16 @@ impl SandboxInner {
         let now_ns = self.clock.borrow().timestamp_ns();
         engine
             .instrument
-            .expiration_ns()
+            .matching_expiration_ns()
             .is_some_and(|ns| now_ns >= ns)
+    }
+
+    fn is_moex_derivative(&self, instrument_id: InstrumentId) -> bool {
+        instrument_id.venue.as_str() == "MOEX"
+            && self
+                .matching_engines
+                .get(&instrument_id)
+                .is_some_and(|engine| engine.instrument.moex_derivative_lifetime().is_some())
     }
 
     fn has_open_orders(&self, instrument_id: InstrumentId) -> bool {
@@ -1962,7 +1970,9 @@ impl SandboxInner {
     }
 
     fn sync_expired_cleanup(&mut self, instrument_id: InstrumentId) {
-        if !self.is_expired_now(instrument_id) {
+        if !self.is_expired_now(instrument_id)
+            || (self.is_moex_derivative(instrument_id) && self.has_open_orders(instrument_id))
+        {
             return;
         }
 
@@ -2007,7 +2017,11 @@ impl SandboxInner {
             .keys()
             .copied()
             .filter(|instrument_id| {
-                self.is_expired_now(*instrument_id) && !self.has_open_orders(*instrument_id)
+                // No further quote is guaranteed after the MOEX trading cutoff.
+                // Drive cancellation even if the cache still holds resting orders.
+                self.is_expired_now(*instrument_id)
+                    && (self.is_moex_derivative(*instrument_id)
+                        || !self.has_open_orders(*instrument_id))
             })
             .collect();
 

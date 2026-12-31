@@ -181,6 +181,19 @@ at that boundary. Status and settlement messages retain the full contract
 lifetime. Rebuild historical option definitions that lack the cutoff from
 the original broker snapshots.
 
+The native matching timer uses the validated exercise time of a European
+RUB premium equity option. In a backtest, open orders are canceled at this
+time even without another quote. A position remains pending until the
+explicit payoff arrives. The sandbox checks expired MOEX derivatives on
+its periodic sweep and retains the engine while cancellation or settlement
+is pending. The sweep can lag the trading cutoff by one interval.
+
+The order emulator cancels held orders at the trading cutoff of the
+MOEX derivative being traded. Multiple orders can share that timer.
+On restart, a held order past this cutoff is canceled before checking
+cached trigger prices. If only a separate trigger instrument expires,
+release is blocked and the order remains available for cancellation.
+
 Rust `TBankInstrumentUniverse::derivative_underlying_id(id)` and Python
 `provider.derivative_underlying_id(id)` resolve the broker's
 `basicAssetPositionUid` to a unique selected listing. Missing position

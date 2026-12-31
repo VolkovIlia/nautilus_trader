@@ -100,6 +100,19 @@ impl InstrumentAny {
         Some(window)
     }
 
+    /// Returns when matching stops and the engine must resolve outstanding orders.
+    /// A MOEX equity option can require a later receipt to settle an open position.
+    #[must_use]
+    pub fn matching_expiration_ns(&self) -> Option<UnixNanos> {
+        if let Self::OptionContract(option) = self
+            && let Some(expiry) = option.moex_equity_expiry()
+        {
+            return Some(expiry);
+        }
+
+        self.expiration_ns()
+    }
+
     /// Checks the order of the definition timestamps and its receipt by the cutoff.
     #[must_use]
     pub fn definition_visible_at(&self, at: UnixNanos) -> bool {

@@ -2452,7 +2452,7 @@ impl OrderMatchingEngine {
 
         let timestamp_triggered = self
             .instrument
-            .expiration_ns()
+            .matching_expiration_ns()
             .is_some_and(|ns| ns != UnixNanos::default() && timestamp_ns >= ns);
 
         if !timestamp_triggered && self.instrument_close.is_none() {
@@ -2488,7 +2488,7 @@ impl OrderMatchingEngine {
             if !moex_future
                 && defer_settlement
                 && self.instrument_close.is_none()
-                && self.instrument.expiration_ns() == Some(timestamp_ns)
+                && self.instrument.matching_expiration_ns() == Some(timestamp_ns)
             {
                 return;
             }
@@ -7289,7 +7289,7 @@ impl OrderMatchingEngine {
             && self.instrument_close.is_none()
             && self
                 .instrument
-                .expiration_ns()
+                .matching_expiration_ns()
                 .is_none_or(|expiration_ns| timestamp_ns < expiration_ns)
     }
 
