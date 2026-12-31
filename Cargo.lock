@@ -7090,6 +7090,7 @@ dependencies = [
  "pyo3-async-runtimes",
  "pyo3-stub-gen",
  "rstest",
+ "ruint",
  "rust_decimal",
  "serde",
  "serde_json",

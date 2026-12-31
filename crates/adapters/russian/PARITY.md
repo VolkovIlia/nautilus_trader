@@ -2685,6 +2685,31 @@ Different fixings can yield different monetary ticks. Require independent
 contract terms before converting a tick. The adapter does not infer a rate
 from matching amounts or relax the RFUD consistency check.
 
+### Indicative conversion of a settlement price
+
+Both RFUD and ROPD observations expose `indicative_price_kopecks` in Rust
+and Python. Supply a dated `TermsBook` in Rust or the corresponding JSON in
+Python. The tick value must be in the original quotation currency. Select
+the fixing using the contract specification and its rate identifier.
+
+```python
+kopecks = current.indicative_price_kopecks(
+    terms_json,
+    effective_ns,
+    self.clock.timestamp_ns(),
+    fixing,
+)
+```
+
+For a foreign tick the currency, Moscow date and exact time of the
+observation must match the terms and the valuation instant. Omit the
+fixing for RUB. The settlement, terms and any fixing must already be
+visible to the strategy. Following
+[MOEX formula 2](https://fs.moex.com/f/23732/algoritm-rascheta-indikativnoy-varmarzhi.pdf#page=5),
+the conversion rounds RUB per point to five decimal places before
+multiplying by the price and rounding to kopecks. The result estimates
+one contract and leaves broker margin, balances and order checks unchanged.
+
 ### Price variation between published settlements
 
 For a constant signed number of native contracts, use

@@ -1080,3 +1080,51 @@ async def test_live_cache_price_after_late_definition() -> None:
 
     await _run_feed(Factory, Reader(StrategyConfig()))
     assert observed == [(activation, old, None, None, None, None, fresh)]
+
+
+@pytest.mark.parametrize(
+    ("board", "identifier", "points"),
+    [("RFUD", "USDRUBF-SPBFUT.MOEX", 81), ("ROPD", "SR280CA7-SPBOPT.MOEX", 3)],
+)
+def test_indicative_price_requires_visible_matching_fixing(
+    board: str,
+    identifier: str,
+    points: int,
+) -> None:
+    """
+    Convert synthetic point terms at the exact clearing instant.
+    """
+    received = 1_800_000_000_000_000_001
+    price = _history(board, received).observations()[-1].indicative_price_kopecks
+    terms = _variation_terms(identifier, received)
+    foreign = terms.replace('"RUB"', '"USD"')
+    day = "2026-12-29"
+    body = json.dumps(
+        {
+            "securities": {
+                "columns": ["tradedate", "tradetime", "secid", "rate", "clearing"],
+                "data": [
+                    [day, "14:00:00", "USD/RUB", 1.5, "tc"],
+                    [day, "19:00:00", "USD/RUB", 1.25, "mc"],
+                ],
+            },
+            "securities.cursor": {
+                "columns": ["INDEX", "TOTAL", "PAGESIZE"],
+                "data": [[0, 2, 100]],
+            },
+        },
+    ).encode()
+    earlier, fixing = MoexIndicativeRate.from_response(body, received + 1, "USD", day, day)
+    at = EFFECTIVE[1]
+    assert price(terms, at, received) == points * 1200
+    assert price(foreign, at, received + 1, fixing) == points * 1500
+
+    for book, clock, rate in [
+        (terms, received + 1, fixing),
+        (foreign, received, fixing),
+        (foreign, received + 1, earlier),
+        (foreign, received + 1, None),
+        (foreign.replace('"USD"', '"CNY"'), received + 1, fixing),
+    ]:
+        with pytest.raises(ValueError, match="fixing"):
+            price(book, at, clock, rate)

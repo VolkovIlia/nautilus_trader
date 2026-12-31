@@ -49,6 +49,7 @@ jiff = { workspace = true }
 log = { workspace = true }
 prost = "0.13.5"
 prost-types = "0.13.5"
+ruint = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }

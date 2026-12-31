@@ -5,11 +5,12 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     custom_data,
-    financial::{ExactMoney, PositionTreatment, TermsBook, variation_margin},
+    financial::{ExactMoney, PositionTreatment, QuoteConvention, TermsBook, variation_margin},
     identifiers::InstrumentId,
 };
 #[cfg(feature = "arrow")]
 use nautilus_serialization::arrow_custom_data;
+use ruint::aliases::U512;
 use rust_decimal::Decimal;
 
 use super::{
@@ -111,6 +112,44 @@ fn validate(
     Ok(())
 }
 
+// MOEX indicative variation margin algorithm, section 2(c), formula 2.
+// Decimal mantissas have at most 96 bits, scales at most 28. The first
+// numerator needs <= 303 bits, the second <= 400, including rounding.
+fn indicative_kopecks(
+    points: Decimal,
+    step: Decimal,
+    tick: Decimal,
+    rate: Decimal,
+) -> anyhow::Result<i128> {
+    fn nearest(n: U512, d: U512) -> U512 {
+        (n + d / U512::from(2_u8)) / d
+    }
+    let magnitude = |x: Decimal| U512::from(x.mantissa().unsigned_abs());
+    let scale = |x: Decimal| U512::from(10_u128.pow(x.scale()));
+    anyhow::ensure!(
+        step > Decimal::ZERO && tick > Decimal::ZERO && rate > Decimal::ZERO,
+        "invalid indicative price factors"
+    );
+    let unit = nearest(
+        magnitude(tick) * magnitude(rate) * scale(step) * U512::from(100_000_u32),
+        scale(tick) * scale(rate) * magnitude(step),
+    );
+    let cash = nearest(
+        magnitude(points) * unit,
+        scale(points) * U512::from(1_000_u16),
+    );
+
+    if points.is_sign_negative() && cash == U512::from(i128::MIN.unsigned_abs()) {
+        return Ok(i128::MIN);
+    }
+    let amount = i128::try_from(cash).map_err(|_| anyhow::anyhow!("indicative price overflow"))?;
+    Ok(if points.is_sign_negative() {
+        -amount
+    } else {
+        amount
+    })
+}
+
 macro_rules! daily_variation {
     ($row:ty, $suffix:literal, $treatment:ident) => {
         impl $row {
@@ -143,6 +182,55 @@ macro_rules! daily_variation {
                     &self.source_sha256,
                 )?;
                 self.settle_price.context("missing ISS settlement price")
+            }
+
+            /// Convert the published price of one contract to indicative RUB kopecks.
+            ///
+            /// Supply dated point terms in the original quotation currency and, for
+            /// foreign ticks, the precise Moscow fixing at the valuation instant.
+            /// This estimate does not establish a broker tick or post margin.
+            ///
+            /// # Errors
+            /// Returns an error if inputs are unavailable, inconsistent or overflow.
+            pub fn indicative_price_kopecks(
+                &self,
+                book: &TermsBook,
+                effective: UnixNanos,
+                as_of: UnixNanos,
+                fixing: Option<&MoexIndicativeRate>,
+            ) -> anyhow::Result<i128> {
+                let points = self.valuation_price(effective, as_of)?;
+                let terms = book.resolve(self.instrument_id, effective, as_of)?.money;
+                let QuoteConvention::Points { tick_value } = terms.quotation else {
+                    anyhow::bail!("expected derivative point terms");
+                };
+                let rate = match (terms.currency.code.as_str(), fixing) {
+                    ("RUB", None) => Decimal::ONE,
+                    ("RUB", Some(_)) | (_, None) => {
+                        anyhow::bail!("unexpected or missing currency fixing")
+                    }
+                    (base, Some(row)) => {
+                        let stamp = Timestamp::from_nanosecond(i128::from(effective.as_u64()))?
+                            .to_zoned(TimeZone::get("Europe/Moscow")?);
+                        anyhow::ensure!(
+                            row.base_currency == base
+                                && row.trade_date == self.trade_date
+                                && row.trade_time == stamp.time().to_string()
+                                && matches!(row.clearing.as_str(), "mc" | "tc")
+                                && row.ts_event == row.ts_init
+                                && row.ts_init <= as_of,
+                            "unavailable or mismatched indicative fixing"
+                        );
+                        validate(
+                            base,
+                            std::iter::once(stamp.date()),
+                            row.ts_init,
+                            &row.source_sha256,
+                        )?;
+                        row.rate
+                    }
+                };
+                indicative_kopecks(points, terms.price_increment, tick_value, rate)
             }
 
             /// Revalue a constant signed position between two published settlement prices.
@@ -293,6 +381,34 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("48895", "1", "0.001", "82.081", 401_330)]
+    #[case("48895", "1", "0.001", "83.0028", 405_829)]
+    #[case("-1", "2", "0.00999", "1", -1)]
+    #[case("1", "2", "0.0099899999999999999999999999", "1", 0)]
+    fn rounds_unit_before_indicative_price(
+        #[case] points: Decimal,
+        #[case] step: Decimal,
+        #[case] tick: Decimal,
+        #[case] rate: Decimal,
+        #[case] expected: i128,
+    ) {
+        assert_eq!(
+            indicative_kopecks(points, step, tick, rate).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn rejects_invalid_indicative_factors_and_overflow() {
+        let one = Decimal::ONE;
+        let zero = Decimal::ZERO;
+        assert!(indicative_kopecks(one, zero, one, one).is_err());
+        assert!(indicative_kopecks(one, one, -one, one).is_err());
+        assert!(indicative_kopecks(one, one, one, zero).is_err());
+        assert!(indicative_kopecks(Decimal::MAX, one, Decimal::MAX, one).is_err());
+    }
 
     #[rstest]
     fn settlement_schemas_keep_exact_amounts_and_nanosecond_clocks() {

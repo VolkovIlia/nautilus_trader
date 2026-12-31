@@ -3716,6 +3716,8 @@ impl Cache {
     /// so a midpoint of a float-convertible quote stays float-convertible.
     ///
     /// For `Index`, returns the most recently added index price update's value, or `None` if absent.
+    /// For a registered MOEX derivative, returns `None` if the latest observation
+    /// belongs to another issue or its event follows its receipt.
     #[pyo3(name = "price")]
     fn py_price(&self, instrument_id: InstrumentId, price_type: PriceType) -> Option<Price> {
         self.price(&instrument_id, price_type)

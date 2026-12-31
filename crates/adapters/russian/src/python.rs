@@ -1247,6 +1247,20 @@ macro_rules! daily_variation_methods {
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
         #[pymethods]
         impl $row {
+            /// Estimate one contract in RUB kopecks with an optional foreign tick fixing.
+            #[pyo3(name = "indicative_price_kopecks", signature = (terms_json, effective_ns, as_of_ns, fixing=None))]
+            fn py_indicative_price_kopecks(
+                &self,
+                terms_json: &str,
+                effective_ns: u64,
+                as_of_ns: u64,
+                fixing: Option<&MoexIndicativeRate>,
+            ) -> PyResult<i128> {
+                let book = TermsBook::new(parse_terms(terms_json)?).map_err(to_pyvalue_err)?;
+                self.indicative_price_kopecks(&book, effective_ns.into(), as_of_ns.into(), fixing)
+                    .map_err(to_pyvalue_err)
+            }
+
             /// Return the currency and exact settlement price variation in nanounits.
             fn variation_margin_nanos(
                 &self,

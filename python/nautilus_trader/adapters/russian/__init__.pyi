@@ -373,6 +373,13 @@ class MoexFuturesSettlement:
     def to_json(self) -> str: ...
     @classmethod
     def from_json(cls, data: typing.Any) -> typing.Any: ...
+    def indicative_price_kopecks(
+        self,
+        terms_json: str,
+        effective_ns: int,
+        as_of_ns: int,
+        fixing: MoexIndicativeRate | None = None,
+    ) -> int: ...
     def variation_margin_nanos(
         self,
         previous: MoexFuturesSettlement,
@@ -606,6 +613,13 @@ class MoexOptionSettlement:
     def to_json(self) -> str: ...
     @classmethod
     def from_json(cls, data: typing.Any) -> typing.Any: ...
+    def indicative_price_kopecks(
+        self,
+        terms_json: str,
+        effective_ns: int,
+        as_of_ns: int,
+        fixing: MoexIndicativeRate | None = None,
+    ) -> int: ...
     def variation_margin_nanos(
         self,
         previous: MoexOptionSettlement,
