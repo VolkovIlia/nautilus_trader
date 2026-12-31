@@ -2978,6 +2978,19 @@ The simulated venue checks both instruments again on arrival. A local
 release from before a halt cannot enter a reopened session, even with
 a fresh quote at the destination.
 
+For cached SPBFUT and SPBOPT contracts, activation is inclusive and
+expiration is exclusive. A local trigger requires an observation from
+within both lifetimes. The emulator checks both contracts at release,
+including when it uses a cached price. An expired source cannot release
+a held order. The order remains available for cancellation.
+
+Risk and execution check contract lifetimes at decision time and again
+when processing the command. An emulated order uses its release time
+for this check. The simulated exchange checks the source again after
+latency. This guard covers submissions and amendments, including batches,
+and leaves cancellations available. It uses the registered contract
+lifetime and does not infer a session cutoff from a delivery date.
+
 When a sandbox matching engine starts after the feed, it restores the
 cached trading phase, pending status gap, order type permissions and
 MOEX grid boundary before accepting orders. Untimed last-price checkpoints

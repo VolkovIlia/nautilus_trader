@@ -44,20 +44,13 @@ impl ContractWindow {
     ///
     /// Returns an error if the lifetime is invalid.
     pub fn from_instrument(instrument: &InstrumentAny) -> anyhow::Result<Option<Self>> {
-        let id = instrument.id();
-
-        if id.venue.as_str() != "MOEX" {
+        let Some(lifetime) = instrument.moex_derivative_lifetime() else {
             return Ok(None);
-        }
-        let (start, end, option) = match instrument {
-            InstrumentAny::FuturesContract(f) if id.symbol.as_str().ends_with("-SPBFUT") => {
-                (f.activation_ns, f.expiration_ns, false)
-            }
-            InstrumentAny::OptionContract(o) if id.symbol.as_str().ends_with("-SPBOPT") => {
-                (o.activation_ns, o.expiration_ns, true)
-            }
-            _ => return Ok(None),
         };
+        let id = instrument.id();
+        let start = lifetime.start;
+        let end = lifetime.end;
+        let option = matches!(instrument, InstrumentAny::OptionContract(_));
         anyhow::ensure!(start < end, "Invalid contract lifetime for {id}");
         Ok(Some(Self { start, end, option }))
     }

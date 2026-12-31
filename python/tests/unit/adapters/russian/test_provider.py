@@ -85,6 +85,7 @@ from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountState
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import AggressorSide
+from nautilus_trader.model import AssetClass
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Bond
@@ -146,6 +147,7 @@ from nautilus_trader.model import RecordFlag
 from nautilus_trader.model import StopLimitOrder
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import StrikeRange
+from nautilus_trader.model import Symbol
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
@@ -20341,3 +20343,109 @@ def test_cash_equity_shutdown_before_opening_depth(
                 node.run()
     finally:
         node.dispose()
+
+
+@pytest.mark.parametrize(
+    ("expiration", "status"),
+    [(2000, OrderStatus.EMULATED), (3000, OrderStatus.REJECTED), (3001, OrderStatus.FILLED)],
+)
+def test_native_moex_expiry_of_trigger_contract(expiration: int, status: OrderStatus) -> None:
+    """
+    Check the source at release and again after simulated execution latency.
+    """
+    equity = _cash_equity("share")
+
+    source = FuturesContract(
+        InstrumentId.from_str("SiM8-SPBFUT.MOEX"),
+        Symbol("SiM8"),
+        AssetClass.FX,
+        "USD/RUB",
+        1000,
+        expiration,
+        Currency.from_str("RUB"),
+        0,
+        Price.from_str("1"),
+        Quantity.from_int(1),
+        Quantity.from_int(1),
+        1000,
+        1000,
+    )
+
+    releases = []
+
+    class Reader(Strategy):
+        def on_start(self):
+            self.subscribe_quotes(source.id)
+            self.clock.set_time_alert_ns("entry", 2000)
+
+        def on_time_event(self, _event):
+            self.submit_order(
+                self.order_factory.stop_market(
+                    equity.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10),
+                    trigger_price=Price.from_str("100"),
+                    trigger_instrument_id=source.id,
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                ),
+            )
+
+        def on_order_released(self, event: OrderReleased):
+            releases.append(event.ts_event)
+
+    config = BacktestEngineConfig(
+        bypass_logging=True,
+        run_analysis=False,
+        settle_on_command_arrival=True,
+    )
+
+    engine = BacktestEngine(config)
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("5000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            latency_model=StaticLatencyModel(insert_latency_nanos=1000),
+        )
+        engine.add_instrument(equity)
+        engine.add_instrument(source)
+        engine.add_strategy(Reader(StrategyConfig()))
+        size = Quantity.from_int(100)
+        engine.add_data(
+            [
+                QuoteTick(
+                    equity.id,
+                    Price.from_str("99.90"),
+                    Price.from_str("100.00"),
+                    size,
+                    size,
+                    t,
+                    t,
+                )
+                for t in (1000, 2500)
+            ],
+        )
+        engine.add_data(
+            [
+                QuoteTick(
+                    source.id,
+                    Price.from_str("99"),
+                    Price.from_str("100"),
+                    size,
+                    size,
+                    1500,
+                    1500,
+                ),
+            ],
+        )
+        engine.run(end=3000)
+        (order,) = engine.cache.orders()
+        assert order.status == status
+        assert releases == ([] if expiration == 2000 else [2000])
+        assert engine.portfolio.is_completely_net_flat() == (status != OrderStatus.FILLED)
+    finally:
+        engine.dispose()

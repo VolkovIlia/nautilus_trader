@@ -732,8 +732,12 @@ impl RiskEngine {
             return;
         }
 
-        let unavailable =
-            ExecutionEngine::unavailable_trading_status(&self.cache.borrow(), &command);
+        let unavailable = ExecutionEngine::unavailable_trading_status_at(
+            &self.cache.borrow(),
+            &command,
+            Some(self.clock.borrow().timestamp_ns()),
+        );
+
         if let Some(id) = unavailable {
             self.deny_command(command, &format!("Trading status unavailable for {id}"));
             return;

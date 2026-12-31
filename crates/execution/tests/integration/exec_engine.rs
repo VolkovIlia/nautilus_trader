@@ -30662,3 +30662,86 @@ fn nack_order_fill_void(fill: &OrderFilled, voided_qty: Quantity) -> OrderFillVo
         .liquidity_side(fill.liquidity_side)
         .build()
 }
+
+#[rstest]
+#[case::early(9, 10, false)]
+#[case::future_decision(17, 16, false)]
+#[case::activation(10, 10, true)]
+#[case::active(10, 19, true)]
+#[case::queued_at_expiry(19, 20, false)]
+fn test_moex_contract_lifetime_before_dispatch(
+    #[case] decision: u64,
+    #[case] arrival: u64,
+    #[case] allowed: bool,
+) {
+    let clock = VirtualClock::new();
+    clock.set_time(UnixNanos::from(arrival));
+    let mut engine = ExecutionEngine::new(Rc::new(RefCell::new(clock)), test_cache(), None);
+    let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+    option.id = InstrumentId::from("SR280CA7-SPBOPT.MOEX");
+    option.activation_ns = 10.into();
+    option.expiration_ns = 20.into();
+    let id = option.id;
+    let client = StubExecutionClient::new(
+        ClientId::from("TBANK"),
+        AccountId::from("TBANK-001"),
+        id.venue,
+        OmsType::Netting,
+        None,
+    );
+    let submitted = client.submitted_order_ids();
+    engine.register_default_client(Box::new(client));
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(10))
+        .build();
+    let command = TradingCommand::SubmitOrder(SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        None,
+        None,
+        UUID4::new(),
+        decision.into(),
+    ));
+    {
+        let mut cache = engine.cache().borrow_mut();
+        cache.add_instrument(option.into()).unwrap();
+        cache.add_order(order.clone(), None, None, true).unwrap();
+    }
+    let cancel = TradingCommand::CancelOrder(CancelOrder::new(
+        order.trader_id(),
+        None,
+        order.strategy_id(),
+        id,
+        order.client_order_id(),
+        None,
+        UUID4::new(),
+        decision.into(),
+        None,
+        None,
+        None,
+    ));
+    assert_eq!(
+        ExecutionEngine::unavailable_trading_status_at(
+            &engine.cache().borrow(),
+            &cancel,
+            Some(arrival.into())
+        ),
+        None
+    );
+    engine.execute(command);
+    assert_eq!(submitted.borrow().len(), usize::from(allowed));
+
+    if !allowed {
+        assert!(matches!(
+            engine
+                .cache()
+                .borrow()
+                .order(&order.client_order_id())
+                .unwrap()
+                .last_event(),
+            OrderEventAny::Denied(_)
+        ));
+    }
+}

@@ -19926,3 +19926,50 @@ fn test_dated_checkpoint_keeps_stricter_trading_state_without_republishing(
     assert_eq!(engine.trading_state(), expected);
     assert!(msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler).is_empty());
 }
+
+#[rstest]
+fn test_moex_contract_lifetime_before_risk_bypass(
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let mut contract = futures_contract_es(Some(0.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let (registered, orders, list) =
+        submit_order_list_for_accounts(&InstrumentAny::FuturesContract(contract), None, None);
+    let clock = VirtualClock::new();
+    clock.set_time(UnixNanos::from(20));
+    let mut risk = get_risk_engine(
+        Some(Rc::clone(registered.cache())),
+        None,
+        Some(Rc::new(RefCell::new(clock))),
+        true,
+    );
+    let changes: Vec<_> = orders
+        .iter()
+        .map(|order| modify_command(order, Some(Quantity::from(200)), None, None))
+        .collect();
+    risk.execute(TradingCommand::ModifyOrder(changes[0].clone()));
+    risk.execute(TradingCommand::ModifyOrders(BatchModifyOrders::new(
+        orders[0].trader_id(),
+        None,
+        orders[0].strategy_id(),
+        id,
+        changes,
+        UUID4::new(),
+        19.into(),
+        None,
+        None,
+        None,
+    )));
+    risk.execute(TradingCommand::SubmitOrderList(list));
+    assert!(get_execute_order_event_handler_messages(&execute_order_event_handler).is_empty());
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    assert_eq!(events.len(), 5);
+    assert!(
+        events[..3]
+            .iter()
+            .all(|e| matches!(e, OrderEventAny::ModifyDenied(_)))
+    );
+    assert_eq!(order_list_denials(&events[3..]).len(), 2);
+}

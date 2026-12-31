@@ -3062,6 +3062,7 @@ impl OrderMatchingEngine {
                     order.instrument_id(),
                     order.init_event().trigger_instrument_id,
                     at,
+                    Some(self.clock.borrow().timestamp_ns()),
                 )
             {
                 break 'validate Some(
@@ -3565,6 +3566,28 @@ impl OrderMatchingEngine {
                 command.instrument_id,
                 command.client_order_id,
                 Ustr::from(format!("Order {} not found", command.client_order_id).as_str()),
+                command.venue_order_id,
+                Some(account_id),
+                Some(command.command_id),
+            );
+            return;
+        }
+
+        // A delayed amendment may arrive before the first post-expiry
+        // market event, while the resting order is still in the core.
+        if let Some(lifetime) = self.instrument.moex_derivative_lifetime()
+            && !lifetime.contains(&self.clock.borrow().timestamp_ns())
+        {
+            self.generate_order_modify_rejected(
+                command.trader_id,
+                command.strategy_id,
+                command.instrument_id,
+                command.client_order_id,
+                format!(
+                    "Contract inactive at amendment arrival for {}",
+                    self.instrument.id()
+                )
+                .into(),
                 command.venue_order_id,
                 Some(account_id),
                 Some(command.command_id),

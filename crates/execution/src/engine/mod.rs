@@ -5017,7 +5017,12 @@ impl ExecutionEngine {
         }
 
         // Status may have changed while the command waited in a queue.
-        let unavailable = Self::unavailable_trading_status(&self.cache.borrow(), &command);
+        let unavailable = Self::unavailable_trading_status_at(
+            &self.cache.borrow(),
+            &command,
+            Some(self.clock.borrow().timestamp_ns()),
+        );
+
         if let Some(id) = unavailable {
             self.deny_routed_command(command, &format!("Trading status unavailable for {id}"));
             return;
@@ -5380,8 +5385,22 @@ impl ExecutionEngine {
         self.clients.get(&id)
     }
 
-    fn status_unavailable_at(cache: &Cache, id: &InstrumentId, at: UnixNanos) -> bool {
+    fn status_unavailable_at(
+        cache: &Cache,
+        id: &InstrumentId,
+        at: UnixNanos,
+        now: Option<UnixNanos>,
+    ) -> bool {
         cache.has_trading_status_gap(id)
+            || (id.venue.as_str() == "MOEX"
+                && cache
+                    .instrument(id)
+                    .and_then(InstrumentAny::moex_derivative_lifetime)
+                    .is_some_and(|lifetime| {
+                        !lifetime.contains(&at)
+                            || now
+                                .is_some_and(|arrival| !lifetime.contains(&arrival) || at > arrival)
+                    }))
             || cache
                 .trading_status_recovery(id)
                 .is_some_and(|(event, received)| at < event || at < received)
@@ -5393,9 +5412,10 @@ impl ExecutionEngine {
         instrument_id: InstrumentId,
         trigger: Option<InstrumentId>,
         at: UnixNanos,
+        now: Option<UnixNanos>,
     ) -> Option<InstrumentId> {
         trigger.into_iter().chain([instrument_id]).find(|id| {
-            Self::status_unavailable_at(cache, id, at)
+            Self::status_unavailable_at(cache, id, at, now)
                 || cache.continuous_trading_session(id).is_some_and(|session| {
                     !session.is_open || at < session.ts_event || at < session.ts_init
                 })
@@ -5406,14 +5426,25 @@ impl ExecutionEngine {
     }
 
     /// Returns the first instrument whose status was lost or recovered after the decision,
-    /// or whose order grid changed after a local release.
+    /// whose contract was inactive at the decision, or whose order grid changed after a local release.
     #[must_use]
     pub fn unavailable_trading_status(
         cache: &Cache,
         command: &TradingCommand,
     ) -> Option<InstrumentId> {
+        Self::unavailable_trading_status_at(cache, command, None)
+    }
+
+    /// Checks the decision time and, when provided, the arrival time after a queue.
+    /// Both the trigger and destination must still be active for a local release.
+    #[must_use]
+    pub fn unavailable_trading_status_at(
+        cache: &Cache,
+        command: &TradingCommand,
+        now: Option<UnixNanos>,
+    ) -> Option<InstrumentId> {
         let unavailable =
-            |id: &InstrumentId, at: UnixNanos| Self::status_unavailable_at(cache, id, at);
+            |id: &InstrumentId, at: UnixNanos| Self::status_unavailable_at(cache, id, at, now);
 
         match command {
             TradingCommand::SubmitOrder(cmd) => {
@@ -5431,6 +5462,7 @@ impl ExecutionEngine {
                         cmd.instrument_id,
                         order.init_event().trigger_instrument_id,
                         release.ts_init,
+                        now,
                     );
                 }
                 unavailable(&cmd.instrument_id, cmd.ts_init).then_some(cmd.instrument_id)
@@ -5446,8 +5478,9 @@ impl ExecutionEngine {
                     return Some(cmd.instrument_id);
                 }
                 cmd.modifies.iter().find_map(|child| {
-                    unavailable(&child.instrument_id, child.ts_init.min(cmd.ts_init))
-                        .then_some(child.instrument_id)
+                    (unavailable(&child.instrument_id, child.ts_init)
+                        || unavailable(&child.instrument_id, cmd.ts_init))
+                    .then_some(child.instrument_id)
                 })
             }
             _ => None,

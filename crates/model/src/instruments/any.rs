@@ -13,8 +13,10 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::ops::Range;
+
 use enum_dispatch::enum_dispatch;
-use nautilus_core::correctness::CorrectnessResult;
+use nautilus_core::{UnixNanos, correctness::CorrectnessResult};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -60,6 +62,26 @@ pub enum InstrumentAny {
 }
 
 impl InstrumentAny {
+    /// Returns the half-open lifetime of a MOEX derivative with a reusable symbol.
+    #[must_use]
+    pub fn moex_derivative_lifetime(&self) -> Option<Range<UnixNanos>> {
+        let id = self.id();
+
+        if id.venue.as_str() != "MOEX" {
+            return None;
+        }
+
+        match self {
+            Self::FuturesContract(f) if id.symbol.as_str().ends_with("-SPBFUT") => {
+                Some(f.activation_ns..f.expiration_ns)
+            }
+            Self::OptionContract(o) if id.symbol.as_str().ends_with("-SPBOPT") => {
+                Some(o.activation_ns..o.expiration_ns)
+            }
+            _ => None,
+        }
+    }
+
     /// Checks the venue's mandatory price increment without rounding the observation.
     /// Venues with other tick rules retain their own validation.
     #[must_use]

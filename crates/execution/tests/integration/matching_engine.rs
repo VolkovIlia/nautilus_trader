@@ -31951,3 +31951,80 @@ fn test_ouo_resize_preserves_same_price_fill_priority(
     assert_eq!(sibling.filled_qty(), Quantity::from("0.400"));
     assert_eq!(sibling.leaves_qty(), Quantity::from("0.400"));
 }
+
+#[rstest]
+#[case::active(19, true)]
+#[case::expiration(20, false)]
+#[case::delayed(21, false)]
+fn test_modify_moex_contract_lifetime_on_arrival(
+    #[case] arrival: u64,
+    #[case] allowed: bool,
+    account_id: AccountId,
+    test_clock: Rc<RefCell<VirtualClock>>,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let handler = order_event_handler_with_cache(cache.clone());
+    let mut engine = get_order_matching_engine(
+        InstrumentAny::FuturesContract(contract),
+        Some(Rc::clone(&test_clock)),
+        Some(Rc::clone(&cache)),
+        Some(AccountType::Margin),
+        None,
+    );
+    test_clock.borrow().set_time(10.into());
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from(1))
+        .submit(true)
+        .build();
+    let client_order_id = order.client_order_id();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    engine.process_order(&mut order, account_id);
+    assert!(engine.order_exists(client_order_id));
+    clear_order_event_handler_messages(&handler);
+    let command = ModifyOrder::new(
+        order.trader_id(),
+        None,
+        order.strategy_id(),
+        id,
+        client_order_id,
+        None,
+        None,
+        Some(Price::from("99.00")),
+        None,
+        UUID4::new(),
+        19.into(),
+        None,
+        None,
+        None,
+    );
+    test_clock.borrow().set_time(arrival.into());
+    engine.process_modify(&command, account_id);
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(events.len(), 1);
+
+    if allowed {
+        assert!(matches!(events[0], OrderEventAny::Updated(_)));
+    } else {
+        let OrderEventAny::ModifyRejected(rejected) = &events[0] else {
+            panic!("Expected modify rejection, received {events:?}");
+        };
+        assert_eq!(rejected.causation_id, Some(command.command_id));
+        assert_eq!(
+            rejected.reason.as_str(),
+            format!("Contract inactive at amendment arrival for {id}")
+        );
+        assert_eq!(
+            cache.borrow().order(&client_order_id).unwrap().price(),
+            Some(Price::from("100.00"))
+        );
+    }
+}

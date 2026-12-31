@@ -910,6 +910,21 @@ impl OrderEmulator {
         if cache.has_trading_status_gap(&id) {
             return TriggerSession::Closed;
         }
+        let lifetime = cache
+            .instrument(&id)
+            .and_then(InstrumentAny::moex_derivative_lifetime);
+        let contract = if let Some(lifetime) = lifetime {
+            if !lifetime.contains(&self.clock.borrow().timestamp_ns()) {
+                return TriggerSession::Closed;
+            }
+            TriggerSession::Open(TriggerTime {
+                event: lifetime.start,
+                received: lifetime.start,
+            })
+        } else {
+            TriggerSession::Unrestricted
+        };
+
         // A later action-only observation cannot make pre-recovery prices fresh.
         let recovery = cache
             .trading_status_recovery(&id)
@@ -917,6 +932,7 @@ impl OrderEmulator {
                 TriggerSession::Open(TriggerTime { event, received })
             });
 
+        let recovery = contract.intersect(recovery);
         let recovery = match cache.order_grid_change(&id) {
             Some((event, received)) => {
                 recovery.intersect(TriggerSession::Open(TriggerTime { event, received }))
@@ -4529,6 +4545,94 @@ mod tests {
         let released = cache.order(&id).unwrap();
         assert_eq!(released.order_type(), OrderType::Limit);
         assert_eq!(released.price(), Some(Price::from("100.50")));
+    }
+
+    #[rstest]
+    #[case::before_activation(89, 100, false)]
+    #[case::at_activation(90, 100, true)]
+    #[case::at_expiration(109, 110, false)]
+    #[case::late_delivery(109, 111, false)]
+    fn moex_contract_lifetime_fences_cross_trigger(
+        mut instrument: CryptoPerpetual,
+        #[values(true, false)] source_expires: bool,
+        #[values(TriggerType::BidAsk, TriggerType::LastPrice)] trigger: TriggerType,
+        #[case] event: u64,
+        #[case] now: u64,
+        #[case] allowed: bool,
+    ) {
+        use crate::engine::ExecutionEngine;
+
+        let (clock, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.contract_cross");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.contract_cross");
+        instrument.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        instrument.lot_size = Quantity::from(1);
+        let mut source = instrument.clone();
+        source.id = InstrumentId::from("SiH8-SPBFUT.MOEX");
+        let mut contract = nautilus_model::instruments::stubs::futures_contract_es(
+            Some(90.into()),
+            Some(110.into()),
+        );
+        contract.id = if source_expires {
+            source.id
+        } else {
+            instrument.id
+        };
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::FuturesContract(contract))
+            .unwrap();
+        add_instrument_to_cache(&cache, if source_expires { &instrument } else { &source });
+        set_trigger_time(&clock, 100);
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .trader_id("TRADER-001".into())
+            .strategy_id(StrategyId::from("STRATEGY-001"))
+            .instrument_id(instrument.id)
+            .trigger_instrument_id(source.id)
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("100.00"))
+            .quantity(Quantity::from(2))
+            .emulation_trigger(trigger)
+            .build();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        set_trigger_time(&clock, now);
+        let mut tick = create_quote_tick(&source, "100.00", "101.00");
+        tick.ts_event = event.into();
+        tick.ts_init = now.into();
+
+        if trigger == TriggerType::LastPrice {
+            let mut trade = create_trade_tick(&source, "101.00");
+            trade.ts_event = tick.ts_event;
+            trade.ts_init = tick.ts_init;
+            emulator.borrow_mut().on_trade_tick(trade);
+        } else {
+            emulator.borrow_mut().on_quote_tick(tick);
+        }
+        let commands = risk.get_messages();
+        assert_eq!(commands.len(), usize::from(allowed));
+
+        if allowed {
+            assert_eq!(
+                ExecutionEngine::unavailable_trading_status(&cache.borrow(), &commands[0]),
+                None
+            );
+            let queued = |arrival: u64| {
+                ExecutionEngine::unavailable_trading_status_at(
+                    &cache.borrow(),
+                    &commands[0],
+                    Some(arrival.into()),
+                )
+            };
+            assert_eq!(queued(109), None);
+            assert_eq!(
+                queued(110),
+                Some(if source_expires {
+                    source.id
+                } else {
+                    instrument.id
+                })
+            );
+        }
     }
 
     #[rstest]
