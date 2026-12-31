@@ -467,6 +467,30 @@ def test_cache_position_snapshots_round_trip() -> None:
     assert len({str(s.id) for s in snapshots}) == 3
 
 
+def test_cache_encoded_position_snapshot_restores_in_order() -> None:
+    """
+    Preserve the reference and exact bytes when a trusted snapshot is replayed.
+    """
+    source = Cache()
+    position = _make_position()
+    first, second = (source.snapshot_position_encoded(position) for _ in range(2))
+    assert isinstance(first[1], bytes)
+    assert source.position_snapshot_bytes(position.id) == [first[1], second[1]]
+    assert source.position_snapshot_location(second[0]) == (position.id, 1)
+    target = Cache()
+    with pytest.raises(ValueError, match="skips missing frame"):
+        target.restore_snapshot_blob(*second)
+    assert target.position_snapshot_location(second[0]) is None
+    target.restore_snapshot_blob(*first)
+    target.restore_snapshot_blob(*second)
+    target.restore_snapshot_blob(*first)
+    assert target.position_snapshot_location(first[0]) == (position.id, 0)
+    assert target.position_snapshot_bytes(position.id) == [first[1], second[1]]
+    with pytest.raises(ValueError, match="different bytes"):
+        target.restore_snapshot_blob(first[0], second[1])
+    assert target.position_snapshot_bytes(position.id) == [first[1], second[1]]
+
+
 def test_cache_position_snapshots_account_filter() -> None:
     """
     Test cache position snapshots account filter.

@@ -511,8 +511,27 @@ The cache binds archived MOEX derivative cycles to their account and
 instrument before appending or restoring a frame. Full reload, cache load
 and position-only recovery reject unreadable frames, noncanonical frame
 indices and gaps in a retained archive before replacing the live maps.
-An archive without a separate count cannot reveal a missing suffix or a
-completely absent history. Reconcile those against independent evidence.
+Each encoded MOEX derivative snapshot records its index and unique snapshot
+ID under a separate per-position key in the cache backing. With this
+checkpoint, a missing or substituted last frame stops recovery even when
+the surviving archive has no gaps. This also covers a missing archive
+when the position and checkpoint remain. Looking up an EventStore anchor
+does not replace general cache entries before verification.
+
+These writes use the cache's existing best-effort persistence. The checkpoint
+is not a durability guarantee or a content hash. Legacy archives without
+a checkpoint remain readable. Loss of both a checkpoint and the final
+frames requires independent evidence, such as a retained EventStore
+anchor or reconciled broker history.
+
+Rust `Cache::snapshot_position_encoded` returns a `CacheSnapshotRef`.
+Python `cache.snapshot_position_encoded(position)` returns the corresponding
+`(blob_ref, blob)` pair. Keep the opaque reference and original bytes together.
+Only pass trusted, independently verified frames to
+`cache.restore_snapshot_blob(blob_ref, blob)` in archive order. They can
+carry trading permissions and session state. The cache checks identity and
+ordering. `cache.position_snapshot_location(blob_ref)` resolves the current
+parent and offset. Replaying a retained frame does not append another copy.
 
 For reusable MOEX derivatives, risk and execution check the decision time
 against the contract lifetime. At dispatch and simulated venue admission,

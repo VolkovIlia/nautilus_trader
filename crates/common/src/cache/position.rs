@@ -42,6 +42,14 @@ use super::{
     index::PositionPnlBound,
 };
 
+pub(super) const MOEX_ARCHIVE_PREFIX: &str = "cache://moex-position-heads/v1/";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MoexArchiveHead {
+    index: usize,
+    snapshot_id: PositionId,
+}
+
 /// Cache-owned reference to a snapshot blob.
 ///
 /// The cache writes and later fetches the blob; external systems persist this opaque reference
@@ -332,6 +340,9 @@ impl Cache {
         if let Some(frame) = self.archived_position_cycle(position) {
             let blob_ref = position_snapshot_blob_ref(position.id, frame.index);
             let encoded = frame.encoded()?;
+            let index = frame.index;
+            let snapshot_id = frame.position.id;
+            self.persist_archive_head(position, index, snapshot_id)?;
             self.add(&blob_ref, encoded.clone())?;
             return Ok(CacheSnapshotRef::new(blob_ref, encoded));
         }
@@ -342,7 +353,7 @@ impl Cache {
             && self.order_entry_permissions.is_empty()
             && self.continuous_sessions.is_empty()
         {
-            self.persist_position_snapshot(&blob_ref, &snapshot)?
+            Bytes::from(serde_json::to_vec(&snapshot)?)
         } else {
             let mut trading_status_gaps = Vec::with_capacity(self.trading_status_gaps.len());
 
@@ -373,11 +384,11 @@ impl Cache {
                 order_entry_permissions,
                 continuous_sessions,
             };
-            let encoded = Bytes::from(serde_json::to_vec(&frame)?);
-            self.add(&blob_ref, encoded.clone())?;
-            encoded
+            Bytes::from(serde_json::to_vec(&frame)?)
         };
 
+        self.persist_archive_head(position, index, snapshot.id)?;
+        self.add(&blob_ref, encoded.clone())?;
         self.store_position_snapshot(position.id, index, snapshot, Some(encoded.clone()));
 
         Ok(CacheSnapshotRef::new(blob_ref, encoded))
@@ -563,15 +574,48 @@ impl Cache {
         (index, copy_position_for_snapshot(position))
     }
 
-    fn persist_position_snapshot(
+    // Write the expected tail before the frame. A torn pair must fail recovery
+    // even if the remaining frames form a contiguous prefix.
+    fn persist_archive_head(
         &mut self,
-        blob_ref: &str,
-        snapshot: &Position,
-    ) -> anyhow::Result<Bytes> {
-        let encoded = Bytes::from(serde_json::to_vec(snapshot)?);
-        self.add(blob_ref, encoded.clone())?;
+        position: &Position,
+        index: usize,
+        snapshot_id: PositionId,
+    ) -> anyhow::Result<()> {
+        if !moex_derivative(position) {
+            return Ok(());
+        }
+        let Some((key, value)) = self.archive_head_entry(position.id, index, snapshot_id)? else {
+            anyhow::bail!("cannot rewind MOEX archive tail for {}", position.id);
+        };
+        self.add_general(&key, value)
+    }
 
-        Ok(encoded)
+    // Replaying older verified frames is allowed, but must never lower the
+    // checkpoint. A different identity at the same index is a conflict.
+    fn archive_head_entry(
+        &self,
+        parent: PositionId,
+        index: usize,
+        snapshot_id: PositionId,
+    ) -> anyhow::Result<Option<(String, Bytes)>> {
+        let key = format!("{MOEX_ARCHIVE_PREFIX}{parent}");
+
+        if let Some(value) = self.general.get(&key) {
+            let previous: MoexArchiveHead = serde_json::from_slice(value).map_err(|e| {
+                anyhow::anyhow!("invalid MOEX archive checkpoint for {parent}: {e}")
+            })?;
+
+            if index < previous.index {
+                return Ok(None);
+            }
+            anyhow::ensure!(
+                index != previous.index || snapshot_id == previous.snapshot_id,
+                "cannot replace MOEX archive tail for {parent}"
+            );
+        }
+        let head = MoexArchiveHead { index, snapshot_id };
+        Ok(Some((key, Bytes::from(serde_json::to_vec(&head)?))))
     }
 
     // Stores the frame after encoding and any best-effort backing write
@@ -657,6 +701,32 @@ impl Cache {
 
             prepared.insert(position_id, frames);
         }
+
+        // A position with a checkpoint and no remaining frames is absent from
+        // the grouping above. Legacy archives have no independent tail record.
+        for (key, value) in general {
+            let Some(parent) = key.strip_prefix(MOEX_ARCHIVE_PREFIX) else {
+                continue;
+            };
+            let id = PositionId::new_checked(parent)
+                .map_err(|e| anyhow::anyhow!("invalid MOEX archive key: {e}"))?;
+            let Some(position) = positions.get(&id) else {
+                continue;
+            };
+            let head: MoexArchiveHead = serde_json::from_slice(value)
+                .map_err(|e| anyhow::anyhow!("invalid MOEX archive checkpoint for {id}: {e}"))?;
+            anyhow::ensure!(
+                moex_derivative(position)
+                    && prepared
+                        .get(&id)
+                        .and_then(|frames| frames.last())
+                        .is_some_and(
+                            |last| last.index == head.index && last.position.id == head.snapshot_id
+                        ),
+                "MOEX archive tail mismatch for {id}"
+            );
+        }
+
         Ok(prepared)
     }
 
@@ -747,11 +817,12 @@ impl Cache {
             return Ok(Some(blob));
         }
 
-        if self.database.is_some() {
-            self.cache_general()?;
-        }
-
-        Ok(self.snapshot_blob(blob_ref))
+        // The caller has not verified the anchor yet. A lookup must not
+        // replace live checkpoints or publish unrelated database entries.
+        let Some(database) = &self.database else {
+            return Ok(None);
+        };
+        Ok(database.load()?.remove(blob_ref))
     }
 
     /// Restores the cache-owned snapshot blob stored under `blob_ref`.
@@ -767,6 +838,11 @@ impl Cache {
         let (position_id, snapshot_index) = parse_position_snapshot_blob_ref(blob_ref)?;
         let restored = decode_position_snapshot_blob(&position_id, blob.as_ref())?;
         self.validate_snapshot_owner(position_id, &restored)?;
+        let head = if moex_derivative(&restored) {
+            self.archive_head_entry(position_id, snapshot_index, restored.id)?
+        } else {
+            None
+        };
         let frames = self
             .position_snapshots
             .get_mut(&position_id)
@@ -818,6 +894,9 @@ impl Cache {
             }
         }
 
+        if let Some((key, value)) = head {
+            self.general.insert(key, value);
+        }
         self.general.insert(blob_ref.to_string(), blob);
         Ok(())
     }

@@ -18658,6 +18658,40 @@ fn test_snapshot_position_failed_persist_keeps_frame_in_memory() {
 }
 
 #[rstest]
+fn test_snapshot_lookup_preserves_live_checkpoints(#[values(true, false)] present: bool) {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let requested = position_snapshot_blob_ref(&position.id, 1);
+    let mut database = SnapshotBlobTestDatabase::default();
+    let candidate = present.then(|| Bytes::from_static(b"unverified"));
+
+    if let Some(value) = &candidate {
+        database.general.insert(requested.clone(), value.clone());
+    }
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    cache.snapshot_position_encoded(&position).unwrap();
+    let before = cache.general.clone();
+    assert_eq!(cache.load_snapshot_blob(&requested).unwrap(), candidate);
+    assert_eq!(cache.general, before);
+}
+
+#[rstest]
+fn test_moex_snapshot_cannot_overwrite_a_missing_tail() {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let mut cache = Cache::default();
+    let first = cache.snapshot_position_encoded(&position).unwrap();
+    let last = cache.snapshot_position_encoded(&position).unwrap();
+    cache.general.remove(&last.blob_ref);
+    cache.position_snapshots.remove(&position.id);
+    let before = cache.general.clone();
+    assert!(cache.snapshot_position_encoded(&position).is_err());
+    assert_eq!(cache.general, before);
+    assert_eq!(cache.get(&first.blob_ref).unwrap(), Some(&first.blob));
+    assert_eq!(cache.position_snapshot_count(&position.id), 0);
+}
+
+#[rstest]
 fn test_load_snapshot_blob_loads_from_database_when_not_in_memory() {
     let mut source_cache = Cache::default();
     let position = snapshot_test_position();
@@ -19320,6 +19354,101 @@ fn test_restore_snapshot_blob_after_settling_to_nothing_requires_the_first_frame
         cache.position_snapshot_bytes(&position_id).unwrap(),
         vec![first_ref.blob.to_vec()],
     );
+}
+
+#[rstest]
+#[case::complete("complete")]
+#[case::last_missing("last")]
+#[case::all_missing("all")]
+#[case::last_replaced("replace")]
+#[case::stale_checkpoint("stale")]
+#[case::unreadable_checkpoint("corrupt")]
+fn test_moex_snapshot_tail_recovery(
+    #[case] change: &str,
+    #[values(CacheLoad::Reload, CacheLoad::All, CacheLoad::Positions)] load: CacheLoad,
+) {
+    let mut position = snapshot_test_position();
+    position.instrument_id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let mut source = Cache::default();
+    let first = source.snapshot_position_encoded(&position).unwrap();
+    let old = source.general.clone();
+    let last = source.snapshot_position_encoded(&position).unwrap();
+    let mut database =
+        SnapshotBlobTestDatabase::with_position_oms(position.clone(), OmsType::Netting);
+    database.general.extend(source.general.clone());
+
+    match change {
+        "complete" => {}
+        "last" => {
+            database.general.remove(&last.blob_ref);
+        }
+        "all" => {
+            database.general.remove(&first.blob_ref);
+            database.general.remove(&last.blob_ref);
+        }
+        "replace" => {
+            database
+                .general
+                .insert(last.blob_ref.clone(), first.blob.clone());
+        }
+        "stale" => database.general.extend(old),
+        "corrupt" => {
+            for (key, value) in &mut database.general {
+                if source.general.contains_key(key)
+                    && !key.starts_with(CacheSnapshotRef::POSITION_PREFIX)
+                {
+                    *value = Bytes::from_static(b"bad checkpoint");
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    let prior = cache.snapshot_position_encoded(&position).unwrap();
+    let result = futures::executor::block_on(async {
+        match load {
+            CacheLoad::Reload => cache.reload().await,
+            CacheLoad::All => cache.cache_all().await,
+            CacheLoad::Positions => cache.cache_positions().await,
+        }
+    });
+
+    if change == "complete" {
+        result.unwrap();
+        assert_eq!(cache.position_snapshot_count(&position.id), 2);
+        for (key, value) in &source.general {
+            assert_eq!(cache.get(key).unwrap(), Some(value));
+        }
+    } else {
+        assert!(result.unwrap_err().to_string().contains("MOEX"));
+        assert!(cache.position(&position.id).is_none());
+        assert_eq!(cache.position_snapshot_count(&position.id), 1);
+        assert_eq!(cache.get(&prior.blob_ref).unwrap(), Some(&prior.blob));
+    }
+}
+
+#[rstest]
+fn test_moex_snapshot_checkpoint_is_reserved_and_position_local() {
+    let mut cache = Cache::default();
+    let mut position = snapshot_test_position();
+    cache.snapshot_position_encoded(&position).unwrap();
+    assert_eq!(cache.general.len(), 1);
+    position.instrument_id = InstrumentId::from("TEST-SPBOPT.MOEX");
+    position.id = PositionId::from("P-SPBOPT/1");
+    cache.snapshot_position_encoded(&position).unwrap();
+    let keys: Vec<_> = cache
+        .general_keys()
+        .filter(|key| !key.starts_with(CacheSnapshotRef::POSITION_PREFIX))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(keys.len(), 1);
+    let prior = cache.get(&keys[0]).unwrap().unwrap().clone();
+    assert!(cache.add(&keys[0], Bytes::from_static(b"bad")).is_err());
+    assert_eq!(cache.get(&keys[0]).unwrap(), Some(&prior));
+    position.id = PositionId::from("P-SPBOPT/2");
+    cache.snapshot_position_encoded(&position).unwrap();
+    assert_eq!(cache.general.len(), 5);
+    assert_eq!(cache.get(&keys[0]).unwrap(), Some(&prior));
 }
 
 #[rstest]

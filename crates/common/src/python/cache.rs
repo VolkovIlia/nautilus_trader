@@ -45,7 +45,7 @@ use nautilus_model::{
     reports::ExecutionFillFact,
     types::{Currency, Money, Price, Quantity},
 };
-use pyo3::prelude::*;
+use pyo3::{prelude::*, types::PyBytes};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use crate::{
@@ -1686,6 +1686,44 @@ impl PyCache {
             .map_err(to_pyvalue_err)
     }
 
+    /// Archive a position and return its opaque cache reference and exact bytes.
+    ///
+    /// An existing closed cycle reuses its original frame. This call does not
+    /// confirm a durable write to the cache backing.
+    #[pyo3(name = "snapshot_position_encoded")]
+    fn py_snapshot_position_encoded(
+        &self,
+        py: Python<'_>,
+        position: &Position,
+    ) -> PyResult<(String, Py<PyBytes>)> {
+        let frame = self
+            .0
+            .borrow_mut()
+            .snapshot_position_encoded(position)
+            .map_err(to_pyvalue_err)?;
+        Ok((frame.blob_ref, PyBytes::new(py, &frame.blob).unbind()))
+    }
+
+    /// Resolve a retained reference to the parent position ID and current frame offset.
+    #[pyo3(name = "position_snapshot_location")]
+    fn py_position_snapshot_location(&self, blob_ref: &str) -> Option<(PositionId, usize)> {
+        self.0.borrow().position_snapshot_location(blob_ref)
+    }
+
+    /// Restore a trusted position snapshot into memory in archive order.
+    ///
+    /// Verify the bytes against the original anchor before calling. A frame
+    /// can carry trading permissions and session state. Restoration validates
+    /// identity and ordering but cannot authenticate the source.
+    #[pyo3(name = "restore_snapshot_blob")]
+    fn py_restore_snapshot_blob(&self, blob_ref: &str, blob: &Bound<'_, PyBytes>) -> PyResult<()> {
+        self.0
+            .borrow_mut()
+            .restore_snapshot_blob(blob_ref, Bytes::copy_from_slice(blob.as_bytes()))
+            .map_err(to_pyvalue_err)
+    }
+
+    #[gen_stub(override_return_type(type_repr = "list[bytes] | None"))]
     #[pyo3(name = "position_snapshot_bytes")]
     fn py_position_snapshot_bytes(&self, position_id: PositionId) -> Option<Vec<Vec<u8>>> {
         self.0.borrow().position_snapshot_bytes(&position_id)

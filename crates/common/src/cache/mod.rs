@@ -1867,6 +1867,7 @@ impl Cache {
         let is_position_entry = |key: &str| {
             key.starts_with(POSITION_OMS_KEY_PREFIX)
                 || key.starts_with(CacheSnapshotRef::POSITION_PREFIX)
+                || key.starts_with(position::MOEX_ARCHIVE_PREFIX)
         };
 
         self.general.retain(|key, _| !is_position_entry(key));
@@ -2982,7 +2983,7 @@ impl Cache {
     /// Adds a raw bytes `value` to the cache under the `key`.
     ///
     /// The cache stores only raw bytes; interpretation is the caller's responsibility.
-    /// Position OMS metadata, execution observations and fee corrections use reserved keys.
+    /// Position OMS metadata, archive checkpoints, execution observations and fee corrections use reserved keys.
     ///
     /// Persistence failures are logged without failing the operation.
     ///
@@ -2991,6 +2992,10 @@ impl Cache {
     /// Returns an error if the key is invalid or reserved, the value is empty, or the backing
     /// reports a DeFi currency integrity conflict.
     pub fn add(&mut self, key: &str, value: Bytes) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !key.starts_with(position::MOEX_ARCHIVE_PREFIX),
+            "MOEX archive checkpoints require the position snapshot path"
+        );
         anyhow::ensure!(
             key != "execution.fact_index.v1" && !key.starts_with("execution.fact_index.v2:"),
             "execution observations require the dedicated cache path"

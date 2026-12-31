@@ -44,6 +44,7 @@ from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
+from nautilus_trader.common import Cache
 from nautilus_trader.common import DataResponse
 from nautilus_trader.common import Environment
 from nautilus_trader.common import GreeksCalculator
@@ -1643,10 +1644,18 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
             engine.cache.snapshot_position(closed)
             (snapshot,) = engine.cache.position_snapshots(closed.id)
             assert snapshot.has_snapshot_id_for(closed.id)
+            frame = engine.cache.snapshot_position_encoded(closed)
+            assert engine.cache.snapshot_position_encoded(closed) == frame
+            replay = Cache()
+            replay.restore_snapshot_blob(*frame)
+            assert replay.position_snapshot_location(frame[0]) == (closed.id, 0)
+            (recovered,) = replay.position_snapshots(closed.id)
+            assert recovered.id == snapshot.id
+            assert recovered.realized_pnl == pnl
             assert not closed.has_snapshot_id_for(closed.id)
             assert not snapshot.has_snapshot_id_for(snapshot.id)
             assert engine.portfolio.realized_pnl(contract.id) == pnl
-            for position in (closed, restored, snapshot):
+            for position in (closed, restored, snapshot, recovered):
                 assert not position.history_visible_at(contract, 509)
                 assert position.history_visible_at(contract, 510)
                 info = position.events()[-1].info
@@ -1669,6 +1678,10 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
             foreign["account_id"] = "MOEX-FOREIGN"
             other = Position(contract, OrderFilled.from_dict(foreign))
             assert other.id == original.id
+            foreign_frame = Cache().snapshot_position_encoded(other)
+            with pytest.raises(ValueError, match="changes instrument or account"):
+                replay.restore_snapshot_blob(*foreign_frame)
+            assert replay.position_snapshot_bytes(original.id) == [frame[1]]
             with pytest.raises(ValueError, match="changes instrument or account"):
                 engine.cache.snapshot_position(other)
             assert len(engine.cache.position_snapshots(original.id)) == 1

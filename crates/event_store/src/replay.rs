@@ -2830,7 +2830,10 @@ mod tests {
         },
         instruments::{
             CryptoOption, Instrument, InstrumentAny,
-            stubs::{audusd_sim, binary_option, btcusd_bybit, crypto_option_btc_deribit},
+            stubs::{
+                audusd_sim, binary_option, btcusd_bybit, crypto_option_btc_deribit,
+                futures_contract_es,
+            },
         },
         orders::{Order, OrderList},
         types::{Currency, Money, Price, Quantity},
@@ -7875,6 +7878,77 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].as_slice(), snapshot_ref.blob.as_ref());
         assert_eq!(account.events(), vec![replayed_state]);
+    }
+
+    #[rstest]
+    fn sealed_moex_anchor_requires_last_frame_before_replaying_tail(
+        #[values(true, false)] present: bool,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let run_id = "sealed-moex";
+        let mut future = futures_contract_es(None, None);
+        future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        let instrument = InstrumentAny::FuturesContract(future);
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(PositionId::from("P-MOEX"))
+            .build();
+        let position = Position::new(&instrument, fill);
+        let mut source = Cache::default();
+        let first = source.snapshot_position_encoded(&position).unwrap();
+        let last = source.snapshot_position_encoded(&position).unwrap();
+        let state = cash_account_state_million_usd("200 USD", "0 USD", "200 USD");
+
+        {
+            let mut backend = RedbBackend::new(tmp.path().to_path_buf());
+            backend.open_run(manifest(run_id)).unwrap();
+            backend
+                .record_snapshot_anchor(SnapshotAnchor::new(
+                    0,
+                    last.blob_ref.clone(),
+                    compute_snapshot_content_hash(&last.blob),
+                ))
+                .unwrap();
+            backend
+                .append_batch(&[append_account_state(1, &state)])
+                .unwrap();
+            backend.seal(RunStatus::Ended).unwrap();
+        }
+
+        let mut cache = Cache::default();
+        cache
+            .restore_snapshot_blob(&first.blob_ref, first.blob.clone())
+            .unwrap();
+
+        if present {
+            cache.add(&last.blob_ref, last.blob.clone()).unwrap();
+        }
+        let result = restore_cache_from_sealed_run(&mut cache, tmp.path(), "trader-001", run_id);
+
+        if present {
+            assert_eq!(result.unwrap().cache.applied_entries, 1);
+            assert_eq!(cache.position_snapshot_count(&position.id), 2);
+            assert_eq!(
+                cache.account_owned(&state.account_id).unwrap().events(),
+                vec![state]
+            );
+
+            // Replaying the earlier reference must not rewind the checkpoint.
+            cache
+                .restore_snapshot_blob(&first.blob_ref, first.blob)
+                .unwrap();
+            for key in source.general_keys() {
+                assert_eq!(cache.get(key).unwrap(), source.get(key).unwrap());
+            }
+        } else {
+            assert!(
+                matches!(result, Err(CacheReplayError::SnapshotRestore { blob_ref, message })
+                if blob_ref == last.blob_ref && message.contains("snapshot blob not found"))
+            );
+            assert!(cache.account_owned(&state.account_id).is_none());
+            assert_eq!(cache.position_snapshot_count(&position.id), 1);
+            assert_eq!(cache.get(&first.blob_ref).unwrap(), Some(&first.blob));
+        }
     }
 
     #[rstest]
