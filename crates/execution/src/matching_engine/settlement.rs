@@ -15,9 +15,10 @@
 
 use ahash::AHashMap;
 use nautilus_common::cache::netting_position_id;
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{UUID4, UnixNanos, serialization::Serializable};
 use nautilus_model::{
     accounts::{Account, AccountAny},
+    data::InstrumentClose,
     enums::{
         LiquiditySide, OmsType, OptionKind, OptionPremiumStyle, OrderSide, OrderType, PriceType,
         SettlementType, TimeInForce,
@@ -108,7 +109,7 @@ impl OrderMatchingEngine {
             )?);
             legs.push(leg);
         }
-        self.apply_settlement_plan(SettlementPlan { legs })?;
+        self.apply_moex_expiration(legs, close)?;
         Ok(true)
     }
 
@@ -165,7 +166,7 @@ impl OrderMatchingEngine {
                 .iter()
                 .map(|position| self.plan_close(position, price, now, tag))
                 .collect();
-            self.apply_settlement_plan(SettlementPlan { legs })?;
+            self.apply_moex_expiration(legs, close)?;
             return Ok(true);
         }
 
@@ -397,6 +398,24 @@ impl OrderMatchingEngine {
             .collect();
 
         Ok(SettlementPlan { legs })
+    }
+
+    // Retain the exchange time and receipt separately from the time the
+    // simulated fill was emitted. The close can arrive after the issue ends.
+    fn apply_moex_expiration(
+        &self,
+        mut legs: Vec<SettlementLeg>,
+        close: InstrumentClose,
+    ) -> anyhow::Result<()> {
+        let evidence = Ustr::from(std::str::from_utf8(&close.to_json_bytes()?)?);
+
+        for leg in &mut legs {
+            leg.fill
+                .info
+                .get_or_insert_default()
+                .insert(Ustr::from(OrderFilled::MOEX_EXPIRATION_CLOSE), evidence);
+        }
+        self.apply_settlement_plan(SettlementPlan { legs })
     }
 
     fn apply_settlement_plan(&self, plan: SettlementPlan) -> anyhow::Result<()> {

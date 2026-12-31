@@ -78,6 +78,7 @@ from nautilus_trader.model import OptionContract
 from nautilus_trader.model import OptionKind
 from nautilus_trader.model import OptionPremiumStyle
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Position
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
@@ -1635,6 +1636,17 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
         summary = engine.get_result().summary
         if settled:
             assert key not in summary
+            (closed,) = engine.cache.positions_closed(instrument_id=contract.id)
+            restored = Position.from_dict(closed.to_dict())
+            for position in (closed, restored):
+                assert not position.history_visible_at(contract, 509)
+                assert position.history_visible_at(contract, 510)
+                info = position.events()[-1].info
+                assert info is not None
+                close = InstrumentClose.from_dict(json.loads(info["moex_expiration_close"]))
+                assert close.ts_event == contract.expiration_ns
+                assert close.ts_init == 510
+                assert close.close_price == final_price
         else:
             assert summary[key] == "missing-future-close"
         assert account.balance_total() == balance
@@ -1935,6 +1947,16 @@ def test_moex_equity_option_cash_expiry(spot: str | None) -> None:
             assert len(fills) == 1
             assert engine.portfolio.net_position(contract.id) == 1
         else:
+            (closed,) = engine.cache.positions_closed(instrument_id=contract.id)
+            restored = Position.from_dict(closed.to_dict())
+            assert not restored.history_visible_at(contract, card.ts_init - 1)
+            assert restored.history_visible_at(contract, card.ts_init)
+            info = restored.events()[-1].info
+            assert info is not None
+            close = InstrumentClose.from_dict(json.loads(info["moex_expiration_close"]))
+            assert close.ts_event == expiry
+            assert close.ts_init == card.ts_init
+            assert close.close_price == fills[-1][1]
             assert key not in engine.get_result().summary
             assert fills[1:] == [
                 (card.ts_init, Price.from_str("0.705" if Decimal(spot) > Decimal("9.5") else "0")),

@@ -482,6 +482,14 @@ the latest fill was already visible. MOEX derivative greeks, option expiry
 and physical delivery into an existing MOEX futures position apply this
 check. Purged history cannot be reconstructed by this method.
 
+For a MOEX future or a premium equity option settled from a contract close,
+the final fill retains the original event in `info["moex_expiration_close"]`.
+In Python, read it with `InstrumentClose.from_dict(json.loads(value))`.
+Its exchange time and receipt can precede the simulated fill. The position
+history check requires a closed position, the matching terminal fill,
+the same issue and price, and visibility of both the close and the fill.
+A late ordinary fill or a legacy expiration ID alone is insufficient.
+
 For reusable MOEX derivatives, risk and execution check the decision time
 against the contract lifetime. At dispatch and simulated venue admission,
 the contract must remain active and its definition must already have arrived.

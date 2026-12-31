@@ -93,6 +93,9 @@ pub struct OrderFilled {
 }
 
 impl OrderFilled {
+    /// Metadata key for the JSON contract close used to settle a MOEX derivative.
+    pub const MOEX_EXPIRATION_CLOSE: &str = "moex_expiration_close";
+
     /// Creates a new [`OrderFilled`] instance.
     #[expect(clippy::too_many_arguments)]
     #[must_use]

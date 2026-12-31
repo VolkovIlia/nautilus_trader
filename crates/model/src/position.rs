@@ -3042,10 +3042,54 @@ impl Position {
         self.side == PositionSide::Short
     }
 
+    // Only the terminal fill can use a contract close instead of a trading
+    // timestamp. A late ordinary fill or a marker on an open position fails.
+    fn visible_expiry_fill(
+        &self,
+        instrument: &InstrumentAny,
+        fill: &OrderFilled,
+        cutoff: UnixNanos,
+    ) -> bool {
+        if !self.is_closed()
+            || self.closing_order_id != Some(fill.client_order_id)
+            || self.ts_closed != Some(fill.ts_event)
+            || self.events.last() != Some(fill)
+            || fill.instrument_id != self.instrument_id
+            || fill.position_id != Some(self.id)
+            || fill.account_id != self.account_id
+            || fill.trader_id != self.trader_id
+            || fill.strategy_id != self.strategy_id
+            || fill.ts_event != fill.ts_init
+            || fill.ts_init > cutoff
+            || fill.last_px.is_sentinel()
+            || instrument.moex_derivative_lifetime().is_none()
+            || instrument
+                .matching_expiration_ns()
+                .is_none_or(|end| fill.ts_event < end)
+        {
+            return false;
+        }
+        let Some(close) = fill
+            .info
+            .as_ref()
+            .and_then(|info| info.get(&ustr::Ustr::from(OrderFilled::MOEX_EXPIRATION_CLOSE)))
+            .and_then(|value| serde_json::from_str::<InstrumentClose>(value.as_str()).ok())
+        else {
+            return false;
+        };
+
+        close.close_type == InstrumentCloseType::ContractExpired
+            && close.ts_event >= self.ts_opened
+            && close.ts_init <= fill.ts_event
+            && close.close_price == fill.last_px
+            && instrument.accepts_instrument_close(&close)
+    }
+
     /// Checks the retained position history against an inclusive receipt cutoff.
     ///
     /// MOEX derivative events must also belong to the supplied issue. Settlement closes
-    /// may occur at expiration. This checks retained evidence only and cannot reconstruct
+    /// may arrive after expiration with the corresponding contract close in the final
+    /// fill. This checks retained evidence only and cannot reconstruct
     /// purged history or establish that a broker supplied every event.
     #[must_use]
     pub fn history_visible_at(&self, instrument: &InstrumentAny, cutoff: UnixNanos) -> bool {
@@ -3053,15 +3097,17 @@ impl Position {
             event <= receipt && receipt <= cutoff && instrument.accepts_price_time(event, receipt)
         };
 
+        let visible_fill = |fill: &OrderFilled| {
+            visible(fill.ts_event, fill.ts_init)
+                || self.visible_expiry_fill(instrument, fill, cutoff)
+        };
+
         self.instrument_id == instrument.id()
             && instrument.ts_init() <= cutoff
             && visible(self.ts_opened, self.ts_init)
             && self.ts_last <= cutoff
             && self.ts_closed.is_none_or(|ts| ts <= cutoff)
-            && self
-                .events
-                .iter()
-                .all(|fill| visible(fill.ts_event, fill.ts_init))
+            && self.events.iter().all(visible_fill)
             && self
                 .adjustments
                 .iter()
@@ -3071,7 +3117,7 @@ impl Position {
                 .iter()
                 .all(|item| visible(item.event.ts_event, item.event.ts_init))
             && self.replay_events.iter().all(|event| match event {
-                PositionReplayEvent::Filled(fill) => visible(fill.ts_event, fill.ts_init),
+                PositionReplayEvent::Filled(fill) => visible_fill(fill),
                 PositionReplayEvent::Adjusted(item) => visible(item.ts_event, item.ts_init),
                 PositionReplayEvent::InstrumentClosed(close)
                 | PositionReplayEvent::Settled { close, .. } => {
@@ -11170,6 +11216,67 @@ mod tests {
     fn btcusdt_position() -> Position {
         let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
         Position::new(&instrument, btcusdt_fill("1", "O-001", "1.0"))
+    }
+
+    #[rstest]
+    #[case::expiry(20, 20, "101.00", true, true)]
+    #[case::delayed(20, 29, "101.00", true, true)]
+    #[case::missing(20, 29, "101.00", false, false)]
+    #[case::future(20, 31, "101.00", true, false)]
+    #[case::other_price(20, 29, "102.00", true, false)]
+    #[case::previous_issue(9, 29, "101.00", true, false)]
+    #[case::after_expiration(21, 29, "101.00", true, false)]
+    fn test_moex_history_visible_at_expiry(
+        #[case] event: u64,
+        #[case] receipt: u64,
+        #[case] price: &str,
+        #[case] retain: bool,
+        #[case] valid: bool,
+    ) {
+        let mut future = futures_contract_es(Some(10.into()), Some(20.into()));
+        future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        let instrument = InstrumentAny::FuturesContract(future);
+        let fill = |id: &str, side, at: u64| {
+            OrderFilledSpec::builder()
+                .instrument_id(instrument.id())
+                .position_id(PositionId::new("P-1"))
+                .client_order_id(ClientOrderId::new(id))
+                .venue_order_id(VenueOrderId::new(id))
+                .trade_id(TradeId::new(id))
+                .order_side(side)
+                .order_type(OrderType::Market)
+                .last_qty(Quantity::from(1))
+                .last_px(Price::from("101.00"))
+                .currency(Currency::USD())
+                .ts_event(at.into())
+                .ts_init(at.into())
+                .build()
+        };
+        let mut position = Position::new(&instrument, fill("OPEN", OrderSide::Buy, 11));
+        let mut exit = fill("EXPIRATION-MOEX-EXIT", OrderSide::Sell, 30);
+        let close = InstrumentClose::new(
+            instrument.id(),
+            Price::from(price),
+            InstrumentCloseType::ContractExpired,
+            event.into(),
+            receipt.into(),
+        );
+
+        if retain {
+            exit.info.get_or_insert_default().insert(
+                OrderFilled::MOEX_EXPIRATION_CLOSE.into(),
+                serde_json::to_string(&close).unwrap().as_str().into(),
+            );
+        }
+        position.apply(&exit);
+        assert!(position.is_closed());
+        let serialized = serde_json::to_string(&position).unwrap();
+        let restored: Position = serde_json::from_str(&serialized).unwrap();
+
+        for item in [position, restored] {
+            assert!(!item.history_visible_at(&instrument, 29.into()));
+            assert_eq!(item.history_visible_at(&instrument, 30.into()), valid);
+        }
     }
 
     #[rstest]
