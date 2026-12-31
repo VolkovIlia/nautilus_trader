@@ -1937,6 +1937,65 @@ def _equity_expiry(
     return contract, card, expiry
 
 
+def test_option_config_pins_each_interval_alongside_futures() -> None:
+    """
+    Reject incomplete or conflicting ROPD mappings before creating the client.
+    """
+    _, card, _ = _equity_expiry()
+    future = _contract_card("2026-12-28", 100)
+    security = MoexSecurity("futures", "options", "ROPD", "TEST")
+    instruments = []
+
+    for interval in ("1-HOUR", "10-MINUTE"):
+        bar = BarType.from_str(f"{card.instrument_id}-{interval}-LAST-EXTERNAL")
+        instruments.append((RussianBarMapping(bar, 2, 0, "1"), security))
+
+    bar = BarType.from_str(f"{future.instrument_id}-1-HOUR-LAST-EXTERNAL")
+    instruments.append(
+        (RussianBarMapping(bar, 4, 0, "1"), MoexSecurity("futures", "forts", "RFUD", "USDRUBF")),
+    )
+    config = MoexDataClientConfig(instruments, options=[card], futures=[future])
+    assert config.options is not None
+    assert config.options[0].instrument_id == card.instrument_id
+    assert config.futures is not None
+    assert config.futures[0].instrument_id == future.instrument_id
+    assert MoexDataClientConfig(instruments).options is None
+
+    for cards in ([], [card, card]):
+        with pytest.raises(ValueError, match="ROPD"):
+            MoexDataClientConfig(instruments, options=cards)
+    with pytest.raises(ValueError, match="ROPD"):
+        MoexDataClientConfig(instruments[-1:], options=[card])
+    other = MoexSecurity("futures", "options", "ROPD", "OTHER")
+    with pytest.raises(ValueError, match="ROPD"):
+        MoexDataClientConfig([instruments[0], (instruments[1][0], other)], options=[card])
+
+
+def test_option_requests_obey_listing_boundaries_and_receipt() -> None:
+    """
+    Include the final Moscow date and exclude the following midnight.
+    """
+    _, card, _ = _equity_expiry()
+    start = int(datetime(2026, 12, 7, 21, tzinfo=UTC).timestamp()) * 1_000_000_000
+    end = int(datetime(2026, 12, 30, 21, tzinfo=UTC).timestamp()) * 1_000_000_000
+    at = card.ts_init
+    card.check_bar_window(start, end, at)
+    for left, right in ((start - 1, end), (start, end + 1), (start, start)):
+        with pytest.raises(ValueError, match="ROPD"):
+            card.check_bar_window(left, right, at)
+    with pytest.raises(ValueError, match="unavailable ROPD"):
+        card.check_bar_window(start, end, at - 1)
+
+    kind, params = card.settlement_request("2026-12-08", "2026-12-30", at)
+    assert kind.type_name == "MoexOptionSettlement"
+    assert kind.identifier == str(card.instrument_id)
+    assert params == {"trade_date_from": "2026-12-08", "trade_date_to": "2026-12-30"}
+    with pytest.raises(ValueError, match="outside ROPD"):
+        card.settlement_request("2026-12-07", "2026-12-30", at)
+    with pytest.raises(ValueError, match="outside ROPD"):
+        card.settlement_request("2026-12-30", "2026-12-31", at)
+
+
 def _official_price(price: str | int | None, security: str = "SVCB", session: int = 3) -> bytes:
     return (
         json.dumps(

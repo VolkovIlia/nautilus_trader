@@ -50,7 +50,7 @@ use crate::{
     BarMapping,
     common::ReplayAvailability,
     market::MarketMapping,
-    moex::{MoexFuturesDescription, MoexIssClient, Security},
+    moex::{MoexFuturesDescription, MoexIssClient, MoexOptionDescription, Security},
     provider::{TBankInstrumentProvider, TBankInstrumentUniverse},
     subscriptions::{Consumer, Subscriptions, candles, snapshot::Kind},
     tbank::{Environment, TBankClient},
@@ -368,32 +368,74 @@ impl MoexContractDataConfig {
                 "duplicate RFUD contract"
             );
         }
-        let mut matched = std::collections::HashSet::new();
-
-        for (mapping, security) in &base.instruments {
-            let id = mapping.bar_type.instrument_id();
-
-            if security.board == "RFUD"
-                || id.to_string().ends_with("-SPBFUT.MOEX")
-                || index.contains_key(&id)
-            {
-                anyhow::ensure!(
-                    security.engine == "futures"
-                        && security.market == "forts"
-                        && security.board == "RFUD"
-                        && id.to_string() == format!("{}-SPBFUT.MOEX", security.secid)
-                        && index.contains_key(&id),
-                    "missing or mismatched RFUD contract"
-                );
-                matched.insert(id);
-            }
-        }
-        anyhow::ensure!(
-            !index.is_empty() && matched.len() == index.len(),
-            "unused or empty RFUD contracts"
-        );
+        validate_contract_mappings(base, &index, "RFUD", "forts", "-SPBFUT.MOEX")?;
         Ok(index)
     }
+}
+
+/// Pin each ROPD mapping to a premium option listing. Wrap the RFUD
+/// configuration inside this one when the client serves both boards.
+#[derive(Debug)]
+pub struct MoexOptionDataConfig {
+    pub base: Box<dyn ClientConfig>,
+    pub options: Vec<MoexOptionDescription>,
+}
+
+impl ClientConfig for MoexOptionDataConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl MoexOptionDataConfig {
+    pub(crate) fn validate(
+        cards: &[MoexOptionDescription],
+        base: &MoexDataConfig,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<HashMap<InstrumentId, MoexOptionDescription>> {
+        let mut index = HashMap::new();
+
+        for card in cards {
+            card.coverage(as_of)?;
+            anyhow::ensure!(
+                index.insert(card.instrument_id, card.clone()).is_none(),
+                "duplicate ROPD option"
+            );
+        }
+        validate_contract_mappings(base, &index, "ROPD", "options", "-SPBOPT.MOEX")?;
+        Ok(index)
+    }
+}
+
+fn validate_contract_mappings<T>(
+    base: &MoexDataConfig,
+    index: &HashMap<InstrumentId, T>,
+    board: &str,
+    market: &str,
+    suffix: &str,
+) -> anyhow::Result<()> {
+    let mut matched = std::collections::HashSet::new();
+
+    for (mapping, security) in &base.instruments {
+        let id = mapping.bar_type.instrument_id();
+
+        if security.board == board || id.to_string().ends_with(suffix) || index.contains_key(&id) {
+            anyhow::ensure!(
+                security.engine == "futures"
+                    && security.market == market
+                    && security.board == board
+                    && id.to_string() == format!("{}{suffix}", security.secid)
+                    && index.contains_key(&id),
+                "missing or mismatched {board} contract"
+            );
+            matched.insert(id);
+        }
+    }
+    anyhow::ensure!(
+        !index.is_empty() && matched.len() == index.len(),
+        "unused or empty {board} contracts"
+    );
+    Ok(())
 }
 
 /// Attach published sessions to fixed, dated, cached or provider-backed clients.
@@ -547,6 +589,7 @@ pub struct RussianHistoryDataClient {
     definitions: Arc<Mutex<InstrumentStore>>,
     selections: HashMap<BarType, Selection>,
     futures: HashMap<InstrumentId, MoexFuturesDescription>,
+    options: HashMap<InstrumentId, MoexOptionDescription>,
     sender: EventSender<DataEvent>,
     tasks: TaskGroup,
     request_slots: Arc<tokio::sync::Semaphore>,
@@ -615,6 +658,7 @@ impl RussianHistoryDataClient {
             instruments,
             selections: index,
             futures: HashMap::new(),
+            options: HashMap::new(),
             sender,
             tasks: TaskGroup::new(),
             request_slots: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -1175,6 +1219,10 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::ensure!(from < to, "invalid historical window");
 
         if let Some(card) = self.futures.get(&bar_type.instrument_id()) {
+            card.check_bar_window(from, to, get_atomic_clock_realtime().get_time_ns())?;
+        }
+
+        if let Some(card) = self.options.get(&bar_type.instrument_id()) {
             card.check_bar_window(from, to, get_atomic_clock_realtime().get_time_ns())?;
         }
         let historical_terms = self.historical_terms.clone();
@@ -1827,6 +1875,12 @@ impl DataClientFactory for MoexDataClientFactory {
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
         let (config, mut calendars) = SessionDataConfig::unwrap_config(config);
+        let (config, options) =
+            if let Some(scope) = config.as_any().downcast_ref::<MoexOptionDataConfig>() {
+                (scope.base.as_ref(), Some(scope.options.as_slice()))
+            } else {
+                (config, None)
+            };
         let (config, cards) =
             if let Some(scope) = config.as_any().downcast_ref::<MoexContractDataConfig>() {
                 (scope.base.as_ref(), Some(scope.futures.as_slice()))
@@ -1903,6 +1957,14 @@ impl DataClientFactory for MoexDataClientFactory {
         if let Some(cards) = cards {
             client.futures = MoexContractDataConfig::validate(
                 cards,
+                config,
+                get_atomic_clock_realtime().get_time_ns(),
+            )?;
+        }
+
+        if let Some(options) = options {
+            client.options = MoexOptionDataConfig::validate(
+                options,
                 config,
                 get_atomic_clock_realtime().get_time_ns(),
             )?;

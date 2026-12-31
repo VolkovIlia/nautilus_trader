@@ -2974,6 +2974,18 @@ adding session policies. One card covers all intervals of that instrument.
 This mode checks the full candle window and daily requests before cache
 access, including offline reads. It also checks current snapshot dates.
 
+For European cash-settled premium equity options, pass `options=[option_card]`
+on the same client. In Rust, wrap the base or `MoexContractDataConfig` in
+`MoexOptionDataConfig` before applying session policies. Once enabled, each
+ROPD instrument needs exactly one card. The client bounds candles and daily
+requests to the published listing interval, which can end before expiry.
+Use `option_card.settlement_request(start, end, as_of_ns)` to build the
+strategy request. A cached daily observation becomes visible at the later
+of the archive and card receipts. A refreshed description can extend the
+listing and change trading status. It cannot change the underlying, strike,
+right, lot, currency or contract dates. Configure the newer card to query
+new dates. A board snapshot verifies only the identity fields it publishes.
+
 Use the same strategy for live and catalog requests. Supply a card visible
 at the strategy clock. Its first and last trading dates are inclusive
 Moscow dates. An earlier board listing date cannot extend that window.

@@ -17,7 +17,10 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use url::Url;
 
-use super::{BASE, MAX_PAGE_BYTES, MoexFuturesSettlement, MoexIssClient, Table, daily, digest};
+use super::{
+    BASE, MAX_PAGE_BYTES, MoexFuturesSettlement, MoexIssClient, MoexOptionSettlement, Table, daily,
+    digest,
+};
 use crate::common::segment;
 
 const ISS_PREMIUM: &str =
@@ -116,6 +119,42 @@ pub struct MoexFuturesDescription {
     pub ts_init: UnixNanos,
 }
 
+fn bar_dates(from: Timestamp, to: Timestamp) -> anyhow::Result<(Date, Date)> {
+    let zone = TimeZone::get("Europe/Moscow")?;
+    let last = Timestamp::from_nanosecond(to.as_nanosecond() - 1)?;
+    Ok((
+        from.to_zoned(zone.clone()).date(),
+        last.to_zoned(zone).date(),
+    ))
+}
+
+fn daily_request(
+    instrument_id: InstrumentId,
+    type_name: &str,
+    from: Date,
+    till: Date,
+    as_of: UnixNanos,
+) -> anyhow::Result<(DataType, Params)> {
+    let id = instrument_id.to_string();
+    daily::validate(&id, from, till, as_of)?;
+    let kind = DataType::new(type_name, None, Some(id));
+    let params = Params::new(
+        [
+            (
+                "trade_date_from".to_owned(),
+                serde_json::json!(from.to_string()),
+            ),
+            (
+                "trade_date_to".to_owned(),
+                serde_json::json!(till.to_string()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    Ok((kind, params))
+}
+
 impl MoexFuturesDescription {
     pub(crate) fn trading_dates(&self, as_of: UnixNanos) -> anyhow::Result<(Date, Date)> {
         let first = self.first_trade_date.parse::<Date>()?;
@@ -163,13 +202,8 @@ impl MoexFuturesDescription {
         as_of: UnixNanos,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(from < to, "empty RFUD bar range");
-        let zone = TimeZone::get("Europe/Moscow")?;
-        let last = Timestamp::from_nanosecond(to.as_nanosecond() - 1)?;
-        self.check_dates(
-            from.to_zoned(zone.clone()).date(),
-            last.to_zoned(zone).date(),
-            as_of,
-        )
+        let (first, last) = bar_dates(from, to)?;
+        self.check_dates(first, last, as_of)
     }
 
     /// Construct a daily strategy request for this issue at the strategy clock.
@@ -183,24 +217,13 @@ impl MoexFuturesDescription {
         as_of: UnixNanos,
     ) -> anyhow::Result<(DataType, Params)> {
         self.check_dates(from, till, as_of)?;
-        let id = self.instrument_id.to_string();
-        daily::validate(&id, from, till, as_of)?;
-        let kind = DataType::new(MoexFuturesSettlement::type_name_static(), None, Some(id));
-        let params = Params::new(
-            [
-                (
-                    "trade_date_from".to_owned(),
-                    serde_json::json!(from.to_string()),
-                ),
-                (
-                    "trade_date_to".to_owned(),
-                    serde_json::json!(till.to_string()),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        Ok((kind, params))
+        daily_request(
+            self.instrument_id,
+            MoexFuturesSettlement::type_name_static(),
+            from,
+            till,
+            as_of,
+        )
     }
 
     /// Decode an ISS security card at its original receipt time.
@@ -332,6 +355,75 @@ impl MoexOptionDescription {
         segment(&self.underlying_asset)?;
         self.expiration_time.parse::<jiff::civil::Time>()?;
         Ok((start, end))
+    }
+
+    pub(crate) fn check_dates(
+        &self,
+        from: Date,
+        till: Date,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let (first, last) = self.coverage(as_of)?;
+        anyhow::ensure!(
+            first <= from && from <= till && till <= last,
+            "outside ROPD listing dates"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check_refresh(&self, row: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.instrument_id == row.instrument_id
+                && self.underlying_asset == row.underlying_asset
+                && self.option_type == row.option_type
+                && self.strike == row.strike
+                && self.contract_lot == row.contract_lot
+                && self.face_unit == row.face_unit
+                && self.first_trade_date == row.first_trade_date
+                && self.last_trade_date == row.last_trade_date
+                && self.last_delivery_date == row.last_delivery_date
+                && self.expiration_time == row.expiration_time
+                && self.listed_from == row.listed_from
+                && self.listed_till <= row.listed_till
+                && self.ts_init <= row.ts_init,
+            "ROPD description changed contract or regressed"
+        );
+        Ok(())
+    }
+
+    /// Check a half-open candle window in the published Moscow listing interval.
+    ///
+    /// # Errors
+    /// Returns an error if the reference is unavailable or the range crosses an issue boundary.
+    pub fn check_bar_window(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(from < to, "empty ROPD bar range");
+        let (first, last) = bar_dates(from, to)?;
+        self.check_dates(first, last, as_of)
+    }
+
+    /// Construct a daily strategy request for this issue at the strategy clock.
+    ///
+    /// # Errors
+    /// Returns an error if the range is invalid or outside the visible contract.
+    pub fn settlement_request(
+        &self,
+        from: Date,
+        till: Date,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<(DataType, Params)> {
+        self.check_dates(from, till, as_of)?;
+        daily_request(
+            self.instrument_id,
+            MoexOptionSettlement::type_name_static(),
+            from,
+            till,
+            as_of,
+        )
     }
 
     /// Decode a cash-settled European premium option with its published ROPD coverage.
@@ -530,6 +622,17 @@ mod tests {
         assert!(!card.is_traded);
         assert!(card.coverage(9.into()).is_err());
         assert_eq!(card.contract_lot, Decimal::TEN);
+
+        let mut updated = card.clone();
+        updated.is_traded = true;
+        updated.listed_till = "2026-12-30".to_owned();
+        card.check_refresh(&updated).unwrap();
+        assert!(updated.check_refresh(&card).is_err());
+        updated.strike += Decimal::ONE;
+        assert!(card.check_refresh(&updated).is_err());
+        updated.strike = card.strike;
+        updated.underlying_asset = "OTHER".to_owned();
+        assert!(card.check_refresh(&updated).is_err());
 
         for (index, bad) in [
             (0, "OTHER"),

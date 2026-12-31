@@ -66,6 +66,7 @@ async fn read(
     range: Option<(Date, Date)>,
     policy: Option<&HistoricalCachePolicy>,
     card: Option<&MoexFuturesDescription>,
+    option: Option<&MoexOptionDescription>,
 ) -> anyhow::Result<Vec<CustomData>> {
     let Some(security) = security else {
         anyhow::ensure!(
@@ -89,6 +90,9 @@ async fn read(
 
         if kind.type_name() == MoexOptionDescription::type_name_static() {
             let row = client.option_description(&security.secid).await?;
+            if let Some(option) = option {
+                option.check_refresh(&row)?;
+            }
             return Ok(vec![CustomData::new(Arc::new(row), kind.clone())]);
         }
 
@@ -116,6 +120,19 @@ async fn read(
                     && row.last_trade_date == card.last_trade_date
                     && row.last_delivery_date == card.last_delivery_date,
                 "RFUD snapshot changed contract"
+            );
+        }
+
+        if let Some(option) = option {
+            anyhow::ensure!(
+                row.instrument_id == option.instrument_id
+                    && row.last_trade_date == option.last_trade_date
+                    && row.last_delivery_date == option.last_delivery_date
+                    && row.strike == Some(option.strike)
+                    && row.option_type.as_ref() == Some(&option.option_type)
+                    && row.underlying_asset.as_ref() == Some(&option.underlying_asset)
+                    && row.ts_init >= option.ts_init,
+                "ROPD snapshot changed contract"
             );
         }
         return Ok(vec![CustomData::new(Arc::new(row), kind.clone())]);
@@ -165,8 +182,13 @@ async fn read(
             history.received_at <= get_atomic_clock_realtime().get_time_ns(),
             "future ISS option observation"
         );
-        Ok(history
-            .observations()?
+        let rows = match option {
+            Some(card) => {
+                history.observations_for(card, get_atomic_clock_realtime().get_time_ns())?
+            }
+            None => history.observations()?,
+        };
+        Ok(rows
             .into_iter()
             .map(|row| CustomData::new(Arc::new(row), kind.clone()))
             .collect())
@@ -200,31 +222,38 @@ impl RussianHistoryDataClient {
         } else {
             Some(dates(&request)?)
         };
-        let card = if let Some(security) = security.as_ref()
-            && security.board == "RFUD"
-            && !self.futures.is_empty()
-        {
+        let mut card = None;
+        let mut option = None;
+
+        if let Some(security) = &security {
             let id = request
                 .data_type
                 .identifier()
-                .context("missing RFUD identifier")?
+                .context("missing derivative identifier")?
                 .parse::<InstrumentId>()?;
-            let card = self.futures.get(&id).context("missing RFUD contract")?;
+            let now = get_atomic_clock_realtime().get_time_ns();
 
-            if let Some((from, till)) = range {
-                card.check_dates(from, till, get_atomic_clock_realtime().get_time_ns())?;
+            if security.board == "RFUD" && !self.futures.is_empty() {
+                let issue = self.futures.get(&id).context("missing RFUD contract")?;
+                if let Some((from, till)) = range {
+                    issue.check_dates(from, till, now)?;
+                }
+                card = Some(issue.clone());
+            } else if security.board == "ROPD" && !self.options.is_empty() {
+                let issue = self.options.get(&id).context("missing ROPD contract")?;
+                if let Some((from, till)) = range {
+                    issue.check_dates(from, till, now)?;
+                }
+                option = Some(issue.clone());
             }
-            Some(card.clone())
-        } else {
-            None
-        };
+        }
         let client = client.clone();
         let cancel = self.tasks.cancellation_token();
         self.spawn_request(request.request_id, None, |sender| async move {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                result = read(&client, security.as_ref(), &request.data_type, range, policy.as_ref(), card.as_ref()) => result,
+                result = read(&client, security.as_ref(), &request.data_type, range, policy.as_ref(), card.as_ref(), option.as_ref()) => result,
             };
 
             if cancel.is_cancelled() {
