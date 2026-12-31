@@ -19,9 +19,12 @@ Read operator-pinned MOEX order logs independently of the trading catalog.
 import asyncio
 import hashlib
 import io
+import shutil
 import threading
 import time
 from bisect import bisect_left
+from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import date
 from decimal import Decimal
 from functools import lru_cache
@@ -29,6 +32,7 @@ from http import HTTPStatus
 from http.client import HTTPException
 from http.client import HTTPSConnection
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Annotated
 from typing import Literal
 from zipfile import BadZipFile
@@ -56,6 +60,7 @@ from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import Price
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import TradeTick
+from nautilus_trader.persistence import ParquetDataCatalog
 
 
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -107,6 +112,21 @@ class Listing(Source):
     log_id: Digest
 
 
+class Snapshot(BaseModel):
+    """
+    Record verified snapshot counts and the original source and sampling assumptions.
+    """
+
+    source: Listing
+    first_init_ns: str
+    last_init_ns: str
+    trades: int
+    quotes: int
+    depth: int
+    excess_executions: int
+    completeness_verified: Literal[False] = False
+
+
 class Page(BaseModel):
     """
     Pair a bounded result with modeled availability times and archive limitations.
@@ -153,7 +173,8 @@ def _archive(
     trading_date: date,
     digest: str,
     file_id: int | None,
-    segment: str,
+    *,
+    forts: bool,
 ) -> bytes:
     if file_id is None:
         path = directory / f"{digest}.zip"
@@ -162,11 +183,15 @@ def _archive(
         with path.open("rb") as stream:
             data = stream.read(MAX_ARCHIVE + 1)
     else:
-        data = _download(trading_date, file_id, forts=segment in {"SPBFUT", "SPBOPT"})
+        data = _download(trading_date, file_id, forts=forts)
 
     if len(data) > MAX_ARCHIVE or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("Order log archive mismatch")
 
+    return data
+
+
+def _member(data: bytes, trading_date: date, segment: str) -> bytes:
     with ZipFile(io.BytesIO(data)) as archive:
         files = archive.infolist()
         day = trading_date.strftime("%Y%m%d")
@@ -256,22 +281,18 @@ def _listings(index: Path) -> dict[str, Listing]:
     return entries
 
 
-def register_order_logs(server: FastMCP, index: Path) -> None:
-    """
-    Register isolated read-only archives.
-
-    Keep one verified extraction per server.
-
-    """
-    entries = _listings(index)
-    lock = threading.Lock()
+def _replayer(index: Path) -> Callable:
     archive = lru_cache(maxsize=1)(_archive)
+
+    @lru_cache(maxsize=1)
+    def member(day: date, digest: str, file_id: int | None, segment: str) -> bytes:
+        data = archive(index.parent, day, digest, file_id, forts=segment in {"SPBFUT", "SPBOPT"})
+        return _member(data, day, segment)
 
     @lru_cache(maxsize=1)
     def selected(source: Listing) -> bytes:
         segment = source.corporate_member or ("OFZ" if source.board == "TQOB" else source.board)
-        csv = archive(
-            index.parent,
+        csv = member(
             source.trading_date,
             source.archive_sha256,
             source.moex_file_id,
@@ -312,6 +333,93 @@ def register_order_logs(server: FastMCP, index: Path) -> None:
             assumed_delay_ns=delay,
             allow_excess_executions=source.allow_excess_executions,
         )
+
+    return replay
+
+
+def _store[T: (TradeTick, QuoteTick, OrderBookDepth)](
+    rows: list[T],
+    write: Callable[[list[T]], str],
+    query: Callable[[list[str], int, int], list[T]],
+    serialize: Callable[[T], BaseModel],
+) -> None:
+    if not rows:
+        return
+    write(rows)
+    saved = query([str(rows[0].instrument_id)], rows[0].ts_init, rows[-1].ts_init)
+    if len(rows) != len(saved) or any(
+        left.instrument_id != right.instrument_id or serialize(left) != serialize(right)
+        for left, right in zip(rows, saved, strict=True)
+    ):
+        raise ValueError("Order log Parquet verification failed")
+
+
+def build_order_log_catalog(index: Path, parent: Path) -> Path:
+    """
+    Build a new native Parquet snapshot from pinned market archives.
+
+    Supply a private parent directory. Only use the returned directory after successful
+    verification. Keep the provenance file with the snapshot. The operator must supply
+    dated instruments separately for backtesting.
+
+    """
+    entries = sorted(_listings(index).values(), key=lambda row: row.trading_date)
+    sessions = {(row.instrument_id, row.trading_date) for row in entries}
+    if not entries or len(sessions) != len(entries):
+        raise ValueError("Expected one replay policy per instrument and session")
+
+    replay = _replayer(index)
+    previous: dict[str, int] = {}
+    with ExitStack() as cleanup:
+        directory = Path(mkdtemp(prefix="moex-", dir=parent))
+        cleanup.callback(shutil.rmtree, directory)
+        catalog = ParquetDataCatalog(str(directory))
+        with (directory / "order_logs.jsonl").open("x", encoding="utf-8", newline="\n") as stream:
+            for source in entries:
+                trades, depths, quotes, excess = replay(source, prints_only=False)
+                populated = [rows for rows in (trades, depths, quotes) if rows]
+                if not populated:
+                    raise ValueError("Empty order log replay")
+                first = min(rows[0].ts_init for rows in populated)
+                last = max(rows[-1].ts_init for rows in populated)
+
+                if first <= previous.get(source.instrument_id, 0):
+                    raise ValueError("Overlapping order log sessions")
+                previous[source.instrument_id] = last
+                _store(trades, catalog.write_trades, catalog.query_trades, trade_row)
+                _store(quotes, catalog.write_quotes, catalog.query_quotes, quote_row)
+                _store(
+                    depths,
+                    catalog.write_order_book_depths,
+                    catalog.query_order_book_depths,
+                    depth_row,
+                )
+
+                record = Snapshot(
+                    source=source,
+                    first_init_ns=str(first),
+                    last_init_ns=str(last),
+                    trades=len(trades),
+                    quotes=len(quotes),
+                    depth=len(depths),
+                    excess_executions=excess,
+                )
+
+                stream.write(record.model_dump_json() + "\n")
+        cleanup.pop_all()
+    return directory
+
+
+def register_order_logs(server: FastMCP, index: Path) -> None:
+    """
+    Register isolated read-only archives.
+
+    Keep one verified extraction per server.
+
+    """
+    entries = _listings(index)
+    lock = threading.Lock()
+    replay = _replayer(index)
 
     def read(source: Listing, kind: Kind, offset: int, start: int, end: int) -> Page:
         if not lock.acquire(blocking=False):

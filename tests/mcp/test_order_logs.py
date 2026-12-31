@@ -27,6 +27,7 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from nautilus_mcp import order_logs
+from nautilus_mcp.history import register_history
 from nautilus_mcp.order_logs import register_order_logs
 
 
@@ -241,3 +242,103 @@ async def test_order_log_selects_board_member(
         (snapshot,) = result.structuredContent["rows"]
         assert snapshot["sequence"] == ("0" if system else "2")
         assert snapshot["asks"][0]["size"] == "200"
+
+
+@pytest.mark.asyncio
+async def test_order_log_snapshot_serves_typed_rows_after_source_removal(tmp_path: Path) -> None:
+    """
+    Query equal-time executions and depth from an independent native snapshot.
+    """
+    data = _zip()
+    source = _source(data) | {"sample": True}
+    index = tmp_path / "index.json"
+    index.write_text(json.dumps([source]), encoding="utf-8")
+    archive = tmp_path / f"{source['archive_sha256']}.zip"
+    archive.write_bytes(data)
+    snapshot = order_logs.build_order_log_catalog(index, tmp_path)
+    archive.unlink()
+    record = json.loads((snapshot / "order_logs.jsonl").read_text(encoding="utf-8"))
+    assert record["source"]["sample"]
+    assert record["source"]["archive_sha256"] == source["archive_sha256"]
+    assert not record["completeness_verified"]
+    assert record["excess_executions"] == 0
+    assert (record["trades"], record["quotes"], record["depth"]) == (101, 2, 2)
+    server = FastMCP("snapshot")
+    instrument = "SBER-TQBR.MOEX"
+    register_history(server, snapshot, {instrument})
+    async with create_connected_server_and_client_session(server) as client:
+        for kind in ("trades", "quotes", "depth"):
+            coverage = await client.call_tool(
+                "catalog.coverage",
+                {"instrument_id": instrument, "kind": kind},
+            )
+            assert coverage.structuredContent
+            ((start, end),) = coverage.structuredContent["result"]
+            args = {"instrument_id": instrument, "start_ns": start, "end_ns": str(int(end) + 1)}
+            result = await client.call_tool(f"market.{kind}", args)
+            assert result.structuredContent
+            rows = result.structuredContent["result"]
+            assert len(rows) == min(record[kind], 100)
+            if kind == "trades":
+                tail = await client.call_tool("market.trades", args | {"offset": 100})
+                assert tail.structuredContent
+                assert tail.structuredContent["result"][0]["trade_id"] == "1100"
+            elif kind == "depth":
+                assert [row["sequence"] for row in rows] == ["2", "306"]
+            else:
+                assert [row["ask_size"] for row in rows] == ["200", "99"]
+
+
+def test_order_log_snapshot_failure_preserves_previous_generation(tmp_path: Path) -> None:
+    """
+    Reject duplicate policies and remove partial output after a later archive fails.
+    """
+    data = _zip()
+    source = _source(data)
+    index = tmp_path / "index.json"
+    index.write_text(json.dumps([source]), encoding="utf-8")
+    (tmp_path / f"{source['archive_sha256']}.zip").write_bytes(data)
+    first = order_logs.build_order_log_catalog(index, tmp_path)
+    manifest = (first / "order_logs.jsonl").read_bytes()
+
+    for other in ({"levels": 2}, {"trading_date": "2024-10-02"}):
+        index.write_text(json.dumps([source, source | other]), encoding="utf-8")
+        with pytest.raises(ValueError, match=r"one replay policy|Unexpected order log member"):
+            order_logs.build_order_log_catalog(index, tmp_path)
+        assert list(tmp_path.glob("moex-*")) == [first]
+        assert (first / "order_logs.jsonl").read_bytes() == manifest
+
+
+def test_snapshot_downloads_shared_bond_archive_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify both selected members independently within one pinned download.
+    """
+    stream = io.BytesIO()
+    with ZipFile(stream, "w") as archive:
+        for member, ticker in (("OFZ", "GOV"), ("EuroBonds", "CORP")):
+            archive.writestr(
+                f"OrderLog_20241001_{member}.txt",
+                "NO,SECCODE,BUYSELL,TIME,ORDERNO,ACTION,PRICE,VOLUME,TRADENO,TRADEPRICE\n"
+                f"1,{ticker},B,100000000000,1,1,90,1,,\n"
+                f"2,{ticker},B,100001000000,1,0,90,1,,\n",
+            )
+    download = Mock(return_value=stream.getvalue())
+    monkeypatch.setattr(order_logs, "_download", download)
+    source = _source(stream.getvalue()) | {"moex_file_id": 21684}
+    index = tmp_path / "index.json"
+    index.write_text(
+        json.dumps(
+            [
+                source | {"instrument_id": "GOV-TQOB.MOEX"},
+                source | {"instrument_id": "CORP-TQCB.MOEX", "corporate_member": "EuroBonds"},
+            ],
+        ),
+        encoding="utf-8",
+    )
+    snapshot = order_logs.build_order_log_catalog(index, tmp_path)
+    download.assert_called_once()
+    records = (snapshot / "order_logs.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(row)["depth"] for row in records] == [1, 1]

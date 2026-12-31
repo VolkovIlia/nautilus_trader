@@ -393,6 +393,36 @@ For a market-wide CSV in UTF-8 or BOM-marked UTF-16LE, use the public Rust
 `MoexHistoryClient.select_full_order_log(csv_bytes, instrument_id, date)`.
 Pass its UTF-8 output to either single-symbol decoder above.
 
+### Build a replay catalog from pinned logs
+
+An operator can prepare a new snapshot once and serve it without network
+access. Supply an existing private parent directory and one policy per
+instrument and trading date.
+
+```python
+from pathlib import Path
+
+from nautilus_mcp.order_logs import build_order_log_catalog
+from nautilus_trader.persistence import ParquetDataCatalog
+
+snapshot = build_order_log_catalog(Path("index.json"), Path("snapshots"))
+catalog = ParquetDataCatalog(str(snapshot))
+trades = catalog.query_trades(["SBER-TQBR.MOEX"])
+```
+
+The builder verifies the pinned archives, replays the native book, then
+reads back and compares every trade, quote and depth snapshot. It rejects
+overlapping receipt ranges for the same instrument. Keep `order_logs.jsonl`
+with the returned directory. It records source IDs, sample flags, modeled
+latency, visible size exceptions and counts. Session completeness remains
+unverified. Supply matching historical instruments for BacktestNode.
+
+Set `parquet` or `--parquet` to this directory to use `catalog.series`,
+`catalog.coverage`, `market.trades`, `market.quotes` and `market.depth`.
+Access still requires an unambiguous supported reference listing. For
+expired or missing listings use `market.order_log` with the pinned ID.
+The builder creates a separate directory and never updates a running server.
+
 ## Weekly cash research
 
 Use an immutable native RUB equity catalog from the weekly workflow. Assign
