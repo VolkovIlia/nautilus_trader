@@ -452,6 +452,16 @@ to the exact close price without simulated slippage. Delivery of the same
 close again produces no additional fill. This models a price settlement.
 Physical delivery and broker cash adjustments require independent evidence.
 
+Check `BacktestResult.summary` in Rust or Python before comparing runs.
+For each MOEX derivative awaiting expiry settlement, the key
+`settlement.unresolved.<instrument_id>` identifies the missing input, for
+example `missing-future-close` or `missing-underlying-price`. A terminal
+settlement error has the value `failed`. These entries survive disposal of
+the node's engines. Successful settlement clears the entry. A normal run
+ending with pending settlement has canonical outcome `incomplete`. A terminal
+settlement error produces `failed`. An active contract with an open position
+does not by itself indicate an unresolved expiration.
+
 For MOEX currency conversion, each leg of a windowed rate requires a
 currency definition and both prices by the cutoff. Risk checks, collateral,
 fees and portfolio valuations enforce the receipt cutoff even without an

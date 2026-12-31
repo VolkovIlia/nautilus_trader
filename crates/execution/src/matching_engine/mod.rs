@@ -103,6 +103,15 @@ use crate::{
     trailing::trailing_stop_calculate,
 };
 
+/// Reason a contract that has stopped trading has not finished settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpirationIssue {
+    /// Settlement can resume after the missing evidence arrives.
+    Pending(&'static str),
+    /// Settlement failed and the matching engine cannot retry it.
+    Failed,
+}
+
 /// An order matching engine for a single market.
 pub struct OrderMatchingEngine {
     /// The venue for the matching engine.
@@ -2359,6 +2368,21 @@ impl OrderMatchingEngine {
     #[must_use]
     pub const fn is_expiration_processed(&self) -> bool {
         self.expiration_processed
+    }
+
+    /// Returns the unresolved expiration state, if any, including deferred settlement.
+    #[must_use]
+    pub fn expiration_issue(&self) -> Option<ExpirationIssue> {
+        if self.settlement_failed {
+            return Some(ExpirationIssue::Failed);
+        }
+        self.pending_resolution?;
+        let reason = if self.pending_fills.is_empty() {
+            self.settlement_warning.unwrap_or("pending-resolution")
+        } else {
+            "pending-fills"
+        };
+        Some(ExpirationIssue::Pending(reason))
     }
 
     /// Returns whether tracked fills still await acknowledgement in cached positions.

@@ -65,7 +65,7 @@ use nautilus_core::{
     string::formatting::Separable, time::nanos_since_unix_epoch,
 };
 use nautilus_data::client::DataClientAdapter;
-use nautilus_execution::models::fill::FillModelHandle;
+use nautilus_execution::{matching_engine::ExpirationIssue, models::fill::FillModelHandle};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{
@@ -5067,13 +5067,39 @@ impl BacktestEngine {
         })
     }
 
+    fn moex_expiration_issues(&self) -> Vec<(InstrumentId, ExpirationIssue)> {
+        let Some(exchange) = self.venues.get(&Venue::from("MOEX")) else {
+            return Vec::new();
+        };
+        exchange
+            .borrow()
+            .get_matching_engines()
+            .iter()
+            .filter_map(|(id, engine)| {
+                let issue = engine.expiration_issue()?;
+                engine.instrument.moex_derivative_lifetime()?;
+                Some((*id, issue))
+            })
+            .collect()
+    }
+
     fn canonical_run_outcome(&self, balance_error: bool) -> CanonicalRunOutcome {
-        if self.panicked || self.funding_error.is_some() || balance_error {
+        let issues = self.moex_expiration_issues();
+
+        if self.panicked
+            || self.funding_error.is_some()
+            || balance_error
+            || issues
+                .iter()
+                .any(|(_, issue)| *issue == ExpirationIssue::Failed)
+        {
             CanonicalRunOutcome::Failed
         } else if self.run_finished.is_none() {
             CanonicalRunOutcome::Incomplete
         } else if self.force_stop || self.kernel.is_shutdown_requested() {
             CanonicalRunOutcome::Stopped
+        } else if !issues.is_empty() {
+            CanonicalRunOutcome::Incomplete
         } else {
             CanonicalRunOutcome::Completed
         }
@@ -5140,6 +5166,14 @@ impl BacktestEngine {
             "positions.total_with_snapshots".to_string(),
             (counts.positions + counts.position_snapshots).to_string(),
         );
+
+        for (id, issue) in self.moex_expiration_issues() {
+            let reason = match issue {
+                ExpirationIssue::Pending(reason) => reason,
+                ExpirationIssue::Failed => "failed",
+            };
+            summary.insert(format!("settlement.unresolved.{id}"), reason.to_string());
+        }
 
         let skipped = self.skipped_precision_mismatch();
         if skipped > 0 {
@@ -7046,6 +7080,75 @@ mod tests {
         engine.kernel.shutdown_flag().set(shutdown);
 
         assert_eq!(engine.canonical_run_outcome(balance_error), expected);
+    }
+
+    #[rstest]
+    #[case::future(false, "missing-future-close", "incomplete")]
+    #[case::invalid_option(true, "failed", "failed")]
+    fn test_moex_unresolved_expiration_in_result(
+        #[case] invalid_option: bool,
+        #[case] reason: &str,
+        #[case] outcome: &str,
+    ) {
+        use nautilus_model::{
+            enums::SettlementType,
+            instruments::stubs::{futures_contract_es, option_contract_appl},
+        };
+
+        let instrument = if invalid_option {
+            let mut option = option_contract_appl();
+            option.id = InstrumentId::from("SiM8C-SPBOPT.MOEX");
+            option.underlying_instrument_id = Some(option.id);
+            option.settlement_type = Some(SettlementType::Cash);
+            option.activation_ns = 0.into();
+            option.expiration_ns = 10.into();
+            InstrumentAny::OptionContract(option)
+        } else {
+            let mut future = futures_contract_es(Some(0.into()), Some(10.into()));
+            future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+            InstrumentAny::FuturesContract(future)
+        };
+        let id = instrument.id();
+        let mut engine = engine_with_quoted_instrument(&instrument);
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .build();
+        let OrderEventAny::Filled(fill) = OrderFilledTestBuilder::new(&order, &instrument).build()
+        else {
+            unreachable!();
+        };
+        let position = Position::new(&instrument, fill);
+        engine
+            .kernel
+            .cache
+            .borrow_mut()
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+        let key = format!("settlement.unresolved.{id}");
+        assert!(!engine.get_result().summary.contains_key(&key));
+        let quote = |ts: u64| {
+            Data::Quote(QuoteTick::new(
+                id,
+                Price::from("99.00"),
+                Price::from("100.00"),
+                Quantity::from(1),
+                Quantity::from(1),
+                1.into(),
+                ts.into(),
+            ))
+        };
+        engine
+            .add_data(vec![quote(1), quote(10)], None, true, true)
+            .unwrap();
+        engine.run(None, None, None, false).unwrap();
+        assert_eq!(engine.get_result().summary[&key], reason);
+        let canonical = engine.get_canonical_result().unwrap();
+        assert_eq!(canonical.as_value()["run"]["outcome"], outcome);
+        assert_eq!(canonical.as_value()["summary"][&key], reason);
+        engine.reset().unwrap();
+        assert!(!engine.get_result().summary.contains_key(&key));
     }
 
     #[rstest]

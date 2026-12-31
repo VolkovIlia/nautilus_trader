@@ -1625,6 +1625,12 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
         account = engine.cache.account_for_venue(contract.id.venue)
         balance = Money.from_str("10007 RUB" if settled else "9999 RUB")
         pnl = Money.from_str("7 RUB" if settled else "-1 RUB")
+        key = f"settlement.unresolved.{contract.id}"
+        summary = engine.get_result().summary
+        if settled:
+            assert key not in summary
+        else:
+            assert summary[key] == "missing-future-close"
         assert account.balance_total() == balance
         assert engine.portfolio.realized_pnl(contract.id) == pnl
         assert engine.portfolio.net_position(contract.id) == (0 if settled else 1)
