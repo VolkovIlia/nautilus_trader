@@ -258,6 +258,21 @@ python/.venv/bin/python -m nautilus_mcp.server "$GRID" --parquet "$CATALOG" --jo
 python/.venv/bin/python examples/live/russian/weekly_worker.py "$DB" "$REVISION" "$CATALOG"
 ```
 
+The weekly worker copies the selected instrument's equity and hourly Parquet
+files into a temporary directory beside the queue, verifies the copy and
+runs the native backtest against it. Allow disk space for each concurrent
+worker. Keep the source immutable. The worker checks for changes during
+copying and rejects symlinks inside the input directories.
+
+The first successful weekly job for each instrument in a dataset pins a
+SHA-256 digest of the relative file names and contents. Inspect
+`input_sha256` in `backtest.result`. Changing even one file, including bars
+outside a trial's date range, requires a new dataset revision. A mismatch
+fails the job and leaves prior results intact. Older jobs without a digest
+cannot establish input identity. Start a fresh revision after upgrading all
+workers. This check covers the worker's files only. It does not verify the
+server's copy or strategy code.
+
 These are separate processes. For HTTPS set `jobs`, `dataset` and `researchers`
 in the server TOML. Each researcher must also be a reader and have both
 `read` and `research` token scopes. Jobs are private to issuer, subject and

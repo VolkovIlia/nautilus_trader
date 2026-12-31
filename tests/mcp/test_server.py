@@ -880,6 +880,35 @@ def test_native_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert queue.get("test", job.job_id).result == Outcome.model_validate(expected)
 
+    digest = queue.get("test", job.job_id).input_sha256
+    assert digest
+    assert len(digest) == 64
+    resumed = Queue(tmp_path / "jobs.db", "weekly")
+    repeat = resumed.command("test", "same", "repeat", job.job_id)
+    assert run_one(resumed, root)
+    assert resumed.get("test", repeat.job_id).input_sha256 == digest
+
+    # A new valid file outside the requested week still changes the input revision.
+    later = ns(start + timedelta(days=14))
+    catalog.write_bars(
+        [Bar(bar_type(instrument.id), price, price, price, price, size, later, later)],
+    )
+    changed = resumed.command("test", "changed", "repeat", job.job_id)
+    assert run_one(resumed, root)
+    rejected = resumed.get("test", changed.job_id)
+    assert rejected.status == "failed"
+    assert rejected.result is None
+    assert rejected.input_sha256 is None
+    assert resumed.get("test", job.job_id).input_sha256 == digest
+    revised = Queue(tmp_path / "jobs.db", "weekly-v2")
+    fresh = revised.command("test", "new", "create", trial)
+    revised.command("test", "enqueue", "run", fresh.job_id)
+    assert run_one(revised, root)
+    updated = revised.get("test", fresh.job_id)
+    assert updated.status == "completed"
+    assert updated.input_sha256
+    assert updated.input_sha256 != digest
+
 
 @pytest.mark.asyncio
 async def test_sandbox_snapshots(capture: Path) -> None:
@@ -1439,3 +1468,56 @@ async def test_sandbox_journal_cash_requires_independent_agreement(
         failed = await client.call_tool("reconciliation.cash", {"expected": expected})
         assert failed.isError
         assert "private" not in str(failed)
+
+
+def test_concurrent_workers_pin_one_instrument_revision(tmp_path: Path) -> None:
+    """
+    Reject a conflicting result even if independent workers finish together.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from nautilus_mcp.jobs import Outcome
+    from nautilus_mcp.jobs import Queue
+    from nautilus_mcp.jobs import Trial
+
+    queue = Queue(tmp_path / "jobs.db", "revision")
+    trial = Trial.model_validate(TRIAL)
+    owners = ["first", "second"]
+    for owner in owners:
+        job = queue.command(owner, "create", "create", trial)
+        queue.command(owner, "run", "run", job.job_id)
+
+    outcome = Outcome(
+        net_pnl_rub="0",
+        final_cash_rub="300000",
+        max_drawdown="0",
+        iterations=300,
+        closed_positions=0,
+        orders=0,
+        denied_orders=0,
+    )
+
+    barrier = Barrier(2, timeout=10)
+
+    def publish(digest: str) -> None:
+        worker = Queue(queue.path, queue.dataset)
+        claim = worker.claim()
+        assert claim is not None
+        current, lease = claim
+        barrier.wait()
+        assert worker.finish(current.job_id, lease, outcome, input_sha256=digest)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(publish, ["a" * 64, "b" * 64]))
+
+    results = [queue.command(owner, "create", "create", trial) for owner in owners]
+    final = [queue.get(owner, job.job_id) for owner, job in zip(owners, results, strict=True)]
+    assert sorted(job.status for job in final) == ["completed", "failed"]
+    for job in final:
+        if job.status == "completed":
+            assert job.result == outcome
+            assert job.input_sha256 in {"a" * 64, "b" * 64}
+        else:
+            assert job.result is None
+            assert job.input_sha256 is None

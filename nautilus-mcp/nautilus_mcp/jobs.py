@@ -17,6 +17,7 @@ Persist principal-scoped research commands and fence late worker results.
 """
 
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -171,6 +172,7 @@ class Job(BaseModel):
     created_ns: str
     status: JobStatus
     result: Outcome | None
+    input_sha256: str | None = None
 
 
 class Comparison(BaseModel):
@@ -216,6 +218,12 @@ class Queue:
             );
             CREATE INDEX IF NOT EXISTS jobs_by_owner
                 ON jobs(principal, dataset, created DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS job_inputs (
+                job_id TEXT PRIMARY KEY, dataset TEXT NOT NULL, instrument_id TEXT NOT NULL,
+                digest TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS inputs_by_revision
+                ON job_inputs(dataset, instrument_id);
             CREATE TABLE IF NOT EXISTS commands (
                 principal TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
                 response TEXT NOT NULL, PRIMARY KEY(principal, key)
@@ -295,8 +303,9 @@ class Queue:
 
     def _get(self, db: sqlite3.Connection, principal: str, job_id: str) -> Job:
         row = db.execute(
-            "SELECT trial, created, status, result FROM jobs "
-            "WHERE id=? AND principal=? AND dataset=?",
+            "SELECT trial, created, status, result, digest FROM jobs "
+            "LEFT JOIN job_inputs ON job_inputs.job_id=jobs.id "
+            "WHERE id=? AND principal=? AND jobs.dataset=?",
             (job_id, principal, self.dataset),
         ).fetchone()
 
@@ -310,6 +319,7 @@ class Queue:
             created_ns=str(row[1]),
             status=row[2],
             result=Outcome.model_validate_json(row[3]) if row[3] else None,
+            input_sha256=row[4],
         )
 
     def command(self, principal: str, key: str, action: str, value: str | Trial) -> Job:
@@ -471,26 +481,60 @@ class Queue:
                 ).fetchone(),
             )
 
-    def finish(self, job_id: str, lease: str, result: Outcome | None) -> bool:
+    def finish(
+        self,
+        job_id: str,
+        lease: str,
+        result: Outcome | None,
+        *,
+        input_sha256: str | None = None,
+    ) -> bool:
         """
-        Discard stale and cancelled results including those from previous workers.
+        Publish only current results with matching per-instrument inputs.
         """
+        if input_sha256 is not None and not re.fullmatch(r"[a-f0-9]{64}", input_sha256):
+            raise ValueError("Invalid input digest")
+
         with closing(sqlite3.connect(self.path)) as db, db:
-            return (
-                db.execute(
-                    """UPDATE jobs SET status=?,result=?,lease=NULL,expires=NULL
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT trial FROM jobs WHERE id=? AND lease=? AND dataset=? AND expires>?",
+                (job_id, lease, self.dataset, int(time.time())),
+            ).fetchone()
+
+            if row is None:
+                return False
+
+            instrument = Trial.model_validate_json(row[0]).instrument_id
+
+            if result is not None:
+                prior = db.execute(
+                    "SELECT digest FROM job_inputs WHERE dataset=? AND instrument_id=? LIMIT 1",
+                    (self.dataset, instrument),
+                ).fetchone()
+
+                if prior and prior[0] != input_sha256:
+                    result = None
+
+            changed = db.execute(
+                """UPDATE jobs SET status=?,result=?,lease=NULL,expires=NULL
                 WHERE id=? AND lease=? AND dataset=? AND expires>?""",
-                    (
-                        "completed" if result else "failed",
-                        result.model_dump_json() if result else None,
-                        job_id,
-                        lease,
-                        self.dataset,
-                        int(time.time()),
-                    ),
-                ).rowcount
-                == 1
-            )
+                (
+                    "completed" if result else "failed",
+                    result.model_dump_json() if result else None,
+                    job_id,
+                    lease,
+                    self.dataset,
+                    int(time.time()),
+                ),
+            ).rowcount
+
+            if changed and result is not None and input_sha256 is not None:
+                db.execute(
+                    "INSERT INTO job_inputs VALUES(?,?,?,?)",
+                    (job_id, self.dataset, instrument, input_sha256),
+                )
+            return changed == 1
 
 
 def research_principal(*, remote: bool) -> str:

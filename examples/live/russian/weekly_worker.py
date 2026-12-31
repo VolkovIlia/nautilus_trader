@@ -17,12 +17,17 @@ Run approved WeeklyCash jobs against an operator-selected read-only dataset.
 """
 
 import argparse
+import hashlib
+import json
 import multiprocessing
+import shutil
 import time
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from weekly_backtest import run_fold
+from weekly_catalog import bar_type
 
 from nautilus_trader.persistence import ParquetDataCatalog
 
@@ -46,11 +51,47 @@ def check_data(catalog: Path, trial: Trial) -> None:
         raise ValueError(f"Insufficient weekly coverage: {', '.join(coverage.issues)}")
 
 
-def evaluate(catalog: Path, trial: Trial, sender) -> None:
+def _inputs(root: Path, instrument: str) -> dict[str, str]:
+    files = {}
+
+    for kind, key in [("equity", instrument), ("bars", str(bar_type(instrument)))]:
+        directory = root / "data" / kind / key
+        if directory.resolve(strict=True) != root.resolve(strict=True) / "data" / kind / key:
+            raise ValueError("Unexpected catalog link")
+
+        for path in directory.iterdir():
+            if path.is_symlink() or not path.is_file() or path.suffix != ".parquet":
+                raise ValueError("Unexpected weekly input")
+            with path.open("rb") as stream:
+                files[path.relative_to(root).as_posix()] = hashlib.file_digest(
+                    stream,
+                    "sha256",
+                ).hexdigest()
+    return files
+
+
+def _snapshot(source: Path, target: Path, trial: Trial) -> str:
+    inputs = _inputs(source, trial.instrument_id)
+    for name in inputs:
+        path = target / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, path)
+
+    if inputs != _inputs(target, trial.instrument_id) or inputs != _inputs(
+        source,
+        trial.instrument_id,
+    ):
+        raise ValueError("Weekly inputs changed while copying")
+    manifest = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
+def evaluate(source: Path, catalog: Path, trial: Trial, sender) -> None:
     """
     Run one native fold in a fresh process without accepting code or paths in the trial.
     """
     with sender:
+        digest = _snapshot(source, catalog, trial)
         check_data(catalog, trial)
         result = run_fold(
             catalog,
@@ -61,7 +102,8 @@ def evaluate(catalog: Path, trial: Trial, sender) -> None:
             trial.window(),
             Decimal(trial.fee),
         )
-        sender.send_bytes(Outcome.model_validate(result).model_dump_json().encode())
+        outcome = Outcome.model_validate(result)
+        sender.send_bytes(json.dumps([digest, outcome.model_dump()]).encode())
 
 
 def run_one(queue: Queue, catalog: Path) -> bool:
@@ -74,9 +116,10 @@ def run_one(queue: Queue, catalog: Path) -> bool:
     job, lease = claimed
     context = multiprocessing.get_context("spawn")
     reader, writer = context.Pipe(duplex=False)
-    child = context.Process(target=evaluate, args=(catalog, job.trial, writer))
     result = None
-    with reader, writer:
+    digest = None
+    with reader, writer, TemporaryDirectory(dir=queue.path.parent) as temp:
+        child = context.Process(target=evaluate, args=(catalog, Path(temp), job.trial, writer))
         child.start()
         writer.close()
         deadline = time.monotonic() + 180
@@ -87,7 +130,8 @@ def run_one(queue: Queue, catalog: Path) -> bool:
                 child.join(0.25)
 
             if child.exitcode == 0 and reader.poll():
-                result = Outcome.model_validate_json(reader.recv_bytes())
+                digest, payload = json.loads(reader.recv_bytes())
+                result = Outcome.model_validate(payload)
         finally:
             if child.is_alive():
                 child.terminate()
@@ -96,7 +140,7 @@ def run_one(queue: Queue, catalog: Path) -> bool:
                     child.kill()
             child.join()
             child.close()
-    queue.finish(job.job_id, lease, result)
+    queue.finish(job.job_id, lease, result, input_sha256=digest)
     return True
 
 
