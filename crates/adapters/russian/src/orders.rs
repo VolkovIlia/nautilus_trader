@@ -3532,6 +3532,13 @@ pub(crate) mod tests {
             .call()
     }
 
+    fn observed_instrument_clock(verified: &VerifiedInstrument) -> Rc<RefCell<dyn Clock>> {
+        // The trigger quotes arrive with the verified instrument definition.
+        let clock = VirtualClock::new();
+        clock.set_time(verified.observed_at);
+        Rc::new(RefCell::new(clock))
+    }
+
     fn moex_cache(verified: &VerifiedInstrument, client: ClientId) -> Rc<RefCell<Cache>> {
         cash_cache(verified, client, AccountId::from("TBANK_SANDBOX-account"))
     }
@@ -3586,7 +3593,7 @@ pub(crate) mod tests {
         let (verified, terms) = fixture();
         let id = terms.instrument;
         let client = ClientId::from("TBANK");
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let clock = observed_instrument_clock(&verified);
         let mut cache = moex_cache(&verified, client);
         let mut builder = OrderTestBuilder::new(kind);
         builder
@@ -5142,7 +5149,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orders.jsonl");
         let mut journal = OrderJournal::create(&path, "account").unwrap();
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let clock = observed_instrument_clock(&verified);
         let cache = moex_cache(&verified, client);
         let limit = !matches!(entry_kind, Entry::Market);
         let orders = sized_cash_bracket(
@@ -5558,7 +5565,7 @@ pub(crate) mod tests {
         let id = terms.instrument;
         let client = ClientId::from("TBANK");
         let account = AccountId::from("TBANK_SANDBOX-account");
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let clock = observed_instrument_clock(&verified);
         let mut cache = moex_cache(&verified, client);
         let first = ClientOrderId::from("O-A");
         let second = ClientOrderId::from("O-B");
