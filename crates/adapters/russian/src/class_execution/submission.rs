@@ -7005,6 +7005,7 @@ mod tests {
     #[case::fok(TimeInForce::Fok)]
     fn reported_bond_strategy_stop_waits_for_guarded_release(
         #[case] tif: TimeInForce,
+        #[values(OrderType::StopLimit, OrderType::LimitIfTouched)] kind: OrderType,
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
     ) {
         use nautilus_common::{
@@ -7077,7 +7078,7 @@ mod tests {
         );
         let id = ClientOrderId::from("STRATEGY-BOND-STOP");
         let stop = |trigger, tif| {
-            OrderTestBuilder::new(OrderType::StopLimit)
+            OrderTestBuilder::new(kind)
                 .trader_id(list.trader_id)
                 .strategy_id(list.strategy_id)
                 .instrument_id(instrument)
@@ -7086,7 +7087,13 @@ mod tests {
                 .reduce_only(target.is_some())
                 .quantity(Quantity::from(1))
                 .time_in_force(tif)
-                .trigger_price(Price::from("100.00"))
+                .trigger_price(Price::from(
+                    if kind == OrderType::LimitIfTouched && target.is_some() {
+                        "99.99"
+                    } else {
+                        "100.00"
+                    },
+                ))
                 .price(Price::from(if target.is_some() {
                     "99.75"
                 } else {

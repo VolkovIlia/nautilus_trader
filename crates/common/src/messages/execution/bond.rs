@@ -255,7 +255,10 @@ impl BondCommandLane {
             order.status() == OrderStatus::Released
                 && order.venue_order_id().is_none()
                 && order.filled_qty().is_zero()
-                && stop.order_type == OrderType::StopLimit
+                && matches!(
+                    stop.order_type,
+                    OrderType::StopLimit | OrderType::LimitIfTouched
+                )
                 && stop.emulation_trigger == Some(TriggerType::BidAsk)
                 && stop.ts_init <= command.ts_init
                 && command.ts_init <= limit.ts_init

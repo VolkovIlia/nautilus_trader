@@ -881,7 +881,9 @@ For legacy journals, `reconciliation.request_ids` uses the same alias and
 permissions. It queries each exchange order by execution and placement time,
 even when current bond terms prevent a full comparison. The tool checks
 execution prices, quantities, total amounts and fees against the journal
-before returning counts. Inconsistent evidence fails the entire request.
+before returning counts. Reusing an earlier order's UUID on a different
+exchange order or claiming a local command fails the entire request.
+Changing the spelling of a UUID cannot bypass these checks.
 Keep trading stopped until the full account checks succeed.
 
 ## Read-only production report audits

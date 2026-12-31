@@ -7835,6 +7835,8 @@ def _bond_stop_strategy(
     client: ClientId,
     strategy_id: StrategyId,
     events: list[tuple[str, int]],
+    *,
+    touched: bool = False,
 ) -> Strategy:
     class BondStop(Strategy):
         def on_start(self) -> None:
@@ -7842,8 +7844,13 @@ def _bond_stop_strategy(
 
         def on_quote(self, quote: QuoteTick) -> None:
             if quote.ts_init == 102:
+                factory = (
+                    self.order_factory.limit_if_touched
+                    if touched
+                    else self.order_factory.stop_limit
+                )
                 self.submit_order(
-                    self.order_factory.stop_limit(
+                    factory(
                         bond.id,
                         OrderSide.BUY,
                         Quantity.from_int(10),
@@ -7876,8 +7883,10 @@ def _bond_stop_strategy(
 
 
 @pytest.mark.parametrize("runner", ["engine", "node", "stream", "missing_terms", "unfunded"])
+@pytest.mark.parametrize("touched", [False, True])
 def test_bond_stop_limit_reserves_at_release_and_fills_on_next_quote(
     runner: str,
+    touched: bool,
     tmp_path: Path,
 ) -> None:
     """
@@ -7928,11 +7937,11 @@ def test_bond_stop_limit_reserves_at_release_and_fills_on_next_quote(
             at,
             at,
         )
-        for at, ask in [(102, "64.95"), (103, "65.00"), (104, "65.00")]
+        for at, ask in [(102, "65.05" if touched else "64.95"), (103, "65.00"), (104, "65.00")]
     ]
 
     events: list[tuple[str, int]] = []
-    strategy = _bond_stop_strategy(bond, client, strategy_id, events)
+    strategy = _bond_stop_strategy(bond, client, strategy_id, events, touched=touched)
     wire = json.dumps(replay)
     config = BacktestEngineConfig(bypass_logging=True, run_analysis=False)
     if runner in ("engine", "missing_terms", "unfunded"):
@@ -8206,6 +8215,7 @@ class _MixedStop(Strategy):
     equity_id: InstrumentId
     observed: list
     bond_tif = TimeInForce.GTD
+    touched = False
     execution_client: ClientId | None = None
 
     def on_start(self) -> None:
@@ -8216,14 +8226,18 @@ class _MixedStop(Strategy):
         if event.name not in ("enter", "exit"):
             return
 
+        factory = (
+            self.order_factory.limit_if_touched if self.touched else self.order_factory.stop_limit
+        )
+
         if event.name == "exit":
             self.submit_order(
-                self.order_factory.stop_limit(
+                factory(
                     self.bond_id,
                     OrderSide.SELL,
                     Quantity.from_int(20),
                     price=Price.from_str("64.90"),
-                    trigger_price=Price.from_str("64.90"),
+                    trigger_price=Price.from_str("65.00" if self.touched else "64.90"),
                     trigger_type=TriggerType.BID_ASK,
                     emulation_trigger=TriggerType.BID_ASK,
                     reduce_only=True,
@@ -8245,7 +8259,7 @@ class _MixedStop(Strategy):
             client_id=self.execution_client,
         )
         self.submit_order(
-            self.order_factory.stop_limit(
+            factory(
                 self.bond_id,
                 OrderSide.BUY,
                 Quantity.from_int(20),
@@ -8566,6 +8580,10 @@ class _MixedImmediateExit(_MixedStop):
     def on_start(self) -> None:
         super().on_start()
 
+        # A restart after the final entry fill must restore its pending exit alert.
+        if self.clock.timestamp_ns() < 110 and self.portfolio.net_position(self.bond_id) == 20:
+            self.clock.set_time_alert_ns("exit", 110)
+
         if self.clock.timestamp_ns() < 117:
             self.clock.set_time_alert_ns("retry", 117)
 
@@ -8591,7 +8609,7 @@ class _MixedImmediateExit(_MixedStop):
             )
 
 
-@pytest.mark.parametrize("checkpoint_at", [104, 110, 111, 117])
+@pytest.mark.parametrize("checkpoint_at", [104, 105, 107, 110, 111, 117])
 @pytest.mark.parametrize(
     ("tif", "immediate_units", "filled", "split"),
     [
@@ -8604,12 +8622,14 @@ class _MixedImmediateExit(_MixedStop):
         (TimeInForce.FOK, 20, 20, False),
     ],
 )
+@pytest.mark.parametrize("touched", [False, True])
 def test_mixed_bond_immediate_limit_across_restart(
     tif: TimeInForce,
     immediate_units: int,
     filled: int,
     split: bool,
     checkpoint_at: int,
+    touched: bool,
 ) -> None:
     """
     Recover immediate sell stops and retry any unfilled quantity.
@@ -8620,6 +8640,7 @@ def test_mixed_bond_immediate_limit_across_restart(
     def probe() -> _MixedImmediateExit:
         strategy = _MixedImmediateExit(StrategyConfig(strategy_id=StrategyId("BONDS-001")))
         strategy.exit_tif = tif
+        strategy.touched = touched
         strategy.bond_id = bond.id
         strategy.equity_id = equity.id
         strategy.observed = []
@@ -8642,7 +8663,7 @@ def test_mixed_bond_immediate_limit_across_restart(
                     ts,
                     ts,
                 )
-                for ts, bid in [(103, "64.95"), (111, "64.90")]
+                for ts, bid in [(103, "64.95"), (111, "65.00" if touched else "64.90")]
             ],
         )
         engine.request_mixed_strategy_checkpoint(checkpoint_at)

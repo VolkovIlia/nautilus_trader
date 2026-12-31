@@ -9590,8 +9590,21 @@ The exposure cap permits sales that reduce an existing long. A separate
 read-only production reconciliation matched the broker reports for 20 trades
 and identified seven holdings. Four of 13 retained opening orders had different
 client request IDs on repeated broker reads. None of the four belonged to
-the local order journal. The startup identity check remains mandatory.
+a local submission. The startup identity check remains mandatory.
 No production order was submitted during these checks.
+
+On 31 December 2026 two independent read-only checks matched the 14 opening
+fills and retained the same four request conflicts. Both reads left the 11
+local orders and six local fills unchanged. Modified copies with a one-unit
+quantity change or a one-nanoruble price or fee change failed the comparison.
+A separate full discovery attempt stopped on bond accrual discrepancies.
+
+For seven RUB issues the ISS settlement date was 4 January 2027. The
+broker calendar for that date agreed with ISS. All 14 one-lot buy and sell
+estimates from `GetOrderPrice` agreed with the undated broker reference and
+the calendar for 5 January. This comparison does not establish a settlement
+date for a new trade. Strict discovery still requires agreement on the ISS
+date.
 
 After the upstream merge, simulated LiveNode and BacktestEngine used the
 same strategy on two consecutive T-Bank sandbox quotes for each issue below.

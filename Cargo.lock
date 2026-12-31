@@ -7097,6 +7097,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "url",
+ "uuid",
 ]
 
 [[package]]

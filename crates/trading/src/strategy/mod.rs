@@ -3541,7 +3541,10 @@ where
             };
             anyhow::ensure!(
                 routed
-                    && order.order_type() == OrderType::StopLimit
+                    && matches!(
+                        order.order_type(),
+                        OrderType::StopLimit | OrderType::LimitIfTouched
+                    )
                     && (!order.is_reduce_only() || order.is_sell())
                     && params.as_ref().is_none_or(Params::is_empty)
                     && trigger == TriggerType::BidAsk

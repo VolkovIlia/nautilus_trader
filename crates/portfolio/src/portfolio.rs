@@ -6159,7 +6159,10 @@ fn local_stop_cancellation(cache: &Cache, event: &OrderEventAny) -> bool {
             order.instrument_id() == cancel.instrument_id
                 && order.strategy_id() == cancel.strategy_id
                 && order.trader_id() == cancel.trader_id
-                && order.order_type() == OrderType::StopLimit
+                && matches!(
+                    order.order_type(),
+                    OrderType::StopLimit | OrderType::LimitIfTouched
+                )
                 && order.emulation_trigger().is_some()
                 && order.account_id().is_none()
                 && order.venue_order_id().is_none()
@@ -7848,7 +7851,9 @@ mod tests {
     }
 
     #[rstest]
-    fn bond_local_stop_cancellation_requires_the_cached_unreleased_event() {
+    fn bond_local_stop_cancellation_requires_the_cached_unreleased_event(
+        #[values(OrderType::StopLimit, OrderType::LimitIfTouched)] kind: OrderType,
+    ) {
         use nautilus_model::{
             enums::TriggerType,
             events::{OrderCanceled, OrderEmulated},
@@ -7858,7 +7863,7 @@ mod tests {
         let (bond, fill) = reported_bond_fixture();
         let mut cache = Cache::new(None, None);
         cache.add_instrument(bond).unwrap();
-        let order = OrderTestBuilder::new(OrderType::StopLimit)
+        let order = OrderTestBuilder::new(kind)
             .instrument_id(fill.instrument_id)
             .side(OrderSide::Buy)
             .quantity(Quantity::from(1))

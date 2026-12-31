@@ -1009,7 +1009,7 @@ struct JournalWriter {
     queue_fenced: bool,
     lists: HashMap<OrderListId, AdmittedList>,
     queued: HashMap<ClientOrderId, QueueReceipt>,
-    opening_requests: HashSet<String>,
+    opening_requests: HashMap<String, VenueOrderId>,
     submitted: HashSet<ClientOrderId>,
     requests: HashSet<UUID4>,
     // Keep the original receipt for repeatable native denial after a second crash.
@@ -1022,10 +1022,10 @@ struct JournalWriter {
 impl JournalWriter {
     fn check_opening_identity(&self, client: ClientOrderId, command: UUID4) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.opening_requests.contains(command.as_str())
+            !self.opening_requests.contains_key(command.as_str())
                 && !self
                     .opening_requests
-                    .contains(opening_request_key(client.as_str()).as_ref()),
+                    .contains_key(opening_request_key(client.as_str()).as_ref()),
             "local order conflicts with opening request identity"
         );
         Ok(())
@@ -1306,7 +1306,7 @@ impl JournalWriter {
 
     fn check_unreserved(&self, id: UUID4) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.queued_commands.contains(&id) && !self.opening_requests.contains(id.as_str()),
+            !self.queued_commands.contains(&id) && !self.opening_requests.contains_key(id.as_str()),
             "command reserved by queued or opening order"
         );
         Ok(())
@@ -1328,7 +1328,12 @@ impl JournalWriter {
                 self.opening_requests = history
                     .orders
                     .values()
-                    .map(|order| opening_request_key(&order.request_id).into_owned())
+                    .map(|order| {
+                        (
+                            opening_request_key(&order.request_id).into_owned(),
+                            order.venue_order_id,
+                        )
+                    })
                     .collect();
             }
             Record::ExecutionConflict(_) => self.queue_fenced = true,
@@ -1815,7 +1820,7 @@ impl OrderJournal {
                 queue_fenced: false,
                 lists: HashMap::new(),
                 queued: HashMap::new(),
-                opening_requests: HashSet::new(),
+                opening_requests: HashMap::new(),
                 submitted: HashSet::new(),
                 requests: HashSet::new(),
                 interrupted: HashSet::new(),
@@ -2051,22 +2056,57 @@ impl OrderJournal {
         &self,
         history: &ReconciledSpotHistory,
     ) -> anyhow::Result<()> {
+        self.verify_external_requests(
+            history
+                .orders
+                .values()
+                .map(|order| (order.venue_order_id, order.request_id.as_str())),
+        )
+    }
+
+    // Validate the completed observation under one lock, never across broker reads.
+    pub(crate) fn verify_external_requests<'a>(
+        &self,
+        requests: impl IntoIterator<Item = (VenueOrderId, &'a str)>,
+    ) -> anyhow::Result<()> {
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        anyhow::ensure!(!writer.poisoned, "journal requires manual recovery");
         let clients: HashSet<_> = self
             .clients
             .keys()
+            .chain(writer.queued.keys())
             .map(|id| opening_request_key(id.as_str()))
             .collect();
+        let mut observed = HashSet::new();
 
-        for order in history.orders.values() {
-            if self
-                .request_for_venue(order.venue_order_id.as_str())
-                .is_none()
-            {
+        for (venue, request) in requests {
+            let key = opening_request_key(request);
+            anyhow::ensure!(
+                writer
+                    .opening_requests
+                    .get(key.as_ref())
+                    .is_none_or(|owner| *owner == venue),
+                "historical request belongs to another exchange order"
+            );
+
+            if self.request_for_venue(venue.as_str()).is_none() {
                 anyhow::ensure!(
-                    !clients.contains(opening_request_key(&order.request_id).as_ref()),
+                    !clients.contains(key.as_ref()),
                     "external request conflicts with retained client order ID"
                 );
+
+                if let Ok(command) = request.parse::<UUID4>() {
+                    anyhow::ensure!(
+                        !writer.requests.contains(&command)
+                            && !writer.queued_commands.contains(&command),
+                        "external request conflicts with retained command"
+                    );
+                }
             }
+            anyhow::ensure!(observed.insert(key), "duplicate observed request identity");
         }
         Ok(())
     }
@@ -2502,7 +2542,7 @@ impl OrderJournal {
             && !self.entries.contains_key(&id)
             && !self.cancellations.contains_key(&id)
             && self.writer.lock().is_ok_and(|writer| {
-                !writer.poisoned && !writer.opening_requests.contains(id.as_str())
+                !writer.poisoned && !writer.opening_requests.contains_key(id.as_str())
             })
     }
 
@@ -11911,6 +11951,85 @@ mod tests {
         assert_eq!(journal.has_pending_list_members().unwrap(), !opening_first);
         assert_eq!(journal.rest_spot_baseline().is_some(), opening_first);
         assert!(journal.requests().is_empty());
+
+        if !opening_first {
+            let history = opening_history(&external);
+            assert!(journal.verify_external_clients(&history).is_err());
+            journal
+                .verify_external_clients(&opening_history("unrelated"))
+                .unwrap();
+        }
+    }
+
+    #[rstest::rstest]
+    fn external_request_ownership_survives_restart(
+        #[values(false, true)] production: bool,
+        #[values("4", "5", "7")] version: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opening.jsonl");
+        let anchor = production.then_some(prepared().instrument());
+        let mut journal = OrderJournal::create_scoped(&path, "account", anchor).unwrap();
+        let key = format!("01234567-89ab-{version}def-8123-456789abcdef");
+        let alias = key.to_uppercase().replace('-', "");
+        let history = opening_history(&key);
+        let owner = history.orders["external"].venue_order_id;
+        let other = VenueOrderId::from("other-venue");
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+
+        for _ in 0..2 {
+            journal.verify_external_clients(&history).unwrap();
+            journal
+                .verify_external_requests([(owner, alias.as_str())])
+                .unwrap();
+            let mut swapped = history.clone();
+            swapped.orders.get_mut("external").unwrap().request_id = alias.clone();
+            // The normalization is for collision detection only.
+            assert!(history.verify_legacy_order_identities(&swapped).is_err());
+            swapped.orders.get_mut("external").unwrap().venue_order_id = other;
+            assert!(journal.verify_external_clients(&swapped).is_err());
+            assert!(
+                journal
+                    .verify_external_requests([(owner, "new"), (other, &alias)])
+                    .is_err()
+            );
+            journal
+                .verify_external_requests([(owner, "NEW"), (other, "new")])
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            drop(journal);
+            journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        }
+    }
+
+    #[rstest::rstest]
+    fn external_requests_cannot_reuse_local_commands_or_each_other(
+        #[values("4", "5", "7")] version: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let order = prepared();
+        let command = order.request_id().to_string().to_uppercase();
+        journal.admit_submit(order).unwrap();
+        let a = VenueOrderId::from("external-a");
+        let b = VenueOrderId::from("external-b");
+        assert!(
+            journal
+                .verify_external_requests([(a, command.as_str())])
+                .is_err()
+        );
+        let key = format!("12345678-9abc-{version}def-8123-456789abcdef");
+        let alias = key.replace('-', "");
+        assert!(
+            journal
+                .verify_external_requests([(a, key.as_str()), (b, &alias)])
+                .is_err()
+        );
+        journal
+            .verify_external_requests([(a, key.as_str()), (b, "different")])
+            .unwrap();
     }
 
     #[rstest::rstest]

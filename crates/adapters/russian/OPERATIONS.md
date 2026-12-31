@@ -295,13 +295,13 @@ raise an error. The preview does not reserve funds, consume liquidity or send
 orders. Generic sandbox matching cannot restore open bonds without the original
 dated settlement route.
 
-### Replay a local bond stop-limit with calculated settlement
+### Replay a local bond trigger with calculated settlement
 
 For a standalone bond strategy in BacktestEngine, BacktestNode or the
 local SandboxExecutionClient, use the strategy and execution client
-registered on the bond route. Submit a GTD stop-limit with a future
-expiry, local bid/ask emulation on the same listing, whole lots and
-clean percentage prices on the bond grid.
+registered on the bond route. Submit a GTD stop-limit or limit-if-touched
+order with a future expiry and local bid/ask emulation on the same listing.
+Use whole lots and clean percentage prices on the bond grid.
 
 The emulator holds the stop without reserving cash. Enable
 `StrategyConfig(manage_gtd_expiry=True)` in Python or set
@@ -317,7 +317,7 @@ insufficient funds results in a denial without a submission. Successful
 admission publishes Submitted and Accepted together. With L1 replay,
 only a subsequent quote can fill the limit.
 
-Mixed strategy replay accepts the same GTD stop-limit on a registered
+Mixed strategy replay accepts both GTD triggers on a registered
 bond alongside equities. Provide bid/ask quotes for the trigger, L3
 deltas for execution and a settlement window covering release and fills.
 Working stock orders reduce the cash available to the bond at release.
@@ -359,7 +359,7 @@ Standalone calculated routes still require GTD.
 
 For broker orders, use the guarded route below.
 
-### Hold a stop-limit on a reported bond
+### Hold a local trigger on a reported bond
 
 In a Rust or Python strategy, check
 `cache.has_guarded_bond_route(client_id, instrument_id)` after startup.
@@ -372,9 +372,12 @@ when T-Bank supplies all MOEX data for a Python node, pass
 `routing=RoutingConfig(venues=["MOEX"])` to `LiveNodeBuilder.add_data_client`.
 The explicit execution client does not select a market data source.
 
-Use a standalone stop-limit with local bid/ask emulation on the same
-instrument, whole lots in native units and clean percentage prices on the
-bond grid. Check `cache.supports_guarded_bond_tif(client_id, instrument_id, tif)`
+Use a standalone stop-limit or limit-if-touched order with local bid/ask
+emulation on the same instrument, whole lots in native units and clean
+percentage prices on the bond grid. A limit-if-touched buy triggers when
+the ask falls to or below the trigger. A sale triggers when the bid rises
+to or above it. The released order still has to meet its limit price.
+Check `cache.supports_guarded_bond_tif(client_id, instrument_id, tif)`
 before submitting. The T-Bank sandbox bond client accepts DAY, IOC and FOK
 for the released limit. Production bond admission currently permits DAY only.
 Immediate permissions for shares or currencies do not extend to bonds.
@@ -562,8 +565,15 @@ For private investigation, downcast the Rust error to
 `conflicting_venue_order_ids` and `orders_checked`. These fields are present
 only for the legacy request conflict. The message includes counts only.
 Keep exchange IDs private when comparing the affected orders with broker
-records. A new external request that collides with a retained strategy
-client order ID also stops recovery, even when its order terms are incomplete.
+records. Full recovery and the separate request comparison reject a key
+assigned to another historical exchange order. They also reject external
+requests that claim a local client order ID, submitted command, cancellation
+or queued list command, even when order terms are incomplete.
+
+Collision checks compare RFC variant UUIDs by value, including broker UUIDs
+of versions 5 and 7. Other identifiers remain case sensitive. The journal
+preserves the original request strings. Even a formatting change on the same
+exchange order still appears in the strict request comparison.
 
 This comparison establishes consistency with the old balance. The journal
 cannot independently confirm the identities of postings it never recorded.

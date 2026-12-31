@@ -182,7 +182,7 @@ impl TBankClient {
         );
         opening.validate_opening_orders()?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
-            let mut observed = HashSet::new();
+            let mut observed = Vec::with_capacity(opening.orders.len());
             let mut changed = 0;
 
             for execution in &opening.executions {
@@ -197,12 +197,14 @@ impl TBankClient {
                     self.order_state(body).await
                 })
                 .await?;
-                anyhow::ensure!(
-                    observed.insert(history_recovery::opening_request_key(&request).into_owned()),
-                    "duplicate observed request identity"
-                );
                 changed += usize::from(request != saved.request_id);
+                observed.push((saved.venue_order_id, request));
             }
+            journal.verify_external_requests(
+                observed
+                    .iter()
+                    .map(|(venue, request)| (*venue, request.as_str())),
+            )?;
             Ok((observed.len(), changed))
         })
         .await

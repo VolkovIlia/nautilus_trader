@@ -335,10 +335,15 @@ fn verify_coupon_postings(
 }
 
 // Opening reports expose the original request string as a client order ID.
-// Compare UUID requests by value without rewriting the broker evidence.
+// Broker-generated requests can use UUIDs other than v4. Canonicalize only
+// for collision checks. Evidence and local command types stay unchanged.
 pub(crate) fn opening_request_key(id: &str) -> std::borrow::Cow<'_, str> {
-    if let Ok(uuid) = id.parse::<UUID4>()
-        && uuid.as_str() != id
+    if let Ok(uuid) = uuid::Uuid::try_parse(id)
+        && uuid.get_variant() == uuid::Variant::RFC4122
+        && uuid
+            .hyphenated()
+            .encode_lower(&mut uuid::Uuid::encode_buffer())
+            != id
     {
         return std::borrow::Cow::Owned(uuid.to_string());
     }
