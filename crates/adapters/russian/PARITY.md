@@ -2543,6 +2543,42 @@ A snapshot alone establishes neither broker collateral requirements nor
 option payment treatment. Never use a fresh listing to backfill earlier
 monetary terms or infer clearing times.
 
+For premium options use `provider.load_confirmed_option(snapshot, as_of_ns,
+max_reference_age_ns)`. The original broker listing and the ROPD receipt
+must both be visible and fresh at valuation. The provider compares the
+Moscow last trading date, call or put, underlying, strike, price step and
+monetary tick. The monetary tick includes the underlying multiplier once.
+The returned native option retains broker expiry and payment terms, and
+records the valuation time in `ts_init`. Reference freshness is checked
+when building the definition. Refresh it before reuse. This check does
+not validate option margin or infer a broker permission to trade.
+
+### Indicative currency fixings
+
+Call `MoexIssClient::indicative_rates` in Rust or
+`await MoexHistoryClient().indicative_rates("USD", "2026-12-29", "2026-12-30")`
+in Python. Request the same observations from a strategy with a configured
+ISS client or an instrument-independent custom data catalog.
+
+```python
+kind = DataType("MoexIndicativeRate", None, "USD")
+self.request_data(
+    kind,
+    MOEX_ISS_CLIENT_ID,
+    params={"trade_date_from": "2026-12-29", "trade_date_to": "2026-12-30"},
+)
+```
+
+The identifier is the three-letter base currency. The quote is RUB.
+The page covers up to 31 past Moscow dates inclusive. Published dates,
+times and clearing codes are separate from receipt. Both observation clocks
+record receipt. An offline ISS client declines the network lookup. Use
+`MoexIndicativeRate.from_response` to validate saved pages, then write
+the observations as `CustomData` with the same identifier for catalog replay.
+Different fixings can yield different monetary ticks. Require independent
+contract terms before converting a tick. The adapter does not infer a rate
+from matching amounts or relax the RFUD consistency check.
+
 ### Price variation between published settlements
 
 For a constant signed number of native contracts, use

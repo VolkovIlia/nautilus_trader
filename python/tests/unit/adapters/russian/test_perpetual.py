@@ -28,6 +28,7 @@ from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexContractSnapshot
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexFuturesSettlement
+from nautilus_trader.adapters.russian import MoexIndicativeRate
 from nautilus_trader.adapters.russian import MoexOptionHistory
 from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngine
@@ -477,3 +478,77 @@ def test_contract_snapshot_as_of_strategy_clock(tmp_path: Path, board: str) -> N
         assert Decimal(row.strike) == 280
         assert row.option_type == "C"
         assert row.underlying_asset == "SBER"
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_indicative_rates_replay_on_receipt(tmp_path: Path, visible: bool) -> None:
+    """
+    Filter currency fixings by trade date and receipt in a native request.
+    """
+    at = 1_800_000_000_000_000_001
+    day = "2026-12-30"
+    body = json.dumps(
+        {
+            "securities": {
+                "columns": ["tradedate", "tradetime", "secid", "rate", "clearing"],
+                "data": [
+                    ["2026-12-29", "19:00:00", "USD/RUB", 82.081, "mc"],
+                    [day, "14:00:00", "USD/RUB", 82.081, "tc"],
+                    [day, "19:00:00", "USD/RUB", 83.0028, "mc"],
+                ],
+            },
+            "securities.cursor": {
+                "columns": ["INDEX", "TOTAL", "PAGESIZE"],
+                "data": [[0, 3, 100]],
+            },
+        },
+    ).encode()
+    kind = DataType("MoexIndicativeRate", None, "USD")
+    rows = MoexIndicativeRate.from_response(body, at, "USD", "2026-12-29", day)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_custom_data([CustomData(kind, r) for r in rows])
+    observed = []
+    completed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.request_data(
+                kind,
+                MOEX_ISS_CLIENT_ID,
+                params={"trade_date_from": day, "trade_date_to": day},
+            )
+
+        def on_historical_data(self, data: list[CustomData]) -> None:
+            observed.extend(data)
+
+        def on_data_response(self, response: DataResponse) -> None:
+            completed.append((response.completed, response.failure_reason))
+
+    config = BacktestEngineConfig(
+        bypass_logging=True,
+        run_analysis=False,
+        catalogs=[DataCatalogConfig(path=str(tmp_path))],
+    )
+
+    anchor = _history("RFUD", at if visible else at - 1).observations()[0]
+    engine = BacktestEngine(config)
+    try:
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(
+            [
+                CustomData(
+                    DataType("MoexFuturesSettlement", None, str(anchor.instrument_id)),
+                    anchor,
+                ),
+            ],
+        )
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert completed == [(True, None)]
+    assert all(r.ts_init == r.ts_event == at for r in observed)
+    assert all(r.data.source_sha256 == hashlib.sha256(body).hexdigest() for r in observed)
+    assert [(r.data.clearing, Decimal(r.data.rate)) for r in observed] == (
+        [("tc", Decimal("82.081")), ("mc", Decimal("83.0028"))] if visible else []
+    )

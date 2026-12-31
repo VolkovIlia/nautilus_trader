@@ -222,6 +222,30 @@ class ShareHistory(BaseModel):
     rows: list[ShareSession]
 
 
+class IndicativeFixing(BaseModel):
+    """
+    Distinguish the published clearing code and time from receipt.
+    """
+
+    trade_date: str
+    trade_time: str
+    clearing: Literal["tc", "mc"]
+    rate: str
+    received_ns: str
+    source_sha256: str
+
+
+class IndicativeRates(BaseModel):
+    """
+    Return dated MOEX indicative rates against RUB.
+    """
+
+    source: Literal["moex_iss"] = "moex_iss"
+    base: str
+    quote: Literal["RUB"] = "RUB"
+    rows: list[IndicativeFixing]
+
+
 class ExchangeContract(BaseModel):
     """
     Preserve current exchange fields independently of broker requirements.
@@ -395,6 +419,7 @@ def register_market(
     reader = _MarketReader(catalog, client, lock, trade_cache)
     server.add_tool(reader.history_trades, name="market.history_trades", annotations=READ)
     server.add_tool(reader.share_history, name="market.share_history", annotations=READ)
+    server.add_tool(reader.indicative_rates, name="derivatives.indicative_rates", annotations=READ)
     server.add_tool(reader.iss_contract, name="derivatives.iss_contract", annotations=READ)
     server.add_tool(reader.iss_history, name="derivatives.iss_history", annotations=READ)
     server.add_tool(reader.option_model, name="derivatives.option_model", annotations=READ)
@@ -554,6 +579,47 @@ class _MarketReader:
                     turnover=value,
                 )
                 for day, session, opening, high, low, close, volume, count, value in history.rows
+            ],
+        )
+
+    async def indicative_rates(
+        self,
+        base: Annotated[str, Field(pattern=r"^[A-Z]{3}$")],
+        start: ExchangeDate,
+        end: ExchangeDate,
+    ) -> IndicativeRates:
+        """
+        Read MOEX indicative rates against RUB for up to 31 past Moscow dates.
+
+        Verify the applicable currency and clearing from the contract specification.
+        These observations alone cannot authorize a price or margin adjustment.
+
+        """
+        if self.lock.locked():
+            raise ValueError("Market data request in progress")
+
+        async with self.lock:
+            try:
+                client = MoexHistoryClient(timeout_secs=12)
+                rows = await client.indicative_rates(base, start, end)
+            except (OSError, ValueError, RuntimeError, TypeError):
+                raise ValueError("Invalid or unavailable MOEX indicative rates") from None
+
+        if any(row.base_currency != base for row in rows):
+            raise ValueError("Changed ISS currency")
+
+        return IndicativeRates(
+            base=base,
+            rows=[
+                IndicativeFixing(
+                    trade_date=row.trade_date,
+                    trade_time=row.trade_time,
+                    clearing=row.clearing,
+                    rate=row.rate,
+                    received_ns=str(row.ts_init),
+                    source_sha256=row.source_sha256,
+                )
+                for row in rows
             ],
         )
 

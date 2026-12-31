@@ -4,7 +4,9 @@ use jiff::civil::Date;
 use nautilus_model::data::{CustomData, CustomDataTrait, DataType};
 
 use super::*;
-use crate::moex::{MoexContractSnapshot, MoexFuturesSettlement, MoexOptionSettlement};
+use crate::moex::{
+    MoexContractSnapshot, MoexFuturesSettlement, MoexIndicativeRate, MoexOptionSettlement,
+};
 
 fn dates(request: &RequestCustomData) -> anyhow::Result<(Date, Date)> {
     request
@@ -56,11 +58,25 @@ fn selection(
 
 async fn read(
     client: &MoexIssClient,
-    security: &Security,
+    security: Option<&Security>,
     kind: &DataType,
     range: Option<(Date, Date)>,
     policy: Option<&HistoricalCachePolicy>,
 ) -> anyhow::Result<Vec<CustomData>> {
+    let Some(security) = security else {
+        anyhow::ensure!(
+            !policy.is_some_and(|p| p.offline),
+            "offline ISS client cannot fetch indicative rates"
+        );
+        let (from, to) = range.context("missing indicative dates")?;
+        let base = kind.identifier().context("missing base currency")?;
+        return Ok(client
+            .indicative_rates(base, from, to)
+            .await?
+            .into_iter()
+            .map(|row| CustomData::new(Arc::new(row), kind.clone()))
+            .collect());
+    };
     let Some((from, to)) = range else {
         anyhow::ensure!(
             !policy.is_some_and(|p| p.offline),
@@ -129,7 +145,11 @@ impl RussianHistoryDataClient {
         let Provider::Moex(client, _) = &self.provider else {
             anyhow::bail!("daily observations require ISS");
         };
-        let security = selection(&self.selections, &request.data_type)?;
+        let security = if request.data_type.type_name() == MoexIndicativeRate::type_name_static() {
+            None
+        } else {
+            Some(selection(&self.selections, &request.data_type)?)
+        };
         let snapshot = request.data_type.type_name() == MoexContractSnapshot::type_name_static();
         anyhow::ensure!(
             snapshot == request.current_snapshot()?,
@@ -146,7 +166,7 @@ impl RussianHistoryDataClient {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                result = read(&client, &security, &request.data_type, range, policy.as_ref()) => result,
+                result = read(&client, security.as_ref(), &request.data_type, range, policy.as_ref()) => result,
             };
 
             if cancel.is_cancelled() {

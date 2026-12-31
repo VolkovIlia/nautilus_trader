@@ -46,6 +46,26 @@ pub(super) fn validate(
     Ok(())
 }
 
+pub(super) fn validate_cursor(cursor: &Table, length: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cursor.columns == ["INDEX", "TOTAL", "PAGESIZE"]
+            && cursor.data.len() == 1
+            && cursor.data[0].len() == 3,
+        "invalid ISS daily schema"
+    );
+    let page = &cursor.data[0];
+    let count = u64::try_from(length)?;
+    anyhow::ensure!(
+        page[0].as_u64() == Some(0)
+            && page[1].as_u64() == Some(count)
+            && page[2]
+                .as_u64()
+                .is_some_and(|size| size > 0 && size >= count),
+        "incomplete ISS daily page"
+    );
+    Ok(())
+}
+
 impl DailyBoard {
     pub(super) fn decode<T>(
         &self,
@@ -62,23 +82,8 @@ impl DailyBoard {
             "oversized ISS daily response"
         );
         let Response { history, cursor } = serde_json::from_slice(bytes)?;
-        anyhow::ensure!(
-            history.columns == self.columns
-                && cursor.columns == ["INDEX", "TOTAL", "PAGESIZE"]
-                && cursor.data.len() == 1
-                && cursor.data[0].len() == 3,
-            "invalid ISS daily schema"
-        );
-        let page = &cursor.data[0];
-        let count = u64::try_from(history.data.len())?;
-        anyhow::ensure!(
-            page[0].as_u64() == Some(0)
-                && page[1].as_u64() == Some(count)
-                && page[2]
-                    .as_u64()
-                    .is_some_and(|size| size > 0 && size >= count),
-            "incomplete ISS daily page"
-        );
+        anyhow::ensure!(history.columns == self.columns, "invalid ISS daily schema");
+        validate_cursor(&cursor, history.data.len())?;
         let mut rows = Vec::new();
         let mut previous = None;
 

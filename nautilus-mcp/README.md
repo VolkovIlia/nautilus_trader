@@ -681,6 +681,12 @@ Consult the session calendar before comparing with intraday data. The
 weekend may belong to a later trading date. This query does not resolve
 a broker UID or certify the underlying sequence of trades.
 
+Call `derivatives.indicative_rates` with `base` (for example `USD`),
+`start` and `end` for up to 31 past Moscow dates. Each rate against RUB
+retains its trading date, time, ISS clearing code, receipt and source digest.
+Use the applicable specification to select the fixing. Numerical agreement
+alone cannot confirm the currency or clearing convention for a contract.
+
 Use `derivatives.iss_contract` with `board` and `secid` to read current
 RFUD or ROPD price steps, step values, contract dates and margin fields.
 Check `last_trade_date` and `im_time_moscow` separately from `received_ns`.

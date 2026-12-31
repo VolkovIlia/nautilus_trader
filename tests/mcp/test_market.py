@@ -31,6 +31,7 @@ from nautilus_mcp import market
 from nautilus_mcp.server import Catalog
 
 from nautilus_trader.adapters.russian import MoexContractSnapshot
+from nautilus_trader.adapters.russian import MoexIndicativeRate
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.model import AggressorSide
@@ -165,7 +166,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 13
+        assert len(tools) == 14
         assert {tool.name for tool in tools} == {
             "market.history_bars",
             "market.history_trades",
@@ -176,6 +177,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
             "market.session_close",
             "market.recent_trades",
             "derivatives.futures_history",
+            "derivatives.indicative_rates",
             "derivatives.iss_contract",
             "derivatives.iss_history",
             "derivatives.option_history",
@@ -826,6 +828,49 @@ async def test_history_bars_iss_listing(
         security.assert_called_with(*route, "TEST")
         iss.history.assert_awaited_once()
         broker.history.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_indicative_rates(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Preserve currency, clearing and receipt through the read-only transport.
+    """
+    server, broker = feed
+    client = Mock()
+    monkeypatch.setattr(market, "MoexHistoryClient", lambda timeout_secs: client)
+    body = (
+        b'{"securities":{"columns":["tradedate","tradetime","secid","rate","clearing"],'
+        b'"data":[["2026-12-30","19:00:00","USD/RUB",83.00280,"mc"]]},'
+        b'"securities.cursor":{"columns":["INDEX","TOTAL","PAGESIZE"],"data":[[0,1,100]]}}'
+    )
+    day = "2026-12-30"
+    at = 1_800_000_000_000_000_001
+    rows = MoexIndicativeRate.from_response(body, at, "USD", day, day)
+    client.indicative_rates = AsyncMock(return_value=rows)
+    method = "derivatives.indicative_rates"
+    query = {"base": "USD", "start": day, "end": day}
+    async with create_connected_server_and_client_session(server) as session:
+        assert (await session.call_tool(method, query | {"base": "../"})).isError
+        client.indicative_rates.assert_not_awaited()
+        result = await session.call_tool(method, query)
+        data = result.structuredContent
+        assert data is not None
+        assert data["base"] == "USD"
+        assert data["quote"] == "RUB"
+        (row,) = data["rows"]
+        assert row["clearing"] == "mc"
+        assert row["rate"] == "83.00280"
+        assert row["received_ns"] == str(at)
+        assert row["source_sha256"] == rows[0].source_sha256
+        assert (await session.call_tool(method, query | {"base": "CNY"})).isError
+        client.indicative_rates.side_effect = RuntimeError("private diagnostic")
+        result = await session.call_tool(method, query)
+        assert result.isError
+        assert "private diagnostic" not in str(result.content)
+        broker.moex_instruments_by_uid.assert_not_awaited()
 
 
 @pytest.mark.asyncio

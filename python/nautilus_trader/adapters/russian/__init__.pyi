@@ -24,6 +24,7 @@ __all__ = [
     "MoexFuturesHistory",
     "MoexFuturesSettlement",
     "MoexHistoryClient",
+    "MoexIndicativeRate",
     "MoexOptionHistory",
     "MoexOptionSettlement",
     "MoexSecurity",
@@ -373,6 +374,9 @@ class MoexHistoryClient:
     def option_history(
         self, secid: str, start: str, end: str
     ) -> typing.Awaitable[MoexOptionHistory]: ...
+    def indicative_rates(
+        self, base: str, start: str, end: str
+    ) -> typing.Awaitable[list[MoexIndicativeRate]]: ...
     def contract_board(self, board: str) -> typing.Awaitable[list[MoexContractSnapshot]]: ...
     def contract_snapshot(
         self, board: str, secid: str
@@ -427,6 +431,48 @@ class MoexHistoryClient:
         cache_directory: str | os.PathLike | pathlib.Path | None = None,
         offline: bool = False,
     ) -> typing.Awaitable[list[tuple[str, str, MoexCandleHistory]]]: ...
+
+@typing.final
+class MoexIndicativeRate:
+    @property
+    def base_currency(self) -> str: ...
+    @property
+    def trade_date(self) -> str: ...
+    @property
+    def trade_time(self) -> str: ...
+    @property
+    def clearing(self) -> str: ...
+    @property
+    def rate(self) -> typing.Any: ...
+    @property
+    def source_sha256(self) -> str: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def ts_init(self) -> int: ...
+    @classmethod
+    def decode_record_batch_py(
+        cls, metadata: typing.Mapping[str, str], py_batch: typing.Any
+    ) -> typing.Any: ...
+    def encode_record_batch_py(self, items: list) -> typing.Any: ...
+    def __new__(
+        cls,
+        base_currency: str,
+        trade_date: str,
+        trade_time: str,
+        clearing: str,
+        rate: typing.Any,
+        source_sha256: str,
+        ts_event: int,
+        ts_init: int,
+    ) -> MoexIndicativeRate: ...
+    def to_json(self) -> str: ...
+    @classmethod
+    def from_json(cls, data: typing.Any) -> typing.Any: ...
+    @staticmethod
+    def from_response(
+        response: bytes, received_ns: int, base: str, start: str, end: str
+    ) -> list[MoexIndicativeRate]: ...
 
 @typing.final
 class MoexOptionHistory:
@@ -1684,6 +1730,9 @@ class TBankInstrumentProvider:
         | model.FuturesContract
         | model.OptionContract
     ): ...
+    def load_confirmed_option(
+        self, snapshot: MoexContractSnapshot, as_of_ns: int, max_reference_age_ns: int
+    ) -> model.OptionContract: ...
     def confirmed_futures_margin(
         self,
         snapshot: MoexContractSnapshot,

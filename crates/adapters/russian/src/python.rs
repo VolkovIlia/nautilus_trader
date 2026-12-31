@@ -73,8 +73,8 @@ use crate::{
     history_cache::HistoryCache,
     market::{MarketMapping, TradeHistory, TradingStatus},
     moex::{
-        IssHistory, IssVolumeUnit, MoexContractSnapshot, MoexFuturesSettlement, MoexIssClient,
-        MoexOptionSettlement, Security, register_moex_settlements,
+        IssHistory, IssVolumeUnit, MoexContractSnapshot, MoexFuturesSettlement, MoexIndicativeRate,
+        MoexIssClient, MoexOptionSettlement, Security, register_moex_settlements,
     },
     order_journal::{OpeningOrderCoverage, OrderJournal, OrderSubmission, SubmissionSource},
     production_cash::{
@@ -671,6 +671,26 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Return the dated derivative-market fixings for a currency against RUB.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[MoexIndicativeRate]]", imports = ("typing",)))]
+    fn indicative_rates<'py>(
+        &self,
+        py: Python<'py>,
+        base: String,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let from = derivative_date(start)?;
+        let till = derivative_date(end)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .indicative_rates(&base, from, till)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Fetch a projected board with all RFUD or ROPD listings.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[MoexContractSnapshot]]", imports = ("typing",)))]
     fn contract_board<'py>(&self, py: Python<'py>, board: String) -> PyResult<Bound<'py, PyAny>> {
@@ -1099,6 +1119,30 @@ type PySettlement = (
     Option<String>,
     Option<u64>,
 );
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl MoexIndicativeRate {
+    /// Decode the currency-specific page with its original receipt timestamp.
+    #[staticmethod]
+    #[pyo3(name = "from_response")]
+    fn py_from_response(
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        base: &str,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Vec<Self>> {
+        Self::from_response(
+            response,
+            received_ns.into(),
+            base,
+            derivative_date(start)?,
+            derivative_date(end)?,
+        )
+        .map_err(to_pyvalue_err)
+    }
+}
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
@@ -6022,6 +6066,18 @@ impl PyTBankInstrumentProvider {
             .load_reference(instrument_id, source, observed_at_ns.into())
             .map_err(to_pyvalue_err)?;
         instrument_any_to_pyobject(py, item)
+    }
+
+    /// Confirm a retained premium option against a time-bounded ROPD snapshot.
+    fn load_confirmed_option(
+        &self,
+        snapshot: &MoexContractSnapshot,
+        as_of_ns: u64,
+        max_reference_age_ns: u64,
+    ) -> PyResult<OptionContract> {
+        self.universe
+            .load_confirmed_option(snapshot, as_of_ns.into(), max_reference_age_ns)
+            .map_err(to_pyvalue_err)
     }
 
     /// Return confirmed buy and sell margin in RUB and the inclusive deadline.
@@ -10962,15 +11018,18 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<MoexContractSnapshot>()?;
+    m.add_class::<MoexIndicativeRate>()?;
     m.add_class::<MoexFuturesSettlement>()?;
     m.add_class::<MoexOptionSettlement>()?;
     register_moex_settlements();
     ensure_rust_extractor_registered::<MoexContractSnapshot>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<MoexIndicativeRate>().map_err(to_pyruntime_err)?;
     ensure_rust_extractor_registered::<MoexFuturesSettlement>().map_err(to_pyruntime_err)?;
     ensure_rust_extractor_registered::<MoexOptionSettlement>().map_err(to_pyruntime_err)?;
 
     for name in [
         MoexContractSnapshot::type_name_static(),
+        MoexIndicativeRate::type_name_static(),
         MoexFuturesSettlement::type_name_static(),
         MoexOptionSettlement::type_name_static(),
     ] {

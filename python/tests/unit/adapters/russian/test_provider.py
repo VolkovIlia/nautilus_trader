@@ -6049,6 +6049,63 @@ def test_derivative_trading_window_rejects_invalid_end(last: str) -> None:
         TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
 
 
+def test_confirmed_option_checks_ropd_contract_and_multiplier(tmp_path: Path) -> None:
+    """
+    Match both reference clocks and the monetary tick before replay.
+    """
+    listing = _premium_option_listing() | {"lastTradeDate": "1970-12-31T12:00:00Z"}
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["option", listing]]), 100)
+    provider = TBankInstrumentProvider.from_snapshot_json(provider.snapshot_json())
+
+    def snapshot(**changes: object) -> MoexContractSnapshot:
+        fields = {
+            "SECID": "OPT",
+            "BOARDID": "ROPD",
+            "MINSTEP": 0.01,
+            "STEPPRICE": 1,
+            "LASTTRADEDATE": "1970-12-31",
+            "LASTDELDATE": "1971-01-01",
+            "IMTIME": None,
+            "IMNP": None,
+            "IMP": None,
+            "IMBUY": None,
+            "STRIKE": 270,
+            "OPTIONTYPE": "P",
+            "UNDERLYINGASSET": "SBER",
+        }
+
+        data = [[changes.get(name, fields[name]) for name in fields]]
+        body = json.dumps({"securities": {"columns": list(fields), "data": data}})
+        return MoexContractSnapshot.from_response(body.encode(), 110, "ROPD", "OPT")
+
+    observed = snapshot()
+    load = provider.load_confirmed_option
+    contract = load(observed, 120, 20)
+    assert contract.ts_init == 120
+    assert contract.multiplier.as_decimal() == 100
+    assert contract.info["moex_ropd_source_sha256"] == observed.source_sha256
+    assert contract.info["moex_ropd_step_price"] == "1"
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([contract])
+    (stored,) = catalog.instruments([str(contract.id)])
+    assert stored.info == contract.info
+
+    for at in (109, 121):
+        with pytest.raises(ValueError, match="stale or invalid ROPD"):
+            load(observed, at, 20)
+
+    for change in [
+        {"STEPPRICE": 0.01},
+        {"MINSTEP": 0.02},
+        {"STRIKE": 271},
+        {"UNDERLYINGASSET": "SBERP"},
+        {"OPTIONTYPE": "C"},
+        {"LASTTRADEDATE": "1970-12-30"},
+    ]:
+        with pytest.raises(ValueError, match="ROPD"):
+            load(snapshot(**change), 120, 20)
+
+
 def test_option_premium_terms_preserve_dates_and_apply_multiplier_once() -> None:
     """
     Keep native option quantities when deriving the monetary tick.

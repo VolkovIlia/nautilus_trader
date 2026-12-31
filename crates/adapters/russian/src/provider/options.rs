@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use nautilus_core::UnixNanos;
+use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     data::{
         BlackScholesGreeksResult,
@@ -16,14 +16,15 @@ use nautilus_model::{
     types::{Currency, Money},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
-    InstrumentFamily, InstrumentManifest, TBankInstrumentUniverse, VerifiedInstrument,
-    derivative_price::DerivativePrice,
+    DerivativeTradingWindow, InstrumentFamily, InstrumentManifest, TBankInstrumentUniverse,
+    VerifiedInstrument, derivative_price::DerivativePrice,
 };
 use crate::{
     live_instruments::money,
+    moex::MoexContractSnapshot,
     orders::PreparedOrder,
     production_cash::{OrderFunding, ProductionOrderPreviewRequest},
     tbank::{Environment, TBankClient, integer},
@@ -59,6 +60,105 @@ pub(crate) fn premium_terms(
 }
 
 impl TBankInstrumentUniverse {
+    /// Rebuild a premium option from a retained T-Bank listing and a fresh ROPD
+    /// snapshot. The broker supplies payment and exercise terms. ROPD confirms
+    /// the trading date, underlying, strike, direction and both tick amounts.
+    ///
+    /// # Errors
+    /// Returns an error if either listing is unavailable, expired or inconsistent.
+    pub fn load_confirmed_option(
+        &self,
+        snapshot: &MoexContractSnapshot,
+        as_of: UnixNanos,
+        max_reference_age_ns: u64,
+    ) -> anyhow::Result<OptionContract> {
+        let id = snapshot.instrument_id;
+        let source = self
+            .derivative_source(id)?
+            .context("missing retained option listing")?;
+        let (item, book) = self.archived_contract(source)?;
+        let window = DerivativeTradingWindow::from_listing(&item.source["instrument"])?;
+        let last = jiff::Timestamp::from_nanosecond(i128::from(window.last_trade.as_u64()))?
+            .to_zoned(jiff::tz::TimeZone::get("Europe/Moscow")?)
+            .date();
+        anyhow::ensure!(
+            item.manifest.family == InstrumentFamily::Option
+                && item.manifest.mapping.instrument == id
+                && item.manifest.mapping.lot_size == 1
+                && snapshot.board == "ROPD"
+                && id.to_string().ends_with("-SPBOPT.MOEX")
+                && snapshot.last_trade_date == last.to_string()
+                && window.contains(as_of),
+            "ROPD listing or trading window mismatch"
+        );
+        anyhow::ensure!(
+            snapshot.ts_event == snapshot.ts_init
+                && !snapshot.ts_init.is_zero()
+                && item.observed_at <= as_of
+                && snapshot.ts_init <= as_of
+                && max_reference_age_ns > 0
+                && as_of.as_u64() - item.observed_at.min(snapshot.ts_init).as_u64()
+                    <= max_reference_age_ns
+                && snapshot.source_sha256.len() == 64
+                && snapshot
+                    .source_sha256
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "stale or invalid ROPD reference"
+        );
+        let definition = crate::live_instruments::definition(&item, &book, None)?;
+        let InstrumentAny::OptionContract(mut leg) = definition.instrument else {
+            anyhow::bail!("expected an option contract");
+        };
+        let direction = match leg.option_kind {
+            OptionKind::Call => "C",
+            OptionKind::Put => "P",
+        };
+        anyhow::ensure!(
+            leg.quote_currency == Currency::RUB()
+                && leg.strike_currency == Currency::RUB()
+                && leg.settlement_currency == Currency::RUB()
+                && snapshot.option_type.as_deref() == Some(direction)
+                && snapshot.underlying_asset.as_deref() == Some(leg.underlying.as_str())
+                && snapshot.strike == Some(leg.strike_price.as_decimal()),
+            "ROPD option economics mismatch"
+        );
+        let terms = book.resolve(id, as_of, as_of)?;
+        let premium = premium_terms(&item.manifest, terms.money)?;
+        anyhow::ensure!(
+            snapshot.min_step == premium.price_increment
+                && premium.quotation
+                    == QuoteConvention::Points {
+                        tick_value: snapshot.step_price
+                    },
+            "ROPD premium grid mismatch"
+        );
+        leg.ts_init = as_of;
+        leg.info = Some(Params::new(
+            [
+                (
+                    "moex_ropd_source_sha256".to_owned(),
+                    json!(snapshot.source_sha256),
+                ),
+                (
+                    "moex_ropd_received_ns".to_owned(),
+                    json!(snapshot.ts_init.as_u64()),
+                ),
+                (
+                    "moex_ropd_last_trade_date".to_owned(),
+                    json!(snapshot.last_trade_date),
+                ),
+                (
+                    "moex_ropd_step_price".to_owned(),
+                    json!(snapshot.step_price.normalize().to_string()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        Ok(leg)
+    }
+
     /// Reprice an observed premium per underlying share using the selected contract.
     ///
     /// This retrospective scenario uses the retained listing and explicit annual rates.
