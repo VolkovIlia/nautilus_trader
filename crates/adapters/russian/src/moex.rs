@@ -2,12 +2,12 @@
 mod amortization;
 mod board;
 mod bonds;
-mod futures;
+mod derivatives;
 
 use anyhow::Context;
 pub use board::{IssShareBoard, ShareListing};
 pub use bonds::{BondListing, IssBondBoard};
-pub use futures::{FuturesSettlement, IssFuturesHistory};
+pub use derivatives::{FuturesSettlement, IssFuturesHistory, IssOptionHistory, OptionSettlement};
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};

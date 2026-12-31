@@ -314,14 +314,35 @@ impl PyMoexHistoryClient {
         end: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
-        let from = futures_date(start)?;
-        let till = futures_date(end)?;
+        let from = derivative_date(start)?;
+        let till = derivative_date(end)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let inner = client
                 .futures_history(&secid, from, till)
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyMoexFuturesHistory { inner })
+        })
+    }
+
+    /// Retrieve up to 31 past Moscow dates of ROPD settlements, inclusive.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexOptionHistory]", imports = ("typing",)))]
+    fn option_history<'py>(
+        &self,
+        py: Python<'py>,
+        secid: String,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let from = derivative_date(start)?;
+        let till = derivative_date(end)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .option_history(&secid, from, till)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyMoexOptionHistory { inner })
         })
     }
 
@@ -636,7 +657,7 @@ impl PyMoexBondBoard {
     }
 }
 
-fn futures_date(text: &str) -> PyResult<jiff::civil::Date> {
+fn derivative_date(text: &str) -> PyResult<jiff::civil::Date> {
     let date = text.parse::<jiff::civil::Date>().map_err(to_pyvalue_err)?;
     if date.to_string() != text {
         return Err(to_pyvalue_err("expected YYYY-MM-DD"));
@@ -679,8 +700,8 @@ impl PyMoexFuturesHistory {
             response,
             received_ns.into(),
             secid,
-            futures_date(start)?,
-            futures_date(end)?,
+            derivative_date(start)?,
+            derivative_date(end)?,
         )
         .map_err(to_pyvalue_err)?;
         Ok(Self { inner })
@@ -699,6 +720,86 @@ impl PyMoexFuturesHistory {
                     row.swap_rate_rub.map(|v| v.to_string()),
                     row.swap_rate_curr.map(|v| v.to_string()),
                     row.open_position,
+                )
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn secid(&self) -> &str {
+        &self.inner.secid
+    }
+
+    #[getter]
+    fn received_ns(&self) -> u64 {
+        self.inner.received_at.as_u64()
+    }
+
+    #[getter]
+    fn source_sha256(&self) -> &str {
+        &self.inner.source_sha256
+    }
+}
+
+type PyOptionSettlement = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<u64>,
+    Option<String>,
+    u64,
+    u64,
+);
+
+/// Daily ROPD history with option marks and trade observations and original receipt clock.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "MoexOptionHistory",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyMoexOptionHistory {
+    inner: crate::moex::IssOptionHistory,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexOptionHistory {
+    /// Decode a bounded ROPD response for the given inclusive Moscow dates.
+    #[staticmethod]
+    fn from_response(
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        secid: &str,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Self> {
+        let inner = crate::moex::IssOptionHistory::from_response(
+            response,
+            received_ns.into(),
+            secid,
+            derivative_date(start)?,
+            derivative_date(end)?,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Date, settlement, theoretical price, open interest, traded close, volume and trade count.
+    #[getter]
+    fn rows(&self) -> Vec<PyOptionSettlement> {
+        self.inner
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.trade_date.to_string(),
+                    row.settle_price.map(|v| v.to_string()),
+                    row.theoretical_price.map(|v| v.to_string()),
+                    row.open_position,
+                    row.traded_close.map(|v| v.to_string()),
+                    row.volume,
+                    row.num_trades,
                 )
             })
             .collect()
@@ -10033,6 +10134,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<PyMoexFuturesHistory>()?;
+    m.add_class::<PyMoexOptionHistory>()?;
     m.add_class::<PyMoexShareBoard>()?;
     m.add_class::<PyMoexBondBoard>()?;
     m.add_class::<PyTBankCandleHistory>()?;

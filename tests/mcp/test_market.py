@@ -164,7 +164,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 7
+        assert len(tools) == 8
         assert {tool.name for tool in tools} == {
             "market.history_bars",
             "market.current_quotes",
@@ -173,6 +173,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
             "market.session_close",
             "market.recent_trades",
             "derivatives.futures_history",
+            "derivatives.option_history",
         }
 
         for tool in tools:
@@ -452,20 +453,22 @@ async def test_history_bars(
         assert "private diagnostic" not in str(failure.content)
 
 
-@pytest.mark.asyncio
-async def test_rfud_funding_amounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """
-    Preserve signed daily funding, missing values, and the ISS receipt clock.
-    """
-    from nautilus_trader.adapters.russian import MoexFuturesHistory
-
+def _derivative_feed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    family: str,
+    ticker: str,
+    board: str,
+    uid: str,
+) -> tuple[FastMCP, Mock, Mock]:
     row = {
-        "family": "Futures",
-        "uid": "future",
-        "ticker": "USDRUBF",
+        "family": family,
+        "uid": uid,
+        "ticker": ticker,
         "figi": None,
-        "board": "SPBFUT",
-        "native_id": "USDRUBF-SPBFUT.MOEX",
+        "board": board,
+        "native_id": f"{ticker}-{board}.MOEX",
         "broker_lot": 1,
         "broker_tick": "0.01",
         "api_trade_available": True,
@@ -477,11 +480,29 @@ async def test_rfud_funding_amounts(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     broker = Mock(spec=TBankHistoryClient)
     broker.with_direct_lookups.return_value = broker
     provider = Mock(spec=TBankInstrumentProvider)
-    provider.mappings = [(InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"), "future", 2, 0, 1)]
+    provider.mappings = [(InstrumentId.from_str(f"{ticker}-{board}.MOEX"), uid, 2, 0, 1)]
     broker.moex_instruments_by_uid = AsyncMock(return_value=provider)
     server = FastMCP("sandbox")
     market.register_market(server, Catalog(path), broker, asyncio.Lock())
     monkeypatch.setattr(market, "time", SimpleNamespace(time_ns=lambda: NOW))
+    return server, broker, provider
+
+
+@pytest.mark.asyncio
+async def test_rfud_funding_amounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Preserve signed daily funding, missing values, and the ISS receipt clock.
+    """
+    from nautilus_trader.adapters.russian import MoexFuturesHistory
+
+    server, broker, provider = _derivative_feed(
+        tmp_path,
+        monkeypatch,
+        family="Futures",
+        ticker="USDRUBF",
+        board="SPBFUT",
+        uid="future",
+    )
     raw = json.dumps(
         {
             "history": {
@@ -533,7 +554,7 @@ async def test_rfud_funding_amounts(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         data = result.structuredContent
         assert data is not None
         assert data["board"] == "RFUD"
-        assert data["instrument_id"] == row["native_id"]
+        assert data["instrument_id"] == "USDRUBF-SPBFUT.MOEX"
         assert data["received_ns"] == str(NOW)
         assert data["source_sha256"] == history.source_sha256
         first, second = data["rows"]
@@ -549,3 +570,72 @@ async def test_rfud_funding_amounts(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         failure = await session.call_tool(method, query)
         assert failure.isError
         assert "private diagnostic" not in str(failure.content)
+
+
+@pytest.mark.asyncio
+async def test_ropd_option_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Check listing scope and preserve zero activity without fabricating a traded price.
+    """
+    from nautilus_trader.adapters.russian import MoexOptionHistory
+
+    server, broker, provider = _derivative_feed(
+        tmp_path,
+        monkeypatch,
+        family="Options",
+        ticker="SR280CA7",
+        board="SPBOPT",
+        uid="option",
+    )
+    raw = json.dumps(
+        {
+            "history": {
+                "columns": [
+                    "BOARDID",
+                    "SECID",
+                    "TRADEDATE",
+                    "SETTLEPRICE",
+                    "THEOR_PRICE",
+                    "OPENPOSITION",
+                    "CLOSE",
+                    "VOLUME",
+                    "NUMTRADES",
+                ],
+                "data": [
+                    ["ROPD", "SR280CA7", "2026-12-29", 3.41, 3.54, 10, 0, 0, 0],
+                    ["ROPD", "SR280CA7", "2026-12-30", 3.56, 4, 95844, 2.87, 2956, 15],
+                ],
+            },
+            "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 2, 100]]},
+        },
+    ).encode()
+    client = Mock()
+    history = MoexOptionHistory.from_response(raw, NOW, "SR280CA7", "2026-12-29", "2026-12-30")
+    client.option_history = AsyncMock(return_value=history)
+    monkeypatch.setattr(market, "MoexHistoryClient", Mock(return_value=client))
+    query = {"uid": "option", "start": "2026-12-29", "end": "2026-12-30"}
+    method = "derivatives.option_history"
+    async with create_connected_server_and_client_session(server) as session:
+        assert (await session.call_tool("derivatives.futures_history", query)).isError
+        broker.moex_instruments_by_uid.assert_not_awaited()
+        provider.derivative_trading_window_ns.return_value = (1_798_405_200_000_000_000, NOW, NOW)
+        assert (await session.call_tool(method, query | {"start": "2026-12-27"})).isError
+        client.option_history.assert_not_awaited()
+        result = await session.call_tool(method, query)
+        assert not result.isError, result.content
+        data = result.structuredContent
+        assert data is not None
+        assert data["board"] == "ROPD"
+        assert data["instrument_id"] == "SR280CA7-SPBOPT.MOEX"
+        assert data["received_ns"] == str(NOW)
+        assert data["source_sha256"] == history.source_sha256
+        first, second = data["rows"]
+        assert first["theoretical_price"] == "3.54"
+        assert first["traded_close"] is None
+        assert first["volume"] == first["num_trades"] == "0"
+        assert second["traded_close"] == "2.87"
+        assert second["settle_price"] == "3.56"
+        assert second["open_position"] == "95844"
+        assert second["volume"] == "2956"
+        assert second["num_trades"] == "15"
+        client.option_history.assert_awaited_once_with("SR280CA7", query["start"], query["end"])

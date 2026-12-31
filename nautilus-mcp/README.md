@@ -336,6 +336,14 @@ separately. The response includes the source archive digest. The receipt
 clock reflects the download. For historical replay use a versioned catalog
 with an explicit availability policy. Remote reads leave it unchanged.
 
+Use `derivatives.option_history` with a current SPBOPT option `uid` and
+inclusive `start` and `end` dates (YYYY-MM-DD, up to 31 past Moscow dates).
+Each ROPD row keeps the settlement and theoretical price separate from
+`traded_close`. On days without trades the latter is null, including when
+ISS sends a zero placeholder. Check `volume`, `num_trades` and `open_position`
+before using a mark. A daily mark cannot establish fills or historical Greeks.
+The server checks the contract's trading window before requesting the series.
+
 Use `derivatives.futures_history` with a current SPBFUT futures `uid` and
 inclusive `start` and `end` dates (YYYY-MM-DD, up to 31 past Moscow dates).
 The native client requests the corresponding RFUD security on MOEX ISS.

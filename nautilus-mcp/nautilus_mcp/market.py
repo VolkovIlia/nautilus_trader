@@ -65,8 +65,8 @@ MaxAge = Annotated[int, Field(strict=True, ge=1, le=60)]
 SECOND = 1_000_000_000
 MAX_CANDLES = 240
 MOSCOW = ZoneInfo("Europe/Moscow")
-FIRST_RFUD_YEAR = 2015
-MAX_RFUD_DAYS = 31
+FIRST_DERIVATIVE_YEAR = 2015
+MAX_DERIVATIVE_DAYS = 31
 
 
 ExchangeDate = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
@@ -97,6 +97,35 @@ class FuturesHistory(BaseModel):
     received_ns: str
     source_sha256: str
     rows: list[Settlement]
+
+
+class OptionSettlement(BaseModel):
+    """
+    Separate exchange marks from traded closes.
+    """
+
+    trade_date: str
+    settle_price: str | None
+    theoretical_price: str | None
+    open_position: str | None
+    traded_close: str | None
+    volume: str
+    num_trades: str
+
+
+class OptionHistory(BaseModel):
+    """
+    Identify the exchange series and the verified broker contract.
+    """
+
+    uid: str
+    instrument_id: str
+    source: Literal["moex_iss"] = "moex_iss"
+    board: Literal["ROPD"] = "ROPD"
+    secid: str
+    received_ns: str
+    source_sha256: str
+    rows: list[OptionSettlement]
 
 
 class HistoricalBars(BaseModel):
@@ -185,6 +214,7 @@ def register_market(
     Restrict broker reads to unique catalog listings with matching native lot sizes.
     """
     reader = _MarketReader(catalog, client, lock)
+    server.add_tool(reader.option_history, name="derivatives.option_history", annotations=READ)
     server.add_tool(reader.futures_history, name="derivatives.futures_history", annotations=READ)
     server.add_tool(reader.history_bars, name="market.history_bars", annotations=READ)
     server.add_tool(reader.current_quotes, name="market.current_quotes", annotations=READ)
@@ -241,6 +271,41 @@ class _MarketReader:
                     ) from None
                 raise ValueError("Market observation unavailable or inconsistent") from None
 
+    @asynccontextmanager
+    async def _derivative(
+        self,
+        uid: str,
+        start: str,
+        end: str,
+        family: Literal["Futures", "Options"],
+    ) -> AsyncGenerator[tuple[str, InstrumentId]]:
+        board = "SPBFUT" if family == "Futures" else "SPBOPT"
+        row = _resolve(self.catalog, uid)
+        first = date.fromisoformat(start)
+        last = date.fromisoformat(end)
+        today = datetime.fromtimestamp(time.time_ns() // SECOND, MOSCOW).date()
+
+        if (
+            row.family != family
+            or row.board != board
+            or row.native_id != f"{row.ticker}-{board}.MOEX"
+            or first.year < FIRST_DERIVATIVE_YEAR
+            or not first <= last < today
+            or (last - first).days >= MAX_DERIVATIVE_DAYS
+        ):
+            raise ValueError("Expected a matching derivative and up to 31 past Moscow dates")
+
+        async with self._selection([uid]) as (provider, ids):
+            window = provider.derivative_trading_window_ns(ids[0])
+            if window is None:
+                raise ValueError("Missing derivative lifecycle")
+            activation, stop, expiry = window
+            first_day = datetime.fromtimestamp(activation // SECOND, MOSCOW).date()
+            last_day = datetime.fromtimestamp((min(stop, expiry) - 1) // SECOND, MOSCOW).date()
+            if first < first_day or last > last_day:
+                raise ValueError("Outside derivative lifecycle")
+            yield row.ticker, ids[0]
+
     async def futures_history(
         self,
         uid: Uid,
@@ -256,42 +321,19 @@ class _MarketReader:
         replay, especially for reused tickers.
 
         """
-        row = _resolve(self.catalog, uid)
-        first = date.fromisoformat(start)
-        last = date.fromisoformat(end)
-        today = datetime.fromtimestamp(time.time_ns() // SECOND, MOSCOW).date()
-
-        if (
-            row.family != "Futures"
-            or row.board != "SPBFUT"
-            or row.native_id != f"{row.ticker}-SPBFUT.MOEX"
-            or first.year < FIRST_RFUD_YEAR
-            or not first <= last < today
-            or (last - first).days >= MAX_RFUD_DAYS
-        ):
-            raise ValueError("Expected a SPBFUT future and up to 31 past Moscow dates")
-
-        async with self._selection([uid]) as (provider, ids):
-            window = provider.derivative_trading_window_ns(ids[0])
-            if window is None:
-                raise ValueError("Missing futures lifecycle")
-            activation, stop, expiry = window
-            first_day = datetime.fromtimestamp(activation // SECOND, MOSCOW).date()
-            last_day = datetime.fromtimestamp((min(stop, expiry) - 1) // SECOND, MOSCOW).date()
-            if first < first_day or last > last_day:
-                raise ValueError("Outside futures lifecycle")
+        async with self._derivative(uid, start, end, "Futures") as (ticker, instrument_id):
             history = await MoexHistoryClient(timeout_secs=12).futures_history(
-                row.ticker,
+                ticker,
                 start,
                 end,
             )
 
-            if history.secid != row.ticker:
+            if history.secid != ticker:
                 raise ValueError("Changed ISS security")
 
             return FuturesHistory(
                 uid=uid,
-                instrument_id=str(ids[0]),
+                instrument_id=str(instrument_id),
                 secid=history.secid,
                 received_ns=str(history.received_ns),
                 source_sha256=history.source_sha256,
@@ -304,6 +346,44 @@ class _MarketReader:
                         open_position=None if interest is None else str(interest),
                     )
                     for day, price, rub, curr, interest in history.rows
+                ],
+            )
+
+    async def option_history(
+        self,
+        uid: Uid,
+        start: ExchangeDate,
+        end: ExchangeDate,
+    ) -> OptionHistory:
+        """
+        Pull daily ROPD prices, volume and open interest.
+
+        Supply up to 31 past Moscow dates inclusive. The traded close is null without
+        trades. Settlement and theoretical prices are exchange marks.
+
+        """
+        async with self._derivative(uid, start, end, "Options") as (ticker, instrument_id):
+            history = await MoexHistoryClient(timeout_secs=12).option_history(ticker, start, end)
+            if history.secid != ticker:
+                raise ValueError("Changed ISS security")
+
+            return OptionHistory(
+                uid=uid,
+                instrument_id=str(instrument_id),
+                secid=history.secid,
+                received_ns=str(history.received_ns),
+                source_sha256=history.source_sha256,
+                rows=[
+                    OptionSettlement(
+                        trade_date=day,
+                        settle_price=price,
+                        theoretical_price=theoretical,
+                        open_position=None if interest is None else str(interest),
+                        traded_close=close,
+                        volume=str(volume),
+                        num_trades=str(count),
+                    )
+                    for day, price, theoretical, interest, close, volume, count in history.rows
                 ],
             )
 

@@ -28,6 +28,7 @@ python_exports = [
   "MoexDataClientFactory",
   "MoexFuturesHistory",
   "MoexHistoryClient",
+  "MoexOptionHistory",
   "MoexSecurity",
   "MoexShareBoard",
   "RussianBarCoverage",
@@ -161,6 +162,7 @@ derivatives = [
   "greeks",
   "funding",
   "futures_history",
+  "option_history",
   "variation_margin",
   "exercise",
   "expiry",
@@ -326,6 +328,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "reports.broker" = ["TBankClient", "GetBrokerReport"]
 "market.last_price" = ["TBankClient.last_price", "GetLastPrices"]
 
+"derivatives.option_history" = ["MoexHistoryClient.option_history"]
 "derivatives.futures_history" = ["MoexHistoryClient.futures_history"]
 "derivatives.expiry" = ["OptionExpirationPosting.from_account_state"]
 
@@ -427,6 +430,7 @@ snapshots = [
   "market.recent_trades",
   "market.history_bars",
   "derivatives.futures_history",
+  "derivatives.option_history",
   "market.batch_status",
   "market.session_close",
 ]
