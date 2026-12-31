@@ -4687,21 +4687,21 @@ impl RiskEngine {
         increase
     }
 
-    fn market_price_window(&self) -> Option<(UnixNanos, UnixNanos)> {
-        self.config.max_market_price_age_ns.map(|limit| {
-            let now = self.clock.borrow().timestamp_ns();
-            (
-                UnixNanos::from(now.as_u64().saturating_sub(limit.get())),
-                now,
-            )
-        })
+    fn market_price_window(&self, instrument: &InstrumentAny) -> Option<(UnixNanos, UnixNanos)> {
+        let age = match self.config.max_market_price_age_ns {
+            Some(limit) => limit.get(),
+            None if instrument.id().venue.as_str() == "MOEX" => u64::MAX,
+            None => return None,
+        };
+        let now = self.clock.borrow().timestamp_ns();
+        Some((UnixNanos::from(now.as_u64().saturating_sub(age)), now))
     }
 
     fn market_price_filter(
         &self,
         instrument: &InstrumentAny,
     ) -> impl Fn(UnixNanos, UnixNanos) -> bool {
-        let window = self.market_price_window();
+        let window = self.market_price_window(instrument);
         let moex = instrument.id().venue.as_str() == "MOEX";
         move |at, received| {
             window.is_none_or(|(from, to)| {
@@ -6592,14 +6592,7 @@ impl AccountRisk<'_> {
         };
 
         let key = (amount.currency, side);
-        let window = self.engine.market_price_window().or_else(|| {
-            (self.instrument.id().venue.as_str() == "MOEX").then(|| {
-                (
-                    UnixNanos::default(),
-                    self.engine.clock.borrow().timestamp_ns(),
-                )
-            })
-        });
+        let window = self.engine.market_price_window(self.instrument);
         let xrate = if let Some((start, end)) = window {
             // A rate cached by an earlier order may have expired before this check.
             self.engine.cache.borrow().try_get_xrate_in_window(

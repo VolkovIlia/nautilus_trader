@@ -910,16 +910,23 @@ impl OrderEmulator {
         if cache.has_trading_status_gap(&id) {
             return TriggerSession::Closed;
         }
-        let lifetime = cache
-            .instrument(&id)
-            .and_then(InstrumentAny::moex_derivative_lifetime);
-        let contract = if let Some(lifetime) = lifetime {
-            if !lifetime.contains(&self.clock.borrow().timestamp_ns()) {
+        let contract = if id.venue.as_str() == "MOEX" {
+            let now = self.clock.borrow().timestamp_ns();
+            let Some(instrument) = cache.instrument(&id) else {
+                return TriggerSession::Closed;
+            };
+
+            if instrument.ts_event() > instrument.ts_init() || instrument.ts_init() > now {
                 return TriggerSession::Closed;
             }
+            let start = match instrument.moex_derivative_lifetime() {
+                Some(lifetime) if lifetime.contains(&now) => lifetime.start,
+                Some(_) => return TriggerSession::Closed,
+                None => UnixNanos::default(),
+            };
             TriggerSession::Open(TriggerTime {
-                event: lifetime.start,
-                received: lifetime.start,
+                event: start,
+                received: start,
             })
         } else {
             TriggerSession::Unrestricted
@@ -4360,6 +4367,35 @@ mod tests {
             Some(&&original_init),
             "released order history must start with the original OrderInitialized event, was {events:?}",
         );
+    }
+
+    #[rstest]
+    #[case::quote(101, 90)]
+    #[case::definition(100, 101)]
+    fn moex_stop_requires_visible_quote_and_definition(
+        mut instrument: CryptoPerpetual,
+        #[case] received: u64,
+        #[case] definition: u64,
+    ) {
+        let (clock, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.moex_quote_window");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.moex_quote_window");
+        instrument.id = InstrumentId::from("TEST.MOEX");
+        instrument.ts_event = 90.into();
+        instrument.ts_init = definition.into();
+        instrument.lot_size = Quantity::from(1);
+        add_instrument_to_cache(&cache, &instrument);
+        set_trigger_time(&clock, 100);
+        let order = create_stop_market_order(&instrument, TriggerType::BidAsk);
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        let mut quote = create_quote_tick(&instrument, "5098.00", "5100.00");
+        quote.ts_event = 95.into();
+        quote.ts_init = received.into();
+        emulator.borrow_mut().on_quote_tick(quote);
+        assert!(risk.get_messages().is_empty());
+        set_trigger_time(&clock, 101);
+        emulator.borrow_mut().on_quote_tick(quote);
+        assert_eq!(risk.get_messages().len(), 1);
     }
 
     #[rstest]

@@ -951,21 +951,26 @@ impl OrderMatchingEngine {
             OrderSide::Sell => PriceType::Bid,
         };
 
-        let rate = self
-            .cache
-            .borrow()
-            .get_xrate(
-                fill.instrument_id.venue,
+        let venue = fill.instrument_id.venue;
+        let cache = self.cache.borrow();
+        let rate = if venue.as_str() == "MOEX" {
+            cache.try_get_xrate_in_window(
+                venue,
                 amount.currency,
                 currency,
                 price_type,
+                nautilus_core::UnixNanos::default(),
+                self.clock.borrow().timestamp_ns(),
+            )?
+        } else {
+            cache.get_xrate(venue, amount.currency, currency, price_type)
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Spread leg cash conversion rate unavailable for {}/{currency}",
+                amount.currency
             )
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Spread leg cash conversion rate unavailable for {}/{currency}",
-                    amount.currency
-                )
-            })?;
+        })?;
 
         let value = amount
             .as_decimal()
@@ -1018,6 +1023,7 @@ impl OrderMatchingEngine {
         order_side: OrderSide,
     ) -> anyhow::Result<IndexMap<InstrumentId, SpreadLegReference>> {
         let mut quoted_legs = Vec::with_capacity(leg_tuples.len());
+        let now = self.clock.borrow().timestamp_ns();
 
         for (leg_instrument_id, ratio) in leg_tuples {
             let cache = self.cache.borrow();
@@ -1032,6 +1038,17 @@ impl OrderMatchingEngine {
                 .ok_or_else(|| {
                     anyhow::anyhow!("Instrument not found for spread leg {leg_instrument_id}")
                 })?;
+
+            if leg_instrument_id.venue.as_str() == "MOEX" {
+                anyhow::ensure!(
+                    instrument.ts_event() <= instrument.ts_init()
+                        && instrument.ts_init() <= now
+                        && quote.ts_init <= now
+                        && instrument.meets_quote_rules(&quote)
+                        && instrument.accepts_price_time(now, now),
+                    "Invalid or unavailable MOEX spread leg {leg_instrument_id}"
+                );
+            }
 
             let (executable, opposite) = if (order_side == OrderSide::Buy) == (*ratio > 0) {
                 (quote.ask_price.as_decimal(), quote.bid_price.as_decimal())
@@ -1951,6 +1968,121 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::visible(10, 15, 15, 15, true)]
+    #[case::previous_issue(9, 15, 15, 15, false)]
+    #[case::pending_quote(10, 16, 15, 15, false)]
+    #[case::pending_definition(10, 15, 16, 15, false)]
+    #[case::expired(10, 15, 15, 20, false)]
+    fn test_moex_spread_leg_visibility(
+        #[case] event: u64,
+        #[case] receipt: u64,
+        #[case] definition: u64,
+        #[case] now: u64,
+        #[case] visible: bool,
+    ) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::clock::VirtualClock;
+        use nautilus_model::{data::QuoteTick, instruments::stubs::futures_contract_es};
+
+        use crate::matching_engine::tests::custom_book_engine;
+
+        let (mut engine, _) = custom_book_engine(BookType::L1_MBP, false, false);
+        let clock = VirtualClock::new();
+        clock.set_time(now.into());
+        engine.clock = Rc::new(RefCell::new(clock));
+        let legs = [
+            (InstrumentId::from("SiM8-SPBFUT.MOEX"), -1),
+            (InstrumentId::from("SiU8-SPBFUT.MOEX"), 1),
+        ];
+
+        for (id, ratio) in legs {
+            let first = ratio < 0;
+            let mut leg = futures_contract_es(
+                Some(10.into()),
+                Some(if first { 20.into() } else { 30.into() }),
+            );
+            leg.id = id;
+            leg.ts_init = if first { definition.into() } else { 10.into() };
+            let mut cache = engine.cache.borrow_mut();
+            cache
+                .add_instrument(InstrumentAny::FuturesContract(leg))
+                .unwrap();
+            cache
+                .add_quote(QuoteTick::new(
+                    id,
+                    Price::from("80.00"),
+                    Price::from("82.00"),
+                    Quantity::from(1),
+                    Quantity::from(1),
+                    if first { event.into() } else { 10.into() },
+                    if first { receipt.into() } else { 10.into() },
+                ))
+                .unwrap();
+        }
+
+        let result = engine.spread_leg_reference_prices(&legs, Price::from("2.00"), OrderSide::Buy);
+        assert_eq!(result.is_ok(), visible);
+    }
+
+    #[rstest]
+    #[case::buy(OrderSide::Buy, "82 RUB")]
+    #[case::sell(OrderSide::Sell, "80 RUB")]
+    fn test_moex_spread_cash_conversion_at_receipt(
+        #[case] side: OrderSide,
+        #[case] expected: &str,
+    ) {
+        use nautilus_model::{
+            data::QuoteTick, identifiers::Symbol, instruments::stubs::default_fx_ccy,
+        };
+
+        use crate::matching_engine::tests::custom_book_engine;
+
+        let (engine, _) = custom_book_engine(BookType::L1_MBP, false, false);
+        let fill = SpreadLegFill {
+            leg_position: 0,
+            client_order_id: ClientOrderId::from("O-1"),
+            instrument_id: InstrumentId::from("LEG.MOEX"),
+            quantity: Quantity::from(1),
+            price: Price::from("1.00"),
+            currency: Currency::USD(),
+            side,
+            commission: Money::from("1 USD"),
+        };
+        let pair = default_fx_ccy(Symbol::from("USD/RUB"), Some(fill.instrument_id.venue));
+        let id = pair.id;
+        let rub = pair.quote_currency;
+        let now = engine.clock.borrow().timestamp_ns();
+        engine
+            .cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(pair))
+            .unwrap();
+
+        for delay in [0_u64, 1] {
+            engine
+                .cache
+                .borrow_mut()
+                .add_quote(QuoteTick::new(
+                    id,
+                    Price::from("80.00000"),
+                    Price::from("82.00000"),
+                    Quantity::from(1),
+                    Quantity::from(1),
+                    now,
+                    (now.as_u64() + delay).into(),
+                ))
+                .unwrap();
+            let result = engine.convert_spread_amount(fill.commission, &fill, rub);
+            if delay == 0 {
+                assert_eq!(result.unwrap(), Money::from(expected));
+            } else {
+                assert!(result.unwrap_err().to_string().contains("rate unavailable"));
+            }
+        }
+    }
 
     #[cfg(feature = "high-precision")]
     #[rstest]

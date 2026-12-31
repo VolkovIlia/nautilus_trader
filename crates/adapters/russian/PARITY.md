@@ -436,6 +436,13 @@ uses the position's last event time as its cutoff. If the latest quotes
 are newer, the cache cannot reconstruct an earlier rate. The unbounded
 `get_xrate` lookup retains its existing behavior.
 
+The matching engine checks each simulated MOEX spread leg before
+allocating fill prices. Both the instrument and its quote must be visible.
+The quote must satisfy the price and size rules. For reusable contract
+symbols the quote and execution must fall within the same issue. Cash
+and fee conversions use the matching engine clock. These checks cover
+simulated spreads and do not establish broker support for routing them.
+
 Risk admission, dispatch and emulated release check the routed account's
 MOEX derivative positions at their own clocks. If a position event is
 unavailable, the emulator holds the order for another trigger. Risk and
@@ -5871,8 +5878,10 @@ Rejected observations can still reach strategy data callbacks.
 MOEX conversion rates require the same quote checks. A pair of bid and
 ask bars must also have uncrossed closes. When querying a time window,
 a quote or bar received after the end is unavailable even if the exchange
-event falls inside the window. The same receipt bound applies to MOEX
-order pricing when the risk age limit is enabled.
+event falls inside the window. MOEX order pricing always requires receipt by the risk check.
+An optional age limit also sets the earliest eligible exchange time.
+The emulator requires a visible MOEX definition and trigger observation
+even without an age limit or a published trading session.
 
 For automatic position valuation, Portfolio skips a quote if either side is
 off-grid. It also checks the last trade and bar close before using them as

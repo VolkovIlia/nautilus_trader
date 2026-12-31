@@ -2736,6 +2736,7 @@ fn test_market_price_age_for_derived_prices(
 #[case::non_positive(7, "0.00000", "-0.50000", Some("250000.00 USD"))]
 #[case::no_fallback(6, "0.76000", "-0.50000", None)]
 fn test_moex_market_order_price_uses_only_received_and_valid_observations(
+    #[values(false, true)] limit_age: bool,
     #[case] now: u64,
     #[case] bid: &str,
     #[case] last: &str,
@@ -2785,7 +2786,18 @@ fn test_moex_market_order_price_uses_only_received_and_valid_observations(
     bar.ts_event = 3.into();
     cache.add_bar(bar).unwrap();
 
-    let mut risk = risk_with_price_age(cache, now);
+    let mut risk = if limit_age {
+        risk_with_price_age(cache, now)
+    } else {
+        let clock = VirtualClock::new();
+        clock.set_time(now.into());
+        get_risk_engine(
+            Some(Rc::new(RefCell::new(cache))),
+            None,
+            Some(Rc::new(RefCell::new(clock))),
+            false,
+        )
+    };
     risk.set_max_notional_per_order(id, dec!(100000));
     submit_market_order(
         &mut risk,

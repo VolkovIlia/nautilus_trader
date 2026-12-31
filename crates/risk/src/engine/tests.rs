@@ -139,7 +139,7 @@ fn moex_lot_change_rechecks_amendment(
 #[case::moex("MOEX", "81.9050")]
 #[case::other_venue("SIM", "81.9040")]
 fn test_market_order_skips_off_grid_quote_and_trade(
-    engine: RiskEngine,
+    mut engine: RiskEngine,
     #[case] venue: &str,
     #[case] expected: &str,
 ) {
@@ -198,6 +198,13 @@ fn test_market_order_skips_off_grid_quote_and_trade(
             .unwrap();
     }
     drop(cache);
+
+    if venue == "MOEX" {
+        assert_eq!(engine.market_order_price(&instrument, OrderSide::Buy), None);
+    }
+    let clock = VirtualClock::new();
+    clock.set_time(3.into());
+    engine.clock = Rc::new(RefCell::new(clock));
     assert_eq!(
         engine.market_order_price(&instrument, OrderSide::Buy),
         Some(Price::from(expected))

@@ -7411,18 +7411,13 @@ fn realized_pnl_conversion(
     let xrate = if venue.as_str() == "MOEX" {
         // A replayed close must never acquire a later session's exchange rate.
         let end = position.ts_last;
-        let start = config
-            .max_valuation_xrate_age_ns
-            .map_or_else(UnixNanos::default, |age| {
-                UnixNanos::from(end.as_u64().saturating_sub(age.get()))
-            });
         cache_ref
             .try_get_xrate_in_window(
                 venue,
                 realized_pnl.currency,
                 base_currency,
                 PriceType::Mid,
-                start,
+                UnixNanos::default(),
                 end,
             )
             .ok()
@@ -7862,13 +7857,16 @@ mod tests {
                 price,
                 Quantity::from(1),
                 Quantity::from(1),
-                9.into(),
+                2.into(),
                 received.into(),
             ))
             .unwrap();
         let rate = realized_pnl_conversion(
             &cache,
-            PortfolioConfig::default(),
+            PortfolioConfig {
+                max_valuation_xrate_age_ns: std::num::NonZeroU64::new(1),
+                ..Default::default()
+            },
             &position,
             account,
             Money::from("80 RUB"),
