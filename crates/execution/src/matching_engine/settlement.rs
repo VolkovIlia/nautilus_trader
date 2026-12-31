@@ -35,8 +35,83 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::OrderMatchingEngine;
+use crate::models::fee::FeeModel;
 
 impl OrderMatchingEngine {
+    pub(super) fn process_moex_future_expiry(
+        &mut self,
+        timestamp: UnixNanos,
+    ) -> anyhow::Result<bool> {
+        let id = self.instrument.id();
+        let now = self.clock.borrow().timestamp_ns();
+        let cutoff = now.min(timestamp);
+        let positions: Vec<_> = self
+            .cache
+            .borrow()
+            .positions_open(None, Some(&id), None, None, None)
+            .into_iter()
+            .map(|p| p.cloned())
+            .collect();
+
+        if positions.is_empty() {
+            return Ok(true);
+        }
+
+        // Expiration stops trading. Only an explicit contract close establishes
+        // the settlement price, even when the last book still has liquidity.
+        let Some(close) = self.instrument_close else {
+            return Ok(self.settlement_retry(
+                "missing-future-close",
+                &format!("No contract close for {id}"),
+            ));
+        };
+
+        if close.ts_init > cutoff || !self.instrument.definition_visible_at(cutoff) {
+            return Ok(self.settlement_retry(
+                "pending-future-close",
+                &format!("Contract close or definition unavailable for {id}"),
+            ));
+        }
+
+        let Some(price) = self
+            .normalize_price_for_current_instrument(close.close_price)
+            .filter(|px| !px.is_sentinel())
+        else {
+            return Ok(self.settlement_retry(
+                "invalid-future-close",
+                &format!("Invalid contract close price for {id}"),
+            ));
+        };
+
+        let mut legs = Vec::with_capacity(positions.len());
+        for position in &positions {
+            if position.ts_last > close.ts_event
+                || !position.history_visible_at(&self.instrument, cutoff)
+            {
+                return Ok(self.settlement_retry(
+                    "pending-future-position",
+                    &format!("Position history unavailable at close for {id}"),
+                ));
+            }
+
+            // Price and validate every leg before publishing the first event.
+            // Applying the ordinary book fill model would slip the settlement price.
+            let mut leg = self.plan_close(position, price, now, "CLOSE");
+            let mut fee_order = leg.order.clone();
+            fee_order.set_liquidity_side(LiquiditySide::Taker);
+            leg.fill.commission = Some(self.fee_model.get_commission(
+                &fee_order,
+                position.quantity,
+                price,
+                &self.instrument,
+                None,
+            )?);
+            legs.push(leg);
+        }
+        self.apply_settlement_plan(SettlementPlan { legs })?;
+        Ok(true)
+    }
+
     pub(super) fn process_option_expiry(&mut self, ts_now: UnixNanos) -> anyhow::Result<bool> {
         let instrument_id = self.instrument.id();
 
@@ -64,14 +139,14 @@ impl OrderMatchingEngine {
         };
 
         let Some(settlement_type) = settlement_type else {
-            return Ok(self.option_settlement_retry(
+            return Ok(self.settlement_retry(
                 "missing-settlement-type",
                 &format!("No settlement type for option {instrument_id}"),
             ));
         };
 
         let Some(underlying_id) = underlying_id else {
-            return Ok(self.option_settlement_retry(
+            return Ok(self.settlement_retry(
                 "missing-underlying-id",
                 &format!("No underlying instrument ID for option {instrument_id}"),
             ));
@@ -85,7 +160,7 @@ impl OrderMatchingEngine {
         let underlying_instrument = self.cache.borrow().instrument(&underlying_id).cloned();
 
         let Some(underlying_instrument) = underlying_instrument else {
-            return Ok(self.option_settlement_retry(
+            return Ok(self.settlement_retry(
                 "missing-underlying-instrument",
                 &format!(
                     "Underlying instrument {underlying_id} for option {instrument_id} is not cached"
@@ -119,7 +194,7 @@ impl OrderMatchingEngine {
         let underlying_price = match underlying_price {
             Some(p) => p,
             None => {
-                return Ok(self.option_settlement_retry(
+                return Ok(self.settlement_retry(
                     "missing-underlying-price",
                     &format!("No price for underlying {underlying_id} of option {instrument_id}"),
                 ));
@@ -138,7 +213,7 @@ impl OrderMatchingEngine {
 
         // Inverse settlement divides by the spot, so an invalid level defers like a missing one
         if self.instrument.is_inverse() && !underlying_price.is_positive() {
-            return Ok(self.option_settlement_retry(
+            return Ok(self.settlement_retry(
                 "non-positive-underlying-price",
                 &format!(
                     "Non-positive underlying price {underlying_price} for inverse option {instrument_id}"
@@ -159,7 +234,7 @@ impl OrderMatchingEngine {
             ts_now,
             option_close_price,
         )?;
-        self.option_apply_settlement_plan(plan)?;
+        self.apply_settlement_plan(plan)?;
         Ok(true)
     }
 
@@ -208,10 +283,10 @@ impl OrderMatchingEngine {
         .then_some(price)
     }
 
-    fn option_settlement_retry(&mut self, reason: &'static str, message: &str) -> bool {
-        if self.option_settlement_warning != Some(reason) {
+    fn settlement_retry(&mut self, reason: &'static str, message: &str) -> bool {
+        if self.settlement_warning != Some(reason) {
             log::warn!("{message}; settlement will retry");
-            self.option_settlement_warning = Some(reason);
+            self.settlement_warning = Some(reason);
         }
 
         false
@@ -225,15 +300,14 @@ impl OrderMatchingEngine {
         settlement_type: SettlementType,
         ts_now: UnixNanos,
         option_close_price: Option<Price>,
-    ) -> anyhow::Result<OptionSettlementPlan> {
+    ) -> anyhow::Result<SettlementPlan> {
         let should_exercise = self.option_should_exercise(underlying_price);
         if settlement_type == SettlementType::Physical && should_exercise {
             let mut legs = Vec::with_capacity(positions.len() * 2);
             let mut netting_owners = AHashMap::new();
 
             for position in positions {
-                let client_id =
-                    self.option_position_client_id(position, underlying_instrument.id());
+                let client_id = self.position_client_id(position, underlying_instrument.id());
                 self.validate_option_delivery_netting(
                     position,
                     underlying_instrument.id(),
@@ -248,7 +322,7 @@ impl OrderMatchingEngine {
                 )?);
             }
 
-            return Ok(OptionSettlementPlan { legs });
+            return Ok(SettlementPlan { legs });
         }
 
         if settlement_type == SettlementType::Cash {
@@ -278,14 +352,14 @@ impl OrderMatchingEngine {
         let tag = if should_exercise { "CASH" } else { "OTM" };
         let legs = positions
             .iter()
-            .map(|position| self.option_plan_close(position, price, ts_now, tag))
+            .map(|position| self.plan_close(position, price, ts_now, tag))
             .collect();
 
-        Ok(OptionSettlementPlan { legs })
+        Ok(SettlementPlan { legs })
     }
 
-    fn option_apply_settlement_plan(&self, plan: OptionSettlementPlan) -> anyhow::Result<()> {
-        self.option_register_settlement_plan(&plan)?;
+    fn apply_settlement_plan(&self, plan: SettlementPlan) -> anyhow::Result<()> {
+        self.register_settlement_plan(&plan)?;
         for leg in &plan.legs {
             self.publish_order_initialized(&leg.order);
         }
@@ -306,7 +380,7 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
-    fn option_register_settlement_plan(&self, plan: &OptionSettlementPlan) -> anyhow::Result<()> {
+    fn register_settlement_plan(&self, plan: &SettlementPlan) -> anyhow::Result<()> {
         for leg in &plan.legs {
             let client_order_id = leg.order.client_order_id();
             let mut cache = self.cache.borrow_mut();
@@ -412,7 +486,7 @@ impl OrderMatchingEngine {
         underlying_instrument: &InstrumentAny,
         client_id: Option<ClientId>,
         ts_now: UnixNanos,
-    ) -> anyhow::Result<[OptionSettlementLeg; 2]> {
+    ) -> anyhow::Result<[SettlementLeg; 2]> {
         let underlying_id = underlying_instrument.id();
         let futures_style =
             underlying_instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle);
@@ -525,7 +599,7 @@ impl OrderMatchingEngine {
             close_side
         };
 
-        let close_order = self.option_create_settlement_order(
+        let close_order = self.create_settlement_order(
             position,
             self.instrument.id(),
             close_side,
@@ -534,7 +608,7 @@ impl OrderMatchingEngine {
             true,
             &format!("EXPIRATION_{venue}_PHYSICAL_CLOSE"),
         );
-        let open_order = self.option_create_settlement_order(
+        let open_order = self.create_settlement_order(
             position,
             underlying_instrument.id(),
             underlying_order_side,
@@ -544,7 +618,7 @@ impl OrderMatchingEngine {
             &format!("EXPIRATION_{venue}_PHYSICAL_OPEN"),
         );
 
-        let option_fill = self.option_create_close_fill(
+        let option_fill = self.create_close_fill(
             position,
             option_close_px,
             close_client_order_id,
@@ -564,12 +638,12 @@ impl OrderMatchingEngine {
             ts_now,
         );
         Ok([
-            OptionSettlementLeg {
+            SettlementLeg {
                 order: close_order,
                 fill: option_fill,
                 client_id,
             },
-            OptionSettlementLeg {
+            SettlementLeg {
                 order: open_order,
                 fill: underlying_fill,
                 client_id,
@@ -682,20 +756,20 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
-    fn option_plan_close(
+    fn plan_close(
         &self,
         position: &Position,
         close_px: Price,
         ts_now: UnixNanos,
         tag: &str,
-    ) -> OptionSettlementLeg {
+    ) -> SettlementLeg {
         let venue = self.venue;
         let client_order_id = ClientOrderId::from(format!("EXPIRATION-{venue}-{}", UUID4::new()));
         let venue_order_id = VenueOrderId::from(format!("EXPIRATION-{venue}-{}", UUID4::new()));
         let trade_id = TradeId::from(UUID4::new().to_string());
         let close_side = OrderCore::closing_side(position.side)
             .expect("Settlement position must be Long or Short");
-        let order = self.option_create_settlement_order(
+        let order = self.create_settlement_order(
             position,
             self.instrument.id(),
             close_side,
@@ -704,7 +778,7 @@ impl OrderMatchingEngine {
             true,
             &format!("EXPIRATION_{venue}_{tag}"),
         );
-        let fill = self.option_create_close_fill(
+        let fill = self.create_close_fill(
             position,
             close_px,
             client_order_id,
@@ -713,14 +787,14 @@ impl OrderMatchingEngine {
             ts_now,
         );
 
-        OptionSettlementLeg {
+        SettlementLeg {
             order,
             fill,
-            client_id: self.option_position_client_id(position, self.instrument.id()),
+            client_id: self.position_client_id(position, self.instrument.id()),
         }
     }
 
-    fn option_position_client_id(
+    fn position_client_id(
         &self,
         position: &Position,
         instrument_id: InstrumentId,
@@ -743,7 +817,7 @@ impl OrderMatchingEngine {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn option_create_settlement_order(
+    fn create_settlement_order(
         &self,
         position: &Position,
         instrument_id: InstrumentId,
@@ -777,7 +851,7 @@ impl OrderMatchingEngine {
         ))
     }
 
-    fn option_create_close_fill(
+    fn create_close_fill(
         &self,
         position: &Position,
         price: Price,
@@ -853,12 +927,12 @@ impl OrderMatchingEngine {
     }
 }
 
-struct OptionSettlementLeg {
+struct SettlementLeg {
     order: OrderAny,
     fill: OrderFilled,
     client_id: Option<ClientId>,
 }
 
-struct OptionSettlementPlan {
-    legs: Vec<OptionSettlementLeg>,
+struct SettlementPlan {
+    legs: Vec<SettlementLeg>,
 }

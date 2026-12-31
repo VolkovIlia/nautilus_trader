@@ -179,8 +179,8 @@ pub struct OrderMatchingEngine {
     // Retains the venue status while expiration blocks trading pending resolution
     pending_resolution: Option<MarketStatus>,
     expiration_processed: bool,
-    option_settlement_failed: bool,
-    option_settlement_warning: Option<&'static str>,
+    settlement_failed: bool,
+    settlement_warning: Option<&'static str>,
     causation_id: Cell<Option<UUID4>>,
 }
 
@@ -286,8 +286,8 @@ impl OrderMatchingEngine {
             instrument_close: None,
             pending_resolution: None,
             expiration_processed: false,
-            option_settlement_failed: false,
-            option_settlement_warning: None,
+            settlement_failed: false,
+            settlement_warning: None,
             causation_id: Cell::new(None),
         }
     }
@@ -422,8 +422,8 @@ impl OrderMatchingEngine {
         self.market_status = MarketStatus::Open;
         self.pending_resolution = None;
         self.expiration_processed = false;
-        self.option_settlement_failed = false;
-        self.option_settlement_warning = None;
+        self.settlement_failed = false;
+        self.settlement_warning = None;
         self.fill_at_market = true;
         self.ids_generator.reset();
 
@@ -2424,7 +2424,7 @@ impl OrderMatchingEngine {
         defer_settlement: bool,
         excluded: &[ClientOrderId],
     ) {
-        if self.expiration_processed || self.option_settlement_failed {
+        if self.expiration_processed || self.settlement_failed {
             return;
         }
 
@@ -2452,32 +2452,44 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if matches!(
-            self.instrument,
-            InstrumentAny::OptionContract(_) | InstrumentAny::CryptoOption(_)
-        ) {
+        let moex_future = matches!(self.instrument, InstrumentAny::FuturesContract(_))
+            && self.instrument.moex_derivative_lifetime().is_some();
+
+        if moex_future
+            || matches!(
+                self.instrument,
+                InstrumentAny::OptionContract(_) | InstrumentAny::CryptoOption(_)
+            )
+        {
             // The expiry timer settles after all same-timestamp market data,
             // while order cancellation and market closure still happen inline.
-            if defer_settlement
+            if !moex_future
+                && defer_settlement
                 && self.instrument_close.is_none()
                 && self.instrument.expiration_ns() == Some(timestamp_ns)
             {
                 return;
             }
 
-            match self.process_option_expiry(timestamp_ns) {
+            let result = if moex_future {
+                self.process_moex_future_expiry(timestamp_ns)
+            } else {
+                self.process_option_expiry(timestamp_ns)
+            };
+
+            match result {
                 Ok(true) => {
                     self.expiration_processed = true;
                     self.pending_resolution = None;
                     self.instrument_close.take();
-                    self.option_settlement_warning = None;
+                    self.settlement_warning = None;
                     log::info!("{} reached expiration", self.instrument.id());
                 }
                 Ok(false) => {}
                 Err(e) => {
-                    self.option_settlement_failed = true;
+                    self.settlement_failed = true;
                     log::error!(
-                        "Option settlement failed terminally for {}: {e}",
+                        "Settlement failed terminally for {}: {e}",
                         self.instrument.id()
                     );
                 }

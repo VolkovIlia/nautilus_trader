@@ -46,6 +46,8 @@ from nautilus_trader.common import DataResponse
 from nautilus_trader.common import Environment
 from nautilus_trader.common import GreeksCalculator
 from nautilus_trader.config import DataClientConfig
+from nautilus_trader.execution import DefaultFillModel
+from nautilus_trader.execution import FixedFeeModel
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.execution import StaticLatencyModel
 from nautilus_trader.live import LiveNode
@@ -1561,3 +1563,76 @@ def test_moex_resting_order_excludes_late_quote(receipt: int) -> None:
     expiry = contract.expiration_ns
     terminal = ("filled", receipt) if receipt < expiry else ("canceled", expiry)
     assert events == [("accepted", 100), terminal]
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
+    """
+    Wait for the contract close and keep the exact settlement despite forced slippage.
+    """
+    contract = _reused_contract(InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"), 50, 400)
+    size = Quantity.from_int(1)
+    price = Price.from_str("100")
+    final_price = Price.from_str("110")
+    fee = Money.from_str("1 RUB")
+    fills = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(contract.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == 100:
+                self.submit_order(self.order_factory.market(contract.id, OrderSide.BUY, size))
+
+        def on_order_filled(self, event) -> None:
+            fills.append((event.ts_init, event.last_px, event.commission))
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=contract.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=FixedFeeModel(fee),
+            fill_model=DefaultFillModel(prob_slippage=1.0, random_seed=42),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(
+            [
+                QuoteTick(contract.id, price, price, size, size, 100, 100),
+                QuoteTick(contract.id, price, price, size, size, 499, 500),
+            ],
+        )
+
+        if settled:
+            engine.add_data(
+                [
+                    InstrumentClose(
+                        contract.id,
+                        final_price,
+                        InstrumentCloseType.CONTRACT_EXPIRED,
+                        contract.expiration_ns,
+                        receipt,
+                    )
+                    for receipt in (510, 520)
+                ],
+            )
+        engine.run()
+        account = engine.cache.account_for_venue(contract.id.venue)
+        balance = Money.from_str("10007 RUB" if settled else "9999 RUB")
+        pnl = Money.from_str("7 RUB" if settled else "-1 RUB")
+        assert account.balance_total() == balance
+        assert engine.portfolio.realized_pnl(contract.id) == pnl
+        assert engine.portfolio.net_position(contract.id) == (0 if settled else 1)
+        assert len(engine.cache.positions_open(instrument_id=contract.id)) == int(not settled)
+    finally:
+        engine.dispose()
+
+    expected = [(100, Price.from_str("101"), fee)]
+    if settled:
+        expected.append((510, final_price, fee))
+    assert fills == expected

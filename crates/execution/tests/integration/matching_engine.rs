@@ -32232,3 +32232,104 @@ fn test_moex_contract_resting_order_at_receipt(
         assert!(get_order_event_handler_messages(&handler).is_empty());
     }
 }
+
+#[rstest]
+#[case::confirmed(11, 12, 21, true)]
+#[case::previous_issue(9, 12, 21, false)]
+#[case::delayed_opening(11, 22, 21, false)]
+#[case::opening_visible(11, 22, 22, true)]
+fn test_moex_future_expiry_waits_for_confirmed_close(
+    #[case] opened: u64,
+    #[case] received: u64,
+    #[case] now: u64,
+    #[case] settled: bool,
+    account_id: AccountId,
+    test_clock: Rc<RefCell<VirtualClock>>,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    contract.price_increment = Price::from("0.25");
+    let id = contract.id;
+    let instrument = InstrumentAny::FuturesContract(contract);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let handler = order_event_handler_with_cache(cache.clone());
+    let position_id = PositionId::from("P-FUTURE");
+    let opening = OrderFilledSpec::builder()
+        .instrument_id(id)
+        .client_order_id(ClientOrderId::from("OPEN"))
+        .position_id(position_id)
+        .trade_id(TradeId::from("T-OPEN"))
+        .account_id(account_id)
+        .order_side(OrderSide::Buy)
+        .last_qty(Quantity::from(1))
+        .last_px(Price::from("100.00"))
+        .currency(Currency::USD())
+        .ts_event(opened.into())
+        .ts_init(received.into())
+        .build();
+    cache
+        .borrow_mut()
+        .add_position_without_order(&Position::new(&instrument, opening), OmsType::Netting)
+        .unwrap();
+    let fee = Money::from("1 USD");
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelAny::Default(DefaultFillModel::new(1.0, 1.0, Some(42)).unwrap()).into(),
+        FeeModelAny::Fixed(FixedFeeModel::new(fee, None).unwrap()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        test_clock.clone(),
+        cache,
+        OrderMatchingEngineConfig::default(),
+    );
+    test_clock.borrow().set_time(19.into());
+    engine.process_quote_tick(&QuoteTick::new(
+        id,
+        Price::from("99.00"),
+        Price::from("99.50"),
+        Quantity::from(1),
+        Quantity::from(1),
+        19.into(),
+        19.into(),
+    ));
+    test_clock.borrow().set_time(20.into());
+    engine.process_instrument_expiration(20.into());
+    assert!(!engine.is_expiration_processed());
+    assert!(get_order_event_handler_messages(&handler).is_empty());
+    let close = |price| {
+        InstrumentClose::new(
+            id,
+            price,
+            InstrumentCloseType::ContractExpired,
+            20.into(),
+            21.into(),
+        )
+    };
+    engine.process_instrument_close(close(Price::from("105.00")));
+    assert!(!engine.is_expiration_processed());
+    test_clock.borrow().set_time(now.into());
+    engine.process_instrument_close(close(Price::from("105.01")));
+    assert!(!engine.is_expiration_processed());
+    assert!(get_order_event_handler_messages(&handler).is_empty());
+    let price = Price::from("105.25");
+    engine.process_instrument_close(close(price));
+    engine.process_instrument_expiration(now.into());
+    engine.process_instrument_close(close(price));
+    assert_eq!(engine.is_expiration_processed(), settled);
+    let events = get_order_event_handler_messages(&handler);
+
+    if settled {
+        let [OrderEventAny::Accepted(_), OrderEventAny::Filled(fill)] = events.as_slice() else {
+            panic!("Unexpected settlement events: {events:?}");
+        };
+        assert_eq!(fill.position_id, Some(position_id));
+        assert_eq!(fill.last_px, price);
+        assert_eq!(fill.ts_init, UnixNanos::from(now));
+        assert_eq!(fill.commission, Some(fee));
+        assert_eq!(fill.order_side, OrderSide::Sell);
+    } else {
+        assert!(events.is_empty());
+    }
+}

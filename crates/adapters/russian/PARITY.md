@@ -441,6 +441,17 @@ expiration but received at expiration cannot fill a limit order or trigger
 a stop. Order cancellation and settlement still run. A final observation
 may contribute to settlement under the separate expiry price rules.
 
+For an open SPBFUT position in simulation, supply a native Rust or Python
+`InstrumentClose` with `ContractExpired` and the confirmed final price.
+Stamp the exchange close with `ts_event` and its actual receipt with
+`ts_init`. Without it the expired market stays closed with the position
+pending. A session close or a remaining book quote cannot settle it.
+The matching engine checks the price grid and retained position history
+before registering settlement orders. The configured fee model applies
+to the exact close price without simulated slippage. Delivery of the same
+close again produces no additional fill. This models a price settlement.
+Physical delivery and broker cash adjustments require independent evidence.
+
 For MOEX currency conversion, each leg of a windowed rate requires a
 currency definition and both prices by the cutoff. Risk checks, collateral,
 fees and portfolio valuations enforce the receipt cutoff even without an

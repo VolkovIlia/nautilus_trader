@@ -3730,10 +3730,7 @@ fn test_moex_option_expiry_price(
 
     if !visible {
         assert!(!engine.process_option_expiry(now.into()).unwrap());
-        assert_eq!(
-            engine.option_settlement_warning,
-            Some("missing-underlying-price")
-        );
+        assert_eq!(engine.settlement_warning, Some("missing-underlying-price"));
     }
 }
 
