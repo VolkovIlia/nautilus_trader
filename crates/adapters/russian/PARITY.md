@@ -428,6 +428,13 @@ the latest fill was already visible. MOEX derivative greeks, option expiry
 and physical delivery into an existing MOEX futures position apply this
 check. Purged history cannot be reconstructed by this method.
 
+For reusable MOEX derivatives, risk and execution check the decision time
+against the contract lifetime. At dispatch and simulated venue admission,
+the contract must remain active and its definition must already have arrived.
+An event time after the definition receipt is invalid. The same receipt
+boundary applies to amendments and to the destination and trigger checked
+by `cache.can_release_order(order, cutoff_ns=now)`. Cancels remain available.
+
 For MOEX currency conversion, each leg of a windowed rate requires a
 currency definition and both prices by the cutoff. Risk checks, collateral,
 fees and portfolio valuations enforce the receipt cutoff even without an

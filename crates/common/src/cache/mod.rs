@@ -1223,7 +1223,7 @@ impl Cache {
         self.can_release_order_at(client_id, order, None)
     }
 
-    /// Checks release conditions with an optional receipt cutoff for MOEX positions.
+    /// Checks release conditions with an optional receipt cutoff for MOEX contracts, orders and positions.
     #[must_use]
     pub fn can_release_order_at(
         &self,
@@ -1250,9 +1250,18 @@ impl Cache {
             return false;
         }
 
-        if self
-            .conflicting_order_contract(order.init_event())
-            .is_some()
+        let init = order.init_event();
+        if self.conflicting_order_contract(init).is_some()
+            || cutoff.is_some_and(|at| {
+                std::iter::once(init.instrument_id)
+                    .chain(init.trigger_instrument_id)
+                    .any(|id| {
+                        id.venue.as_str() == "MOEX"
+                            && self
+                                .instrument(&id)
+                                .is_some_and(|instrument| !instrument.contract_available_at(at))
+                    })
+            })
         {
             return false;
         }
@@ -9193,8 +9202,7 @@ impl Cache {
         if let Some(at) = cutoff
             && instrument_id.venue.as_str() == "MOEX"
             && let Some(instrument) = self.instrument(instrument_id)
-            && let Some(window) = instrument.moex_derivative_lifetime()
-            && (!window.contains(&at) || instrument.ts_init() > at)
+            && !instrument.contract_available_at(at)
         {
             return None;
         }
@@ -9948,9 +9956,7 @@ impl Cache {
         for (instrument_id, instrument) in &self.instruments {
             if instrument_id.venue != *venue
                 || (venue.as_str() == "MOEX"
-                    && window.is_some_and(|(_, to)| {
-                        instrument.ts_event() > instrument.ts_init() || instrument.ts_init() > to
-                    }))
+                    && window.is_some_and(|(_, to)| !instrument.definition_visible_at(to)))
             {
                 continue;
             }

@@ -1041,8 +1041,7 @@ impl OrderMatchingEngine {
 
             if leg_instrument_id.venue.as_str() == "MOEX" {
                 anyhow::ensure!(
-                    instrument.ts_event() <= instrument.ts_init()
-                        && instrument.ts_init() <= now
+                    instrument.definition_visible_at(now)
                         && quote.ts_init <= now
                         && instrument.meets_quote_rules(&quote)
                         && instrument.accepts_price_time(now, now),

@@ -3832,6 +3832,36 @@ fn test_moex_option_expiry_rejects_position_from_earlier_issue() {
 }
 
 #[rstest]
+fn test_moex_option_rejects_inverted_definition(#[values(false, true)] invalid_underlying: bool) {
+    let mut future = futures_contract_es(Some(0.into()), Some(10.into()));
+    future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("SiM8C-SPBOPT.MOEX");
+    option.underlying_instrument_id = Some(future.id);
+    option.activation_ns = 0.into();
+    option.expiration_ns = 5.into();
+
+    if invalid_underlying {
+        future.ts_event = 1.into();
+        future.ts_init = 0.into();
+    } else {
+        option.ts_event = 1.into();
+        option.ts_init = 0.into();
+    }
+
+    let underlying = InstrumentAny::FuturesContract(future);
+    let mut engine = option_settlement_engine(option.into(), underlying.clone(), "2");
+    let mut clock = VirtualClock::new();
+    clock.advance_time(2.into(), true);
+    engine.clock = Rc::new(RefCell::new(clock));
+    assert_eq!(
+        engine.fee_underlying_price(&engine.instrument).unwrap(),
+        None
+    );
+    assert_eq!(engine.option_expiry_price(&underlying, 5.into()), None);
+}
+
+#[rstest]
 #[case::unreceived_trade(0, 0, 0, 5, None, None)]
 #[case::unreceived_greeks(0, 0, 0, 5, Some(1), None)]
 #[case::visible_greeks(0, 0, 0, 5, Some(0), Some("155.00"))]

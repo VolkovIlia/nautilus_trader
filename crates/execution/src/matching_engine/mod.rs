@@ -3058,6 +3058,20 @@ impl OrderMatchingEngine {
                 }
             }
 
+            if self.instrument.id().venue.as_str() == "MOEX"
+                && !self
+                    .instrument
+                    .contract_available_at(self.clock.borrow().timestamp_ns())
+            {
+                break 'validate Some(
+                    format!(
+                        "Contract definition unavailable for {}",
+                        self.instrument.id()
+                    )
+                    .into(),
+                );
+            }
+
             // The order can reach the venue after a roll, including a deferred OTO child.
             let init = order.init_event();
 
@@ -3622,8 +3636,10 @@ impl OrderMatchingEngine {
 
         // A delayed amendment may arrive before the first post-expiry
         // market event, while the resting order is still in the core.
-        if let Some(lifetime) = self.instrument.moex_derivative_lifetime()
-            && !lifetime.contains(&self.clock.borrow().timestamp_ns())
+        if self.instrument.id().venue.as_str() == "MOEX"
+            && !self
+                .instrument
+                .contract_available_at(self.clock.borrow().timestamp_ns())
         {
             self.generate_order_modify_rejected(
                 command.trader_id,
@@ -7110,9 +7126,9 @@ impl OrderMatchingEngine {
 
         let cache = self.cache.borrow();
         let underlying = underlying_id.and_then(|id| cache.instrument(&id));
-        let cutoff = if let Some(window) = instrument.moex_derivative_lifetime() {
+        let cutoff = if instrument.moex_derivative_lifetime().is_some() {
             let now = self.clock.borrow().timestamp_ns();
-            if !window.contains(&now) || instrument.ts_init() > now {
+            if !instrument.contract_available_at(now) {
                 return Ok(None);
             }
 
@@ -7121,7 +7137,7 @@ impl OrderMatchingEngine {
             }
 
             if let Some(asset) = underlying
-                && (asset.ts_init() > now || !asset.accepts_price_time(now, now))
+                && (!asset.definition_visible_at(now) || !asset.accepts_price_time(now, now))
             {
                 return Ok(None);
             }

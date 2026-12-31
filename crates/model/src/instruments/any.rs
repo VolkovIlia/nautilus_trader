@@ -82,6 +82,20 @@ impl InstrumentAny {
         }
     }
 
+    /// Checks the order of the definition timestamps and its receipt by the cutoff.
+    #[must_use]
+    pub fn definition_visible_at(&self, at: UnixNanos) -> bool {
+        let received = Instrument::ts_init(self);
+        self.ts_event() <= received && received <= at
+    }
+
+    /// Checks whether a reusable MOEX contract is active and its definition has arrived.
+    #[must_use]
+    pub fn contract_available_at(&self, at: UnixNanos) -> bool {
+        self.moex_derivative_lifetime()
+            .is_none_or(|window| self.definition_visible_at(at) && window.contains(&at))
+    }
+
     /// Checks the exchange and receipt clocks of a point price for a reusable MOEX symbol.
     #[must_use]
     pub fn accepts_price_time(&self, event: UnixNanos, received: UnixNanos) -> bool {

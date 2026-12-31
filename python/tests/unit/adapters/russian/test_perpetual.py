@@ -729,7 +729,13 @@ def test_contract_config_requires_exact_mapping_coverage() -> None:
             MoexDataClientConfig(instruments, futures=cards)
 
 
-def _reused_contract(identifier: InstrumentId, activation: int, received: int) -> FuturesContract:
+def _reused_contract(
+    identifier: InstrumentId,
+    activation: int,
+    received: int,
+    *,
+    definition_receipt: int | None = None,
+) -> FuturesContract:
     return FuturesContract(
         identifier,
         Symbol("USDRUBF"),
@@ -743,7 +749,7 @@ def _reused_contract(identifier: InstrumentId, activation: int, received: int) -
         Quantity.from_int(1),
         Quantity.from_int(1),
         activation,
-        activation,
+        activation if definition_receipt is None else definition_receipt,
     )
 
 
@@ -1445,3 +1451,58 @@ def test_moex_order_history_uses_acceptance_receipt(receipt: int) -> None:
         engine.dispose()
 
     assert seen == [(100, receipt, False, True, False)]
+
+
+def test_moex_contract_admission_at_definition_receipt() -> None:
+    """
+    Reject an early order and admit a new decision exactly at definition receipt.
+    """
+    contract = _reused_contract(
+        InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"),
+        50,
+        400,
+        definition_receipt=101,
+    )
+    size = Quantity.from_int(1)
+    price = Price.from_str("100")
+    releases = []
+    denied = []
+    accepted = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(contract.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            order = self.order_factory.limit(contract.id, OrderSide.BUY, size, Price.from_str("95"))
+            releases.append(self.cache.can_release_order(order, cutoff_ns=quote.ts_init))
+            self.submit_order(order)
+
+        def on_order_denied(self, event) -> None:
+            denied.append(event.ts_init)
+
+        def on_order_accepted(self, event) -> None:
+            accepted.append(event.ts_init)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=contract.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(
+            [QuoteTick(contract.id, price, price, size, size, t, t) for t in (100, 101)],
+        )
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert releases == [False, True]
+    assert denied == [100]
+    assert accepted == [101]

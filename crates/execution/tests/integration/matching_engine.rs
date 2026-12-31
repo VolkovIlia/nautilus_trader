@@ -31953,12 +31953,15 @@ fn test_ouo_resize_preserves_same_price_fill_priority(
 }
 
 #[rstest]
-#[case::active(19, true)]
-#[case::expiration(20, false)]
-#[case::delayed(21, false)]
+#[case::active(19, true, None)]
+#[case::expiration(20, false, None)]
+#[case::delayed(21, false, None)]
+#[case::pending_refresh(19, false, Some(20))]
+#[case::visible_refresh(19, true, Some(19))]
 fn test_modify_moex_contract_lifetime_on_arrival(
     #[case] arrival: u64,
     #[case] allowed: bool,
+    #[case] refresh: Option<u64>,
     account_id: AccountId,
     test_clock: Rc<RefCell<VirtualClock>>,
 ) {
@@ -31968,7 +31971,7 @@ fn test_modify_moex_contract_lifetime_on_arrival(
     let cache = Rc::new(RefCell::new(Cache::default()));
     let handler = order_event_handler_with_cache(cache.clone());
     let mut engine = get_order_matching_engine(
-        InstrumentAny::FuturesContract(contract),
+        InstrumentAny::FuturesContract(contract.clone()),
         Some(Rc::clone(&test_clock)),
         Some(Rc::clone(&cache)),
         Some(AccountType::Margin),
@@ -32008,6 +32011,13 @@ fn test_modify_moex_contract_lifetime_on_arrival(
         None,
     );
     test_clock.borrow().set_time(arrival.into());
+
+    if let Some(received) = refresh {
+        contract.ts_init = received.into();
+        engine
+            .update_instrument(InstrumentAny::FuturesContract(contract))
+            .unwrap();
+    }
     engine.process_modify(&command, account_id);
     let events = get_order_event_handler_messages(&handler);
     assert_eq!(events.len(), 1);
@@ -32080,12 +32090,18 @@ fn test_moex_contract_book_rejects_mixed_batch_and_stale_depth() {
 }
 
 #[rstest]
+#[case::prior_issue(9, 0, "outside contract lifetime")]
+#[case::pending_definition(12, 13, "definition unavailable")]
 fn test_moex_contract_stale_order_on_venue_arrival(
+    #[case] created: u64,
+    #[case] received: u64,
+    #[case] reason: &str,
     account_id: AccountId,
     test_clock: Rc<RefCell<VirtualClock>>,
 ) {
     let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
     contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    contract.ts_init = received.into();
     let id = contract.id;
     let cache = Rc::new(RefCell::new(Cache::default()));
     let handler = order_event_handler_with_cache(cache.clone());
@@ -32107,7 +32123,7 @@ fn test_moex_contract_stale_order_on_venue_arrival(
     test_clock.borrow().set_time(12.into());
     let mut order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(id)
-        .ts_init(9.into())
+        .ts_init(created.into())
         .side(OrderSide::Buy)
         .price(Price::from("100.00"))
         .quantity(Quantity::from(1))
@@ -32121,6 +32137,6 @@ fn test_moex_contract_stale_order_on_venue_arrival(
     assert!(!engine.order_exists(order.client_order_id()));
     let events = get_order_event_handler_messages(&handler);
     assert!(
-        matches!(events.as_slice(), [OrderEventAny::Rejected(event)] if event.reason.as_str().contains("outside contract lifetime"))
+        matches!(events.as_slice(), [OrderEventAny::Rejected(event)] if event.reason.as_str().contains(reason))
     );
 }

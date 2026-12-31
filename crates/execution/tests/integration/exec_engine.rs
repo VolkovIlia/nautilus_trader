@@ -30664,27 +30664,31 @@ fn nack_order_fill_void(fill: &OrderFilled, voided_qty: Quantity) -> OrderFillVo
 }
 
 #[rstest]
-#[case::early(9, 10, false, None, 10)]
-#[case::future_decision(17, 16, false, None, 10)]
-#[case::activation(10, 10, true, None, 10)]
-#[case::active(10, 19, true, None, 10)]
-#[case::queued_at_expiry(19, 20, false, None, 10)]
-#[case::prior_position(11, 12, false, Some(9), 10)]
-#[case::current_position(11, 12, true, Some(10), 10)]
-#[case::unreceived_position(11, 11, false, Some(10), 10)]
-#[case::prior_order(11, 12, false, None, 9)]
+#[case::early(9, 10, false, None, 10, 0)]
+#[case::future_decision(17, 16, false, None, 10, 0)]
+#[case::activation(10, 10, true, None, 10, 0)]
+#[case::active(10, 19, true, None, 10, 0)]
+#[case::queued_at_expiry(19, 20, false, None, 10, 0)]
+#[case::prior_position(11, 12, false, Some(9), 10, 0)]
+#[case::current_position(11, 12, true, Some(10), 10, 0)]
+#[case::unreceived_position(11, 11, false, Some(10), 10, 0)]
+#[case::prior_order(11, 12, false, None, 9, 0)]
+#[case::pending_definition(11, 12, false, None, 10, 13)]
+#[case::received_at_dispatch(11, 12, true, None, 10, 12)]
 fn test_moex_contract_lifetime_before_dispatch(
     #[case] decision: u64,
     #[case] arrival: u64,
     #[case] allowed: bool,
     #[case] opened: Option<u64>,
     #[case] created: u64,
+    #[case] received: u64,
 ) {
     let clock = VirtualClock::new();
     clock.set_time(UnixNanos::from(arrival));
     let mut engine = ExecutionEngine::new(Rc::new(RefCell::new(clock)), test_cache(), None);
     let mut option = nautilus_model::instruments::stubs::option_contract_appl();
     option.id = InstrumentId::from("SR280CA7-SPBOPT.MOEX");
+    option.ts_init = received.into();
     option.activation_ns = 10.into();
     option.expiration_ns = 20.into();
     let id = option.id;

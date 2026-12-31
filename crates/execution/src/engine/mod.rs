@@ -5423,14 +5423,10 @@ impl ExecutionEngine {
     ) -> bool {
         cache.has_trading_status_gap(id)
             || (id.venue.as_str() == "MOEX"
-                && cache
-                    .instrument(id)
-                    .and_then(InstrumentAny::moex_derivative_lifetime)
-                    .is_some_and(|lifetime| {
-                        !lifetime.contains(&at)
-                            || now
-                                .is_some_and(|arrival| !lifetime.contains(&arrival) || at > arrival)
-                    }))
+                && cache.instrument(id).is_some_and(|instrument| {
+                    !instrument.accepts_price_time(at, now.unwrap_or(at))
+                        || now.is_some_and(|arrival| !instrument.contract_available_at(arrival))
+                }))
             || cache
                 .trading_status_recovery(id)
                 .is_some_and(|(event, received)| at < event || at < received)

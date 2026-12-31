@@ -22810,3 +22810,34 @@ fn test_moex_contract_greeks(
     assert_eq!(cache.greeks(&id).unwrap().ts_event, expected);
     assert_eq!(cache.option_greeks(&id).unwrap().ts_event, expected);
 }
+
+#[rstest]
+#[case::received(11, true)]
+#[case::inverted(14, false)]
+fn test_moex_contract_trigger_receipt(mut cache: Cache, #[case] event: u64, #[case] visible: bool) {
+    let mut contract =
+        nautilus_model::instruments::stubs::futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    contract.ts_event = event.into();
+    contract.ts_init = 13.into();
+    let trigger = contract.id;
+    cache
+        .add_instrument(InstrumentAny::FuturesContract(contract))
+        .unwrap();
+    let order = OrderTestBuilder::new(OrderType::StopMarket)
+        .instrument_id(InstrumentId::from("SBER-TQBR.MOEX"))
+        .trigger_instrument_id(trigger)
+        .emulation_trigger(TriggerType::BidAsk)
+        .trigger_price(Price::from("100.00"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(10))
+        .ts_init(11.into())
+        .build();
+    assert!(cache.can_release_order(None, &order));
+    assert!(!cache.can_release_order_at(None, &order, Some(12.into())));
+    assert_eq!(
+        cache.can_release_order_at(None, &order, Some(13.into())),
+        visible
+    );
+    assert!(!cache.can_release_order_at(None, &order, Some(20.into())));
+}

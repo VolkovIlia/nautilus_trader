@@ -185,8 +185,8 @@ impl OrderMatchingEngine {
             .as_ref()
             .map_or(window.end, |close| window.end.min(close.ts_event));
 
-        if self.instrument.ts_init() > ts_now
-            || underlying.ts_init() > ts_now
+        if !self.instrument.definition_visible_at(ts_now)
+            || !underlying.definition_visible_at(ts_now)
             || !underlying.accepts_lifecycle_time(cutoff, ts_now)
         {
             return None;

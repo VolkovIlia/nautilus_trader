@@ -19945,11 +19945,16 @@ fn test_dated_checkpoint_keeps_stricter_trading_state_without_republishing(
 }
 
 #[rstest]
+#[case::expired(20, 0)]
+#[case::unreceived(30, 21)]
 fn test_moex_contract_lifetime_before_risk_bypass(
+    #[case] expiry: u64,
+    #[case] received: u64,
     process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
     execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
 ) {
-    let mut contract = futures_contract_es(Some(0.into()), Some(20.into()));
+    let mut contract = futures_contract_es(Some(0.into()), Some(expiry.into()));
+    contract.ts_init = received.into();
     contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
     let id = contract.id;
     let (registered, orders, list) =

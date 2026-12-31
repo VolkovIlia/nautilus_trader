@@ -916,7 +916,7 @@ impl OrderEmulator {
                 return TriggerSession::Closed;
             };
 
-            if instrument.ts_event() > instrument.ts_init() || instrument.ts_init() > now {
+            if !instrument.definition_visible_at(now) {
                 return TriggerSession::Closed;
             }
             let start = match instrument.moex_derivative_lifetime() {
