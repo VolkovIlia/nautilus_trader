@@ -7109,8 +7109,28 @@ impl OrderMatchingEngine {
         }
 
         let cache = self.cache.borrow();
+        let underlying = underlying_id.and_then(|id| cache.instrument(&id));
+        let cutoff = if let Some(window) = instrument.moex_derivative_lifetime() {
+            let now = self.clock.borrow().timestamp_ns();
+            if !window.contains(&now) || instrument.ts_init() > now {
+                return Ok(None);
+            }
 
-        if let Some(underlying) = underlying_id.and_then(|id| cache.instrument(&id)) {
+            if underlying_id.is_some() && underlying.is_none() {
+                return Ok(None);
+            }
+
+            if let Some(asset) = underlying
+                && (asset.ts_init() > now || !asset.accepts_price_time(now, now))
+            {
+                return Ok(None);
+            }
+            Some(now)
+        } else {
+            None
+        };
+
+        if let Some(underlying) = underlying {
             let expected_currency = if instrument.is_inverse() {
                 instrument
                     .strike_currency()
@@ -7125,10 +7145,12 @@ impl OrderMatchingEngine {
 
             let id = underlying.id();
 
-            if let Some(price) = cache
-                .price(&id, PriceType::Last)
-                .or_else(|| cache.price(&id, PriceType::Mark))
-                .or_else(|| cache.price(&id, PriceType::Mid))
+            if let Some(price) = [PriceType::Last, PriceType::Mark, PriceType::Mid]
+                .into_iter()
+                .find_map(|kind| match cutoff {
+                    Some(now) => cache.price_at_receipt(&id, kind, now),
+                    None => cache.price(&id, kind),
+                })
             {
                 return Ok(Some(price));
             }
@@ -7142,6 +7164,15 @@ impl OrderMatchingEngine {
 
         cache
             .option_greeks(&instrument_id)
+            .filter(|greeks| {
+                cutoff.is_none_or(|now| {
+                    greeks.ts_init <= now
+                        && instrument.accepts_price_time(greeks.ts_event, greeks.ts_init)
+                        && underlying.is_none_or(|asset| {
+                            asset.accepts_price_time(greeks.ts_event, greeks.ts_init)
+                        })
+                })
+            })
             .and_then(|greeks| greeks.underlying_price)
             .map(|price| Price::new_checked(price, FIXED_PRECISION))
             .transpose()

@@ -114,15 +114,7 @@ impl OrderMatchingEngine {
             "Underlying {underlying_id} is priced in {underlying_currency}, option {instrument_id} has a {strike_currency} strike"
         );
 
-        // Index levels arrive as IndexPriceUpdate events, separately from trade prices
-        let underlying_price = {
-            let cache = self.cache.borrow();
-            if matches!(underlying_instrument, InstrumentAny::IndexInstrument(_)) {
-                cache.index_price(&underlying_id).map(|ip| ip.value)
-            } else {
-                cache.price(&underlying_id, PriceType::Last)
-            }
-        };
+        let underlying_price = self.option_expiry_price(&underlying_instrument, ts_now);
 
         let underlying_price = match underlying_price {
             Some(p) => p,
@@ -133,6 +125,19 @@ impl OrderMatchingEngine {
                 ));
             }
         };
+
+        if self.instrument.moex_derivative_lifetime().is_some() {
+            for position in &positions {
+                anyhow::ensure!(
+                    self.instrument
+                        .accepts_price_time(position.ts_opened, position.ts_init)
+                        && position.ts_init <= ts_now
+                        && position.ts_last <= ts_now,
+                    "Option position {} is unavailable for {instrument_id} at {ts_now}",
+                    position.id,
+                );
+            }
+        }
 
         // Inverse settlement divides by the spot, so an invalid level defers like a missing one
         if self.instrument.is_inverse() && !underlying_price.is_positive() {
@@ -159,6 +164,51 @@ impl OrderMatchingEngine {
         )?;
         self.option_apply_settlement_plan(plan)?;
         Ok(true)
+    }
+
+    pub(super) fn option_expiry_price(
+        &self,
+        underlying: &InstrumentAny,
+        ts_now: UnixNanos,
+    ) -> Option<Price> {
+        let cache = self.cache.borrow();
+        let id = underlying.id();
+        let index = matches!(underlying, InstrumentAny::IndexInstrument(_));
+        let Some(window) = self.instrument.moex_derivative_lifetime() else {
+            return if index {
+                cache.index_price(&id).map(|ip| ip.value)
+            } else {
+                cache.price(&id, PriceType::Last)
+            };
+        };
+
+        // A retry can see a delayed observation, but never a trade after the option closed.
+        let cutoff = self
+            .instrument_close
+            .as_ref()
+            .map_or(window.end, |close| window.end.min(close.ts_event));
+
+        if self.instrument.ts_init() > ts_now
+            || underlying.ts_init() > ts_now
+            || !underlying.accepts_lifecycle_time(cutoff, ts_now)
+        {
+            return None;
+        }
+
+        let (price, event, receipt) = if index {
+            let row = cache.index_price(&id)?;
+            (row.value, row.ts_event, row.ts_init)
+        } else {
+            let row = cache.trade(&id)?;
+            (row.price, row.ts_event, row.ts_init)
+        };
+
+        (window.start <= event
+            && event <= cutoff
+            && event <= receipt
+            && receipt <= ts_now
+            && underlying.accepts_price_time(event, receipt))
+        .then_some(price)
     }
 
     fn option_settlement_retry(&mut self, reason: &'static str, message: &str) -> bool {
@@ -372,6 +422,10 @@ impl OrderMatchingEngine {
 
         let account_type = {
             let cache = self.cache.borrow();
+            anyhow::ensure!(
+                !cache.has_contract_position_conflict(&underlying_id, Some(&position.account_id)),
+                "Cannot deliver {underlying_id} into a position from a different contract",
+            );
             let account = cache.account_ref(&position.account_id);
             if futures_style {
                 if let Some(close) = cache.instrument_expiry_close(&underlying_id)

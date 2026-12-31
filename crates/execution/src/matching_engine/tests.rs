@@ -3655,7 +3655,16 @@ fn assert_option_settlement_error(
     expected_error: &str,
     quantity: &str,
 ) {
-    let result = engine.process_option_expiry(2.into());
+    assert_option_settlement_error_at(engine, expected_error, quantity, 2.into());
+}
+
+fn assert_option_settlement_error_at(
+    engine: &mut OrderMatchingEngine,
+    expected_error: &str,
+    quantity: &str,
+    now: UnixNanos,
+) {
+    let result = engine.process_option_expiry(now);
 
     let error = result.expect_err("Invalid option settlement inputs must fail");
     assert!(
@@ -3670,6 +3679,161 @@ fn assert_option_settlement_error(
             .unwrap()
             .quantity,
         Quantity::from(quantity),
+    );
+}
+
+#[rstest]
+#[case::same_expiry(4, 5, 5, 5, true)]
+#[case::later_expiry(5, 5, 5, 10, true)]
+#[case::unreceived(4, 6, 5, 10, false)]
+#[case::delayed(4, 6, 6, 10, true)]
+#[case::post_expiry(6, 6, 6, 10, false)]
+#[case::previous_issue(1, 2, 5, 10, false)]
+#[case::expired_underlying(3, 3, 5, 4, false)]
+fn test_moex_option_expiry_price(
+    #[case] event: u64,
+    #[case] receipt: u64,
+    #[case] now: u64,
+    #[case] future_expiry: u64,
+    #[case] visible: bool,
+) {
+    let mut future = futures_contract_es(Some(0.into()), Some(future_expiry.into()));
+    future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("SiM8C-SPBOPT.MOEX");
+    option.underlying_instrument_id = Some(future.id);
+    option.activation_ns = 2.into();
+    option.expiration_ns = 5.into();
+    option.settlement_type = Some(SettlementType::Cash);
+    let id = future.id;
+    let underlying = InstrumentAny::FuturesContract(future);
+    let mut engine = option_settlement_engine(option.into(), underlying.clone(), "2");
+    let price = Price::from("158.00");
+    engine
+        .cache
+        .borrow_mut()
+        .add_trade(TradeTick::new(
+            id,
+            price,
+            Quantity::from(1),
+            AggressorSide::NoAggressor,
+            TradeId::from("CLOSE"),
+            event.into(),
+            receipt.into(),
+        ))
+        .unwrap();
+
+    assert_eq!(
+        engine.option_expiry_price(&underlying, now.into()),
+        visible.then_some(price),
+    );
+
+    if !visible {
+        assert!(!engine.process_option_expiry(now.into()).unwrap());
+        assert_eq!(
+            engine.option_settlement_warning,
+            Some("missing-underlying-price")
+        );
+    }
+}
+
+#[rstest]
+fn test_moex_delivery_rejects_earlier_underlying_issue() {
+    let mut future = futures_contract_es(Some(1.into()), Some(5.into()));
+    future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("SiM8C-SPBOPT.MOEX");
+    option.underlying_instrument_id = Some(future.id);
+    option.activation_ns = 0.into();
+    option.expiration_ns = 2.into();
+    option.settlement_type = Some(SettlementType::Physical);
+    let underlying = InstrumentAny::FuturesContract(future);
+    let mut engine = option_settlement_engine(option.into(), underlying.clone(), "2");
+    let id = PositionId::from("PREVIOUS-FUTURE");
+    let (_, fill) = pending_position_fill(&underlying, id, "PREVIOUS", OrderSide::Buy, "1");
+    engine
+        .cache
+        .borrow_mut()
+        .add_position(&Position::new(&underlying, fill), OmsType::Netting)
+        .unwrap();
+
+    assert_option_settlement_error(&mut engine, "different contract", "2");
+    assert_eq!(
+        engine.cache.borrow().position_ref(&id).unwrap().quantity,
+        Quantity::from(1)
+    );
+}
+
+#[rstest]
+fn test_moex_option_expiry_rejects_position_from_earlier_issue() {
+    let underlying = equity_aapl();
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("SiM8C-SPBOPT.MOEX");
+    option.underlying_instrument_id = Some(underlying.id);
+    option.activation_ns = 10.into();
+    option.expiration_ns = 20.into();
+    option.settlement_type = Some(SettlementType::Cash);
+    let mut engine = option_settlement_engine(option.into(), underlying.clone().into(), "2");
+    engine
+        .cache
+        .borrow_mut()
+        .add_trade(TradeTick::new(
+            underlying.id,
+            Price::from("158.00"),
+            Quantity::from(1),
+            AggressorSide::NoAggressor,
+            TradeId::from("CLOSE"),
+            19.into(),
+            20.into(),
+        ))
+        .unwrap();
+
+    assert_option_settlement_error_at(&mut engine, "is unavailable", "2", 20.into());
+}
+
+#[rstest]
+#[case::unreceived_trade(0, 0, 0, 5, None, None)]
+#[case::unreceived_greeks(0, 0, 0, 5, Some(1), None)]
+#[case::visible_greeks(0, 0, 0, 5, Some(0), Some("155.00"))]
+#[case::visible_trade(1, 0, 0, 5, None, Some("160.00"))]
+#[case::option_not_known(1, 2, 0, 5, None, None)]
+#[case::underlying_not_known(1, 0, 2, 5, None, None)]
+#[case::underlying_expired(5, 0, 0, 5, Some(1), None)]
+#[case::option_expired(10, 0, 0, 15, None, None)]
+fn test_moex_option_fee_requires_visible_underlying(
+    #[case] now: u64,
+    #[case] option_receipt: u64,
+    #[case] future_receipt: u64,
+    #[case] future_expiry: u64,
+    #[case] greeks_receipt: Option<u64>,
+    #[case] expected: Option<&str>,
+) {
+    let mut future = futures_contract_es(Some(0.into()), Some(future_expiry.into()));
+    future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    future.ts_init = future_receipt.into();
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("SiM8C-SPBOPT.MOEX");
+    option.underlying_instrument_id = Some(future.id);
+    option.activation_ns = 0.into();
+    option.expiration_ns = 10.into();
+    option.ts_init = option_receipt.into();
+    let mut engine = option_settlement_engine(option.into(), future.into(), "2");
+    let mut clock = VirtualClock::new();
+    clock.advance_time(now.into(), true);
+    engine.clock = Rc::new(RefCell::new(clock));
+
+    if let Some(ts_init) = greeks_receipt {
+        engine.cache.borrow_mut().add_option_greeks(OptionGreeks {
+            instrument_id: engine.instrument.id(),
+            underlying_price: Some(155.0),
+            ts_init: ts_init.into(),
+            ..Default::default()
+        });
+    }
+
+    assert_eq!(
+        engine.fee_underlying_price(&engine.instrument).unwrap(),
+        expected.map(Price::from),
     );
 }
 

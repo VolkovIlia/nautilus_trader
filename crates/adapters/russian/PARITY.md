@@ -410,6 +410,16 @@ If the latest insertion arrived later, the lookup returns `None`. Replay
 the history up to the cutoff to reconstruct an earlier cache state.
 Raw quote and trade histories remain available for inspection.
 
+When an option fee model requests the underlying price, the matching engine
+checks the MOEX option, its underlying definition and the latest trade, mark
+or midpoint against the engine clock. A fallback from exchange greeks must
+also be visible and belong to both contracts. At expiry the engine accepts
+a delayed underlying observation only after receipt and only if its event
+falls between activation and the earlier of the option close and expiration.
+It waits for a valid observation if the latest one is outside this window.
+An opening from an earlier issue blocks settlement. Physical delivery also
+checks existing positions in the underlying on the receiving account.
+
 For registered MOEX futures, `instrument_greeks` uses the strategy clock
 when you omit `ts_event`. A quote received after the valuation time or
 a contract outside its active lifetime cannot supply a price. The same
