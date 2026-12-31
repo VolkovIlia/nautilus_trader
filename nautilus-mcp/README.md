@@ -391,7 +391,16 @@ catalog untouched. The agent cannot specify a URL or filesystem path.
 For a market-wide CSV in UTF-8 or BOM-marked UTF-16LE, use the public Rust
 `nautilus_russian::moex::select_full_order_log` or Python
 `MoexHistoryClient.select_full_order_log(csv_bytes, instrument_id, date)`.
-Pass its UTF-8 output to either single-symbol decoder above.
+Pass its UTF-8 output to either single-symbol decoder above. To select a
+batch, use `select_full_order_logs(csv_bytes, instrument_ids, date)`. It
+returns one CSV per requested instrument in input order. IDs must be unique
+and share the same board. Missing symbols fail the batch.
+
+Fractional option strikes such as `NG2.8BV4-SPBOPT.MOEX` are supported.
+Set `price_increment_basis` to `exchange_tick` for a verified dated tick
+or `storage_precision` when preserving raw decimals without a verified tick.
+An omitted basis is unspecified. A storage increment cannot establish
+valid order prices or the contract value per tick.
 
 ### Build a replay catalog from pinned logs
 

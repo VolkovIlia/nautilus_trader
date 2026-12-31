@@ -323,10 +323,27 @@ impl PyMoexHistoryClient {
         Ok(PyBytes::new(py, &bytes))
     }
 
+    /// Select multiple symbols from one MOEX order log in request order.
+    ///
+    /// All IDs must be unique and share a board. Missing symbols fail the batch.
+    #[staticmethod]
+    fn select_full_order_logs<'py>(
+        py: Python<'py>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        instrument_ids: Vec<InstrumentId>,
+        date: &str,
+    ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        let day = derivative_date(date)?;
+        let rows = py
+            .detach(move || crate::moex::select_full_order_logs(archive, &instrument_ids, day))
+            .map_err(to_pyvalue_err)?;
+        Ok(rows.into_iter().map(|csv| PyBytes::new(py, &csv)).collect())
+    }
+
     /// Extract paired trades from one instrument's session in MOEX Full Orders Log CSV.
     ///
     /// Supply the Moscow date (YYYY-MM-DD), historical tick and modeled receipt delay.
-    /// Volume is in shares. The archive does not identify aggressors or prove completeness.
+    /// Volume retains source units. The archive does not identify aggressors or prove completeness.
     #[staticmethod]
     #[pyo3(signature = (archive, instrument_id, date, price_increment, *, assumed_delay_ns))]
     fn full_order_log_trades(

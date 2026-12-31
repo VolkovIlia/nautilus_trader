@@ -30,6 +30,8 @@ from nautilus_mcp import order_logs
 from nautilus_mcp.history import register_history
 from nautilus_mcp.order_logs import register_order_logs
 
+from nautilus_trader.persistence import ParquetDataCatalog
+
 
 def _zip(member: str = "OrderLog20241001.txt") -> bytes:
     lines = [
@@ -342,3 +344,53 @@ def test_snapshot_downloads_shared_bond_archive_once(
     download.assert_called_once()
     records = (snapshot / "order_logs.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(row)["depth"] for row in records] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_fractional_contracts_keep_archive_identity_and_storage_precision(
+    tmp_path: Path,
+) -> None:
+    """
+    Replay calls and puts from a shared file without changing exchange codes.
+    """
+    lines = [
+        "#SYMBOL,SYSTEM,TYPE,MOMENT,ID,ACTION,PRICE,VOLUME,ID_DEAL,PRICE_DEAL",
+        "NG2.8BV4,P,B,20240930190500000,1,1,0.10100,1,,",
+        "NG2.8BJ4,C,B,20240930190500001,2,1,0.20200,2,,",
+        "NG2.8BV4,P,B,20240930190501000,1,0,0.10100,1,,",
+        "NG2.8BJ4,C,B,20240930190501000,2,0,0.20200,2,,",
+    ]
+
+    stream = io.BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("OrderLog20241001_A/20241001_opt_ord.csv", "\n".join(lines))
+    data = stream.getvalue()
+    source = _source(data) | {
+        "price_increment": "0.00001",
+        "price_increment_basis": "storage_precision",
+    }
+    sources = [source | {"instrument_id": f"NG2.8{code}4-SPBOPT.MOEX"} for code in ("BJ", "BV")]
+    (tmp_path / f"{source['archive_sha256']}.zip").write_bytes(data)
+    server = _server(tmp_path, sources)
+    snapshot = order_logs.build_order_log_catalog(tmp_path / "index.json", tmp_path)
+    catalog = ParquetDataCatalog(str(snapshot))
+
+    async with create_connected_server_and_client_session(server) as client:
+        for record, price in zip(sources, ("0.20200", "0.10100"), strict=True):
+            name = str(record["instrument_id"])
+            (stored,) = catalog.query_order_book_depths([name])
+            assert str(stored.bids[0].price) == price
+            listing = await client.call_tool("catalog.order_logs", {"instrument_id": name})
+            assert listing.structuredContent
+            (entry,) = listing.structuredContent["result"]
+            assert entry["price_increment_basis"] == "storage_precision"
+            response = await client.call_tool(
+                "market.order_log",
+                {"log_id": entry["log_id"], "kind": "depth"},
+            )
+            assert response.structuredContent
+            assert response.structuredContent["rows"][0]["bids"][0]["price"] == price
+
+    for invalid in ("NG2..8BV4-SPBOPT", "NG2.8BV4-SPBFUT", "../NG2.8BV4-SPBOPT", "ABC.X-SPBOPT"):
+        with pytest.raises(ValueError, match="instrument_id"):
+            _server(tmp_path, [source | {"instrument_id": f"{invalid}.MOEX"}])

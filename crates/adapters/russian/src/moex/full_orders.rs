@@ -1,5 +1,5 @@
 //! Extract exchange prints from one instrument's MOEX Full Orders Log (type A).
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
 use jiff::{civil::Date, tz::TimeZone};
@@ -85,7 +85,7 @@ struct Layout<'a> {
     dated: bool,
     day: String,
     evening: Option<String>,
-    system: Option<u8>,
+    selected: HashMap<&'a str, (usize, Option<u8>)>,
     sequence: u64,
     last_moment: u64,
 }
@@ -115,7 +115,7 @@ impl<'a> Layout<'a> {
             } else {
                 None
             },
-            system: None,
+            selected: HashMap::from([(ticker, (0, None))]),
             sequence: 0,
             last_moment: 0,
         })
@@ -140,9 +140,9 @@ impl<'a> Layout<'a> {
             );
             anyhow::ensure!(valid, "wrong FORTS system");
 
-            if first == self.ticker {
+            if let Some((_, previous)) = self.selected.get_mut(first) {
                 let system = second.as_bytes()[0];
-                let expected = *self.system.get_or_insert(system);
+                let expected = *previous.get_or_insert(system);
                 anyhow::ensure!(expected == system, "mixed contracts");
             }
             let moment = fields.clone().nth(1).context("missing moment")?;
@@ -199,7 +199,27 @@ pub fn select_full_order_log(
     instrument_id: InstrumentId,
     day: Date,
 ) -> anyhow::Result<Vec<u8>> {
-    let name = instrument_id.to_string();
+    select_full_order_logs(archive, &[instrument_id], day)?
+        .pop()
+        .context("missing selected security")
+}
+
+/// Select several instruments from one verified market member in a single pass.
+///
+/// Output CSVs follow the requested order. Each retains the market header, source
+/// timestamps and sequence numbers. All instruments must share the same board.
+///
+/// # Errors
+///
+/// Returns an error if the log is invalid, boards differ, IDs repeat, the
+/// selection is empty or an instrument is missing. No partial selection is returned.
+pub fn select_full_order_logs(
+    archive: &[u8],
+    instrument_ids: &[InstrumentId],
+    day: Date,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let names: Vec<_> = instrument_ids.iter().map(ToString::to_string).collect();
+    let name = names.first().context("empty selection")?;
     let decoded;
     let bytes = if let Some(data) = archive.strip_prefix(&[0xff, 0xfe]) {
         let (pairs, remainder) = data.as_chunks::<2>();
@@ -220,18 +240,36 @@ pub fn select_full_order_log(
     };
     let mut lines = std::str::from_utf8(bytes)?.lines();
     let header = lines.next().context("missing header")?;
-    let mut layout = Layout::new(&name, header, day)?;
-    let mut selected = header.as_bytes().to_vec();
-    selected.push(b'\n');
+    let mut layout = Layout::new(name, header, day)?;
+
+    for (index, other) in names.iter().enumerate().skip(1) {
+        let other = Layout::new(other, header, day)?;
+        anyhow::ensure!(other.board == layout.board, "mixed boards");
+        anyhow::ensure!(
+            layout
+                .selected
+                .insert(other.ticker, (index, None))
+                .is_none(),
+            "duplicate security"
+        );
+    }
+    let mut selected = vec![Vec::new(); names.len()];
 
     for line in lines {
-        if layout.fields(line)?[0] == layout.ticker {
-            selected.extend_from_slice(line.as_bytes());
-            selected.push(b'\n');
+        let code = layout.fields(line)?[0];
+
+        if let Some(&(index, _)) = layout.selected.get(code) {
+            let csv = &mut selected[index];
+            if csv.is_empty() {
+                csv.extend_from_slice(header.as_bytes());
+                csv.push(b'\n');
+            }
+            csv.extend_from_slice(line.as_bytes());
+            csv.push(b'\n');
         }
     }
     anyhow::ensure!(
-        selected.len() > header.len() + 1,
+        selected.iter().all(|csv| !csv.is_empty()),
         "missing selected security"
     );
     Ok(selected)
@@ -476,6 +514,40 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    #[rstest]
+    fn selects_multiple_contracts_with_independent_systems_in_request_order() {
+        let day = jiff::civil::date(2024, 10, 1);
+        let put = InstrumentId::from("NG2.8BV4-SPBOPT.MOEX");
+        let call = InstrumentId::from("NG2.8BJ4-SPBOPT.MOEX");
+        let a = "NG2.8BV4,P,B,20240930190500000,15,1,0.10,1,,";
+        let b = "NG2.8BJ4,C,S,20240930190500001,16,1,0.11,1,,";
+        let log = format!("{FORTS}\n{a}\n{b}\n");
+        let data = select_full_order_logs(log.as_bytes(), &[call, put], day).unwrap();
+        assert_eq!(data[0], format!("{FORTS}\n{b}\n").as_bytes());
+        assert_eq!(data[1], format!("{FORTS}\n{a}\n").as_bytes());
+
+        for ids in [
+            vec![],
+            vec![put, put],
+            vec![put, InstrumentId::from("OTHER-SPBOPT.MOEX")],
+        ] {
+            assert!(select_full_order_logs(log.as_bytes(), &ids, day).is_err());
+        }
+        let mixed = format!("{log}{}\n", b.replace(",C,", ",P,"));
+        assert!(select_full_order_logs(mixed.as_bytes(), &[put, call], day).is_err());
+        let cash = format!("{HEADER}\n{BUY}");
+        let boards = [
+            InstrumentId::from("SBER-TQBR.MOEX"),
+            InstrumentId::from("CNYRUB_TOM-CETS.MOEX"),
+        ];
+        assert!(
+            select_full_order_logs(cash.as_bytes(), &boards, day)
+                .unwrap_err()
+                .to_string()
+                .contains("mixed boards")
         );
     }
 

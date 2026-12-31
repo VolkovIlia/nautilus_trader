@@ -67,7 +67,13 @@ Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Kind = Literal["depth", "quotes", "trades"]
 Instrument = Annotated[
     str,
-    Field(pattern=r"^[A-Za-z0-9_-]{1,64}-(TQBR|TQOB|TQCB|CETS|SPBFUT|SPBOPT)\.MOEX$"),
+    Field(
+        max_length=76,
+        pattern=(
+            r"^(?:[A-Za-z0-9_-]{1,64}-(?:TQBR|TQOB|TQCB|CETS|SPBFUT|SPBOPT)"
+            r"|[A-Za-z0-9_-]*[0-9]\.[0-9][A-Za-z0-9_-]*-SPBOPT)\.MOEX$"
+        ),
+    ),
 ]
 MAX_INDEX = 2 * 1024 * 1024
 MAX_ARCHIVE = 128 * 1024 * 1024
@@ -92,6 +98,11 @@ class Source(BaseModel, frozen=True, extra="forbid", strict=True):
     moex_file_id: Annotated[int, Field(gt=0, le=999999999)] | None = None
 
     corporate_member: Literal["Bonds", "EuroBonds"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+
+    price_increment_basis: Literal["exchange_tick", "storage_precision"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
     )
@@ -281,8 +292,16 @@ def _listings(index: Path) -> dict[str, Listing]:
     return entries
 
 
-def _replayer(index: Path) -> Callable:
+def _member_key(source: Listing) -> tuple[date, str, int | None, str]:
+    segment = source.corporate_member or ("OFZ" if source.board == "TQOB" else source.board)
+    return source.trading_date, source.archive_sha256, source.moex_file_id, segment
+
+
+def _replayer(index: Path, batch: list[Listing] | None = None) -> Callable:
     archive = lru_cache(maxsize=1)(_archive)
+    groups: dict[tuple[date, str, int | None, str], list[str]] = {}
+    for item in batch or []:
+        groups.setdefault(_member_key(item), []).append(item.instrument_id)
 
     @lru_cache(maxsize=1)
     def member(day: date, digest: str, file_id: int | None, segment: str) -> bytes:
@@ -290,16 +309,22 @@ def _replayer(index: Path) -> Callable:
         return _member(data, day, segment)
 
     @lru_cache(maxsize=1)
-    def selected(source: Listing) -> bytes:
-        segment = source.corporate_member or ("OFZ" if source.board == "TQOB" else source.board)
-        csv = member(
-            source.trading_date,
-            source.archive_sha256,
-            source.moex_file_id,
-            segment,
+    def partition(key: tuple[date, str, int | None, str]) -> dict[str, bytes]:
+        names = groups[key]
+        rows = MoexHistoryClient.select_full_order_logs(
+            member(*key),
+            [InstrumentId.from_str(name) for name in names],
+            key[0].isoformat(),
         )
+        return dict(zip(names, rows, strict=True))
+
+    @lru_cache(maxsize=1)
+    def selected(source: Listing) -> bytes:
+        key = _member_key(source)
+        if key in groups:
+            return partition(key)[source.instrument_id]
         return MoexHistoryClient.select_full_order_log(
-            csv,
+            member(*key),
             InstrumentId.from_str(source.instrument_id),
             source.trading_date.isoformat(),
         )
@@ -363,12 +388,20 @@ def build_order_log_catalog(index: Path, parent: Path) -> Path:
     dated instruments separately for backtesting.
 
     """
-    entries = sorted(_listings(index).values(), key=lambda row: row.trading_date)
+    entries = sorted(
+        _listings(index).values(),
+        key=lambda row: (
+            row.trading_date,
+            row.archive_sha256,
+            row.moex_file_id or 0,
+            _member_key(row)[3],
+        ),
+    )
     sessions = {(row.instrument_id, row.trading_date) for row in entries}
     if not entries or len(sessions) != len(entries):
         raise ValueError("Expected one replay policy per instrument and session")
 
-    replay = _replayer(index)
+    replay = _replayer(index, entries)
     previous: dict[str, int] = {}
     with ExitStack() as cleanup:
         directory = Path(mkdtemp(prefix="moex-", dir=parent))
@@ -437,6 +470,10 @@ def register_order_logs(server: FastMCP, index: Path) -> None:
     def order_logs(instrument_id: Instrument | None = None, offset: Offset = 0) -> list[Listing]:
         """
         List pinned MOEX archives and sampling policies without fetching data.
+
+        A storage_precision increment preserves source decimals only. Confirm the
+        historical tick before using prices for execution research.
+
         """
         return [
             entry

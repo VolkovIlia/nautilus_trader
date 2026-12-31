@@ -198,6 +198,10 @@ class MoexHistoryClient:
         archive: bytes, instrument_id: model.InstrumentId, date: str
     ) -> bytes: ...
     @staticmethod
+    def select_full_order_logs(
+        archive: bytes, instrument_ids: typing.Sequence[model.InstrumentId], date: str
+    ) -> list[bytes]: ...
+    @staticmethod
     def full_order_log_trades(
         archive: bytes,
         instrument_id: model.InstrumentId,
