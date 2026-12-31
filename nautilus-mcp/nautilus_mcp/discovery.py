@@ -72,6 +72,18 @@ _OBJECTIVES: dict[Topic, str] = {
     "execution": "Review the operator's paper strategy and its controls before any change.",
 }
 
+_ARCHIVED_MARKET_DATA = {
+    "catalog.series": "List archived market series by kind before requesting a range.",
+    "catalog.coverage": "Check file ranges by native ID and data kind. Gaps can remain.",
+    "market.bars": "Use UTC nanosecond strings and an exclusive end for historical bars.",
+    "market.quotes": "Inspect historical bid and ask observations.",
+    "market.trades": "Inspect historical trades and quantities.",
+    "market.depth": "Inspect historical order book levels.",
+    "market.status": "Match historical observations to trading status.",
+    "derivatives.funding": "Read archived rates with publication and next funding timestamps.",
+    "derivatives.greeks": "Check the observation time of option sensitivities.",
+}
+
 _STEPS: dict[Topic, dict[str, str]] = {
     "start": {
         "system.version": "Record the Nautilus version and reference catalog digest.",
@@ -109,18 +121,10 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "market.session_close": "Check the closing session. A later evening trade can differ.",
         "catalog.import": "Stage an export or T-Bank or ISS share history with a new key.",
         "market.gap_repair": "Compare boundary bars before replaying T-Bank or ISS share data.",
-        "catalog.series": "List archived market series by kind before requesting a range.",
-        "catalog.coverage": "Check file ranges by native ID and data kind. Gaps can remain.",
-        "market.bars": "Use UTC nanosecond strings and an exclusive end for historical bars.",
-        "market.quotes": "Inspect historical bid and ask observations.",
-        "market.trades": "Inspect historical trades and quantities.",
-        "market.depth": "Inspect historical order book levels.",
-        "market.status": "Match historical observations to trading status.",
-        "derivatives.funding": "Read archived rates with publication and next funding timestamps.",
-        "derivatives.greeks": "Check the observation time of option sensitivities.",
+        **_ARCHIVED_MARKET_DATA,
     },
     "research": {
-        "catalog.series": "Select an archived bar series. Check coverage before replay.",
+        **_ARCHIVED_MARKET_DATA,
         "derivatives.option_model": "Estimate retrospective per-share Greeks with explicit rates.",
         "derivatives.iss_history": "Read daily RFUD or ROPD rows by SECID directly from MOEX.",
         "derivatives.option_history": "Check ROPD marks, trade activity and open interest.",
@@ -129,7 +133,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "derivatives.settlements": "Verify archived daily marks and signed swap amounts.",
         "derivatives.futures_history": "Pull RFUD settlements and signed daily funding amounts.",
         "market.history_trades": "Page exchange trades from T-Bank or completed cached minutes.",
-        "market.history_bars": "Inspect remote candles outside the replay dataset.",
+        "market.history_bars": "Pull T-Bank or MOEX ISS bars by UID outside the replay dataset.",
         "research.data": "Set a cutoff and inspect gaps before selecting observations.",
         "catalog.export": "Retain the digest of the input series.",
         "research.scan": "Scan closed hourly bars strictly before the chosen cutoff.",

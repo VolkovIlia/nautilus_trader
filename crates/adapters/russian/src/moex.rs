@@ -3,12 +3,14 @@ mod amortization;
 mod board;
 mod bonds;
 mod derivatives;
+mod full_orders;
 mod perpetual;
 
 use anyhow::Context;
 pub use board::{IssShareBoard, ShareListing};
 pub use bonds::{BondListing, IssBondBoard};
 pub use derivatives::{FuturesSettlement, IssFuturesHistory, IssOptionHistory, OptionSettlement};
+pub use full_orders::full_order_log_trades;
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};

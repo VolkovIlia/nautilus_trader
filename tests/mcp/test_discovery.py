@@ -87,6 +87,10 @@ async def test_workflow_guides_cover_enabled_tools_and_match_prompts() -> None:
             resource = await client.read_resource(AnyUrl(f"nautilus://guide/{topic}"))
             prompt = await client.get_prompt(f"plan_{topic}")
             assert guide.topic == topic
+            if topic in {"research", "market"}:
+                archived = set(MATRIX["mcp"]["parquet"]) - {"catalog.export", "research.data"}
+                assert archived <= set(guide.steps)
+                assert "archives.list" not in guide.steps
             assert isinstance(resource.contents[0], TextResourceContents)
             assert isinstance(prompt.messages[0].content, TextContent)
             assert resource.contents[0].mimeType == "text/markdown"
@@ -106,6 +110,8 @@ async def test_workflow_guides_cover_enabled_tools_and_match_prompts() -> None:
     [
         ("execution", "paper", "strategy.start"),
         ("research", "research", "backtest.run"),
+        ("research", "read", "catalog.coverage"),
+        ("research", "read", "market.trades"),
         ("accounts", "read", "accounts.balance"),
     ],
 )

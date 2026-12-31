@@ -193,6 +193,15 @@ class MoexFuturesHistory:
 @typing.final
 class MoexHistoryClient:
     def __new__(cls, timeout_secs: int = 30) -> MoexHistoryClient: ...
+    @staticmethod
+    def full_order_log_trades(
+        archive: bytes,
+        instrument_id: model.InstrumentId,
+        date: str,
+        price_increment: model.Price,
+        *,
+        assumed_delay_ns: int,
+    ) -> list[model.TradeTick]: ...
     def futures_archive(
         self, secid: str, start: str, end: str
     ) -> typing.Awaitable[tuple[str, bytes]]: ...

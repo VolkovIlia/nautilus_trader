@@ -246,6 +246,43 @@ with the same paging rules for up to 31 days per request. Rates and the
 optional next funding timestamp come directly from archived updates.
 An empty series provides no evidence of a zero rate.
 
+### Import historical MOEX equity trades
+
+An operator can load a single TQBR symbol and Moscow trading day from a
+[MOEX Full Orders Log type A](https://www.moex.com/media/files/specifikacija-formata-dannyh.pdf)
+CSV into a fresh native catalog. Use an authorized file with volume in shares.
+The optional leading `DATE` column is checked against the supplied date. For
+undated files, establish the trading day from the archive before importing.
+Verify the board, tick size and volume units for that day independently.
+
+```python
+from pathlib import Path
+
+from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import Price
+from nautilus_trader.persistence import ParquetDataCatalog
+
+ticks = MoexHistoryClient.full_order_log_trades(
+    Path("SBER-20140901.csv").read_bytes(),
+    InstrumentId.from_str("SBER-TQBR.MOEX"),
+    "2014-09-01",
+    Price.from_str("0.01"),
+    assumed_delay_ns=1_000_000_000,
+)
+if ticks:
+    ParquetDataCatalog("isolated-sber").write_trades(ticks)
+```
+
+The Rust entry point is `nautilus_russian::moex::full_order_log_trades`.
+Each matched pair produces one native trade with the exchange trade number,
+unknown aggressor and a modeled receipt time. The example uses one second
+of delay. Check counts, volume and turnover against exchange totals before
+publishing a snapshot. Missing pairs can go undetected when both sides are
+absent. Keep simulated receipt clocks separate from observed data. Serve
+the snapshot via `--parquet` with an authorized instrument reference and
+inspect `catalog.series(kind="trades")` and `catalog.coverage` first.
+
 ## Weekly cash research
 
 Use an immutable native RUB equity catalog from the weekly workflow. Assign

@@ -307,6 +307,33 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Extract paired trades from a single TQBR equity day in MOEX Full Orders Log CSV.
+    ///
+    /// Supply the Moscow date (YYYY-MM-DD), historical tick and modeled receipt delay.
+    /// Volume is in shares. The archive does not identify aggressors or prove completeness.
+    #[staticmethod]
+    #[pyo3(signature = (archive, instrument_id, date, price_increment, *, assumed_delay_ns))]
+    fn full_order_log_trades(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        instrument_id: InstrumentId,
+        date: &str,
+        price_increment: Price,
+        assumed_delay_ns: u64,
+    ) -> PyResult<Vec<TradeTick>> {
+        let day = derivative_date(date)?;
+        py.detach(|| {
+            crate::moex::full_order_log_trades(
+                archive,
+                instrument_id,
+                day,
+                price_increment,
+                assumed_delay_ns,
+            )
+        })
+        .map_err(to_pyvalue_err)
+    }
+
     /// Download verified RFUD archive bytes and their SHA-256 digest.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
     fn futures_archive<'py>(

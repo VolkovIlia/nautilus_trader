@@ -1,0 +1,263 @@
+//! Extract exchange prints from a single equity's MOEX Full Orders Log (type A).
+use std::collections::HashSet;
+
+use anyhow::Context;
+use jiff::{civil::Date, tz::TimeZone};
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    data::TradeTick,
+    enums::AggressorSide,
+    identifiers::{InstrumentId, TradeId},
+    types::{Price, Quantity},
+};
+use rust_decimal::Decimal;
+
+const HEADER: &str = "NO,SECCODE,BUYSELL,TIME,ORDERNO,ACTION,PRICE,VOLUME,TRADENO,TRADEPRICE";
+
+fn number(text: &str) -> anyhow::Result<u64> {
+    anyhow::ensure!(text.bytes().all(|c| c.is_ascii_digit()), "expected digits");
+    let value = text.parse::<u64>()?;
+    anyhow::ensure!(value > 0, "expected positive integer");
+    Ok(value)
+}
+
+fn price(text: &str, tick: Decimal) -> anyhow::Result<Decimal> {
+    anyhow::ensure!(
+        text.bytes().all(|c| c.is_ascii_digit() || c == b'.'),
+        "invalid price"
+    );
+    let value = Decimal::from_str_exact(text)?;
+    anyhow::ensure!(value % tick == Decimal::ZERO, "price off tick grid");
+    Ok(value)
+}
+
+fn time_ns(text: &str, micros: bool) -> anyhow::Result<u64> {
+    let digits = if micros { 6 } else { 3 };
+    anyhow::ensure!(
+        (digits + 5..=digits + 6).contains(&text.len()),
+        "invalid MOEX time width"
+    );
+    let value = number(text)?;
+    let scale = if micros { 1_000_000 } else { 1_000 };
+    let clock = value / scale;
+    let (h, m, s) = (clock / 10000, clock / 100 % 100, clock % 100);
+    anyhow::ensure!(h < 24 && m < 60 && s < 60, "invalid MOEX time");
+    Ok(((3600 * h + 60 * m + s) * scale + value % scale) * (1_000_000_000 / scale))
+}
+
+#[derive(PartialEq)]
+struct Print {
+    time: u64,
+    id: u64,
+    price: Decimal,
+    volume: u64,
+}
+
+/// Decode one TQBR share's daily Full Orders Log CSV, with or without a leading DATE column.
+///
+/// Supply the historical price increment and Moscow trading day. Volumes are shares.
+/// Exchange sequence numbers can have gaps after filtering by symbol. Both sides of
+/// a print must agree, even when separated by an order event. No aggressor is inferred.
+/// Receipt time is modeled. Paired records do not establish session completeness.
+///
+/// # Errors
+///
+/// Returns an error if rows are malformed, identities differ, executions are unmatched,
+/// or trades are duplicated or unordered.
+pub fn full_order_log_trades(
+    archive: &[u8],
+    instrument_id: InstrumentId,
+    day: Date,
+    price_increment: Price,
+    assumed_delay_ns: u64,
+) -> anyhow::Result<Vec<TradeTick>> {
+    let name = instrument_id.to_string();
+    let ticker = name
+        .strip_suffix("-TQBR.MOEX")
+        .context("expected TQBR equity")?;
+    crate::common::segment(ticker)?;
+    let tick = price_increment.as_decimal();
+    anyhow::ensure!(tick > Decimal::ZERO, "invalid tick");
+    anyhow::ensure!(
+        day >= jiff::civil::date(2011, 1, 1),
+        "missing side before 2011"
+    );
+    let micros = day >= jiff::civil::date(2016, 3, 1);
+    let zone = TimeZone::get("Europe/Moscow")?;
+    let midnight = day.at(0, 0, 0, 0).to_zoned(zone.clone())?;
+    anyhow::ensure!(
+        midnight.offset() == day.at(23, 59, 59, 0).to_zoned(zone)?.offset(),
+        "ambiguous Moscow trading day"
+    );
+    let start = u64::try_from(midnight.timestamp().as_nanosecond())?;
+    let date = day.strftime("%Y%m%d").to_string();
+    let mut lines = std::str::from_utf8(archive)?.lines();
+    let header = lines.next().context("missing header")?;
+    let dated = header.starts_with("DATE,");
+    anyhow::ensure!(
+        header.strip_prefix("DATE,").unwrap_or(header) == HEADER,
+        "unexpected header"
+    );
+    let mut sequence = 0;
+    let mut pending = None;
+    let mut seen = HashSet::new();
+    let mut previous = 0;
+    let mut ticks = Vec::new();
+
+    for line in lines {
+        let mut fields = line.split(',');
+        if dated {
+            anyhow::ensure!(fields.next() == Some(date.as_str()), "wrong trading date");
+        }
+        let [
+            Some(no),
+            Some(code),
+            Some(side),
+            Some(time),
+            Some(order),
+            Some(action),
+            Some(limit),
+            Some(volume),
+            Some(trade),
+            Some(execution),
+            None,
+        ] = std::array::from_fn(|_| fields.next())
+        else {
+            anyhow::bail!("wrong column count");
+        };
+        let no = number(no)?;
+        anyhow::ensure!(
+            no > sequence && code == ticker,
+            "invalid sequence or security"
+        );
+        sequence = no;
+        anyhow::ensure!(matches!(side, "B" | "S"), "unknown side");
+        let order = number(order)?;
+        let volume = number(volume)?;
+        let time = time_ns(time, micros)?;
+        let limit = price(limit, tick)?;
+
+        if matches!(action, "0" | "1") {
+            anyhow::ensure!(
+                trade.is_empty() && execution.is_empty(),
+                "unexpected execution fields"
+            );
+            continue;
+        }
+        anyhow::ensure!(action == "2", "unknown action");
+        let value = price(execution, tick)?;
+        anyhow::ensure!(
+            value > Decimal::ZERO
+                && (limit.is_zero()
+                    || if side == "B" {
+                        value <= limit
+                    } else {
+                        value >= limit
+                    }),
+            "invalid execution price"
+        );
+        let print = Print {
+            time,
+            id: number(trade)?,
+            price: value,
+            volume,
+        };
+        let Some((first, other_side, other_order)) = pending.take() else {
+            pending = Some((print, side, order));
+            continue;
+        };
+        anyhow::ensure!(
+            first == print && side != other_side && order != other_order,
+            "mismatched execution pair"
+        );
+        anyhow::ensure!(seen.insert(print.id), "duplicate trade");
+        anyhow::ensure!(time >= previous, "unordered trades");
+        previous = time;
+        let event = start.checked_add(time).context("event overflow")?;
+        let init = event
+            .checked_add(assumed_delay_ns)
+            .context("delay overflow")?;
+        ticks.push(TradeTick::new_checked(
+            instrument_id,
+            Price::from_decimal_dp(value, price_increment.precision)?,
+            Quantity::from_decimal_dp(Decimal::from(volume), 0)?,
+            AggressorSide::NoAggressor,
+            TradeId::new_checked(print.id.to_string())?,
+            UnixNanos::from(event),
+            UnixNanos::from(init),
+        )?);
+    }
+    anyhow::ensure!(
+        sequence > 0 && pending.is_none(),
+        "empty log or unpaired execution"
+    );
+    Ok(ticks)
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    const BUY: &str = "1,SBER,B,70007839855,15,2,0,10,37,11.25";
+    const SELL: &str = "8,SBER,S,70007839855,19,2,11.20,10,37,11.25";
+
+    fn decode(rows: &str) -> anyhow::Result<Vec<TradeTick>> {
+        full_order_log_trades(
+            format!("{HEADER}\r\n{rows}\r\n").as_bytes(),
+            InstrumentId::from("SBER-TQBR.MOEX"),
+            jiff::civil::date(2026, 3, 2),
+            Price::from("0.05"),
+            111,
+        )
+    }
+
+    #[rstest]
+    fn pairs_across_intervening_orders_without_assigning_aggressor() {
+        let ticks = decode(&format!(
+            "{BUY}\n3,SBER,S,70007839855,19,1,11.20,50,,\n{SELL}"
+        ))
+        .unwrap();
+        assert_eq!(ticks.len(), 1);
+        let tick = ticks[0];
+        assert_eq!(tick.ts_event.as_u64(), 1_772_424_007_839_855_000);
+        assert_eq!(tick.ts_init.as_u64(), tick.ts_event.as_u64() + 111);
+        assert_eq!(tick.aggressor_side, AggressorSide::NoAggressor);
+        assert_eq!(tick.trade_id.to_string(), "37");
+        assert_eq!(tick.price.to_string(), "11.25");
+        assert_eq!(tick.size.to_string(), "10");
+    }
+
+    #[rstest]
+    fn rejects_inconsistent_and_duplicate_executions() {
+        assert!(decode(BUY).is_err());
+        for invalid in [
+            SELL.replace(",S,", ",B,"),
+            SELL.replace("11.25", "11.26"),
+            SELL.replace("11.20", "11.30"),
+            SELL.replace(",10,", ",20,"),
+            SELL.replace(",37,", ",38,"),
+            SELL.replace(",19,", ",15,"),
+            SELL.replace("SBER", "GAZP"),
+            SELL.replace("839855", "839854"),
+            SELL.replace("8,SBER", "1,SBER"),
+            format!("{SELL},"),
+        ] {
+            assert!(decode(&format!("{BUY}\n{invalid}")).is_err(), "{invalid}");
+        }
+        let pair = format!("{BUY}\n{SELL}");
+        let repeat = pair
+            .replace("1,SBER", "10,SBER")
+            .replace("8,SBER", "18,SBER");
+        assert!(decode(&format!("{pair}\n{repeat}")).is_err());
+        let earlier = repeat.replace(",37,", ",38,").replace("839855", "839854");
+        assert!(decode(&format!("{pair}\n{earlier}")).is_err());
+        assert_eq!(
+            decode(&format!("{pair}\n{}", repeat.replace(",37,", ",38,")))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}

@@ -19772,3 +19772,41 @@ async def test_legacy_request_comparison_requires_stopped_production_scope(tmp_p
     with pytest.raises(RuntimeError):
         await client.compare_legacy_request_ids("account", journal)
     assert not path.exists()
+
+
+def test_moex_full_order_log_retains_exchange_prints_and_historical_moscow_offset() -> None:
+    """
+    Check paired prints before Moscow switched from UTC+4 to UTC+3.
+    """
+    data = (
+        b"DATE,NO,SECCODE,BUYSELL,TIME,ORDERNO,ACTION,PRICE,VOLUME,TRADENO,TRADEPRICE\r\n"
+        b"20140901,5,SBER,B,100000123,1,2,74.18,30,2401966819,74.18\r\n"
+        b"20140901,8,SBER,S,100000123,2,2,0,30,2401966819,74.18\r\n"
+    )
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    tick = Price.from_str("0.01")
+
+    (trade,) = MoexHistoryClient.full_order_log_trades(
+        data,
+        instrument,
+        "2014-09-01",
+        tick,
+        assumed_delay_ns=456,
+    )
+
+    assert trade.instrument_id == instrument
+    assert trade.ts_event == 1_409_551_200_123_000_000
+    assert trade.ts_init == trade.ts_event + 456
+    assert trade.price == Price.from_str("74.18")
+    assert trade.size == Quantity.from_int(30)
+    assert trade.aggressor_side == AggressorSide.NO_AGGRESSOR
+    assert str(trade.trade_id) == "2401966819"
+
+    with pytest.raises(ValueError, match="wrong trading date"):
+        MoexHistoryClient.full_order_log_trades(
+            data,
+            instrument,
+            "2014-09-02",
+            tick,
+            assumed_delay_ns=0,
+        )
