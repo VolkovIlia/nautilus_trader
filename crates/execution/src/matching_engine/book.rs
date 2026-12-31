@@ -68,6 +68,13 @@ impl OrderMatchingEngine {
     pub fn process_order_book_delta(&mut self, delta: &OrderBookDelta) -> anyhow::Result<()> {
         log::debug!("Processing {delta}");
 
+        if !self
+            .instrument
+            .accepts_price_time(delta.ts_event, delta.ts_init)
+        {
+            return Ok(());
+        }
+
         if self.book_type == BookType::L3_MBO
             && self.precedes_book_reopen(delta.ts_event, delta.ts_init)
         {
@@ -217,6 +224,19 @@ impl OrderMatchingEngine {
     /// - Applying the deltas to the book fails.
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         log::debug!("Processing {deltas}");
+
+        if self
+            .instrument
+            .moex_derivative_lifetime()
+            .is_some_and(|window| {
+                deltas
+                    .deltas
+                    .iter()
+                    .any(|d| d.ts_event > d.ts_init || !window.contains(&d.ts_event))
+            })
+        {
+            return Ok(());
+        }
 
         if self.book_type == BookType::L3_MBO
             && self.book_reopen.is_some()
@@ -387,6 +407,13 @@ impl OrderMatchingEngine {
     /// - Updating the L1 order book with the top-of-book quote fails.
     pub fn process_order_book_depth(&mut self, depth: &OrderBookDepth) -> anyhow::Result<()> {
         log::debug!("Processing OrderBookDepth for {}", depth.instrument_id);
+
+        if !self
+            .instrument
+            .accepts_price_time(depth.ts_event, depth.ts_init)
+        {
+            return Ok(());
+        }
 
         if self.precedes_book_reopen(depth.ts_event, depth.ts_init) {
             return Ok(());

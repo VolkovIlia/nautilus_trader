@@ -1575,3 +1575,22 @@ def test_order_book_check_integrity_on_valid_book(audusd_id: InstrumentId) -> No
     )
 
     book.check_integrity()
+
+
+def test_order_book_pickle_event_range(audusd_id: InstrumentId) -> None:
+    """
+    Preserve the oldest delta and treat legacy books as having unknown provenance.
+    """
+    book = OrderBook(instrument_id=audusd_id, book_type=BookType.L2_MBP)
+    bid = BookOrder(OrderSide.BUY, Price.from_str("100.00"), Quantity.from_str("1"), 1)
+    ask = BookOrder(OrderSide.SELL, Price.from_str("101.00"), Quantity.from_str("1"), 2)
+    book.add(bid, flags=0, sequence=1, ts_event=10)
+    book.add(ask, flags=0, sequence=2, ts_event=15)
+    restored = pickle.loads(pickle.dumps(book))
+    assert restored.__getstate__()[8] == 10
+    legacy = book.__getstate__()[:8]
+    restored.__setstate__(legacy)
+    assert restored.__getstate__()[8] == 0
+    with pytest.raises(ValueError, match="minimum event time"):
+        restored.__setstate__((*legacy, 16))
+    assert_order_book_state(restored, book)

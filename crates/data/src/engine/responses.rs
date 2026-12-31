@@ -499,7 +499,8 @@ pub(super) fn filter_response(response: &mut DataResponse, cache: &Cache) -> any
         DataResponse::Book(r) => {
             if let Some(issue) = lookup(r.data.instrument_id)? {
                 anyhow::ensure!(
-                    issue.contains_time(r.data.ts_last),
+                    issue.contains_time(r.data.min_event_time())
+                        && issue.contains_time(r.data.ts_last),
                     "Book outside contract lifetime for {}",
                     r.data.instrument_id
                 );
@@ -600,6 +601,46 @@ mod tests {
         assert_eq!(&rows[..], &[2, 4, 5]);
         assert!(filter_rows(&mut rows, |_| Ok(false)).unwrap());
         assert!(rows.is_empty());
+    }
+
+    #[rstest]
+    fn reject_moex_contract_book_with_current_last_event_and_prior_bid() {
+        use nautilus_common::messages::data::BookResponse;
+        use nautilus_model::{
+            data::BookOrder,
+            enums::{BookType, OrderSide},
+            orderbook::OrderBook,
+            types::{Price, Quantity},
+        };
+
+        let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+        let id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        contract.id = id;
+        let mut cache = Cache::default();
+        cache
+            .add_instrument(InstrumentAny::FuturesContract(contract))
+            .unwrap();
+        let mut book = OrderBook::new(id, BookType::L2_MBP);
+        let bid = BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(1), 1);
+        let ask = BookOrder::new(OrderSide::Sell, Price::from("101.00"), Quantity::from(1), 2);
+        book.add(bid, 0, 1, 9.into());
+        book.add(ask, 0, 2, 10.into());
+        let mut response = DataResponse::Book(BookResponse::new(
+            UUID4::new(),
+            ClientId::from("MOEX"),
+            id,
+            book,
+            None,
+            None,
+            30.into(),
+            None,
+        ));
+        assert!(
+            filter_response(&mut response, &cache)
+                .unwrap_err()
+                .to_string()
+                .contains("outside contract lifetime")
+        );
     }
 
     #[rstest]

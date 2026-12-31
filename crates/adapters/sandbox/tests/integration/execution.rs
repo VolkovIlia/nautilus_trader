@@ -14762,3 +14762,38 @@ fn test_moex_lazy_engine_restores_cached_session_and_grid(
         "{events:?}"
     );
 }
+
+#[rstest]
+fn test_moex_contract_depth_only_fills_on_current_issue(trader_id: TraderId) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let instrument = InstrumentAny::FuturesContract(contract);
+    let mut harness = setup_engine_harness_with_config(trader_id, &instrument, None, |config| {
+        config.book_type = BookType::L2_MBP;
+    });
+    harness.test_clock.borrow().set_time(11.into());
+    let topic = switchboard::get_book_depth_topic(instrument.id());
+    let mut depth = create_depth(instrument.id(), &[("100.00", "1")]);
+    depth.ts_event = 9.into();
+    depth.ts_init = 11.into();
+    msgbus::publish_depth(topic, &depth);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id("MOEX-DEPTH".into())
+        .ts_init(11.into())
+        .side(OrderSide::Buy)
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from(1))
+        .build();
+    let order = send_through_engine(&harness, trader_id, order);
+    harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Accepted);
+
+    harness.test_clock.borrow().set_time(12.into());
+    depth.ts_event = 12.into();
+    depth.ts_init = 12.into();
+    depth.sequence = 2;
+    msgbus::publish_depth(topic, &depth);
+    harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Filled);
+}

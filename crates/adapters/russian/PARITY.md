@@ -2633,6 +2633,15 @@ reconstructing a partial book. If the caller requests catalog write-back,
 a clipped client response reports a write-back failure and leaves coverage
 unchanged. Without a cached definition the history remains symbol-scoped.
 
+A recent book update can leave old orders on the opposite side. The cache
+checks the earliest update since a full clear or depth replacement as well
+as the latest event. Registering a contract resets a mixed book in place
+so the subscription can receive a new snapshot. An older Python pickle
+without a lower bound requires a fresh snapshot for dated contracts.
+The emulator checks both bounds before using cached levels. The matching
+engine skips out-of-window depth and rejects an entire delta batch when
+any row falls outside the contract lifetime.
+
 Live and pipeline observations use the same event and settlement bounds.
 The data engine drops out-of-window updates before publication or cache
 insertion. With delta buffering enabled, it checks the complete event

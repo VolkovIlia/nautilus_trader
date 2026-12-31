@@ -73,6 +73,7 @@ pub struct OrderBook {
     pub ts_last: UnixNanos,
     /// The current count of updates applied to the order book.
     pub update_count: u64,
+    pub(crate) ts_min: UnixNanos,
     pub(crate) bids: BookLadder,
     pub(crate) asks: BookLadder,
 }
@@ -117,6 +118,7 @@ impl OrderBook {
             sequence: 0,
             ts_last: UnixNanos::default(),
             update_count: 0,
+            ts_min: UnixNanos::default(),
             bids: BookLadder::new(OrderSide::Buy, book_type),
             asks: BookLadder::new(OrderSide::Sell, book_type),
         }
@@ -152,6 +154,14 @@ impl OrderBook {
         self.sequence = 0;
         self.ts_last = UnixNanos::default();
         self.update_count = 0;
+        self.ts_min = UnixNanos::default();
+    }
+
+    /// Earliest event applied since the last full rebuild, including out-of-order deltas.
+    /// Individual levels do not carry timestamps, so this is a conservative lower bound.
+    #[must_use]
+    pub const fn min_event_time(&self) -> UnixNanos {
+        self.ts_min
     }
 
     /// Adds an order to the book after preprocessing based on book type.
@@ -223,6 +233,7 @@ impl OrderBook {
         self.bids.clear();
         self.asks.clear();
         self.increment(sequence, ts_event, flags);
+        self.ts_min = ts_event;
 
         // Check the clear against the old high-water before using its sequence as the new one
         if !RecordFlag::F_SNAPSHOT.matches(flags) {
@@ -749,6 +760,7 @@ impl OrderBook {
         // Depth increments once per snapshot, so there is no per-level flood to suppress and
         // the existing single warning is already the one-per-rebuild signal
         self.increment(depth.sequence, depth.ts_event, 0);
+        self.ts_min = depth.ts_event;
 
         Ok(())
     }
@@ -985,6 +997,7 @@ impl OrderBook {
             filtered_book.add(order, 0, sequence, ts_event);
         }
 
+        filtered_book.ts_min = self.ts_min;
         Ok(filtered_book)
     }
 
@@ -1383,6 +1396,11 @@ impl OrderBook {
 
         // High-water mark prevents metadata regression from out-of-order updates
         self.sequence = sequence.max(self.sequence);
+        self.ts_min = if self.update_count == 0 {
+            ts_event
+        } else {
+            ts_event.min(self.ts_min)
+        };
         self.ts_last = ts_event.max(self.ts_last);
         self.update_count = self.update_count.saturating_add(1);
     }

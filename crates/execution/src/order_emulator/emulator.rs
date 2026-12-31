@@ -1411,8 +1411,15 @@ impl OrderEmulator {
         if let Some(book) = self.cache.borrow().order_book(instrument_id) {
             let best_bid = book.best_bid_price();
             let best_ask = book.best_ask_price();
-            if !valid_trigger_book(&self.cache.borrow(), *instrument_id, best_bid, best_ask)
-                || (window.is_some() && book.ts_last != deltas.ts_event)
+
+            if !valid_trigger_book(
+                &self.cache.borrow(),
+                *instrument_id,
+                book.min_event_time(),
+                book.ts_last,
+                best_bid,
+                best_ask,
+            ) || (window.is_some() && book.ts_last != deltas.ts_event)
                 || !self
                     .trigger_times
                     .entry(*instrument_id)
@@ -2559,11 +2566,16 @@ fn emulated_order_rejection(
 fn valid_trigger_book(
     cache: &Cache,
     id: InstrumentId,
+    first: UnixNanos,
+    last: UnixNanos,
     bid: Option<Price>,
     ask: Option<Price>,
 ) -> bool {
     cache.instrument(&id).is_none_or(|instrument| {
-        bid.is_none_or(|price| instrument.meets_market_price_rules(price))
+        instrument
+            .moex_derivative_lifetime()
+            .is_none_or(|window| window.contains(&first) && window.contains(&last))
+            && bid.is_none_or(|price| instrument.meets_market_price_rules(price))
             && ask.is_none_or(|price| instrument.meets_market_price_rules(price))
             && (id.venue.as_str() != "MOEX" || bid.zip(ask).is_none_or(|(b, a)| b <= a))
     })

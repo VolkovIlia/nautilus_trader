@@ -2058,6 +2058,7 @@ impl Cache {
         let instrument = database.load_instrument_sync(instrument_id)?;
         if let Some(instrument) = &instrument {
             instrument.cash_asset_currency()?;
+            self.revalidate_book(instrument);
             self.instruments.insert(instrument.id(), instrument.clone());
         }
 
@@ -2973,8 +2974,22 @@ impl Cache {
     /// # Errors
     ///
     /// Returns an error if the backing reports a DeFi currency integrity error.
+    /// Also rejects populated books outside the registered contract lifetime.
     pub fn add_order_book(&mut self, book: OrderBook) -> anyhow::Result<()> {
         log::debug!("Adding `OrderBook` {}", book.instrument_id);
+
+        if book.update_count != 0
+            && let Some(window) = self
+                .instruments
+                .get(&book.instrument_id)
+                .and_then(InstrumentAny::moex_derivative_lifetime)
+        {
+            anyhow::ensure!(
+                window.contains(&book.min_event_time()) && window.contains(&book.ts_last),
+                "Book outside contract lifetime for {}",
+                book.instrument_id
+            );
+        }
 
         if self.config.save_market_data
             && self.config.market_data_types.is_none()
@@ -3685,6 +3700,7 @@ impl Cache {
             )?;
         }
 
+        self.revalidate_book(&instrument);
         self.record_order_grid_change(&instrument);
         self.instruments.insert(instrument.id(), instrument);
         Ok(())
@@ -3692,11 +3708,23 @@ impl Cache {
 
     fn replace_instruments(&mut self, instruments: AHashMap<InstrumentId, InstrumentAny>) {
         for instrument in instruments.values() {
+            self.revalidate_book(instrument);
             self.record_order_grid_change(instrument);
         }
         self.order_grid_changes
             .retain(|id, _| instruments.contains_key(id));
         self.instruments = instruments;
+    }
+
+    fn revalidate_book(&mut self, instrument: &InstrumentAny) {
+        if let Some(window) = instrument.moex_derivative_lifetime()
+            && let Some(book) = self.books.get_mut(&instrument.id())
+            && book.update_count != 0
+            && (!window.contains(&book.min_event_time()) || !window.contains(&book.ts_last))
+        {
+            // Keep the managed book registered for the next snapshot.
+            book.reset();
+        }
     }
 
     fn record_order_grid_change(&mut self, instrument: &InstrumentAny) {

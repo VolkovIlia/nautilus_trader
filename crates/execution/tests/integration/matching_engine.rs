@@ -32028,3 +32028,52 @@ fn test_modify_moex_contract_lifetime_on_arrival(
         );
     }
 }
+
+#[rstest]
+fn test_moex_contract_book_rejects_mixed_batch_and_stale_depth() {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let mut engine = get_order_matching_engine_l2(
+        InstrumentAny::FuturesContract(contract),
+        None,
+        None,
+        Some(AccountType::Margin),
+        None,
+    );
+    let bid = BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(1), 1);
+    let ask = BookOrder::new(OrderSide::Sell, Price::from("101.00"), Quantity::from(1), 2);
+    let old = OrderBookDelta::new(id, BookAction::Add, bid, 0, 1, 9.into(), 11.into());
+    let active = OrderBookDelta::new(
+        id,
+        BookAction::Add,
+        ask,
+        RecordFlag::F_LAST as u8,
+        2,
+        10.into(),
+        11.into(),
+    );
+    engine.process_order_book_delta(&old).unwrap();
+    engine
+        .process_order_book_deltas(&OrderBookDeltas::new(id, vec![old, active]))
+        .unwrap();
+    assert_eq!(engine.get_book().update_count, 0);
+    engine.process_order_book_delta(&active).unwrap();
+    let mut bids = [BookOrder::default(); DEPTH10_LEN];
+    bids[0] = bid;
+    engine
+        .process_order_book_depth(&OrderBookDepth::new(
+            id,
+            bids,
+            [BookOrder::default(); DEPTH10_LEN],
+            [0; DEPTH10_LEN],
+            [0; DEPTH10_LEN],
+            0,
+            3,
+            20.into(),
+            21.into(),
+        ))
+        .unwrap();
+    assert_eq!(engine.best_bid_price(), None);
+    assert_eq!(engine.best_ask_price(), Some(ask.price));
+}

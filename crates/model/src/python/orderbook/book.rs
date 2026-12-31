@@ -72,11 +72,19 @@ impl OrderBook {
             orders,
             self.bids.batch_state_code(),
             self.asks.batch_state_code(),
+            self.ts_min.as_u64(),
         )
             .into_py_any(py)
     }
 
     fn __setstate__(&mut self, state: &Bound<'_, PyAny>) -> PyResult<()> {
+        let state = state.cast::<pyo3::types::PyTuple>()?;
+        let (state, ts_min) = if state.len() == 9 {
+            (state.get_slice(0, 8), state.get_item(8)?.extract::<u64>()?)
+        } else {
+            // Legacy books have no lower bound until the next complete snapshot.
+            (state.clone(), 0)
+        };
         let (
             instrument_id,
             book_type,
@@ -123,6 +131,13 @@ impl OrderBook {
             .set_batch_state_code(ask_batch_state)
             .map_err(to_pyvalue_err)?;
         restored.sequence = sequence;
+
+        if ts_min > ts_last {
+            return Err(to_pyvalue_err(
+                "OrderBook minimum event time exceeds last event time",
+            ));
+        }
+        restored.ts_min = ts_min.into();
         restored.ts_last = ts_last.into();
         restored.update_count = update_count;
         *self = restored;

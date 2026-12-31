@@ -22520,3 +22520,37 @@ fn test_moex_contract_pnl_skips_previous_issue_and_recovers(mut cache: Cache) {
         Some(position.unrealized_pnl(close.close).unwrap())
     );
 }
+
+#[rstest]
+#[case::prior_bid(9, false)]
+#[case::active_bid(10, true)]
+#[case::expired_bid(20, false)]
+fn test_moex_contract_mixed_book(mut cache: Cache, #[case] event: u64, #[case] valid: bool) {
+    use nautilus_model::data::BookOrder;
+
+    let mut contract =
+        nautilus_model::instruments::stubs::futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let mut book = OrderBook::new(id, BookType::L2_MBP);
+    let bid = BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(1), 1);
+    let ask = BookOrder::new(OrderSide::Sell, Price::from("101.00"), Quantity::from(1), 2);
+    book.add(bid, 0, 1, event.into());
+    book.add(ask, 0, 2, 15.into());
+    cache.add_order_book(book.clone()).unwrap();
+    let instrument = InstrumentAny::FuturesContract(contract);
+    cache.add_instrument(instrument.clone()).unwrap();
+    assert_eq!(
+        cache.order_book(&id).unwrap().best_bid_price().is_some(),
+        valid
+    );
+    assert_eq!(cache.add_order_book(book).is_ok(), valid);
+
+    let book = cache.order_book_mut(&id).unwrap();
+    book.clear(3, 16.into());
+    book.add(ask, 0, 4, 17.into());
+    cache.replace_instruments([(id, instrument)].into_iter().collect());
+    let book = cache.order_book(&id).unwrap();
+    assert_eq!(book.best_bid_price(), None);
+    assert_eq!(book.best_ask_price(), Some(ask.price));
+}
