@@ -166,7 +166,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 14
+        assert len(tools) == 15
         assert {tool.name for tool in tools} == {
             "market.history_bars",
             "market.history_trades",
@@ -180,6 +180,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
             "derivatives.indicative_rates",
             "derivatives.iss_contract",
             "derivatives.iss_history",
+            "derivatives.iss_listing",
             "derivatives.option_history",
             "derivatives.option_model",
         }
@@ -1093,4 +1094,128 @@ async def test_tqbr_daily_history(
         result = await session.call_tool(method, query)
         assert result.isError
         assert "private diagnostic" not in str(result.content)
+        broker.moex_instruments_by_uid.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("board", ["RFUD", "ROPD"])
+async def test_exchange_listing(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    board: str,
+) -> None:
+    """
+    Bind optional history to a single native issue and preserve both evidence clocks.
+    """
+    from nautilus_trader.adapters.russian import MoexFuturesDescription
+    from nautilus_trader.adapters.russian import MoexFuturesHistory
+    from nautilus_trader.adapters.russian import MoexOptionDescription
+    from nautilus_trader.adapters.russian import MoexOptionHistory
+
+    server, broker = feed
+    client = Mock()
+    monkeypatch.setattr(market, "MoexHistoryClient", Mock(return_value=client))
+    day = "2026-12-29"
+    columns = ["BOARDID", "SECID", "TRADEDATE", "SETTLEPRICE"]
+
+    terms = {
+        "face_unit": "RUB",
+        "contract_lot": "10",
+        "listed_from": "2026-12-01",
+        "first_trade_date": "2026-12-01",
+        "last_trade_date": "2027-01-13",
+        "last_delivery_date": "2027-01-13",
+        "source_sha256": "a" * 64,
+        "ts_event": NOW - 10,
+        "ts_init": NOW - 10,
+    }
+
+    if board == "ROPD":
+        secid = "GK80CM7B"
+
+        card = MoexOptionDescription(
+            instrument_id=InstrumentId.from_str(f"{secid}-SPBOPT.MOEX"),
+            underlying_asset="GMKN",
+            option_type="P",
+            strike="80",
+            is_traded=False,
+            listed_till=day,
+            expiration_time="19:00:00",
+            **terms,
+        )
+
+        client.option_description = AsyncMock(return_value=card)
+        columns.extend(["THEOR_PRICE", "OPENPOSITION", "CLOSE", "VOLUME", "NUMTRADES"])
+        values = [4, 10, 0, 0, 0]
+        decoder = MoexOptionHistory.from_response
+        query_history = client.option_history = AsyncMock()
+    else:
+        secid = "SiH7"
+
+        card = MoexFuturesDescription(
+            instrument_id=InstrumentId.from_str(f"{secid}-SPBFUT.MOEX"),
+            asset_code="Si",
+            quotation="RUB per contract",
+            **terms,
+        )
+
+        client.futures_description = AsyncMock(return_value=card)
+        columns.extend(["SWAPRATE", "SWAPRATE_CURR", "OPENPOSITION"])
+        values = [None, None, 10]
+        decoder = MoexFuturesHistory.from_response
+        query_history = client.futures_history = AsyncMock()
+
+    def history(code: str, receipt: int):
+        raw = {
+            "history": {"columns": columns, "data": [[board, code, day, 3, *values]]},
+            "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 1, 100]]},
+        }
+
+        return decoder(json.dumps(raw).encode(), receipt, code, day, day)
+
+    item = history(secid, NOW)
+    query_history.return_value = item
+    method = "derivatives.iss_listing"
+    query = {"board": board, "secid": secid}
+    window = {"start": day, "end": day}
+    async with create_connected_server_and_client_session(server) as session:
+        for bad in [{"start": day}, {"end": day}, {"secid": "../other"}, {"board": "TQBR"}]:
+            assert (await session.call_tool(method, query | bad)).isError
+
+        result = await session.call_tool(method, query)
+        assert not result.isError, result.content
+        data = result.structuredContent
+        assert data is not None
+        assert data["source_sha256"] == card.source_sha256
+        assert data["received_ns"] == str(NOW - 10)
+        assert not data["broker_verified"]
+        assert data["contract_lot"] == "10"
+        assert data.get("history") is None
+        if board == "ROPD":
+            assert data["is_traded"] is False
+            assert data["listed_till"] == day
+            assert data["strike"] == "80"
+            assert data["expiration_time_moscow"] == "19:00:00"
+            invalid = query | window | {"end": "2026-12-30"}
+            assert (await session.call_tool(method, invalid)).isError
+        else:
+            assert data["asset_code"] == "Si"
+            assert data.get("is_traded") is None
+
+        query_history.assert_not_awaited()
+        result = await session.call_tool(method, query | window)
+        assert not result.isError, result.content
+        data = result.structuredContent
+        assert data is not None
+        assert data["history"]["received_ns"] == str(NOW)
+        assert data["history"]["source_sha256"] == item.source_sha256
+        assert data["history"]["rows"][0]["trade_date"] == day
+
+        for invalid_page in [history("OTHER", NOW), history(secid, NOW + 1)]:
+            query_history.return_value = invalid_page
+            assert (await session.call_tool(method, query | window)).isError
+        query_history.side_effect = RuntimeError("private diagnostic")
+        failure = await session.call_tool(method, query | window)
+        assert failure.isError
+        assert "private diagnostic" not in str(failure.content)
         broker.moex_instruments_by_uid.assert_not_awaited()

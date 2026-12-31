@@ -32,6 +32,7 @@ python_exports = [
   "MoexFuturesSettlement",
   "MoexHistoryClient",
   "MoexIndicativeRate",
+  "MoexOptionDescription",
   "MoexOptionHistory",
   "MoexOptionSettlement",
   "MoexSecurity",
@@ -189,6 +190,7 @@ derivatives = [
   "indicative_rates",
   "iss_contract",
   "iss_history",
+  "iss_listing",
   "option_history",
   "option_model",
   "variation_margin",
@@ -373,6 +375,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.settlements" = ["DailyBoard.unpack"]
 "derivatives.indicative_rates" = ["MoexHistoryClient.indicative_rates"]
 "derivatives.iss_contract" = ["MoexHistoryClient.contract_snapshot"]
+"derivatives.iss_listing" = ["MoexHistoryClient.option_description"]
 "derivatives.iss_history" = ["MoexHistoryClient"]
 "derivatives.option_history" = ["MoexHistoryClient.option_history"]
 "derivatives.futures_history" = ["MoexHistoryClient.futures_history"]
@@ -481,6 +484,7 @@ snapshots = [
   "derivatives.indicative_rates",
   "derivatives.iss_contract",
   "derivatives.iss_history",
+  "derivatives.iss_listing",
   "derivatives.option_history",
   "derivatives.option_model",
   "market.batch_status",

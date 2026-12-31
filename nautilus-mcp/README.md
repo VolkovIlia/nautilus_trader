@@ -743,6 +743,19 @@ Check `last_trade_date` and `im_time_moscow` separately from `received_ns`.
 Expired contracts and stale margin values can still be published. These
 fields cannot establish historical terms or broker margin requirements.
 
+Use `derivatives.iss_listing` with `board` and `secid` to identify a futures
+contract or a cash-settled European premium option. ROPD cards include
+`is_traded`, the reported listing dates and the Moscow expiration time.
+An inactive option can still have daily history. The last reported date
+`listed_till` can precede expiry for active options as well.
+
+For example, fetch the `ROPD` card for `GK80CM7B`. To inspect its last
+reported day, repeat the call with both `start` and `end` set to the
+returned `listed_till`. The native adapter checks the daily page against
+the issue. Use up to 31 past Moscow dates. Retain the card and history
+digests separately and use the later receipt time for the combined result.
+This read does not verify broker eligibility or authorize orders.
+
 For exchange-only daily observations, call `derivatives.iss_history` with
 `board` (`RFUD` or `ROPD`), `secid`, `start` and `end` (up to 31 past Moscow
 dates inclusive). For example, request `ROPD` and `SR280CA7` from

@@ -58,6 +58,7 @@ from nautilus_mcp.snapshots import Uid
 from nautilus_mcp.snapshots import _resolve
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import MoexOptionDescription
 from nautilus_trader.adapters.russian import MoexOptionHistory
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
@@ -287,6 +288,106 @@ class ExchangeHistory(BaseModel):
     rows: list[Settlement] | list[OptionSettlement]
 
 
+class ExchangeListing(BaseModel):
+    """
+    Report the security card and optional daily series checked against that issue.
+    """
+
+    source: Literal["moex_iss"] = "moex_iss"
+    broker_verified: Literal[False] = False
+    board: Literal["RFUD", "ROPD"]
+    secid: str
+    received_ns: str
+    source_sha256: str
+    face_unit: str
+    contract_lot: str
+    listed_from: str
+    first_trade_date: str
+    last_trade_date: str
+    last_delivery_date: str
+    asset_code: str | None = None
+    quotation: str | None = None
+    underlying_asset: str | None = None
+    option_type: str | None = None
+    strike: str | None = None
+    expiration_time_moscow: str | None = None
+    listed_till: str | None = None
+    is_traded: bool | None = None
+    history: ExchangeHistory | None = None
+
+
+async def _listing(
+    client: MoexHistoryClient,
+    board: Literal["RFUD", "ROPD"],
+    secid: str,
+    start: str | None,
+    end: str | None,
+) -> ExchangeListing:
+    card = (
+        await client.futures_description(secid)
+        if board == "RFUD"
+        else await client.option_description(secid)
+    )
+    suffix = "SPBFUT" if board == "RFUD" else "SPBOPT"
+    if str(card.instrument_id) != f"{secid}-{suffix}.MOEX" or not (
+        0 < card.ts_event == card.ts_init <= time.time_ns()
+    ):
+        raise ValueError("Changed ISS card")
+
+    listing = ExchangeListing(
+        board=board,
+        secid=secid,
+        received_ns=str(card.ts_init),
+        source_sha256=card.source_sha256,
+        face_unit=card.face_unit,
+        contract_lot=card.contract_lot,
+        listed_from=card.listed_from,
+        first_trade_date=card.first_trade_date,
+        last_trade_date=card.last_trade_date,
+        last_delivery_date=card.last_delivery_date,
+    )
+
+    if isinstance(card, MoexOptionDescription):
+        listing.underlying_asset = card.underlying_asset
+        listing.option_type = card.option_type
+        listing.strike = card.strike
+        listing.expiration_time_moscow = card.expiration_time
+        listing.listed_till = card.listed_till
+        listing.is_traded = card.is_traded
+        first, last = card.listed_from, card.listed_till
+    else:
+        listing.asset_code = card.asset_code
+        listing.quotation = card.quotation
+        first, last = card.first_trade_date, card.last_trade_date
+
+    if start is None or end is None:
+        return listing
+
+    if not first <= start <= end <= last:
+        raise ValueError("Outside listing coverage")
+
+    if isinstance(card, MoexOptionDescription):
+        page = await client.option_history(secid, start, end)
+        page.observations_for(card, time.time_ns())
+        rows = option_rows(page)
+    else:
+        page = await client.futures_history(secid, start, end)
+        page.observations_for(card, time.time_ns())
+        rows = futures_rows(page)
+
+    listing.history = ExchangeHistory(
+        board=board,
+        secid=secid,
+        start=start,
+        end=end,
+        received_ns=str(page.received_ns),
+        source_sha256=page.source_sha256,
+        rows=rows,
+    )
+
+    return listing
+
+
 class HistoricalBars(BaseModel):
     """
     Return exchange close times and actual download timestamps.
@@ -421,6 +522,7 @@ def register_market(
     server.add_tool(reader.share_history, name="market.share_history", annotations=READ)
     server.add_tool(reader.indicative_rates, name="derivatives.indicative_rates", annotations=READ)
     server.add_tool(reader.iss_contract, name="derivatives.iss_contract", annotations=READ)
+    server.add_tool(reader.iss_listing, name="derivatives.iss_listing", annotations=READ)
     server.add_tool(reader.iss_history, name="derivatives.iss_history", annotations=READ)
     server.add_tool(reader.option_model, name="derivatives.option_model", annotations=READ)
     server.add_tool(reader.option_history, name="derivatives.option_history", annotations=READ)
@@ -668,6 +770,33 @@ class _MarketReader:
             option_type=row.option_type,
             underlying_asset=row.underlying_asset,
         )
+
+    async def iss_listing(
+        self,
+        board: Literal["RFUD", "ROPD"],
+        secid: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")],
+        start: ExchangeDate | None = None,
+        end: ExchangeDate | None = None,
+    ) -> ExchangeListing:
+        """
+        Read an RFUD or European premium ROPD card, including inactive series.
+
+        Supply both dates for up to 31 past Moscow days checked against this issue.
+        Check both receipt times before using history. The ROPD listed_till date bounds
+        coverage. Neither the listing flag nor a card grants order entry.
+
+        """
+        if (start is None) != (end is None):
+            raise ValueError("Supply both start and end or neither")
+
+        if self.lock.locked():
+            raise ValueError("Market data request in progress")
+
+        async with self.lock:
+            try:
+                return await _listing(MoexHistoryClient(timeout_secs=12), board, secid, start, end)
+            except (OSError, ValueError, RuntimeError, TypeError):
+                raise ValueError("Invalid or unavailable MOEX listing or history") from None
 
     async def iss_history(
         self,
