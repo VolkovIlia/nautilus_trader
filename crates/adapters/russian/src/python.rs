@@ -26,8 +26,9 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{
-        Bar, BarType, BlackScholesGreeksResult, InstrumentClose, InstrumentStatus, OrderBookDepth,
-        QuoteTick, TradeTick,
+        Bar, BarType, BlackScholesGreeksResult, CustomDataTrait, InstrumentClose, InstrumentStatus,
+        OrderBookDepth, QuoteTick, TradeTick, ensure_py_extractor_registered,
+        ensure_rust_extractor_registered, get_rust_extractor,
     },
     enums::OrderSide,
     events::{AccountState, OrderInitialized, OrderSubmitted},
@@ -71,7 +72,10 @@ use crate::{
     },
     history_cache::HistoryCache,
     market::{MarketMapping, TradeHistory, TradingStatus},
-    moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
+    moex::{
+        IssHistory, IssVolumeUnit, MoexFuturesSettlement, MoexIssClient, MoexOptionSettlement,
+        Security, register_moex_settlements,
+    },
     order_journal::{OpeningOrderCoverage, OrderJournal, OrderSubmission, SubmissionSource},
     production_cash::{
         CashOrderPrice, OrderFunding, ProductionCashHistoryAudit, ProductionMarginAudit,
@@ -1047,6 +1051,11 @@ struct PyMoexFuturesHistory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyMoexFuturesHistory {
+    /// Return native daily observations at the original receipt time.
+    fn observations(&self) -> PyResult<Vec<MoexFuturesSettlement>> {
+        self.inner.observations().map_err(to_pyvalue_err)
+    }
+
     /// Verify an archived RFUD response and restore its original receipt timestamp.
     #[staticmethod]
     fn from_archive(
@@ -1172,6 +1181,11 @@ struct PyMoexOptionHistory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyMoexOptionHistory {
+    /// Return native daily observations at the original receipt time.
+    fn observations(&self) -> PyResult<Vec<MoexOptionSettlement>> {
+        self.inner.observations().map_err(to_pyvalue_err)
+    }
+
     /// Verify an archived ROPD response and restore its original receipt timestamp.
     #[staticmethod]
     fn from_archive(
@@ -10758,6 +10772,21 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexDataClientFactory>()?;
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
+    m.add_class::<MoexFuturesSettlement>()?;
+    m.add_class::<MoexOptionSettlement>()?;
+    register_moex_settlements();
+    ensure_rust_extractor_registered::<MoexFuturesSettlement>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<MoexOptionSettlement>().map_err(to_pyruntime_err)?;
+
+    for name in [
+        MoexFuturesSettlement::type_name_static(),
+        MoexOptionSettlement::type_name_static(),
+    ] {
+        if let Some(extractor) = get_rust_extractor(name) {
+            ensure_py_extractor_registered(name, extractor).map_err(to_pyruntime_err)?;
+        }
+    }
+
     m.add_class::<PyMoexFuturesHistory>()?;
     m.add_class::<PyMoexOptionHistory>()?;
     m.add_class::<PyMoexShareHistory>()?;

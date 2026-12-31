@@ -48,6 +48,7 @@ Construction performs no network requests or order submissions.
 
 ## Feature flags
 
+- `arrow` enables Arrow serialization of MOEX futures and option settlements.
 - `extension-module` builds the Python extension.
 - `high-precision` uses the high-precision model types by default.
 - `production-node` enables the native production cycle example and PostgreSQL cache.

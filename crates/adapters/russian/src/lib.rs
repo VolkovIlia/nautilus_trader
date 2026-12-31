@@ -2,6 +2,7 @@
 //!
 //! # Feature Flags
 //!
+//! - `arrow` enables Arrow serialization of MOEX futures and option settlements.
 //! - `extension-module` builds the Python extension.
 //! - `high-precision` enables the high-precision Nautilus numeric types and is enabled by default.
 //! - `production-node` builds the native production cycle example with PostgreSQL cache support.

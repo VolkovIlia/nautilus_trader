@@ -6,6 +6,7 @@
 mod books;
 mod definitions;
 mod option_chain;
+mod settlements;
 
 use std::{
     any::Any,
@@ -1064,6 +1065,10 @@ impl DataClient for RussianHistoryDataClient {
             .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
             .await?;
         streams
+    }
+
+    fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
+        self.request_settlements(request)
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {

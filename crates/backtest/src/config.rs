@@ -1018,22 +1018,36 @@ impl BacktestDataConfig {
     pub fn validate(&self) -> ConfigResult<()> {
         let mut errors = ConfigErrorCollector::new();
 
+        let supported = match &self.data_type {
+            #[cfg(feature = "streaming")]
+            NautilusDataType::Custom { type_name } => {
+                self.bar_types.is_none()
+                    && self.bar_spec.is_none()
+                    && !type_name.is_empty()
+                    && type_name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && nautilus_model::arrow::get_arrow_schema(type_name).is_some()
+            }
+            NautilusDataType::OrderBookDelta
+            | NautilusDataType::OrderBookDepth
+            | NautilusDataType::QuoteTick
+            | NautilusDataType::TradeTick
+            | NautilusDataType::Bar
+            | NautilusDataType::MarkPriceUpdate
+            | NautilusDataType::IndexPriceUpdate
+            | NautilusDataType::FundingRateUpdate
+            | NautilusDataType::OptionGreeks
+            | NautilusDataType::InstrumentStatus
+            | NautilusDataType::InstrumentClose
+            | NautilusDataType::Instrument => true,
+            #[cfg(not(feature = "streaming"))]
+            NautilusDataType::Custom { .. } => false,
+            #[cfg(feature = "defi")]
+            NautilusDataType::Defi => false,
+        };
         errors.check(
-            matches!(
-                self.data_type,
-                NautilusDataType::OrderBookDelta
-                    | NautilusDataType::OrderBookDepth
-                    | NautilusDataType::QuoteTick
-                    | NautilusDataType::TradeTick
-                    | NautilusDataType::Bar
-                    | NautilusDataType::MarkPriceUpdate
-                    | NautilusDataType::IndexPriceUpdate
-                    | NautilusDataType::FundingRateUpdate
-                    | NautilusDataType::OptionGreeks
-                    | NautilusDataType::InstrumentStatus
-                    | NautilusDataType::InstrumentClose
-                    | NautilusDataType::Instrument
-            ),
+            supported,
             ConfigError::unsupported_value(
                 "data_type",
                 format!("{} is not supported by BacktestDataConfig", self.data_type),

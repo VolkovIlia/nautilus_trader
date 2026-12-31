@@ -2365,6 +2365,46 @@ unrealized PnL include detached coupons attributed to their original
 issue. A price override cannot replace settlement evidence. Between
 samples the portfolio withholds the current valuation.
 
+### Daily derivatives observations
+
+Configure an online MOEX ISS bar mapping for the requested contract. Use
+`futures/forts/RFUD` for `USDRUBF-SPBFUT.MOEX` or `futures/options/ROPD`
+for `SR280CA7-SPBOPT.MOEX`. Request up to 31 completed Moscow calendar
+dates inclusive from a strategy. Omit timestamps, limits and metadata.
+
+```python
+from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
+from nautilus_trader.model import DataType
+
+kind = DataType("MoexFuturesSettlement", None, "USDRUBF-SPBFUT.MOEX")
+self.request_data(
+    kind,
+    MOEX_ISS_CLIENT_ID,
+    params={"trade_date_from": "2026-12-01", "trade_date_to": "2026-12-30"},
+)
+```
+
+Use `MoexOptionSettlement` with the option identifier for ROPD. The
+historical callback receives native `CustomData` observations. For a saved
+ISS page, call `history.observations()` on the decoded futures or option
+history and write `catalog.write_custom_data([CustomData(kind, obs) for obs in history.observations()])`.
+Rust callers enable the adapter's `arrow` feature and call
+`nautilus_russian::moex::register_moex_settlements()` before configuring
+catalog replay. Python registers both types on adapter import.
+
+For `BacktestNode`, set `BacktestDataConfig.data_type` to
+`NautilusDataType.Custom("MoexFuturesSettlement")` or its option equivalent
+and set `instrument_id` to the corresponding `InstrumentId`. Subscribe with
+`self.subscribe_data(kind)` and consume events in `on_data`. The identifier
+selects a series. Supply instrument definitions separately for trading.
+
+Each row retains its `trade_date` and source digest. Both observation clocks
+equal the receipt time of the page. A late download cannot establish when
+a past settlement became available for trading. RFUD swap amounts are
+monetary values. Keep them separate from fractional `FundingRateUpdate`
+observations. These rows alone cannot establish clearing times or authorize
+cash movements.
+
 ### Daily perpetual futures clearing
 
 Supply daily `FuturesClearingMark.perpetual` evidence for a MOEX perpetual

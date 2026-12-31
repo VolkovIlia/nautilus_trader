@@ -6,6 +6,7 @@ mod daily;
 mod derivatives;
 mod full_orders;
 mod perpetual;
+mod settlements;
 mod shares;
 
 use anyhow::Context;
@@ -24,6 +25,7 @@ pub use perpetual::{FundingMidpoint, PerpetualFixing, PerpetualSpecification};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
+pub use settlements::{MoexFuturesSettlement, MoexOptionSettlement, register_moex_settlements};
 use sha2::{Digest, Sha256};
 pub use shares::{IssShareHistory, ShareSession};
 use url::Url;

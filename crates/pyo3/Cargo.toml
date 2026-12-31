@@ -53,6 +53,7 @@ arrow = [
   "nautilus-bybit?/arrow",
   "nautilus-deribit?/arrow",
   "nautilus-hyperliquid?/arrow",
+  "nautilus-russian?/arrow",
   "nautilus-serialization/arrow",
 ]
 defi = [

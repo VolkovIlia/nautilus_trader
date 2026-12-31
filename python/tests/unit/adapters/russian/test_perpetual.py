@@ -18,10 +18,32 @@ Check the public conversion of MOEX unit publications to clearing inputs.
 
 import json
 from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
 from nautilus_trader.adapters.russian import MoexFuturesHistory
+from nautilus_trader.adapters.russian import MoexOptionHistory
+from nautilus_trader.backtest import BacktestDataConfig
+from nautilus_trader.backtest import BacktestEngine
+from nautilus_trader.backtest import BacktestEngineConfig
+from nautilus_trader.backtest import BacktestNode
+from nautilus_trader.backtest import BacktestRunConfig
+from nautilus_trader.backtest import BacktestVenueConfig
+from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.model import AccountType
+from nautilus_trader.model import BookType
+from nautilus_trader.model import CustomData
+from nautilus_trader.model import DataType
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import NautilusDataType
+from nautilus_trader.model import OmsType
+from nautilus_trader.model import custom_data_backend_kind
+from nautilus_trader.persistence import DataCatalogConfig
+from nautilus_trader.persistence import ParquetDataCatalog
+from nautilus_trader.trading import Strategy
+from nautilus_trader.trading import StrategyConfig
 
 
 SPEC = {
@@ -80,3 +102,138 @@ def test_perpetual_settlement_publication(
     ]:
         with pytest.raises(ValueError, match=reason):
             convert(json.dumps(SPEC), json.dumps(fixing | override), at)
+
+
+def _history(board: str, received: int) -> MoexFuturesHistory | MoexOptionHistory:
+    columns = ["BOARDID", "SECID", "TRADEDATE", "SETTLEPRICE"]
+    first = "2026-12-28"
+    last = "2026-12-29"
+
+    if board == "RFUD":
+        secid = "USDRUBF"
+        columns.extend(["SWAPRATE", "SWAPRATE_CURR", "OPENPOSITION"])
+
+        rows = [
+            [board, secid, first, 80, "negative_swap", 0, 100],
+            [board, secid, last, 81, None, None, None],
+        ]
+
+        decoder = MoexFuturesHistory.from_response
+    else:
+        secid = "SR280CA7"
+        columns.extend(["THEOR_PRICE", "OPENPOSITION", "CLOSE", "VOLUME", "NUMTRADES"])
+
+        rows = [
+            [board, secid, first, 3, 4, 10, 0, 0, 0],
+            [board, secid, last, 3, 5, 15, 2, 10, 1],
+        ]
+
+        decoder = MoexOptionHistory.from_response
+
+    body = json.dumps(
+        {
+            "history": {"columns": columns, "data": rows},
+            "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 2, 100]]},
+        },
+    ).replace('"negative_swap"', "-0.12285")
+    return decoder(body.encode(), received, secid, first, last)
+
+
+@pytest.mark.parametrize(
+    ("board", "name", "identifier"),
+    [
+        ("RFUD", "MoexFuturesSettlement", "USDRUBF-SPBFUT.MOEX"),
+        ("ROPD", "MoexOptionSettlement", "SR280CA7-SPBOPT.MOEX"),
+    ],
+)
+@pytest.mark.parametrize("runner", ["engine", "node", "chunked"])
+def test_daily_settlements_reach_strategy(
+    runner: str,
+    tmp_path: Path,
+    board: str,
+    name: str,
+    identifier: str,
+) -> None:
+    """
+    Replay the complete daily page only at its recorded receipt.
+    """
+    received = 1_800_000_000_000_000_001
+    history = _history(board, received)
+    kind = DataType(name, None, identifier)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_custom_data([CustomData(kind, obs) for obs in history.observations()])
+    lookup = NautilusDataType.Custom(name)
+    assert not catalog.query_custom_data(lookup, [identifier], end=received - 1)
+    loaded = catalog.query_custom_data(lookup, [identifier], start=received, end=received)
+    assert len(loaded) == 2
+    observed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_data(kind)
+
+        def on_data(self, data: CustomData) -> None:
+            observed.append(data)
+
+    engine_config = BacktestEngineConfig(bypass_logging=True, run_analysis=False)
+    strategy = Reader(StrategyConfig())
+
+    if runner == "engine":
+        engine = BacktestEngine(engine_config)
+        try:
+            engine.add_strategy(strategy)
+            engine.add_data(loaded)
+            engine.run()
+            assert engine.get_result().iterations == 2
+        finally:
+            engine.dispose()
+    else:
+        venue = BacktestVenueConfig(
+            name="MOEX",
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            book_type=BookType.L1_MBP,
+            starting_balances=["100000 RUB"],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+
+        source = BacktestDataConfig(
+            data_type=lookup,
+            catalog=DataCatalogConfig(path=str(tmp_path)),
+            instrument_id=InstrumentId.from_str(identifier),
+        )
+
+        config = BacktestRunConfig(
+            venues=[venue],
+            data=[source],
+            engine=engine_config,
+            chunk_size=1 if runner == "chunked" else None,
+            raise_exception=True,
+        )
+
+        node = BacktestNode([config])
+        try:
+            node.build()
+            node.add_strategy(config.id, strategy)
+            (result,) = node.run()
+            assert result.iterations == 2
+        finally:
+            node.dispose()
+
+    assert len(observed) == 2
+    assert all(custom_data_backend_kind(item) == "native" for item in observed)
+    assert all(item.ts_init == item.ts_event == received for item in observed)
+    first, last = (item.data for item in observed)
+    assert first.trade_date == "2026-12-28"
+    assert last.trade_date == "2026-12-29"
+    assert str(first.instrument_id) == identifier
+    assert first.source_sha256 == history.source_sha256
+    if board == "RFUD":
+        assert Decimal(first.swap_rate_rub) == Decimal("-0.12285")
+        assert first.swap_rate_curr == "0"
+        assert last.swap_rate_rub is None
+        assert last.open_position is None
+    else:
+        assert first.traded_close is None
+        assert first.theoretical_price == "4"
+        assert last.traded_close == "2"

@@ -1,0 +1,215 @@
+//! Request complete ISS daily publications through the native custom data path.
+
+use jiff::civil::Date;
+use nautilus_model::data::{CustomData, CustomDataTrait, DataType};
+
+use super::*;
+use crate::moex::{MoexFuturesSettlement, MoexOptionSettlement};
+
+fn dates(request: &RequestCustomData) -> anyhow::Result<(Date, Date)> {
+    anyhow::ensure!(
+        request.start.is_none() && request.end.is_none() && request.limit.is_none(),
+        "use inclusive Moscow trade dates for daily settlements"
+    );
+    let params = request
+        .params
+        .as_ref()
+        .context("missing settlement dates")?;
+    anyhow::ensure!(params.len() == 2, "unexpected settlement parameters");
+    let date = |key| -> anyhow::Result<Date> {
+        let value = params.get_str(key).context("missing settlement date")?;
+        let parsed = value.parse::<Date>()?;
+        anyhow::ensure!(parsed.to_string() == value, "invalid settlement date");
+        Ok(parsed)
+    };
+    Ok((date("trade_date_from")?, date("trade_date_to")?))
+}
+
+fn selection(
+    selections: &HashMap<BarType, Selection>,
+    kind: &DataType,
+) -> anyhow::Result<Security> {
+    let (market, board, suffix) = if kind.type_name() == MoexFuturesSettlement::type_name_static() {
+        ("forts", "RFUD", "SPBFUT")
+    } else if kind.type_name() == MoexOptionSettlement::type_name_static() {
+        ("options", "ROPD", "SPBOPT")
+    } else {
+        anyhow::bail!("unsupported ISS daily observation");
+    };
+    anyhow::ensure!(
+        kind.metadata().is_none_or(Params::is_empty),
+        "unexpected settlement metadata"
+    );
+    let id = kind.identifier().context("missing settlement identifier")?;
+    let mut selected = None;
+
+    for (bar_type, source) in selections {
+        if bar_type.instrument_id().to_string() != id {
+            continue;
+        }
+        let Selection::Moex(_, security) = source else {
+            anyhow::bail!("expected ISS mapping");
+        };
+        anyhow::ensure!(
+            security.engine == "futures"
+                && security.market == market
+                && security.board == board
+                && format!("{}-{suffix}.MOEX", security.secid) == id,
+            "inconsistent ISS derivative selection"
+        );
+        selected = Some(security.clone());
+    }
+    selected.context("unconfigured ISS derivative")
+}
+
+async fn read(
+    client: &MoexIssClient,
+    security: &Security,
+    kind: &DataType,
+    (from, to): (Date, Date),
+) -> anyhow::Result<Vec<CustomData>> {
+    if security.board == "RFUD" {
+        let history = client.futures_history(&security.secid, from, to).await?;
+        Ok(history
+            .observations()?
+            .into_iter()
+            .map(|row| CustomData::new(Arc::new(row), kind.clone()))
+            .collect())
+    } else {
+        let history = client.option_history(&security.secid, from, to).await?;
+        Ok(history
+            .observations()?
+            .into_iter()
+            .map(|row| CustomData::new(Arc::new(row), kind.clone()))
+            .collect())
+    }
+}
+
+impl RussianHistoryDataClient {
+    pub(super) fn request_settlements(&self, request: RequestCustomData) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.connected
+                && request.client_id == self.id
+                && !self
+                    .history_cache
+                    .as_ref()
+                    .is_some_and(|policy| policy.offline),
+            "daily observations require the configured online ISS client"
+        );
+        let Provider::Moex(client, _) = &self.provider else {
+            anyhow::bail!("daily observations require ISS");
+        };
+        let security = selection(&self.selections, &request.data_type)?;
+        let range = dates(&request)?;
+        let client = client.clone();
+        let cancel = self.tasks.cancellation_token();
+        self.spawn_request(request.request_id, None, |sender| async move {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = read(&client, &security, &request.data_type, range) => result,
+            };
+
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            let event = match result {
+                Ok(rows) => completed_history(DataResponse::Data(CustomDataResponse::new(
+                    request.request_id,
+                    request.client_id,
+                    Some(Venue::from("MOEX")),
+                    request.data_type,
+                    rows,
+                    None,
+                    None,
+                    get_atomic_clock_realtime().get_time_ns(),
+                    request.params,
+                ))),
+                Err(_) => DataEvent::RequestFailed(DataRequestFailed {
+                    request_id: request.request_id,
+                    reason: "ISS daily settlement request failed".to_owned(),
+                    response: None,
+                }),
+            };
+            let _ = sender.send(event);
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use rust_decimal::Decimal;
+    use serde_json::json;
+
+    use super::*;
+
+    #[rstest]
+    fn settlement_requests_bind_the_mapping_and_board() {
+        let bar_type = "USDRUBF-SPBFUT.MOEX-1-HOUR-LAST-EXTERNAL".parse().unwrap();
+        let mapping = BarMapping {
+            bar_type,
+            price_precision: 4,
+            size_precision: 0,
+            volume_multiplier: Decimal::ONE,
+        };
+        let mut security = Security {
+            engine: "futures".to_owned(),
+            market: "forts".to_owned(),
+            board: "RFUD".to_owned(),
+            secid: "USDRUBF".to_owned(),
+        };
+        let kind = DataType::new(
+            "MoexFuturesSettlement",
+            None,
+            Some("USDRUBF-SPBFUT.MOEX".to_owned()),
+        );
+        let select = |listing| {
+            selection(
+                &HashMap::from([(bar_type, Selection::Moex(mapping, listing))]),
+                &kind,
+            )
+        };
+        assert_eq!(select(security.clone()).unwrap().secid, "USDRUBF");
+        security.board = "ROPD".to_owned();
+        assert!(select(security.clone()).is_err());
+        security.board = "RFUD".to_owned();
+        security.secid = "EURRUBF".to_owned();
+        assert!(select(security).is_err());
+        assert!(selection(&HashMap::new(), &kind).is_err());
+    }
+
+    #[rstest]
+    fn settlement_dates_reject_conflicting_ranges_and_writeback() {
+        let mut request = RequestCustomData {
+            client_id: ClientId::from("MOEX_ISS"),
+            data_type: DataType::new("MoexOptionSettlement", None, None),
+            start: None,
+            end: None,
+            limit: None,
+            request_id: UUID4::new(),
+            ts_init: 1.into(),
+            params: Some(
+                serde_json::from_value(json!({
+                    "trade_date_from":"2026-12-01",
+                    "trade_date_to":"2026-12-30"
+                }))
+                .unwrap(),
+            ),
+        };
+        assert_eq!(dates(&request).unwrap().1.to_string(), "2026-12-30");
+        request.start = Some(Timestamp::from_second(60).unwrap());
+        assert!(dates(&request).is_err());
+        request.start = None;
+        request.params = Some(
+            serde_json::from_value(json!({
+                "trade_date_from":"2026-12-01",
+                "trade_date_to":"2026-12-30",
+                "update_catalog":true
+            }))
+            .unwrap(),
+        );
+        assert!(dates(&request).is_err());
+    }
+}

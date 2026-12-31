@@ -491,6 +491,12 @@ fn build_engine(
     let mut definitions = IndexMap::new();
 
     for data_config in config.data() {
+        // A custom identifier scopes a subscription. Tradable definitions come
+        // from instrument and market streams, which may use another catalog.
+        if matches!(data_config.data_type(), NautilusDataType::Custom { .. }) {
+            continue;
+        }
+
         let mut moex = Vec::new();
 
         for instrument in load_catalog_instruments(data_config, catalog_factories)? {

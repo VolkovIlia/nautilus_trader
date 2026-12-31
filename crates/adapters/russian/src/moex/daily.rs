@@ -26,7 +26,12 @@ struct Response {
     cursor: Table,
 }
 
-fn validate(secid: &str, from: Date, till: Date, received: UnixNanos) -> anyhow::Result<()> {
+pub(super) fn validate(
+    secid: &str,
+    from: Date,
+    till: Date,
+    received: UnixNanos,
+) -> anyhow::Result<()> {
     segment(secid)?;
     let today = Timestamp::from_nanosecond(i128::from(received.as_u64()))?
         .to_zoned(TimeZone::get("Europe/Moscow")?)

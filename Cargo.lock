@@ -7067,6 +7067,7 @@ name = "nautilus-russian"
 version = "0.72.0"
 dependencies = [
  "anyhow",
+ "arrow",
  "async-trait",
  "http",
  "jiff 0.2.46",
@@ -7080,6 +7081,7 @@ dependencies = [
  "nautilus-network",
  "nautilus-portfolio",
  "nautilus-risk",
+ "nautilus-serialization",
  "nautilus-system",
  "nautilus-trading",
  "prost 0.13.5",

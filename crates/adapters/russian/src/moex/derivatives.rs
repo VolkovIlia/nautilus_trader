@@ -305,6 +305,39 @@ mod tests {
     }
 
     #[rstest]
+    fn observations_retain_source_clock_and_signed_amounts() {
+        let mut history = decode(&page()).unwrap();
+        let data = history.observations().unwrap();
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0].instrument_id.to_string(), "USDRUBF-SPBFUT.MOEX");
+        assert_eq!(data[0].trade_date, "2026-12-28");
+        assert_eq!(data[0].source_sha256, history.source_sha256);
+        assert_eq!(data[0].ts_event, history.received_at);
+        assert_eq!(data[1].ts_init, history.received_at);
+        assert_eq!(data[0].swap_rate_rub, Some(Decimal::new(-12285, 5)));
+        assert_eq!(data[0].swap_rate_curr, Some(Decimal::ZERO));
+        assert_eq!(data[1].swap_rate_rub, None);
+        history.rows.reverse();
+        assert!(history.observations().is_err());
+        history.rows.reverse();
+        history.source_sha256.clear();
+        assert!(history.observations().is_err());
+    }
+
+    #[rstest]
+    fn option_observations_distinguish_theoretical_and_traded_prices() {
+        let mut history = options(&option_page()).unwrap();
+        let data = history.observations().unwrap();
+        assert_eq!(data[0].instrument_id.to_string(), "SR280CA7-SPBOPT.MOEX");
+        assert_eq!(data[0].traded_close, None);
+        assert_eq!(data[0].theoretical_price, Some(Decimal::new(354, 2)));
+        assert_eq!(data[1].traded_close, Some(Decimal::new(287, 2)));
+        assert_eq!(data[1].ts_init, history.received_at);
+        history.received_at = 1.into();
+        assert!(history.observations().is_err());
+    }
+
+    #[rstest]
     fn distinguishes_missing_zero_and_signed_amounts() {
         let history = decode(&page()).unwrap();
         assert_eq!(history.rows[0].swap_rate_rub, Some(Decimal::new(-12285, 5)));
