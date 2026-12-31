@@ -2279,6 +2279,54 @@ mark["perpetual"] = {
 }
 ```
 
+For a final publication in RUB per underlying unit, use
+`moex::PerpetualSpecification::settlement` in Rust. Python exposes
+the same conversion through `MoexFuturesHistory.perpetual_settlement_json`.
+The operator authenticates two inputs. The specification covers the
+inclusive Moscow trade date and identifies the contract multiplier.
+The fixing covers both signed unit amounts, including explicit zeroes.
+Both sources must be available by the clearing boundary. Supply canonical
+decimal strings to keep the conversion exact.
+
+```python
+specification = {
+    "secid": "IMOEXF",
+    "from": "2025-01-01",
+    "till": "2025-01-31",
+    "units_per_contract": 10,
+    "midpoint": "reject",
+    "available_at": specification_ns,
+    "source_sha256": specification_digest,
+}
+fixing = {
+    "secid": "IMOEXF",
+    "trade_date": "2025-01-10",
+    "funding_rub": "3.0048",
+    "dividend_rub": "7.86",
+    "available_at": publication_ns,
+    "source_sha256": fixing_digest,
+}
+mark["perpetual"] = json.loads(
+    MoexFuturesHistory.perpetual_settlement_json(
+        json.dumps(specification), json.dumps(fixing), session["at"]
+    )
+)
+```
+
+The converter accepts clearing on the trade date or the following Moscow
+date to accommodate midnight. Supply the actual clearing timestamp.
+Funding rounds to the nearest kopeck per contract. Use `reject` to stop at
+a half-kopeck unless the documented rule supports `nearest_even` or
+`away_from_zero`. For a dividend adjustment that leaves a fractional
+kopeck per contract supply the independently confirmed final payment.
+The resulting source digest binds both inputs and the clearing clock.
+
+For retrospective analysis call `history.funding_kopecks(json.dumps([specification]))`
+on a Python RFUD history or `IssFuturesHistory::funding_kopecks` in Rust.
+This computes signed funding only. Historical `QTY` measures the last
+trade. Never infer the historical multiplier from that field, a broker
+order lot or the current listing.
+
 Include the field consistently for every daily mark of that instrument.
 Use one boundary per clearing day. Start with a flat book and include the
 next daily publication after closing a carried position. The journal

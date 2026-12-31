@@ -163,6 +163,7 @@ derivatives = [
   "greeks",
   "funding",
   "settlements",
+  "contract_funding",
   "futures_history",
   "option_history",
   "option_model",
@@ -338,6 +339,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.option_model" = [
   "TBankInstrumentProvider.equity_option_mark_greeks"
 ]
+"derivatives.contract_funding" = ["MoexFuturesHistory.funding_kopecks"]
 "derivatives.settlements" = ["DailyBoard.unpack"]
 "derivatives.option_history" = ["MoexHistoryClient.option_history"]
 "derivatives.futures_history" = ["MoexHistoryClient.futures_history"]
@@ -467,7 +469,11 @@ research = [
   "backtest.result",
   "backtest.compare",
 ]
-settlements = ["catalog.settlements", "derivatives.settlements"]
+settlements = [
+  "derivatives.contract_funding",
+  "catalog.settlements",
+  "derivatives.settlements"
+]
 parquet = [
   "catalog.export",
   "research.data",

@@ -772,6 +772,33 @@ impl PyMoexFuturesHistory {
         Ok(Self { inner })
     }
 
+    /// Compute retrospective signed kopecks per native contract using dated RFUD specifications.
+    fn funding_kopecks(&self, specifications_json: &str) -> PyResult<Vec<(String, i64)>> {
+        let specs: Vec<crate::moex::PerpetualSpecification> =
+            serde_json::from_str(specifications_json).map_err(to_pyvalue_err)?;
+        let rows = self.inner.funding_kopecks(&specs).map_err(to_pyvalue_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(day, amount)| (day.to_string(), amount))
+            .collect())
+    }
+
+    /// Build the native perpetual mark component from separately sourced final unit amounts.
+    #[staticmethod]
+    fn perpetual_settlement_json(
+        specification_json: &str,
+        fixing_json: &str,
+        at_ns: u64,
+    ) -> PyResult<String> {
+        let spec: crate::moex::PerpetualSpecification =
+            serde_json::from_str(specification_json).map_err(to_pyvalue_err)?;
+        let fixing = serde_json::from_str(fixing_json).map_err(to_pyvalue_err)?;
+        let settlement = spec
+            .settlement(&fixing, at_ns.into())
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&settlement).map_err(to_pyvalue_err)
+    }
+
     /// Trade date, settlement price, `SwapRate`, `SwapRateCurr` and open interest.
     #[getter]
     fn rows(&self) -> Vec<PySettlement> {

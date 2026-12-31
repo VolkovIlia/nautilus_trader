@@ -3,6 +3,7 @@ mod amortization;
 mod board;
 mod bonds;
 mod derivatives;
+mod perpetual;
 
 use anyhow::Context;
 pub use board::{IssShareBoard, ShareListing};
@@ -12,6 +13,7 @@ use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};
 use nautilus_network::http::{HttpClient, HttpClientError, HttpResponse};
+pub use perpetual::{FundingMidpoint, PerpetualFixing, PerpetualSpecification};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;

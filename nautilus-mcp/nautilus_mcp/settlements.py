@@ -16,6 +16,7 @@
 Read operator-pinned MOEX settlement pages without a broker connection.
 """
 
+import json
 from pathlib import Path
 from typing import Annotated
 from typing import Literal
@@ -65,6 +66,47 @@ class Observation(Page):
     rows: list[Settlement] | list[OptionSettlement]
 
 
+class Specification(BaseModel, extra="forbid"):
+    """
+    Supply an independently verified lot and tie rule for inclusive Moscow trade dates.
+    """
+
+    secid: Security
+    start: ExchangeDate
+    end: ExchangeDate
+    units_per_contract: Annotated[int, Field(strict=True, ge=1, le=4_294_967_295)]
+    midpoint: Literal["reject", "away_from_zero", "nearest_even"] = "reject"
+    available_at: Nanos
+    source_sha256: Digest
+
+
+Specifications = Annotated[list[Specification], Field(min_length=1, max_length=31)]
+
+
+class ContractFunding(BaseModel):
+    """
+    Keep a signed RUB amount tied to both historical inputs.
+    """
+
+    trade_date: str
+    swap_rate_rub: str
+    funding_kopecks: str
+    specification_sha256: Digest
+
+
+class FundingHistory(Page):
+    """
+    Separate retrospective per-contract amounts from fractional rate updates.
+    """
+
+    retrospective: Literal[True] = True
+    received_ns: str
+    available_ns: str
+    source_sha256: Digest
+    specifications: Specifications
+    rows: list[ContractFunding]
+
+
 def _read(path: Path, limit: int) -> bytes:
     if path.is_symlink() or not path.is_file():
         raise ValueError("Expected a regular file")
@@ -76,9 +118,13 @@ def _read(path: Path, limit: int) -> bytes:
     return data
 
 
-def _restore(directory: Path, page: Page) -> Observation:
+def _archive_args(directory: Path, page: Page) -> tuple[bytes, str, str, str, str]:
     data = _read(directory / f"{page.archive_sha256}.issday", MAX_ARCHIVE)
-    args = (data, page.archive_sha256, page.secid, page.start, page.end)
+    return data, page.archive_sha256, page.secid, page.start, page.end
+
+
+def _restore(directory: Path, page: Page) -> Observation:
+    args = _archive_args(directory, page)
     if page.board == "RFUD":
         futures = MoexFuturesHistory.from_archive(*args)
 
@@ -95,6 +141,42 @@ def _restore(directory: Path, page: Page) -> Observation:
         received_ns=str(options.received_ns),
         source_sha256=options.source_sha256,
         rows=option_rows(options),
+    )
+
+
+def _funding(directory: Path, page: Page, specifications: Specifications) -> FundingHistory:
+    if page.board != "RFUD":
+        raise ValueError("Expected RFUD")
+    history = MoexFuturesHistory.from_archive(*_archive_args(directory, page))
+    inputs = [
+        {"from": spec.start, "till": spec.end, **spec.model_dump(exclude={"start", "end"})}
+        for spec in specifications
+    ]
+    amounts = history.funding_kopecks(json.dumps(inputs))
+    rows = []
+
+    for (date, amount), (day, _, rub, _, _) in zip(amounts, history.rows, strict=True):
+        if date != day or rub is None:
+            raise ValueError("Missing daily funding")
+        (spec,) = (item for item in specifications if item.start <= day <= item.end)
+        rows.append(
+            ContractFunding(
+                trade_date=day,
+                swap_rate_rub=rub,
+                funding_kopecks=str(amount),
+                specification_sha256=spec.source_sha256,
+            ),
+        )
+
+    return FundingHistory(
+        **page.model_dump(),
+        received_ns=str(history.received_ns),
+        available_ns=str(
+            max(history.received_ns, *(int(item.available_at) for item in specifications)),
+        ),
+        source_sha256=history.source_sha256,
+        specifications=specifications,
+        rows=rows,
     )
 
 
@@ -143,4 +225,29 @@ def register_settlements(server: FastMCP, manifest: Path) -> None:
 
         if as_of_ns is not None and int(result.received_ns) > int(as_of_ns):
             raise ValueError("Settlement page received after replay cutoff")
+        return result
+
+    @server.tool(name="derivatives.contract_funding", annotations=READ)
+    def contract_funding(
+        archive_sha256: Digest,
+        specifications: Specifications,
+        as_of_ns: Nanos | None = None,
+    ) -> FundingHistory:
+        """
+        Compute signed funding in kopecks per perpetual contract from an RFUD archive.
+
+        Supply verified dated lots and source digests. Positive amounts debit a long.
+        This retrospective calculation excludes dividends. A cutoff applies to both the
+        archive receipt and all supplied specifications.
+
+        """
+        try:
+            result = _funding(manifest.parent, index[archive_sha256], specifications)
+        except (KeyError, OSError, ValueError, RuntimeError, OverflowError):
+            raise ValueError(
+                "Expected a verified RFUD archive and unambiguous perpetual terms",
+            ) from None
+
+        if as_of_ns is not None and int(result.available_ns) > int(as_of_ns):
+            raise ValueError("Funding inputs received after replay cutoff")
         return result

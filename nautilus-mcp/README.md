@@ -214,6 +214,21 @@ the historical contract terms before assigning a reused SECID to a broker
 UID. RFUD swap amounts and ROPD marks retain the same exchange units as
 the on-demand methods described below.
 
+Use `derivatives.contract_funding` for retrospective RUB funding on a
+perpetual RFUD archive. Supply its `archive_sha256` and a list of up to
+31 independently confirmed specifications. Each item requires `secid`,
+inclusive Moscow dates `start` and `end`, integer `units_per_contract`,
+`available_at` as a UTC nanosecond string and `source_sha256`. Specify
+`midpoint` only with a documented tie rule. The default `reject` stops on
+an exact half-kopeck. Alternatives are `nearest_even` and `away_from_zero`.
+
+Each observation must match exactly one specification. The optional
+`as_of_ns` cutoff checks both the RFUD receipt and the input publication
+clocks. Verify contract identity independently. The caller supplies the
+historical terms. The server checks their consistency and cannot authenticate
+them from a digest alone. Positive `funding_kopecks` debit a long. These
+amounts exclude dividend adjustments.
+
 With a Parquet catalog configured, use `market.quotes`, `market.trades`,
 `market.depth`, `market.status` and `derivatives.greeks` for native records.
 Supply a unique MOEX instrument ID and UTC nanosecond strings for `start_ns`

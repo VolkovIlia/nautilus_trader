@@ -186,6 +186,9 @@ class MoexFuturesHistory:
     def from_response(
         response: bytes, received_ns: int, secid: str, start: str, end: str
     ) -> MoexFuturesHistory: ...
+    def funding_kopecks(self, specifications_json: str) -> list[tuple[str, int]]: ...
+    @staticmethod
+    def perpetual_settlement_json(specification_json: str, fixing_json: str, at_ns: int) -> str: ...
 
 @typing.final
 class MoexHistoryClient:

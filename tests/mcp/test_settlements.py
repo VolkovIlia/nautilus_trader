@@ -117,3 +117,59 @@ def test_duplicate_digest(tmp_path: Path) -> None:
     manifest.write_text(json.dumps([item, item]), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate settlement archive"):
         register_settlements(FastMCP("duplicate"), manifest)
+
+
+@pytest.mark.asyncio
+async def test_contract_funding(tmp_path: Path) -> None:
+    """
+    Reject late terms, gaps and ambiguous historical lots before returning funding.
+    """
+    rfud = _archive(tmp_path, "RFUD")
+    ropd = _archive(tmp_path, "ROPD")
+    manifest = tmp_path / "index.json"
+    manifest.write_text(json.dumps([rfud, ropd]), encoding="utf-8")
+    server = FastMCP("offline")
+    register_settlements(server, manifest)
+    tool = "derivatives.contract_funding"
+
+    spec = {
+        "secid": "USDRUBF",
+        "start": "2026-12-29",
+        "end": "2026-12-29",
+        "units_per_contract": 1000,
+        "available_at": "1800000000000000002",
+        "source_sha256": "a" * 64,
+    }
+
+    query = {
+        "archive_sha256": rfud["archive_sha256"],
+        "specifications": [spec],
+        "as_of_ns": spec["available_at"],
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        result = (await client.call_tool(tool, query)).structuredContent
+        assert result is not None
+        assert result["available_ns"] == spec["available_at"]
+        assert result["received_ns"] == "1800000000000000001"
+        assert result["retrospective"] is True
+        assert result["rows"] == [
+            {
+                "trade_date": "2026-12-29",
+                "swap_rate_rub": "-1",
+                "funding_kopecks": "-100000",
+                "specification_sha256": "a" * 64,
+            },
+        ]
+
+        for change in [
+            {"archive_sha256": ropd["archive_sha256"]},
+            {"as_of_ns": "1800000000000000001"},
+            {"specifications": [spec, spec]},
+            {"specifications": []},
+            {"specifications": [spec | {"secid": "OTHER"}]},
+            {"specifications": [spec | {"start": "2026-12-30"}]},
+            {"specifications": [spec | {"units_per_contract": True}]},
+            {"specifications": [spec | {"units_per_contract": 0}]},
+        ]:
+            assert (await client.call_tool(tool, query | change)).isError
