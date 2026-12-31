@@ -5,7 +5,12 @@ use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use super::{MoexIssClient, board::exact_number, daily::DailyBoard, digest};
+use super::{
+    MoexIssClient,
+    board::exact_number,
+    daily::{self, DailyBoard},
+    digest,
+};
 
 const COLUMNS: [&str; 7] = [
     "BOARDID",
@@ -245,8 +250,6 @@ impl MoexIssClient {
         archive: &[u8],
         expected: &str,
     ) -> anyhow::Result<String> {
-        use super::ArchiveFormat;
-
         let key = daily_key(security, from, till)?;
         let secid = &security.secid;
         let received = match security.board.as_str() {
@@ -258,26 +261,7 @@ impl MoexIssClient {
             }
             _ => anyhow::bail!("unsupported ISS derivatives board"),
         };
-        anyhow::ensure!(
-            received <= get_atomic_clock_realtime().get_time_ns(),
-            "cannot cache a future ISS daily receipt"
-        );
-
-        if let Some(pinned) = cache.lookup(&key)? {
-            anyhow::ensure!(
-                pinned == expected
-                    && ArchiveFormat::DAILY.read(cache.directory(), &pinned)? == archive,
-                "conflicting ISS daily cache observation"
-            );
-            return Ok(pinned);
-        }
-
-        let hash = ArchiveFormat::DAILY.persist(cache.directory(), expected, archive)?;
-        anyhow::ensure!(
-            cache.publish(&key, &hash)? == hash,
-            "conflicting ISS daily cache observation"
-        );
-        Ok(hash)
+        daily::publish(cache, &key, archive, expected, received)
     }
 
     #[cfg(unix)]
@@ -289,28 +273,17 @@ impl MoexIssClient {
         till: Date,
         offline: bool,
     ) -> anyhow::Result<(String, Vec<u8>)> {
-        use super::ArchiveFormat;
-
         let key = daily_key(security, from, till)?;
-        cache
-            .resolve(
-                key,
-                |cache, hash| {
-                    let bytes = ArchiveFormat::DAILY.read(cache.directory(), hash)?;
-                    Ok((hash.to_owned(), bytes))
-                },
-                async {
-                    anyhow::ensure!(!offline, "offline ISS daily cache miss");
+        daily::resolve(cache, key, async {
+            anyhow::ensure!(!offline, "offline ISS daily cache miss");
 
-                    match security.board.as_str() {
-                        "RFUD" => self.futures_archive(&security.secid, from, till).await,
-                        "ROPD" => self.option_archive(&security.secid, from, till).await,
-                        _ => anyhow::bail!("unsupported ISS derivatives board"),
-                    }
-                },
-                |cache, (hash, bytes)| ArchiveFormat::DAILY.persist(cache.directory(), hash, bytes),
-            )
-            .await
+            match security.board.as_str() {
+                "RFUD" => self.futures_archive(&security.secid, from, till).await,
+                "ROPD" => self.option_archive(&security.secid, from, till).await,
+                _ => anyhow::bail!("unsupported ISS derivatives board"),
+            }
+        })
+        .await
     }
 
     /// Download and validate one RFUD page, retaining the request, receipt clock and original bytes.

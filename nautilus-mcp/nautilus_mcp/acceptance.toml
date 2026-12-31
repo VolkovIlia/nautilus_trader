@@ -31,6 +31,7 @@ python_exports = [
   "MoexFuturesHistory",
   "MoexFuturesSettlement",
   "MoexHistoryClient",
+  "MoexIndicativeHistory",
   "MoexIndicativeRate",
   "MoexOptionDescription",
   "MoexOptionHistory",
@@ -125,6 +126,7 @@ market = [
 catalog = [
   "series",
   "order_logs",
+  "fixings",
   "settlements",
   "import",
   "export",
@@ -185,6 +187,7 @@ derivatives = [
   "funding",
   "settlements",
   "settlement_series",
+  "indicative_series",
   "contract_funding",
   "indicative_position",
   "futures_history",
@@ -374,6 +377,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 ]
 "derivatives.contract_funding" = ["MoexFuturesHistory.funding_kopecks"]
 "derivatives.settlements" = ["DailyBoard.unpack"]
+"derivatives.indicative_series" = ["MoexIndicativeRate.latest_visible"]
 "derivatives.settlement_series" = ["daily.latest_visible"]
 "derivatives.indicative_rates" = ["MoexHistoryClient.indicative_rates"]
 "derivatives.iss_contract" = ["MoexHistoryClient.contract_snapshot"]
@@ -519,8 +523,10 @@ settlements = [
   "derivatives.contract_funding",
   "derivatives.indicative_position",
   "catalog.settlements",
+  "catalog.fixings",
   "derivatives.settlements",
   "derivatives.settlement_series",
+  "derivatives.indicative_series",
 ]
 parquet = [
   "catalog.export",

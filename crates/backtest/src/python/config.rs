@@ -765,6 +765,7 @@ impl BacktestDataConfig {
         batch_deltas = None,
         instrument_type = None,
         params = None,
+        custom_identifiers = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -795,6 +796,7 @@ impl BacktestDataConfig {
         #[gen_stub(override_type(type_repr = "model.NautilusInstrumentType | None"))]
         instrument_type: Option<&Bound<'_, PyAny>>,
         params: Option<Py<PyDict>>,
+        custom_identifiers: Option<Vec<String>>,
     ) -> pyo3::PyResult<Self> {
         let data_type = data_type
             .extract::<pyo3::PyRef<'_, PyNautilusDataType>>()
@@ -822,6 +824,7 @@ impl BacktestDataConfig {
             .catalog(catalog)
             .maybe_instrument_id(instrument_id)
             .maybe_instrument_ids(instrument_ids)
+            .maybe_custom_identifiers(custom_identifiers)
             .maybe_start_time(start_time)
             .maybe_end_time(end_time)
             .maybe_filter_expr(filter_expr)
@@ -854,6 +857,13 @@ impl BacktestDataConfig {
     #[pyo3(name = "instrument_id")]
     fn py_instrument_id(&self) -> Option<InstrumentId> {
         self.instrument_id()
+    }
+
+    /// Returns the non-instrument identifiers selected for custom data replay.
+    #[getter]
+    #[pyo3(name = "custom_identifiers")]
+    fn py_custom_identifiers(&self) -> Option<Vec<String>> {
+        self.custom_identifiers().map(<[String]>::to_vec)
     }
 
     #[getter]
@@ -1300,6 +1310,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap()
         });
@@ -1343,6 +1354,7 @@ mod tests {
                 None,
                 None,
                 batch_deltas,
+                None,
                 None,
                 None,
             )

@@ -8,6 +8,7 @@ use jiff::{
 };
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::custom_data;
+use nautilus_network::http::HttpResponse;
 #[cfg(feature = "arrow")]
 use nautilus_serialization::arrow_custom_data;
 use rust_decimal::Decimal;
@@ -16,6 +17,7 @@ use url::Url;
 
 use super::{BASE, MAX_PAGE_BYTES, MoexIssClient, Table, board::exact_number, daily, digest};
 
+const ARCHIVE_SCOPE: &str = "indicativerates-RUB";
 const COLUMNS: [&str; 5] = ["tradedate", "tradetime", "secid", "rate", "clearing"];
 
 #[derive(Deserialize)]
@@ -156,6 +158,65 @@ impl MoexIndicativeRate {
         }
         Ok(rows)
     }
+
+    /// Package a retained ISS response with its original receipt and request dates.
+    ///
+    /// # Errors
+    /// Returns an error if the range was still open at receipt or the page is invalid.
+    pub fn archive_response(
+        body: &[u8],
+        received: UnixNanos,
+        base: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        daily::validate(base, from, till, received)?;
+        Self::from_response(body, received, base, from, till)?;
+        daily::archive(ARCHIVE_SCOPE, body, received, base, from, till)
+    }
+}
+
+/// A verified fixing page including evidence for empty exchange responses.
+#[derive(Clone, Debug)]
+pub struct IssIndicativeHistory {
+    pub received_at: UnixNanos,
+    pub source_sha256: String,
+    pub rows: Vec<MoexIndicativeRate>,
+}
+
+impl IssIndicativeHistory {
+    /// Verify a sealed indicative page and restore its original receipt clock.
+    ///
+    /// # Errors
+    /// Returns an error if the digest, request, receipt date or fixing rows are invalid.
+    pub fn from_archive(
+        bytes: &[u8],
+        expected: &str,
+        base: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<Self> {
+        let (body, received) = daily::unpack(ARCHIVE_SCOPE, bytes, expected, base, from, till)?;
+        daily::validate(base, from, till, received)?;
+        let rows = MoexIndicativeRate::from_response(body, received, base, from, till)?;
+        let source_sha256 = rows
+            .first()
+            .map_or_else(|| digest(body), |row| row.source_sha256.clone());
+        Ok(Self {
+            received_at: received,
+            source_sha256,
+            rows,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn cache_key(base: &str, from: Date, till: Date) -> anyhow::Result<String> {
+    validate_base(base)?;
+    crate::history_cache::HistoryCache::key(
+        "moex-iss-indicative-v1",
+        &(base, "RUB", from.to_string(), till.to_string()),
+    )
 }
 
 impl MoexIssClient {
@@ -169,6 +230,81 @@ impl MoexIssClient {
         from: Date,
         till: Date,
     ) -> anyhow::Result<Vec<MoexIndicativeRate>> {
+        let (response, received) = self.indicative_page(base, from, till).await?;
+        MoexIndicativeRate::from_response(&response.body, received, base, from, till)
+    }
+
+    /// Download verified fixings for completed Moscow dates and retain the original page.
+    ///
+    /// # Errors
+    /// Returns an error if the range includes today or the transport or response is invalid.
+    pub async fn indicative_archive(
+        &self,
+        base: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        daily::validate(base, from, till, get_atomic_clock_realtime().get_time_ns())?;
+        let (response, received) = self.indicative_page(base, from, till).await?;
+        MoexIndicativeRate::archive_response(&response.body, received, base, from, till)
+    }
+
+    /// Index a verified indicative archive for offline strategy requests.
+    ///
+    /// # Errors
+    /// Returns an error if the page or request is invalid or conflicts with a cached receipt.
+    #[cfg(unix)]
+    pub fn publish_indicative_archive(
+        cache: &crate::history_cache::HistoryCache,
+        base: &str,
+        from: Date,
+        till: Date,
+        archive: &[u8],
+        expected: &str,
+    ) -> anyhow::Result<String> {
+        let key = cache_key(base, from, till)?;
+        let received =
+            IssIndicativeHistory::from_archive(archive, expected, base, from, till)?.received_at;
+        daily::publish(cache, &key, archive, expected, received)
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn cached_indicative_rates(
+        &self,
+        cache: &crate::history_cache::HistoryCache,
+        base: &str,
+        from: Date,
+        till: Date,
+        offline: bool,
+    ) -> anyhow::Result<Vec<MoexIndicativeRate>> {
+        let cutoff = validate(base, from, till, get_atomic_clock_realtime().get_time_ns())?;
+        if till == cutoff.date() {
+            anyhow::ensure!(
+                !offline,
+                "current Moscow date requires online indicative rates"
+            );
+            return self.indicative_rates(base, from, till).await;
+        }
+        let key = cache_key(base, from, till)?;
+        let (hash, bytes) = daily::resolve(cache, key, async {
+            anyhow::ensure!(!offline, "offline ISS indicative cache miss");
+            self.indicative_archive(base, from, till).await
+        })
+        .await?;
+        let history = IssIndicativeHistory::from_archive(&bytes, &hash, base, from, till)?;
+        anyhow::ensure!(
+            history.received_at <= get_atomic_clock_realtime().get_time_ns(),
+            "future ISS indicative receipt"
+        );
+        Ok(history.rows)
+    }
+
+    async fn indicative_page(
+        &self,
+        base: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<(HttpResponse, UnixNanos)> {
         validate(base, from, till, get_atomic_clock_realtime().get_time_ns())?;
         let mut url = Url::parse(&format!(
             "{BASE}statistics/engines/futures/markets/indicativerates/securities/{base}/RUB.json"
@@ -179,13 +315,7 @@ impl MoexIssClient {
             .append_pair("iss.meta", "off")
             .append_pair("iss.only", "securities,securities.cursor");
         let response = self.get_page(&url).await?;
-        MoexIndicativeRate::from_response(
-            &response.body,
-            get_atomic_clock_realtime().get_time_ns(),
-            base,
-            from,
-            till,
-        )
+        Ok((response, get_atomic_clock_realtime().get_time_ns()))
     }
 }
 
@@ -215,6 +345,50 @@ mod tests {
             day,
             day,
         )
+    }
+
+    #[rstest]
+    fn indicative_archives_require_completed_moscow_dates() {
+        let day = "2026-12-30".parse().unwrap();
+        let midnight = 1_798_664_400_000_000_000_u64;
+        let body = serde_json::to_vec(&page()).unwrap();
+        let read = |scope, at: u64| {
+            let (digest, bytes) = daily::archive(scope, &body, at.into(), "USD", day, day).unwrap();
+            IssIndicativeHistory::from_archive(&bytes, &digest, "USD", day, day)
+        };
+        assert!(read("RFUD", midnight).is_err());
+        assert!(read(ARCHIVE_SCOPE, midnight - 1).is_err());
+        let rows = read(ARCHIVE_SCOPE, midnight).unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row.ts_init.as_u64() == midnight && row.source_sha256 == digest(&body))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn indicative_cache_is_scoped_and_verifies_each_read() {
+        use crate::history_cache::HistoryCache;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = HistoryCache::new(directory.path().to_owned()).unwrap();
+        let client = MoexIssClient::new(1).unwrap();
+        let day = "2024-12-30".parse().unwrap();
+        let at = UnixNanos::from(1_740_000_000_000_000_001_u64);
+        let body = page().to_string().replace("2026-12-30", "2024-12-30");
+        let (hash, bytes) =
+            daily::archive(ARCHIVE_SCOPE, body.as_bytes(), at, "USD", day, day).unwrap();
+        let load =
+            |base: &'static str| client.cached_indicative_rates(&cache, base, day, day, true);
+        assert!(load("USD").await.is_err());
+        MoexIssClient::publish_indicative_archive(&cache, "USD", day, day, &bytes, &hash).unwrap();
+        assert!(load("EUR").await.is_err());
+        let rows = load("USD").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.ts_init == at));
+        std::fs::write(directory.path().join(format!("{hash}.issday")), b"broken").unwrap();
+        assert!(load("USD").await.is_err());
     }
 
     #[rstest]

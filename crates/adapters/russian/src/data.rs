@@ -240,7 +240,8 @@ fn is_live_subscription(params: Option<&Params>) -> bool {
     })
 }
 
-/// Historical MOEX ISS source for explicit board-specific instruments.
+/// Historical MOEX ISS source. An empty instrument list permits only
+/// instrument-independent requests for indicative currency fixings.
 #[derive(Clone, Debug)]
 pub struct MoexDataConfig {
     pub instruments: Vec<(BarMapping, Security)>,
@@ -641,7 +642,7 @@ impl RussianHistoryDataClient {
             );
         }
         anyhow::ensure!(
-            !index.is_empty() || instruments.is_some(),
+            !index.is_empty() || instruments.is_some() || matches!(&provider, Provider::Moex(_, _)),
             "at least one explicit mapping is required"
         );
         let sender = try_get_data_event_sender().context("data event sender is not initialized")?;
@@ -1916,7 +1917,8 @@ impl DataClientFactory for MoexDataClientFactory {
         let (config, terms, units) =
             if let Some(dated) = config.as_any().downcast_ref::<MoexDatedDataConfig>() {
                 anyhow::ensure!(
-                    dated.volume_units.len() == dated.base.instruments.len()
+                    !dated.base.instruments.is_empty()
+                        && dated.volume_units.len() == dated.base.instruments.len()
                         && dated
                             .base
                             .instruments

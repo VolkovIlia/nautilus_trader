@@ -507,6 +507,20 @@ pub(super) fn filter_response(response: &mut DataResponse, cache: &Cache) -> any
             }
             Ok(false)
         }
+        DataResponse::Data(r) if r.data_type.type_name() == "MoexIndicativeRate" => {
+            let rows = custom_response_data(r, r.correlation_id)
+                .ok_or_else(|| anyhow::anyhow!("Invalid MOEX fixing response"))?;
+
+            for row in rows {
+                anyhow::ensure!(
+                    row.data_type.type_name() == r.data_type.type_name()
+                        && row.data_type.identifier() == r.data_type.identifier(),
+                    "Unexpected MOEX fixing series"
+                );
+                ContractWindow::accepts(DataRef::Custom(&row), &mut lookup)?;
+            }
+            Ok(false)
+        }
         DataResponse::Data(r)
             if matches!(
                 r.data_type.type_name(),

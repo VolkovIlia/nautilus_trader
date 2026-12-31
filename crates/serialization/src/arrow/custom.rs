@@ -189,7 +189,10 @@ fn strip_data_type_column(
     }
 
     let cols = batch.columns();
-    let data_type = if cols[data_type_col_idx].is_null(0) {
+    // One persisted DataType describes the whole batch. Never relabel later
+    // rows with the first row's routing information.
+    let nulls = cols[data_type_col_idx].null_count();
+    let data_type = if nulls == batch.num_rows() {
         None
     } else {
         let string_col =
@@ -197,6 +200,12 @@ fn strip_data_type_column(
                 super::EncodingError::ParseError("custom_data", format!("data_type column: {e}"))
             })?;
         let first_value = string_col.value(0);
+        if nulls != 0 || (1..batch.num_rows()).any(|i| string_col.value(i) != first_value) {
+            return Err(super::EncodingError::ParseError(
+                "custom_data",
+                "Mixed data_type values in custom batch".to_string(),
+            ));
+        }
         Some(
             DataType::from_persistence_json(first_value)
                 .map_err(|e| super::EncodingError::ParseError("custom_data", e.to_string()))?,
@@ -243,6 +252,15 @@ impl CustomDataDecoder {
             .unwrap_or_else(|| "Unknown".to_string());
 
         let (batch_to_decode, restored_data_type) = strip_data_type_column(record_batch)?;
+        if restored_data_type
+            .as_ref()
+            .is_some_and(|dt| dt.type_name() != type_name)
+        {
+            return Err(super::EncodingError::ParseError(
+                "custom_data",
+                format!("Persisted data_type does not match decoder for '{type_name}'"),
+            ));
+        }
         validate_required_list_values(&batch_to_decode)?;
 
         if batch_to_decode.num_rows() == 0 {
@@ -428,7 +446,9 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::{
-        array::{Array, ArrayData, FixedSizeListArray, Int64Array, ListArray, ListViewArray},
+        array::{
+            Array, ArrayData, FixedSizeListArray, Int64Array, ListArray, ListViewArray, StringArray,
+        },
         buffer::{Buffer, NullBuffer},
         datatypes::{DataType, Field, Schema, TimeUnit},
         record_batch::RecordBatch,
@@ -455,6 +475,40 @@ mod tests {
 
     // nautilus-import-ok: the macro resolves exported fields through the defining crate
     arrow_custom_data_remote!(nautilus_model::data::stubs::StubRemoteData);
+
+    #[rstest]
+    #[case::different(Some(r#"{"type_name":"Rate","identifier":"USD"}"#))]
+    #[case::missing(None)]
+    fn custom_batch_rejects_mixed_routing_metadata(#[case] other: Option<&str>) {
+        let first = Some(r#"{"type_name":"Rate","identifier":"EUR"}"#);
+        for values in [[first, other], [other, first]] {
+            let column = StringArray::from(values.to_vec());
+            let batch = RecordBatch::try_from_iter_with_nullable([(
+                "data_type",
+                Arc::new(column) as arrow::array::ArrayRef,
+                true,
+            )])
+            .unwrap();
+            let err = super::strip_data_type_column(&batch).unwrap_err();
+            assert!(err.to_string().contains("Mixed data_type"));
+        }
+    }
+
+    #[rstest]
+    fn custom_batch_rejects_mismatched_decoder() {
+        let column = StringArray::from(vec![r#"{"type_name":"AnotherRate"}"#]);
+        let batch = RecordBatch::try_from_iter([
+            ("data_type", Arc::new(column) as arrow::array::ArrayRef),
+            (
+                "value",
+                Arc::new(Int64Array::from(vec![1])) as arrow::array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let metadata = [(super::KEY_TYPE_NAME.to_string(), "Rate".to_string())].into();
+        let err = super::CustomDataDecoder::decode_custom_batch(&metadata, &batch).unwrap_err();
+        assert!(err.to_string().contains("does not match decoder"));
+    }
 
     #[rstest]
     #[case::none(false)]

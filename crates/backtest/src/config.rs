@@ -17,7 +17,7 @@
 
 use std::{fmt::Debug, time::Duration};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use nautilus_common::{
     cache::CacheConfig,
     config::{ConfigError, ConfigErrorCollector, ConfigResult},
@@ -969,6 +969,8 @@ pub struct BacktestDataConfig {
     instrument_id: Option<InstrumentId>,
     /// Multiple instrument IDs for the data configuration.
     instrument_ids: Option<Vec<InstrumentId>>,
+    /// Non-instrument catalog identifiers for custom data, such as currency codes.
+    custom_identifiers: Option<Vec<String>>,
     /// The start time for the data configuration.
     start_time: Option<UnixNanos>,
     /// The end time for the data configuration.
@@ -1079,10 +1081,57 @@ impl BacktestDataConfig {
                 .as_ref()
                 .is_some_and(|ids| !ids.is_empty())
             || self.bar_types.as_ref().is_some_and(|bars| !bars.is_empty());
-        errors.check(
-            has_identifier,
-            ConfigError::required_one_of(["instrument_id", "instrument_ids", "bar_types"]),
-        );
+
+        if matches!(&self.data_type, NautilusDataType::Custom { type_name } if type_name == "MoexIndicativeRate")
+        {
+            errors.check(
+                self.custom_identifiers.as_ref().is_some_and(|ids| {
+                    ids.iter().all(|base| {
+                        base.len() == 3
+                            && base != "RUB"
+                            && base.bytes().all(|c| c.is_ascii_uppercase())
+                    })
+                }),
+                ConfigError::invalid_value(
+                    "custom_identifiers",
+                    "MOEX fixings require three-letter foreign currency codes",
+                ),
+            );
+        }
+
+        if let Some(ids) = &self.custom_identifiers {
+            let mut seen = AHashSet::new();
+            errors.check(
+                matches!(&self.data_type, NautilusDataType::Custom { type_name }
+                    if !matches!(type_name.as_str(), "MoexFuturesSettlement" | "MoexOptionSettlement"))
+                    && self.instrument_id.is_none()
+                    && self.instrument_ids.is_none()
+                    && !ids.is_empty()
+                    && ids.iter().all(|id| {
+                        !id.is_empty()
+                            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                            && seen.insert(id)
+                    }),
+                ConfigError::invalid_value(
+                    "custom_identifiers",
+                    "expected unique non-instrument custom data identifiers using letters, digits, underscores or hyphens",
+                ),
+            );
+        } else if matches!(self.data_type, NautilusDataType::Custom { .. }) {
+            errors.check(
+                has_identifier,
+                ConfigError::required_one_of([
+                    "instrument_id",
+                    "instrument_ids",
+                    "custom_identifiers",
+                ]),
+            );
+        } else {
+            errors.check(
+                has_identifier,
+                ConfigError::required_one_of(["instrument_id", "instrument_ids", "bar_types"]),
+            );
+        }
 
         if self.instrument_type.is_some() {
             errors.check(
@@ -1138,6 +1187,12 @@ impl BacktestDataConfig {
     #[must_use]
     pub fn instrument_ids(&self) -> Option<&[InstrumentId]> {
         self.instrument_ids.as_deref()
+    }
+
+    /// Returns the non-instrument identifiers selected for custom data replay.
+    #[must_use]
+    pub fn custom_identifiers(&self) -> Option<&[String]> {
+        self.custom_identifiers.as_deref()
     }
 
     #[must_use]
@@ -1227,9 +1282,14 @@ impl BacktestDataConfig {
     ///
     /// Follows the same logic as Python's `BacktestDataConfig.query`:
     /// - For bars: prefer `bar_types`, else construct from instrument(s) + `bar_spec` + "-EXTERNAL"
-    /// - For other types: use `instrument_id` or `instrument_ids`
+    /// - For custom data without instrument IDs, use `custom_identifiers`.
+    /// - Otherwise use `instrument_id` or `instrument_ids`.
     #[must_use]
     pub fn query_identifiers(&self) -> Option<Vec<String>> {
+        if let Some(ids) = &self.custom_identifiers {
+            return Some(ids.clone());
+        }
+
         if let Some(bar_types) = self.explicit_bar_types() {
             return Some(bar_types.to_vec());
         }
@@ -2231,6 +2291,16 @@ mod tests {
             .end_time(UnixNanos::from(1_000_000_000_u64))
             .build();
         assert!(result.is_ok());
+    }
+
+    #[rstest]
+    fn test_data_config_rejects_custom_identifiers_for_market_data() {
+        let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
+            .custom_identifiers(vec!["USD".to_string()])
+            .build();
+        assert!(
+            matches!(result, Err(ConfigError::InvalidValue { field, .. }) if field == "custom_identifiers")
+        );
     }
 
     #[rstest]

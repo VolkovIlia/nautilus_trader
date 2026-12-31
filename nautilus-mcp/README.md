@@ -202,6 +202,21 @@ and rejects ties between different latest revisions. Missing dates are
 omitted. A request spans up to 366 days, 64 pages and 32 MiB. Check the
 contract listing dates before using a reused symbol.
 
+List currency request windows with `catalog.fixings`. Filter by optional
+`base` and advance `offset` in steps of 100. The manifest includes all indexed
+requests, including those received after a simulated time.
+For offline currency rates use `derivatives.indicative_series` with
+`base` (for example `USD`), `start`, `end` and `as_of_ns`. The same range
+and size limits apply. The result retains each fixing time separately.
+Missing rates are omitted. Check `pages` for the visible request windows.
+A page with `page_rows=0` records an empty exchange response. A missing
+page means no matching receipt was visible at the cutoff. The row count
+covers the entire source page before date filtering or revision selection.
+Use `MoexHistoryClient.indicative_archive`
+for completed dates. Store the bytes alongside settlement pages and add
+a record with `base`, `start`, `end` and `archive_sha256` to the same index.
+Currency entries are excluded from `catalog.settlements`.
+
 To prepare a snapshot, use `MoexHistoryClient.futures_archive` for RFUD
 or `option_archive` for ROPD. The Rust client is `MoexIssClient`.
 Each call takes a SECID and two inclusive Moscow dates and returns a
@@ -255,13 +270,16 @@ its publication clock `available_at`. Verify that both marks belong to
 consecutive sessions of one issue. The server requires adjacent rows
 within a page or across two contiguous page windows.
 
-For foreign ticks include `fixing` with the current
-`derivatives.indicative_rates` row and its `base` currency. Omit it for
-RUB. The native calculation converts both prices with the current
+For foreign ticks pass one complete `derivatives.indicative_series` row as
+`fixing`. The server rereads the indexed bytes, selects the latest revision
+visible at the position cutoff and checks every field. The response sets
+`fixing_archive_verified` to true only for this check. A live
+`derivatives.indicative_rates` row with its `base` currency and no archive
+digest remains a caller assumption. Omit `fixing` for RUB. The native calculation converts both prices with the current
 fixing, rounds each price to kopecks, then applies the signed position.
 The result includes the caller's assumptions and the latest receipt or
-publication time. Only settlement pages are authenticated against the
-operator index. The estimate excludes funding, trading activity and fees.
+publication time. The operator index does not authenticate caller-supplied
+contract terms. The estimate excludes funding, trading activity and fees.
 Use `derivatives.variation_margin` for actual recorded postings when
 authorized.
 

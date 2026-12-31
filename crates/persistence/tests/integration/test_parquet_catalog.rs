@@ -10205,6 +10205,36 @@ fn test_find_leaf_data_directories_keeps_prefix_related_siblings() {
 }
 
 #[rstest]
+fn custom_catalog_rejects_misplaced_series() {
+    ensure_test_custom_data_registered();
+    let (temp_dir, mut catalog) = create_temp_catalog();
+    let item = RustTestCustomData::new(
+        InstrumentId::from("CUSTOM.REPLAY"),
+        1.0,
+        true,
+        1.into(),
+        2.into(),
+    );
+    let kind = DataType::new("RustTestCustomData", None, Some("EUR".to_string()));
+    let file = catalog
+        .write_custom_data_batch(
+            vec![CustomData::new(Arc::new(item), kind)],
+            None,
+            None,
+            Some(false),
+        )
+        .unwrap();
+    let source = temp_dir.path().join(file.parent().unwrap());
+    fs::rename(&source, source.with_file_name("USD")).unwrap();
+    let query = CatalogQuery::new(NautilusDataType::Custom {
+        type_name: "RustTestCustomData".to_string(),
+    })
+    .with_identifiers(Some(vec!["USD".to_string()]));
+    let err = CatalogReader::query_batch(&mut catalog, &query).unwrap_err();
+    assert!(err.to_string().contains("does not match catalog directory"));
+}
+
+#[rstest]
 #[case::identifier_prefix_of_another(&["RUST.A", "RUST.AB"], "RUST.A")]
 #[case::identifier_with_slash(&["EUR/USD.SIM"], "EUR/USD.SIM")]
 fn test_query_custom_data_dynamic_matches_identifier_directories_exactly(

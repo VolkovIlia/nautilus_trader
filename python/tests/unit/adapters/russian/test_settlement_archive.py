@@ -30,6 +30,8 @@ from nautilus_trader.adapters.russian import MoexDataClientConfig
 from nautilus_trader.adapters.russian import MoexDataClientFactory
 from nautilus_trader.adapters.russian import MoexFuturesDescription
 from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import MoexIndicativeHistory
+from nautilus_trader.adapters.russian import MoexIndicativeRate
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.common import Environment
@@ -202,6 +204,125 @@ async def test_import_daily_archive_for_offline_live_node(
         else:
             assert completed == [(True, None)]
             assert received == [(identifier, day, receipt)]
+    finally:
+        timeout.cancel()
+        node.dispose()
+
+
+def _indicative_archive(at: int) -> tuple[bytes, str, bytes]:
+    day = "2024-12-10"
+    metadata = json.dumps(["indicativerates-RUB", "USD", day, day], separators=(",", ":")).encode()
+    body = json.dumps(
+        {
+            "securities": {
+                "columns": ["tradedate", "tradetime", "secid", "rate", "clearing"],
+                "data": [[day, "19:00:00", "USD/RUB", 98.125, "mc"]],
+            },
+            "securities.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 1, 100]]},
+        },
+    ).encode()
+
+    data = b"ISSDAY01" + struct.pack("<I", len(metadata)) + metadata
+    data += struct.pack("<QI", at, len(body)) + body
+    return data, hashlib.sha256(data).hexdigest(), body
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
+def test_indicative_archive_is_bound_to_currency_range_and_receipt(tmp_path: Path) -> None:
+    """
+    Reject conflicting receipts even when the raw fixing page is unchanged.
+    """
+    day = "2024-12-10"
+    receipt = 1_740_000_000_000_000_001
+    page, digest, body = _indicative_archive(receipt)
+    assert MoexIndicativeRate.archive_response(body, receipt, "USD", day, day) == (digest, page)
+    with pytest.raises(ValueError, match="past Moscow dates"):
+        MoexIndicativeRate.archive_response(body, 1_733_846_400_000_000_000, "USD", day, day)
+    history = MoexIndicativeHistory.from_archive(page, digest, "USD", day, day)
+    assert history.received_ns == receipt
+    assert history.source_sha256 == hashlib.sha256(body).hexdigest()
+    rows = history.rows
+    assert [(row.base_currency, row.rate, row.ts_init) for row in rows] == [
+        ("USD", "98.125", receipt),
+    ]
+    assert rows[0].source_sha256 == hashlib.sha256(body).hexdigest()
+    publish = MoexHistoryClient.publish_indicative_archive
+    with pytest.raises(ValueError, match="digest"):
+        publish(page, "f" * 64, "USD", day, day, tmp_path)
+    with pytest.raises(ValueError, match="request mismatch"):
+        publish(page, digest, "EUR", day, day, tmp_path)
+    with pytest.raises(ValueError, match="request mismatch"):
+        publish(page, digest, "USD", day, "2024-12-11", tmp_path)
+    with pytest.raises(ValueError, match="future"):
+        publish(*_indicative_archive(9_000_000_000_000_000_000)[:2], "USD", day, day, tmp_path)
+    assert not list(tmp_path.iterdir())
+    for _ in range(2):
+        assert publish(page, digest, "USD", day, day, tmp_path) == digest
+    with pytest.raises(ValueError, match="conflicting"):
+        publish(*_indicative_archive(receipt + 1)[:2], "USD", day, day, tmp_path)
+    assert list(tmp_path.glob("*.issday")) == [tmp_path / f"{digest}.issday"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base", ["USD", "EUR"])
+async def test_offline_currency_request_without_instrument_mapping(
+    tmp_path: Path,
+    base: str,
+) -> None:
+    """
+    Serve the exact pinned currency independently of any RFUD or ROPD issue.
+    """
+    day = "2024-12-10"
+    receipt = 1_740_000_000_000_000_001
+    page, digest, _ = _indicative_archive(receipt)
+    await asyncio.to_thread(
+        MoexHistoryClient.publish_indicative_archive,
+        page,
+        digest,
+        "USD",
+        day,
+        day,
+        tmp_path,
+    )
+    received = []
+    completed = []
+
+    class Reader(Strategy):
+        def on_start(self):
+            self.request_data(
+                DataType("MoexIndicativeRate", None, base),
+                MOEX_ISS_CLIENT_ID,
+                params={"trade_date_from": day, "trade_date_to": day},
+            )
+
+        def on_historical_data(self, data):
+            received.extend((r.data.base_currency, r.data.rate, r.ts_init) for r in data)
+
+        def on_data_response(self, response):
+            completed.append((response.completed, response.failure_reason))
+            handle.stop()
+
+    config = MoexDataClientConfig([], cache_directory=tmp_path, offline=True)
+    node = (
+        LiveNode.builder("MOEX-FX", TraderId("ISS-045"), Environment.SANDBOX)
+        .with_reconciliation(False)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(None, MoexDataClientFactory(), config)
+        .build()
+    )
+    handle = node.handle()
+    node.add_strategy(Reader(StrategyConfig()))
+    timeout = asyncio.get_running_loop().call_later(5, handle.stop)
+    try:
+        await node.run_async()
+
+        if base == "USD":
+            assert completed == [(True, None)]
+            assert received == [("USD", "98.125", receipt)]
+        else:
+            assert completed == [(True, "ISS derivative request failed")]
+            assert not received
     finally:
         timeout.cancel()
         node.dispose()

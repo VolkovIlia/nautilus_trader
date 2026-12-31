@@ -34,6 +34,7 @@ __all__ = [
     "MoexFuturesHistory",
     "MoexFuturesSettlement",
     "MoexHistoryClient",
+    "MoexIndicativeHistory",
     "MoexIndicativeRate",
     "MoexOptionDescription",
     "MoexOptionHistory",

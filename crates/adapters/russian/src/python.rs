@@ -673,6 +673,61 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Verify and index a closed-date indicative page for offline `LiveNode` requests.
+    #[staticmethod]
+    fn publish_indicative_archive(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        expected: &str,
+        base: &str,
+        start: &str,
+        end: &str,
+        directory: PathBuf,
+    ) -> PyResult<String> {
+        #[cfg(unix)]
+        {
+            let from = derivative_date(start)?;
+            let till = derivative_date(end)?;
+            py.detach(|| {
+                MoexIssClient::publish_indicative_archive(
+                    &HistoryCache::new(directory)?,
+                    base,
+                    from,
+                    till,
+                    archive,
+                    expected,
+                )
+            })
+            .map_err(to_pyvalue_err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (py, archive, expected, base, start, end, directory);
+            Err(to_pyvalue_err("historical disk cache requires Unix"))
+        }
+    }
+
+    /// Download verified indicative archive bytes and their SHA-256 digest.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
+    fn indicative_archive<'py>(
+        &self,
+        py: Python<'py>,
+        base: String,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let from = derivative_date(start)?;
+        let till = derivative_date(end)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (digest, bytes) = client
+                .indicative_archive(&base, from, till)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Python::attach(|py| (digest, PyBytes::new(py, &bytes)).into_py_any(py))
+        })
+    }
+
     /// Return the dated derivative-market fixings for a currency against RUB.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[MoexIndicativeRate]]", imports = ("typing",)))]
     fn indicative_rates<'py>(
@@ -1197,6 +1252,25 @@ impl MoexIndicativeRate {
         Self::latest_visible(&rows, as_of_ns.into()).map_err(to_pyvalue_err)
     }
 
+    /// Package a retained page with its original receipt and completed Moscow dates.
+    #[staticmethod]
+    #[pyo3(name = "archive_response")]
+    fn py_archive_response<'py>(
+        py: Python<'py>,
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        base: &str,
+        start: &str,
+        end: &str,
+    ) -> PyResult<(String, Bound<'py, PyBytes>)> {
+        let from = derivative_date(start)?;
+        let till = derivative_date(end)?;
+        let (digest, bytes) = py
+            .detach(|| Self::archive_response(response, received_ns.into(), base, from, till))
+            .map_err(to_pyvalue_err)?;
+        Ok((digest, PyBytes::new(py, &bytes)))
+    }
+
     /// Decode the currency-specific page with its original receipt timestamp.
     #[staticmethod]
     #[pyo3(name = "from_response")]
@@ -1598,6 +1672,56 @@ type PyOptionSettlement = (
     u64,
     u64,
 );
+
+/// Verified indicative rates including the receipt and source of an empty page.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "MoexIndicativeHistory",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyMoexIndicativeHistory {
+    inner: crate::moex::IssIndicativeHistory,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexIndicativeHistory {
+    /// Verify an indicative archive for completed Moscow dates.
+    #[staticmethod]
+    fn from_archive(
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        expected: &str,
+        base: &str,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Self> {
+        let inner = crate::moex::IssIndicativeHistory::from_archive(
+            archive,
+            expected,
+            base,
+            derivative_date(start)?,
+            derivative_date(end)?,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn received_ns(&self) -> u64 {
+        self.inner.received_at.as_u64()
+    }
+
+    #[getter]
+    fn source_sha256(&self) -> &str {
+        &self.inner.source_sha256
+    }
+
+    #[getter]
+    fn rows(&self) -> Vec<MoexIndicativeRate> {
+        self.inner.rows.clone()
+    }
+}
 
 /// Daily ROPD history with option marks and trade observations and original receipt clock.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -6909,7 +7033,8 @@ impl TBankDataClientConfig {
     }
 }
 
-/// Board-specific ISS history for `LiveNode`. Dated terms require one explicit
+/// ISS history for `LiveNode`. Pass an empty instrument list for currency
+/// fixings only. Dated terms require one explicit
 /// volume unit ("lots" or "native") per instrument in configuration order.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -6953,9 +7078,15 @@ impl MoexDataClientConfig {
         futures: Option<Vec<MoexFuturesDescription>>,
         options: Option<Vec<MoexOptionDescription>>,
     ) -> PyResult<Self> {
-        if instruments.is_empty() || !(1..=1000).contains(&max_pages) {
+        if !(1..=1000).contains(&max_pages) {
+            return Err(to_pyvalue_err("expected ISS page budget in 1..=1000"));
+        }
+
+        if instruments.is_empty()
+            && (terms_json.is_some() || volume_units.is_some() || calendars.is_some())
+        {
             return Err(to_pyvalue_err(
-                "expected ISS instruments and a page budget in 1..=1000",
+                "ISS terms and calendars require instrument mappings",
             ));
         }
         let history = history_cache_policy("ISS", cache_directory, offline)?;
@@ -11365,6 +11496,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     m.add_class::<PyMoexFuturesHistory>()?;
+    m.add_class::<PyMoexIndicativeHistory>()?;
     m.add_class::<PyMoexOptionHistory>()?;
     m.add_class::<PyMoexShareHistory>()?;
     m.add_class::<PyMoexShareBoard>()?;

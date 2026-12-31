@@ -179,11 +179,12 @@ impl TBankInstrumentUniverse {
         );
         Environment::Production.account_id(account)?;
         anyhow::ensure!((1..=100).contains(&max_pages), "invalid cash audit limits");
-        let now = || get_atomic_clock_realtime().get_time_ns().as_u64();
-        let window = CashRollover::new(day_start_secs, max_span_ns, now())?;
+        let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+        let window = CashRollover::new(day_start_secs, max_span_ns, now)?;
         self.check_position_scope()?;
         self.check_fx_environment(client)?;
         self.check_spot_inventory()?;
+        self.check_rollover_terms(&window, now)?;
         Ok(window)
     }
 
@@ -260,7 +261,6 @@ impl TBankInstrumentUniverse {
             max_span_ns,
             max_pages,
         )?;
-        self.check_rollover_terms(&window, get_atomic_clock_realtime().get_time_ns().as_u64())?;
         let mut instruments = Vec::with_capacity(day.limits.len());
 
         for mapping in self.mappings() {
@@ -335,6 +335,8 @@ impl TBankInstrumentUniverse {
         if let Some(wait) = window.start.checked_sub(now()) {
             tokio::time::sleep(Duration::from_nanos(wait)).await;
         }
+        // The provider may have been refreshed while waiting for the audit window.
+        self.check_rollover_terms(&window, now())?;
         let remaining = window.remaining(now(), true)?;
         let (previous, evidence) = tokio::time::timeout(Duration::from_nanos(remaining), async {
             if let Some(tasks) = tasks {
@@ -429,6 +431,35 @@ mod tests {
         next.money.currency = Currency::USD();
         install(&mut provider, &next);
         assert!(provider.check_rollover_terms(&window, 15).is_err());
+    }
+
+    #[rstest::rstest]
+    fn rollover_rejects_uncovered_opening_even_when_current_terms_are_valid() {
+        use std::sync::Arc;
+
+        use nautilus_model::financial::TermsBook;
+
+        use crate::provider::{InstrumentFamily, tests::listing};
+
+        let mut provider = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Share, listing())],
+            10_u64.into(),
+        )
+        .unwrap();
+        let window = CashRollover {
+            start: 20,
+            midnight: 30,
+            end: 40,
+        };
+        let mut terms = provider.book.ordered_versions().remove(0);
+        terms.effective_to = Some(window.end.into());
+        provider.book = Arc::new(TermsBook::new(vec![terms.clone()]).unwrap());
+        provider.check_rollover_terms(&window, 10).unwrap();
+        provider.check_rollover_terms(&window, 29).unwrap();
+        terms.effective_to = Some((window.end - 1).into());
+        provider.book = Arc::new(TermsBook::new(vec![terms]).unwrap());
+        assert!(provider.check_rollover_terms(&window, 10).is_err());
+        assert!(provider.check_rollover_terms(&window, 29).is_err());
     }
 
     #[rstest::rstest]

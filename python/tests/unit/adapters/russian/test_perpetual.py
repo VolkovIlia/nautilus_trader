@@ -539,6 +539,198 @@ def test_contract_snapshot_as_of_strategy_clock(tmp_path: Path, board: str) -> N
         assert row.underlying_asset == "SBER"
 
 
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_backtest_node_routes_fixings_by_currency(tmp_path: Path, chunk_size: int | None) -> None:
+    """
+    Query only the named currency series without an artificial instrument definition.
+    """
+    at = 1_800_000_000_000_000_001
+    name = "MoexIndicativeRate"
+    catalog = ParquetDataCatalog(str(tmp_path))
+    assets = ["USD", "EUR", "CNY"]
+    for index, base in enumerate(assets):
+        kind = DataType(name, None, base)
+
+        row = MoexIndicativeRate(
+            base,
+            "2026-12-30",
+            "19:00:00",
+            "mc",
+            "83.0028",
+            "a" * 64,
+            at + index,
+            at + index,
+        )
+
+        catalog.write_custom_data([CustomData(kind, row)])
+
+    observed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            for base in assets:
+                self.subscribe_data(DataType(name, None, base))
+
+        def on_data(self, data: CustomData) -> None:
+            observed.append((data.data_type.identifier, data.data.base_currency, data.ts_init))
+
+    source = BacktestDataConfig(
+        data_type=NautilusDataType.Custom(name),
+        catalog=DataCatalogConfig(path=str(tmp_path)),
+        custom_identifiers=["USD", "CNY"],
+    )
+
+    assert source.custom_identifiers == ["USD", "CNY"]
+    assert source.instrument_id is None
+    assert source.instrument_ids is None
+
+    venue = BacktestVenueConfig(
+        name="MOEX",
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        book_type=BookType.L1_MBP,
+        starting_balances=["100000 RUB"],
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+    )
+
+    config = BacktestRunConfig(
+        venues=[venue],
+        data=[source],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        chunk_size=chunk_size,
+        raise_exception=True,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        node.add_strategy(config.id, Reader(StrategyConfig()))
+        (result,) = node.run()
+        assert result.iterations == 2
+        assert observed == [("USD", "USD", at), ("CNY", "CNY", at + 2)]
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("historical", [True, False])
+def test_mislabeled_fixing_never_reaches_strategy(tmp_path: Path, historical: bool) -> None:
+    """
+    Reject a EUR row routed to the USD stream even without any instruments.
+    """
+    at = 1_800_000_000_000_000_001
+    name = "MoexIndicativeRate"
+    kind = DataType(name, None, "USD")
+    day = "2026-12-30"
+    row = MoexIndicativeRate("EUR", day, "19:00:00", "mc", "1.25", "a" * 64, at, at)
+    wrong = CustomData(kind, row)
+    received = []
+    completed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            if historical:
+                self.request_data(
+                    kind,
+                    MOEX_ISS_CLIENT_ID,
+                    params={"trade_date_from": day, "trade_date_to": day},
+                )
+            else:
+                self.subscribe_data(kind)
+
+        def on_historical_data(self, data: list[CustomData]) -> None:
+            received.extend(data)
+
+        def on_data(self, data: CustomData) -> None:
+            received.append(data)
+
+        def on_data_response(self, response: DataResponse) -> None:
+            completed.append((response.completed, response.failure_reason))
+
+    config = BacktestEngineConfig(
+        bypass_logging=True,
+        run_analysis=False,
+        catalogs=[DataCatalogConfig(path=str(tmp_path))],
+    )
+
+    engine = BacktestEngine(config)
+    try:
+        engine.add_strategy(Reader(StrategyConfig()))
+
+        if historical:
+            ParquetDataCatalog(str(tmp_path)).write_custom_data([wrong])
+            engine.add_data([CustomData(DataType(name, None, "EUR"), row)])
+            engine.run()
+            assert completed == [(True, "Inconsistent MOEX fixing currency")]
+        else:
+            engine.add_data([wrong])
+            with pytest.raises(
+                (ValueError, RuntimeError),
+                match="Inconsistent MOEX fixing currency",
+            ):
+                engine.run()
+        assert not received
+    finally:
+        engine.dispose()
+
+
+def test_fixing_catalog_rejects_misplaced_currency(tmp_path: Path) -> None:
+    """
+    Reject a valid EUR observation discovered under the USD partition.
+    """
+    at = 1_800_000_000_000_000_001
+    name = "MoexIndicativeRate"
+    kind = DataType(name, None, "EUR")
+    row = MoexIndicativeRate("EUR", "2026-12-30", "19:00:00", "mc", "1.25", "a" * 64, at, at)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_custom_data([CustomData(kind, row)])
+    (path,) = tmp_path.rglob("*.parquet")
+    path.parent.rename(path.parent.with_name("USD"))
+
+    with pytest.raises(OSError, match="does not match catalog directory"):
+        catalog.query_custom_data(NautilusDataType.Custom(name), ["USD"])
+
+
+def test_backtest_node_rejects_ambiguous_currency_selectors(tmp_path: Path) -> None:
+    """
+    Keep custom stream names distinct from instrument, bar and path selectors.
+    """
+    catalog = DataCatalogConfig(path=str(tmp_path))
+    lookup = NautilusDataType.Custom("MoexIndicativeRate")
+
+    for ids in (
+        [],
+        [""],
+        ["USD", "USD"],
+        ["USD/RUB"],
+        [".."],
+        ["USD.MOEX"],
+        ["RUB"],
+        ["usd"],
+        ["US"],
+        ["USD", "EUR1"],
+    ):
+        with pytest.raises(ValueError, match="custom_identifiers"):
+            BacktestDataConfig(lookup, catalog, custom_identifiers=ids)
+    with pytest.raises(ValueError, match="custom_identifiers"):
+        BacktestDataConfig(
+            lookup,
+            catalog,
+            instrument_id=InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"),
+            custom_identifiers=["USD"],
+        )
+
+    with pytest.raises(ValueError, match="custom_identifiers"):
+        BacktestDataConfig(
+            lookup,
+            catalog,
+            instrument_id=InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"),
+        )
+
+    for kind in (NautilusDataType.QuoteTick, NautilusDataType.Custom("MoexFuturesSettlement")):
+        with pytest.raises(ValueError, match="custom_identifiers"):
+            BacktestDataConfig(kind, catalog, custom_identifiers=["USD"])
+
+
 @pytest.mark.parametrize("visible", [False, True])
 @pytest.mark.parametrize("at", [1_798_646_400_000_000_000, 1_800_000_000_000_000_001])
 def test_indicative_rates_replay_on_receipt(tmp_path: Path, visible: bool, at: int) -> None:

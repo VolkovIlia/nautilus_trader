@@ -161,14 +161,7 @@ impl DailyBoard {
         from: Date,
         till: Date,
     ) -> anyhow::Result<(String, Vec<u8>)> {
-        let mut bytes = b"ISSDAY01".to_vec();
-        archive_put(
-            &mut bytes,
-            &serde_json::to_vec(&(self.board, secid, from.to_string(), till.to_string()))?,
-        )?;
-        bytes.extend_from_slice(&received.as_u64().to_le_bytes());
-        archive_put(&mut bytes, body)?;
-        Ok((digest(&bytes), bytes))
+        archive(self.board, body, received, secid, from, till)
     }
 
     pub(super) fn unpack<'a>(
@@ -179,27 +172,7 @@ impl DailyBoard {
         from: Date,
         till: Date,
     ) -> anyhow::Result<(&'a [u8], UnixNanos)> {
-        anyhow::ensure!(
-            bytes.len() <= MAX_PAGE_BYTES + 512 && digest(bytes) == expected,
-            "ISS settlement archive digest mismatch"
-        );
-        segment(secid)?;
-        let mut rest = bytes;
-        anyhow::ensure!(
-            archive_take(&mut rest, 8)? == b"ISSDAY01"
-                && archive_field(&mut rest, 256)?
-                    == serde_json::to_vec(&(
-                        self.board,
-                        secid,
-                        from.to_string(),
-                        till.to_string()
-                    ))?,
-            "ISS settlement archive request mismatch"
-        );
-        let received = UnixNanos::from(u64::from_le_bytes(archive_take(&mut rest, 8)?.try_into()?));
-        let body = archive_field(&mut rest, MAX_PAGE_BYTES)?;
-        anyhow::ensure!(rest.is_empty(), "trailing settlement archive data");
-        Ok((body, received))
+        unpack(self.board, bytes, expected, secid, from, till)
     }
 
     pub(super) async fn fetch(
@@ -221,4 +194,100 @@ impl DailyBoard {
             .append_pair("history.columns", &self.columns.join(","));
         client.get_page(&url).await
     }
+}
+
+pub(super) fn archive(
+    scope: &str,
+    body: &[u8],
+    received: UnixNanos,
+    secid: &str,
+    from: Date,
+    till: Date,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    let mut bytes = b"ISSDAY01".to_vec();
+    archive_put(
+        &mut bytes,
+        &serde_json::to_vec(&(scope, secid, from.to_string(), till.to_string()))?,
+    )?;
+    bytes.extend_from_slice(&received.as_u64().to_le_bytes());
+    archive_put(&mut bytes, body)?;
+    Ok((digest(&bytes), bytes))
+}
+
+pub(super) fn unpack<'a>(
+    scope: &str,
+    bytes: &'a [u8],
+    expected: &str,
+    secid: &str,
+    from: Date,
+    till: Date,
+) -> anyhow::Result<(&'a [u8], UnixNanos)> {
+    anyhow::ensure!(
+        bytes.len() <= MAX_PAGE_BYTES + 512 && digest(bytes) == expected,
+        "ISS settlement archive digest mismatch"
+    );
+    segment(secid)?;
+    let mut rest = bytes;
+    anyhow::ensure!(
+        archive_take(&mut rest, 8)? == b"ISSDAY01"
+            && archive_field(&mut rest, 256)?
+                == serde_json::to_vec(&(scope, secid, from.to_string(), till.to_string()))?,
+        "ISS settlement archive request mismatch"
+    );
+    let received = UnixNanos::from(u64::from_le_bytes(archive_take(&mut rest, 8)?.try_into()?));
+    let body = archive_field(&mut rest, MAX_PAGE_BYTES)?;
+    anyhow::ensure!(rest.is_empty(), "trailing settlement archive data");
+    Ok((body, received))
+}
+
+#[cfg(unix)]
+pub(super) fn publish(
+    cache: &crate::history_cache::HistoryCache,
+    key: &str,
+    archive: &[u8],
+    expected: &str,
+    received: UnixNanos,
+) -> anyhow::Result<String> {
+    use super::ArchiveFormat;
+
+    anyhow::ensure!(
+        received <= get_atomic_clock_realtime().get_time_ns(),
+        "cannot cache a future ISS daily receipt"
+    );
+
+    if let Some(pinned) = cache.lookup(key)? {
+        anyhow::ensure!(
+            pinned == expected && ArchiveFormat::DAILY.read(cache.directory(), &pinned)? == archive,
+            "conflicting ISS daily cache observation"
+        );
+        return Ok(pinned);
+    }
+
+    let hash = ArchiveFormat::DAILY.persist(cache.directory(), expected, archive)?;
+    anyhow::ensure!(
+        cache.publish(key, &hash)? == hash,
+        "conflicting ISS daily cache observation"
+    );
+    Ok(hash)
+}
+
+#[cfg(unix)]
+pub(super) async fn resolve(
+    cache: &crate::history_cache::HistoryCache,
+    key: String,
+    fetch: impl Future<Output = anyhow::Result<(String, Vec<u8>)>>,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    use super::ArchiveFormat;
+
+    cache
+        .resolve(
+            key,
+            |cache, hash| {
+                let bytes = ArchiveFormat::DAILY.read(cache.directory(), hash)?;
+                Ok((hash.to_owned(), bytes))
+            },
+            fetch,
+            |cache, (hash, bytes)| ArchiveFormat::DAILY.persist(cache.directory(), hash, bytes),
+        )
+        .await
 }

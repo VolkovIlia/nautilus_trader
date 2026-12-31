@@ -53,6 +53,8 @@ class BacktestDataConfig:
     @property
     def instrument_id(self) -> model.InstrumentId | None: ...
     @property
+    def custom_identifiers(self) -> list[str] | None: ...
+    @property
     def instrument_ids(self) -> list[model.InstrumentId] | None: ...
     @property
     def start_time(self) -> int | None: ...
@@ -93,6 +95,7 @@ class BacktestDataConfig:
         batch_deltas: bool | None = None,
         instrument_type: model.NautilusInstrumentType | None = None,
         params: dict | None = None,
+        custom_identifiers: typing.Sequence[str] | None = None,
     ) -> BacktestDataConfig: ...
 
 @typing.final

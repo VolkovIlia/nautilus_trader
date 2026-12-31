@@ -25,6 +25,7 @@ __all__ = [
     "MoexFuturesHistory",
     "MoexFuturesSettlement",
     "MoexHistoryClient",
+    "MoexIndicativeHistory",
     "MoexIndicativeRate",
     "MoexOptionDescription",
     "MoexOptionHistory",
@@ -470,6 +471,18 @@ class MoexHistoryClient:
     def option_history(
         self, secid: str, start: str, end: str
     ) -> typing.Awaitable[MoexOptionHistory]: ...
+    @staticmethod
+    def publish_indicative_archive(
+        archive: bytes,
+        expected: str,
+        base: str,
+        start: str,
+        end: str,
+        directory: str | os.PathLike | pathlib.Path,
+    ) -> str: ...
+    def indicative_archive(
+        self, base: str, start: str, end: str
+    ) -> typing.Awaitable[tuple[str, bytes]]: ...
     def indicative_rates(
         self, base: str, start: str, end: str
     ) -> typing.Awaitable[list[MoexIndicativeRate]]: ...
@@ -542,6 +555,19 @@ class MoexHistoryClient:
     ) -> typing.Awaitable[list[tuple[str, str, MoexCandleHistory]]]: ...
 
 @typing.final
+class MoexIndicativeHistory:
+    @property
+    def received_ns(self) -> int: ...
+    @property
+    def source_sha256(self) -> str: ...
+    @property
+    def rows(self) -> list[MoexIndicativeRate]: ...
+    @staticmethod
+    def from_archive(
+        archive: bytes, expected: str, base: str, start: str, end: str
+    ) -> MoexIndicativeHistory: ...
+
+@typing.final
 class MoexIndicativeRate:
     @property
     def base_currency(self) -> str: ...
@@ -582,6 +608,10 @@ class MoexIndicativeRate:
     def latest_visible(
         rows: typing.Sequence[MoexIndicativeRate], as_of_ns: int
     ) -> list[MoexIndicativeRate]: ...
+    @staticmethod
+    def archive_response(
+        response: bytes, received_ns: int, base: str, start: str, end: str
+    ) -> tuple[str, bytes]: ...
     @staticmethod
     def from_response(
         response: bytes, received_ns: int, base: str, start: str, end: str

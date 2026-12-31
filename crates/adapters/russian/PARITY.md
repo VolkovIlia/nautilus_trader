@@ -3062,7 +3062,10 @@ can still return an earlier issue without replacing the active definition.
 Call `MoexIssClient::indicative_rates` in Rust or
 `await MoexHistoryClient().indicative_rates("USD", "2026-12-29", "2026-12-30")`
 in Python. Request the same observations from a strategy with a configured
-ISS client or an instrument-independent custom data catalog.
+ISS client or an instrument-independent custom data catalog. For a client
+dedicated to currency fixings, use `MoexDataClientConfig([])` or an empty
+`MoexDataConfig.instruments` in Rust. Candles and derivative requests still
+require an explicit mapping.
 
 ```python
 kind = DataType("MoexIndicativeRate", None, "USD")
@@ -3073,15 +3076,50 @@ self.request_data(
 )
 ```
 
+For direct `BacktestNode` replay, select the currency series explicitly.
+The strategy can subscribe with the same `DataType` used for requests.
+
+```python
+source = BacktestDataConfig(
+    NautilusDataType.Custom("MoexIndicativeRate"),
+    DataCatalogConfig(path=catalog_path),
+    custom_identifiers=["USD", "CNY"],
+)
+```
+
+The Rust builder accepts `.custom_identifiers(vec!["USD".into(), "CNY".into()])`.
+These names select custom data streams without loading tradable instruments.
+Instrument-specific RFUD and ROPD settlements still require instrument IDs.
+
 The identifier is the three-letter base currency. The quote is RUB.
 The page covers up to 31 Moscow dates through the current date. A page
 can be empty or contain only the first fixing during a session. A fixing
 dated after the Moscow receipt instant invalidates the entire page.
 Daily settlement queries still require past dates. Published dates,
 times and clearing codes are separate from receipt. Both observation clocks
-record receipt. An offline ISS client declines the network lookup. Use
-`MoexIndicativeRate.from_response` to validate saved pages, then write
-the observations as `CustomData` with the same identifier for catalog replay.
+record receipt. With a Unix history cache, the ISS client pins pages for
+completed dates by base currency and exact date range. An online request
+including today always fetches a fresh page. An offline client rejects
+that range and any cache miss. This keeps partial pages out of the index.
+
+To transfer a page between clients, retain the archive digest separately.
+
+```python
+client = MoexHistoryClient()
+start, end = "2026-12-29", "2026-12-30"
+digest, page = await client.indicative_archive("USD", start, end)
+history = MoexIndicativeHistory.from_archive(page, digest, "USD", start, end)
+rows = history.rows
+client.publish_indicative_archive(page, digest, "USD", start, end, cache_directory)
+```
+
+Rust exposes the same operations on `MoexIssClient` and `IssIndicativeHistory`.
+An empty page retains its receipt and source digest.
+Use `MoexIndicativeRate.archive_response` to package a retained response
+with its original receipt after checking the raw digest. Never replace
+that receipt with the import time. For intraday replay, validate saved pages with `MoexIndicativeRate.from_response`
+and write the observations as `CustomData` with the same identifier in the catalog.
+
 Different fixings can yield different monetary ticks. Require independent
 contract terms before converting a tick. The adapter does not infer a rate
 from matching amounts or relax the RFUD consistency check.
@@ -10474,7 +10512,10 @@ in Python or use `audit_production_cash_rollover_with_reports` in Rust.
 The client loads the same tasks on both sides of midnight and requires
 complete coverage and identical trade evidence, including individual fees.
 A revision that preserves the account total still invalidates the opening.
-Both reads must also satisfy the provider's current settlement checks.
+The plan, paired audit and archive require published RUB terms covering
+both read windows with an unchanged lot size. The provider rechecks
+coverage immediately before the first audit after waiting. Both reads
+must also satisfy the provider's current settlement checks.
 
 By default the first audit starts 60 seconds before midnight, or immediately
 if called later. It must finish before midnight. The second audit starts

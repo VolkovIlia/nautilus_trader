@@ -27,13 +27,13 @@ use nautilus_serialization::arrow::{
 };
 
 use super::{
-    ArrowSchemaProvider, Bar, CustomDataDecoder, Data, DecodeDataFromRecordBatch,
-    DecodeTypedFromRecordBatch, FundingRateUpdate, HasCatalogDataType, HasTsInit, HashMap,
-    INSTRUMENT_PATH_PREFIXES, InstrumentAny, InstrumentClose, NautilusDataType, OptionGreeks,
-    OrderBookDelta, OrderBookDepth, ParquetDataCatalog, Path, QuoteTick, RecordBatch, TradeTick,
-    UnixNanos, build_query, catalog_record_batch_to_display, datafusion,
-    decode_object_store_segment, extract_bar_type_instrument_id, extract_identifier_from_path,
-    extract_sql_safe_filename, filter_instruments_for_request_range, instrument_path_prefix,
+    ArrowSchemaProvider, Bar, CustomDataDecoder, Data, DecodeTypedFromRecordBatch,
+    FundingRateUpdate, HasCatalogDataType, HasTsInit, HashMap, INSTRUMENT_PATH_PREFIXES,
+    InstrumentAny, InstrumentClose, NautilusDataType, OptionGreeks, OrderBookDelta, OrderBookDepth,
+    ParquetDataCatalog, Path, QuoteTick, RecordBatch, TradeTick, UnixNanos, build_query,
+    catalog_record_batch_to_display, datafusion, decode_object_store_segment,
+    extract_bar_type_instrument_id, extract_identifier_from_path, extract_sql_safe_filename,
+    filter_instruments_for_request_range, instrument_path_prefix,
     is_monotonically_increasing_by_init, make_object_store_path, make_sql_safe_identifier,
     parquet_data_path_prefix, parse_filename_timestamps, query_intersects_filename,
     read_parquet_from_object_store, read_parquet_schema_from_object_store,
@@ -721,6 +721,8 @@ impl ParquetDataCatalog {
 
         self.register_remote_object_store()?;
 
+        // Explicit files can live outside the catalog's partition layout.
+        let check_directory = files.is_none();
         let files = if let Some(f) = files {
             f.into_iter()
                 .map(|p| self.to_object_path_parsed(&p).map(|op| op.to_string()))
@@ -766,6 +768,12 @@ impl ParquetDataCatalog {
                 Ok::<HashMap<String, String>, anyhow::Error>(schema.metadata().into())
             })?;
 
+            anyhow::ensure!(
+                decode_metadata
+                    .get("type_name")
+                    .is_none_or(|name| name == type_name),
+                "Custom Parquet type does not match requested type '{type_name}'"
+            );
             decode_metadata.extend(lookup_metadata.clone());
             let identifier = extract_identifier_from_path(&file)
                 .ok_or_else(|| anyhow::anyhow!("Cannot extract identifier from path '{file}'"))?;
@@ -786,11 +794,21 @@ impl ParquetDataCatalog {
                 Some(&sql_query),
             )?;
 
+            let directory = decode_object_store_segment(identifier);
+
             for batch in batches {
-                all_data.extend(CustomDataDecoder::decode_data_batch(
-                    &decode_metadata,
-                    batch,
-                )?);
+                let rows = CustomDataDecoder::decode_custom_batch(&decode_metadata, &batch)?;
+                if check_directory {
+                    for row in &rows {
+                        if let Some(id) = row.data_type.identifier().filter(|id| !id.is_empty()) {
+                            anyhow::ensure!(
+                                urisafe_instrument_id(id) == directory,
+                                "Custom data identifier '{id}' does not match catalog directory '{directory}'"
+                            );
+                        }
+                    }
+                }
+                all_data.extend(rows.into_iter().map(Data::Custom));
             }
         }
 

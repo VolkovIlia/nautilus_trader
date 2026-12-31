@@ -52,7 +52,7 @@ impl ContractWindows {
     }
 
     pub(crate) fn includes(&self, row: DataRef<'_>) -> anyhow::Result<bool> {
-        if self.is_empty() {
+        if self.is_empty() && !matches!(row, DataRef::Custom(_)) {
             return Ok(true);
         }
 

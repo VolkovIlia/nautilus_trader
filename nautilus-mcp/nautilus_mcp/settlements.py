@@ -37,6 +37,7 @@ from nautilus_mcp.market import option_rows
 from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexFuturesSettlement
+from nautilus_trader.adapters.russian import MoexIndicativeHistory
 from nautilus_trader.adapters.russian import MoexIndicativeRate
 from nautilus_trader.adapters.russian import MoexOptionHistory
 from nautilus_trader.adapters.russian import MoexOptionSettlement
@@ -172,6 +173,50 @@ class PositionFixing(BaseModel, extra="forbid", frozen=True):
     source_sha256: Digest
 
 
+class FixingPage(BaseModel, extra="forbid", frozen=True):
+    """
+    Pin an indicative currency request against RUB in the settlement manifest.
+    """
+
+    base: CurrencyCode
+    start: ExchangeDate
+    end: ExchangeDate
+    archive_sha256: Digest
+
+
+class FixingReceipt(FixingPage):
+    """
+    Trace a visible archive even when the exchange returned zero fixings.
+    """
+
+    received_ns: Nanos
+    source_sha256: Digest
+    page_rows: int
+
+
+class ArchivedFixing(PositionFixing):
+    """
+    Identify the original archive as well as the raw ISS response.
+    """
+
+    archive_sha256: Digest
+
+
+class IndicativeSeries(BaseModel):
+    """
+    Report published rates visible at a replay cutoff.
+    """
+
+    base: CurrencyCode
+    quote: Literal["RUB"] = "RUB"
+    start: ExchangeDate
+    end: ExchangeDate
+    as_of_ns: Nanos
+    broker_verified: Literal[False] = False
+    pages: list[FixingReceipt]
+    rows: list[ArchivedFixing]
+
+
 class OpeningPosition(BaseModel, extra="forbid", frozen=True):
     """
     Identify consecutive settlements of one issue in its original quotation currency.
@@ -184,7 +229,7 @@ class OpeningPosition(BaseModel, extra="forbid", frozen=True):
     previous: MarkTerms
     current: MarkTerms
     as_of_ns: Nanos
-    fixing: PositionFixing | None = None
+    fixing: ArchivedFixing | PositionFixing | None = None
 
 
 class PositionEstimate(BaseModel):
@@ -194,6 +239,7 @@ class PositionEstimate(BaseModel):
 
     retrospective: Literal[True] = True
     broker_verified: Literal[False] = False
+    fixing_archive_verified: bool
     assumptions: OpeningPosition
     previous_price: str
     current_price: str
@@ -227,7 +273,13 @@ def _check_decimal(value: str) -> None:
         raise ValueError("Invalid point amount")
 
 
-def _position(directory: Path, left: Page, right: Page, query: OpeningPosition) -> PositionEstimate:
+def _position(
+    directory: Path,
+    left: Page,
+    right: Page,
+    query: OpeningPosition,
+    fixings: list[FixingPage],
+) -> PositionEstimate:
     if left.board != right.board or left.secid != right.secid:
         raise ValueError("Changed instrument")
 
@@ -263,6 +315,18 @@ def _position(directory: Path, left: Page, right: Page, query: OpeningPosition) 
     fixing = None
 
     if row := query.fixing:
+        if isinstance(row, ArchivedFixing):
+            _, visible = _fixing_rows(
+                directory,
+                fixings,
+                row.base,
+                (row.trade_date, row.trade_date),
+                int(query.as_of_ns),
+            )
+
+            if row not in visible:
+                raise ValueError("Fixing differs from the visible archive")
+
         _check_decimal(row.rate)
         received = int(row.received_ns)
         available = max(available, received)
@@ -287,6 +351,7 @@ def _position(directory: Path, left: Page, right: Page, query: OpeningPosition) 
     )
 
     return PositionEstimate(
+        fixing_archive_verified=isinstance(query.fixing, ArchivedFixing),
         assumptions=query,
         previous_price=str(first.settle_price),
         current_price=str(last.settle_price),
@@ -332,6 +397,77 @@ def _restore(directory: Path, page: Page) -> Observation:
     )
 
 
+def _check_window(start: str, end: str, count: int) -> None:
+    if not 0 <= (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days < MAX_SERIES_DAYS:
+        raise ValueError("Invalid series date range")
+
+    if count > MAX_SERIES_PAGES:
+        raise ValueError("Too many overlapping archives")
+
+
+def _fixing_rows(
+    directory: Path,
+    pages: list[FixingPage],
+    base: str,
+    window: tuple[str, str],
+    cutoff: int,
+) -> tuple[list[FixingReceipt], list[ArchivedFixing]]:
+    start, end = window
+
+    if base == "RUB":
+        raise ValueError("Expected foreign currency")
+    matching = [p for p in pages if p.base == base and p.start <= end and p.end >= start]
+    _check_window(start, end, len(matching))
+    remaining = MAX_SERIES_BYTES
+    receipts = []
+    rows = []
+    sources = {}
+
+    for page in sorted(matching, key=lambda p: p.archive_sha256):
+        data = _read(directory / f"{page.archive_sha256}.issday", MAX_ARCHIVE)
+        remaining -= len(data)
+        if remaining < 0:
+            raise ValueError("Fixing request too large")
+        history = MoexIndicativeHistory.from_archive(
+            data,
+            page.archive_sha256,
+            base,
+            page.start,
+            page.end,
+        )
+
+        if history.received_ns > cutoff:
+            continue
+        decoded = history.rows
+        receipts.append(
+            FixingReceipt(
+                **page.model_dump(),
+                received_ns=str(history.received_ns),
+                source_sha256=history.source_sha256,
+                page_rows=len(decoded),
+            ),
+        )
+
+        for row in decoded:
+            if start <= row.trade_date <= end:
+                rows.append(row)
+                sources.setdefault((row.ts_init, row.source_sha256), page.archive_sha256)
+
+    return receipts, [
+        ArchivedFixing(
+            archive_sha256=sources[row.ts_init, row.source_sha256],
+            base=row.base_currency,
+            trade_date=row.trade_date,
+            trade_time=row.trade_time,
+            clearing=row.clearing,
+            rate=row.rate,
+            received_ns=str(row.ts_init),
+            source_sha256=row.source_sha256,
+        )
+        for row in MoexIndicativeRate.latest_visible(rows, cutoff)
+    ]
+
+
 def _series_marks(
     directory: Path,
     pages: list[Page],
@@ -340,11 +476,7 @@ def _series_marks(
     cutoff: int,
 ) -> list[SeriesMark]:
     start, end = window
-    if not 0 <= (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days < MAX_SERIES_DAYS:
-        raise ValueError("Invalid settlement date range")
-
-    if len(pages) > MAX_SERIES_PAGES:
-        raise ValueError("Too many overlapping archives")
+    _check_window(start, end, len(pages))
     remaining = MAX_SERIES_BYTES
     futures = []
     options = []
@@ -425,9 +557,12 @@ def register_settlements(server: FastMCP, manifest: Path) -> None:
     """
     Freeze the operator index at startup and verify original bytes on every read.
     """
-    pages = TypeAdapter(list[Page]).validate_json(_read(manifest, MAX_INDEX))
+    entries = TypeAdapter(list[Page | FixingPage]).validate_json(_read(manifest, MAX_INDEX))
+    pages = [entry for entry in entries if isinstance(entry, Page)]
+    fixings = [entry for entry in entries if isinstance(entry, FixingPage)]
     index = {page.archive_sha256: page for page in pages}
-    if len(index) != len(pages):
+
+    if len({entry.archive_sha256 for entry in entries}) != len(entries):
         raise ValueError("Duplicate settlement archive")
 
     @server.tool(name="catalog.settlements", annotations=READ)
@@ -493,7 +628,8 @@ def register_settlements(server: FastMCP, manifest: Path) -> None:
             raise ValueError("Funding inputs received after replay cutoff")
         return result
 
-    _register_position(server, manifest, index)
+    _register_position(server, manifest, index, fixings)
+    _register_fixings(server, manifest, fixings)
     _register_series(server, manifest, pages)
 
 
@@ -533,16 +669,66 @@ def _register_series(server: FastMCP, manifest: Path, pages: list[Page]) -> None
         )
 
 
-def _register_position(server: FastMCP, manifest: Path, index: dict[str, Page]) -> None:
+def _register_fixings(server: FastMCP, manifest: Path, pages: list[FixingPage]) -> None:
+    @server.tool(name="catalog.fixings", annotations=READ)
+    def fixings(
+        base: CurrencyCode | None = None,
+        offset: Annotated[int, Field(strict=True, ge=0)] = 0,
+    ) -> list[FixingPage]:
+        """
+        List up to 100 indexed currency requests against RUB in manifest order.
+
+        Filter by base currency before pagination. Use derivatives.indicative_series to
+        verify which pages and rates were visible at a given receipt cutoff.
+
+        """
+        return [page for page in pages if base is None or page.base == base][offset : offset + 100]
+
+    @server.tool(name="derivatives.indicative_series", annotations=READ)
+    def indicative_series(
+        base: CurrencyCode,
+        start: ExchangeDate,
+        end: ExchangeDate,
+        as_of_ns: Nanos,
+    ) -> IndicativeSeries:
+        """
+        Read archived currency fixings against RUB at a UTC receipt cutoff.
+
+        Supply up to 366 inclusive Moscow dates. Missing fixings are omitted. Pass one
+        complete row as fixing to derivatives.indicative_position.
+
+        """
+        try:
+            receipts, rows = _fixing_rows(manifest.parent, pages, base, (start, end), int(as_of_ns))
+        except (KeyError, OSError, ValueError, RuntimeError, OverflowError):
+            raise ValueError("Indicative series unavailable or inconsistent") from None
+
+        return IndicativeSeries(
+            base=base,
+            start=start,
+            end=end,
+            as_of_ns=as_of_ns,
+            pages=receipts,
+            rows=rows,
+        )
+
+
+def _register_position(
+    server: FastMCP,
+    manifest: Path,
+    index: dict[str, Page],
+    fixings: list[FixingPage],
+) -> None:
     @server.tool(name="derivatives.indicative_position", annotations=READ)
     def indicative_position(position: OpeningPosition) -> PositionEstimate:
         """
         Estimate opening position VM from two marks in RUB kopecks.
 
         Use catalog.settlements digests and independently verified terms for one issue.
-        Supply a current derivatives.indicative_rates row with base for foreign ticks.
-        The cutoff applies to all observations. Excludes funding, fees and intraday
-        trades. This estimate never changes the ledger or verifies broker terms.
+        For foreign ticks pass a derivatives.indicative_series row to verify the fixing.
+        A derivatives.indicative_rates row with base is a caller assumption. The cutoff
+        applies to all observations. Excludes funding, fees and intraday trades. This
+        estimate never changes the ledger or verifies broker terms.
 
         """
         try:
@@ -551,6 +737,7 @@ def _register_position(server: FastMCP, manifest: Path, index: dict[str, Page]) 
                 index[position.previous.archive_sha256],
                 index[position.current.archive_sha256],
                 position,
+                fixings,
             )
         except (KeyError, OSError, ValueError, RuntimeError, OverflowError, TypeError):
             raise ValueError("Invalid or unavailable indicative position inputs") from None

@@ -29,6 +29,11 @@ struct Settlement {
     trade_date: String,
 }
 
+#[derive(serde::Deserialize)]
+struct IndicativeRate {
+    base_currency: String,
+}
+
 /// Exchange event times and settlement days of a single MOEX derivative issue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContractWindow {
@@ -142,6 +147,19 @@ impl ContractWindow {
         lookup: impl FnOnce(InstrumentId) -> anyhow::Result<Option<Self>>,
     ) -> anyhow::Result<bool> {
         if let DataRef::Custom(custom) = row {
+            // A fixing is routed by currency even when no instrument definition exists.
+            if custom.data_type.type_name() == "MoexIndicativeRate" {
+                let fixing: IndicativeRate = serde_json::from_str(&custom.data.to_json()?)?;
+                let base = fixing.base_currency.as_str();
+                anyhow::ensure!(
+                    base.len() == 3
+                        && base != "RUB"
+                        && base.bytes().all(|c| c.is_ascii_uppercase())
+                        && custom.data_type.identifier() == Some(base),
+                    "Inconsistent MOEX fixing currency"
+                );
+                return Ok(true);
+            }
             // Daily observations carry receipt clocks. Read the exchange date
             // from the wire schema without linking the engine to an adapter.
             let option = match custom.data_type.type_name() {

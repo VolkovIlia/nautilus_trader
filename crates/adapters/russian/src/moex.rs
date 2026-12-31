@@ -23,7 +23,7 @@ pub use full_orders::{
     FullOrderLog, FullOrderLogSampling, full_order_log, full_order_log_trades,
     select_full_order_log, select_full_order_logs,
 };
-pub use indicative::MoexIndicativeRate;
+pub use indicative::{IssIndicativeHistory, MoexIndicativeRate};
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};

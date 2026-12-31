@@ -25,6 +25,8 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from nautilus_mcp.settlements import register_settlements
 
+from nautilus_trader.adapters.russian import MoexIndicativeRate
+
 
 def _archive(
     tmp_path: Path,
@@ -64,6 +66,121 @@ def _archive(
     digest = hashlib.sha256(data).hexdigest()
     (tmp_path / f"{digest}.issday").write_bytes(data)
     return {"board": board, "secid": secid, "start": start, "end": end, "archive_sha256": digest}
+
+
+def _fixings(tmp_path: Path, received: int, rate: float) -> dict[str, str]:
+    day = "2026-12-29"
+    metadata = json.dumps(["indicativerates-RUB", "USD", day, day], separators=(",", ":")).encode()
+    body = json.dumps(
+        {
+            "securities": {
+                "columns": ["tradedate", "tradetime", "secid", "rate", "clearing"],
+                "data": [
+                    [day, "14:00:00", "USD/RUB", 1.125, "tc"],
+                    [day, "19:00:00", "USD/RUB", rate, "mc"],
+                ],
+            },
+            "securities.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 2, 100]]},
+        },
+    ).encode()
+    data = b"ISSDAY01" + len(metadata).to_bytes(4, "little") + metadata
+    data += received.to_bytes(8, "little") + len(body).to_bytes(4, "little") + body
+    digest = hashlib.sha256(data).hexdigest()
+    (tmp_path / f"{digest}.issday").write_bytes(data)
+    return {"base": "USD", "start": day, "end": day, "archive_sha256": digest}
+
+
+@pytest.mark.asyncio
+async def test_indicative_series_distinguishes_empty_page_from_missing(tmp_path: Path) -> None:
+    """
+    Expose the receipt only after an empty response was available.
+    """
+    day = "2026-12-29"
+    at = 1_800_000_000_000_000_001
+    body = json.dumps(
+        {
+            "securities": {
+                "columns": ["tradedate", "tradetime", "secid", "rate", "clearing"],
+                "data": [],
+            },
+            "securities.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 0, 100]]},
+        },
+    ).encode()
+    digest, data = MoexIndicativeRate.archive_response(body, at, "USD", day, day)
+    (tmp_path / f"{digest}.issday").write_bytes(data)
+    query = {"base": "USD", "start": day, "end": day}
+    page = query | {"archive_sha256": digest}
+    manifest = tmp_path / "index.json"
+    manifest.write_text(json.dumps([page]), encoding="utf-8")
+    server = FastMCP("offline")
+    register_settlements(server, manifest)
+    receipt = page | {
+        "page_rows": 0,
+        "received_ns": str(at),
+        "source_sha256": hashlib.sha256(body).hexdigest(),
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        for params, expected in [
+            ({}, [page]),
+            ({"base": "USD"}, [page]),
+            ({"base": "EUR"}, []),
+            ({"offset": 1}, []),
+        ]:
+            listing = await client.call_tool("catalog.fixings", params)
+            assert listing.structuredContent == {"result": expected}
+
+        for clock, pages in [(at - 1, []), (at, [receipt])]:
+            result = await client.call_tool(
+                "derivatives.indicative_series",
+                query | {"as_of_ns": str(clock)},
+            )
+            assert result.structuredContent is not None
+            assert result.structuredContent["pages"] == pages
+            assert result.structuredContent["rows"] == []
+
+
+@pytest.mark.asyncio
+async def test_indicative_series_selects_visible_revision_and_rechecks_bytes(
+    tmp_path: Path,
+) -> None:
+    """
+    Exclude late receipts, conflicting latest pages and corrupt archives.
+    """
+    at = 1_800_000_000_000_000_001
+    original = _fixings(tmp_path, at, 1.25)
+    revised = _fixings(tmp_path, at + 1, 1.5)
+    conflict = _fixings(tmp_path, at + 2, 1.75)
+    other = _fixings(tmp_path, at + 2, 1.875)
+    manifest = tmp_path / "index.json"
+    manifest.write_text(json.dumps([other, revised, original, conflict]), encoding="utf-8")
+    server = FastMCP("offline")
+    register_settlements(server, manifest)
+    tool = "derivatives.indicative_series"
+    query = {"base": "USD", "start": original["start"], "end": original["end"], "as_of_ns": str(at)}
+
+    async with create_connected_server_and_client_session(server) as client:
+        for clock, page, rate in [(at, original, "1.25"), (at + 1, revised, "1.5")]:
+            result = await client.call_tool(tool, query | {"as_of_ns": str(clock)})
+            assert result.structuredContent is not None
+            pages = result.structuredContent["pages"]
+            assert len(pages) == clock - at + 1
+            assert all(p["page_rows"] == 2 for p in pages)
+            rows = result.structuredContent["rows"]
+            assert [row["rate"] for row in rows] == ["1.125", rate]
+            assert [row["clearing"] for row in rows] == ["tc", "mc"]
+            assert all(row["archive_sha256"] == page["archive_sha256"] for row in rows)
+            assert all(row["received_ns"] == str(clock) for row in rows)
+
+        for change in [{"base": "EUR"}, {"as_of_ns": str(at - 1)}]:
+            result = await client.call_tool(tool, query | change)
+            assert result.structuredContent is not None
+            assert result.structuredContent["rows"] == []
+
+        for change in [{"base": "RUB"}, {"as_of_ns": str(at + 2)}, {"start": "2024-01-01"}]:
+            assert (await client.call_tool(tool, query | change)).isError
+        (tmp_path / (original["archive_sha256"] + ".issday")).write_bytes(b"bad")
+        assert (await client.call_tool(tool, query)).isError
 
 
 @pytest.mark.asyncio
@@ -271,8 +388,10 @@ async def test_indicative_position_across_pages(
     """
     previous = _archive(tmp_path, board, split="previous")
     current = _archive(tmp_path, board, split="current")
+    original = _fixings(tmp_path, 1_800_000_000_000_000_001, 1.125)
+    revised = _fixings(tmp_path, 1_800_000_000_000_000_002, 1.25)
     manifest = tmp_path / "index.json"
-    manifest.write_text(json.dumps([previous, current]), encoding="utf-8")
+    manifest.write_text(json.dumps([previous, current, original, revised]), encoding="utf-8")
     server = FastMCP("offline")
     register_settlements(server, manifest)
     tool = "derivatives.indicative_position"
@@ -325,6 +444,28 @@ async def test_indicative_position_across_pages(
         assert result["broker_verified"] is False
         assert result["indicative_position_kopecks"] == "-1500"
         assert result["available_ns"] == cutoff
+        assert result["fixing_archive_verified"] is False
+        rates = await client.call_tool(
+            "derivatives.indicative_series",
+            {"base": "USD", "start": current["end"], "end": current["end"], "as_of_ns": cutoff},
+        )
+        assert rates.structuredContent is not None
+        row = rates.structuredContent["rows"][-1]
+        assert row["archive_sha256"] == revised["archive_sha256"]
+        result = await client.call_tool(tool, {"position": position | {"fixing": row}})
+        assert result.structuredContent is not None
+        assert result.structuredContent["fixing_archive_verified"] is True
+        assert result.structuredContent["indicative_position_kopecks"] == "-1500"
+
+        for change in [
+            {"rate": "1.5"},
+            {"archive_sha256": original["archive_sha256"]},
+            {"source_sha256": source},
+            {"received_ns": first["available_at"]},
+            {"clearing": "tc"},
+        ]:
+            invalid = position | {"fixing": row | change}
+            assert (await client.call_tool(tool, {"position": invalid})).isError
         intraday = fixing | {"received_ns": last["effective_ns"]}
         same_day = position | {"fixing": intraday}
         response = await client.call_tool(tool, {"position": same_day})

@@ -69,15 +69,20 @@ async fn read(
     option: Option<&MoexOptionDescription>,
 ) -> anyhow::Result<Vec<CustomData>> {
     let Some(security) = security else {
-        anyhow::ensure!(
-            !policy.is_some_and(|p| p.offline),
-            "offline ISS client cannot fetch indicative rates"
-        );
         let (from, to) = range.context("missing indicative dates")?;
         let base = kind.identifier().context("missing base currency")?;
-        return Ok(client
-            .indicative_rates(base, from, to)
-            .await?
+        let rows = match policy {
+            #[cfg(unix)]
+            Some(policy) => {
+                client
+                    .cached_indicative_rates(&policy.cache, base, from, to, policy.offline)
+                    .await?
+            }
+            #[cfg(not(unix))]
+            Some(_) => anyhow::bail!("ISS indicative cache requires Unix"),
+            None => client.indicative_rates(base, from, to).await?,
+        };
+        return Ok(rows
             .into_iter()
             .map(|row| CustomData::new(Arc::new(row), kind.clone()))
             .collect());
