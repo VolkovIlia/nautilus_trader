@@ -16060,3 +16060,118 @@ fn test_moex_contract_open_position_valuation(
         valid
     );
 }
+
+#[rstest]
+#[case::active(false, false)]
+#[case::archive(true, false)]
+#[case::archive_after_purge(true, true)]
+fn test_moex_realized_pnl_waits_for_receipts(
+    simple_cache: Cache,
+    clock: VirtualClock,
+    #[case] archived: bool,
+    #[case] purge: bool,
+) {
+    let clock = Rc::new(RefCell::new(clock));
+    let mut portfolio = Portfolio::new(
+        Rc::<RefCell<VirtualClock>>::clone(&clock),
+        Rc::new(RefCell::new(simple_cache)),
+        None,
+    );
+    let account = AccountId::new("MOEX-001");
+    portfolio.update_account(&get_margin_account(Some(account.as_str())));
+    let mut future = futures_contract_es(Some(10.into()), Some(50.into()));
+    future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = future.id;
+    let instrument = InstrumentAny::FuturesContract(future);
+    let position_id = PositionId::new("P-RECEIPT");
+    let cycle = |start: u64, received: u64| {
+        let make = |side, price: &str, at: u64, receipt: u64| {
+            let mut fill = make_fill_for_account(
+                &instrument,
+                account,
+                side,
+                Quantity::from(1),
+                Price::from(price),
+                position_id,
+            );
+            fill.ts_event = at.into();
+            fill.ts_init = receipt.into();
+            fill
+        };
+        let mut position = Position::new(&instrument, make(OrderSide::Buy, "100.00", start, start));
+        position.apply(&make(OrderSide::Sell, "101.00", start + 1, received));
+        assert!(position.is_closed());
+        position
+    };
+    let delayed = cycle(11, 30);
+    let current = cycle(15, 16);
+    let pnl = delayed.realized_pnl.unwrap();
+    assert!(!pnl.is_zero());
+    let expected = if archived {
+        pnl.checked_add(pnl).unwrap()
+    } else {
+        pnl
+    };
+
+    {
+        let mut cache = portfolio.cache().borrow_mut();
+        cache.add_instrument(instrument.clone()).unwrap();
+        let held = if archived { &current } else { &delayed };
+        cache
+            .add_position_without_order(held, OmsType::Netting)
+            .unwrap();
+        cache.update_position(held).unwrap();
+
+        if archived {
+            cache.snapshot_position(&delayed).unwrap();
+        }
+
+        if purge {
+            cache.purge_instrument(id);
+            assert!(cache.instrument(&id).is_none());
+        }
+    }
+
+    for (now, visible) in [(29_u64, false), (30, true), (29, false), (31, true)] {
+        clock.borrow().set_time(now.into());
+        assert_eq!(portfolio.realized_pnl(&id), visible.then_some(expected));
+        assert_eq!(
+            portfolio.realized_pnl_for_account(&id, Some(&account), None),
+            visible.then_some(expected)
+        );
+        assert_eq!(
+            portfolio
+                .realized_pnls(&id.venue, Some(&account), None)
+                .is_some(),
+            visible
+        );
+        assert_eq!(portfolio.build_snapshot(&account).is_some(), visible);
+    }
+
+    // Appending a late frame invalidates a previously visible result. A
+    // replacement must also drop its receipt from the cached aggregate.
+    let later = cycle(18, 40);
+    portfolio
+        .cache()
+        .borrow_mut()
+        .snapshot_position(&later)
+        .unwrap();
+    assert_eq!(portfolio.realized_pnl(&id), None);
+    clock.borrow().set_time(40.into());
+    assert_eq!(portfolio.realized_pnl(&id), expected.checked_add(pnl));
+    clock.borrow().set_time(31.into());
+    portfolio
+        .cache()
+        .borrow_mut()
+        .settle_position_snapshots(&later, None);
+    assert_eq!(portfolio.realized_pnl(&id), Some(expected));
+
+    let inconsistent = cycle(20, 19);
+    portfolio
+        .cache()
+        .borrow_mut()
+        .snapshot_position(&inconsistent)
+        .unwrap();
+    clock.borrow().set_time(45.into());
+    assert_eq!(portfolio.realized_pnl(&id), None);
+}

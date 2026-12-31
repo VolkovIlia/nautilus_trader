@@ -489,6 +489,18 @@ Its exchange time and receipt can precede the simulated fill. The position
 history check requires a closed position, the matching terminal fill,
 the same issue and price, and visibility of both the close and the fill.
 A late ordinary fill or a legacy expiration ID alone is insufficient.
+The cache assigns each snapshot a distinct ID while the closing fill
+retains its original position ID. Rust and Python expose
+`snapshot.has_snapshot_id_for(parent_id)` to check that relationship.
+It checks the identifier format only. Use `history_visible_at` on the
+snapshot itself to check the retained events.
+
+Realized PnL for MOEX futures and options includes completed trading
+cycles after a listing is retired. Instrument, account and venue totals
+remain unavailable until all contributing position events and retained
+snapshot frames have been received. An event dated after its receipt
+invalidates that history. Rewinding the simulation clock rechecks the
+receipt boundary even when the cached PnL amount has not changed.
 
 For reusable MOEX derivatives, risk and execution check the decision time
 against the contract lifetime. At dispatch and simulated venue admission,

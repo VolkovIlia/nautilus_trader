@@ -48,6 +48,7 @@ from nautilus_trader.common import DataResponse
 from nautilus_trader.common import Environment
 from nautilus_trader.common import GreeksCalculator
 from nautilus_trader.config import DataClientConfig
+from nautilus_trader.core import UUID4
 from nautilus_trader.execution import DefaultFillModel
 from nautilus_trader.execution import FixedFeeModel
 from nautilus_trader.execution import MakerTakerFeeModel
@@ -77,6 +78,7 @@ from nautilus_trader.model import OmsType
 from nautilus_trader.model import OptionContract
 from nautilus_trader.model import OptionKind
 from nautilus_trader.model import OptionPremiumStyle
+from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Position
 from nautilus_trader.model import Price
@@ -1638,7 +1640,13 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
             assert key not in summary
             (closed,) = engine.cache.positions_closed(instrument_id=contract.id)
             restored = Position.from_dict(closed.to_dict())
-            for position in (closed, restored):
+            engine.cache.snapshot_position(closed)
+            (snapshot,) = engine.cache.position_snapshots(closed.id)
+            assert snapshot.has_snapshot_id_for(closed.id)
+            assert not closed.has_snapshot_id_for(closed.id)
+            assert not snapshot.has_snapshot_id_for(snapshot.id)
+            assert engine.portfolio.realized_pnl(contract.id) == pnl
+            for position in (closed, restored, snapshot):
                 assert not position.history_visible_at(contract, 509)
                 assert position.history_visible_at(contract, 510)
                 info = position.events()[-1].info
@@ -1653,6 +1661,22 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
         assert engine.portfolio.realized_pnl(contract.id) == pnl
         assert engine.portfolio.net_position(contract.id) == (0 if settled else 1)
         assert len(engine.cache.positions_open(instrument_id=contract.id)) == int(not settled)
+        if settled:
+            # Append a different closed cycle whose last receipt is still pending.
+            (original,) = engine.cache.positions_closed(instrument_id=contract.id)
+            first, last = original.events()
+            entry = first.to_dict()
+            exit_fill = last.to_dict()
+            entry["event_id"] = str(UUID4())
+            exit_fill["event_id"] = str(UUID4())
+            exit_fill["ts_init"] = 600
+            delayed = Position(contract, OrderFilled.from_dict(entry))
+            delayed.apply(OrderFilled.from_dict(exit_fill))
+            engine.cache.snapshot_position(delayed)
+            assert engine.portfolio.realized_pnl(contract.id, account.id) is None
+            assert engine.portfolio.build_snapshot(account.id) is None
+            with pytest.raises(RuntimeError, match="realized PnLs"):
+                engine.portfolio.realized_pnls(contract.id.venue, account.id)
     finally:
         engine.dispose()
 

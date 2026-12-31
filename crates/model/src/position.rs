@@ -3042,6 +3042,19 @@ impl Position {
         self.side == PositionSide::Short
     }
 
+    /// Checks whether the position ID is a cache snapshot ID for the supplied parent.
+    ///
+    /// The cache appends a UUID to the parent ID. Fills retain the parent ID.
+    /// This checks the identifier format only, not the contents of the snapshot.
+    #[must_use]
+    pub fn has_snapshot_id_for(&self, parent: PositionId) -> bool {
+        self.id
+            .as_str()
+            .strip_prefix(parent.as_str())
+            .and_then(|suffix| suffix.strip_prefix('-'))
+            .is_some_and(|suffix| suffix.parse::<UUID4>().is_ok())
+    }
+
     // Only the terminal fill can use a contract close instead of a trading
     // timestamp. A late ordinary fill or a marker on an open position fails.
     fn visible_expiry_fill(
@@ -3055,7 +3068,9 @@ impl Position {
             || self.ts_closed != Some(fill.ts_event)
             || self.events.last() != Some(fill)
             || fill.instrument_id != self.instrument_id
-            || fill.position_id != Some(self.id)
+            || !fill.position_id.is_some_and(|id| {
+                id == self.id || (self.replay_events.is_empty() && self.has_snapshot_id_for(id))
+            })
             || fill.account_id != self.account_id
             || fill.trader_id != self.trader_id
             || fill.strategy_id != self.strategy_id

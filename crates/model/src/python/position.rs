@@ -354,10 +354,20 @@ impl Position {
         self.events.len()
     }
 
+    /// Checks whether the position ID is a cache snapshot ID for the supplied parent.
+    ///
+    /// The cache appends a UUID to the parent ID. Fills retain the parent ID.
+    /// This checks the identifier format only, not the contents of the snapshot.
+    #[pyo3(name = "has_snapshot_id_for")]
+    fn py_has_snapshot_id_for(&self, parent: PositionId) -> bool {
+        self.has_snapshot_id_for(parent)
+    }
+
     /// Checks the retained position history against an inclusive receipt cutoff.
     ///
     /// MOEX derivative events must also belong to the supplied issue. Settlement closes
-    /// may occur at expiration. This checks retained evidence only and cannot reconstruct
+    /// may arrive after expiration with the corresponding contract close in the final
+    /// fill. This checks retained evidence only and cannot reconstruct
     /// purged history or establish that a broker supplied every event.
     #[pyo3(name = "history_visible_at")]
     fn py_history_visible_at(

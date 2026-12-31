@@ -220,6 +220,7 @@ struct PortfolioState {
     processed_fill_voids: AHashMap<PositionId, UUID4>,
     invalidated_trade_snapshots: AHashSet<PositionId>,
     snapshot_sum_per_position: AHashMap<PositionId, Money>,
+    snapshot_receipts: AHashMap<PositionId, Option<UnixNanos>>,
     snapshot_last_per_position: AHashMap<PositionId, LastSnapshotFrame>,
     snapshot_currency_mismatches: AHashSet<PositionId>,
     snapshot_aggregation_overflows: AHashSet<PositionId>,
@@ -349,6 +350,44 @@ struct LastSnapshotFrame {
     fill_ids: AHashSet<UUID4>,
 }
 
+// Closed cycles can outlive a listing or its cached definition. Realized
+// PnL spans those cycles, so check receipts independently of today's issue.
+fn is_moex_derivative_id(id: &InstrumentId) -> bool {
+    id.venue.as_str() == "MOEX"
+        && (id.symbol.as_str().ends_with("-SPBFUT") || id.symbol.as_str().ends_with("-SPBOPT"))
+}
+
+fn realized_receipt(position: &Position) -> Option<UnixNanos> {
+    let mut latest = position.ts_last.max(position.ts_closed.unwrap_or_default());
+    let mut observe = |event: UnixNanos, received: UnixNanos| {
+        latest = latest.max(received);
+        (event <= received).then_some(())
+    };
+    observe(position.ts_opened, position.ts_init)?;
+
+    for fill in &position.events {
+        observe(fill.ts_event, fill.ts_init)?;
+    }
+
+    for item in &position.adjustments {
+        observe(item.ts_event, item.ts_init)?;
+    }
+
+    for item in &position.fill_voids {
+        observe(item.event.ts_event, item.event.ts_init)?;
+    }
+
+    for event in &position.replay_events {
+        match event {
+            PositionReplayEvent::Filled(fill) => observe(fill.ts_event, fill.ts_init)?,
+            PositionReplayEvent::Adjusted(item) => observe(item.ts_event, item.ts_init)?,
+            PositionReplayEvent::InstrumentClosed(close)
+            | PositionReplayEvent::Settled { close, .. } => observe(close.ts_event, close.ts_init)?,
+        }
+    }
+    Some(latest)
+}
+
 impl LastSnapshotFrame {
     fn new(snapshot: &Position, realized_pnl: Money) -> Self {
         Self {
@@ -415,6 +454,34 @@ enum UnrealizedPnlError {
 }
 
 impl PortfolioState {
+    // Cache the required receipt, never the result of a clock comparison.
+    // Rewinds and later receipts must work without re-reading old frames.
+    fn record_snapshot_receipts(
+        &mut self,
+        instrument_id: &InstrumentId,
+        position_id: PositionId,
+        frames: &[Position],
+        rebuild: bool,
+    ) {
+        if !is_moex_derivative_id(instrument_id) {
+            return;
+        }
+        let prior = if rebuild {
+            Some(UnixNanos::default())
+        } else {
+            self.snapshot_receipts
+                .get(&position_id)
+                .copied()
+                .unwrap_or(Some(UnixNanos::default()))
+        };
+        let latest = prior.and_then(|start| {
+            frames.iter().try_fold(start, |latest, frame| {
+                Some(latest.max(realized_receipt(frame)?))
+            })
+        });
+        self.snapshot_receipts.insert(position_id, latest);
+    }
+
     // Reconcile the transfer prefix before committing the next isolated valuation.
     // The projected wallet includes these events already.
     fn reconcile_dated_transfers(
@@ -492,6 +559,7 @@ impl PortfolioState {
             processed_fill_voids: AHashMap::new(),
             invalidated_trade_snapshots: AHashSet::new(),
             snapshot_sum_per_position: AHashMap::new(),
+            snapshot_receipts: AHashMap::new(),
             snapshot_last_per_position: AHashMap::new(),
             snapshot_currency_mismatches: AHashSet::new(),
             snapshot_aggregation_overflows: AHashSet::new(),
@@ -552,6 +620,7 @@ impl PortfolioState {
         self.processed_fill_voids.clear();
         self.invalidated_trade_snapshots.clear();
         self.snapshot_sum_per_position.clear();
+        self.snapshot_receipts.clear();
         self.snapshot_last_per_position.clear();
         self.snapshot_currency_mismatches.clear();
         self.snapshot_aggregation_overflows.clear();
@@ -5250,6 +5319,7 @@ impl Portfolio {
 
                 let mut inner = self.inner.borrow_mut();
 
+                inner.record_snapshot_receipts(instrument_id, *position_id, &snapshots, true);
                 if !aggregation_overflow && let Some(sum) = sum_pnl {
                     inner.snapshot_sum_per_position.insert(*position_id, sum);
                     if let Some((snapshot, last_pnl)) = last_frame {
@@ -5353,6 +5423,7 @@ impl Portfolio {
 
                 let mut inner = self.inner.borrow_mut();
 
+                inner.record_snapshot_receipts(instrument_id, *position_id, &new_snapshots, false);
                 if !aggregation_overflow && let Some(sum) = sum_pnl {
                     inner.snapshot_sum_per_position.insert(*position_id, sum);
                     if let Some((snapshot, last_pnl)) = last_frame {
@@ -5454,6 +5525,23 @@ impl Portfolio {
                 .collect()
         };
         snapshot_position_ids.sort();
+
+        if is_moex_derivative_id(instrument_id) {
+            let at = self.clock.borrow().timestamp_ns();
+            let inner = self.inner.borrow();
+
+            if positions.iter().any(|position| {
+                if position.is_open() {
+                    instrument.is_none_or(|item| !position.history_visible_at(item, at))
+                } else {
+                    realized_receipt(position).is_none_or(|received| received > at)
+                }
+            }) || snapshot_position_ids.iter().any(|id| {
+                !matches!(inner.snapshot_receipts.get(id), Some(Some(received)) if *received <= at)
+            }) {
+                return None;
+            }
+        }
 
         if snapshot_position_ids.iter().any(|position_id| {
             self.inner

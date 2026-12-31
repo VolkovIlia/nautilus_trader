@@ -25,7 +25,7 @@
 //! - The routine state snapshot ([`Cache::snapshot_position_state`]), which writes position state
 //!   to the backing database, defaulting to open positions.
 
-use std::{cell::OnceCell, collections::BTreeMap, str::FromStr};
+use std::{cell::OnceCell, collections::BTreeMap};
 
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
@@ -1237,16 +1237,8 @@ fn decode_position_snapshot_blob(
     blob: &[u8],
 ) -> anyhow::Result<Position> {
     let snapshot = serde_json::from_slice::<Position>(blob)?;
-    let expected_prefix = format!("{}-", position_id.as_str());
 
-    let Some(snapshot_uuid) = snapshot.id.as_str().strip_prefix(&expected_prefix) else {
-        anyhow::bail!(
-            "position snapshot id {} does not match blob_ref position {position_id}",
-            snapshot.id
-        );
-    };
-
-    if UUID4::from_str(snapshot_uuid).is_err() {
+    if !snapshot.has_snapshot_id_for(*position_id) {
         anyhow::bail!(
             "position snapshot id {} does not match blob_ref position {position_id}",
             snapshot.id
