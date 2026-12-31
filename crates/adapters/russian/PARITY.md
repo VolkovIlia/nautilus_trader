@@ -3074,6 +3074,30 @@ Different fixings can yield different monetary ticks. Require independent
 contract terms before converting a tick. The adapter does not infer a rate
 from matching amounts or relax the RFUD consistency check.
 
+### Choosing published revisions at the strategy clock
+
+A repeated request can return an earlier fixing again alongside a newly
+published one. Keep every page in the catalog for audit. In a strategy,
+select the latest visible version of each observation before iterating
+over a series or comparing consecutive settlement prices.
+
+```python
+def on_historical_data(self, data):
+    rates = [item.data for item in data if isinstance(item.data, MoexIndicativeRate)]
+    self.rates = MoexIndicativeRate.latest_visible(rates, self.clock.timestamp_ns())
+```
+
+Rust accepts a slice and a `UnixNanos` cutoff through
+`MoexIndicativeRate::latest_visible`. Both APIs return rows ordered by
+Moscow fixing date and time, then currency. The same method on
+`MoexFuturesSettlement` and `MoexOptionSettlement` orders rows by trading
+date and instrument. A missing price on a newer row stays missing.
+The cutoff includes a receipt at that exact instant. Identical repetitions
+collapse. Conflicting rows at the latest visible receipt, including
+different source digests, fail the selection. Pass all candidate receipts
+for the requested range together. The method retains their original
+timestamps and does not infer a publication time or fill absent dates.
+
 ### Indicative conversion of a settlement price
 
 Both RFUD and ROPD observations expose `indicative_price_kopecks` in Rust

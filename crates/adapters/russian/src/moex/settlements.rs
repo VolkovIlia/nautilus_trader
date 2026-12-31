@@ -91,24 +91,13 @@ pub fn register_moex_settlements() {
     }
 }
 
-fn validate_digest(digest: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-        "invalid ISS source digest"
-    );
-    Ok(())
-}
-
 fn validate(
     secid: &str,
     dates: impl Iterator<Item = Date>,
     received: UnixNanos,
     digest: &str,
 ) -> anyhow::Result<()> {
-    validate_digest(digest)?;
+    daily::validate_digest(digest)?;
     let mut first = None;
     let mut previous = None;
 
@@ -164,6 +153,29 @@ fn indicative_kopecks(
 macro_rules! daily_variation {
     ($row:ty, $suffix:literal, $treatment:ident) => {
         impl $row {
+            /// Select one latest visible receipt per trading date and instrument.
+            ///
+            /// Results follow trading date and instrument order. A newer observation
+            /// with a missing settlement price replaces the older price.
+            ///
+            /// # Errors
+            /// Returns an error if identities, dates or receipts are invalid or revisions are ambiguous.
+            pub fn latest_visible(rows: &[Self], as_of: UnixNanos) -> anyhow::Result<Vec<Self>> {
+                daily::latest_visible(rows, as_of, |row| {
+                    let day = row.trade_date.parse::<Date>()?;
+                    let id = row.instrument_id.to_string();
+                    let secid = id
+                        .strip_suffix($suffix)
+                        .context("invalid ISS derivative identifier")?;
+                    anyhow::ensure!(
+                        day.to_string() == row.trade_date && row.ts_event == row.ts_init,
+                        "invalid ISS settlement date or receipt"
+                    );
+                    validate(secid, std::iter::once(day), row.ts_init, &row.source_sha256)?;
+                    Ok((day, row.instrument_id))
+                })
+            }
+
             fn valuation_price(
                 &self,
                 effective: UnixNanos,
@@ -245,7 +257,7 @@ macro_rules! daily_variation {
                             "unavailable or mismatched indicative fixing"
                         );
                         indicative::validate_base(base)?;
-                        validate_digest(&row.source_sha256)?;
+                        daily::validate_digest(&row.source_sha256)?;
                         row.rate
                     }
                 };
@@ -557,6 +569,39 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn latest_visible_settlement_preserves_withdrawals_and_other_contracts() {
+        let at = 1_800_000_000_000_000_000_u64;
+        let first = MoexFuturesSettlement {
+            instrument_id: InstrumentId::from("SiZ6-SPBFUT.MOEX"),
+            trade_date: "2026-12-17".into(),
+            settle_price: Some(Decimal::from(83285)),
+            swap_rate_rub: None,
+            swap_rate_curr: None,
+            open_position: None,
+            source_sha256: "a".repeat(64),
+            ts_event: at.into(),
+            ts_init: at.into(),
+        };
+        let mut other = first.clone();
+        other.instrument_id = InstrumentId::from("SiH7-SPBFUT.MOEX");
+        let mut withdrawn = first.clone();
+        withdrawn.settle_price = None;
+        withdrawn.ts_init = (at + 1).into();
+        withdrawn.ts_event = withdrawn.ts_init;
+        withdrawn.source_sha256 = "b".repeat(64);
+        let rows = [withdrawn.clone(), first.clone(), other.clone()];
+        let select = MoexFuturesSettlement::latest_visible;
+        assert_eq!(
+            select(&rows, at.into()).unwrap(),
+            vec![other.clone(), first]
+        );
+        assert_eq!(
+            select(&rows, (at + 1).into()).unwrap(),
+            vec![other, withdrawn]
+        );
+    }
 
     #[rstest]
     #[case::down("83.2852", 83285, true)]

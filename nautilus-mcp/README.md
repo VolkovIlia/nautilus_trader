@@ -194,6 +194,14 @@ with `derivatives.settlements(archive_sha256=...)`. Pass `as_of_ns` for
 a replay cutoff. A later receipt rejects the whole page. The receipt time
 of a retrospective download cannot prove earlier availability.
 
+For one series across multiple pages, call `derivatives.settlement_series`
+with `board`, `secid`, inclusive Moscow dates `start` and `end`, and the UTC
+receipt cutoff `as_of_ns`. Each row includes the selected mark, receipt,
+source and archive digests. The native selector preserves missing prices
+and rejects ties between different latest revisions. Missing dates are
+omitted. A request spans up to 366 days, 64 pages and 32 MiB. Check the
+contract listing dates before using a reused symbol.
+
 To prepare a snapshot, use `MoexHistoryClient.futures_archive` for RFUD
 or `option_archive` for ROPD. The Rust client is `MoexIssClient`.
 Each call takes a SECID and two inclusive Moscow dates and returns a

@@ -36,6 +36,7 @@ from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexIndicativeRate
 from nautilus_trader.adapters.russian import MoexOptionDescription
 from nautilus_trader.adapters.russian import MoexOptionHistory
+from nautilus_trader.adapters.russian import MoexOptionSettlement
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.backtest import BacktestDataConfig
@@ -610,6 +611,58 @@ def test_indicative_rates_replay_on_receipt(tmp_path: Path, visible: bool, at: i
     assert [(r.data.clearing, Decimal(r.data.rate)) for r in observed] == (
         [("tc", Decimal("82.081")), ("mc", Decimal("83.0028"))] if visible else []
     )
+
+
+@pytest.mark.parametrize("board", ["RFUD", "ROPD"])
+def test_latest_visible_daily_revision(board: str) -> None:
+    """
+    Preserve the earlier date when only the last settlement is refreshed.
+    """
+    at = 1_800_000_000_000_000_001
+    first, last = _history(board, at).observations()
+    revised = _history(board, at + 1).observations()[1]
+    rows = [revised, last, first, last]
+    select = (
+        MoexFuturesSettlement.latest_visible
+        if board == "RFUD"
+        else MoexOptionSettlement.latest_visible
+    )
+    assert select(rows, at - 1) == []
+    assert [r.ts_init for r in select(rows, at)] == [at, at]
+    visible = select(rows, at + 1)
+    assert [r.trade_date for r in visible] == [first.trade_date, last.trade_date]
+    assert [r.ts_init for r in visible] == [at, at + 1]
+
+
+def test_latest_visible_rates_reject_ambiguous_correction() -> None:
+    """
+    Keep independent clearing times and reject a conflicting latest receipt.
+    """
+    at = 1_798_646_400_000_000_000
+
+    def fixing(time: str, code: str, rate: str, received: int) -> MoexIndicativeRate:
+        return MoexIndicativeRate(
+            "USD",
+            "2026-12-30",
+            time,
+            code,
+            rate,
+            "a" * 64,
+            received,
+            received,
+        )
+
+    first = fixing("14:00:00", "tc", "82.081", at - 1)
+    revised = fixing("14:00:00", "tc", "82.082", at)
+    close = fixing("19:00:00", "mc", "83.0028", at)
+    rows = [close, first, revised, close]
+    select = MoexIndicativeRate.latest_visible
+    assert [r.rate for r in select(rows, at - 1)] == ["82.081"]
+    assert [r.rate for r in select(rows, at)] == ["82.082", "83.0028"]
+    with pytest.raises(ValueError, match="ambiguous"):
+        select([*rows, fixing("14:00:00", "tc", "82.083", at)], at)
+    with pytest.raises(ValueError, match="invalid ISS indicative fixing"):
+        select([fixing("19:00:00", "mc", "83.0028", at - 1)], at)
 
 
 def test_futures_description_preserves_units_at_receipt(tmp_path: Path) -> None:

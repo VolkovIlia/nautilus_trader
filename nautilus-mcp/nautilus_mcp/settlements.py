@@ -36,8 +36,10 @@ from nautilus_mcp.market import futures_rows
 from nautilus_mcp.market import option_rows
 from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import MoexFuturesHistory
+from nautilus_trader.adapters.russian import MoexFuturesSettlement
 from nautilus_trader.adapters.russian import MoexIndicativeRate
 from nautilus_trader.adapters.russian import MoexOptionHistory
+from nautilus_trader.adapters.russian import MoexOptionSettlement
 
 
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -45,6 +47,9 @@ Board = Literal["RFUD", "ROPD"]
 Security = Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]{1,128}$")]
 MAX_ARCHIVE = 8 * 1024 * 1024 + 512
 MAX_INDEX = 8 * 1024 * 1024
+MAX_SERIES_DAYS = 366
+MAX_SERIES_PAGES = 64
+MAX_SERIES_BYTES = 32 * 1024 * 1024
 
 
 class Page(BaseModel, extra="forbid", frozen=True):
@@ -67,6 +72,31 @@ class Observation(Page):
     received_ns: str
     source_sha256: Digest
     rows: list[Settlement] | list[OptionSettlement]
+
+
+class SeriesMark(BaseModel):
+    """
+    Trace a selected mark to its verified archive and receipt.
+    """
+
+    archive_sha256: Digest
+    source_sha256: Digest
+    received_ns: str
+    mark: Settlement | OptionSettlement
+
+
+class SettlementSeries(BaseModel):
+    """
+    Report the visible marks of one exchange series.
+    """
+
+    board: Board
+    secid: Security
+    start: ExchangeDate
+    end: ExchangeDate
+    as_of_ns: Nanos
+    broker_verified: Literal[False] = False
+    rows: list[SeriesMark]
 
 
 class Specification(BaseModel, extra="forbid"):
@@ -302,6 +332,59 @@ def _restore(directory: Path, page: Page) -> Observation:
     )
 
 
+def _series_marks(
+    directory: Path,
+    pages: list[Page],
+    board: Board,
+    window: tuple[str, str],
+    cutoff: int,
+) -> list[SeriesMark]:
+    start, end = window
+    if not 0 <= (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days < MAX_SERIES_DAYS:
+        raise ValueError("Invalid settlement date range")
+
+    if len(pages) > MAX_SERIES_PAGES:
+        raise ValueError("Too many overlapping archives")
+    remaining = MAX_SERIES_BYTES
+    futures = []
+    options = []
+    sources = {}
+
+    for page in sorted(pages, key=lambda p: p.archive_sha256):
+        args = _archive_args(directory, page)
+        remaining -= len(args[0])
+        if remaining < 0:
+            raise ValueError("Settlement request too large")
+
+        if board == "RFUD":
+            history = MoexFuturesHistory.from_archive(*args)
+            futures.extend(r for r in history.observations() if start <= r.trade_date <= end)
+            marks = futures_rows(history)
+        else:
+            history = MoexOptionHistory.from_archive(*args)
+            options.extend(r for r in history.observations() if start <= r.trade_date <= end)
+            marks = option_rows(history)
+
+        for mark in marks:
+            key = (mark.trade_date, history.received_ns, history.source_sha256)
+            sources.setdefault(
+                key,
+                SeriesMark(
+                    archive_sha256=page.archive_sha256,
+                    source_sha256=history.source_sha256,
+                    received_ns=str(history.received_ns),
+                    mark=mark,
+                ),
+            )
+
+    selected = (
+        MoexFuturesSettlement.latest_visible(futures, cutoff)
+        if board == "RFUD"
+        else MoexOptionSettlement.latest_visible(options, cutoff)
+    )
+    return [sources[r.trade_date, r.ts_init, r.source_sha256] for r in selected]
+
+
 def _funding(directory: Path, page: Page, specifications: Specifications) -> FundingHistory:
     if page.board != "RFUD":
         raise ValueError("Expected RFUD")
@@ -411,6 +494,43 @@ def register_settlements(server: FastMCP, manifest: Path) -> None:
         return result
 
     _register_position(server, manifest, index)
+    _register_series(server, manifest, pages)
+
+
+def _register_series(server: FastMCP, manifest: Path, pages: list[Page]) -> None:
+    @server.tool(name="derivatives.settlement_series", annotations=READ)
+    def settlement_series(
+        board: Board,
+        secid: Security,
+        start: ExchangeDate,
+        end: ExchangeDate,
+        as_of_ns: Nanos,
+    ) -> SettlementSeries:
+        """
+        Select the latest visible mark per date for one RFUD or ROPD series.
+
+        Supply up to 366 inclusive Moscow dates and a UTC receipt cutoff. Missing dates
+        are omitted. Verify contract identity before replay.
+
+        """
+        matching = [
+            p
+            for p in pages
+            if p.board == board and p.secid == secid and p.start <= end and p.end >= start
+        ]
+        try:
+            rows = _series_marks(manifest.parent, matching, board, (start, end), int(as_of_ns))
+        except (KeyError, OSError, ValueError, RuntimeError, OverflowError):
+            raise ValueError("Settlement series unavailable or inconsistent") from None
+
+        return SettlementSeries(
+            board=board,
+            secid=secid,
+            start=start,
+            end=end,
+            as_of_ns=as_of_ns,
+            rows=rows,
+        )
 
 
 def _register_position(server: FastMCP, manifest: Path, index: dict[str, Page]) -> None:

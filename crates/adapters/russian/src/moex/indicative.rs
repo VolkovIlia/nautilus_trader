@@ -68,6 +68,33 @@ fn validate(base: &str, from: Date, till: Date, received: UnixNanos) -> anyhow::
 }
 
 impl MoexIndicativeRate {
+    /// Select one latest visible receipt per Moscow fixing time and currency.
+    ///
+    /// Results follow fixing time and currency order. Different fixing times on
+    /// the same date remain separate even when delivered in one response.
+    ///
+    /// # Errors
+    /// Returns an error if visible fixings are invalid or revisions are ambiguous.
+    pub fn latest_visible(rows: &[Self], as_of: UnixNanos) -> anyhow::Result<Vec<Self>> {
+        daily::latest_visible(rows, as_of, |row| {
+            let day = row.trade_date.parse::<Date>()?;
+            let time = row.trade_time.parse::<Time>()?;
+            let cutoff = validate(&row.base_currency, day, day, row.ts_init)?;
+            let stamp = DateTime::from_parts(day, time);
+            daily::validate_digest(&row.source_sha256)?;
+            anyhow::ensure!(
+                row.ts_event == row.ts_init
+                    && row.trade_date == day.to_string()
+                    && row.trade_time == time.to_string()
+                    && stamp <= cutoff
+                    && matches!(row.clearing.as_str(), "tc" | "mc")
+                    && row.rate > Decimal::ZERO,
+                "invalid ISS indicative fixing"
+            );
+            Ok((stamp, row.base_currency.as_str()))
+        })
+    }
+
     /// Decode one currency-specific ISS page through the Moscow receipt instant.
     ///
     /// # Errors
@@ -219,6 +246,43 @@ mod tests {
         let midnight = at - 19 * 3_600_000_000_000;
         assert!(decode_at(&morning, midnight, day, day).unwrap().is_empty());
         assert!(decode_at(&morning, midnight - 1, day, day).is_err());
+    }
+
+    #[rstest]
+    fn latest_visible_fixings_resolve_each_currency_and_time(#[values(true, false)] reverse: bool) {
+        let data = decode(&page(), "USD").unwrap();
+        let at = data[0].ts_init.as_u64();
+        let mut eur = data[0].clone();
+        eur.base_currency = "EUR".into();
+        let mut changed = data[0].clone();
+        changed.rate += Decimal::ONE;
+        let mut revision = changed.clone();
+        revision.ts_init = (at + 1).into();
+        revision.ts_event = revision.ts_init;
+        revision.source_sha256 = "b".repeat(64);
+        let mut rows = vec![
+            data[0].clone(),
+            changed,
+            eur.clone(),
+            data[1].clone(),
+            revision.clone(),
+            revision.clone(),
+        ];
+
+        if reverse {
+            rows.reverse();
+        }
+        let select = MoexIndicativeRate::latest_visible;
+        assert!(select(&rows, (at - 1).into()).unwrap().is_empty());
+        assert!(select(&rows, at.into()).is_err());
+        assert_eq!(
+            select(&rows, (at + 1).into()).unwrap(),
+            vec![eur, revision, data[1].clone()]
+        );
+        let mut invalid = data[1].clone();
+        invalid.ts_event = UnixNanos::default();
+        rows.push(invalid);
+        assert!(select(&rows, (at + 1).into()).is_err());
     }
 
     #[rstest]

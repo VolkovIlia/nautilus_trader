@@ -1185,6 +1185,17 @@ type PySettlement = (
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl MoexIndicativeRate {
+    /// Select the latest visible receipt per Moscow fixing time and currency.
+    #[staticmethod]
+    #[pyo3(name = "latest_visible")]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned sequence of indicative rates"
+    )]
+    fn py_latest_visible(rows: Vec<Self>, as_of_ns: u64) -> PyResult<Vec<Self>> {
+        Self::latest_visible(&rows, as_of_ns.into()).map_err(to_pyvalue_err)
+    }
+
     /// Decode the currency-specific page with its original receipt timestamp.
     #[staticmethod]
     #[pyo3(name = "from_response")]
@@ -1308,6 +1319,13 @@ macro_rules! daily_variation_methods {
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
         #[pymethods]
         impl $row {
+            /// Select the latest visible receipt per trading date and instrument.
+            #[staticmethod]
+            #[pyo3(name = "latest_visible")]
+            fn py_latest_visible(rows: Vec<$row>, as_of_ns: u64) -> PyResult<Vec<$row>> {
+                Self::latest_visible(&rows, as_of_ns.into()).map_err(to_pyvalue_err)
+            }
+
             /// Estimate one contract in RUB kopecks with an optional foreign tick fixing.
             #[pyo3(name = "indicative_price_kopecks", signature = (terms_json, effective_ns, as_of_ns, fixing=None))]
             fn py_indicative_price_kopecks(

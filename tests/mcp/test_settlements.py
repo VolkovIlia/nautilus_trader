@@ -26,7 +26,14 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from nautilus_mcp.settlements import register_settlements
 
 
-def _archive(tmp_path: Path, board: str, *, split: str | None = None) -> dict[str, str]:
+def _archive(
+    tmp_path: Path,
+    board: str,
+    *,
+    split: str | None = None,
+    received: int = 1_800_000_000_000_000_001,
+    revision: int | None = None,
+) -> dict[str, str]:
     identity = ["BOARDID", "SECID", "TRADEDATE", "SETTLEPRICE"]
     if board == "RFUD":
         columns = [*identity, "SWAPRATE", "SWAPRATE_CURR", "OPENPOSITION"]
@@ -42,6 +49,9 @@ def _archive(tmp_path: Path, board: str, *, split: str | None = None) -> dict[st
         row[3] = 80 if board == "RFUD" else 2
     elif split == "current":
         start = end
+
+    if revision is not None:
+        row[3] = revision
     metadata = json.dumps([board, secid, start, end], separators=(",", ":")).encode()
     body = json.dumps(
         {
@@ -50,12 +60,73 @@ def _archive(tmp_path: Path, board: str, *, split: str | None = None) -> dict[st
         },
     ).encode()
     data = b"ISSDAY01" + len(metadata).to_bytes(4, "little") + metadata
-    data += (
-        (1_800_000_000_000_000_001).to_bytes(8, "little") + len(body).to_bytes(4, "little") + body
-    )
+    data += received.to_bytes(8, "little") + len(body).to_bytes(4, "little") + body
     digest = hashlib.sha256(data).hexdigest()
     (tmp_path / f"{digest}.issday").write_bytes(data)
     return {"board": board, "secid": secid, "start": start, "end": end, "archive_sha256": digest}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("board", ["RFUD", "ROPD"])
+async def test_settlement_series_as_of(tmp_path: Path, board: str) -> None:
+    """
+    Select visible versions across overlapping pages and reject ambiguous receipts.
+    """
+    at = 1_800_000_000_000_000_001
+    previous = _archive(tmp_path, board, split="previous")
+    original = _archive(tmp_path, board, split="current")
+    updated = _archive(tmp_path, board, received=at + 1, revision=12)
+    conflict = _archive(tmp_path, board, received=at + 2, revision=13)
+    other = _archive(tmp_path, board, received=at + 2, revision=14)
+    manifest = tmp_path / "index.json"
+    manifest.write_text(
+        json.dumps([other, updated, original, conflict, previous]),
+        encoding="utf-8",
+    )
+    server = FastMCP("offline")
+    register_settlements(server, manifest)
+    tool = "derivatives.settlement_series"
+
+    query = {
+        "board": board,
+        "secid": previous["secid"],
+        "start": previous["start"],
+        "end": original["end"],
+        "as_of_ns": str(at),
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        for clock, pages in [
+            (at - 1, []),
+            (at, [previous, original]),
+            (at + 1, [previous, updated]),
+        ]:
+            response = await client.call_tool(tool, query | {"as_of_ns": str(clock)})
+            result = response.structuredContent
+            assert result is not None, response
+            assert result["broker_verified"] is False
+            assert [r["archive_sha256"] for r in result["rows"]] == [
+                p["archive_sha256"] for p in pages
+            ]
+        single = query | {"start": original["start"], "as_of_ns": str(at + 1)}
+        result = (await client.call_tool(tool, single)).structuredContent
+        assert result is not None
+        (mark,) = result["rows"]
+        assert mark["mark"]["settle_price"] == "12"
+        assert mark["received_ns"] == str(at + 1)
+        assert ("swap_rate_rub" in mark["mark"]) == (board == "RFUD")
+
+        for change in [
+            {"as_of_ns": str(at + 2)},
+            {"end": "2026-02-31"},
+            {"end": "2026-12-27"},
+            {"end": "2028-01-01"},
+        ]:
+            assert (await client.call_tool(tool, query | change)).isError
+        (tmp_path / (original["archive_sha256"] + ".issday")).write_bytes(b"bad")
+        failure = await client.call_tool(tool, query)
+        assert failure.isError
+        assert str(tmp_path) not in str(failure.content)
 
 
 @pytest.mark.asyncio

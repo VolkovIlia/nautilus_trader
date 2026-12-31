@@ -383,6 +383,10 @@ class MoexFuturesSettlement:
     def to_json(self) -> str: ...
     @classmethod
     def from_json(cls, data: typing.Any) -> typing.Any: ...
+    @staticmethod
+    def latest_visible(
+        rows: typing.Sequence[MoexFuturesSettlement], as_of_ns: int
+    ) -> list[MoexFuturesSettlement]: ...
     def indicative_price_kopecks(
         self,
         terms_json: str,
@@ -572,6 +576,10 @@ class MoexIndicativeRate:
     @classmethod
     def from_json(cls, data: typing.Any) -> typing.Any: ...
     @staticmethod
+    def latest_visible(
+        rows: typing.Sequence[MoexIndicativeRate], as_of_ns: int
+    ) -> list[MoexIndicativeRate]: ...
+    @staticmethod
     def from_response(
         response: bytes, received_ns: int, base: str, start: str, end: str
     ) -> list[MoexIndicativeRate]: ...
@@ -711,6 +719,10 @@ class MoexOptionSettlement:
     def to_json(self) -> str: ...
     @classmethod
     def from_json(cls, data: typing.Any) -> typing.Any: ...
+    @staticmethod
+    def latest_visible(
+        rows: typing.Sequence[MoexOptionSettlement], as_of_ns: int
+    ) -> list[MoexOptionSettlement]: ...
     def indicative_price_kopecks(
         self,
         terms_json: str,

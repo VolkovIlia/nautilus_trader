@@ -1,7 +1,10 @@
 //! Shared request scope, pagination and archive checks for board-level ISS history.
+use std::collections::BTreeMap;
+
 use anyhow::Context;
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::data::HasTsInit;
 use nautilus_network::http::HttpResponse;
 use serde::Deserialize;
 use serde_json::Value;
@@ -24,6 +27,50 @@ struct Response {
     history: Table,
     #[serde(rename = "history.cursor")]
     cursor: Table,
+}
+
+pub(super) fn validate_digest(digest: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "invalid ISS source digest"
+    );
+    Ok(())
+}
+
+// Keep the full history in the catalog. Only a tie at the newest visible
+// receipt can make the answer ambiguous, regardless of iteration order.
+pub(super) fn latest_visible<'a, T, K>(
+    rows: &'a [T],
+    as_of: UnixNanos,
+    key: impl Fn(&'a T) -> anyhow::Result<K>,
+) -> anyhow::Result<Vec<T>>
+where
+    T: HasTsInit + Clone + PartialEq,
+    K: Ord,
+{
+    let mut latest = BTreeMap::new();
+
+    for row in rows.iter().filter(|row| row.ts_init() <= as_of) {
+        let (held, conflict) = latest.entry(key(row)?).or_insert((row, false));
+
+        if row.ts_init() > held.ts_init() {
+            *held = row;
+            *conflict = false;
+        } else if row.ts_init() == held.ts_init() && row != *held {
+            *conflict = true;
+        }
+    }
+
+    latest
+        .into_values()
+        .map(|(row, conflict)| {
+            anyhow::ensure!(!conflict, "ambiguous ISS observation at latest receipt");
+            Ok(row.clone())
+        })
+        .collect()
 }
 
 pub(super) fn validate(
