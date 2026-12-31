@@ -435,6 +435,12 @@ An event time after the definition receipt is invalid. The same receipt
 boundary applies to amendments and to the destination and trigger checked
 by `cache.can_release_order(order, cutoff_ns=now)`. Cancels remain available.
 
+For resting orders on those contracts, both the observation receipt and the
+simulated fill clock must precede expiration. A crossing quote stamped before
+expiration but received at expiration cannot fill a limit order or trigger
+a stop. Order cancellation and settlement still run. A final observation
+may contribute to settlement under the separate expiry price rules.
+
 For MOEX currency conversion, each leg of a windowed rate requires a
 currency definition and both prices by the cutoff. Risk checks, collateral,
 fees and portfolio valuations enforce the receipt cutoff even without an

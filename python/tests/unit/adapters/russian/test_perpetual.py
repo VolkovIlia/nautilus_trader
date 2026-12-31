@@ -1506,3 +1506,58 @@ def test_moex_contract_admission_at_definition_receipt() -> None:
     assert releases == [False, True]
     assert denied == [100]
     assert accepted == [101]
+
+
+@pytest.mark.parametrize("receipt", [499, 500, 501])
+def test_moex_resting_order_excludes_late_quote(receipt: int) -> None:
+    """
+    Distinguish the final executable quote from a late observation of the same price.
+    """
+    contract = _reused_contract(InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"), 50, 400)
+    size = Quantity.from_int(1)
+    price = Price.from_str("100")
+    limit = Price.from_str("95")
+    events = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(contract.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == 100:
+                self.submit_order(self.order_factory.limit(contract.id, OrderSide.BUY, size, limit))
+
+        def on_order_accepted(self, event) -> None:
+            events.append(("accepted", event.ts_init))
+
+        def on_order_canceled(self, event) -> None:
+            events.append(("canceled", event.ts_init))
+
+        def on_order_filled(self, event) -> None:
+            events.append(("filled", event.ts_init))
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=contract.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(
+            [
+                QuoteTick(contract.id, price, price, size, size, 100, 100),
+                QuoteTick(contract.id, limit, limit, size, size, 499, receipt),
+            ],
+        )
+        engine.run()
+    finally:
+        engine.dispose()
+
+    expiry = contract.expiration_ns
+    terminal = ("filled", receipt) if receipt < expiry else ("canceled", expiry)
+    assert events == [("accepted", 100), terminal]

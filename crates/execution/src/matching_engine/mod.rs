@@ -2533,7 +2533,8 @@ impl OrderMatchingEngine {
                     log::error!("Cannot fill expiration order {client_order_id}: {e}");
                 }
             } else {
-                self.fill_market_order(client_order_id);
+                // This synthetic settlement closes the expired position outside regular matching.
+                let _ = self.fill_market_order_with_acknowledgement(client_order_id, None);
             }
         }
     }
@@ -2624,7 +2625,7 @@ impl OrderMatchingEngine {
                 .insert(position.trader_id, position.account_id);
             self.generate_order_submitted(&order, position.account_id);
             self.generate_order_accepted(&order, venue_order_id);
-            self.fill_market_order(client_order_id);
+            let _ = self.fill_market_order_with_acknowledgement(client_order_id, None);
         }
     }
 
@@ -4532,6 +4533,23 @@ impl OrderMatchingEngine {
         self.iterate_with_mode(timestamp_ns, aggressor_side, OrderMatchMode::All);
     }
 
+    // A resting order can outlive a contract or a definition refresh. Both
+    // the observation receipt and the simulated fill must belong to this issue.
+    fn contract_allows_matching(&self, receipt: Option<UnixNanos>) -> bool {
+        self.instrument
+            .moex_derivative_lifetime()
+            .is_none_or(|window| {
+                let now = self.clock.borrow().timestamp_ns();
+                let at = receipt.unwrap_or(now);
+                !self.expiration_processed
+                    && self.instrument_close.is_none()
+                    && at <= now
+                    && window.contains(&at)
+                    && window.contains(&now)
+                    && self.instrument.definition_visible_at(at)
+            })
+    }
+
     fn iterate_with_mode(
         &mut self,
         timestamp_ns: UnixNanos,
@@ -4548,6 +4566,18 @@ impl OrderMatchingEngine {
 
         // TODO implement correct clock fixed time setting self.clock.set_time(ts_now);
         self.purge_applied_order_state();
+
+        if !self.contract_allows_matching(Some(timestamp_ns)) {
+            // A delayed observation must not defer expiration, and a future receipt
+            // must not cancel an order before the simulation clock reaches its deadline.
+            let now = self.clock.borrow().timestamp_ns();
+            self.expire_gtd_orders(now, true);
+            self.restore_fill_prices();
+            self.sync_book_prices();
+            self.check_instrument_expiration(now, self.config.defer_option_settlement, &[]);
+            self.purge_applied_order_state();
+            return;
+        }
 
         self.expire_gtd_orders(timestamp_ns, false);
         self.process_trade_queue(aggressor_side);
@@ -4592,8 +4622,7 @@ impl OrderMatchingEngine {
         // (during trade execution, transient override was used for matching)
         self.sync_book_prices();
 
-        // Process instrument expiration last so orders at the expiration tick
-        // get a chance to fill before positions are closed.
+        // Venues allowing final-tick execution settle positions after matching.
         self.check_instrument_expiration(timestamp_ns, self.config.defer_option_settlement, &[]);
         self.purge_applied_order_state();
     }
@@ -5183,6 +5212,10 @@ impl OrderMatchingEngine {
     /// The order is filled as a taker against available liquidity.
     /// Reduce-only orders are canceled if no position exists.
     pub fn fill_market_order(&mut self, client_order_id: ClientOrderId) {
+        if !self.contract_allows_matching(None) {
+            return;
+        }
+
         let _ = self.fill_market_order_with_acknowledgement(client_order_id, None);
     }
 
@@ -5377,6 +5410,10 @@ impl OrderMatchingEngine {
     ///
     /// Panics if the order has no price (design error).
     pub fn fill_limit_order(&mut self, client_order_id: ClientOrderId) {
+        if !self.contract_allows_matching(None) {
+            return;
+        }
+
         let mut order = match self.order_snapshot(client_order_id) {
             Some(order) => order,
             None => {
@@ -7922,6 +7959,10 @@ impl OrderMatchingEngine {
 
     /// Triggers a stop order, converting it to an active market or limit order.
     pub fn trigger_stop_order(&mut self, client_order_id: ClientOrderId) {
+        if !self.contract_allows_matching(None) {
+            return;
+        }
+
         let mut order = match self.order_snapshot(client_order_id) {
             Some(order) => order,
             None => {

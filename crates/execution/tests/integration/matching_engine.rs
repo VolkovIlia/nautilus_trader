@@ -32140,3 +32140,95 @@ fn test_moex_contract_stale_order_on_venue_arrival(
         matches!(events.as_slice(), [OrderEventAny::Rejected(event)] if event.reason.as_str().contains(reason))
     );
 }
+
+#[rstest]
+#[case::active(19, 19, 10, true)]
+#[case::pending_refresh(18, 18, 19, false)]
+#[case::received_refresh(19, 19, 19, true)]
+#[case::expiry_receipt(20, 20, 10, false)]
+#[case::late_receipt(21, 21, 10, false)]
+#[case::expired_clock(19, 20, 10, false)]
+fn test_moex_contract_resting_order_at_receipt(
+    #[case] receipt: u64,
+    #[case] now: u64,
+    #[case] definition: u64,
+    #[case] filled: bool,
+    #[values(OrderType::Limit, OrderType::StopMarket)] kind: OrderType,
+    account_id: AccountId,
+    test_clock: Rc<RefCell<VirtualClock>>,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let handler = order_event_handler_with_cache(cache.clone());
+    let mut engine = get_order_matching_engine(
+        InstrumentAny::FuturesContract(contract.clone()),
+        Some(Rc::clone(&test_clock)),
+        Some(Rc::clone(&cache)),
+        Some(AccountType::Margin),
+        None,
+    );
+    test_clock.borrow().set_time(10.into());
+    let mut builder = OrderTestBuilder::new(kind);
+    if kind == OrderType::Limit {
+        builder.price(Price::from("100.00"));
+    } else {
+        builder
+            .trigger_price(Price::from("99.25"))
+            .trigger_type(TriggerType::BidAsk);
+    }
+    let mut order = builder
+        .ts_init(10.into())
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .submit(true)
+        .build();
+    let client_order_id = order.client_order_id();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    engine.process_order(&mut order, account_id);
+    assert!(engine.order_exists(client_order_id));
+    clear_order_event_handler_messages(&handler);
+    contract.ts_init = definition.into();
+    engine
+        .update_instrument(InstrumentAny::FuturesContract(contract))
+        .unwrap();
+    test_clock.borrow().set_time(now.into());
+    engine.process_quote_tick(&QuoteTick::new(
+        id,
+        Price::from("99.00"),
+        Price::from("99.50"),
+        Quantity::from(1),
+        Quantity::from(1),
+        18.into(),
+        receipt.into(),
+    ));
+    let events = get_order_event_handler_messages(&handler);
+
+    if filled {
+        assert!(
+            matches!(events.last(), Some(OrderEventAny::Filled(_))),
+            "{events:?}"
+        );
+    } else if now >= 20 {
+        assert!(
+            matches!(events.as_slice(), [OrderEventAny::Canceled(_)]),
+            "{events:?}"
+        );
+        assert!(!engine.order_exists(client_order_id));
+    } else {
+        assert!(events.is_empty());
+        assert!(engine.order_exists(client_order_id));
+
+        if kind == OrderType::Limit {
+            engine.fill_limit_order(client_order_id);
+        } else {
+            engine.trigger_stop_order(client_order_id);
+        }
+        assert!(get_order_event_handler_messages(&handler).is_empty());
+    }
+}
