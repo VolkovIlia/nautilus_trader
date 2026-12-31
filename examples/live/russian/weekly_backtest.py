@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from decimal import localcontext
 from pathlib import Path
 from statistics import mean
 from statistics import median
@@ -201,13 +202,24 @@ def run_fold(
                     node=node,
                 )
 
+        with localcontext(prec=50):
+            commission = Decimal(0)
+
+            for order in cache.orders(instrument_id=symbol):
+                for currency, amount in order.commissions().items():
+                    if currency != RUB:
+                        raise RuntimeError("Unexpected commission currency in RUB backtest")
+                    commission += amount.as_decimal()
+            net = actual - STARTING_CASH
+
         return {
             **candidate,
             **({"max_entry_units": max_entry_units} if max_entry_units is not None else {}),
             **({"max_entry_rub": str(max_entry_rub)} if max_entry_rub is not None else {}),
             "window": list(window),
             "fee": str(fee),
-            "net_pnl_rub": str(actual - STARTING_CASH),
+            "net_pnl_rub": str(net),
+            "commission_rub": str(commission),
             "final_cash_rub": str(actual),
             "closed_positions": result.total_positions,
             "orders": result.total_orders,

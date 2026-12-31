@@ -173,6 +173,14 @@ when the broker supplies no observations.
 
 ## Archived events
 
+Set `--parquet` for stdio or `parquet` for HTTPS. Start with
+`catalog.series(kind="bars")`. It returns up to 100 accessible series
+per page. Increase `offset` by 100 until a short page arrives. Use the same
+`kind` and `instrument_id` in `catalog.coverage`. Include `interval` only for
+bars. Other kinds are `quotes`, `trades`, `depth`, `status`, `greeks` and
+`funding`. A file range can contain gaps. The separate `archives.list` tool
+requires permission to read private order journals.
+
 With a Parquet catalog configured, use `market.quotes`, `market.trades`,
 `market.depth`, `market.status` and `derivatives.greeks` for native records.
 Supply a unique MOEX instrument ID and UTC nanosecond strings for `start_ns`
@@ -181,7 +189,10 @@ most 60 seconds. Read an immutable snapshot when paging by zero-based `offset`
 in increments of 100. Empty results indicate no archived rows in the range.
 Concurrent prints retain their individual trade IDs. Prices, sizes, nanosecond
 times and sequence numbers are decimal strings. Greeks use the native floating
-point convention reported with each observation.
+point convention reported with each observation. Use `derivatives.funding`
+with the same paging rules for up to 31 days per request. Rates and the
+optional next funding timestamp come directly from archived updates.
+An empty series provides no evidence of a zero rate.
 
 ## Weekly cash research
 
@@ -191,7 +202,7 @@ SQLite file in a private local directory. Run the server and worker under an
 account with read-only access to the dataset and no broker credentials.
 
 ```bash
-python/.venv/bin/python -m nautilus_mcp.server "$GRID" --jobs "$DB" --dataset "$REVISION"
+python/.venv/bin/python -m nautilus_mcp.server "$GRID" --parquet "$CATALOG" --jobs "$DB" --dataset "$REVISION"
 python/.venv/bin/python examples/live/russian/weekly_worker.py "$DB" "$REVISION" "$CATALOG"
 ```
 
@@ -199,6 +210,14 @@ These are separate processes. For HTTPS set `jobs`, `dataset` and `researchers`
 in the server TOML. Each researcher must also be a reader and have both
 `read` and `research` token scopes. Jobs are private to issuer, subject and
 OAuth client. Local stdio processes sharing a database share one local owner.
+
+Use `system.configuration` to distinguish `research_access=not_configured`
+from `permission_required`. Only authorized researchers see the dataset
+and `research_worker_last_poll_ns`. An empty timestamp means no worker poll
+was recorded for this revision. A timestamp records a past queue check,
+including from one-shot workers. An active fold can take up to 180 seconds.
+Use `backtest.result` to verify actual completion. Market data, paper and
+account access are configured separately.
 
 Call `backtest.create` with a fresh `idempotency_key` and this example `trial`.
 
@@ -235,6 +254,17 @@ the HTTPS operator settings to enable outbound market data reads for readers.
 Keep the sandbox token in a private file on the server. Use a separate service
 from the research worker. The tools accept a catalog UID. Market data requests
 share one in-flight limit per server. Account reads have separate locks.
+
+Use `market.history_bars` to pull historical candles on demand without
+a local archive or catalog write permission. Supply the catalog `uid`,
+`interval` (`1-MINUTE` or `1-HOUR`), and whole-minute UTC nanosecond strings
+for `start_ns` and `end_ns`. Request up to 240 whole periods. The window
+excludes the starting close and includes the ending close. The default source
+is `tbank_sandbox`. Choose `moex_iss` for TQBR shares. Both paths verify the
+current broker listing and lot. Check changes to historical lot sizes
+separately. The response includes the source archive digest. The receipt
+clock reflects the download. For historical replay use a versioned catalog
+with an explicit availability policy. Remote reads leave it unchanged.
 
 `market.last_price` returns the last exchange price in the broker's published
 units with separate UTC nanosecond event and receipt times. It may be stale.
@@ -349,6 +379,11 @@ Supply completed `job_ids` to the following tools.
   candidates by summed net RUB PnL over the preceding `training` weeks.
   Ties use ascending signal, fast period and slow period. The selected
   configuration is assessed on the next week. Advance one week and repeat.
+- `research.monte_carlo` draws independent weeks with replacement from
+  2 to 64 consecutive results of one rule. Supply a 32-bit unsigned `seed`
+  and 100 to 10000 `simulations` (default 1000). It reports the loss count,
+  nearest-rank percentiles of total net RUB and the 95th percentile of
+  week-end drawdown. It ignores serial dependence and intraperiod losses.
 - `optimization.stability` reports best, worst, total and positive week
   counts for one configuration over consecutive weeks. Each trial starts
   with the same capital. The total is an arithmetic sum.
@@ -629,8 +664,14 @@ support a verdict. A result never authorizes execution.
 For a cash P&L series pass 1 to 64 completed `job_ids` to `portfolio.pnl`.
 Use consecutive weeks from the same WeeklyCash configuration and dataset.
 The native runs must finish flat with no denied orders. Capital resets
-every week. Net RUB P&L is added without compounding and the reported
-drawdown covers week ends only. Paper and broker accounts are excluded.
+every week. Net RUB P&L is added without compounding. The report separates
+gross P&L, commissions, cash drawdown at week ends and peak intraperiod
+drawdown. Gross results and fees remain unknown for older jobs without
+commission records. Annualized Sharpe and Sortino use weekly returns with
+52 periods per year and a zero target. CAGR, Calmar and compounded drawdown
+describe a hypothetical reinvested series. Undefined ratios are null.
+Short samples give unreliable annual estimates. Paper and broker accounts
+are excluded.
 
 ## One-shot paper execution
 

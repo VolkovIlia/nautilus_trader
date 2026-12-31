@@ -148,6 +148,7 @@ pub struct RiskEngine {
     reservations: Vec<Reservation>,
     cash_fees: AHashMap<Venue, MakerTakerFeeModel>,
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
+    sandbox_bond_max_age_ns: AHashMap<InstrumentId, u64>,
     bond_list_routes: AHashMap<InstrumentId, BondListSubmitRoute>,
     reported_bond_routes: AHashMap<InstrumentId, AHashMap<ClientId, ReportedBondRoute>>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
@@ -213,6 +214,7 @@ impl RiskEngine {
             reservations: Vec::new(),
             cash_fees: AHashMap::new(),
             bond_submit_routes: AHashMap::new(),
+            sandbox_bond_max_age_ns: AHashMap::new(),
             bond_list_routes: AHashMap::new(),
             reported_bond_routes: AHashMap::new(),
             futures_submit_routes: AHashMap::new(),
@@ -1247,6 +1249,7 @@ impl RiskEngine {
         )?;
         self.register_bond_list_route(instrument, list)?;
         self.register_bond_modifications_route(instrument, modify)?;
+        self.sandbox_bond_max_age_ns.insert(instrument, max_age_ns);
         {
             let mut cache = self.cache.borrow_mut();
             if source.day_schedule().is_some() {
@@ -1396,11 +1399,8 @@ impl RiskEngine {
         self.validate_bond_submit(
             account, projection, &resolved, &bond, book, quote, fee_bound, clock.at,
         )?;
-        let commit_at = self.check_bond_commit_deadline(&staged, now)?;
-        anyhow::ensure!(
-            commit_at.as_u64() - clock.at.as_u64() <= max_age_ns,
-            "sandbox bond evidence expired during admission"
-        );
+        let max_age_ns = max_age_ns.min(self.bond_evidence_age_limit(command.instrument_id));
+        self.check_bond_commit_deadline(&staged, now, clock.at, max_age_ns)?;
         self.reserve_bond_submit_slot()?;
         {
             let mut cache = self.cache.borrow_mut();
@@ -1456,6 +1456,13 @@ impl RiskEngine {
         self.reserve_bond_submit_slot()
     }
 
+    fn bond_evidence_age_limit(&self, instrument: InstrumentId) -> u64 {
+        self.sandbox_bond_max_age_ns
+            .get(&instrument)
+            .copied()
+            .unwrap_or(120_000_000_000)
+    }
+
     // Evidence providers, release guards and notification reconstruction may
     // span a session boundary. Check the entire wallet just before consuming
     // rate capacity, including earlier legs of a batch and pending settlements.
@@ -1463,13 +1470,19 @@ impl RiskEngine {
         &self,
         staged: &FinancialProjection,
         started_at: UnixNanos,
-    ) -> anyhow::Result<UnixNanos> {
+        observed_at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<()> {
         let now = self.clock.try_borrow()?.timestamp_ns();
         anyhow::ensure!(
             started_at <= now && staged.next_bond_deadline().is_some_and(|at| now < at),
             "bond deadline elapsed during admission"
         );
-        Ok(now)
+        anyhow::ensure!(
+            observed_at <= now && now.as_u64() - observed_at.as_u64() <= max_age_ns,
+            "sandbox bond evidence expired during admission"
+        );
+        Ok(())
     }
 
     fn reserve_bond_submit_slot(&mut self) -> anyhow::Result<()> {
@@ -1762,7 +1775,12 @@ impl RiskEngine {
                 matches!(event, OrderEventAny::Accepted(a) if a.client_order_id == order.client_order_id)),
             "incomplete bond list acceptance"
         );
-        self.check_bond_commit_deadline(&staged, now)?;
+        self.check_bond_commit_deadline(
+            &staged,
+            now,
+            now,
+            self.bond_evidence_age_limit(command.instrument_id),
+        )?;
         anyhow::ensure!(
             self.throttler_submit.try_reserve(orders.len()),
             "exceeded bond list submission rate"
@@ -1931,7 +1949,12 @@ impl RiskEngine {
         anyhow::ensure!(events.len() == commands.len() && events.iter().zip(commands).all(|(event, cmd)|
             matches!(event, OrderEventAny::Updated(update) if update.causation_id == Some(cmd.command_id))),
             "missing native bond update");
-        self.check_bond_commit_deadline(&staged, now)?;
+        let max_age_ns = commands
+            .iter()
+            .map(|cmd| self.bond_evidence_age_limit(cmd.instrument_id))
+            .min()
+            .context("missing bond modification")?;
+        self.check_bond_commit_deadline(&staged, now, now, max_age_ns)?;
         anyhow::ensure!(
             self.throttler_modify.try_reserve(commands.len()),
             "exceeded bond modification rate"

@@ -21,6 +21,7 @@ import json
 import sys
 import time
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,9 @@ async def test_stdio(capture: Path) -> None:
             result = await client.call_tool(name, {})
             assert result.structuredContent
             assert not result.isError
+        cfg = _content(await client.call_tool("system.configuration", {}))
+        assert cfg["research_access"] == "not_configured"
+        assert not cfg["research_worker_last_poll_ns"]
         query = {"key": "figi", "value": "F"}
         result = await client.call_tool("instruments.search", query)
         assert len(_content(result)["result"]) == 3
@@ -229,6 +233,31 @@ async def test_http_authorization(capture: Path, account_config: Path) -> None:
         granted = {"sub": "analyst", "scope": "read research"}
         assert (await research_call("backtest.create", args, scope="read research"))["isError"]
         assert (await research_call("backtest.create", args, sub="analyst"))["isError"]
+        from nautilus_mcp.jobs import Queue
+
+        worker = Queue(capture.with_suffix(".db"), "weekly")
+        assert not worker.last_poll_ns()
+        assert worker.claim() is None
+        assert int(worker.last_poll_ns()) > 0
+        assert not Queue(capture.with_suffix(".db"), "other").last_poll_ns()
+
+        for claims_override in [
+            {"scope": "read research"},
+            {"sub": "analyst"},
+            granted,
+        ]:
+            cfg = (await research_call("system.configuration", {}, **claims_override))[
+                "structuredContent"
+            ]
+
+            if claims_override == granted:
+                assert cfg["research_access"] == "enabled"
+                assert cfg["research_worker_last_poll_ns"] == worker.last_poll_ns()
+            else:
+                assert cfg["research_access"] == "permission_required"
+                assert cfg["research"] == "disabled"
+                assert not cfg["research_worker_last_poll_ns"]
+
         trial = await research_call("backtest.create", args, **granted)
         job_id = trial["structuredContent"]["job_id"]
         other = await research_call(
@@ -282,6 +311,10 @@ async def test_history(capture: Path) -> None:
         tools = (await client.list_tools()).tools
         assert {t.name for t in tools} == set(MATRIX["mcp"]["read"] + MATRIX["mcp"]["parquet"])
         params = {"instrument_id": "ABC-A.MOEX", "interval": "1-MINUTE"}
+        available = _content(await client.call_tool("catalog.series", {}))["result"]
+        assert available == [params | {"kind": "bars"}]
+        assert not _content(await client.call_tool("catalog.series", {"offset": 1}))["result"]
+        assert not _content(await client.call_tool("catalog.series", {"kind": "trades"}))["result"]
         result = await client.call_tool("catalog.coverage", params)
         assert _content(result)["result"] == [[str(start), str(start + 60000000000)]]
         params.update(start_ns=str(start), end_ns=str(start + 60000000000))
@@ -508,6 +541,7 @@ def event_catalog(tmp_path: Path) -> Path:
     """
     from nautilus_trader.model import AggressorSide
     from nautilus_trader.model import BookOrder
+    from nautilus_trader.model import FundingRateUpdate
     from nautilus_trader.model import InstrumentId
     from nautilus_trader.model import InstrumentStatus
     from nautilus_trader.model import MarketStatusAction
@@ -563,6 +597,18 @@ def event_catalog(tmp_path: Path) -> Path:
             ),
         ],
     )
+    catalog.write_funding_rate_updates(
+        [
+            FundingRateUpdate(
+                symbol,
+                Decimal("-0.000123456"),
+                start,
+                start,
+                480,
+                start + 28_800_000_000_000,
+            ),
+        ],
+    )
     catalog.write_option_greeks(
         [OptionGreeks(symbol, 0.5, 0.25, 0.75, -0.5, ts_event=start, ts_init=start)],
     )
@@ -590,12 +636,32 @@ async def test_events(capture: Path, event_catalog: Path) -> None:
             ("market.depth", "sequence", str(2**53 + 1)),
             ("market.status", "is_trading", False),
             ("derivatives.greeks", "delta", 0.5),
+            ("derivatives.funding", "rate", "-0.000123456"),
         ]:
             response = await client.call_tool(tool, query)
             assert not response.isError, response.content
             rows = _content(response)["result"]
             assert rows[0][field] == expected
             assert rows[0]["ts_init"] == str(start)
+            kind = tool.partition(".")[2]
+            request = {"instrument_id": "ABC-A.MOEX", "kind": kind}
+            available = await client.call_tool("catalog.series", {"kind": kind})
+            assert _content(available)["result"] == [request | {"interval": None}]
+            coverage = await client.call_tool("catalog.coverage", request)
+            assert _content(coverage)["result"] == [[str(start), str(start)]]
+            assert (
+                await client.call_tool("catalog.coverage", request | {"interval": "1-HOUR"})
+            ).isError
+
+            if tool == "derivatives.funding":
+                assert rows[0]["next_funding_ns"] == str(start + 28_800_000_000_000)
+                assert rows[0]["interval"] == 480
+                wide = query | {"end_ns": str(start + 31 * 86400 * 10**9)}
+                assert _content(await client.call_tool(tool, wide))["result"] == rows
+                assert (
+                    await client.call_tool(tool, wide | {"end_ns": str(int(wide["end_ns"]) + 1)})
+                ).isError
+
             if tool == "market.depth":
                 assert rows[0]["asks"][0]["count"] == 2
 

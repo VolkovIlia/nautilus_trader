@@ -33,6 +33,8 @@ from nautilus_mcp.server import Catalog
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.model import AggressorSide
+from nautilus_trader.model import Bar
+from nautilus_trader.model import BarType
 from nautilus_trader.model import BookOrder
 from nautilus_trader.model import InstrumentClose
 from nautilus_trader.model import InstrumentCloseType
@@ -162,7 +164,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 5
+        assert len(tools) == 6
         for tool in tools:
             assert tool.annotations is not None
             assert tool.annotations.readOnlyHint
@@ -377,3 +379,64 @@ async def test_empty_book_reports_no_timestamp(feed: tuple[FastMCP, Mock]) -> No
         broker.order_book_depth.assert_awaited_once()
         assert "market.batch_status" in str(result.content)
         assert not result.structuredContent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["tbank_sandbox", "moex_iss"])
+async def test_history_bars(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    """
+    Query completed candles without publishing a catalog or substituting a source.
+    """
+    server, broker = feed
+    minute = 60 * 10**9
+    end = 1_700_000_000_000_000_000 // minute * minute
+    series = BarType.from_str(f"{KEY}-1-MINUTE-LAST-EXTERNAL")
+    bar = Bar(series, BID, ASK, BID, ASK, SIZE, end, end + 123)
+    history = Mock()
+    history.replay.return_value = [bar]
+    history.to_archive.return_value = ("a" * 64, b"")
+    iss = Mock()
+    iss.history = AsyncMock(return_value=history)
+    monkeypatch.setattr(market, "MoexHistoryClient", Mock(return_value=iss))
+    broker.history = AsyncMock(return_value=history)
+
+    query = {
+        "uid": "share",
+        "start_ns": str(end - minute),
+        "end_ns": str(end),
+        "interval": "1-MINUTE",
+        "source": source,
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        for override in [
+            {"start_ns": str(end - 241 * minute)},
+            {
+                "end_ns": str((NOW // minute + 1) * minute),
+                "start_ns": str(NOW // minute * minute),
+            },
+            {"uid": "invalid"},
+            {"start_ns": str(end - 1)},
+        ]:
+            assert (await client.call_tool("market.history_bars", query | override)).isError
+        broker.history.assert_not_awaited()
+        iss.history.assert_not_awaited()
+        response = await client.call_tool("market.history_bars", query)
+        assert not response.isError, response.content
+        assert response.structuredContent is not None
+        data = response.structuredContent
+        assert data["source"] == source
+        assert data["rows"][0]["ts_init"] == str(end + 123)
+        assert data["rows"][0]["close"] == str(ASK)
+        assert iss.history.await_count == int(source == "moex_iss")
+        assert broker.history.await_count == int(source == "tbank_sandbox")
+        history.replay.return_value = [bar, bar]
+        assert (await client.call_tool("market.history_bars", query)).isError
+        history.replay.side_effect = RuntimeError("private diagnostic")
+        failure = await client.call_tool("market.history_bars", query)
+        assert failure.isError
+        assert "private diagnostic" not in str(failure.content)

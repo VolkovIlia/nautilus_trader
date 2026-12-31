@@ -3158,8 +3158,10 @@ async fn test_live_node_sandbox_bond_route(
 #[rstest]
 #[case::single("submit", 2)]
 #[case::stale("submit", 1)]
-#[case::batch("list", 0)]
-#[case::replace("modify", 0)]
+#[case::batch("list", 2)]
+#[case::stale_batch("list", 1)]
+#[case::replace("modify", 2)]
+#[case::stale_replace("modify", 1)]
 #[tokio::test]
 async fn test_sandbox_bond_commit_deadline(
     #[case] operation: &str,
@@ -3170,7 +3172,7 @@ async fn test_sandbox_bond_commit_deadline(
 ) {
     use nautilus_common::messages::execution::bond::{
         BondCommandClock, BondCommandLane, BondDaySchedule, BondDaySession, BondStrategyEvidence,
-        BondSubmissionEvidence,
+        BondSubmissionEvidence, SandboxBondRoute,
     };
     use nautilus_model::financial::{
         CashAuthority, ExactMoney, FinancialProjection, FinancialScope, PublishedBondQuote,
@@ -3301,7 +3303,7 @@ async fn test_sandbox_bond_commit_deadline(
         clock.clone(),
         cache.clone(),
     );
-    let evidence = Evidence {
+    let evidence = Rc::new(Evidence {
         clock: clock.clone(),
         finish,
         modifying: operation == "modify",
@@ -3316,7 +3318,18 @@ async fn test_sandbox_bond_commit_deadline(
             }],
         )
         .unwrap(),
-    };
+    });
+    let book = Rc::new(book);
+    risk.register_sandbox_bond_route(SandboxBondRoute {
+        instrument: id,
+        account: account_id,
+        projection: ledger.clone(),
+        lane: lane.clone(),
+        book: book.clone(),
+        evidence: evidence.clone(),
+        max_age_ns,
+    })
+    .unwrap();
 
     let mut orders = Vec::new();
     for name in ["FIRST", "SECOND"] {
@@ -3393,8 +3406,14 @@ async fn test_sandbox_bond_commit_deadline(
             .borrow_mut()
             .add_order_list(list.order_list.clone())
             .unwrap();
-        let reserved =
-            risk.reserve_bond_list(account_id, &mut projection, &lane, &book, &evidence, &list);
+        let reserved = risk.reserve_bond_list(
+            account_id,
+            &mut projection,
+            &lane,
+            &book,
+            evidence.as_ref(),
+            &list,
+        );
 
         if operation == "modify" {
             reserved.unwrap();
@@ -3418,7 +3437,7 @@ async fn test_sandbox_bond_commit_deadline(
                 &mut projection,
                 &lane,
                 &book,
-                &evidence,
+                evidence.as_ref(),
                 &changes,
             )
             .map(|_| ())
@@ -3430,7 +3449,7 @@ async fn test_sandbox_bond_commit_deadline(
     let modified = operation == "modify";
     let before = if modified { 2 } else { 0 };
 
-    let stale = operation == "submit" && finish.as_u64() - now.as_u64() > max_age_ns;
+    let stale = finish.as_u64() - now.as_u64() > max_age_ns;
     if finish.as_u64() < 5 && !stale {
         result.unwrap();
         assert_eq!(projection.revision(), before + orders.len() as u64);

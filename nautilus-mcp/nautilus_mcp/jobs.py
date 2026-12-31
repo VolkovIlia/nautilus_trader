@@ -90,6 +90,7 @@ class Outcome(BaseModel):
     closed_positions: int
     orders: int
     denied_orders: int
+    commission_rub: str | None = None
 
 
 class Job(BaseModel):
@@ -138,6 +139,9 @@ class Queue:
         self.dataset = dataset
         with closing(sqlite3.connect(path)) as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS worker_polls (
+                dataset TEXT PRIMARY KEY, polled_ns INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, principal TEXT NOT NULL, dataset TEXT NOT NULL,
                 trial TEXT NOT NULL, created INTEGER NOT NULL, status TEXT NOT NULL,
@@ -297,6 +301,17 @@ class Queue:
             )
             return tickets
 
+    def last_poll_ns(self) -> str:
+        """
+        Return the last worker poll for this revision, or an empty string if unseen.
+        """
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT polled_ns FROM worker_polls WHERE dataset=?",
+                (self.dataset,),
+            ).fetchone()
+        return str(row[0]) if row else ""
+
     def claim(self) -> tuple[Job, str] | None:
         """
         Reclaim abandoned work after a five minute lease.
@@ -304,6 +319,13 @@ class Queue:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())
+            db.execute(
+                """INSERT INTO worker_polls VALUES(?,?)
+                ON CONFLICT(dataset) DO UPDATE SET polled_ns=excluded.polled_ns
+                WHERE excluded.polled_ns - worker_polls.polled_ns >= 10000000000
+                   OR excluded.polled_ns < worker_polls.polled_ns""",
+                (self.dataset, time.time_ns()),
+            )
             row = db.execute(
                 """SELECT principal,id FROM jobs WHERE dataset=? AND
                 (status='queued' OR (status='running' AND expires<=?)) ORDER BY created LIMIT 1""",

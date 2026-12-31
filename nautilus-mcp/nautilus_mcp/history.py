@@ -30,7 +30,9 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from pydantic import Field
 
+from nautilus_trader.model import Bar
 from nautilus_trader.model import BookOrder
+from nautilus_trader.model import FundingRateUpdate
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OptionGreeks
@@ -46,6 +48,29 @@ READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=F
 DAY_NS = 86400 * 10**9
 
 
+Kind = Literal["bars", "quotes", "trades", "depth", "status", "greeks", "funding"]
+
+DATA_TYPES = {
+    "bars": NautilusDataType.Bar,
+    "quotes": NautilusDataType.QuoteTick,
+    "trades": NautilusDataType.TradeTick,
+    "depth": NautilusDataType.OrderBookDepth,
+    "status": NautilusDataType.InstrumentStatus,
+    "greeks": NautilusDataType.OptionGreeks,
+    "funding": NautilusDataType.FundingRateUpdate,
+}
+
+
+class Series(BaseModel):
+    """
+    Identify one available market data series without exposing storage paths.
+    """
+
+    instrument_id: str
+    kind: Kind
+    interval: Interval | None
+
+
 class Candle(BaseModel):
     """
     Preserve native precision and both timestamps on JSON transports.
@@ -58,6 +83,21 @@ class Candle(BaseModel):
     low: str
     close: str
     volume: str
+
+    @classmethod
+    def from_bar(cls, row: Bar) -> "Candle":
+        """
+        Preserve decimal precision for archived and on-demand observations.
+        """
+        return cls(
+            ts_event=str(row.ts_event),
+            ts_init=str(row.ts_init),
+            open=str(row.open),
+            high=str(row.high),
+            low=str(row.low),
+            close=str(row.close),
+            volume=str(row.volume),
+        )
 
 
 class Export(BaseModel):
@@ -83,10 +123,53 @@ class Dataset(BaseModel):
     max_lag_ns: str
 
 
-def _series(identifiers: set[str], instrument_id: str, interval: Interval) -> str:
+def _check_instrument(identifiers: set[str], instrument_id: str) -> None:
     if instrument_id not in identifiers or not re.fullmatch(r"[a-zA-Z0-9_-]+\.MOEX", instrument_id):
         raise ValueError("Unknown MOEX instrument")
+
+
+def _series(identifiers: set[str], instrument_id: str, interval: Interval) -> str:
+    _check_instrument(identifiers, instrument_id)
     return f"{instrument_id}-{interval}-LAST-EXTERNAL"
+
+
+def _register_series(server: FastMCP, directory: Path, identifiers: set[str]) -> None:
+    @server.tool(name="catalog.series", annotations=READ)
+    def series(
+        kind: Kind = "bars",
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> list[Series]:
+        """
+        List up to 100 archived market series in identifier order.
+        """
+        try:
+            catalog = ParquetDataCatalog(str(directory))
+            names = catalog.list_instruments(DATA_TYPES[kind])
+        except (OSError, RuntimeError, ValueError):
+            raise ValueError("Catalog metadata unavailable") from None
+        result = []
+
+        for identifier in sorted(names):
+            name = identifier
+            interval: Interval | None = None
+
+            if kind == "bars":
+                if name.endswith("-1-HOUR-LAST-EXTERNAL"):
+                    interval = "1-HOUR"
+                elif name.endswith("-1-MINUTE-LAST-EXTERNAL"):
+                    interval = "1-MINUTE"
+                else:
+                    continue
+                name = name.removesuffix(f"-{interval}-LAST-EXTERNAL")
+
+            if name in identifiers and re.fullmatch(r"[a-zA-Z0-9_-]+\.MOEX", name):
+                if offset:
+                    offset -= 1
+                    continue
+                result.append(Series(instrument_id=name, kind=kind, interval=interval))
+                if len(result) == PAGE_SIZE:
+                    break
+        return result
 
 
 def register_history(server: FastMCP, directory: Path, identifiers: set[str]) -> None:
@@ -98,18 +181,28 @@ def register_history(server: FastMCP, directory: Path, identifiers: set[str]) ->
 
     _register_events(server, EventReader(directory, identifiers))
 
+    _register_series(server, directory, identifiers)
+
     @server.tool(name="catalog.coverage", annotations=READ)
-    def coverage(instrument_id: str, interval: Interval) -> list[tuple[str, str]]:
+    def coverage(
+        instrument_id: str,
+        interval: Interval | None = None,
+        kind: Kind = "bars",
+    ) -> list[tuple[str, str]]:
         """
         Return file intervals as UTC nanoseconds.
 
-        Intervals may contain gaps.
+        Supply an interval only for bars. File ranges may contain gaps.
 
         """
-        identifier = _series(identifiers, instrument_id, interval)
+        if (kind == "bars") != (interval is not None):
+            raise ValueError("Supply an interval only for bars")
+        _check_instrument(identifiers, instrument_id)
+        identifier = _series(identifiers, instrument_id, interval) if interval else instrument_id
+        data_type = DATA_TYPES[kind]
         try:
             catalog = ParquetDataCatalog(str(directory))
-            intervals = catalog.get_intervals(NautilusDataType.Bar, identifier)
+            intervals = catalog.get_intervals(data_type, identifier)
         except (OSError, RuntimeError, ValueError):
             raise ValueError("Catalog metadata unavailable") from None
         return [(str(start), str(end)) for start, end in intervals]
@@ -145,18 +238,7 @@ def register_history(server: FastMCP, directory: Path, identifiers: set[str]) ->
         records = sorted(records, key=lambda row: (row.ts_init, row.ts_event))
         if len({row.ts_event for row in records}) != len(records):
             raise ValueError("Conflicting or duplicate bar times")
-        return [
-            Candle(
-                ts_event=str(row.ts_event),
-                ts_init=str(row.ts_init),
-                open=str(row.open),
-                high=str(row.high),
-                low=str(row.low),
-                close=str(row.close),
-                volume=str(row.volume),
-            )
-            for row in records
-        ]
+        return [Candle.from_bar(row) for row in records]
 
     _register_extracts(server, identifiers, bars)
 
@@ -237,6 +319,16 @@ class Observation(BaseModel):
 
     ts_event: str
     ts_init: str
+
+
+class Funding(Observation):
+    """
+    Preserve the original funding rate, interval and optional next event.
+    """
+
+    rate: str
+    interval: int | None
+    next_funding_ns: str | None
 
 
 class Quote(Observation):
@@ -328,7 +420,12 @@ def _levels(orders: list[BookOrder], counts: list[int]) -> list[Level]:
 
 
 def _timestamps(
-    record: QuoteTick | TradeTick | OrderBookDepth | InstrumentStatus | OptionGreeks,
+    record: QuoteTick
+    | TradeTick
+    | OrderBookDepth
+    | InstrumentStatus
+    | OptionGreeks
+    | FundingRateUpdate,
 ) -> dict[str, str]:
     return {"ts_event": str(record.ts_event), "ts_init": str(record.ts_init)}
 
@@ -350,25 +447,31 @@ class EventReader:
         self.directory = directory
         self.identifiers = identifiers
 
-    def page[T: (QuoteTick, TradeTick, OrderBookDepth, InstrumentStatus, OptionGreeks)](
+    def page[
+        T: (
+            QuoteTick,
+            TradeTick,
+            OrderBookDepth,
+            InstrumentStatus,
+            OptionGreeks,
+            FundingRateUpdate,
+        ),
+    ](
         self,
         query: Callable[..., list[T]],
         instrument_id: str,
-        start_ns: str,
-        end_ns: str,
+        window: tuple[str, str],
         offset: int,
+        *,
+        max_window_ns: int = MAX_WINDOW_NS,
     ) -> list[T]:
         """
         Check storage boundaries and return up to 100 observations.
         """
-        if instrument_id not in self.identifiers or not re.fullmatch(
-            r"[a-zA-Z0-9_-]+\.MOEX",
-            instrument_id,
-        ):
-            raise ValueError("Unknown MOEX instrument")
-        start, end = int(start_ns), int(end_ns)
-        if not 0 < end - start <= MAX_WINDOW_NS or end > 2**63 - 1:
-            raise ValueError("Expected a time range of at most 60 seconds")
+        _check_instrument(self.identifiers, instrument_id)
+        start, end = map(int, window)
+        if not 0 < end - start <= max_window_ns or end > 2**63 - 1:
+            raise ValueError(f"Expected a time range of at most {max_window_ns // 10**9} seconds")
         try:
             catalog = ParquetDataCatalog(str(self.directory))
             records = query(catalog, [instrument_id], start, end - 1)
@@ -405,8 +508,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
             for row in reader.page(
                 ParquetDataCatalog.query_quotes,
                 instrument_id,
-                start_ns,
-                end_ns,
+                (start_ns, end_ns),
                 offset,
             )
         ]
@@ -432,8 +534,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
             for row in reader.page(
                 ParquetDataCatalog.query_trades,
                 instrument_id,
-                start_ns,
-                end_ns,
+                (start_ns, end_ns),
                 offset,
             )
         ]
@@ -459,8 +560,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
             for row in reader.page(
                 ParquetDataCatalog.query_order_book_depths,
                 instrument_id,
-                start_ns,
-                end_ns,
+                (start_ns, end_ns),
                 offset,
             )
         ]
@@ -488,9 +588,36 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
             for row in reader.page(
                 ParquetDataCatalog.query_instrument_statuses,
                 instrument_id,
-                start_ns,
-                end_ns,
+                (start_ns, end_ns),
                 offset,
+            )
+        ]
+
+    @server.tool(name="derivatives.funding", annotations=READ)
+    def funding(
+        instrument_id: str,
+        start_ns: Nanos,
+        end_ns: Nanos,
+        offset: Offset = 0,
+    ) -> list[Funding]:
+        """
+        Read 100 archived funding updates by UTC ts_init in [start,end), up to 31 days.
+        """
+        return [
+            Funding(
+                **_timestamps(row),
+                rate=str(row.rate),
+                interval=row.interval,
+                next_funding_ns=str(row.next_funding_ns)
+                if row.next_funding_ns is not None
+                else None,
+            )
+            for row in reader.page(
+                ParquetDataCatalog.query_funding_rate_updates,
+                instrument_id,
+                (start_ns, end_ns),
+                offset,
+                max_window_ns=31 * DAY_NS,
             )
         ]
 
@@ -522,8 +649,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
             for row in reader.page(
                 ParquetDataCatalog.query_option_greeks,
                 instrument_id,
-                start_ns,
-                end_ns,
+                (start_ns, end_ns),
                 offset,
             )
         ]

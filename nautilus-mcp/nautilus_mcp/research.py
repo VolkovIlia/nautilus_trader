@@ -16,10 +16,12 @@
 Evaluate bounded grids of independently funded weekly cash backtests.
 """
 
+import asyncio
 from datetime import date
 from datetime import timedelta
 from decimal import Decimal
 from decimal import localcontext
+from random import Random
 from typing import Annotated
 from typing import Literal
 
@@ -37,6 +39,7 @@ from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import Tickets
 from nautilus_mcp.jobs import Trial
 from nautilus_mcp.jobs import research_principal
+from nautilus_mcp.pnl import weekly_cash_results
 
 
 Weeks = Annotated[int, Field(ge=1, le=MAX_TRIALS, strict=True)]
@@ -105,6 +108,24 @@ class Stability(BaseModel):
     total_pnl_rub: str
 
 
+class MonteCarlo(BaseModel):
+    """
+    Summarize weekly bootstrap paths and retain their exact replay inputs.
+    """
+
+    dataset: str
+    job_ids: list[JobId]
+    seed: int
+    simulations: int
+    weeks: int
+    observed_total_pnl_rub: str
+    loss_paths: int
+    total_pnl_p05_rub: str
+    total_pnl_p50_rub: str
+    total_pnl_p95_rub: str
+    max_week_end_drawdown_p95_rub: str
+
+
 class Sensitivity(BaseModel):
     """
     Compare trials differing in one input with the first as baseline.
@@ -165,6 +186,45 @@ def _folds(jobs: list[Job], training: int) -> list[Fold]:
     return result
 
 
+def _bootstrap(jobs: list[Job], seed: int, simulations: int) -> MonteCarlo:
+    series = weekly_cash_results(jobs)
+    amounts = [Decimal(week.net_pnl_rub) for week in series.weeks]
+    count = len(amounts)
+    rng = Random(seed)  # noqa: S311 - Reproduce bootstrap samples from the supplied seed
+    totals = []
+    drawdowns = []
+
+    with localcontext(prec=50):
+        for _ in range(simulations):
+            total = peak = worst = Decimal(0)
+            for _ in range(count):
+                total += amounts[rng.randrange(count)]
+                peak = max(peak, total)
+                worst = max(worst, peak - total)
+            totals.append(total)
+            drawdowns.append(worst)
+    totals.sort()
+    drawdowns.sort()
+
+    def percentile(values: list[Decimal], percent: int) -> str:
+        # Use the nearest rank so every reported amount belongs to an actual path
+        return format(values[(percent * simulations - 1) // 100], "f")
+
+    return MonteCarlo(
+        dataset=jobs[0].dataset,
+        job_ids=[week.job_id for week in series.weeks],
+        seed=seed,
+        simulations=simulations,
+        weeks=count,
+        observed_total_pnl_rub=series.total_net_pnl_rub,
+        loss_paths=sum(total < 0 for total in totals),
+        total_pnl_p05_rub=percentile(totals, 5),
+        total_pnl_p50_rub=percentile(totals, 50),
+        total_pnl_p95_rub=percentile(totals, 95),
+        max_week_end_drawdown_p95_rub=percentile(drawdowns, 95),
+    )
+
+
 def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> None:
     """
     Bind the same research permission and owner isolation as the individual job tools.
@@ -190,6 +250,25 @@ def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> N
         Rank by prior net RUB PnL and evaluate on the following week.
         """
         return _folds(completed(job_ids), training)
+
+    @server.tool(name="research.monte_carlo", annotations=READ)
+    async def monte_carlo(
+        job_ids: Ids,
+        seed: Annotated[int, Field(ge=0, le=4_294_967_295, strict=True)],
+        simulations: Annotated[int, Field(ge=100, le=10_000, strict=True)] = 1000,
+    ) -> MonteCarlo:
+        """
+        Bootstrap consecutive completed weeks of one WeeklyCash configuration.
+
+        Draw equally likely net RUB results with replacement over the original horizon.
+        Weeks reset capital and are assumed independent. Report nearest rank percentiles
+        and count paths ending below zero. Drawdown uses weekly closes only. The sample
+        cannot capture unseen losses or serial dependence.
+
+        """
+        owner = research_principal(remote=remote)
+        jobs = queue.batch(owner, job_ids)
+        return await asyncio.to_thread(_bootstrap, jobs, seed, simulations)
 
     @server.tool(name="optimization.stability", annotations=READ)
     def stability(job_ids: Ids) -> Stability:

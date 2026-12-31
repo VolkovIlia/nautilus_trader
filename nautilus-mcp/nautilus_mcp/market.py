@@ -25,12 +25,18 @@ from datetime import datetime
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from typing import Annotated
+from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel
 from pydantic import Field
 
+from nautilus_mcp.catalog_write import MINUTE
+from nautilus_mcp.catalog_write import _validate
+from nautilus_mcp.history import Candle
 from nautilus_mcp.history import Depth
+from nautilus_mcp.history import Interval
+from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import Observation
 from nautilus_mcp.history import Quote
 from nautilus_mcp.history import Trade
@@ -38,8 +44,12 @@ from nautilus_mcp.history import _levels
 from nautilus_mcp.snapshots import READ
 from nautilus_mcp.snapshots import Uid
 from nautilus_mcp.snapshots import _resolve
+from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import MoexSecurity
+from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.model import BarType
 from nautilus_trader.model import InstrumentId
 
 
@@ -51,6 +61,20 @@ if TYPE_CHECKING:
 Selection = Annotated[list[Uid], Field(min_length=1, max_length=8)]
 MaxAge = Annotated[int, Field(strict=True, ge=1, le=60)]
 SECOND = 1_000_000_000
+MAX_CANDLES = 240
+
+
+class HistoricalBars(BaseModel):
+    """
+    Return exchange close times and actual download timestamps.
+    """
+
+    uid: str
+    instrument_id: str
+    source: Literal["tbank_sandbox", "moex_iss"]
+    interval: Interval
+    archive_sha256: str
+    rows: list[Candle]
 
 
 class CurrentQuote(Quote):
@@ -126,6 +150,7 @@ def register_market(
     Restrict broker reads to unique catalog listings with matching native lot sizes.
     """
     reader = _MarketReader(catalog, client, lock)
+    server.add_tool(reader.history_bars, name="market.history_bars", annotations=READ)
     server.add_tool(reader.current_quotes, name="market.current_quotes", annotations=READ)
     server.add_tool(reader.current_depth, name="market.current_depth", annotations=READ)
     server.add_tool(reader.batch_status, name="market.batch_status", annotations=READ)
@@ -179,6 +204,78 @@ class _MarketReader:
                         "Empty book without exchange timestamp. Check market.batch_status.",
                     ) from None
                 raise ValueError("Market observation unavailable or inconsistent") from None
+
+    async def history_bars(
+        self,
+        uid: Uid,
+        interval: Interval,
+        start_ns: Nanos,
+        end_ns: Nanos,
+        source: Literal["tbank_sandbox", "moex_iss"] = "tbank_sandbox",
+    ) -> HistoricalBars:
+        """
+        Pull up to 240 completed candles in (start,end] by UTC close time.
+
+        Use whole minute boundaries and a whole number of periods. MOEX ISS supports
+        TQBR shares here. T-Bank volumes use the current verified lot. Receipt times
+        reflect this download. No replay delay, catalog writes or trading.
+
+        """
+        start, end = int(start_ns), int(end_ns)
+        period = MINUTE if interval == "1-MINUTE" else 60 * MINUTE
+
+        if (
+            start <= 0
+            or start % MINUTE
+            or (end - start) % period
+            or not 0 < end - start <= MAX_CANDLES * period
+            or end > time.time_ns()
+        ):
+            raise ValueError("Invalid completed candle window")
+
+        row = _resolve(self.catalog, uid)
+        iss = source == "moex_iss"
+        if iss and (
+            row.family != "Shares"
+            or row.board != "TQBR"
+            or row.native_id != f"{row.ticker}-TQBR.MOEX"
+        ):
+            raise ValueError("Expected a TQBR share for ISS")
+
+        left = datetime.fromtimestamp(start // SECOND, UTC)
+        right = datetime.fromtimestamp(end // SECOND, UTC)
+        async with self._selection([uid]) as (provider, ids):
+            ((_, _, price, size, lot),) = provider.mappings
+            kind = BarType.from_str(f"{ids[0]}-{interval}-LAST-EXTERNAL")
+            mapping = RussianBarMapping(kind, price, size, "1" if iss else str(lot))
+            if iss:
+                history = await MoexHistoryClient(timeout_secs=12).history(
+                    MoexSecurity("stock", "shares", "TQBR", row.ticker),
+                    mapping,
+                    left,
+                    right,
+                    max_pages=8,
+                )
+            else:
+                history = await self.client.history(uid, mapping, left, right, max_requests=4)
+            records = history.replay()
+            if records:
+                _validate(records, row, period)
+
+            if len(records) > MAX_CANDLES or any(
+                bar.bar_type != kind or not start < bar.ts_event <= end for bar in records
+            ):
+                raise ValueError("Unexpected candle coverage")
+            digest, _ = history.to_archive()
+
+            return HistoricalBars(
+                uid=uid,
+                instrument_id=str(ids[0]),
+                source=source,
+                interval=interval,
+                archive_sha256=digest,
+                rows=[Candle.from_bar(bar) for bar in records],
+            )
 
     async def current_quotes(
         self,

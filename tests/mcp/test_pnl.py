@@ -115,6 +115,10 @@ async def test_reject_incomplete_inconsistent_and_mixed_trials(tmp_path: Path) -
             {"final_cash_rub": "251000"},
             {"net_pnl_rub": "1e9999"},
             {"net_pnl_rub": "NaN"},
+            {"max_drawdown": "NaN"},
+            {"max_drawdown": "1.01"},
+            {"commission_rub": "-1"},
+            {"commission_rub": "Inf"},
             {"net_pnl_rub": "1E-17"},
             {"final_cash_rub": "-1"},
         ],
@@ -177,3 +181,116 @@ async def test_check_current_research_owner_and_permissions(
 
         monkeypatch.setattr(jobs, "get_access_token", lambda: None)
         assert (await client.call_tool("portfolio.pnl", query)).isError
+
+
+@pytest.mark.asyncio
+async def test_weekly_metrics_distinguish_reset_cash_from_compounded_index(
+    tmp_path: Path,
+) -> None:
+    """
+    Check normalized returns of 1%, -2% and 4% against independent formulas.
+    """
+    queue = Queue(tmp_path / "jobs.db", "one")
+    server = FastMCP("cash")
+    register_pnl(server, queue)
+    ids = []
+
+    for i, net in enumerate(("3000", "-6000", "12000")):
+        result = _outcome(net).model_copy(
+            update={"commission_rub": "0.000000001", "max_drawdown": "0.03125"},
+        )
+        ids.append(_finish(queue, str(i), i, result))
+
+    async with create_connected_server_and_client_session(server) as client:
+        response = await client.call_tool("portfolio.pnl", {"job_ids": ids[::-1]})
+        assert not response.isError, response.content
+        data = response.structuredContent
+        assert data is not None
+        assert data["total_net_pnl_rub"] == "9000"
+        assert data["total_commission_rub"] == "0.000000003"
+        assert data["total_gross_pnl_rub"] == "9000.000000003"
+        assert data["weeks"][1]["gross_pnl_rub"] == "-5999.999999999"
+        assert data["max_intraweek_drawdown_fraction"] == "0.03125"
+        assert data["max_week_end_drawdown_rub"] == "6000"
+
+        metrics = data["metrics"]
+        assert metrics["weeks_per_year"] == 52
+        assert metrics["observations"] == 3
+        assert metrics["risk_free_rate"] == 0
+        assert metrics["annualized_sharpe_ratio"] == pytest.approx(52**0.5 / 3)
+        assert metrics["annualized_sortino_ratio"] == pytest.approx((52 * 3) ** 0.5 / 2)
+        cagr = (1.01 * 0.98 * 1.04) ** (52 / 3) - 1
+        assert metrics["compounded_cagr"] == pytest.approx(cagr)
+        assert metrics["compounded_max_drawdown_fraction"] == pytest.approx(0.02)
+        assert metrics["compounded_calmar_ratio"] == pytest.approx(cagr / 0.02)
+
+
+@pytest.mark.asyncio
+async def test_old_cash_results_and_undefined_statistics(tmp_path: Path) -> None:
+    """
+    Preserve net cash when only some weeks report fees and ratios are undefined.
+    """
+    queue = Queue(tmp_path / "jobs.db", "one")
+    server = FastMCP("cash")
+    register_pnl(server, queue)
+    prior = Outcome.model_validate(_outcome("0").model_dump(exclude={"commission_rub"}))
+    first = _finish(queue, "old", 0, prior)
+    second = _finish(queue, "new", 1, _outcome("0").model_copy(update={"commission_rub": "0"}))
+
+    async with create_connected_server_and_client_session(server) as client:
+        for ids in ([first], [first, second]):
+            response = await client.call_tool("portfolio.pnl", {"job_ids": ids})
+            assert not response.isError, response.content
+            data = response.structuredContent
+            assert data is not None
+            assert data["total_commission_rub"] is None
+            assert data["total_gross_pnl_rub"] is None
+            assert data["weeks"][0]["commission_rub"] is None
+            assert data["total_net_pnl_rub"] == "0"
+            metrics = data["metrics"]
+            assert metrics["annualized_sharpe_ratio"] is None
+            assert metrics["annualized_sortino_ratio"] is None
+            assert metrics["compounded_calmar_ratio"] is None
+            assert metrics["compounded_cagr"] == (None if len(ids) == 1 else 0)
+
+
+@pytest.mark.parametrize(("fee", "commission"), [("0.0005", "100.68"), ("0.0", "0")])
+def test_native_commission_attribution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fee: str,
+    commission: str,
+) -> None:
+    """
+    Recover the same gross round-trip P&L with and without execution fees.
+    """
+    from nautilus_mcp.pnl import weekly_cash_results
+    from test_registry import TRIAL
+    from test_registry import _catalog
+    from test_research_native import EXAMPLES
+
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    from examples.live.russian.weekly_backtest import run_fold
+
+    root = tmp_path / "catalog"
+    _catalog(root)
+    trial = Trial.model_validate(TRIAL | {"fee": fee})
+    report = run_fold(
+        root,
+        trial.instrument_id,
+        trial.signal,
+        trial.fast,
+        trial.slow,
+        trial.window(),
+        Decimal(fee),
+    )
+    queue = Queue(tmp_path / "jobs.db", "one")
+    job = _finish(queue, "native", 0, Outcome.model_validate(report), changes=trial.model_dump())
+    results = weekly_cash_results(queue.batch("stdio", [job]))
+    assert results.total_commission_rub is not None
+    assert results.total_gross_pnl_rub is not None
+    assert Decimal(results.total_commission_rub) == Decimal(commission)
+    assert Decimal(results.total_gross_pnl_rub) == 400
+    assert Decimal(results.total_net_pnl_rub) == 400 - Decimal(commission)
+    assert results.metrics.annualized_sharpe_ratio is None
+    assert results.metrics.compounded_calmar_ratio is None

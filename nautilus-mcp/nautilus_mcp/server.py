@@ -420,6 +420,18 @@ def _research_access(*, remote: bool) -> bool:
     return bool(token and token.subject and "research" in token.scopes)
 
 
+def _research_configuration(queue: Queue | None, *, remote: bool) -> dict[str, str]:
+    allowed = queue is not None and _research_access(remote=remote)
+
+    return {
+        "research": queue.dataset if queue and allowed else "disabled",
+        "research_access": "enabled"
+        if allowed
+        else ("permission_required" if queue else "not_configured"),
+        "research_worker_last_poll_ns": queue.last_poll_ns() if queue and allowed else "",
+    }
+
+
 def _register_workflows(
     server: FastMCP,
     catalog: Catalog,
@@ -521,7 +533,7 @@ def register(
             "expiry_aliases": ",".join(recovery(expiry=True)) if recovery else "",
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
-            "research": queue.dataset if queue and _research_access(remote=remote) else "disabled",
+            **_research_configuration(queue, remote=remote),
             "trading": "paper" if paper and paper_principal(remote=remote) else "disabled",
         }
 

@@ -95,6 +95,7 @@ market = [
   "current_quotes",
   "current_depth",
   "recent_trades",
+  "history_bars",
   "bars",
   "quotes",
   "depth",
@@ -107,8 +108,15 @@ market = [
   "last_price",
   "session_close",
 ]
-catalog = ["import", "export", "coverage", "quality"]
-research = ["evaluate", "data", "hypothesis", "split", "walk_forward"]
+catalog = ["series", "import", "export", "coverage", "quality"]
+research = [
+  "evaluate",
+  "data",
+  "hypothesis",
+  "split",
+  "walk_forward",
+  "monte_carlo"
+]
 backtest = ["batch_result", "create", "run", "stop", "result", "compare"]
 optimization = ["grid", "sensitivity", "stability"]
 strategy = ["register", "configure", "start", "pause", "stop"]
@@ -139,6 +147,7 @@ risk = ["limits", "margin", "leverage", "halt", "cancel_owned"]
 derivatives = [
   "chain",
   "greeks",
+  "funding",
   "variation_margin",
   "exercise",
   "expiry",
@@ -402,6 +411,7 @@ snapshots = [
   "market.current_quotes",
   "market.current_depth",
   "market.recent_trades",
+  "market.history_bars",
   "market.batch_status",
   "market.session_close",
 ]
@@ -412,6 +422,7 @@ research = [
   "backtest.batch_result",
   "research.split",
   "research.walk_forward",
+  "research.monte_carlo",
   "optimization.grid",
   "optimization.stability",
   "optimization.sensitivity",
@@ -425,12 +436,14 @@ parquet = [
   "catalog.export",
   "research.data",
   "catalog.coverage",
+  "catalog.series",
   "market.bars",
   "market.quotes",
   "market.trades",
   "market.depth",
   "market.status",
   "derivatives.greeks",
+  "derivatives.funding",
 ]
 read = [
   "derivatives.exercise",
