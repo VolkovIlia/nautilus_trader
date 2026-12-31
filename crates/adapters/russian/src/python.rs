@@ -26,8 +26,8 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{
-        Bar, BarType, BlackScholesGreeksResult, InstrumentClose, InstrumentStatus, QuoteTick,
-        TradeTick,
+        Bar, BarType, BlackScholesGreeksResult, InstrumentClose, InstrumentStatus, OrderBookDepth,
+        QuoteTick, TradeTick,
     },
     enums::OrderSide,
     events::{AccountState, OrderInitialized, OrderSubmitted},
@@ -334,6 +334,41 @@ impl PyMoexHistoryClient {
         .map_err(to_pyvalue_err)
     }
 
+    /// Return trades, sampled depth, two-sided quotes and the excess execution count.
+    ///
+    /// Supply a single TQBR equity day as Full Orders Log CSV with volume in shares.
+    /// The last incomplete bucket and intervals without events are omitted.
+    /// Use the historical tick and a modeled delay. Allowing excess executions
+    /// removes only the visible order and cannot recover hidden liquidity.
+    #[staticmethod]
+    #[pyo3(signature = (archive, instrument_id, date, price_increment, *, interval_secs, levels, assumed_delay_ns, allow_excess_executions=false))]
+    #[expect(clippy::too_many_arguments)]
+    fn full_order_log(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        instrument_id: InstrumentId,
+        date: &str,
+        price_increment: Price,
+        interval_secs: u32,
+        levels: usize,
+        assumed_delay_ns: u64,
+        allow_excess_executions: bool,
+    ) -> PyResult<PyFullOrderLog> {
+        let day = derivative_date(date)?;
+        let sampling = crate::moex::FullOrderLogSampling {
+            interval_secs,
+            levels,
+            assumed_delay_ns,
+            allow_excess_executions,
+        };
+        let log = py
+            .detach(|| {
+                crate::moex::full_order_log(archive, instrument_id, day, price_increment, sampling)
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok((log.trades, log.depths, log.quotes, log.excess_executions))
+    }
+
     /// Download verified RFUD archive bytes and their SHA-256 digest.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
     fn futures_archive<'py>(
@@ -605,6 +640,8 @@ impl PyMoexHistoryClient {
         })
     }
 }
+
+type PyFullOrderLog = (Vec<TradeTick>, Vec<OrderBookDepth>, Vec<QuoteTick>, usize);
 
 type PyBondListing = (
     InstrumentId,

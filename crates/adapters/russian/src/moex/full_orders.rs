@@ -53,6 +53,26 @@ struct Print {
     volume: u64,
 }
 
+mod depth;
+
+pub use depth::{FullOrderLog, FullOrderLogSampling, full_order_log};
+
+struct Row {
+    sequence: u64,
+    time: u64,
+    buy: bool,
+    order: u64,
+    action: Action,
+    limit: Decimal,
+    volume: u64,
+}
+
+enum Action {
+    Add,
+    Cancel,
+    Execute,
+}
+
 /// Decode one TQBR share's daily Full Orders Log CSV, with or without a leading DATE column.
 ///
 /// Supply the historical price increment and Moscow trading day. Volumes are shares.
@@ -70,6 +90,24 @@ pub fn full_order_log_trades(
     day: Date,
     price_increment: Price,
     assumed_delay_ns: u64,
+) -> anyhow::Result<Vec<TradeTick>> {
+    decode(
+        archive,
+        instrument_id,
+        day,
+        price_increment,
+        assumed_delay_ns,
+        |_| Ok(()),
+    )
+}
+
+fn decode(
+    archive: &[u8],
+    instrument_id: InstrumentId,
+    day: Date,
+    price_increment: Price,
+    assumed_delay_ns: u64,
+    mut observe: impl FnMut(&Row) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<TradeTick>> {
     let name = instrument_id.to_string();
     let ticker = name
@@ -137,14 +175,31 @@ pub fn full_order_log_trades(
         let time = time_ns(time, micros)?;
         let limit = price(limit, tick)?;
 
-        if matches!(action, "0" | "1") {
+        let event = start.checked_add(time).context("event overflow")?;
+        let row = Row {
+            sequence,
+            time: event,
+            buy: side == "B",
+            order,
+            action: match action {
+                "0" => Action::Cancel,
+                "1" => Action::Add,
+                "2" => Action::Execute,
+                _ => anyhow::bail!("unknown action"),
+            },
+            limit,
+            volume,
+        };
+
+        observe(&row)?;
+
+        if !matches!(row.action, Action::Execute) {
             anyhow::ensure!(
                 trade.is_empty() && execution.is_empty(),
                 "unexpected execution fields"
             );
             continue;
         }
-        anyhow::ensure!(action == "2", "unknown action");
         let value = price(execution, tick)?;
         anyhow::ensure!(
             value > Decimal::ZERO
@@ -173,7 +228,6 @@ pub fn full_order_log_trades(
         anyhow::ensure!(seen.insert(print.id), "duplicate trade");
         anyhow::ensure!(time >= previous, "unordered trades");
         previous = time;
-        let event = start.checked_add(time).context("event overflow")?;
         let init = event
             .checked_add(assumed_delay_ns)
             .context("delay overflow")?;

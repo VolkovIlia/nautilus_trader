@@ -19810,3 +19810,136 @@ def test_moex_full_order_log_retains_exchange_prints_and_historical_moscow_offse
             tick,
             assumed_delay_ns=0,
         )
+
+
+def test_moex_full_order_log_replays_native_depth_quotes_and_trades(tmp_path: Path) -> None:
+    """
+    Round-trip a partial fill across a sampling boundary through native Parquet.
+    """
+    archive = (
+        b"NO,SECCODE,BUYSELL,TIME,ORDERNO,ACTION,PRICE,VOLUME,TRADENO,TRADEPRICE\n"
+        b"1,SBER,S,100000000001,10,1,71.25,40,,\n"
+        b"2,SBER,S,100000000002,11,1,71.25,30,,\n"
+        b"3,SBER,B,100000000003,12,1,71.20,20,,\n"
+        b"4,SBER,B,100001000000,13,1,0,10,,\n"
+        b"5,SBER,B,100001000000,13,2,0,10,55,71.25\n"
+        b"6,SBER,S,100001000000,10,2,71.25,10,55,71.25\n"
+        b"7,SBER,B,100002000000,12,0,71.20,20,,\n"
+    )
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    tick = Price.from_str("0.01")
+    trades, depths, quotes, excess = MoexHistoryClient.full_order_log(
+        archive,
+        instrument,
+        "2026-03-02",
+        tick,
+        interval_secs=1,
+        levels=10,
+        assumed_delay_ns=456,
+    )
+    assert excess == 0
+    assert len(trades) == 1
+    assert len(depths) == len(quotes) == 2
+    assert depths[0].ts_init == trades[0].ts_init
+    assert depths[0].ts_event < depths[0].ts_init
+    assert depths[1].ts_init - trades[0].ts_init == 1_000_000_000
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_order_book_depths(depths)
+    catalog.write_quotes(quotes)
+    catalog.write_trades(trades)
+
+    stored = catalog.query_order_book_depths([str(instrument)])
+    assert [row.sequence for row in stored] == [3, 6]
+    assert [row.ask_counts[0] for row in stored] == [2, 2]
+    assert [str(row.asks[0].size) for row in stored] == ["70", "60"]
+    assert [row.ask_size for row in catalog.query_quotes([str(instrument)])] == [
+        row.asks[0].size for row in stored
+    ]
+    assert catalog.query_trades([str(instrument)]) == trades
+    with pytest.raises(ValueError, match="execution exceeds visible size"):
+        MoexHistoryClient.full_order_log(
+            archive.replace(b"71.25,40,,", b"71.25,5,,"),
+            instrument,
+            "2026-03-02",
+            tick,
+            interval_secs=1,
+            levels=10,
+            assumed_delay_ns=456,
+        )
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_moex_full_order_log_reaches_strategy_at_bucket_close(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Replay sampled L2 data into the managed cache and a standard strategy.
+    """
+    equity = _cash_equity("share")
+    archive = (
+        b"NO,SECCODE,BUYSELL,TIME,ORDERNO,ACTION,PRICE,VOLUME,TRADENO,TRADEPRICE\n"
+        b"1,SBER,S,100000000001,10,1,71.25,40,,\n"
+        b"2,SBER,B,100000000002,11,1,71.20,30,,\n"
+        b"3,SBER,B,100001000000,11,0,71.20,30,,\n"
+        b"4,SBER,S,100002000000,10,0,71.25,40,,\n"
+    )
+    _, depths, _, _ = MoexHistoryClient.full_order_log(
+        archive,
+        equity.id,
+        "2026-03-02",
+        equity.price_increment,
+        interval_secs=1,
+        levels=10,
+        assumed_delay_ns=456,
+    )
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([equity])
+    catalog.write_order_book_depths(depths)
+    seen = []
+
+    class DepthProbe(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_book_depth(equity.id, BookType.L2_MBP, depth=10, managed=True)
+
+        def on_book_depth(self, depth: OrderBookDepth) -> None:
+            book = self.cache.order_book(equity.id)
+            assert book is not None
+            seen.append((depth.sequence, self.clock.timestamp_ns(), book.best_bid_price()))
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                book_type=BookType.L2_MBP,
+                base_currency=Currency.from_str("RUB"),
+                starting_balances=["2000 RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=NautilusDataType.OrderBookDepth,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=equity.id,
+            ),
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        node.add_strategy(config.id, DepthProbe(StrategyConfig()))
+        assert len(node.run()) == 1
+        assert seen == [
+            (2, 1_772_434_801_000_000_456, Price.from_str("71.20")),
+            (3, 1_772_434_802_000_000_456, None),
+        ]
+    finally:
+        node.dispose()

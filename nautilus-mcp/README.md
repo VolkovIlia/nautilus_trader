@@ -283,6 +283,49 @@ absent. Keep simulated receipt clocks separate from observed data. Serve
 the snapshot via `--parquet` with an authorized instrument reference and
 inspect `catalog.series(kind="trades")` and `catalog.coverage` first.
 
+### Reconstruct sampled equity depth
+
+For a complete single-symbol order log, use the same CSV and reference
+inputs with `MoexHistoryClient.full_order_log`. The Rust entry point is
+`nautilus_russian::moex::full_order_log` with `FullOrderLogSampling`.
+Use a fresh destination for each import.
+
+```python
+trades, depths, quotes, excess = MoexHistoryClient.full_order_log(
+    Path("SBER-20140901.csv").read_bytes(),
+    InstrumentId.from_str("SBER-TQBR.MOEX"),
+    "2014-09-01",
+    Price.from_str("0.01"),
+    interval_secs=1,
+    levels=10,
+    assumed_delay_ns=1_000_000_000,
+)
+catalog = ParquetDataCatalog("isolated-depth")
+if depths:
+    catalog.write_order_book_depths(depths)
+if quotes:
+    catalog.write_quotes(quotes)
+if trades:
+    catalog.write_trades(trades)
+```
+
+The native L3 order book aggregates visible quantities and counts by price.
+Market orders never post. Select 1-50 levels per side and a sampling interval
+of 1-3600 seconds. Buckets start at Unix epoch multiples and exclude their
+right boundary. Each snapshot uses the last row's sequence and exchange time.
+Its modeled receipt time is the bucket end plus the delay. Only occupied
+buckets followed by a later bucket produce snapshots. Quotes require both sides.
+Observe receipt times when combining trades and book data.
+
+Unknown orders, inconsistent cancellations, backward timestamps and crossed
+or locked snapshots stop the import. The default also rejects executions
+larger than the displayed remainder. For exploratory analysis only,
+`allow_excess_executions=True` removes the displayed remainder, retains the
+reported trade size and counts affected execution rows in `excess`. This
+cannot establish hidden sizes, queue position or exchange completeness.
+Keep the count with the dataset and independently verify reconstructed
+levels before using `market.depth` or `market.quotes` for execution research.
+
 ## Weekly cash research
 
 Use an immutable native RUB equity catalog from the weekly workflow. Assign
