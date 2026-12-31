@@ -20,7 +20,7 @@
     reason = "query methods forward DataFusion errors"
 )]
 
-use nautilus_model::instruments::NautilusInstrumentType;
+use nautilus_model::{data::BarType, instruments::NautilusInstrumentType};
 use nautilus_serialization::arrow::{
     catalog_identifier_from_metadata, instrument::decode_instrument_any_batch,
     record_batch_with_identifier_column,
@@ -932,6 +932,50 @@ impl ParquetDataCatalog {
     /// Returns a [`Self::query`] for bar data.
     pub fn bars(&mut self) -> ParquetDataCatalogQueryBuilder<'_, '_, Bar> {
         self.query::<Bar>()
+    }
+
+    /// Reads one bar series by inclusive event time, preserving receipt order.
+    ///
+    /// Both event bounds apply to `ts_event`. The independent inclusive
+    /// `received_through` bound applies to `ts_init`, including late arrivals
+    /// without exposing data received after the decision time.
+    ///
+    /// # Errors
+    /// Returns an error if bounds are reversed, timestamps are unsupported,
+    /// receipt clocks or series are invalid, or the catalog query fails.
+    pub fn query_bars_by_event(
+        &mut self,
+        bar_type: BarType,
+        event_start: UnixNanos,
+        event_end: UnixNanos,
+        received_through: UnixNanos,
+    ) -> anyhow::Result<Vec<Bar>> {
+        anyhow::ensure!(event_start <= event_end, "reversed bar event range");
+        anyhow::ensure!(
+            i64::try_from(event_end.as_u64().max(received_through.as_u64())).is_ok(),
+            "bar timestamp exceeds Parquet range"
+        );
+
+        if received_through < event_start {
+            return Ok(Vec::new());
+        }
+
+        let predicate = format!("CAST(ts_event AS BIGINT) BETWEEN {event_start} AND {event_end}");
+        let bars = self
+            .bars()
+            .identifiers(vec![bar_type.to_string()])
+            .start(event_start)
+            .end(received_through)
+            .where_clause(&predicate)
+            .execute()?;
+        anyhow::ensure!(
+            bars.iter().all(|bar| bar.bar_type == bar_type
+                && bar.ts_event <= bar.ts_init
+                && bar.ts_init <= received_through
+                && (event_start..=event_end).contains(&bar.ts_event)),
+            "unexpected bar series or timestamps"
+        );
+        Ok(bars)
     }
 
     /// Returns a [`Self::query`] for order book delta data.

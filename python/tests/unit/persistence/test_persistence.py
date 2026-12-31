@@ -178,6 +178,26 @@ def test_catalog_write_and_read_bars(tmp_path: Path) -> None:
     assert loaded == [_make_bar(1), _make_bar(2)]
 
 
+def test_catalog_query_bars_by_event_honors_receipt_cutoff(tmp_path: Path) -> None:
+    """
+    Retain a close at the end of the session only once it was observable.
+    """
+    catalog = ParquetDataCatalog(str(tmp_path))
+    bar = _make_bar(1)
+    late = Bar(bar.bar_type, bar.open, bar.high, bar.low, bar.close, bar.volume, 2, 4)
+    catalog.write_bars([bar, _make_bar(3), late])
+
+    assert catalog.query_bars_by_event(bar.bar_type, 1, 2, received_through=3) == [bar]
+    assert catalog.query_bars_by_event(bar.bar_type, 2, 2, received_through=4) == [late]
+    assert catalog.query_bars_by_event(bar.bar_type, 1, 3, received_through=4) == [
+        bar,
+        _make_bar(3),
+        late,
+    ]
+    with pytest.raises(ValueError, match="reversed bar event range"):
+        catalog.query_bars_by_event(bar.bar_type, 2, 1, received_through=4)
+
+
 def test_catalog_write_and_read_quotes(tmp_path: Path) -> None:
     """
     Test catalog write and read quotes.

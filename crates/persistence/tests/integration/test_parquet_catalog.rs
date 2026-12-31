@@ -2672,6 +2672,41 @@ fn test_generic_query_quotes() {
 }
 
 #[rstest]
+fn test_query_bars_by_event_preserves_late_arrivals_and_receipt_order() {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+    let mut bars = [create_bar(1000), create_bar(2000), create_bar(3000)];
+    bars[0].ts_event = 900.into();
+    bars[1].ts_event = 1900.into();
+    bars[2].ts_event = 800.into();
+    catalog
+        .write_to_parquet(&bars[..2], None, None, None)
+        .unwrap();
+    catalog
+        .write_to_parquet(&bars[2..], None, None, None)
+        .unwrap();
+    let mut read = |start: u64, end: u64, cutoff: u64| {
+        catalog.query_bars_by_event(bars[0].bar_type, start.into(), end.into(), cutoff.into())
+    };
+    assert_eq!(read(800, 900, 3000).unwrap(), [bars[0], bars[2]]);
+    assert_eq!(read(800, 900, 2999).unwrap(), [bars[0]]);
+    assert_eq!(read(900, 900, 1000).unwrap(), [bars[0]]);
+    assert!(read(800, 900, 799).unwrap().is_empty());
+    assert!(read(900, 800, 3000).is_err());
+    assert!(read(800, 900, u64::MAX).is_err());
+}
+
+#[rstest]
+fn test_query_bars_by_event_rejects_receipt_before_event() {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+    let mut bar = create_bar(1000);
+    bar.ts_event = 1001.into();
+    catalog.write_to_parquet(&[bar], None, None, None).unwrap();
+
+    let result = catalog.query_bars_by_event(bar.bar_type, 999.into(), 1001.into(), 2000.into());
+    assert!(result.is_err());
+}
+
+#[rstest]
 fn test_generic_query_bars(
     #[values(AggregationSource::External, AggregationSource::Internal)] source: AggregationSource,
 ) {

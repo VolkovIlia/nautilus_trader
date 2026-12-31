@@ -343,6 +343,38 @@ async def test_history(capture: Path) -> None:
         assert len(dataset["rows"]) == 2
         assert dataset["gaps"] == 0
         assert dataset["max_step_ns"] == "60000000000"
+        # The second candle closes at the boundary and arrives one nanosecond later.
+        closed = params | {
+            "time_basis": "close",
+            "start_ns": str(start - 1),
+            "end_ns": str(start + 60000000000 - 1),
+        }
+        assert (await client.call_tool("market.bars", closed)).isError
+        assert (await client.call_tool("catalog.export", closed)).isError
+        early = closed | {"as_of_ns": str(start + 60000000000)}
+        assert _content(await client.call_tool("market.bars", early))["result"] == []
+        assert (await client.call_tool("research.data", early)).isError
+        late = closed | {"as_of_ns": str(start + 60000000001)}
+        visible = _content(await client.call_tool("market.bars", late))["result"]
+        assert visible == dataset["rows"][1:]
+        selection = _content(await client.call_tool("research.data", late))
+        assert selection["rows"] == visible
+        assert selection["cutoff_ns"] == late["as_of_ns"]
+        exported = _content(await client.call_tool("catalog.export", late))
+        header, candle = map(json.loads, exported["jsonl"].splitlines())
+        assert header["schema"] == "nautilus-moex-bars/v2"
+        assert header["time_basis"] == "close"
+        assert header["as_of_ns"] == late["as_of_ns"]
+        assert candle == visible[0]
+        assert hashlib.sha256(exported["jsonl"].encode()).hexdigest() == exported["sha256"]
+
+        for invalid in [
+            {"time_basis": "unknown"},
+            {"as_of_ns": str(2**63)},
+            {"end_ns": str(start + 86400 * 10**9)},
+        ]:
+            assert (await client.call_tool("market.bars", late | invalid)).isError
+
         empty = full | {"as_of_ns": str(start)}
         assert (await client.call_tool("research.data", empty)).isError
         for override in [
@@ -351,6 +383,28 @@ async def test_history(capture: Path) -> None:
             {"interval": "bad"},
         ]:
             assert (await client.call_tool("market.bars", params | override)).isError
+
+        # A revision in a later file cannot change a decision made before receipt.
+        revision = start + 120000000000
+        catalog.write_bars(
+            [
+                Bar(
+                    bar_type,
+                    price,
+                    price,
+                    price,
+                    price,
+                    Quantity.from_str("11"),
+                    int(closed["end_ns"]),
+                    revision,
+                ),
+            ],
+        )
+        before = late | {"as_of_ns": str(revision)}
+        assert _content(await client.call_tool("market.bars", before))["result"] == visible
+        conflict = late | {"as_of_ns": str(revision + 1)}
+        for tool in ("market.bars", "catalog.export", "research.data"):
+            assert (await client.call_tool(tool, conflict)).isError
 
 
 def test_scoped_evidence(capture: Path) -> None:

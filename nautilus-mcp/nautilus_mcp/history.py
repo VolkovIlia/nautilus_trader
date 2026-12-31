@@ -33,6 +33,7 @@ from pydantic import Field
 
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarSpecification
+from nautilus_trader.model import BarType
 from nautilus_trader.model import BookOrder
 from nautilus_trader.model import FundingRateUpdate
 from nautilus_trader.model import InstrumentStatus
@@ -60,6 +61,7 @@ PERIOD_NS: dict[Interval, int] = {
     key: BarSpecification.from_str(f"{key}-LAST").get_interval_ns() for key in get_args(Interval)
 }
 ISS_INTERVALS = {"1-MINUTE", "10-MINUTE", "1-HOUR"}
+TimeBasis = Literal["receipt", "close"]
 Nanos = Annotated[str, Field(pattern=r"^[0-9]{1,19}$")]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 DAY_NS = 86400 * 10**9
@@ -230,64 +232,118 @@ def register_history(server: FastMCP, directory: Path, identifiers: set[str]) ->
         return [(str(start), str(end)) for start, end in intervals]
 
     @server.tool(name="market.bars", annotations=READ)
-    def bars(
+    def bars(  # noqa: PLR0913 - Preserve the flat MCP tool schema.
         instrument_id: str,
         interval: Interval,
         start_ns: Nanos,
         end_ns: Nanos,
+        *,
+        time_basis: TimeBasis = "receipt",
+        as_of_ns: Nanos | None = None,
     ) -> list[Candle]:
         """
-        Read one day or less by UTC ts_init in [start,end).
+        Read one day by receipt [start,end) or close (start,end] in UTC ns.
 
-        Return decimal strings.
+        Close mode requires as_of_ns. Only include receipts strictly before that cutoff.
 
         """
         identifier = _series(identifiers, instrument_id, interval)
         start, end = int(start_ns), int(end_ns)
-        if not 0 < end - start <= DAY_NS or end > 2**63 - 1:
-            raise ValueError("Invalid history window")
-        try:
-            catalog = ParquetDataCatalog(str(directory))
-            records = catalog.query_bars([identifier], start, end - 1)
-        except (OSError, RuntimeError, ValueError):
-            raise ValueError("Catalog query failed") from None
+        cutoff = _receipt_cutoff(start, end, time_basis, as_of_ns)
+        return _read_bars(directory, identifier, (start, end), time_basis, cutoff)
 
-        if any(
-            str(row.bar_type) != identifier or not start <= row.ts_init < end for row in records
-        ):
-            raise ValueError("Unexpected catalog result")
+    _register_extracts(server, identifiers, directory)
 
-        records = sorted(records, key=lambda row: (row.ts_init, row.ts_event))
-        if len({row.ts_event for row in records}) != len(records):
-            raise ValueError("Conflicting or duplicate bar times")
-        return [Candle.from_bar(row) for row in records]
 
-    _register_extracts(server, identifiers, bars)
+def _read_bars(
+    directory: Path,
+    identifier: str,
+    window: tuple[int, int],
+    time_basis: TimeBasis,
+    cutoff: int,
+) -> list[Candle]:
+    start, end = window
+    if cutoff <= start:
+        return []
+    try:
+        catalog = ParquetDataCatalog(str(directory))
+        if time_basis == "close":
+            records = catalog.query_bars_by_event(
+                BarType.from_str(identifier),
+                start + 1,
+                end,
+                received_through=cutoff - 1,
+            )
+        else:
+            records = catalog.query_bars([identifier], start, cutoff - 1)
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("Catalog query failed") from None
+
+    if any(
+        str(row.bar_type) != identifier
+        or not start <= row.ts_init < cutoff
+        or (time_basis == "close" and not start < row.ts_event <= end)
+        for row in records
+    ):
+        raise ValueError("Unexpected catalog result")
+
+    records = sorted(records, key=lambda row: (row.ts_init, row.ts_event))
+    if len({row.ts_event for row in records}) != len(records):
+        raise ValueError("Conflicting or duplicate bar times")
+    return [Candle.from_bar(row) for row in records]
+
+
+def _receipt_cutoff(start: int, end: int, basis: TimeBasis, as_of_ns: str | None) -> int:
+    if not 0 < end - start <= DAY_NS or end > 2**63 - 1:
+        raise ValueError("Invalid history window")
+
+    if basis == "close" and as_of_ns is None:
+        raise ValueError("Close windows require an explicit receipt cutoff")
+    cutoff = int(as_of_ns) if as_of_ns is not None else end
+    if not 0 < cutoff <= 2**63 - 1:
+        raise ValueError("Invalid receipt cutoff")
+    return cutoff if basis == "close" else min(end, cutoff)
 
 
 def _register_extracts(
     server: FastMCP,
     identifiers: set[str],
-    bars: Callable[[str, Interval, str, str], list[Candle]],
+    directory: Path,
 ) -> None:
     @server.tool(name="catalog.export", annotations=READ)
-    def export_bars(
+    def export_bars(  # noqa: PLR0913 - Preserve the flat MCP tool schema.
         instrument_id: str,
         interval: Interval,
         start_ns: Nanos,
         end_ns: Nanos,
+        *,
+        time_basis: TimeBasis = "receipt",
+        as_of_ns: Nanos | None = None,
     ) -> Export:
         """
-        Export canonical JSON Lines with a series header and exact OHLCV rows.
+        Export by receipt [start,end) or close (start,end].
+
+        Close mode requires an exclusive receipt cutoff in as_of_ns.
+
         """
-        rows = bars(instrument_id, interval, start_ns, end_ns)
+        identifier = _series(identifiers, instrument_id, interval)
+        window = (int(start_ns), int(end_ns))
+        cutoff = _receipt_cutoff(*window, time_basis, as_of_ns)
+        rows = _read_bars(directory, identifier, window, time_basis, cutoff)
 
         header = {
             "schema": "nautilus-moex-bars/v1",
-            "series": _series(identifiers, instrument_id, interval),
+            "series": identifier,
             "start_ns": str(int(start_ns)),
             "end_ns": str(int(end_ns)),
         }
+
+        if as_of_ns is not None:
+            header.update(
+                schema="nautilus-moex-bars/v2",
+                time_basis=time_basis,
+                as_of_ns=str(int(as_of_ns)),
+            )
 
         records = [header, *(row.model_dump() for row in rows)]
         payload = "".join(
@@ -301,18 +357,25 @@ def _register_extracts(
         )
 
     @server.tool(name="research.data", annotations=READ)
-    def research_data(
+    def research_data(  # noqa: PLR0913 - Preserve the flat MCP tool schema.
         instrument_id: str,
         interval: Interval,
         start_ns: Nanos,
         end_ns: Nanos,
         as_of_ns: Nanos,
+        *,
+        time_basis: TimeBasis = "receipt",
     ) -> Dataset:
         """
-        Select bars observable before a UTC cutoff and measure event-time gaps.
+        Measure gaps by receipt [start,end) or close (start,end].
+
+        Only receipts strictly before as_of_ns are observable.
+
         """
-        cutoff = min(int(as_of_ns), int(end_ns))
-        rows = bars(instrument_id, interval, start_ns, str(cutoff))
+        identifier = _series(identifiers, instrument_id, interval)
+        window = (int(start_ns), int(end_ns))
+        cutoff = _receipt_cutoff(*window, time_basis, as_of_ns)
+        rows = _read_bars(directory, identifier, window, time_basis, cutoff)
         if not rows:
             raise ValueError("No observations before cutoff")
 
@@ -325,7 +388,7 @@ def _register_extracts(
             raise ValueError("Overlapping or unordered candle intervals")
 
         return Dataset(
-            series=_series(identifiers, instrument_id, interval),
+            series=identifier,
             cutoff_ns=str(cutoff),
             rows=rows,
             gaps=sum(step > period for step in steps),

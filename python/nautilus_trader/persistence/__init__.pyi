@@ -465,6 +465,9 @@ class ParquetDataCatalog:
         end: int | None = None,
         where_clause: str | None = None,
     ) -> list[model.Bar]: ...
+    def query_bars_by_event(
+        self, bar_type: model.BarType, event_start: int, event_end: int, *, received_through: int
+    ) -> list[model.Bar]: ...
     def query_mark_price_updates(
         self,
         identifiers: typing.Sequence[str] | None = None,

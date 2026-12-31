@@ -29,7 +29,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{
-        Bar, Data, FundingRateUpdate, HasTsInit, IndexPriceUpdate, InstrumentStatus,
+        Bar, BarType, Data, FundingRateUpdate, HasTsInit, IndexPriceUpdate, InstrumentStatus,
         MarkPriceUpdate, NautilusDataType, OptionGreeks, OrderBookDelta, OrderBookDepth, QuoteTick,
         TradeTick, close::InstrumentClose,
     },
@@ -1754,6 +1754,29 @@ impl PyParquetDataCatalog {
             true,
             "Failed to query data",
         )
+    }
+
+    /// Read one bar series by inclusive event bounds in UTC nanoseconds.
+    ///
+    /// Preserve receipt order and include only rows with `ts_init <= received_through`.
+    #[pyo3(signature = (bar_type, event_start, event_end, *, received_through))]
+    pub fn query_bars_by_event(
+        &mut self,
+        py: Python<'_>,
+        bar_type: BarType,
+        event_start: u64,
+        event_end: u64,
+        received_through: u64,
+    ) -> PyResult<Vec<Bar>> {
+        py.detach(|| {
+            self.inner.query_bars_by_event(
+                bar_type,
+                event_start.into(),
+                event_end.into(),
+                received_through.into(),
+            )
+        })
+        .map_err(to_pyvalue_err)
     }
 
     /// Query mark price update data from Parquet files.

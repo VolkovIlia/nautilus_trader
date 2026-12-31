@@ -619,6 +619,33 @@ exclusive close in `ts_event`. Observed replay preserves the page receipt
 in `ts_init`, even when downloaded after the request interval. Only explicit
 `replay(assumed_delay_ns=...)` models availability relative to the close.
 
+### Selecting session closes from a catalog
+
+A bar closing at midnight may arrive after midnight. To study closes in
+`(start_ns, end_ns]` that were available at a decision, use the native
+Parquet catalog with three independent inclusive bounds in UTC nanoseconds.
+The first two select exchange events. The third limits the receipt time.
+
+```python
+bars = catalog.query_bars_by_event(
+    bar_type,
+    start_ns + 1,
+    end_ns,
+    received_through=decision_ns,
+)
+```
+
+The Rust equivalent takes `BarType` and three `UnixNanos` values.
+
+```rust
+let bars = catalog.query_bars_by_event(bar_type, first_close, last_close, decision)?;
+```
+
+Both preserve receipt order, including late arrivals. For a strict cutoff
+before a decision use the preceding nanosecond. The query leaves source
+timestamps unchanged. Use the actual exchange calendar when a trading
+session spans more than one civil day.
+
 ### Historical bars and trades in Parquet
 
 Register a writable `DataCatalogConfig` on the node. In a strategy, use the

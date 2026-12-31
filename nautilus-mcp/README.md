@@ -903,14 +903,28 @@ review. No tool returns raw lines or accepts a file path.
 
 ### Reproducible bar extracts
 
-With the Parquet catalog enabled, use the same instrument, interval and
-half-open UTC nanosecond window as `market.bars` (up to one day).
+With the Parquet catalog enabled, `market.bars`, `catalog.export` and
+`research.data` accept up to one day in UTC nanoseconds. The default
+`time_basis="receipt"` selects `start_ns <= ts_init < end_ns`.
+
+For MOEX bars timestamped at the close, use `time_basis="close"` with
+`start_ns < ts_event <= end_ns` and a required `as_of_ns`. Only rows with
+`ts_init < as_of_ns` are visible. For a Moscow calendar day, pass the two
+local midnights converted to UTC nanoseconds. A candle closing at the
+second midnight and recorded one second later becomes visible only after
+that receipt. Preserve the actual decision time when evaluating a strategy.
+
+Rust and Python callers can use `ParquetDataCatalog.query_bars_by_event`
+directly. Its bounds are inclusive. Use `event_start=start_ns + 1`,
+`event_end=end_ns` and `received_through=as_of_ns - 1` for the same selection.
 
 - `catalog.export` returns JSON Lines in observation order. The first line
   records the schema, series and requested window. Verify SHA-256 over all
   UTF-8 bytes including the trailing newline. The count excludes the header.
-- `research.data` requires `as_of_ns`. Only bars observed strictly before
-  that cutoff and the end of the window are included. Lag and maximum
+  An explicit cutoff selects the v2 header with time basis and cutoff.
+  Existing receipt exports without a cutoff retain the v1 header.
+- `research.data` requires `as_of_ns`. In receipt mode observations must
+  precede both that cutoff and the end of the window. Lag and maximum
   spacing use nanoseconds. A gap means adjacent event times differ by more
   than one period and can include scheduled market closures. The check
   uses the catalog's recorded timestamps and cannot detect later revisions
