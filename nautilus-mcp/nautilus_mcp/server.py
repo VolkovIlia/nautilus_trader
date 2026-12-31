@@ -66,6 +66,7 @@ from nautilus_mcp.recovery import register_recovery
 from nautilus_mcp.research import register_research
 from nautilus_mcp.sandbox_admin import register_admin
 from nautilus_mcp.screening import register_screening
+from nautilus_mcp.settlements import register_settlements
 from nautilus_mcp.snapshots import register_snapshots
 from nautilus_mcp.snapshots import sandbox_data
 from nautilus_mcp.subscriptions import register_subscriptions
@@ -278,6 +279,7 @@ class ServerSources(SandboxReads):
     repair_delay_ns: int | None = None
     recovery: Path | None = None
     trade_cache: Path | None = None
+    settlements: Path | None = None
 
 
 def _register_sandbox(
@@ -474,18 +476,17 @@ def _register_workflows(
     return research
 
 
-def register(
+def _register_history(
     server: FastMCP,
     catalog: Catalog,
-    parquet: Path | None = None,
-    *,
-    queue: Queue | None = None,
-    sandbox: SandboxReads = SandboxReads(),
-) -> None:
-    """
-    Register the read surface shared by both transports.
-    """
+    parquet: Path | None,
+    settlements: Path | None,
+) -> list[str]:
     available = MATRIX["mcp"]["read"].copy()
+
+    if settlements is not None:
+        register_settlements(server, settlements)
+        available.extend(MATRIX["mcp"]["settlements"])
 
     if parquet is not None:
         register_history(
@@ -501,6 +502,22 @@ def register(
         )
         available.extend(MATRIX["mcp"]["parquet"])
 
+    return available
+
+
+def register(
+    server: FastMCP,
+    catalog: Catalog,
+    parquet: Path | None = None,
+    *,
+    queue: Queue | None = None,
+    sandbox: SandboxReads = SandboxReads(),
+) -> None:
+    """
+    Register the read surface shared by both transports.
+    """
+    settlements = sandbox.settlements if isinstance(sandbox, ServerSources) else None
+    available = _register_history(server, catalog, parquet, settlements)
     admin = (
         register_admin(server, sandbox.sandbox_admin)
         if isinstance(sandbox, ServerSources) and sandbox.sandbox_admin
@@ -549,6 +566,7 @@ def register(
             "trade_cache": "enabled"
             if isinstance(sandbox, ServerSources) and sandbox.trade_cache is not None
             else "disabled",
+            "settlements": "enabled" if settlements is not None else "disabled",
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
             **_research_configuration(queue, remote=remote),
@@ -719,6 +737,7 @@ def main() -> None:
     parser.add_argument("--production-accounts", type=Path)
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
+    parser.add_argument("--settlements", type=Path)
     parser.add_argument("--trade-cache", type=Path)
     parser.add_argument("--sandbox-accounts", type=Path)
     parser.add_argument("--sandbox-admin", type=Path)
@@ -738,6 +757,7 @@ def main() -> None:
             args.paper_control,
             args.archives,
             stream_token_file=args.sandbox_data_token_file,
+            settlements=args.settlements,
             trade_cache=args.trade_cache,
             broker_reports=args.broker_reports,
             production_accounts=args.production_accounts,

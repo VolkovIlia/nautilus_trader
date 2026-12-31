@@ -53,7 +53,9 @@ from nautilus_mcp.option_model import estimate
 from nautilus_mcp.snapshots import READ
 from nautilus_mcp.snapshots import Uid
 from nautilus_mcp.snapshots import _resolve
+from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import MoexOptionHistory
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankHistoryClient
@@ -134,6 +136,40 @@ class OptionHistory(BaseModel):
     received_ns: str
     source_sha256: str
     rows: list[OptionSettlement]
+
+
+def futures_rows(history: MoexFuturesHistory) -> list[Settlement]:
+    """
+    Preserve daily ISS observations in exchange units.
+    """
+    return [
+        Settlement(
+            trade_date=day,
+            settle_price=price,
+            swap_rate_rub=rub,
+            swap_rate_curr=curr,
+            open_position=None if interest is None else str(interest),
+        )
+        for day, price, rub, curr, interest in history.rows
+    ]
+
+
+def option_rows(history: MoexOptionHistory) -> list[OptionSettlement]:
+    """
+    Preserve daily ISS observations in exchange units.
+    """
+    return [
+        OptionSettlement(
+            trade_date=day,
+            settle_price=price,
+            theoretical_price=theoretical,
+            open_position=None if interest is None else str(interest),
+            traded_close=close,
+            volume=str(volume),
+            num_trades=str(count),
+        )
+        for day, price, theoretical, interest, close, volume, count in history.rows
+    ]
 
 
 class HistoricalBars(BaseModel):
@@ -402,16 +438,7 @@ class _MarketReader:
                 secid=history.secid,
                 received_ns=str(history.received_ns),
                 source_sha256=history.source_sha256,
-                rows=[
-                    Settlement(
-                        trade_date=day,
-                        settle_price=price,
-                        swap_rate_rub=rub,
-                        swap_rate_curr=curr,
-                        open_position=None if interest is None else str(interest),
-                    )
-                    for day, price, rub, curr, interest in history.rows
-                ],
+                rows=futures_rows(history),
             )
 
     async def option_model(
@@ -472,18 +499,7 @@ class _MarketReader:
                 secid=history.secid,
                 received_ns=str(history.received_ns),
                 source_sha256=history.source_sha256,
-                rows=[
-                    OptionSettlement(
-                        trade_date=day,
-                        settle_price=price,
-                        theoretical_price=theoretical,
-                        open_position=None if interest is None else str(interest),
-                        traded_close=close,
-                        volume=str(volume),
-                        num_trades=str(count),
-                    )
-                    for day, price, theoretical, interest, close, volume, count in history.rows
-                ],
+                rows=option_rows(history),
             )
 
     async def history_bars(

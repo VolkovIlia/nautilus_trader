@@ -181,6 +181,39 @@ bars. Other kinds are `quotes`, `trades`, `depth`, `status`, `greeks` and
 `funding`. A file range can contain gaps. The separate `archives.list` tool
 requires permission to read private order journals.
 
+For daily MOEX settlement archives, set `--settlements /data/index.json`
+or the HTTPS setting `settlements`. This read-only source works offline
+without a broker token. Use `catalog.settlements` with optional `board`
+and `secid` filters. Advance `offset` by 100 until a short page arrives.
+The index lists requests, including empty windows. Fetch each observation
+with `derivatives.settlements(archive_sha256=...)`. Pass `as_of_ns` for
+a replay cutoff. A later receipt rejects the whole page. The receipt time
+of a retrospective download cannot prove earlier availability.
+
+To prepare a snapshot, use `MoexHistoryClient.futures_archive` for RFUD
+or `option_archive` for ROPD. The Rust client is `MoexIssClient`.
+Each call takes a SECID and two inclusive Moscow dates and returns a
+digest and bytes. Save the bytes beside the index as `<digest>.issday`.
+Pin the trusted index separately from the data and restart the server
+after changing it. The JSON array contains records of this form.
+
+```json
+[
+  {
+    "board": "RFUD",
+    "secid": "USDRUBF",
+    "start": "2026-12-01",
+    "end": "2026-12-30",
+    "archive_sha256": "<64 lowercase hexadecimal digits>"
+  }
+]
+```
+
+Reads revalidate the digest, request and original ISS response. Inspect
+the historical contract terms before assigning a reused SECID to a broker
+UID. RFUD swap amounts and ROPD marks retain the same exchange units as
+the on-demand methods described below.
+
 With a Parquet catalog configured, use `market.quotes`, `market.trades`,
 `market.depth`, `market.status` and `derivatives.greeks` for native records.
 Supply a unique MOEX instrument ID and UTC nanosecond strings for `start_ns`

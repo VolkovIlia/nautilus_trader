@@ -307,6 +307,27 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Download verified RFUD archive bytes and their SHA-256 digest.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
+    fn futures_archive<'py>(
+        &self,
+        py: Python<'py>,
+        secid: String,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let from = derivative_date(start)?;
+        let till = derivative_date(end)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (digest, bytes) = client
+                .futures_archive(&secid, from, till)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Python::attach(|py| (digest, PyBytes::new(py, &bytes)).into_py_any(py))
+        })
+    }
+
     /// Retrieve up to 31 past Moscow dates of RFUD settlements, inclusive.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexFuturesHistory]", imports = ("typing",)))]
     fn futures_history<'py>(
@@ -325,6 +346,27 @@ impl PyMoexHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyMoexFuturesHistory { inner })
+        })
+    }
+
+    /// Download verified ROPD archive bytes and their SHA-256 digest.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
+    fn option_archive<'py>(
+        &self,
+        py: Python<'py>,
+        secid: String,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let from = derivative_date(start)?;
+        let till = derivative_date(end)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (digest, bytes) = client
+                .option_archive(&secid, from, till)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Python::attach(|py| (digest, PyBytes::new(py, &bytes)).into_py_any(py))
         })
     }
 
@@ -690,6 +732,26 @@ struct PyMoexFuturesHistory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyMoexFuturesHistory {
+    /// Verify an archived RFUD response and restore its original receipt timestamp.
+    #[staticmethod]
+    fn from_archive(
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        expected: &str,
+        secid: &str,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Self> {
+        let inner = crate::moex::IssFuturesHistory::from_archive(
+            archive,
+            expected,
+            secid,
+            derivative_date(start)?,
+            derivative_date(end)?,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
     /// Decode a bounded RFUD response for the given inclusive Moscow dates.
     #[staticmethod]
     fn from_response(
@@ -768,6 +830,26 @@ struct PyMoexOptionHistory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyMoexOptionHistory {
+    /// Verify an archived ROPD response and restore its original receipt timestamp.
+    #[staticmethod]
+    fn from_archive(
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        expected: &str,
+        secid: &str,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Self> {
+        let inner = crate::moex::IssOptionHistory::from_archive(
+            archive,
+            expected,
+            secid,
+            derivative_date(start)?,
+            derivative_date(end)?,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
     /// Decode a bounded ROPD response for the given inclusive Moscow dates.
     #[staticmethod]
     fn from_response(

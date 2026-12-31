@@ -8,7 +8,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use super::{BASE, MAX_PAGE_BYTES, MoexIssClient, Table, board::exact_number, digest};
+use super::{
+    BASE, MAX_PAGE_BYTES, MoexIssClient, Table, archive_field, archive_put, archive_take,
+    board::exact_number, digest,
+};
 use crate::common::segment;
 
 const COLUMNS: [&str; 7] = [
@@ -177,6 +180,55 @@ impl DailyBoard {
         Ok(rows)
     }
 
+    fn archive(
+        &self,
+        body: &[u8],
+        received: UnixNanos,
+        secid: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let mut bytes = b"ISSDAY01".to_vec();
+        archive_put(
+            &mut bytes,
+            &serde_json::to_vec(&(self.board, secid, from.to_string(), till.to_string()))?,
+        )?;
+        bytes.extend_from_slice(&received.as_u64().to_le_bytes());
+        archive_put(&mut bytes, body)?;
+        Ok((digest(&bytes), bytes))
+    }
+
+    fn unpack<'a>(
+        &self,
+        bytes: &'a [u8],
+        expected: &str,
+        secid: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<(&'a [u8], UnixNanos)> {
+        anyhow::ensure!(
+            bytes.len() <= MAX_PAGE_BYTES + 512 && digest(bytes) == expected,
+            "ISS settlement archive digest mismatch"
+        );
+        segment(secid)?;
+        let mut rest = bytes;
+        anyhow::ensure!(
+            archive_take(&mut rest, 8)? == b"ISSDAY01"
+                && archive_field(&mut rest, 256)?
+                    == serde_json::to_vec(&(
+                        self.board,
+                        secid,
+                        from.to_string(),
+                        till.to_string()
+                    ))?,
+            "ISS settlement archive request mismatch"
+        );
+        let received = UnixNanos::from(u64::from_le_bytes(archive_take(&mut rest, 8)?.try_into()?));
+        let body = archive_field(&mut rest, MAX_PAGE_BYTES)?;
+        anyhow::ensure!(rest.is_empty(), "trailing settlement archive data");
+        Ok((body, received))
+    }
+
     async fn fetch(
         &self,
         client: &MoexIssClient,
@@ -199,6 +251,21 @@ impl DailyBoard {
 }
 
 impl IssFuturesHistory {
+    /// Verify an RFUD archive against a separately retained digest and inclusive request.
+    ///
+    /// # Errors
+    /// Returns an error if the request changed or the archive or page is invalid.
+    pub fn from_archive(
+        bytes: &[u8],
+        expected: &str,
+        secid: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<Self> {
+        let (body, received) = FUTURES.unpack(bytes, expected, secid, from, till)?;
+        Self::from_response(body, received, secid, from, till)
+    }
+
     /// Decode an entire RFUD page for an inclusive range of past exchange dates.
     ///
     /// # Errors
@@ -229,6 +296,21 @@ impl IssFuturesHistory {
 }
 
 impl IssOptionHistory {
+    /// Verify an ROPD archive against a separately retained digest and inclusive request.
+    ///
+    /// # Errors
+    /// Returns an error if the request changed or the archive or page is invalid.
+    pub fn from_archive(
+        bytes: &[u8],
+        expected: &str,
+        secid: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<Self> {
+        let (body, received) = OPTIONS.unpack(bytes, expected, secid, from, till)?;
+        Self::from_response(body, received, secid, from, till)
+    }
+
     /// Decode an entire ROPD page for an inclusive range of past exchange dates.
     ///
     /// # Errors
@@ -278,6 +360,23 @@ impl IssOptionHistory {
 }
 
 impl MoexIssClient {
+    /// Download and validate one RFUD page, retaining the request, receipt clock and original bytes.
+    /// Keep the returned SHA-256 digest independently of the archive.
+    ///
+    /// # Errors
+    /// Returns an error if the range, transport or response cannot be validated.
+    pub async fn futures_archive(
+        &self,
+        secid: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let response = FUTURES.fetch(self, secid, from, till).await?;
+        let received = get_atomic_clock_realtime().get_time_ns();
+        IssFuturesHistory::from_response(&response.body, received, secid, from, till)?;
+        FUTURES.archive(&response.body, received, secid, from, till)
+    }
+
     /// Retrieve up to 31 past Moscow dates of RFUD settlements, inclusive.
     ///
     /// # Errors
@@ -296,6 +395,23 @@ impl MoexIssClient {
             from,
             till,
         )
+    }
+
+    /// Download and validate one ROPD page, retaining the request, receipt clock and original bytes.
+    /// Keep the returned SHA-256 digest independently of the archive.
+    ///
+    /// # Errors
+    /// Returns an error if the range, transport or response cannot be validated.
+    pub async fn option_archive(
+        &self,
+        secid: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let response = OPTIONS.fetch(self, secid, from, till).await?;
+        let received = get_atomic_clock_realtime().get_time_ns();
+        IssOptionHistory::from_response(&response.body, received, secid, from, till)?;
+        OPTIONS.archive(&response.body, received, secid, from, till)
     }
 
     /// Retrieve up to 31 past Moscow dates of ROPD settlements, inclusive.
@@ -370,6 +486,51 @@ mod tests {
         let mut data = page();
         *data.pointer_mut(path).unwrap() = value;
         assert!(decode(&data).is_err());
+    }
+
+    #[rstest]
+    fn settlement_archives_bind_request_and_receipt() {
+        let received = UnixNanos::from(1_800_000_000_000_000_000_u64);
+        let start = "2026-12-28".parse().unwrap();
+        let end = "2026-12-30".parse().unwrap();
+        let body = serde_json::to_vec(&page()).unwrap();
+        let (hash, mut bytes) = FUTURES
+            .archive(&body, received, "USDRUBF", start, end)
+            .unwrap();
+        let read = |b: &[u8], d: &str| IssFuturesHistory::from_archive(b, d, "USDRUBF", start, end);
+        let restored = read(&bytes, &hash).unwrap();
+        assert_eq!(restored.received_at, received);
+        assert_eq!(restored.source_sha256, digest(&body));
+        assert_eq!(
+            restored.rows[0].swap_rate_rub,
+            Some(Decimal::new(-12285, 5))
+        );
+        assert!(
+            IssFuturesHistory::from_archive(
+                &bytes,
+                &hash,
+                "USDRUBF",
+                start,
+                "2026-12-29".parse().unwrap()
+            )
+            .is_err()
+        );
+        assert!(IssFuturesHistory::from_archive(&bytes, &hash, "EURRUBF", start, end).is_err());
+        assert!(IssOptionHistory::from_archive(&bytes, &hash, "USDRUBF", start, end).is_err());
+        bytes.push(0);
+        assert!(read(&bytes, &hash).is_err());
+        assert!(read(&bytes, &digest(&bytes)).is_err());
+        bytes.truncate(bytes.len() - 2);
+        assert!(read(&bytes, &digest(&bytes)).is_err());
+        let option = serde_json::to_vec(&option_page()).unwrap();
+        let (hash, bytes) = OPTIONS
+            .archive(&option, received, "SR280CA7", start, end)
+            .unwrap();
+        let restored =
+            IssOptionHistory::from_archive(&bytes, &hash, "SR280CA7", start, end).unwrap();
+        assert_eq!(restored.received_at, received);
+        assert_eq!(restored.rows[0].traded_close, None);
+        assert_eq!(restored.source_sha256, digest(&option));
     }
 
     fn option_page() -> Value {

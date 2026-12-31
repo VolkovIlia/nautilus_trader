@@ -179,6 +179,10 @@ class MoexFuturesHistory:
     @property
     def source_sha256(self) -> str: ...
     @staticmethod
+    def from_archive(
+        archive: bytes, expected: str, secid: str, start: str, end: str
+    ) -> MoexFuturesHistory: ...
+    @staticmethod
     def from_response(
         response: bytes, received_ns: int, secid: str, start: str, end: str
     ) -> MoexFuturesHistory: ...
@@ -186,9 +190,15 @@ class MoexFuturesHistory:
 @typing.final
 class MoexHistoryClient:
     def __new__(cls, timeout_secs: int = 30) -> MoexHistoryClient: ...
+    def futures_archive(
+        self, secid: str, start: str, end: str
+    ) -> typing.Awaitable[tuple[str, bytes]]: ...
     def futures_history(
         self, secid: str, start: str, end: str
     ) -> typing.Awaitable[MoexFuturesHistory]: ...
+    def option_archive(
+        self, secid: str, start: str, end: str
+    ) -> typing.Awaitable[tuple[str, bytes]]: ...
     def option_history(
         self, secid: str, start: str, end: str
     ) -> typing.Awaitable[MoexOptionHistory]: ...
@@ -243,6 +253,10 @@ class MoexOptionHistory:
     def received_ns(self) -> int: ...
     @property
     def source_sha256(self) -> str: ...
+    @staticmethod
+    def from_archive(
+        archive: bytes, expected: str, secid: str, start: str, end: str
+    ) -> MoexOptionHistory: ...
     @staticmethod
     def from_response(
         response: bytes, received_ns: int, secid: str, start: str, end: str

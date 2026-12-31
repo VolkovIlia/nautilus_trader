@@ -111,7 +111,7 @@ market = [
   "last_price",
   "session_close",
 ]
-catalog = ["series", "import", "export", "coverage", "quality"]
+catalog = ["series", "settlements", "import", "export", "coverage", "quality"]
 research = [
   "evaluate",
   "data",
@@ -162,6 +162,7 @@ derivatives = [
   "chain",
   "greeks",
   "funding",
+  "settlements",
   "futures_history",
   "option_history",
   "option_model",
@@ -337,6 +338,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.option_model" = [
   "TBankInstrumentProvider.equity_option_mark_greeks"
 ]
+"derivatives.settlements" = ["DailyBoard.unpack"]
 "derivatives.option_history" = ["MoexHistoryClient.option_history"]
 "derivatives.futures_history" = ["MoexHistoryClient.futures_history"]
 "derivatives.expiry" = ["OptionExpirationPosting.from_account_state"]
@@ -465,6 +467,7 @@ research = [
   "backtest.result",
   "backtest.compare",
 ]
+settlements = ["catalog.settlements", "derivatives.settlements"]
 parquet = [
   "catalog.export",
   "research.data",

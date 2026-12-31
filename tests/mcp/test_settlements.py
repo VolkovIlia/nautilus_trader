@@ -1,0 +1,119 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Exercise pinned daily observations without credentials or network access.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp.settlements import register_settlements
+
+
+def _archive(tmp_path: Path, board: str) -> dict[str, str]:
+    identity = ["BOARDID", "SECID", "TRADEDATE", "SETTLEPRICE"]
+    if board == "RFUD":
+        columns = [*identity, "SWAPRATE", "SWAPRATE_CURR", "OPENPOSITION"]
+        row = [board, "USDRUBF", "2026-12-29", 81, -1, 0, None]
+    else:
+        columns = [*identity, "THEOR_PRICE", "OPENPOSITION", "CLOSE", "VOLUME", "NUMTRADES"]
+        row = [board, "SR280CA7", "2026-12-29", 3, 4, 10, 0, 0, 0]
+    secid = str(row[1])
+    start, end = "2026-12-28", "2026-12-29"
+    metadata = json.dumps([board, secid, start, end], separators=(",", ":")).encode()
+    body = json.dumps(
+        {
+            "history": {"columns": columns, "data": [row]},
+            "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 1, 100]]},
+        },
+    ).encode()
+    data = b"ISSDAY01" + len(metadata).to_bytes(4, "little") + metadata
+    data += (
+        (1_800_000_000_000_000_001).to_bytes(8, "little") + len(body).to_bytes(4, "little") + body
+    )
+    digest = hashlib.sha256(data).hexdigest()
+    (tmp_path / f"{digest}.issday").write_bytes(data)
+    return {"board": board, "secid": secid, "start": start, "end": end, "archive_sha256": digest}
+
+
+@pytest.mark.asyncio
+async def test_offline_settlements(tmp_path: Path) -> None:
+    """
+    Distinguish currencies, missing interest and untraded options across MCP.
+    """
+    first = _archive(tmp_path, "RFUD")
+    second = _archive(tmp_path, "ROPD")
+    manifest = tmp_path / "index.json"
+    manifest.write_text(json.dumps([first, second]), encoding="utf-8")
+    server = FastMCP("offline")
+    register_settlements(server, manifest)
+    manifest.write_text("[]", encoding="utf-8")
+    tool = "derivatives.settlements"
+    async with create_connected_server_and_client_session(server) as client:
+        for query, expected in [
+            ({}, [first, second]),
+            ({"board": "RFUD"}, [first]),
+            ({"offset": 1}, [second]),
+            ({"secid": "OTHER"}, []),
+        ]:
+            listing = await client.call_tool("catalog.settlements", query)
+            assert listing.structuredContent == {"result": expected}
+        args = {"archive_sha256": first["archive_sha256"]}
+        result = (await client.call_tool(tool, args)).structuredContent
+        assert result is not None
+        assert result["received_ns"] == "1800000000000000001"
+        assert (await client.call_tool(tool, args | {"as_of_ns": "1800000000000000000"})).isError
+        exact = await client.call_tool(tool, args | {"as_of_ns": result["received_ns"]})
+        assert exact.structuredContent == result
+        assert result["rows"] == [
+            {
+                "trade_date": "2026-12-29",
+                "settle_price": "81",
+                "swap_rate_rub": "-1",
+                "swap_rate_curr": "0",
+                "open_position": None,
+            },
+        ]
+        option = (
+            await client.call_tool(tool, {"archive_sha256": second["archive_sha256"]})
+        ).structuredContent
+        assert option is not None
+        assert option["rows"][0]["traded_close"] is None
+        assert option["rows"][0]["theoretical_price"] == "4"
+
+        for invalid in ["a" * 64, "../index.json"]:
+            assert (await client.call_tool(tool, {"archive_sha256": invalid})).isError
+        path = tmp_path / (first["archive_sha256"] + ".issday")
+        path.write_bytes(path.read_bytes() + b"x")
+        error = await client.call_tool(tool, args)
+        assert error.isError
+        assert str(tmp_path) not in str(error)
+        path.unlink()
+        assert (await client.call_tool(tool, args)).isError
+
+
+def test_duplicate_digest(tmp_path: Path) -> None:
+    """
+    Reject ambiguous index entries at startup.
+    """
+    item = _archive(tmp_path, "RFUD")
+    manifest = tmp_path / "index.json"
+    manifest.write_text(json.dumps([item, item]), encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate settlement archive"):
+        register_settlements(FastMCP("duplicate"), manifest)

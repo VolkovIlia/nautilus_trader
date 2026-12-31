@@ -446,6 +446,8 @@ async def test_all_configured_tools_match_workflow(
         f"path={json.dumps(str(tmp_path / 'closed.jsonl'))}\n",
         encoding="utf-8",
     )
+    manifest = tmp_path / "settlements.json"
+    manifest.write_text("[]", encoding="utf-8")
     server = FastMCP("configured")
     register(
         server,
@@ -456,6 +458,7 @@ async def test_all_configured_tools_match_workflow(
             market=TBankHistoryClient("sandbox", "test-only", 12),
             accounts=account_config,
             archives=archive,
+            settlements=manifest,
             recovery=_recovery_config(tmp_path),
             broker_reports=_report_config(tmp_path, provider_snapshot),
             production_accounts=_spot_config(tmp_path, provider_snapshot),
