@@ -602,10 +602,7 @@ impl RussianHistoryDataClient {
     // One catalog request can fan out into a separate missing interval per
     // instrument. Bound queued work independently of concurrent broker calls.
     fn spawn_history(&self, work: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.tasks.len() < 64,
-            "historical request admission exhausted"
-        );
+        anyhow::ensure!(self.tasks.len() < 64, RequestCapacityError::Historical);
         let slots = Arc::clone(&self.request_slots);
         let cancel = self.tasks.cancellation_token();
         self.tasks.spawn(async move {
@@ -1286,9 +1283,6 @@ impl DataClient for RussianHistoryDataClient {
             self.connected && request.client_id.is_none_or(|id| id == self.id),
             "invalid quote request routing"
         );
-        let slot = Arc::clone(&self.request_slots)
-            .try_acquire_owned()
-            .context("market request admission exhausted")?;
         validate_quote_request(&request)?;
         let Provider::TBank(client) = &self.provider else {
             anyhow::bail!("MOEX ISS current quotes are unsupported");
@@ -1299,6 +1293,9 @@ impl DataClient for RussianHistoryDataClient {
             .map(|&id| self.market_mapping(id))
             .collect::<anyhow::Result<Vec<_>>>()?;
         crate::market::validate_snapshot_selection(&mappings)?;
+        let slot = Arc::clone(&self.request_slots)
+            .try_acquire_owned()
+            .context(RequestCapacityError::Market)?;
         let client = client.clone();
         let cancel = self.tasks.cancellation_token();
         let client_id = self.id;
@@ -2184,6 +2181,10 @@ mod tests {
         }
         let rejected = client.request_bars(request(UUID4::new())).unwrap_err();
         assert_eq!(
+            rejected.downcast_ref::<RequestCapacityError>(),
+            Some(&RequestCapacityError::Historical)
+        );
+        assert_eq!(
             rejected.to_string(),
             "historical request admission exhausted"
         );
@@ -2486,7 +2487,31 @@ mod tests {
         assert!(client.request_instrument(single.clone()).is_err());
         client.connected = true;
         assert_eq!(client.market_mapping(id).unwrap().uid, "uid");
+        let held = Arc::clone(&client.request_slots)
+            .try_acquire_many_owned(4)
+            .unwrap();
+        let mut refresh = single.clone();
+        refresh.params =
+            Some(serde_json::from_value(json!({"refresh_instruments": true})).unwrap());
+        let err = client.request_instrument(refresh).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<RequestCapacityError>(),
+            Some(&RequestCapacityError::Instrument)
+        );
+        let quote = RequestQuotes::new(id, None, None, None, None, UUID4::new(), 10.into(), None);
+        let mut invalid = quote.clone();
+        invalid.start = Some(Timestamp::from_second(60).unwrap());
+        let err = client.request_quotes(invalid).unwrap_err();
+        assert!(!err.is::<RequestCapacityError>());
+        let err = client.request_quotes(quote).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<RequestCapacityError>(),
+            Some(&RequestCapacityError::Market)
+        );
+        assert!(rx.try_recv().is_err());
+        // A cached definition requires no broker slot.
         client.request_instrument(single.clone()).unwrap();
+        drop(held);
         let DataResponse::Instrument(response) = completed(rx.try_recv().unwrap()) else {
             panic!("expected single definition");
         };

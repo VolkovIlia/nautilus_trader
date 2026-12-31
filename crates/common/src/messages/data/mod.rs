@@ -1179,6 +1179,23 @@ impl<'de> Deserialize<'de> for DataResponseEnvelope {
     }
 }
 
+/// A data client rejected a read before dispatch because its local capacity was exhausted.
+///
+/// Only these fixed messages may be exposed to the caller. A retry requires a
+/// fresh request ID and remains subject to validation and admission.
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RequestCapacityError {
+    /// The history queue is full.
+    #[error("historical request admission exhausted")]
+    Historical,
+    /// No slot is available for a market snapshot.
+    #[error("market request admission exhausted")]
+    Market,
+    /// No slot is available for instrument discovery.
+    #[error("instrument request admission exhausted")]
+    Instrument,
+}
+
 /// An adapter request failure, optionally carrying data collected before the failure.
 #[derive(Clone, Debug)]
 pub struct DataRequestFailed {

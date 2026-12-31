@@ -256,9 +256,11 @@ The manager subscribes to quotes and trading status for selected strikes.
 For the optional local delta model see below. When the initial T-Bank
 request times out or returns no usable price, the owner keeps polling
 without subscribing to strikes. The first valid price activates the chain.
-Unsubscribing cancels polling even before that first price. A synchronous
-request rejection still requires correcting the configuration or admission
-failure and resubscribing. Select one listing per underlying position,
+Unsubscribing cancels polling even before that first price. If the first
+reference read encounters a full market snapshot queue, the same owner
+retries on the regular polling timer. Other synchronous rejections still
+require correcting the cause and resubscribing. Select one listing per
+underlying position,
 for example SBER on TQBR or CNYRUB_TOM on CETS. A slice requires a
 two-sided quote from the feed. Currency and metal references require a
 price per single deliverable unit. The option contract size and spot lot
@@ -469,6 +471,28 @@ and include `"update_catalog": True` in the request parameters. Set
 The standard DataEngine writes the returned definitions. By default it
 skips existing instrument IDs. Use `force_instrument_update` to request
 a write even when a definition is present.
+
+### Handling request capacity in a strategy
+
+Before dispatch, a full local queue returns a typed `RequestCapacityError`.
+The native data engine includes one of three fixed reasons in the terminal
+response. Rust strategies can read `failure_reason()` and Python strategies
+can read `response.failure_reason` in `on_data_response`.
+
+| Request                                  | Reason after the client failure prefix   |
+| ---------------------------------------- | ---------------------------------------- |
+| Bars or trades                           | `historical request admission exhausted` |
+| Quotes, books or option reference prices | `market request admission exhausted`     |
+| Instrument refresh                       | `instrument request admission exhausted` |
+
+For example, the full message for T-Bank bars is
+`Data client TBANK request failed: historical request admission exhausted`.
+Wait for outstanding requests to complete and use fresh IDs for bounded
+retries of rejected reads. For a request split across a catalog and a
+client, the response may already include valid catalog rows. Retry only
+missing ranges to avoid double counting. A cached instrument definition
+remains readable while all broker slots are occupied. A generic failure
+does not establish that the request was rejected before dispatch.
 
 ### Disconnecting with pending data requests
 

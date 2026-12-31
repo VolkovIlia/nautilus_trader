@@ -89,13 +89,13 @@ use nautilus_common::{
         BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse, DataCommand,
         DataRequestFailed, DataResponse, DataResponseEnvelope, IdentifierCountError,
         OptionChainReferencePriceResponse, PARAMS_IS_PARENT, QuoteRouting, RequestBars,
-        RequestCommand, RequestJoin, RequestOptionChainReferencePrice, RequestQuotes,
-        RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCommand,
-        SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
-        UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeBookSnapshots,
-        UnsubscribeCommand, UnsubscribeOptionChain, UnsubscribeOptionGreeks, UnsubscribeQuotes,
-        UnsubscribeTrades, ensure_routable_bar_types, ensure_routable_instrument_ids,
-        is_parent_subscription, quote_routing,
+        RequestCapacityError, RequestCommand, RequestJoin, RequestOptionChainReferencePrice,
+        RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
+        SubscribeCommand, SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes,
+        SubscribeTrades, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
+        UnsubscribeBookSnapshots, UnsubscribeCommand, UnsubscribeOptionChain,
+        UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades, ensure_routable_bar_types,
+        ensure_routable_instrument_ids, is_parent_subscription, quote_routing,
     },
     msgbus::{
         self, BusPayloadType, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
@@ -1815,6 +1815,8 @@ impl DataEngine {
             let context = format!("Data client {resolved_client_id} request failed");
 
             let context = if let Some(rejection) = e.downcast_ref::<IdentifierCountError>() {
+                format!("{context}: {rejection}")
+            } else if let Some(rejection) = e.downcast_ref::<RequestCapacityError>() {
                 format!("{context}: {rejection}")
             } else {
                 context

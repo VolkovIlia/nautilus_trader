@@ -16,6 +16,7 @@
 use std::sync::Once;
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use nautilus_common::messages::data::RequestCapacityError;
 #[cfg(feature = "defi")]
 use nautilus_common::messages::defi::{SubscribeBlocks, UnsubscribeBlocks};
 
@@ -598,6 +599,7 @@ async fn test_data_engine_connect_omits_provider_errors(
     let failing = ConnectionDataClient {
         client_id: failing_id,
         error_message: Some(error_message),
+        capacity: None,
         error_operation: None,
         barrier: Rc::clone(&barrier),
         connected: false,
@@ -607,6 +609,7 @@ async fn test_data_engine_connect_omits_provider_errors(
     let working = ConnectionDataClient {
         client_id: working_id,
         error_message: None,
+        capacity: None,
         error_operation: None,
         barrier,
         connected: false,
@@ -684,6 +687,7 @@ async fn test_data_engine_connect_reports_all_failed_clients_without_provider_er
                 Box::new(ConnectionDataClient {
                     client_id,
                     error_message,
+                    capacity: None,
                     error_operation: Some("connect"),
                     barrier: Rc::clone(&barrier),
                     connected: false,
@@ -933,6 +937,7 @@ impl Log for ConnectionLogCapture {
 struct ConnectionDataClient {
     client_id: ClientId,
     error_message: Option<&'static str>,
+    capacity: Option<RequestCapacityError>,
     error_operation: Option<&'static str>,
     barrier: Rc<tokio::sync::Barrier>,
     connected: bool,
@@ -1018,6 +1023,11 @@ impl DataClient for ConnectionDataClient {
         request
             .single_instrument_id()
             .map_err(|e| e.context("provider context token=SYN-private"))?;
+
+        if let Some(capacity) = self.capacity {
+            self.calls.borrow_mut().push((self.client_id, "request"));
+            return Err(anyhow::Error::new(capacity).context("provider context token=SYN-private"));
+        }
         self.record("request")
     }
 
@@ -1052,6 +1062,7 @@ async fn test_data_client_lifecycle_logging(
         let client = ConnectionDataClient {
             client_id,
             error_message: error,
+            capacity: None,
             error_operation: None,
             barrier: Rc::clone(&barrier),
             connected: false,
@@ -1137,6 +1148,7 @@ fn test_data_subscription_logging(
     let client = ConnectionDataClient {
         client_id,
         error_message,
+        capacity: None,
         error_operation: Some(operation),
         barrier: Rc::new(tokio::sync::Barrier::new(1)),
         connected: false,
@@ -1219,6 +1231,7 @@ fn test_defi_subscription_logging(
     let client = ConnectionDataClient {
         client_id,
         error_message,
+        capacity: None,
         error_operation: Some(operation),
         barrier: Rc::new(tokio::sync::Barrier::new(1)),
         connected: false,
@@ -1291,6 +1304,7 @@ fn test_data_request_logging(
     let client = ConnectionDataClient {
         client_id,
         error_message,
+        capacity: None,
         error_operation: None,
         barrier: Rc::new(tokio::sync::Barrier::new(1)),
         connected: false,
@@ -1348,10 +1362,14 @@ fn test_data_request_logging(
 
 #[cfg(feature = "streaming")]
 #[rstest]
-#[case::unsupported(true)]
-#[case::operational(false)]
+#[case::unsupported(true, None)]
+#[case::operational(false, None)]
+#[case::historical(false, Some(RequestCapacityError::Historical))]
+#[case::market(false, Some(RequestCapacityError::Market))]
+#[case::instrument(false, Some(RequestCapacityError::Instrument))]
 fn test_data_request_failure_preserves_only_safe_reason(
     #[case] unsupported: bool,
+    #[case] capacity: Option<RequestCapacityError>,
     #[values(false, true)] planned: bool,
     cache: Rc<RefCell<Cache>>,
     stub_msgbus: Rc<RefCell<MessageBus>>,
@@ -1363,6 +1381,7 @@ fn test_data_request_failure_preserves_only_safe_reason(
     let client = ConnectionDataClient {
         client_id,
         error_message: Some("provider password=SYN-private"),
+        capacity,
         error_operation: None,
         barrier: Rc::new(tokio::sync::Barrier::new(1)),
         connected: false,
@@ -1409,6 +1428,18 @@ fn test_data_request_failure_preserves_only_safe_reason(
 
     let expected_reason = if unsupported {
         "Data client REQUESTS request failed: request requires one instrument ID on this adapter path, received 2"
+    } else if let Some(capacity) = capacity {
+        match capacity {
+            RequestCapacityError::Historical => {
+                "Data client REQUESTS request failed: historical request admission exhausted"
+            }
+            RequestCapacityError::Market => {
+                "Data client REQUESTS request failed: market request admission exhausted"
+            }
+            RequestCapacityError::Instrument => {
+                "Data client REQUESTS request failed: instrument request admission exhausted"
+            }
+        }
     } else {
         "Data client REQUESTS request failed"
     };

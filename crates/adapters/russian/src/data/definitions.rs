@@ -103,7 +103,7 @@ impl RussianHistoryDataClient {
     fn refresh_definitions(&self, request: DefinitionRequest) -> anyhow::Result<()> {
         let slot = Arc::clone(&self.request_slots)
             .try_acquire_owned()
-            .context("instrument request admission exhausted")?;
+            .context(RequestCapacityError::Instrument)?;
         let source = self
             .instruments
             .as_ref()

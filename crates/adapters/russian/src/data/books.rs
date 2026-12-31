@@ -154,9 +154,6 @@ impl RussianHistoryDataClient {
             self.connected && request.client.is_none_or(|id| id == self.id),
             "invalid market snapshot routing"
         );
-        let slot = Arc::clone(&self.request_slots)
-            .try_acquire_owned()
-            .context("market request admission exhausted")?;
         anyhow::ensure!(
             (1..=50).contains(&request.depth),
             "snapshot depth must be 1..=50"
@@ -165,6 +162,9 @@ impl RussianHistoryDataClient {
             anyhow::bail!("MOEX ISS current book is unsupported");
         };
         let mapping = self.market_mapping(request.instrument)?;
+        let slot = Arc::clone(&self.request_slots)
+            .try_acquire_owned()
+            .context(RequestCapacityError::Market)?;
         let client = client.clone();
         let cancel = self.tasks.cancellation_token();
         let client_id = self.id;

@@ -22,7 +22,7 @@ use nautilus_common::{
         registry::{deregister_actor, get_actor_unchecked, register_actor},
     },
     component::Component,
-    messages::data::{DataRequestFailed, DataResponseEnvelope},
+    messages::data::{DataRequestFailed, DataResponseEnvelope, RequestCapacityError},
     nautilus_actor,
     runner::{SyncDataCommandSender, set_data_cmd_sender},
 };
@@ -4361,6 +4361,8 @@ fn test_quote_only_option_chain_refreshes_without_option_ticks(
 #[derive(Clone, Copy, Debug)]
 enum InitialReference {
     Available,
+    Busy,
+    Rejected,
     Missing,
     Timeout,
     Cancel,
@@ -4373,6 +4375,8 @@ fn test_option_chain_reference_deadline_at_publication_and_recovery(
     #[case] interval: Option<u64>,
     #[values(
         InitialReference::Available,
+        InitialReference::Busy,
+        InitialReference::Rejected,
         InitialReference::Missing,
         InitialReference::Timeout,
         InitialReference::Cancel
@@ -4394,6 +4398,17 @@ fn test_option_chain_reference_deadline_at_publication_and_recovery(
     );
     client.option_chain_greeks = false;
     client.require_reference_deadline = true;
+
+    match initial {
+        InitialReference::Busy => client
+            .next_reference_error
+            .set(Some(RequestCapacityError::Market.into())),
+        InitialReference::Rejected => client
+            .next_reference_error
+            .set(Some(anyhow::anyhow!("market request admission exhausted"))),
+        _ => {}
+    }
+
     let adapter =
         DataClientAdapter::new(client_id, Some(series.venue), true, true, Box::new(client));
     fixture.engine.borrow_mut().register_client(adapter, None);
@@ -4453,8 +4468,22 @@ fn test_option_chain_reference_deadline_at_publication_and_recovery(
         let first = option_chain_reference_price_request_id(&recorder);
         recorder.borrow_mut().clear();
 
+        if matches!(initial, InitialReference::Rejected) {
+            advance(30);
+            assert!(!fixture.engine.borrow().has_option_chain_manager(&series));
+            assert!(recorder.borrow().is_empty());
+            assert_eq!(fixture.clock.borrow().timer_count(), 0);
+            fixture.dispose();
+            return;
+        }
+
         if matches!(initial, InitialReference::Timeout) {
             advance(30);
+        } else if matches!(initial, InitialReference::Busy) {
+            assert_eq!(
+                fixture.engine.borrow().pending_option_chain_request_count(),
+                0
+            );
         } else {
             fixture
                 .engine

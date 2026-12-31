@@ -26,9 +26,9 @@ use super::{
     AHashSet, ClientId, DataEngine, DataResponse, DataResponseEnvelope, Debug, DeferredCommand,
     DurationNanos, Instrument, InstrumentAny, InstrumentClass, InstrumentId, OptionChainManager,
     OptionChainReferencePriceResponse, OptionGreeks, OptionSeriesId, Params, Price, Rc, RefCell,
-    RequestCommand, RequestOptionChainReferencePrice, StrikeRange, SubscribeCommand,
-    SubscribeOptionChain, SubscribeOptionGreeks, SubscriptionKey, TimeEvent, TimeEventCallback,
-    TypedHandler, UUID4, UnixNanos, UnsubscribeCommand, UnsubscribeOptionChain,
+    RequestCapacityError, RequestCommand, RequestOptionChainReferencePrice, StrikeRange,
+    SubscribeCommand, SubscribeOptionChain, SubscribeOptionGreeks, SubscriptionKey, TimeEvent,
+    TimeEventCallback, TypedHandler, UUID4, UnixNanos, UnsubscribeCommand, UnsubscribeOptionChain,
     UnsubscribeOptionGreeks, VecDeque, Venue, WeakCell, mem, msgbus, publish_external_data_command,
     switchboard,
 };
@@ -605,7 +605,12 @@ impl DataEngine {
 
             if let Some(pending) = self.pending_option_chain_requests.shift_remove(&request_id) {
                 self.maintain_option_chain_reference_price_timeout();
-                self.create_option_chain_manager_with_greeks_bootstrap(pending);
+
+                if e.downcast_ref::<RequestCapacityError>() == Some(&RequestCapacityError::Market) {
+                    self.bootstrap_without_reference(pending);
+                } else {
+                    self.create_option_chain_manager_with_greeks_bootstrap(pending);
+                }
             }
         }
     }

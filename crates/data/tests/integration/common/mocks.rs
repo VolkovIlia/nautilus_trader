@@ -20,7 +20,10 @@
 // Under development
 #![allow(dead_code)]
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[cfg(feature = "defi")]
 use nautilus_common::messages::defi::{
@@ -61,6 +64,7 @@ pub(crate) struct MockDataClient {
     pub recorder: Option<Rc<RefCell<Vec<DataCommand>>>>,
     pub allow_implicit_default_routing: bool,
     pub require_reference_deadline: bool,
+    pub next_reference_error: Cell<Option<anyhow::Error>>,
     pub option_chain_greeks: bool,
     pub option_quote_window: Option<std::ops::Range<nautilus_core::UnixNanos>>,
     pub option_quote_age: Option<nautilus_core::DurationNanos>,
@@ -98,6 +102,7 @@ impl MockDataClient {
             recorder: None,
             allow_implicit_default_routing: true,
             require_reference_deadline: false,
+            next_reference_error: Cell::new(None),
             option_chain_greeks: true,
             option_quote_window: None,
             option_quote_age: None,
@@ -121,6 +126,7 @@ impl MockDataClient {
             recorder,
             allow_implicit_default_routing: true,
             require_reference_deadline: false,
+            next_reference_error: Cell::new(None),
             option_chain_greeks: true,
             option_quote_window: None,
             option_quote_age: None,
@@ -633,6 +639,10 @@ impl DataClient for MockDataClient {
             rec.borrow_mut().push(DataCommand::Request(
                 RequestCommand::OptionChainReferencePrice(request),
             ));
+        }
+
+        if let Some(e) = self.next_reference_error.take() {
+            return Err(e);
         }
         Ok(())
     }
