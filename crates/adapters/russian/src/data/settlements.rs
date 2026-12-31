@@ -6,7 +6,7 @@ use nautilus_model::data::{CustomData, CustomDataTrait, DataType};
 use super::*;
 use crate::moex::{
     MoexContractSnapshot, MoexFuturesDescription, MoexFuturesSettlement, MoexIndicativeRate,
-    MoexOptionSettlement,
+    MoexOptionDescription, MoexOptionSettlement,
 };
 
 fn dates(request: &RequestCustomData) -> anyhow::Result<(Date, Date)> {
@@ -26,7 +26,8 @@ fn selection(
         || (snapshot && id.ends_with("-SPBFUT.MOEX"))
     {
         ("forts", "RFUD", "SPBFUT")
-    } else if kind.type_name() == MoexOptionSettlement::type_name_static()
+    } else if kind.type_name() == MoexOptionDescription::type_name_static()
+        || kind.type_name() == MoexOptionSettlement::type_name_static()
         || (snapshot && id.ends_with("-SPBOPT.MOEX"))
     {
         ("options", "ROPD", "SPBOPT")
@@ -85,6 +86,11 @@ async fn read(
             !policy.is_some_and(|p| p.offline),
             "offline ISS client cannot fetch current contracts"
         );
+
+        if kind.type_name() == MoexOptionDescription::type_name_static() {
+            let row = client.option_description(&security.secid).await?;
+            return Ok(vec![CustomData::new(Arc::new(row), kind.clone())]);
+        }
 
         if kind.type_name() == MoexFuturesDescription::type_name_static() {
             let row = client.futures_description(&security.secid).await?;
@@ -183,7 +189,8 @@ impl RussianHistoryDataClient {
             Some(selection(&self.selections, &request.data_type)?)
         };
         let snapshot = request.data_type.type_name() == MoexContractSnapshot::type_name_static()
-            || request.data_type.type_name() == MoexFuturesDescription::type_name_static();
+            || request.data_type.type_name() == MoexFuturesDescription::type_name_static()
+            || request.data_type.type_name() == MoexOptionDescription::type_name_static();
         anyhow::ensure!(
             snapshot == request.current_snapshot()?,
             "expected current_snapshot only for contract snapshots"

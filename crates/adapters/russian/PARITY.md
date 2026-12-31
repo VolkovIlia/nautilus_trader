@@ -2777,6 +2777,42 @@ records the valuation time in `ts_init`. Reference freshness is checked
 when building the definition. Refresh it before reuse. This check does
 not validate option margin or infer a broker permission to trade.
 
+### Premium option listing history
+
+An option may remain in the broker catalog after it leaves the current
+ROPD table. Retain the issue identity and check its individual ISS card.
+For European cash-settled premium options on shares and currencies, use
+`MoexIssClient::option_description` or the equivalent Python API.
+
+```python
+card = await client.option_description("GK80CM7B")
+listed = provider.verify_option_description(card, as_of_ns, max_reference_age_ns)
+day = card.listed_till
+history = await client.option_history("GK80CM7B", day, day)
+rows = history.observations_for(card, history_as_of_ns)
+```
+
+Use a clock sampled after the respective receipts. The provider checks
+the original broker reference against the board listing start, underlying,
+direction, strike, multiplier and Moscow expiration date and time. A false
+result means the card reports an inactive listing. A mismatch or stale
+source raises an error. Neither result grants order entry. Continue to
+require the current ROPD grid and broker trading permissions.
+
+The published `listed_till` bounds historical observations even for active
+options. It can precede contractual expiry. `observations_for` rejects a
+page containing any date outside the reported listing range. Its output
+becomes available at the later of the two source receipts. Preserve the
+original card and daily archive for reproducibility.
+
+With a configured ISS mapping a strategy can request the same native card
+and store it as Parquet custom data.
+
+```python
+kind = DataType("MoexOptionDescription", None, "GK80CM7B-SPBOPT.MOEX")
+self.request_data(kind, MOEX_ISS_CLIENT_ID, params={"current_snapshot": True})
+```
+
 ### Futures quotation units
 
 Call `MoexIssClient::futures_description` or

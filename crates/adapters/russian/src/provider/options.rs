@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     live_instruments::money,
-    moex::MoexContractSnapshot,
+    moex::{MoexContractSnapshot, MoexOptionDescription},
     orders::PreparedOrder,
     production_cash::{OrderFunding, ProductionOrderPreviewRequest},
     tbank::{Environment, TBankClient, integer},
@@ -60,6 +60,64 @@ pub(crate) fn premium_terms(
 }
 
 impl TBankInstrumentUniverse {
+    /// Verify a premium option against its ISS card and return the ROPD listing flag.
+    /// This checks the issue identity even when the exchange no longer lists it.
+    /// It does not validate the current tick value or grant order entry.
+    ///
+    /// # Errors
+    /// Returns an error if the evidence is stale or the terms or dates conflict.
+    pub fn verify_option_description(
+        &self,
+        card: &MoexOptionDescription,
+        as_of: UnixNanos,
+        max_reference_age_ns: u64,
+    ) -> anyhow::Result<bool> {
+        let (start, _) = card.coverage(as_of)?;
+        let id = card.instrument_id;
+        let source = self
+            .derivative_source(id)?
+            .context("missing retained option listing")?;
+        let (item, book) = self.archived_contract(source)?;
+        let window = DerivativeTradingWindow::from_listing(&item.source["instrument"])?;
+        let zone = jiff::tz::TimeZone::get("Europe/Moscow")?;
+        let first = window.first_trade.to_datetime_utc().to_zoned(zone.clone());
+        let last = window.last_trade.to_datetime_utc().to_zoned(zone);
+        anyhow::ensure!(
+            item.manifest.family == InstrumentFamily::Option
+                && item.manifest.mapping.instrument == id
+                && item.manifest.mapping.lot_size == 1
+                && item.observed_at <= as_of
+                && max_reference_age_ns > 0
+                && as_of.as_u64() - item.observed_at.min(card.ts_init).as_u64()
+                    <= max_reference_age_ns,
+            "stale or invalid option reference"
+        );
+        let definition = crate::live_instruments::definition(&item, &book, None)?;
+        let InstrumentAny::OptionContract(leg) = definition.instrument else {
+            anyhow::bail!("expected an option contract");
+        };
+        let direction = match leg.option_kind {
+            OptionKind::Call => "C",
+            OptionKind::Put => "P",
+        };
+        anyhow::ensure!(
+            first.date() == start
+                && last.date().to_string() == card.last_trade_date
+                && last.time() == card.expiration_time.parse::<jiff::civil::Time>()?
+                && window.last_trade <= window.expiry
+                && leg.underlying.as_str() == card.underlying_asset
+                && leg.strike_price.as_decimal() == card.strike
+                && leg.multiplier.as_decimal() == card.contract_lot
+                && card.option_type == direction
+                && leg.exercise_style == Some(ExerciseStyle::European)
+                && leg.strike_currency == Currency::RUB()
+                && leg.quote_currency == Currency::RUB()
+                && leg.settlement_currency == Currency::RUB(),
+            "ROPD security card conflicts with broker listing"
+        );
+        Ok(card.is_traded)
+    }
+
     /// Rebuild a premium option from a retained T-Bank listing and a fresh ROPD
     /// snapshot. The broker supplies payment and exercise terms. ROPD confirms
     /// the trading date, underlying, strike, direction and both tick amounts.

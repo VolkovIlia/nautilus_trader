@@ -17,7 +17,7 @@ pub use board::{IssShareBoard, ShareListing};
 pub use bonds::{BondListing, IssBondBoard};
 pub use contract::MoexContractSnapshot;
 pub use derivatives::{FuturesSettlement, IssFuturesHistory, IssOptionHistory, OptionSettlement};
-pub use description::MoexFuturesDescription;
+pub use description::{MoexFuturesDescription, MoexOptionDescription};
 pub use full_orders::{
     FullOrderLog, FullOrderLogSampling, full_order_log, full_order_log_trades,
     select_full_order_log, select_full_order_logs,

@@ -74,8 +74,8 @@ use crate::{
     market::{MarketMapping, TradeHistory, TradingStatus},
     moex::{
         IssHistory, IssVolumeUnit, MoexContractSnapshot, MoexFuturesDescription,
-        MoexFuturesSettlement, MoexIndicativeRate, MoexIssClient, MoexOptionSettlement, Security,
-        register_moex_settlements,
+        MoexFuturesSettlement, MoexIndicativeRate, MoexIssClient, MoexOptionDescription,
+        MoexOptionSettlement, Security, register_moex_settlements,
     },
     order_journal::{OpeningOrderCoverage, OrderJournal, OrderSubmission, SubmissionSource},
     production_cash::{
@@ -704,6 +704,22 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Fetch one premium option security card, including inactive listings.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexOptionDescription]", imports = ("typing",)))]
+    fn option_description<'py>(
+        &self,
+        py: Python<'py>,
+        secid: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .option_description(&secid)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Fetch one current RFUD or ROPD reference observation.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexFuturesDescription]", imports = ("typing",)))]
     fn futures_description<'py>(
@@ -1215,6 +1231,21 @@ impl MoexFuturesDescription {
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
+impl MoexOptionDescription {
+    /// Decode an ISS security card with the original receipt time.
+    #[staticmethod]
+    #[pyo3(name = "from_response")]
+    fn py_from_response(
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        secid: &str,
+    ) -> PyResult<Self> {
+        Self::from_response(response, received_ns.into(), secid).map_err(to_pyvalue_err)
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MoexContractSnapshot {
     /// Decode all listings in a projected ISS securities response.
     #[staticmethod]
@@ -1501,6 +1532,17 @@ struct PyMoexOptionHistory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyMoexOptionHistory {
+    /// Bind ROPD observations to the card's inclusive board coverage at the given clock.
+    fn observations_for(
+        &self,
+        card: &MoexOptionDescription,
+        as_of_ns: u64,
+    ) -> PyResult<Vec<MoexOptionSettlement>> {
+        self.inner
+            .observations_for(card, as_of_ns.into())
+            .map_err(to_pyvalue_err)
+    }
+
     /// Return native daily observations at the original receipt time.
     fn observations(&self) -> PyResult<Vec<MoexOptionSettlement>> {
         self.inner.observations().map_err(to_pyvalue_err)
@@ -6201,6 +6243,18 @@ impl PyTBankInstrumentProvider {
             .load_reference(instrument_id, source, observed_at_ns.into())
             .map_err(to_pyvalue_err)?;
         instrument_any_to_pyobject(py, item)
+    }
+
+    /// Verify the issue and return the ROPD listing flag without authorizing trading.
+    fn verify_option_description(
+        &self,
+        card: &MoexOptionDescription,
+        as_of_ns: u64,
+        max_reference_age_ns: u64,
+    ) -> PyResult<bool> {
+        self.universe
+            .verify_option_description(card, as_of_ns.into(), max_reference_age_ns)
+            .map_err(to_pyvalue_err)
     }
 
     /// Confirm a retained premium option against a time-bounded ROPD snapshot.
@@ -11191,12 +11245,14 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<MoexContractSnapshot>()?;
     m.add_class::<MoexFuturesDescription>()?;
+    m.add_class::<MoexOptionDescription>()?;
     m.add_class::<MoexIndicativeRate>()?;
     m.add_class::<MoexFuturesSettlement>()?;
     m.add_class::<MoexOptionSettlement>()?;
     register_moex_settlements();
     ensure_rust_extractor_registered::<MoexContractSnapshot>().map_err(to_pyruntime_err)?;
     ensure_rust_extractor_registered::<MoexFuturesDescription>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<MoexOptionDescription>().map_err(to_pyruntime_err)?;
     ensure_rust_extractor_registered::<MoexIndicativeRate>().map_err(to_pyruntime_err)?;
     ensure_rust_extractor_registered::<MoexFuturesSettlement>().map_err(to_pyruntime_err)?;
     ensure_rust_extractor_registered::<MoexOptionSettlement>().map_err(to_pyruntime_err)?;
@@ -11204,6 +11260,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     for name in [
         MoexContractSnapshot::type_name_static(),
         MoexFuturesDescription::type_name_static(),
+        MoexOptionDescription::type_name_static(),
         MoexIndicativeRate::type_name_static(),
         MoexFuturesSettlement::type_name_static(),
         MoexOptionSettlement::type_name_static(),

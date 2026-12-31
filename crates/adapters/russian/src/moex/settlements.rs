@@ -19,7 +19,7 @@ use rust_decimal::Decimal;
 
 use super::{
     IssFuturesHistory, IssOptionHistory, MoexContractSnapshot, MoexFuturesDescription,
-    MoexIndicativeRate, daily,
+    MoexIndicativeRate, MoexOptionDescription, daily,
 };
 
 /// An RFUD daily observation. Swap amounts are monetary values, not fractional rates.
@@ -74,6 +74,7 @@ pub fn register_moex_settlements() {
     {
         nautilus_serialization::ensure_custom_data_registered::<MoexContractSnapshot>();
         nautilus_serialization::ensure_custom_data_registered::<MoexFuturesDescription>();
+        nautilus_serialization::ensure_custom_data_registered::<MoexOptionDescription>();
         nautilus_serialization::ensure_custom_data_registered::<MoexIndicativeRate>();
         nautilus_serialization::ensure_custom_data_registered::<MoexFuturesSettlement>();
         nautilus_serialization::ensure_custom_data_registered::<MoexOptionSettlement>();
@@ -83,6 +84,7 @@ pub fn register_moex_settlements() {
         let _ = nautilus_model::data::ensure_custom_data_json_registered::<MoexContractSnapshot>();
         let _ =
             nautilus_model::data::ensure_custom_data_json_registered::<MoexFuturesDescription>();
+        let _ = nautilus_model::data::ensure_custom_data_json_registered::<MoexOptionDescription>();
         let _ = nautilus_model::data::ensure_custom_data_json_registered::<MoexIndicativeRate>();
         let _ = nautilus_model::data::ensure_custom_data_json_registered::<MoexFuturesSettlement>();
         let _ = nautilus_model::data::ensure_custom_data_json_registered::<MoexOptionSettlement>();
@@ -485,6 +487,35 @@ impl IssFuturesHistory {
 }
 
 impl IssOptionHistory {
+    /// Bind an entire page to one visible contract, including archived pages.
+    ///
+    /// # Errors
+    /// Returns an error if the identity, visibility or any trading date conflicts.
+    pub fn observations_for(
+        &self,
+        card: &MoexOptionDescription,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<Vec<MoexOptionSettlement>> {
+        let (first, last) = card.coverage(as_of)?;
+        anyhow::ensure!(
+            card.instrument_id.to_string() == format!("{}-SPBOPT.MOEX", self.secid)
+                && !self.received_at.is_zero()
+                && self.received_at <= as_of
+                && self
+                    .rows
+                    .iter()
+                    .all(|row| (first..=last).contains(&row.trade_date)),
+            "ROPD history conflicts with contract or observation clock"
+        );
+        let mut rows = self.observations()?;
+
+        for row in &mut rows {
+            row.ts_init = row.ts_init.max(card.ts_init);
+            row.ts_event = row.ts_init;
+        }
+        Ok(rows)
+    }
+
     /// Preserve the source receipt as both observation clocks for every daily row.
     ///
     /// # Errors

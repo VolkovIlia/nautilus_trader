@@ -39,6 +39,8 @@ from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexBondBoard
 from nautilus_trader.adapters.russian import MoexContractSnapshot
 from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import MoexOptionDescription
+from nautilus_trader.adapters.russian import MoexOptionHistory
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankBondCouponPosting
 from nautilus_trader.adapters.russian import TBankCandleHistory
@@ -6226,6 +6228,94 @@ def test_option_last_trade_blocks_late_fill_and_new_order() -> None:
     assert accepted == [898]
     assert denied == [900]
     assert fills == []
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_option_description_verifies_board_history_and_broker_clocks(active: bool) -> None:
+    """
+    Distinguish board coverage from contract expiry and current tradability.
+    """
+    row = _premium_option_listing() | {
+        "firstTradeDate": "2026-01-01T07:00:00Z",
+        "lastTradeDate": "2026-12-31T12:00:00Z",
+        "expirationDate": "2027-01-01T00:00:00Z",
+    }
+    at = int(datetime(2026, 1, 6, tzinfo=UTC).timestamp()) * 1_000_000_000
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["option", row]]), at)
+    first = "2026-01-01"
+    last = "2026-01-03"
+
+    fields = {
+        "SECID": "OPT",
+        "GROUP": "futures_options",
+        "TYPE": "option_on_shares",
+        "EXECTYPE": "\u0415\u0432\u0440\u043e\u043f\u0435\u0439\u0441\u043a\u0438\u0439",
+        "MARGINSTYLE": "\u041f\u0440\u0435\u043c\u0438\u0430\u043b\u044c\u043d\u044b\u0439",
+        "SETTLETYPE": "\u0420\u0430\u0441\u0447\u0435\u0442\u043d\u044b\u0439",
+        "FACEUNIT": "RUB",
+        "UNDERLYINGASSET": "SBER",
+        "LOTSIZE": "100",
+        "OPTIONTYPE": "P",
+        "STRIKE": "270",
+        "FRSTTRADE": first,
+        "LSTTRADE": "2026-12-31",
+        "LSTDELDATE": "2026-12-31",
+        "EXPIRATION_TIME": "15:00:00",
+    }
+
+    names = "name title value type sort_order is_hidden precision"
+    boards = (
+        "secid boardid title board_group_id market_id market engine_id engine is_traded "
+        "decimals history_from history_till listed_from listed_till is_primary currencyid unit"
+    )
+    board = ["OPT", "ROPD", None, 35, 24, "options", 4, "futures", int(active), 2]
+
+    def card(**changes: str) -> MoexOptionDescription:
+        values = (fields | changes).items()
+
+        page = {
+            "description": {
+                "columns": names.split(),
+                "data": [[k, None, v, None, None, None, None] for k, v in values],
+            },
+            "boards": {
+                "columns": boards.split(),
+                "data": [[*board, first, last, first, last, 1, None, "P"]],
+            },
+        }
+
+        return MoexOptionDescription.from_response(json.dumps(page).encode(), at + 2, "OPT")
+
+    verify = provider.verify_option_description
+    observed = card()
+    assert verify(observed, at + 2, 2) is active
+    with pytest.raises(ValueError, match="unavailable"):
+        verify(observed, at + 1, 2)
+    with pytest.raises(ValueError, match="stale"):
+        verify(observed, at + 3, 2)
+
+    for conflict in ({"STRIKE": "280"}, {"LOTSIZE": "1"}, {"EXPIRATION_TIME": "14:00:00"}):
+        with pytest.raises(ValueError, match="conflicts"):
+            verify(card(**conflict), at + 2, 2)
+
+    columns = "BOARDID SECID TRADEDATE SETTLEPRICE THEOR_PRICE OPENPOSITION CLOSE VOLUME NUMTRADES"
+
+    for day in (last, "2026-01-04"):
+        raw = {
+            "history": {
+                "columns": columns.split(),
+                "data": [["ROPD", "OPT", day, 3, 4, 10, 0, 0, 0]],
+            },
+            "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 1, 100]]},
+        }
+
+        history = MoexOptionHistory.from_response(json.dumps(raw).encode(), at, "OPT", day, day)
+        if day == last:
+            (result,) = history.observations_for(observed, at + 2)
+            assert result.ts_init == result.ts_event == at + 2
+        else:
+            with pytest.raises(ValueError, match="ROPD history"):
+                history.observations_for(observed, at + 2)
 
 
 def test_confirmed_option_checks_ropd_contract_and_multiplier(tmp_path: Path) -> None:
