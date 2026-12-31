@@ -884,3 +884,42 @@ async def test_exchange_daily_history(
         assert result.isError
         assert "Broker listing unavailable" in str(result.content)
         client.option_history.assert_awaited_with("SR280CA7", day, day)
+
+
+@pytest.mark.asyncio
+async def test_history_source_limits(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Reject unsupported sources before lookup and cover shifted ten-day windows.
+    """
+    server, broker = feed
+    minute = 60 * 10**9
+    start = 1_700_000_040_000_000_000
+    history = Mock()
+    history.replay.return_value = []
+    history.to_archive.return_value = ("e" * 64, b"")
+    broker.history = AsyncMock(return_value=history)
+
+    query = {
+        "uid": "share",
+        "start_ns": str(start),
+        "end_ns": str(start + 240 * 60 * minute),
+        "interval": "1-HOUR",
+    }
+
+    method = "market.history_bars"
+
+    async with create_connected_server_and_client_session(server) as client:
+        for bad in [
+            {"interval": "4-HOUR", "end_ns": str(start + 244 * 60 * minute)},
+            {"interval": "3-HOUR"},
+            {"interval": "2-HOUR", "source": "moex_iss"},
+            {"interval": "5-MINUTE", "source": "moex_iss", "end_ns": str(start + 5 * minute)},
+        ]:
+            assert (await client.call_tool(method, query | bad)).isError
+        broker.moex_instruments_by_uid.assert_not_awaited()
+
+        for interval in ["1-HOUR", "2-HOUR", "4-HOUR"]:
+            result = await client.call_tool(method, query | {"interval": interval})
+            assert not result.isError, result.content
+            assert broker.history.await_args is not None
+            assert broker.history.await_args.kwargs["max_requests"] == 21

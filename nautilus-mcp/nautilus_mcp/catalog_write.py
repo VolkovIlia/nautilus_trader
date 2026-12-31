@@ -42,6 +42,8 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from nautilus_mcp.history import DAY_NS
+from nautilus_mcp.history import ISS_INTERVALS
+from nautilus_mcp.history import PERIOD_NS
 from nautilus_mcp.history import Candle
 from nautilus_mcp.history import Interval
 from nautilus_mcp.history import Nanos
@@ -473,7 +475,7 @@ async def _history(
     delay: int,
 ) -> tuple[list[Bar], bytes]:
     left, right = int(window.first_close_ns), int(window.last_close_ns)
-    period = MINUTE if interval == "1-MINUTE" else MINUTE * 60
+    period = PERIOD_NS[interval]
 
     if (
         reference.family != "Shares"
@@ -487,6 +489,9 @@ async def _history(
     ):
         raise ValueError("Invalid share history range")
     iss = window.source == "moex_iss"
+    if iss and interval not in ISS_INTERVALS:
+        raise ValueError("Unsupported ISS interval")
+
     if iss and (
         reference.board != "TQBR" or reference.native_id != f"{reference.ticker}-TQBR.MOEX"
     ):
@@ -524,7 +529,7 @@ async def _history(
             max_pages=8,
         )
     else:
-        history = await client.history(reference.uid, mapping, start, end, max_requests=2)
+        history = await client.history(reference.uid, mapping, start, end, max_requests=3)
     bars = history.replay(assumed_delay_ns=delay)
     if not bars or bars[0].ts_event < left or bars[-1].ts_event > right:
         raise ValueError("Unexpected history coverage")
@@ -568,7 +573,7 @@ class Publisher:
         if not owner:
             raise ValueError("Catalog write access required")
         series = _series(set(self.references), instrument_id, interval)
-        return owner, series, MINUTE if interval == "1-MINUTE" else MINUTE * 60
+        return owner, series, PERIOD_NS[interval]
 
     async def _download(
         self,

@@ -38,6 +38,9 @@ from pydantic import Field
 
 from nautilus_mcp.catalog_write import MINUTE
 from nautilus_mcp.catalog_write import _validate
+from nautilus_mcp.history import DAY_NS
+from nautilus_mcp.history import ISS_INTERVALS
+from nautilus_mcp.history import PERIOD_NS
 from nautilus_mcp.history import Candle
 from nautilus_mcp.history import Depth
 from nautilus_mcp.history import Interval
@@ -74,6 +77,9 @@ Selection = Annotated[list[Uid], Field(min_length=1, max_length=8)]
 MaxAge = Annotated[int, Field(strict=True, ge=1, le=60)]
 SECOND = 1_000_000_000
 MAX_CANDLES = 240
+MAX_HISTORY_NS = 10 * DAY_NS
+# Allow one more 12-hour partition when the first boundary is off the UTC grid.
+MAX_HISTORY_REQUESTS = MAX_HISTORY_NS // (DAY_NS // 2) + 1
 
 ISS_CANDLE_ROUTES = {
     ("Shares", "TQBR"): ("stock", "shares", "TQBR"),
@@ -589,22 +595,23 @@ class _MarketReader:
         source: Literal["tbank_sandbox", "moex_iss"] = "tbank_sandbox",
     ) -> HistoricalBars:
         """
-        Pull up to 240 completed candles in (start,end] by UTC close time.
+        Pull up to 240 completed candles in (start,end] by UTC close.
 
-        Use whole minute boundaries and a whole number of periods. MOEX ISS supports
-        shares, funds, bonds, futures and options on selected boards. T-Bank volumes use
-        the current verified lot. Receipt times reflect this download. No replay delay,
-        catalog writes or trading.
+        Use whole periods over at most ten days, with whole minute boundaries. ISS
+        supports 1 or 10 minutes and 1 hour. Supported listings include shares, funds,
+        bonds, futures and options on selected boards. T-Bank volumes use the current
+        verified lot. Receipt times reflect this download. No replay delay, catalog
+        writes or trading.
 
         """
         start, end = int(start_ns), int(end_ns)
-        period = MINUTE if interval == "1-MINUTE" else 60 * MINUTE
+        period = PERIOD_NS[interval]
 
         if (
             start <= 0
             or start % MINUTE
             or (end - start) % period
-            or not 0 < end - start <= MAX_CANDLES * period
+            or not 0 < end - start <= min(MAX_HISTORY_NS, MAX_CANDLES * period)
             or end > time.time_ns()
         ):
             raise ValueError("Invalid completed candle window")
@@ -614,6 +621,8 @@ class _MarketReader:
         security = None
 
         if iss:
+            if interval not in ISS_INTERVALS:
+                raise ValueError("Unsupported ISS interval")
             route = ISS_CANDLE_ROUTES.get((row.family, row.board))
             if route is None or row.native_id != f"{row.ticker}-{row.board}.MOEX":
                 raise ValueError("Unsupported ISS listing")
@@ -639,7 +648,13 @@ class _MarketReader:
                     max_pages=8,
                 )
             else:
-                history = await self.client.history(uid, mapping, left, right, max_requests=4)
+                history = await self.client.history(
+                    uid,
+                    mapping,
+                    left,
+                    right,
+                    max_requests=MAX_HISTORY_REQUESTS,
+                )
             records = history.replay()
             if records:
                 _validate(records, row, period)

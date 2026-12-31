@@ -315,3 +315,68 @@ async def test_gap_repair(
         assert iss.history.await_count == int(origin == "moex_iss")
         snapshot.replay.assert_called_once_with(assumed_delay_ns=DELAY)
     assert catalog.query_bars([SERIES]) == source
+
+
+@pytest.mark.asyncio
+async def test_intraday_intervals_round_trip(tmp_path: Path, reference: Catalog) -> None:
+    """
+    Keep independent native periods in discovery, gap checks and catalog writes.
+    """
+    source = tmp_path / "source"
+    target = tmp_path / "staging"
+    await asyncio.to_thread(source.mkdir)
+    catalog = ParquetDataCatalog(str(source))
+
+    intervals = {
+        "1-MINUTE": 1,
+        "2-MINUTE": 2,
+        "3-MINUTE": 3,
+        "5-MINUTE": 5,
+        "10-MINUTE": 10,
+        "15-MINUTE": 15,
+        "30-MINUTE": 30,
+        "1-HOUR": 60,
+        "2-HOUR": 120,
+        "4-HOUR": 240,
+    }
+
+    price = Price.from_str("201.30")
+
+    for interval, minutes in intervals.items():
+        kind = BarType.from_str(f"{QUERY['instrument_id']}-{interval}-LAST-EXTERNAL")
+        events = [START + i * STEP * minutes for i in [0, 1, 3]]
+        catalog.write_bars(
+            [
+                Bar(kind, price, price, price, price, Quantity.from_int(20), ts, ts + DELAY)
+                for ts in events
+            ],
+        )
+
+    reader = FastMCP("reader")
+    register(reader, reference, source)
+    async with (
+        create_connected_server_and_client_session(reader) as first,
+        create_connected_server_and_client_session(_server(target, reference)) as second,
+    ):
+        for interval, minutes in intervals.items():
+            query = QUERY | {
+                "interval": interval,
+                "start_ns": str(START),
+                "end_ns": str(START + 4 * STEP * minutes),
+            }
+            result = await first.call_tool("catalog.export", query)
+            assert result.structuredContent is not None
+            args = QUERY | {
+                "interval": interval,
+                "artifact": result.structuredContent,
+                "idempotency_key": f"stage-{minutes}",
+            }
+            receipt = await second.call_tool("catalog.import", args)
+            assert not receipt.isError, receipt.content
+            dataset = await second.call_tool("research.data", query | {"as_of_ns": query["end_ns"]})
+            assert dataset.structuredContent is not None
+            assert dataset.structuredContent["gaps"] == 1
+            assert dataset.structuredContent["max_step_ns"] == str(2 * STEP * minutes)
+        listed = await second.call_tool("catalog.series", {})
+        assert listed.structuredContent is not None
+        assert {item["interval"] for item in listed.structuredContent["result"]} == set(intervals)

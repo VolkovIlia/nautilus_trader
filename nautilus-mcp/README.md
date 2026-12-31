@@ -22,7 +22,7 @@ cargo run --locked -j 2 -p nautilus-russian --example catalog_audit -- replay /p
 python/.venv/bin/python -m nautilus_mcp.server /path/to/copy/catalog-grid.jsonl
 ```
 
-Append `--parquet /path/to/catalog` to enable native MOEX minute and hourly LAST bars
+Append `--parquet /path/to/catalog` to enable native MOEX intraday LAST bars
 and file coverage. Only server-configured paths are used. Query times are strings of
 UTC nanoseconds with an inclusive start and exclusive end on ts_init. File ranges
 can include gaps. Tick prices use the original quotation units. Instrument lot sizes
@@ -147,7 +147,7 @@ atomic replacement and durable flushes. Preserve the private
 `.bar-publications.sqlite` journal with the data for recovery and source evidence.
 
 Call `catalog.import` with a unique MOEX `instrument_id`, `interval`
-(`1-MINUTE` or `1-HOUR`), `artifact` and `idempotency_key`. Pass the complete
+(one of the supported intraday periods), `artifact` and `idempotency_key`. Pass the complete
 result of a trusted `catalog.export` as the artifact. SHA-256 checks integrity.
 The operator must establish source authenticity. Each export covers at most
 one day, 1,440 bars and 524,288 characters. Each staging series holds at most
@@ -429,8 +429,11 @@ exchange completeness. Use `market.trades` for Parquet replay by receipt time.
 
 Use `market.history_bars` to pull historical candles on demand without
 a local archive or catalog write permission. Supply the catalog `uid`,
-`interval` (`1-MINUTE` or `1-HOUR`), and whole-minute UTC nanosecond strings
-for `start_ns` and `end_ns`. Request up to 240 whole periods. The window
+`interval`, and whole-minute UTC nanosecond strings for `start_ns` and `end_ns`.
+T-Bank and Parquet support `1-MINUTE`, `2-MINUTE`, `3-MINUTE`, `5-MINUTE`,
+`10-MINUTE`, `15-MINUTE`, `30-MINUTE`, `1-HOUR`, `2-HOUR` and `4-HOUR`.
+MOEX ISS supports `1-MINUTE`, `10-MINUTE` and `1-HOUR`. Request up to 240
+whole periods spanning at most ten days. The window
 excludes the starting close and includes the ending close. The default source
 is `tbank_sandbox`. Choose `moex_iss` for TQBR shares, TQBR or TQTF funds,
 TQOB or TQCB bonds, SPBFUT futures (RFUD) and SPBOPT options (ROPD).

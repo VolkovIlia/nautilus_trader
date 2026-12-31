@@ -24,6 +24,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Annotated
 from typing import Literal
+from typing import get_args
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -31,6 +32,7 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from nautilus_trader.model import Bar
+from nautilus_trader.model import BarSpecification
 from nautilus_trader.model import BookOrder
 from nautilus_trader.model import FundingRateUpdate
 from nautilus_trader.model import InstrumentStatus
@@ -42,7 +44,22 @@ from nautilus_trader.model import TradeTick
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
-Interval = Literal["1-MINUTE", "1-HOUR"]
+Interval = Literal[
+    "1-MINUTE",
+    "2-MINUTE",
+    "3-MINUTE",
+    "5-MINUTE",
+    "10-MINUTE",
+    "15-MINUTE",
+    "30-MINUTE",
+    "1-HOUR",
+    "2-HOUR",
+    "4-HOUR",
+]
+PERIOD_NS: dict[Interval, int] = {
+    key: BarSpecification.from_str(f"{key}-LAST").get_interval_ns() for key in get_args(Interval)
+}
+ISS_INTERVALS = {"1-MINUTE", "10-MINUTE", "1-HOUR"}
 Nanos = Annotated[str, Field(pattern=r"^[0-9]{1,19}$")]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 DAY_NS = 86400 * 10**9
@@ -154,11 +171,12 @@ def _register_series(server: FastMCP, directory: Path, identifiers: set[str]) ->
             interval: Interval | None = None
 
             if kind == "bars":
-                if name.endswith("-1-HOUR-LAST-EXTERNAL"):
-                    interval = "1-HOUR"
-                elif name.endswith("-1-MINUTE-LAST-EXTERNAL"):
-                    interval = "1-MINUTE"
-                else:
+                interval = next(
+                    (key for key in PERIOD_NS if name.endswith(f"-{key}-LAST-EXTERNAL")),
+                    None,
+                )
+
+                if interval is None:
                     continue
                 name = name.removesuffix(f"-{interval}-LAST-EXTERNAL")
 
@@ -298,7 +316,7 @@ def _register_extracts(
             raise ValueError("Bar observed before its event")
 
         steps = [int(b.ts_event) - int(a.ts_event) for a, b in pairwise(rows)]
-        period = (60 if interval == "1-MINUTE" else 3600) * 10**9
+        period = PERIOD_NS[interval]
         if any(step < period for step in steps):
             raise ValueError("Overlapping or unordered candle intervals")
 
