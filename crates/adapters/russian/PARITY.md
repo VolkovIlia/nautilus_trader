@@ -194,6 +194,12 @@ On restart, a held order past this cutoff is canceled before checking
 cached trigger prices. If only a separate trigger instrument expires,
 release is blocked and the order remains available for cancellation.
 
+Stopping the native emulator suspends market triggers and trailing updates.
+Starting it again rebuilds held stops and their timers from the cache.
+A cancellation received through the order event bus removes the stop
+from its trigger instrument and releases its timer when no other order
+shares that deadline.
+
 During sandbox restart, all working orders on the account are checked
 before the first order enters a matching engine. For MOEX derivatives,
 the original order timestamp must belong to both the target and any

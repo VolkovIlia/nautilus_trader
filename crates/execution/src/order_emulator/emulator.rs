@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::Debug,
     num::NonZeroU64,
@@ -171,6 +171,7 @@ impl TriggerTimes {
 
 pub struct OrderEmulator {
     weak_self: Option<WeakCell<Self>>,
+    stopped: Cell<bool>,
     trading_cutoffs: RefCell<BTreeMap<UnixNanos, BTreeSet<ClientOrderId>>>,
     trigger_times: AHashMap<InstrumentId, TriggerTimes>,
     config: OrderEmulatorConfig,
@@ -215,6 +216,7 @@ impl OrderEmulator {
 
         Self {
             weak_self: None,
+            stopped: Cell::new(false),
             trading_cutoffs: RefCell::default(),
             config,
             clock,
@@ -414,6 +416,12 @@ impl OrderEmulator {
         reason = "startup handles recovery errors locally"
     )]
     pub fn on_start(&mut self) -> anyhow::Result<()> {
+        // Stop preserves local cancellation routes. Rebuild them from the
+        // cache before reactivating orders so each stop is armed only once.
+        if self.stopped.get() {
+            self.on_reset();
+        }
+
         let emulated_orders: Vec<ClientOrderId> = self
             .cache
             .borrow()
@@ -470,6 +478,15 @@ impl OrderEmulator {
         // A crash can persist a sibling fill before the local cancellation.
         if self.oco_action(&order) == OcoAction::Cancel {
             self.cancel_managed_order(&order, None);
+            return;
+        }
+
+        if self
+            .matching_cores
+            .get(&trigger_instrument_id(&order))
+            .is_some_and(|core| core.order_exists(client_order_id))
+        {
+            self.cancel_if_expired(&order, None);
             return;
         }
 
@@ -634,14 +651,17 @@ impl OrderEmulator {
             self.recheck_oto_children(event.client_order_id());
         }
 
-        if let Some(order) = self.cache.borrow().order(&event.client_order_id())
-            && order.is_closed()
-            && let Some(matching_core) = self.matching_cores.get_mut(&order.instrument_id())
-            && let Err(e) = matching_core.delete_order(event.client_order_id())
-        {
-            log::debug!("Error deleting order: {e}");
+        let id = event.client_order_id();
+        let closed_source = self
+            .cache
+            .borrow()
+            .order(&id)
+            .filter(|order| order.is_closed())
+            .map(|order| trigger_instrument_id(&order));
+
+        if let Some(source) = closed_source {
+            self.remove_local_order(id, source);
         }
-        // else: Order not in cache yet
 
         self.drain_pending_messages();
     }
@@ -699,6 +719,8 @@ impl OrderEmulator {
     }
 
     pub fn on_stop(&self) {
+        self.stopped.set(true);
+
         for cutoff in self.trading_cutoffs.take().into_keys() {
             self.clock
                 .borrow_mut()
@@ -715,10 +737,12 @@ impl OrderEmulator {
         self.unsubscribe_all_market_data();
         self.unsubscribe_strategy_order_events();
         self.monitored_positions.clear();
+        self.stopped.set(false);
     }
 
     pub fn on_dispose(&mut self) {
         self.on_reset();
+        self.stopped.set(true);
     }
 
     fn unsubscribe_all_market_data(&mut self) {
@@ -1461,6 +1485,10 @@ impl OrderEmulator {
     }
 
     pub fn on_order_book_deltas(&mut self, deltas: &OrderBookDeltas) {
+        if self.stopped.get() {
+            return;
+        }
+
         log::debug!("Processing {deltas:?}");
 
         let window = self.trigger_window(deltas.instrument_id);
@@ -1512,6 +1540,10 @@ impl OrderEmulator {
     }
 
     pub fn on_quote_tick(&mut self, quote: QuoteTick) {
+        if self.stopped.get() {
+            return;
+        }
+
         log::debug!("Processing {quote}:?");
 
         let window = self.trigger_window(quote.instrument_id);
@@ -1542,6 +1574,10 @@ impl OrderEmulator {
     }
 
     pub fn on_trade_tick(&mut self, trade: TradeTick) {
+        if self.stopped.get() {
+            return;
+        }
+
         log::debug!("Processing {trade:?}");
 
         let window = self.trigger_window(trade.instrument_id);
@@ -1666,19 +1702,21 @@ impl OrderEmulator {
         self.cancel_order_with_causation(order, None);
     }
 
-    fn cancel_order_with_causation(&mut self, order: &OrderAny, causation_id: Option<UUID4>) {
-        log::info!("Canceling order {}", order.client_order_id());
-        self.forget_trading_cutoff(order.client_order_id());
+    fn remove_local_order(&mut self, id: ClientOrderId, source: InstrumentId) {
+        self.manager.pop_submit_order_command(id);
 
-        let trigger_instrument_id = trigger_instrument_id(order);
-        if let Some(matching_core) = self.matching_cores.get_mut(&trigger_instrument_id)
-            && let Err(e) = matching_core.delete_order(order.client_order_id())
+        if let Some(core) = self.matching_cores.get_mut(&source)
+            && core.order_exists(id)
+            && let Err(e) = core.delete_order(id)
         {
             log::debug!("Cannot delete order: {e:?}");
         }
+        self.forget_trading_cutoff(id);
+    }
 
-        self.manager
-            .pop_submit_order_command(order.client_order_id());
+    fn cancel_order_with_causation(&mut self, order: &OrderAny, causation_id: Option<UUID4>) {
+        log::info!("Canceling order {}", order.client_order_id());
+        self.remove_local_order(order.client_order_id(), trigger_instrument_id(order));
 
         self.cache
             .borrow_mut()
@@ -1959,6 +1997,10 @@ impl OrderEmulator {
     }
 
     fn release_order(&mut self, client_order_id: ClientOrderId, release_type: ReleaseType) {
+        if self.stopped.get() {
+            return;
+        }
+
         let kind = release_type.as_str();
 
         let Some(order) = self.cache.borrow().order_owned(&client_order_id) else {
@@ -1966,7 +2008,7 @@ impl OrderEmulator {
             return;
         };
 
-        if self.cancel_if_expired(&order, None) {
+        if order.is_closed() || self.cancel_if_expired(&order, None) {
             return;
         }
 
@@ -2325,6 +2367,10 @@ impl OrderEmulator {
     }
 
     fn update_trailing_stop_order(&mut self, order: &mut OrderAny) {
+        if self.stopped.get() {
+            return;
+        }
+
         let trigger_instrument_id = trigger_instrument_id(order);
 
         let Some(matching_core) = self.matching_cores.get(&trigger_instrument_id) else {
@@ -4821,6 +4867,113 @@ mod tests {
                 usize::from(now == 101)
             );
         }
+    }
+
+    #[rstest]
+    #[case::expiry(false, false)]
+    #[case::cancel(true, false)]
+    #[case::resume(false, true)]
+    fn test_moex_stop_start_recovers_cross_trigger_once(
+        mut instrument: CryptoPerpetual,
+        #[values(false, true)] tick_while_stopped: bool,
+        #[case] external_cancel: bool,
+        #[case] resume: bool,
+    ) {
+        use nautilus_model::instruments::stubs::futures_contract_es;
+
+        let (clock, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.resume");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.resume");
+        instrument.id = InstrumentId::from("SiH8-SPBFUT.MOEX");
+        instrument.lot_size = Quantity::from(1);
+        let mut source = instrument.clone();
+        source.id = InstrumentId::from("SOURCE.MOEX");
+        add_instrument_to_cache(&cache, &source);
+        let mut target = futures_contract_es(Some(90.into()), Some(110.into()));
+        target.id = instrument.id;
+        cache.borrow_mut().add_instrument(target.into()).unwrap();
+        set_trigger_time(&clock, 100);
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .trader_id("TRADER-001".into())
+            .strategy_id(StrategyId::from("STRATEGY-001"))
+            .instrument_id(instrument.id)
+            .ts_init(100.into())
+            .trigger_instrument_id(source.id)
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("100.00"))
+            .quantity(Quantity::from(2))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        emulator.borrow().stop();
+
+        if tick_while_stopped {
+            set_trigger_time(&clock, 101);
+            let mut tick = create_quote_tick(&source, "100.00", "101.00");
+            tick.ts_event = 101.into();
+            tick.ts_init = 101.into();
+            emulator.borrow_mut().on_quote_tick(tick);
+            assert!(risk.get_messages().is_empty());
+        }
+        set_trigger_time(&clock, 102);
+        emulator.borrow_mut().start();
+        emulator.borrow_mut().start();
+        let core = emulator.borrow().get_matching_core(&source.id).unwrap();
+        assert_eq!(core.get_orders().len(), 1);
+        assert!(risk.get_messages().is_empty());
+
+        if resume {
+            set_trigger_time(&clock, 103);
+            let mut tick = create_quote_tick(&source, "100.00", "101.00");
+            tick.ts_event = 103.into();
+            tick.ts_init = 103.into();
+            emulator.borrow_mut().on_quote_tick(tick);
+            emulator.borrow_mut().on_quote_tick(tick);
+            assert_eq!(risk.get_messages().len(), 1);
+            assert!(clock.borrow().timer_names().is_empty());
+            return;
+        }
+
+        if external_cancel {
+            let canceled = OrderEventAny::Canceled(OrderCanceled::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                UUID4::new(),
+                102.into(),
+                102.into(),
+                false,
+                None,
+                None,
+                None,
+                None,
+            ));
+            cache.borrow_mut().update_order(&canceled).unwrap();
+            msgbus::publish_order_event(get_event_order_topic(canceled.strategy_id()), &canceled);
+        }
+        let handlers = {
+            let mut clock = clock.borrow_mut();
+            let clock = clock.as_any_mut().downcast_mut::<VirtualClock>().unwrap();
+            let events = clock.advance_time(110.into(), true);
+            clock.match_handlers(events)
+        };
+        assert_eq!(handlers.len(), usize::from(!external_cancel));
+        for handler in handlers {
+            handler.run();
+        }
+        assert_eq!(
+            cache
+                .borrow()
+                .order(&order.client_order_id())
+                .unwrap()
+                .status(),
+            OrderStatus::Canceled
+        );
+        let core = emulator.borrow().get_matching_core(&source.id).unwrap();
+        assert!(core.get_orders().is_empty());
+        assert!(emulator.borrow().get_submit_order_commands().is_empty());
+        assert!(risk.get_messages().is_empty());
     }
 
     #[rstest]
