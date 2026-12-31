@@ -494,6 +494,22 @@ config = MoexDataClientConfig([(mapping, security)], cache_directory=directory, 
 builder = builder.add_data_client(None, MoexDataClientFactory(), config)
 ```
 
+On Unix, the Python `MoexHistoryClient.history` and `bars` methods accept
+the same optional `cache_directory` and `offline` keywords as the data client.
+Use the exact security, mapping and bounds from the original capture. The
+page budget includes the terminal empty page. A cache miss with `offline=True`
+fails before any HTTP request. With a cache directory and `offline=False`,
+a miss fetches and stores an elapsed range. Rust callers can use
+`MoexIssClient::cached_history` and its returned `bars` field.
+
+```python
+client = MoexHistoryClient()
+cached = await client.history(
+    security, mapping, start, end, max_pages=40, cache_directory=directory, offline=True
+)
+assert cached.to_archive()[0] == digest
+```
+
 In a strategy call `self.request_bars(bars, start=start, end=end, client_id=MOEX_ISS_CLIENT_ID)`.
 For both ISS and T-Bank, pass `limit=N` to receive up to the latest N closed bars
 in chronological order in `on_historical_bars`. The client still needs explicit

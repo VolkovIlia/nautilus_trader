@@ -250,6 +250,9 @@ class MoexHistoryClient:
         start: datetime.datetime,
         end: datetime.datetime,
         max_pages: int,
+        *,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
     ) -> typing.Awaitable[list[model.Bar]]: ...
     def history(
         self,
@@ -258,6 +261,9 @@ class MoexHistoryClient:
         start: datetime.datetime,
         end: datetime.datetime,
         max_pages: int,
+        *,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
     ) -> typing.Awaitable[MoexCandleHistory]: ...
     def dated_history(
         self,

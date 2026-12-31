@@ -246,6 +246,62 @@ def _dated_terms():
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
 @pytest.mark.asyncio
+async def test_direct_iss_history_and_bars_share_verified_cache(tmp_path: Path) -> None:
+    """
+    Preserve original receipts and enforce request identity before replay.
+    """
+    client = MoexHistoryClient()
+    end = START + HOUR
+    original = _load()
+    original.publish_to_cache(tmp_path)
+
+    for fetch in (client.history, client.bars):
+        with pytest.raises(ValueError, match="requires a cache directory"):
+            await fetch(SECURITY, MAPPING, START, end, 2, offline=True)
+        with pytest.raises(RuntimeError, match="page budget"):
+            await fetch(SECURITY, MAPPING, START, end, 1, cache_directory=tmp_path, offline=True)
+
+        for mapping, stop in (
+            (MAPPING, end + HOUR),
+            (RussianBarMapping(BAR_TYPE, 2, 0, "10"), end),
+        ):
+            with pytest.raises(RuntimeError, match="offline ISS historical cache miss"):
+                await fetch(
+                    SECURITY,
+                    mapping,
+                    START,
+                    stop,
+                    2,
+                    cache_directory=tmp_path,
+                    offline=True,
+                )
+
+    restored = await client.history(
+        SECURITY,
+        MAPPING,
+        START,
+        end,
+        2,
+        cache_directory=tmp_path,
+        offline=True,
+    )
+    assert restored.to_archive() == original.to_archive()
+    assert restored.receipts == original.receipts
+    bars = await client.bars(
+        SECURITY,
+        MAPPING,
+        START,
+        end,
+        max_pages=2,
+        cache_directory=tmp_path,
+        offline=True,
+    )
+    assert bars == original.replay()
+    assert bars[0].ts_init == original.replay()[0].ts_init
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
+@pytest.mark.asyncio
 async def test_dated_iss_history_keeps_segment_identity_and_page_budget(tmp_path: Path) -> None:
     """
     Fail closed on cache misses and apply a single page budget across terms.

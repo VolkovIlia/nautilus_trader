@@ -284,6 +284,41 @@ fn history_cache_policy(
         .map(|cache| HistoricalCachePolicy { cache, offline }))
 }
 
+async fn iss_history(
+    client: &MoexIssClient,
+    security: &Security,
+    mapping: BarMapping,
+    start: Timestamp,
+    end: Timestamp,
+    max_pages: usize,
+    policy: Option<&HistoricalCachePolicy>,
+) -> PyResult<IssHistory> {
+    match policy {
+        #[cfg(unix)]
+        Some(policy) => {
+            client
+                .cached_history(
+                    &policy.cache,
+                    security,
+                    mapping,
+                    start,
+                    end,
+                    max_pages,
+                    policy.offline,
+                )
+                .await
+        }
+        #[cfg(not(unix))]
+        Some(_) => return Err(to_pyvalue_err("historical disk cache requires Unix")),
+        None => {
+            client
+                .history(security, mapping, start, end, max_pages)
+                .await
+        }
+    }
+    .map_err(to_pyruntime_err)
+}
+
 /// Read-only MOEX ISS client. Construction does not perform network I/O.
 #[derive(Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -545,6 +580,11 @@ impl PyMoexHistoryClient {
     }
 
     /// Returns fully contained native bars; the caller supplies dated instrument terms.
+    #[pyo3(signature = (security, mapping, start, end, max_pages, *, cache_directory=None, offline=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit ISS request bounds, budget and cache policy"
+    )]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.Bar]]", imports = ("typing", "nautilus_trader.model")))]
     fn bars<'py>(
         &self,
@@ -554,20 +594,35 @@ impl PyMoexHistoryClient {
         start: Timestamp,
         end: Timestamp,
         max_pages: usize,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
         try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let policy = history_cache_policy("ISS", cache_directory, offline)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let records = client
-                .bars(&security.inner, mapping.inner, start, end, max_pages)
-                .await
-                .map_err(to_pyruntime_err)?;
+            let records = iss_history(
+                &client,
+                &security.inner,
+                mapping.inner,
+                start,
+                end,
+                max_pages,
+                policy.as_ref(),
+            )
+            .await?
+            .bars;
             Python::attach(|py| records.into_py_any(py))
         })
     }
 
     /// Capture original ISS pages, receipt times and native bars.
+    #[pyo3(signature = (security, mapping, start, end, max_pages, *, cache_directory=None, offline=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit ISS request bounds, budget and cache policy"
+    )]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexCandleHistory]", imports = ("typing",)))]
     fn history<'py>(
         &self,
@@ -577,15 +632,24 @@ impl PyMoexHistoryClient {
         start: Timestamp,
         end: Timestamp,
         max_pages: usize,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
         try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let policy = history_cache_policy("ISS", cache_directory, offline)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let inner = client
-                .history(&security.inner, mapping.inner, start, end, max_pages)
-                .await
-                .map_err(to_pyruntime_err)?;
+            let inner = iss_history(
+                &client,
+                &security.inner,
+                mapping.inner,
+                start,
+                end,
+                max_pages,
+                policy.as_ref(),
+            )
+            .await?;
             Ok(PyMoexCandleHistory {
                 inner,
                 security: security.inner,
