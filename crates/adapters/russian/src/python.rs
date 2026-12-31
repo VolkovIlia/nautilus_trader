@@ -6024,6 +6024,54 @@ impl PyTBankInstrumentProvider {
         instrument_any_to_pyobject(py, item)
     }
 
+    /// Return confirmed buy and sell margin in RUB and the inclusive deadline.
+    fn confirmed_futures_margin(
+        &self,
+        snapshot: &MoexContractSnapshot,
+        as_of_ns: u64,
+        max_reference_age_ns: u64,
+        max_margin_age_ns: u64,
+    ) -> PyResult<(String, String, u64)> {
+        let (buy, sell, deadline) = self
+            .universe
+            .confirmed_futures_margin(
+                snapshot,
+                as_of_ns.into(),
+                max_reference_age_ns,
+                max_margin_age_ns,
+            )
+            .map_err(to_pyvalue_err)?;
+        Ok((
+            buy.normalize().to_string(),
+            sell.normalize().to_string(),
+            deadline.as_u64(),
+        ))
+    }
+
+    /// Confirm per-side broker margin against RFUD with explicit age limits.
+    #[gen_stub(override_return_type(type_repr = "nautilus_trader.model.FuturesContract", imports = ("nautilus_trader.model",)))]
+    fn load_confirmed_future(
+        &self,
+        py: Python<'_>,
+        snapshot: &MoexContractSnapshot,
+        quote: QuoteTick,
+        as_of_ns: u64,
+        max_reference_age_ns: u64,
+        max_margin_age_ns: u64,
+    ) -> PyResult<Py<PyAny>> {
+        let item = self
+            .universe
+            .load_confirmed_future(
+                snapshot,
+                &quote,
+                as_of_ns.into(),
+                max_reference_age_ns,
+                max_margin_age_ns,
+            )
+            .map_err(to_pyvalue_err)?;
+        instrument_any_to_pyobject(py, item)
+    }
+
     /// Rebuild a future from retained broker margins and a quote available at capture time.
     #[gen_stub(override_return_type(type_repr = "nautilus_trader.model.FuturesContract", imports = ("nautilus_trader.model",)))]
     fn load_futures_reference(

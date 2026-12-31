@@ -1525,6 +1525,46 @@ for a future. Retain the broker's buy and sell margins in the instrument
 response and supply a matching QuoteTick available at the observation time.
 The initial margin ratio uses the larger of the two margins and the bid.
 
+For a stricter RFUD cross-check use a provider with its original retained
+broker listing and the corresponding exchange snapshot. Both Rust
+`TBankInstrumentUniverse` and Python `TBankInstrumentProvider` expose
+`load_confirmed_future`.
+
+```python
+future = provider.load_confirmed_future(
+    snapshot,
+    quote,
+    as_of_ns,
+    max_reference_age_ns,
+    max_margin_age_ns,
+)
+```
+
+To screen the provider before requesting order books, call
+`confirmed_futures_margin(snapshot, as_of_ns, max_reference_age_ns, max_margin_age_ns)`.
+The result contains buy and sell amounts per contract in RUB and the inclusive
+deadline for those two sources. Loading the definition also applies the bid
+age limit.
+
+This opt-in policy accepts single-contract lots with identical price and
+monetary ticks and a matching last trading date in Moscow. It requires the
+published RFUD initial margin to equal the larger broker amount. This is a
+strict consistency check. It does not imply that broker and exchange margin
+rules are interchangeable. An FX-linked tick discrepancy blocks confirmation.
+Keep both sources for diagnosis and refresh them before retrying.
+
+Supply a valuation time when all inputs were available. The reference age
+bounds the retained listing, ISS receipt and bid event. The separate margin
+age starts at the source's Moscow `IMTIME`. Both limits are required. The
+result records the exchange digest, receipt time, margin time and bid in
+`info`. The inclusive `nautilus.futures_margin_valid_through_ns.v1` deadline
+is the earliest age limit, capped before the last trade and expiration.
+RiskEngine checks this window on additional margin requirements for new
+orders and amendments in the standard margin account path. No new deadline
+is inferred for other definitions. Expiry neither cancels resting orders
+nor releases their collateral. Refresh the instrument to admit new exposure.
+The method does not authorize an order or replace broker pre-trade checks.
+
 The provider also records the exact buy and sell amounts per exchange lot
 in `future.info["nautilus.futures_margin_per_lot.v1"]`. The built-in
 standard and leveraged margin models use these amounts without scaling

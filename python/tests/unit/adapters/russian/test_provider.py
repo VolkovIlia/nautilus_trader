@@ -37,6 +37,7 @@ import pytest
 
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexBondBoard
+from nautilus_trader.adapters.russian import MoexContractSnapshot
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankBondCouponPosting
@@ -1246,6 +1247,152 @@ def _future_listing(asset_type: str, underlying: str) -> dict:
         initialMarginOnSell={"currency": "rub", "units": "15"},
     )
     return row
+
+
+def test_confirmed_future_margin_deadline(tmp_path: Path) -> None:
+    """
+    Expire additional exposure without releasing existing collateral.
+    """
+    row = _future_listing("TYPE_SECURITY", "SBER")
+    row["lastTradeDate"] = "1970-12-31T12:00:00Z"
+    start = 1_000_000_000
+    listings = json.dumps([["future", row]])
+    provider = TBankInstrumentProvider.from_listings(listings, start + 10)
+    (mapping,) = provider.mappings
+    key = mapping[0]
+
+    columns = [
+        "SECID",
+        "BOARDID",
+        "MINSTEP",
+        "STEPPRICE",
+        "LASTTRADEDATE",
+        "LASTDELDATE",
+        "IMTIME",
+        "INITIALMARGIN",
+    ]
+
+    def snapshot(**changes: object) -> MoexContractSnapshot:
+        fields = {
+            "SECID": "TESTF",
+            "BOARDID": "RFUD",
+            "MINSTEP": 0.01,
+            "STEPPRICE": 0.01,
+            "LASTTRADEDATE": "1970-12-31",
+            "LASTDELDATE": "1971-01-01",
+            "IMTIME": "1970-01-01 03:00:01",
+            "INITIALMARGIN": 15,
+        }
+
+        values = [changes.get(name, fields[name]) for name in columns]
+        body = json.dumps({"securities": {"columns": columns, "data": [values]}})
+        return MoexContractSnapshot.from_response(body.encode(), start + 15, "RFUD", "TESTF")
+
+    def quote(ts: int) -> QuoteTick:
+        return QuoteTick(
+            key,
+            Price.from_str("100.00"),
+            Price.from_str("100.01"),
+            Quantity.from_int(5),
+            Quantity.from_int(5),
+            ts,
+            ts,
+        )
+
+    load = provider.load_confirmed_future
+    ref = quote(start + 20)
+    at = start + 30
+    observed = snapshot()
+
+    for changes, reason in [
+        ({"IMTIME": None}, "missing RFUD"),
+        ({"INITIALMARGIN": 10.001}, "margin mismatch"),
+        ({"STEPPRICE": 0.02}, "grid mismatch"),
+        ({"MINSTEP": 0.02}, "grid mismatch"),
+        ({"LASTTRADEDATE": "1970-12-30"}, "window mismatch"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            load(snapshot(**changes), ref, at, 500, 100)
+
+    with pytest.raises(ValueError, match="observation clocks"):
+        load(observed, ref, start + 19, 500, 100)
+    with pytest.raises(ValueError, match="stale RFUD"):
+        load(observed, ref, at, 500, 29)
+    with pytest.raises(ValueError, match="stale RFUD"):
+        load(observed, ref, at, 19, 100)
+
+    with pytest.raises(ValueError, match="stale RFUD quote"):
+        load(observed, quote(start + 1), at, 25, 100)
+
+    future = load(observed, ref, at, 500, 100)
+    deadline = start + 100
+    assert provider.confirmed_futures_margin(observed, at, 500, 100) == ("10.001", "15", deadline)
+    assert provider.confirmed_futures_margin(observed, at, 20, 100)[2] == at
+    assert future.ts_init == at
+    assert future.info["nautilus.futures_margin_valid_through_ns.v1"] == deadline
+    assert future.info["moex_rfud_source_sha256"] == observed.source_sha256
+    assert future.info["moex_rfud_im_time_ns"] == start
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([future])
+    (stored,) = catalog.instruments([str(key)])
+    assert isinstance(stored, FuturesContract)
+    assert stored.info == future.info
+    denials = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(key)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init > deadline:
+                (working,) = self.cache.orders_open(instrument_id=key)
+                if quote.ts_init == deadline + 2:
+                    account = self.cache.account_for_venue(key.venue)
+                    assert account is not None
+                    assert account.initial_margin(key).as_decimal() == Decimal("20.002")
+                    self.modify_order(working.client_order_id, quantity=Quantity.from_int(1))
+                    return
+
+                self.modify_order(working.client_order_id, quantity=Quantity.from_int(3))
+
+            self.submit_order(
+                self.order_factory.limit(
+                    key,
+                    OrderSide.BUY,
+                    Quantity.from_int(2),
+                    Price.from_str("90.00"),
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+
+        def on_order_denied(self, event: OrderDenied) -> None:
+            denials.append(str(event.reason))
+
+        def on_order_modify_denied(self, event: OrderModifyDenied) -> None:
+            denials.append(str(event.reason))
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=key.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("1000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(stored)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data([quote(deadline + offset) for offset in range(3)])
+        engine.run()
+        assert len(denials) == 2
+        assert all("outside its admission window" in reason for reason in denials)
+        account = engine.cache.account_for_venue(key.venue)
+        assert account is not None
+        assert account.initial_margin(key).as_decimal() == Decimal("10.001")
+        assert account.balance_free().as_decimal() == Decimal("989.999")
+    finally:
+        engine.dispose()
 
 
 class _MarginHistoryProbe(Strategy):

@@ -54,7 +54,7 @@ use nautilus_execution::{
     trailing::{trailing_stop_calculate_with_bid_ask, trailing_stop_calculate_with_last},
 };
 use nautilus_model::{
-    accounts::{Account, AccountAny},
+    accounts::{Account, AccountAny, margin_model::FUTURES_MARGIN_VALID_THROUGH_NS},
     enums::{
         ContingencyType, InstrumentClass, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
         PriceType, TimeInForce, TradingState, TrailingOffsetType, TriggerType,
@@ -5879,6 +5879,30 @@ impl AccountRisk<'_> {
         let Ok(required) = self.margin_increase(order, required, original) else {
             return false;
         };
+
+        // A stale publication cannot fund additional exposure. Keep existing
+        // collateral intact and allow reductions without a new publication.
+        if !required.is_zero()
+            && let InstrumentAny::FuturesContract(future) = self.instrument
+            && let Some(bound) = future
+                .info
+                .as_ref()
+                .and_then(|info| info.get(FUTURES_MARGIN_VALID_THROUGH_NS))
+        {
+            let now = self.engine.clock.borrow().timestamp_ns();
+
+            if future.ts_init > now || bound.as_u64().is_none_or(|end| now.as_u64() > end) {
+                self.check.reject(
+                    self.engine,
+                    order,
+                    &OrderDeniedReason::InitialMarginCalculationFailed {
+                        detail: "Futures margin outside its admission window".to_owned(),
+                    }
+                    .to_string(),
+                );
+                return false;
+            }
+        }
 
         self.check_margin_balance(order, required)
     }

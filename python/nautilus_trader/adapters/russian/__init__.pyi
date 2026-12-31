@@ -1684,6 +1684,21 @@ class TBankInstrumentProvider:
         | model.FuturesContract
         | model.OptionContract
     ): ...
+    def confirmed_futures_margin(
+        self,
+        snapshot: MoexContractSnapshot,
+        as_of_ns: int,
+        max_reference_age_ns: int,
+        max_margin_age_ns: int,
+    ) -> tuple[str, str, int]: ...
+    def load_confirmed_future(
+        self,
+        snapshot: MoexContractSnapshot,
+        quote: model.QuoteTick,
+        as_of_ns: int,
+        max_reference_age_ns: int,
+        max_margin_age_ns: int,
+    ) -> model.FuturesContract: ...
     def load_futures_reference(
         self, source_json: str, observed_at_ns: int, quote: model.QuoteTick
     ) -> model.FuturesContract: ...

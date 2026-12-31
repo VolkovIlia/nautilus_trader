@@ -4,7 +4,7 @@ use anyhow::Context;
 use nautilus_common::clients::ClientConnectionIssue;
 use nautilus_core::{Params, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    accounts::margin_model::FUTURES_MARGIN_PER_LOT,
+    accounts::margin_model::{FUTURES_MARGIN_PER_LOT, FUTURES_MARGIN_VALID_THROUGH_NS},
     data::QuoteTick,
     enums::{AssetClass, ExerciseStyle, OptionKind, OptionPremiumStyle, SettlementType},
     financial::{QuantityUnit, QuoteConvention, TermsBook},
@@ -20,7 +20,10 @@ use serde_json::{Value, json};
 
 use crate::{
     market::FuturesMark,
-    provider::{InstrumentFamily, VerifiedInstrument},
+    moex::MoexContractSnapshot,
+    provider::{
+        DerivativeTradingWindow, InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument,
+    },
     tbank::{Quotation, TBankClient},
 };
 
@@ -424,6 +427,192 @@ fn margin_amounts(raw: &Value) -> anyhow::Result<(Decimal, Decimal)> {
         "futures margin not supplied by broker"
     );
     Ok((buy, sell))
+}
+
+struct ConfirmedMargin {
+    verified: VerifiedInstrument,
+    book: TermsBook,
+    amounts: (Decimal, Decimal),
+    margin_at: UnixNanos,
+    deadline: u64,
+}
+
+impl TBankInstrumentUniverse {
+    /// Check the selected RFUD listing before requesting a quote. Return buy
+    /// and sell margin per contract in RUB and the inclusive reference deadline.
+    ///
+    /// # Errors
+    /// Returns an error if either source is missing, stale or inconsistent.
+    pub fn confirmed_futures_margin(
+        &self,
+        snapshot: &MoexContractSnapshot,
+        as_of: UnixNanos,
+        max_reference_age_ns: u64,
+        max_margin_age_ns: u64,
+    ) -> anyhow::Result<(Decimal, Decimal, UnixNanos)> {
+        let terms =
+            self.confirm_margin(snapshot, as_of, max_reference_age_ns, max_margin_age_ns)?;
+        Ok((terms.amounts.0, terms.amounts.1, terms.deadline.into()))
+    }
+
+    fn confirm_margin(
+        &self,
+        snapshot: &MoexContractSnapshot,
+        as_of: UnixNanos,
+        max_reference_age_ns: u64,
+        max_margin_age_ns: u64,
+    ) -> anyhow::Result<ConfirmedMargin> {
+        let id = snapshot.instrument_id;
+        let source = self
+            .derivative_source(id)?
+            .context("missing retained futures listing")?;
+        let (verified, book) = self.archived_contract(source)?;
+        let listing = &verified.source["instrument"];
+        let window = DerivativeTradingWindow::from_listing(listing)?;
+        let zone = jiff::tz::TimeZone::get("Europe/Moscow")?;
+        let last = jiff::Timestamp::from_nanosecond(i128::from(window.last_trade.as_u64()))?
+            .to_zoned(zone.clone())
+            .date();
+        anyhow::ensure!(
+            verified.manifest.family == InstrumentFamily::Future
+                && verified.manifest.mapping.instrument == id
+                && verified.manifest.mapping.lot_size == 1
+                && snapshot.board == "RFUD"
+                && id.to_string().ends_with("-SPBFUT.MOEX")
+                && snapshot.last_trade_date == last.to_string()
+                && window.contains(as_of),
+            "RFUD listing or trading window mismatch"
+        );
+        let amounts = margin_amounts(listing)?;
+        let value =
+            serde_json::from_value::<Quotation>(listing["minPriceIncrementAmount"].clone())?
+                .decimal()?;
+        anyhow::ensure!(
+            verified.min_price_increment == snapshot.min_step && value == snapshot.step_price,
+            "RFUD futures grid mismatch"
+        );
+        anyhow::ensure!(
+            snapshot.initial_margin == Some(amounts.0.max(amounts.1)),
+            "RFUD margin mismatch"
+        );
+        let margin_time = snapshot
+            .im_time
+            .as_deref()
+            .context("missing RFUD margin time")?
+            .parse::<jiff::civil::DateTime>()?
+            .to_zoned(zone)?
+            .timestamp();
+        let margin_at = try_datetime_to_unix_nanos(margin_time)?;
+        anyhow::ensure!(
+            !margin_at.is_zero()
+                && margin_at <= snapshot.ts_init
+                && snapshot.ts_event == snapshot.ts_init
+                && snapshot.ts_init <= as_of
+                && verified.observed_at <= as_of
+                && max_reference_age_ns > 0
+                && max_margin_age_ns > 0
+                && snapshot.source_sha256.len() == 64
+                && snapshot
+                    .source_sha256
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "invalid RFUD evidence or observation clocks"
+        );
+        let oldest = verified.observed_at.min(snapshot.ts_init);
+        let deadline = oldest
+            .as_u64()
+            .checked_add(max_reference_age_ns)
+            .context("futures reference age overflow")?
+            .min(
+                margin_at
+                    .as_u64()
+                    .checked_add(max_margin_age_ns)
+                    .context("RFUD margin age overflow")?,
+            )
+            .min(window.last_trade.min(window.expiry).as_u64() - 1);
+        anyhow::ensure!(as_of.as_u64() <= deadline, "stale RFUD margin or reference");
+        Ok(ConfirmedMargin {
+            verified,
+            book,
+            amounts,
+            margin_at,
+            deadline,
+        })
+    }
+
+    /// Build a futures definition from the retained broker listing, an RFUD
+    /// observation and a bid available at the requested valuation time.
+    ///
+    /// Require exact grids and equality between INITIALMARGIN and the higher
+    /// broker side. Keep the two original side amounts for portfolio accounting.
+    /// The reference age applies to the listing, ISS receipt and bid event.
+    /// The separate margin age starts at the Moscow IMTIME publication.
+    ///
+    /// # Errors
+    /// Returns an error if either source is missing, stale or inconsistent.
+    pub fn load_confirmed_future(
+        &self,
+        snapshot: &MoexContractSnapshot,
+        quote: &QuoteTick,
+        as_of: UnixNanos,
+        max_reference_age_ns: u64,
+        max_margin_age_ns: u64,
+    ) -> anyhow::Result<InstrumentAny> {
+        let ConfirmedMargin {
+            verified,
+            book,
+            amounts,
+            margin_at,
+            deadline,
+        } = self.confirm_margin(snapshot, as_of, max_reference_age_ns, max_margin_age_ns)?;
+        anyhow::ensure!(
+            quote.instrument_id == snapshot.instrument_id
+                && verified
+                    .manifest
+                    .expected_activation
+                    .is_some_and(|first| first <= quote.ts_event)
+                && quote.ts_event <= quote.ts_init
+                && quote.ts_init <= as_of,
+            "invalid RFUD quote identity or observation clocks"
+        );
+        let deadline = deadline.min(
+            quote
+                .ts_event
+                .as_u64()
+                .checked_add(max_reference_age_ns)
+                .context("quote age overflow")?,
+        );
+        anyhow::ensure!(as_of.as_u64() <= deadline, "stale RFUD quote");
+        let ratio = margin_ratio(&verified, &book, amounts, quote.bid_price, as_of)?;
+        let mut result = definition(&verified, &book, Some(ratio))?;
+        attach_futures_margin(
+            &mut result,
+            amounts,
+            as_of,
+            [
+                (FUTURES_MARGIN_VALID_THROUGH_NS.to_owned(), json!(deadline)),
+                (
+                    "moex_rfud_source_sha256".to_owned(),
+                    json!(snapshot.source_sha256),
+                ),
+                (
+                    "moex_rfud_received_ns".to_owned(),
+                    json!(snapshot.ts_init.as_u64()),
+                ),
+                ("moex_rfud_im_time_ns".to_owned(), json!(margin_at.as_u64())),
+                ("margin_price_source".to_owned(), json!("bid")),
+                (
+                    "margin_price".to_owned(),
+                    json!(quote.bid_price.to_string()),
+                ),
+                (
+                    "margin_price_ts_event".to_owned(),
+                    json!(quote.ts_event.as_u64()),
+                ),
+            ],
+        )?;
+        Ok(result.instrument)
+    }
 }
 
 pub(crate) fn archived_future(

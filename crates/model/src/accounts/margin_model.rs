@@ -30,6 +30,10 @@ use crate::{
 /// Without a known order side the built-in models reserve the larger amount.
 pub const FUTURES_MARGIN_PER_LOT: &str = "nautilus.futures_margin_per_lot.v1";
 
+/// Optional inclusive admission deadline in instrument info for per-lot futures
+/// collateral. Existing reservations remain valued after the deadline.
+pub const FUTURES_MARGIN_VALID_THROUGH_NS: &str = "nautilus.futures_margin_valid_through_ns.v1";
+
 fn fixed_futures_margin(
     instrument: &dyn Instrument,
     quantity: Quantity,
