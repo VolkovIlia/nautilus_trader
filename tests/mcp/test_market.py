@@ -164,9 +164,10 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 9
+        assert len(tools) == 10
         assert {tool.name for tool in tools} == {
             "market.history_bars",
+            "market.history_trades",
             "market.current_quotes",
             "market.current_depth",
             "market.batch_status",
@@ -640,3 +641,101 @@ async def test_ropd_option_history(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert second["volume"] == "2956"
         assert second["num_trades"] == "15"
         client.option_history.assert_awaited_once_with("SR280CA7", query["start"], query["end"])
+
+
+@pytest.mark.asyncio
+async def test_history_trades(feed: tuple[FastMCP, Mock]) -> None:
+    """
+    Preserve equal-time prints and reject changed pages and invalid windows.
+    """
+    server, broker = feed
+    ticks = [
+        TradeTick(KEY, ASK, SIZE, AggressorSide.BUY, TradeId(str(i)), NOW - 2, NOW)
+        for i in range(102)
+    ]
+    history = Mock()
+    broker.trade_history_ns = AsyncMock(return_value=history)
+    history.event_page.return_value = (ticks[:100], len(ticks), "a" * 64)
+    query = {"uid": "share", "start_ns": str(NOW - 2), "end_ns": str(NOW - 1)}
+    tool = "market.history_trades"
+    async with create_connected_server_and_client_session(server) as client:
+        for override in [
+            {"start_ns": str(NOW - 1)},
+            {"end_ns": str(NOW + 1)},
+            {"source": "tbank_cache"},
+            {"page": {"offset": 100}},
+            {"start_ns": str(NOW - 60 * market.MINUTE)},
+            {"uid": "invalid"},
+        ]:
+            assert (await client.call_tool(tool, query | override)).isError
+        broker.trade_history_ns.assert_not_awaited()
+        first = (await client.call_tool(tool, query)).structuredContent
+        assert first is not None
+        assert first["lot_size"] == "10"
+        assert first["total"] == len(ticks)
+        assert first["next_page"]["offset"] == 100
+        assert broker.trade_history_ns.await_args is not None
+        assert broker.trade_history_ns.await_args.args[1:] == (KEY, NOW - 2, NOW - 1)
+        history.event_page.assert_called_once_with(0, 100)
+        following = query | {"page": first["next_page"]}
+        history.event_page.return_value = (ticks[100:], len(ticks), "a" * 64)
+        last = (await client.call_tool(tool, following)).structuredContent
+        assert last is not None
+        assert last["next_page"] is None
+        assert [row["trade_id"] for row in first["trades"] + last["trades"]] == [
+            str(i) for i in range(len(ticks))
+        ]
+        assert (await client.call_tool(tool, following | {"end_ns": str(NOW)})).isError
+        history.event_page.return_value = (ticks[100:], len(ticks), "b" * 64)
+        assert (await client.call_tool(tool, following)).isError
+        history.event_page.return_value = ([], 0, "c" * 64)
+        empty = (await client.call_tool(tool, query)).structuredContent
+        assert empty is not None
+        assert empty["total"] == 0
+        assert empty["next_page"] is None
+        history.event_page.return_value = (ticks[:1], 1, "d" * 64)
+        assert (
+            await client.call_tool(tool, query | {"end_ns": str(NOW - 2), "start_ns": str(NOW - 3)})
+        ).isError
+
+
+@pytest.mark.asyncio
+async def test_history_trade_cache(feed: tuple[FastMCP, Mock], tmp_path: Path) -> None:
+    """
+    Keep old trade reads offline and forbid incomplete minute buckets.
+    """
+    _, broker = feed
+    server = FastMCP("cache")
+    market.register_market(
+        server,
+        Catalog(tmp_path / "catalog.jsonl"),
+        broker,
+        asyncio.Lock(),
+        tmp_path,
+    )
+    history = Mock()
+    history.event_page.return_value = ([], 0, "a" * 64)
+    broker.trade_history_ns = AsyncMock(return_value=history)
+    start = NOW - 1 - 120 * market.MINUTE
+
+    query = {
+        "uid": "share",
+        "start_ns": str(start),
+        "end_ns": str(start + 60 * market.MINUTE),
+        "source": "tbank_cache",
+    }
+
+    tool = "market.history_trades"
+    async with create_connected_server_and_client_session(server) as client:
+        for change in [
+            {"end_ns": str(start + 60 * market.MINUTE + 1)},
+            {"start_ns": str(NOW - 1), "end_ns": str(NOW)},
+        ]:
+            assert (await client.call_tool(tool, query | change)).isError
+        broker.trade_history_ns.assert_not_awaited()
+        assert not (await client.call_tool(tool, query)).isError
+        assert broker.trade_history_ns.await_args is not None
+        assert broker.trade_history_ns.await_args.kwargs == {
+            "cache_directory": tmp_path,
+            "offline": True,
+        }

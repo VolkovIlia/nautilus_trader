@@ -32,6 +32,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 pub(crate) use trades::validate_window as validate_trade_window;
 
 use crate::{
@@ -1056,6 +1057,38 @@ impl TradeHistory {
             ticks = ticks.split_off(ticks.len() - limit);
         }
         Self { ticks, instruments }
+    }
+
+    /// Return the event-ordered prints, retaining their individual receipt clocks.
+    #[must_use]
+    pub fn event_ticks(&self) -> &[TradeTick] {
+        &self.ticks
+    }
+
+    /// Identify the ordered exchange observations independently of download time.
+    ///
+    /// The digest includes native identity, event time, quantities, prices, direction
+    /// and local occurrence IDs. It does not certify exchange completeness.
+    #[must_use]
+    pub fn event_sha256(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"nautilus-tbank-exchange-trades-v1");
+
+        for tick in &self.ticks {
+            for field in [
+                tick.instrument_id.symbol.as_str(),
+                tick.instrument_id.venue.as_str(),
+                tick.trade_id.as_str(),
+            ] {
+                digest.update((field.len() as u64).to_be_bytes());
+                digest.update(field.as_bytes());
+            }
+            digest.update(tick.ts_event.as_u64().to_be_bytes());
+            digest.update(tick.price.as_decimal().normalize().serialize());
+            digest.update(tick.size.as_decimal().normalize().serialize());
+            digest.update([tick.aggressor_side as u8]);
+        }
+        format!("{:x}", digest.finalize())
     }
 
     /// Prepare one nonempty Parquet partition per instrument in request order.
@@ -2684,6 +2717,41 @@ pub(crate) mod tests {
             limited.replay(ReplayAvailability::Observed).unwrap(),
             [tick(5, 10)]
         );
+    }
+
+    #[rstest::rstest]
+    fn trade_page_identity_preserves_occurrences_and_ignores_receipt_clocks() {
+        let first = TradeTick {
+            ts_event: 1.into(),
+            ts_init: 10.into(),
+            price: Price::from("12.34"),
+            size: Quantity::from("10"),
+            ..TradeTick::default()
+        };
+        let later = TradeTick {
+            ts_init: 20.into(),
+            ..first
+        };
+        let other = TradeTick {
+            price: Price::from("12.35"),
+            ..later
+        };
+        let history = TradeHistory::new(vec![first, other], None);
+        assert_eq!(history.event_ticks(), &[first, other]);
+        let hash = history.event_sha256();
+        assert_eq!(
+            hash,
+            TradeHistory::new(vec![later, other], None).event_sha256()
+        );
+
+        for rows in [
+            vec![first],
+            vec![other, first],
+            vec![first, first],
+            vec![first, first, other],
+        ] {
+            assert_ne!(hash, TradeHistory::new(rows, None).event_sha256());
+        }
     }
 
     #[rstest::rstest]

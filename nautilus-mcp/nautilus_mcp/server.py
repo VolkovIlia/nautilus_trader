@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import tomllib
 from collections import Counter
 from collections import defaultdict
@@ -276,6 +277,7 @@ class ServerSources(SandboxReads):
     catalog_write: bool = False
     repair_delay_ns: int | None = None
     recovery: Path | None = None
+    trade_cache: Path | None = None
 
 
 def _register_sandbox(
@@ -289,11 +291,16 @@ def _register_sandbox(
         if sandbox.accounts is not None
         else None
     )
+    trade_cache = sandbox.trade_cache if isinstance(sandbox, ServerSources) else None
+    if trade_cache is not None and (
+        sandbox.market is None or os.name != "posix" or not trade_cache.is_dir()
+    ):
+        raise ValueError("Trade cache requires a sandbox data provider and a POSIX directory")
     stream = sandbox.stream_token_file if isinstance(sandbox, ServerSources) else None
     if sandbox.market is not None:
         lock = asyncio.Lock()
         register_snapshots(server, catalog, sandbox.market, lock)
-        register_market(server, catalog, sandbox.market, lock)
+        register_market(server, catalog, sandbox.market, lock, trade_cache)
         register_accrual(server, catalog, sandbox.market, lock)
         if stream is not None:
             register_subscriptions(server, catalog, sandbox.market, lock, stream)
@@ -539,6 +546,9 @@ def register(
             "broker_report_aliases": ",".join(aliases),
             "recovery_aliases": ",".join(recovery()) if recovery else "",
             "expiry_aliases": ",".join(recovery(expiry=True)) if recovery else "",
+            "trade_cache": "enabled"
+            if isinstance(sandbox, ServerSources) and sandbox.trade_cache is not None
+            else "disabled",
             "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
             **_research_configuration(queue, remote=remote),
@@ -709,6 +719,7 @@ def main() -> None:
     parser.add_argument("--production-accounts", type=Path)
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
+    parser.add_argument("--trade-cache", type=Path)
     parser.add_argument("--sandbox-accounts", type=Path)
     parser.add_argument("--sandbox-admin", type=Path)
     args = parser.parse_args()
@@ -727,6 +738,7 @@ def main() -> None:
             args.paper_control,
             args.archives,
             stream_token_file=args.sandbox_data_token_file,
+            trade_cache=args.trade_cache,
             broker_reports=args.broker_reports,
             production_accounts=args.production_accounts,
             sandbox_admin=args.sandbox_admin,

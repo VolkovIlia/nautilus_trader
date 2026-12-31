@@ -1190,6 +1190,16 @@ class TBankHistoryClient:
         cache_directory: str | os.PathLike | pathlib.Path | None = None,
         offline: bool = False,
     ) -> typing.Awaitable[TBankTradeHistory]: ...
+    def trade_history_ns(
+        self,
+        provider: TBankInstrumentProvider,
+        instrument_id: model.InstrumentId,
+        start_ns: int,
+        end_ns: int,
+        *,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
+    ) -> typing.Awaitable[TBankTradeHistory]: ...
     def trades(
         self,
         provider: TBankInstrumentProvider,
@@ -2147,6 +2157,7 @@ class TBankStructuredNotePrice:
 
 @typing.final
 class TBankTradeHistory:
+    def event_page(self, offset: int, limit: int) -> tuple[list[model.TradeTick], int, str]: ...
     def catalog_partitions(
         self, *, assumed_delay_ns: int | None = None
     ) -> list[list[model.TradeTick]]: ...

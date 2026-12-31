@@ -325,6 +325,22 @@ Keep the sandbox token in a private file on the server. Use a separate service
 from the research worker. The tools accept a catalog UID. Market data requests
 share one in-flight limit per server. Account reads have separate locks.
 
+Use `market.history_trades` with a UID and decimal strings `start_ns` and
+`end_ns` for the half-open UTC exchange-time interval. The default
+`tbank_sandbox` source can pull the current and preceding 59 UTC minutes.
+For older prints, operators can expose an existing native sandbox history
+cache with `--trade-cache` (HTTP setting `trade_cache`). Check
+`system.configuration.trade_cache` and request `source="tbank_cache"` for
+up to 60 completed minute buckets. Missing minutes fail without a trade
+download. Both sources check the current listing and lot with the broker.
+Check historical lot changes before using quantities for replay.
+
+Repeat the query with the returned `next_page` object as `page` until null.
+Each page contains up to 100 trades. A change to the query or ordered prints
+invalidates continuation. Download timestamps can differ between calls.
+The snapshot digest checks consistency across pages and cannot establish
+exchange completeness. Use `market.trades` for Parquet replay by receipt time.
+
 Use `market.history_bars` to pull historical candles on demand without
 a local archive or catalog write permission. Supply the catalog `uid`,
 `interval` (`1-MINUTE` or `1-HOUR`), and whole-minute UTC nanosecond strings

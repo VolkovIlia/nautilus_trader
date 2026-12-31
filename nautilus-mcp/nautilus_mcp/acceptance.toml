@@ -98,6 +98,7 @@ market = [
   "current_depth",
   "recent_trades",
   "history_bars",
+  "history_trades",
   "bars",
   "quotes",
   "depth",
@@ -231,6 +232,10 @@ sandbox = ["create", "fund", "close", "scenarios"]
   "DataClient.subscribe_book_depth",
   "GetOrderBook",
   "MarketDataServerSideStream",
+]
+"market.history_trades" = [
+  "TBankHistoryClient.trade_history_ns",
+  "GetLastTrades"
 ]
 "market.trades" = ["TBankClient.recent_trades", "GetLastTrades"]
 "market.status" = ["TBankClient.trading_status", "GetTradingStatus"]
@@ -433,6 +438,7 @@ snapshots = [
   "market.current_depth",
   "market.recent_trades",
   "market.history_bars",
+  "market.history_trades",
   "derivatives.futures_history",
   "derivatives.option_history",
   "derivatives.option_model",

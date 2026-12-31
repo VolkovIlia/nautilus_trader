@@ -61,6 +61,7 @@ class Settings(BaseModel):
     sandbox_admin: Path | None = None
     archives: Path | None = None
     recovery: Path | None = None
+    trade_cache: Path | None = None
     broker_reports: Path | None = None
     production_accounts: Path | None = None
     bind: str = "127.0.0.1"
@@ -221,6 +222,7 @@ def build_server(settings: Settings) -> FastMCP:
             settings.paper_control,
             settings.archives,
             stream_token_file=settings.sandbox_data_token_file,
+            trade_cache=settings.trade_cache,
             broker_reports=settings.broker_reports,
             production_accounts=settings.production_accounts,
             sandbox_admin=settings.sandbox_admin,

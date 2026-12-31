@@ -17,7 +17,7 @@ use nautilus_common::{
     python::PySandboxBondRoutes,
 };
 use nautilus_core::{
-    UUID4,
+    UUID4, UnixNanos,
     datetime::try_datetime_to_unix_nanos,
     python::{to_pyruntime_err, to_pyvalue_err},
     register_pyo3_constants,
@@ -1050,6 +1050,29 @@ struct PyTBankTradeHistory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankTradeHistory {
+    /// Return event-ordered ticks, total count and the full event digest.
+    ///
+    /// Individual receipt times are retained but excluded from the digest.
+    fn event_page(
+        &self,
+        py: Python<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> PyResult<(Vec<TradeTick>, usize, String)> {
+        let ticks = self.inner.event_ticks();
+        if limit == 0 || offset > ticks.len() {
+            return Err(to_pyvalue_err("invalid trade page"));
+        }
+        py.detach(|| {
+            let end = offset.saturating_add(limit).min(ticks.len());
+            Ok((
+                ticks[offset..end].to_vec(),
+                ticks.len(),
+                self.inner.event_sha256(),
+            ))
+        })
+    }
+
     /// Return one nonempty group per instrument for `ParquetDataCatalog.write_trades`.
     /// Groups follow request order and use a common display precision per instrument.
     #[pyo3(signature = (*, assumed_delay_ns=None))]
@@ -4518,6 +4541,38 @@ impl PyTBankHistoryClient {
                 .map_err(to_pyruntime_err)?;
             Ok(PyTBankTradeHistory { inner })
         })
+    }
+
+    /// Collect all exchange prints in a half-open UTC nanosecond interval.
+    #[pyo3(signature = (provider, instrument_id, start_ns, end_ns, *, cache_directory=None, offline=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit nanosecond bounds and cache policy"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankTradeHistory]", imports = ("typing",)))]
+    fn trade_history_ns<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_id: InstrumentId,
+        start_ns: u64,
+        end_ns: u64,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if start_ns >= end_ns {
+            return Err(to_pyvalue_err("expected a nonempty trade window"));
+        }
+        self.trade_history(
+            py,
+            provider,
+            vec![instrument_id],
+            UnixNanos::from(start_ns).to_datetime_utc(),
+            UnixNanos::from(end_ns - 1).to_datetime_utc(),
+            None,
+            cache_directory,
+            offline,
+        )
     }
 
     /// Request exchange trades in an inclusive UTC interval, optionally from completed cached minutes.

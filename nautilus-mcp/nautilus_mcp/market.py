@@ -17,6 +17,8 @@ Serve bounded exchange observations through an operator-configured T-Bank client
 """
 
 import asyncio
+import hashlib
+import json
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -24,6 +26,7 @@ from datetime import UTC
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Annotated
 from typing import Literal
@@ -57,6 +60,7 @@ from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.model import BarType
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import TradeTick
 
 
 if TYPE_CHECKING:
@@ -203,6 +207,49 @@ class RecentTrades(BaseModel):
     trades: list[Trade]
 
 
+TradeSource = Literal["tbank_sandbox", "tbank_cache"]
+TRADE_PAGE_SIZE = 100
+TRADE_MINUTES = 60
+
+
+class TradeCursor(BaseModel, extra="forbid"):
+    """
+    Bind an event offset to one ordered set of exchange prints.
+    """
+
+    offset: Annotated[int, Field(strict=True, ge=0, le=1_000_000)]
+    snapshot_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class TradeWindow(BaseModel):
+    """
+    Return a page of exchange events with original receipt times.
+    """
+
+    uid: str
+    instrument_id: str
+    source: TradeSource
+    lot_size: str
+    start_ns: str
+    end_ns: str
+    offset: int
+    total: int
+    next_page: TradeCursor | None
+    snapshot_sha256: str
+    trades: list[Trade]
+
+
+def _trade(tick: TradeTick) -> Trade:
+    return Trade(
+        ts_event=str(tick.ts_event),
+        ts_init=str(tick.ts_init),
+        trade_id=str(tick.trade_id),
+        price=str(tick.price),
+        size=str(tick.size),
+        aggressor_side=tick.aggressor_side.name,
+    )
+
+
 def _fresh(event: int, received: int, now: int, age: int) -> None:
     if not 0 < event <= received <= now or now - event > age * SECOND:
         raise ValueError("Stale or inconsistent market observation")
@@ -213,11 +260,13 @@ def register_market(
     catalog: "Catalog",
     client: TBankHistoryClient,
     lock: asyncio.Lock,
+    trade_cache: Path | None = None,
 ) -> None:
     """
     Restrict broker reads to unique catalog listings with matching native lot sizes.
     """
-    reader = _MarketReader(catalog, client, lock)
+    reader = _MarketReader(catalog, client, lock, trade_cache)
+    server.add_tool(reader.history_trades, name="market.history_trades", annotations=READ)
     server.add_tool(reader.option_model, name="derivatives.option_model", annotations=READ)
     server.add_tool(reader.option_history, name="derivatives.option_history", annotations=READ)
     server.add_tool(reader.futures_history, name="derivatives.futures_history", annotations=READ)
@@ -245,7 +294,14 @@ def _instrument_ids(
 
 
 class _MarketReader:
-    def __init__(self, catalog: "Catalog", client: TBankHistoryClient, lock: asyncio.Lock) -> None:
+    def __init__(
+        self,
+        catalog: "Catalog",
+        client: TBankHistoryClient,
+        lock: asyncio.Lock,
+        trade_cache: Path | None = None,
+    ) -> None:
+        self.trade_cache = trade_cache
         self.catalog = catalog
         self.client = client
         self.lock = lock
@@ -677,15 +733,85 @@ class _MarketReader:
                 start_ns=str(start_ns),
                 end_ns=str(end_ns),
                 truncated=len(ticks) > limit,
-                trades=[
-                    Trade(
-                        ts_event=str(tick.ts_event),
-                        ts_init=str(tick.ts_init),
-                        trade_id=str(tick.trade_id),
-                        price=str(tick.price),
-                        size=str(tick.size),
-                        aggressor_side=tick.aggressor_side.name,
-                    )
-                    for tick in ticks[-limit:]
-                ],
+                trades=[_trade(tick) for tick in ticks[-limit:]],
             )
+
+    async def history_trades(
+        self,
+        uid: Uid,
+        start_ns: Nanos,
+        end_ns: Nanos,
+        page: TradeCursor | None = None,
+        source: TradeSource = "tbank_sandbox",
+    ) -> TradeWindow:
+        """
+        Page trades by UTC event time [start_ns, end_ns) across up to 60 minute buckets.
+
+        Sandbox covers the current and previous 59 minutes. Cache requires archived
+        completed minutes. Both verify the current broker lot. Repeat the same query
+        with next_page as page for each subsequent page of up to 100.
+
+        """
+        start, end = int(start_ns), int(end_ns)
+        first, last = start // MINUTE, (end - 1) // MINUTE
+        now = time.time_ns()
+        cached = source == "tbank_cache"
+
+        if not 0 < start < end <= now or last - first >= TRADE_MINUTES:
+            raise ValueError("Expected up to 60 UTC minute buckets through the present")
+
+        if cached and (self.trade_cache is None or last >= now // MINUTE):
+            raise ValueError("Expected a configured trade cache and completed minutes")
+
+        if not cached and now // MINUTE - first >= TRADE_MINUTES:
+            raise ValueError("Outside the broker trade window. Check market.trades or tbank_cache")
+
+        offset = page.offset if page else 0
+
+        async with self._selection([uid]) as (provider, ids):
+            history = await self.client.trade_history_ns(
+                provider,
+                ids[0],
+                start,
+                end,
+                cache_directory=self.trade_cache if cached else None,
+                offline=cached,
+            )
+            ticks, total, digest = history.event_page(offset, TRADE_PAGE_SIZE)
+            lot = str(_resolve(self.catalog, uid).broker_lot)
+
+        identity = [source, uid, str(ids[0]), lot, start, end, total, digest]
+        snapshot = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+        if page and page.snapshot_sha256 != snapshot:
+            raise ValueError("Trade window changed. Restart from offset zero")
+
+        if (offset and offset >= total) or len(ticks) != min(TRADE_PAGE_SIZE, total - offset):
+            raise ValueError("Invalid trade page")
+        previous = start
+        received = time.time_ns()
+
+        for tick in ticks:
+            if (
+                tick.instrument_id != ids[0]
+                or not previous <= tick.ts_event < end
+                or not tick.ts_event <= tick.ts_init <= received
+            ):
+                raise ValueError("Inconsistent historical trades")
+            previous = tick.ts_event
+        following = offset + len(ticks)
+
+        return TradeWindow(
+            uid=uid,
+            instrument_id=str(ids[0]),
+            source=source,
+            lot_size=lot,
+            start_ns=str(start),
+            end_ns=str(end),
+            offset=offset,
+            total=total,
+            next_page=TradeCursor(offset=following, snapshot_sha256=snapshot)
+            if following < total
+            else None,
+            snapshot_sha256=snapshot,
+            trades=[_trade(tick) for tick in ticks],
+        )
