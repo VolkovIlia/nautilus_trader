@@ -1680,7 +1680,12 @@ def test_moex_future_requires_explicit_expiry_price(settled: bool) -> None:
             exit_fill["ts_init"] = 600
             delayed = Position(contract, OrderFilled.from_dict(entry))
             delayed.apply(OrderFilled.from_dict(exit_fill))
+            assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == 7
             engine.cache.snapshot_position(delayed)
+            with pytest.raises(ValueError, match="unavailable MOEX snapshot history"):
+                engine.portfolio.statistics()
+            with pytest.raises(RuntimeError, match="unavailable MOEX snapshot history"):
+                engine.get_result()
             assert engine.portfolio.realized_pnl(contract.id, account.id) is None
             assert engine.portfolio.build_snapshot(account.id) is None
             with pytest.raises(RuntimeError, match="realized PnLs"):

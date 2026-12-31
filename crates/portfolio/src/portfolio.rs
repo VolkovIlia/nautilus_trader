@@ -21,7 +21,6 @@ mod mixed_snapshots;
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
-    convert::Infallible,
     fmt::Debug,
     rc::Rc,
 };
@@ -289,6 +288,7 @@ impl ClosedPositionCycle {
 }
 
 struct RecordedClose {
+    receipt: Option<UnixNanos>,
     pnl: Money,
     conversion: Option<(Currency, Decimal)>,
     ts_event: UnixNanos,
@@ -302,6 +302,10 @@ enum CloseRevision {
 }
 
 impl RecordedClose {
+    fn visible_at(&self, at: UnixNanos) -> bool {
+        self.receipt.is_some_and(|receipt| receipt <= at)
+    }
+
     fn refresh(
         &mut self,
         cycle: ClosedPositionCycle,
@@ -315,6 +319,8 @@ impl RecordedClose {
         if position.ts_last != self.ts_event || pnl.currency != self.pnl.currency {
             return false;
         }
+
+        self.receipt = analysis_receipt(position);
 
         if matches!(revision, CloseRevision::FillVoid) {
             return pnl == self.pnl;
@@ -355,6 +361,15 @@ struct LastSnapshotFrame {
 fn is_moex_derivative_id(id: &InstrumentId) -> bool {
     id.venue.as_str() == "MOEX"
         && (id.symbol.as_str().ends_with("-SPBFUT") || id.symbol.as_str().ends_with("-SPBOPT"))
+}
+
+// Non-MOEX ledgers retain their existing visibility regardless of clock.
+fn analysis_receipt(position: &Position) -> Option<UnixNanos> {
+    if is_moex_derivative_id(&position.instrument_id) {
+        realized_receipt(position)
+    } else {
+        Some(UnixNanos::default())
+    }
 }
 
 fn realized_receipt(position: &Position) -> Option<UnixNanos> {
@@ -699,9 +714,16 @@ impl PortfolioState {
         Some(event)
     }
 
-    fn recorded_realized_pnls(&self) -> AHashMap<Currency, Vec<(PositionId, UnixNanos, f64)>> {
+    fn recorded_realized_pnls(
+        &self,
+        at: UnixNanos,
+    ) -> AHashMap<Currency, Vec<(PositionId, UnixNanos, f64)>> {
         let mut analyzer = PortfolioAnalyzer::new();
+
         for (cycle, close) in &self.recorded_closes {
+            if !close.visible_at(at) {
+                continue;
+            }
             analyzer.record_trade(&cycle.position_id, close.ts_event, &close.pnl);
             if let Some(pnl) = close.converted_pnl(cycle.position_id) {
                 analyzer.record_trade(&cycle.position_id, close.ts_event, &pnl);
@@ -4546,7 +4568,7 @@ impl Portfolio {
     ///
     /// Each row contains the position ID, close timestamp and native or converted amount.
     /// Equal timestamps retain ledger order. Missing conversions produce no row in the
-    /// requested currency.
+    /// requested currency. MOEX derivative closes appear once their histories are received.
     #[must_use]
     pub fn recorded_realized_pnl_amounts(
         &self,
@@ -4554,8 +4576,12 @@ impl Portfolio {
     ) -> Vec<(PositionId, UnixNanos, Money)> {
         let inner = self.inner.borrow();
         let mut rows = Vec::new();
+        let at = self.clock.borrow().timestamp_ns();
 
         for (cycle, close) in &inner.recorded_closes {
+            if !close.visible_at(at) {
+                continue;
+            }
             let amount = if close.pnl.currency == currency {
                 close.pnl
             } else if close
@@ -4584,7 +4610,9 @@ impl Portfolio {
     /// available during correction.
     #[must_use]
     pub fn recorded_realized_pnls(&self) -> AHashMap<Currency, Vec<(PositionId, UnixNanos, f64)>> {
-        self.inner.borrow().recorded_realized_pnls()
+        self.inner
+            .borrow()
+            .recorded_realized_pnls(self.clock.borrow().timestamp_ns())
     }
 
     /// Computes an owned [`PortfolioStatistics`] snapshot from the portfolio's current cache state.
@@ -4621,20 +4649,21 @@ impl Portfolio {
                 || !state.mixed_snapshot_accounts.is_empty()
         };
 
-        if has_dated_snapshot {
-            return self.try_analyzer().unwrap_or_else(|e| {
-                log::error!("Cannot analyze registered dated account: {e}");
-                let mut analyzer = PortfolioAnalyzer::new();
-                analyzer.replace_statistics(self.inner.borrow().analyzer.statistics.clone());
-                analyzer
-            });
-        }
-        self.build_analyzer(|accounts, positions, history, snapshots, pnls| {
-            Ok::<_, Infallible>(PortfolioAnalyzer::from_accounts_with_snapshots(
-                accounts, positions, history, snapshots, pnls,
-            ))
+        let result = if has_dated_snapshot {
+            self.try_analyzer()
+        } else {
+            self.build_analyzer(|accounts, positions, history, snapshots, pnls| {
+                Ok(PortfolioAnalyzer::from_accounts_with_snapshots(
+                    accounts, positions, history, snapshots, pnls,
+                ))
+            })
+        };
+        result.unwrap_or_else(|e| {
+            log::error!("Cannot analyze portfolio: {e}");
+            let mut analyzer = PortfolioAnalyzer::new();
+            analyzer.replace_statistics(self.inner.borrow().analyzer.statistics.clone());
+            analyzer
         })
-        .unwrap_or_else(|never| match never {})
     }
 
     /// Record acknowledged external capital for performance analysis. This does
@@ -4681,7 +4710,8 @@ impl Portfolio {
     ///
     /// # Errors
     ///
-    /// Returns an error if [`PortfolioAnalyzer::try_from_accounts_with_snapshots`] fails.
+    /// Returns an error if MOEX derivative history is not yet available or
+    /// [`PortfolioAnalyzer::try_from_accounts_with_snapshots`] fails.
     pub fn try_analyzer(&self) -> anyhow::Result<PortfolioAnalyzer> {
         let mut analyzer =
             self.build_analyzer(|accounts, positions, history, snapshots, pnls| {
@@ -4698,6 +4728,7 @@ impl Portfolio {
                 PortfolioAnalyzer::try_from_accounts_with_transfers(
                     accounts, positions, history, snapshots, pnls, flows,
                 )
+                .map_err(Into::into)
             })?;
 
         self.apply_mixed_equity(&mut analyzer)?;
@@ -4774,7 +4805,7 @@ impl Portfolio {
         Ok(analyzer)
     }
 
-    fn build_analyzer<E>(
+    fn build_analyzer(
         &self,
         build: impl FnOnce(
             &[AccountAny],
@@ -4782,8 +4813,8 @@ impl Portfolio {
             &[Position],
             Vec<&PortfolioSnapshot>,
             AHashMap<Currency, Vec<(PositionId, UnixNanos, f64)>>,
-        ) -> Result<PortfolioAnalyzer, E>,
-    ) -> Result<PortfolioAnalyzer, E> {
+        ) -> anyhow::Result<PortfolioAnalyzer>,
+    ) -> anyhow::Result<PortfolioAnalyzer> {
         let cache = self.cache.borrow();
         let mut accounts = cache.accounts_all_owned();
         // An unmarked bond purchase is a cash outflow, not a trading loss.
@@ -4800,12 +4831,24 @@ impl Portfolio {
         let mut snapshots = Vec::new();
         let mut trades = PortfolioAnalyzer::new();
 
+        let at = self.clock.borrow().timestamp_ns();
+
         // Seed the native series in ledger order so matches consume these rows before unrecorded ties.
         for (cycle, close) in &inner.recorded_closes {
+            anyhow::ensure!(
+                close.visible_at(at),
+                "unavailable MOEX close history for {}",
+                cycle.position_id
+            );
             trades.add_trade(&cycle.position_id, close.ts_event, &close.pnl);
         }
 
         for position in &positions {
+            anyhow::ensure!(
+                analysis_receipt(position).is_some_and(|receipt| receipt <= at),
+                "unavailable MOEX position history for {}",
+                position.id
+            );
             let cycle = position
                 .is_closed()
                 .then(|| ClosedPositionCycle::new(position.id, position));
@@ -4818,10 +4861,11 @@ impl Portfolio {
                 &inner,
                 position,
                 &mut trades,
-            ));
+                at,
+            )?);
         }
 
-        let recorded = inner.recorded_realized_pnls();
+        let recorded = inner.recorded_realized_pnls(at);
         let portfolio_snapshots = inner
             .portfolio_snapshots
             .values()
@@ -7076,6 +7120,7 @@ fn record_reported_bond_trades(
         state.recorded_closes.insert(
             cycle,
             RecordedClose {
+                receipt: Some(UnixNanos::default()),
                 pnl: trade.pnl,
                 ts_event: trade.closed_at,
                 conversion: None,
@@ -7110,6 +7155,7 @@ fn restore_native_closes(cache: &Cache, state: &mut PortfolioState, position: &P
             continue;
         };
         let row = RecordedClose {
+            receipt: analysis_receipt(close),
             pnl,
             conversion: None,
             ts_event: close.ts_last,
@@ -7244,6 +7290,7 @@ fn record_close(
         let account_id = trade_close_account(position, cycle, &position.replay_events);
 
         RecordedClose {
+            receipt: analysis_receipt(position),
             pnl,
             conversion: realized_pnl_conversion(cache, config, position, account_id, pnl),
             ts_event: position.ts_last,
@@ -7353,9 +7400,17 @@ fn collect_trade_snapshots(
     state: &PortfolioState,
     position: &Position,
     trades: &mut PortfolioAnalyzer,
-) -> Vec<Position> {
+    at: UnixNanos,
+) -> anyhow::Result<Vec<Position>> {
     let current_cycle = ClosedPositionCycle::new(position.id, position);
     let mut snapshots = cache.position_trade_snapshots(&position.id);
+    anyhow::ensure!(
+        snapshots
+            .iter()
+            .all(|snapshot| analysis_receipt(snapshot).is_some_and(|receipt| receipt <= at)),
+        "unavailable MOEX snapshot history for {}",
+        position.id
+    );
     let mut seen = AHashSet::new();
     snapshots.retain(|snapshot| {
         let cycle = ClosedPositionCycle::new(position.id, snapshot);
@@ -7387,7 +7442,7 @@ fn collect_trade_snapshots(
         }
     }
 
-    snapshots
+    Ok(snapshots)
 }
 
 fn legacy_fee_close_key(snapshot: &Position) -> Option<(AccountId, UnixNanos, Money)> {
@@ -9434,6 +9489,7 @@ mod tests {
     #[rstest]
     fn test_recorded_close_conversion_overflow_preserves_native_pnl() {
         let close = RecordedClose {
+            receipt: Some(UnixNanos::default()),
             pnl: Money::from("10.00 USD"),
             conversion: Some((Currency::RUB(), Decimal::MAX)),
             ts_event: UnixNanos::default(),

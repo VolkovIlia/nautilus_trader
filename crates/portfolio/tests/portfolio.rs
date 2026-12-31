@@ -16132,8 +16132,25 @@ fn test_moex_realized_pnl_waits_for_receipts(
         }
     }
 
+    clock.borrow().set_time(29.into());
+    portfolio.initialize_positions();
+
     for (now, visible) in [(29_u64, false), (30, true), (29, false), (31, true)] {
         clock.borrow().set_time(now.into());
+        let count = usize::from(visible) + usize::from(archived);
+        assert_eq!(
+            portfolio.recorded_realized_pnl_amounts(pnl.currency).len(),
+            count
+        );
+        assert_eq!(
+            portfolio
+                .recorded_realized_pnls()
+                .get(&pnl.currency)
+                .map_or(0, Vec::len),
+            count
+        );
+        assert_eq!(portfolio.try_analyzer().is_ok(), visible);
+        assert_eq!(portfolio.analyzer().positions.is_empty(), !visible);
         assert_eq!(portfolio.realized_pnl(&id), visible.then_some(expected));
         assert_eq!(
             portfolio.realized_pnl_for_account(&id, Some(&account), None),
@@ -16166,6 +16183,7 @@ fn test_moex_realized_pnl_waits_for_receipts(
         .settle_position_snapshots(&later, None);
     assert_eq!(portfolio.realized_pnl(&id), Some(expected));
 
+    assert!(portfolio.try_analyzer().is_ok());
     let inconsistent = cycle(20, 19);
     portfolio
         .cache()
@@ -16174,4 +16192,5 @@ fn test_moex_realized_pnl_waits_for_receipts(
         .unwrap();
     clock.borrow().set_time(45.into());
     assert_eq!(portfolio.realized_pnl(&id), None);
+    assert!(portfolio.try_analyzer().is_err());
 }

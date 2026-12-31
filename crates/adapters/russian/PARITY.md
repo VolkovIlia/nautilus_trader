@@ -501,6 +501,11 @@ remain unavailable until all contributing position events and retained
 snapshot frames have been received. An event dated after its receipt
 invalidates that history. Rewinding the simulation clock rechecks the
 receipt boundary even when the cached PnL amount has not changed.
+The recorded trade series omits unavailable closes until their receipt.
+Rust `Portfolio::try_analyzer` and Python `portfolio.statistics()` reject
+partial analysis when a contributing MOEX derivative history is unavailable.
+Rust `Portfolio::analyzer` logs the error and returns an empty analyzer
+with the registered statistics.
 
 The cache binds archived MOEX derivative cycles to their account and
 instrument before appending or restoring a frame. Full reload, cache load
