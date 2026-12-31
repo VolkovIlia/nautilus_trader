@@ -1662,6 +1662,22 @@ impl<'a> CacheApi<'a> {
             .has_contract_order_conflict(instrument_id, account_id)
     }
 
+    /// Checks the MOEX issue and optionally the visibility of outstanding order events.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache is already mutably borrowed.
+    #[must_use]
+    pub fn has_contract_order_conflict_at(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: Option<&AccountId>,
+        cutoff: Option<UnixNanos>,
+    ) -> bool {
+        self.cache()
+            .has_contract_order_conflict_at(instrument_id, account_id, cutoff)
+    }
+
     /// Returns effective order type flags independently of bounded status history.
     ///
     /// # Panics

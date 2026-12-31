@@ -251,7 +251,7 @@ impl AccountsManager {
             log::error!("Bond maintenance margin requires dated settlement accounting");
             return None;
         }
-        let (net_signed_qty, net_avg_px) = Self::net_position(instrument, positions)?;
+        let (net_signed_qty, net_avg_px) = self.net_position(instrument, positions)?;
 
         let mut currency = account
             .base_currency
@@ -658,9 +658,13 @@ impl AccountsManager {
     }
 
     fn net_position(
+        &self,
         instrument: &InstrumentAny,
         positions: Vec<&Position>,
     ) -> Option<(Decimal, Decimal)> {
+        let cutoff = instrument
+            .moex_derivative_lifetime()
+            .map(|_| self.clock.borrow().timestamp_ns());
         let mut ordered: Vec<&Position> = positions;
         ordered.sort_by_key(|p| (p.ts_opened, p.id));
 
@@ -674,9 +678,9 @@ impl AccountsManager {
                     instrument.id()
                 );
 
-                if !instrument.accepts_price_time(p.ts_opened, p.ts_init) {
+                if cutoff.is_some_and(|at| !p.history_visible_at(instrument, at)) {
                     log::error!(
-                        "Position {} opened outside the registered contract lifetime",
+                        "Position {} unavailable for margin on the registered contract",
                         p.id
                     );
                     return None;
@@ -741,7 +745,7 @@ impl AccountsManager {
                 Some(&account.id()),
                 None,
             );
-            Self::net_position(
+            self.net_position(
                 instrument,
                 positions.iter().map(|position| &**position).collect(),
             )?
@@ -767,14 +771,18 @@ impl AccountsManager {
             return None;
         }
 
-        if instrument.moex_derivative_lifetime().is_some()
+        if let Some(at) = instrument
+            .moex_derivative_lifetime()
+            .map(|_| self.clock.borrow().timestamp_ns())
             && orders_open.iter().any(|order| {
                 let init = order.init_event();
-                order.is_open() && !instrument.accepts_price_time(init.ts_event, init.ts_init)
+                order.is_open()
+                    && (!instrument.accepts_price_time(init.ts_event, init.ts_init)
+                        || !order.events_visible_at(at))
             })
         {
             log::error!(
-                "Open order outside contract lifetime for {}",
+                "Open order unavailable for margin on the registered contract {}",
                 instrument.id()
             );
             return None;
@@ -5867,6 +5875,7 @@ mod tests {
         future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
         let instrument = InstrumentAny::FuturesContract(future);
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow().set_time(15.into());
         let cache = Rc::new(RefCell::new(Cache::default()));
         let manager = AccountsManager::new(clock, cache);
         let mut account = build_margin_account_usd(1_000_000.0);
@@ -5899,6 +5908,88 @@ mod tests {
     }
 
     #[rstest]
+    fn test_moex_margin_keeps_reserve_until_offset_received() {
+        let mut future = nautilus_model::instruments::stubs::futures_contract_es(
+            Some(10.into()),
+            Some(20.into()),
+        );
+        future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        let spec = r#"{"instrument":"SiM8-SPBFUT.MOEX","currency":"USD","lot_size":"1","buy":"10.001","sell":"15.002"}"#;
+        future.info = Some(nautilus_core::Params::new(
+            [(FUTURES_MARGIN_PER_LOT.to_string(), spec.parse().unwrap())]
+                .into_iter()
+                .collect(),
+        ));
+        let instrument = InstrumentAny::FuturesContract(future);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow().set_time(15.into());
+        let manager_clock = Rc::clone(&clock);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let manager = AccountsManager::new(manager_clock, Rc::clone(&cache));
+        let mut account = build_margin_account_usd(100.0);
+        account.base.calculate_account_state = true;
+        let create = |id: &str, side, receipt: u64| {
+            let fill = OrderFilledSpec::builder()
+                .instrument_id(instrument.id())
+                .account_id(account.id())
+                .client_order_id(ClientOrderId::new(id))
+                .venue_order_id(VenueOrderId::new(id))
+                .trade_id(TradeId::new(id))
+                .order_side(side)
+                .last_qty(Quantity::from(1))
+                .last_px(Price::from("100.00"))
+                .currency(Currency::USD())
+                .ts_event(11.into())
+                .ts_init(receipt.into())
+                .position_id(PositionId::new(id))
+                .build();
+            Position::new(&instrument, fill)
+        };
+        let open = create("OPEN", OrderSide::Buy, 12);
+        let offset = create("OFFSET", OrderSide::Sell, 16);
+        manager
+            .update_positions_in_place(&mut account, &instrument, vec![&open], 11.into())
+            .unwrap();
+        let held = account.balance_locked(Some(Currency::USD())).unwrap();
+        assert_eq!(held.as_decimal(), dec!(10.001));
+
+        for position in [&open, &offset] {
+            cache
+                .borrow_mut()
+                .add_position_without_order(position, OmsType::Hedging)
+                .unwrap();
+        }
+        assert!(
+            manager
+                .update_margin_init(&mut account, &instrument, &[], 11.into())
+                .is_none()
+        );
+        assert_eq!(account.balance_locked(Some(Currency::USD())), Some(held));
+        assert!(
+            manager
+                .update_positions_in_place(
+                    &mut account,
+                    &instrument,
+                    vec![&open, &offset],
+                    11.into()
+                )
+                .is_none()
+        );
+        assert_eq!(account.balance_locked(Some(Currency::USD())), Some(held));
+
+        clock.borrow().set_time(16.into());
+        manager
+            .update_positions_in_place(&mut account, &instrument, vec![&open, &offset], 11.into())
+            .unwrap();
+        assert!(
+            account
+                .balance_locked(Some(Currency::USD()))
+                .unwrap()
+                .is_zero()
+        );
+    }
+
+    #[rstest]
     fn test_fixed_futures_rejects_fractional_offsets_before_netting() {
         let mut future = nautilus_model::instruments::stubs::futures_contract_es(None, None);
         future.lot_size = Quantity::from(5);
@@ -5926,9 +6017,10 @@ mod tests {
         future.margin_init = dec!(0.1);
         let instrument = InstrumentAny::FuturesContract(future);
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow().set_time(15.into());
         let manager = AccountsManager::new(clock, Rc::new(RefCell::new(Cache::default())));
         let mut account = build_margin_account_usd(100.0);
-        let make = |at: u64, qty: u64| {
+        let make = |at: u64, qty: u64, receipt: u64| {
             let mut order = OrderTestBuilder::new(OrderType::Limit)
                 .instrument_id(instrument.id())
                 .ts_init(at.into())
@@ -5939,16 +6031,15 @@ mod tests {
             order
                 .apply(OrderEventAny::Submitted(order_submitted_for(&order)))
                 .unwrap();
-            order
-                .apply(OrderEventAny::Accepted(order_accepted_for(
-                    &order,
-                    VenueOrderId::new("V-1"),
-                )))
-                .unwrap();
+            let mut accepted = order_accepted_for(&order, VenueOrderId::new("V-1"));
+            accepted.ts_event = 11.into();
+            accepted.ts_init = receipt.into();
+            order.apply(OrderEventAny::Accepted(accepted)).unwrap();
             order
         };
-        let current = make(10, 2);
-        let previous = make(9, 1);
+        let current = make(10, 2, 15);
+        let previous = make(9, 1, 15);
+        let late = make(10, 1, 16);
         let reserve = |account: &mut MarginAccount, order: &OrderAny| {
             manager.apply_initial_margin(
                 account,
@@ -5961,6 +6052,8 @@ mod tests {
         reserve(&mut account, &current).unwrap();
         let held = account.initial_margin(instrument.id());
         assert!(held.is_positive());
+        assert!(reserve(&mut account, &late).is_none());
+        assert_eq!(account.initial_margin(instrument.id()), held);
         assert!(reserve(&mut account, &previous).is_none());
         assert_eq!(account.initial_margin(instrument.id()), held);
     }

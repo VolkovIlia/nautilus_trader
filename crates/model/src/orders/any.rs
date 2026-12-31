@@ -213,6 +213,15 @@ impl OrderAny {
         self.core().events()
     }
 
+    /// Checks both timestamps of every retained order event against an inclusive cutoff.
+    #[must_use]
+    pub fn events_visible_at(&self, cutoff: UnixNanos) -> bool {
+        self.events_ref().iter().all(|event| {
+            let receipt = event.ts_init();
+            event.ts_event() <= receipt && receipt <= cutoff
+        })
+    }
+
     /// Returns the quantity and average price of trades executed at or before `ts`.
     ///
     /// Uses the latest price and void corrections for each trade.

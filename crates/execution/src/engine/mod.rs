@@ -5042,12 +5042,18 @@ impl ExecutionEngine {
             return;
         }
 
-        let conflict = Self::conflicting_contract_order(&self.cache.borrow(), &command);
+        let conflict = Self::conflicting_contract_order_at(
+            &self.cache.borrow(),
+            &command,
+            Some(self.clock.borrow().timestamp_ns()),
+        );
 
         if let Some(id) = conflict {
             self.deny_routed_command(
                 command,
-                &format!("Order outside contract lifetime for {id}"),
+                &format!(
+                    "Order outside contract lifetime or unavailable at decision time for {id}"
+                ),
             );
             return;
         }
@@ -5532,6 +5538,16 @@ impl ExecutionEngine {
         cache: &Cache,
         command: &TradingCommand,
     ) -> Option<InstrumentId> {
+        Self::conflicting_contract_order_at(cache, command, None)
+    }
+
+    /// Checks outstanding MOEX orders at the risk or dispatch clock.
+    #[must_use]
+    pub fn conflicting_contract_order_at(
+        cache: &Cache,
+        command: &TradingCommand,
+        cutoff: Option<UnixNanos>,
+    ) -> Option<InstrumentId> {
         let account = std::cell::OnceCell::new();
         let check = |init: &OrderInitialized| {
             cache.conflicting_order_contract(init).or_else(|| {
@@ -5540,7 +5556,9 @@ impl ExecutionEngine {
                     return None;
                 }
                 let owner = account.get_or_init(|| Self::contract_account(cache, command));
-                cache.has_contract_order_conflict(&id, *owner).then_some(id)
+                cache
+                    .has_contract_order_conflict_at(&id, *owner, cutoff)
+                    .then_some(id)
             })
         };
         let modification = |id| {

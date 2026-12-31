@@ -718,15 +718,18 @@ impl PyCache {
     }
 
     /// Checks dispatched, in-flight and open orders for a different MOEX issue.
-    #[pyo3(name = "has_contract_order_conflict", signature = (instrument_id, account_id=None))]
+    #[pyo3(name = "has_contract_order_conflict", signature = (instrument_id, account_id=None, cutoff_ns=None))]
     fn py_has_contract_order_conflict(
         &self,
         instrument_id: InstrumentId,
         account_id: Option<AccountId>,
+        cutoff_ns: Option<u64>,
     ) -> bool {
-        self.0
-            .borrow()
-            .has_contract_order_conflict(&instrument_id, account_id.as_ref())
+        self.0.borrow().has_contract_order_conflict_at(
+            &instrument_id,
+            account_id.as_ref(),
+            cutoff_ns.map(Into::into),
+        )
     }
 
     /// Returns whether the instrument lost its trading status and awaits confirmation.
@@ -2906,13 +2909,18 @@ impl Cache {
     /// Checks outstanding orders for a different MOEX issue on one or all accounts.
     /// Includes dispatched orders awaiting their first client status. An unresolved
     /// dispatch account blocks every account for the affected contract.
-    #[pyo3(name = "has_contract_order_conflict", signature = (instrument_id, account_id=None))]
+    #[pyo3(name = "has_contract_order_conflict", signature = (instrument_id, account_id=None, cutoff_ns=None))]
     fn py_has_contract_order_conflict(
         &self,
         instrument_id: InstrumentId,
         account_id: Option<AccountId>,
+        cutoff_ns: Option<u64>,
     ) -> bool {
-        self.has_contract_order_conflict(&instrument_id, account_id.as_ref())
+        self.has_contract_order_conflict_at(
+            &instrument_id,
+            account_id.as_ref(),
+            cutoff_ns.map(Into::into),
+        )
     }
 
     /// Returns whether the instrument lost its trading status and awaits confirmation.

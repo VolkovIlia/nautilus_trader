@@ -757,12 +757,18 @@ impl RiskEngine {
             return;
         }
 
-        let conflict = ExecutionEngine::conflicting_contract_order(&self.cache.borrow(), &command);
+        let conflict = ExecutionEngine::conflicting_contract_order_at(
+            &self.cache.borrow(),
+            &command,
+            Some(self.clock.borrow().timestamp_ns()),
+        );
 
         if let Some(id) = conflict {
             self.deny_command(
                 command,
-                &format!("Order outside contract lifetime for {id}"),
+                &format!(
+                    "Order outside contract lifetime or unavailable at decision time for {id}"
+                ),
             );
             return;
         }

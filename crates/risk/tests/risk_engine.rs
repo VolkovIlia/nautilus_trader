@@ -20119,6 +20119,8 @@ fn test_moex_contract_working_order_blocks_only_its_account(
         .build();
     let mut submitted = order_submitted(&working);
     submitted.account_id = owner;
+    submitted.ts_event = 10.into();
+    submitted.ts_init = 13.into();
     working.apply(OrderEventAny::Submitted(submitted)).unwrap();
 
     if accepted {
@@ -20147,9 +20149,28 @@ fn test_moex_contract_working_order_blocks_only_its_account(
         !conflict
     );
     assert!(cache.can_release_order(Some(ClientId::from("ALPHA")), &orders[0]));
-    let expected = conflict.then_some(id);
+    let early = Some(UnixNanos::from(12));
+    let visible = Some(UnixNanos::from(13));
+    assert!(cache.has_contract_order_conflict_at(&id, Some(&owner), early));
+    assert!(!cache.has_contract_order_conflict_at(&id, Some(&other), early));
     assert_eq!(
-        ExecutionEngine::conflicting_contract_order(&cache, &TradingCommand::ModifyOrder(change)),
+        cache.has_contract_order_conflict_at(&id, Some(&owner), visible),
+        conflict
+    );
+    assert!(!cache.can_release_order_at(Some(ClientId::from("BRAVO")), &orders[0], early));
+    assert!(cache.can_release_order_at(Some(ClientId::from("ALPHA")), &orders[0], early));
+    let expected = conflict.then_some(id);
+    let change = TradingCommand::ModifyOrder(change);
+    assert_eq!(
+        ExecutionEngine::conflicting_contract_order_at(&cache, &change, early),
+        Some(id)
+    );
+    assert_eq!(
+        ExecutionEngine::conflicting_contract_order_at(&cache, &change, visible),
+        expected
+    );
+    assert_eq!(
+        ExecutionEngine::conflicting_contract_order(&cache, &change),
         expected
     );
     assert_eq!(

@@ -311,6 +311,32 @@ impl OrderEventAny {
         }
     }
 
+    /// Returns the initialization timestamp of the underlying event.
+    #[must_use]
+    pub fn ts_init(&self) -> UnixNanos {
+        match self {
+            Self::Initialized(event) => event.ts_init,
+            Self::Denied(event) => event.ts_init,
+            Self::Emulated(event) => event.ts_init,
+            Self::Released(event) => event.ts_init,
+            Self::Submitted(event) => event.ts_init,
+            Self::Accepted(event) => event.ts_init,
+            Self::Rejected(event) => event.ts_init,
+            Self::Canceled(event) => event.ts_init,
+            Self::Expired(event) => event.ts_init,
+            Self::Triggered(event) => event.ts_init,
+            Self::PendingUpdate(event) => event.ts_init,
+            Self::PendingCancel(event) => event.ts_init,
+            Self::ModifyDenied(event) => event.ts_init,
+            Self::ModifyRejected(event) => event.ts_init,
+            Self::CancelDenied(event) => event.ts_init,
+            Self::CancelRejected(event) => event.ts_init,
+            Self::Updated(event) => event.ts_init,
+            Self::Filled(event) => event.ts_init,
+            Self::FillVoided(event) => event.ts_init,
+        }
+    }
+
     #[must_use]
     pub fn message(&self) -> Option<Ustr> {
         match self {

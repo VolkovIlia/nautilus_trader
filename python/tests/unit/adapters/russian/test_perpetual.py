@@ -47,6 +47,7 @@ from nautilus_trader.common import Environment
 from nautilus_trader.common import GreeksCalculator
 from nautilus_trader.config import DataClientConfig
 from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.execution import StaticLatencyModel
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live.clients import DataClientFactory
 from nautilus_trader.live.clients import MarketDataClient
@@ -1380,3 +1381,67 @@ def test_moex_contract_open_position_valuation() -> None:
     assert seen == [
         (size, False, False, False, False, Money.from_str("2 RUB"), Money.from_str("102 RUB")),
     ]
+
+
+@pytest.mark.parametrize("receipt", [120, 200])
+def test_moex_order_history_uses_acceptance_receipt(receipt: int) -> None:
+    """
+    Distinguish the original order decision from the delayed acceptance in replay.
+    """
+    contract = _reused_contract(InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"), 50, 400)
+    size = Quantity.from_int(1)
+    price = Price.from_str("100")
+    seen = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(contract.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == 100:
+                self.submit_order(
+                    self.order_factory.limit(
+                        contract.id,
+                        OrderSide.BUY,
+                        size,
+                        Price.from_str("95"),
+                    ),
+                )
+                return
+
+            if quote.ts_init == receipt:
+                return
+
+            (working,) = self.cache.orders_open(instrument_id=contract.id)
+            check = self.cache.has_contract_order_conflict
+            seen.append(
+                (
+                    working.ts_init,
+                    working.last_event.ts_init,
+                    check(contract.id),
+                    check(contract.id, working.account_id, cutoff_ns=receipt - 1),
+                    check(contract.id, cutoff_ns=receipt),
+                ),
+            )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=contract.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("10000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            latency_model=StaticLatencyModel(insert_latency_nanos=20),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data(
+            [QuoteTick(contract.id, price, price, size, size, t, t) for t in (100, receipt, 300)],
+        )
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert seen == [(100, receipt, False, True, False)]

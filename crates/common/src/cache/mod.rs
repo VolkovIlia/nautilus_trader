@@ -1166,6 +1166,17 @@ impl Cache {
         id: &InstrumentId,
         account: Option<&AccountId>,
     ) -> bool {
+        self.has_contract_order_conflict_at(id, account, None)
+    }
+
+    /// Checks the MOEX issue and optionally the visibility of outstanding order events.
+    #[must_use]
+    pub fn has_contract_order_conflict_at(
+        &self,
+        id: &InstrumentId,
+        account: Option<&AccountId>,
+        cutoff: Option<UnixNanos>,
+    ) -> bool {
         if self
             .instrument(id)
             .and_then(InstrumentAny::moex_derivative_lifetime)
@@ -1173,6 +1184,12 @@ impl Cache {
         {
             return false;
         }
+        let conflict = |order: &OrderAny| {
+            self.conflicting_order_contract(order.init_event())
+                .is_some()
+                || cutoff.is_some_and(|at| !order.events_visible_at(at))
+        };
+
         // A client handoff can precede Submitted. Until then neither the open
         // nor the in-flight index covers this order, and its route can change.
         if let Some(ids) = self.index.instrument_orders.get(id)
@@ -1183,9 +1200,7 @@ impl Cache {
                         matches!(
                             order.status(),
                             OrderStatus::Initialized | OrderStatus::Released
-                        ) && self
-                            .conflicting_order_contract(order.init_event())
-                            .is_some()
+                        ) && conflict(&order)
                     })
             })
         {
@@ -1195,10 +1210,7 @@ impl Cache {
         self.orders_open_refs(None, Some(id), None, account, None)
             .into_iter()
             .chain(self.orders_inflight_refs(None, Some(id), None, account, None))
-            .any(|order| {
-                self.conflicting_order_contract(order.init_event())
-                    .is_some()
-            })
+            .any(|order| conflict(&order))
     }
 
     /// Checks the routed client's current order release conditions.
@@ -1260,7 +1272,13 @@ impl Cache {
         let owner = client.and_then(|id| self.account_id_for_client(id));
 
         if self.has_contract_position_conflict_at(&order.instrument_id(), owner, cutoff)
-            || self.has_contract_order_conflict(&order.instrument_id(), owner)
+            || self.has_contract_order_conflict_at(&order.instrument_id(), owner, cutoff)
+            || cutoff.is_some_and(|at| {
+                self.instrument(&order.instrument_id())
+                    .and_then(InstrumentAny::moex_derivative_lifetime)
+                    .is_some()
+                    && !order.events_visible_at(at)
+            })
         {
             return false;
         }

@@ -437,6 +437,17 @@ execution deny entry or amendment. Cancellation remains available. Pass
 to `Cache::has_contract_position_conflict_at` or `Cache::can_release_order_at`.
 Omitting the cutoff preserves the original issue check.
 
+For MOEX derivatives, the account manager checks position history before
+netting exposures and checks open order events before recalculating initial
+margin. It uses the manager clock so a delayed fill can be processed after
+receipt even when its exchange timestamp is earlier. An unavailable offset
+cannot release held collateral. An open order with an unreceived update
+also blocks admission, dispatch and emulated release on its route.
+Use `cache.has_contract_order_conflict(instrument_id, cutoff_ns=...)` in
+Python or `Cache::has_contract_order_conflict_at` in Rust. This checks
+the current outstanding orders against a cutoff. It does not reconstruct
+which orders were open at a historical instant.
+
 For open MOEX derivatives, portfolio net exposure and unrealized PnL require
 the position history to be visible at the portfolio clock. An explicit
 price supplied for a scenario can replace a missing market observation
