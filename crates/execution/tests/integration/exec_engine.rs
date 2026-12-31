@@ -30664,18 +30664,20 @@ fn nack_order_fill_void(fill: &OrderFilled, voided_qty: Quantity) -> OrderFillVo
 }
 
 #[rstest]
-#[case::early(9, 10, false, None)]
-#[case::future_decision(17, 16, false, None)]
-#[case::activation(10, 10, true, None)]
-#[case::active(10, 19, true, None)]
-#[case::queued_at_expiry(19, 20, false, None)]
-#[case::prior_position(11, 12, false, Some(9))]
-#[case::current_position(11, 12, true, Some(10))]
+#[case::early(9, 10, false, None, 10)]
+#[case::future_decision(17, 16, false, None, 10)]
+#[case::activation(10, 10, true, None, 10)]
+#[case::active(10, 19, true, None, 10)]
+#[case::queued_at_expiry(19, 20, false, None, 10)]
+#[case::prior_position(11, 12, false, Some(9), 10)]
+#[case::current_position(11, 12, true, Some(10), 10)]
+#[case::prior_order(11, 12, false, None, 9)]
 fn test_moex_contract_lifetime_before_dispatch(
     #[case] decision: u64,
     #[case] arrival: u64,
     #[case] allowed: bool,
     #[case] opened: Option<u64>,
+    #[case] created: u64,
 ) {
     let clock = VirtualClock::new();
     clock.set_time(UnixNanos::from(arrival));
@@ -30696,6 +30698,7 @@ fn test_moex_contract_lifetime_before_dispatch(
     engine.register_default_client(Box::new(client));
     let order = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(id)
+        .ts_init(created.into())
         .side(OrderSide::Buy)
         .quantity(Quantity::from(10))
         .build();

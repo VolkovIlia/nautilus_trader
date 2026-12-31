@@ -1250,24 +1250,41 @@ def test_moex_future_greeks_use_strategy_clock_and_quote_receipt() -> None:
 
 def test_moex_contract_open_position_valuation() -> None:
     """
-    Keep an active issue available to a strategy after a native fill.
+    Reject a queued order from before activation and value a fresh fill.
     """
-    contract = _reused_contract(InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"), 1, 400)
+    contract = _reused_contract(InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"), 50, 400)
+    source = _reused_contract(InstrumentId.from_str("SiM8-SPBFUT.MOEX"), 1, 400)
     size = Quantity.from_int(1)
     seen = []
+    denied = []
 
     class Reader(Strategy):
         def on_start(self) -> None:
+            self.subscribe_quotes(source.id)
             self.subscribe_quotes(contract.id)
 
+        def on_order_denied(self, event) -> None:
+            denied.append(str(event.reason))
+
         def on_quote(self, quote: QuoteTick) -> None:
+            if quote.instrument_id == source.id:
+                self.queued = self.order_factory.market(contract.id, OrderSide.BUY, size)
+                return
+
             if quote.ts_init == 100:
+                self.submit_order(self.queued)
+                return
+
+            if quote.ts_init == 150:
                 self.submit_order(self.order_factory.market(contract.id, OrderSide.BUY, size))
                 return
 
             (position,) = self.cache.positions_open(instrument_id=contract.id)
             seen.append(
                 (
+                    position.quantity,
+                    self.cache.has_contract_order_conflict(contract.id),
+                    self.cache.has_contract_order_conflict(contract.id, position.account_id),
                     self.cache.has_contract_position_conflict(contract.id),
                     self.cache.has_contract_position_conflict(contract.id, position.account_id),
                     self.portfolio.unrealized_pnl(contract.id, quote.bid_price),
@@ -1285,11 +1302,14 @@ def test_moex_contract_open_position_valuation() -> None:
             starting_balances=[Money.from_str("10000 RUB")],
             fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
         )
+        engine.add_instrument(source)
         engine.add_instrument(contract)
         engine.add_strategy(Reader(StrategyConfig()))
+        price = Price.from_str("100")
+        engine.add_data([QuoteTick(source.id, price, price, size, size, 10, 10)])
         ticks = []
 
-        for at, value in [(100, "100"), (200, "102")]:
+        for at, value in [(100, "100"), (150, "100"), (200, "102")]:
             price = Price.from_str(value)
             ticks.append(QuoteTick(contract.id, price, price, size, size, at, at))
         engine.add_data(ticks)
@@ -1297,4 +1317,8 @@ def test_moex_contract_open_position_valuation() -> None:
     finally:
         engine.dispose()
 
-    assert seen == [(False, False, Money.from_str("2 RUB"), Money.from_str("102 RUB"))]
+    assert len(denied) == 1
+    assert "outside contract lifetime" in denied[0]
+    assert seen == [
+        (size, False, False, False, False, Money.from_str("2 RUB"), Money.from_str("102 RUB")),
+    ]

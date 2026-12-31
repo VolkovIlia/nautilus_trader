@@ -1178,6 +1178,19 @@ impl OrderEmulator {
             return;
         }
 
+        let conflict = self
+            .cache
+            .borrow()
+            .conflicting_order_contract(order.init_event());
+
+        if let Some(id) = conflict {
+            self.deny_modify_command(
+                command,
+                &format!("Order outside contract lifetime for {id}"),
+            );
+            return;
+        }
+
         // A held order is updated locally before release reaches RiskEngine.
         // Validate against the traded instrument, which can differ from the trigger.
         let rejection = emulated_order_rejection(
@@ -1819,6 +1832,17 @@ impl OrderEmulator {
             return;
         }
 
+        // A closed trigger session leaves the stop held and cancellable. Never
+        // transform an order from another issue into a newly timestamped order.
+        if self
+            .cache
+            .borrow()
+            .conflicting_order_contract(order.init_event())
+            .is_some()
+        {
+            return;
+        }
+
         // A listing may have changed while the order was held. Recheck
         // before transforming a stop, which would discard its trigger price.
         let rejection = emulated_order_rejection(
@@ -2239,6 +2263,15 @@ impl OrderEmulator {
         matching_core: &OrderMatchingCore,
         order: &OrderAny,
     ) -> (Option<Price>, Option<Price>, Option<Price>) {
+        if self
+            .cache
+            .borrow()
+            .conflicting_order_contract(order.init_event())
+            .is_some()
+        {
+            return (None, None, None);
+        }
+
         let mut bid = matching_core.bid;
         let mut ask = matching_core.ask;
         let mut last = matching_core.last;
@@ -4560,10 +4593,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::before_activation(89, 100, false)]
-    #[case::at_activation(90, 100, true)]
-    #[case::at_expiration(109, 110, false)]
-    #[case::late_delivery(109, 111, false)]
+    #[case::before_activation(89, 100, false, (90, false))]
+    #[case::at_activation(90, 100, true, (90, false))]
+    #[case::at_expiration(109, 110, false, (90, false))]
+    #[case::late_delivery(109, 111, false, (90, false))]
+    #[case::prior_order(100, 100, false, (89, false))]
+    #[case::roll_while_held(100, 100, false, (89, true))]
     fn moex_contract_lifetime_fences_cross_trigger(
         mut instrument: CryptoPerpetual,
         #[values(true, false)] source_expires: bool,
@@ -4571,6 +4606,7 @@ mod tests {
         #[case] event: u64,
         #[case] now: u64,
         #[case] allowed: bool,
+        #[case] creation: (u64, bool),
     ) {
         use crate::engine::ExecutionEngine;
 
@@ -4590,16 +4626,24 @@ mod tests {
         } else {
             instrument.id
         };
+        let mut initial = contract.clone();
+        let (created, roll) = creation;
+
+        if roll {
+            initial.activation_ns = 80.into();
+            initial.expiration_ns = 90.into();
+        }
         cache
             .borrow_mut()
-            .add_instrument(InstrumentAny::FuturesContract(contract))
+            .add_instrument(InstrumentAny::FuturesContract(initial))
             .unwrap();
         add_instrument_to_cache(&cache, if source_expires { &instrument } else { &source });
-        set_trigger_time(&clock, 100);
+        set_trigger_time(&clock, if roll { created } else { 100 });
         let order = OrderTestBuilder::new(OrderType::StopMarket)
             .trader_id("TRADER-001".into())
             .strategy_id(StrategyId::from("STRATEGY-001"))
             .instrument_id(instrument.id)
+            .ts_init(created.into())
             .trigger_instrument_id(source.id)
             .side(OrderSide::Buy)
             .trigger_price(Price::from("100.00"))
@@ -4607,6 +4651,20 @@ mod tests {
             .emulation_trigger(trigger)
             .build();
         submit_to_emulator(&cache, &emulator, &instrument, &order);
+
+        if roll {
+            assert!(
+                cache
+                    .borrow()
+                    .order(&order.client_order_id())
+                    .unwrap()
+                    .is_emulated()
+            );
+            cache
+                .borrow_mut()
+                .add_instrument(InstrumentAny::FuturesContract(contract))
+                .unwrap();
+        }
         set_trigger_time(&clock, now);
         let mut tick = create_quote_tick(&source, "100.00", "101.00");
         tick.ts_event = event.into();

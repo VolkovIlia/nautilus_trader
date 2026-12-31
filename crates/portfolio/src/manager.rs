@@ -766,6 +766,19 @@ impl AccountsManager {
             log::error!("Bond initial margin requires dated settlement accounting");
             return None;
         }
+
+        if instrument.moex_derivative_lifetime().is_some()
+            && orders_open.iter().any(|order| {
+                let init = order.init_event();
+                order.is_open() && !instrument.accepts_price_time(init.ts_event, init.ts_init)
+            })
+        {
+            log::error!(
+                "Open order outside contract lifetime for {}",
+                instrument.id()
+            );
+            return None;
+        }
         let mut total_margin_init = Decimal::ZERO;
         let mut currency = instrument.settlement_currency();
         let mut source_currency: Option<Currency> = None;
@@ -5901,6 +5914,55 @@ mod tests {
         assert!(opening(5, 6).is_err());
         assert!(opening(5, 5).unwrap().is_zero());
         assert_eq!(opening(15, 5).unwrap(), Quantity::from(10));
+    }
+
+    #[rstest]
+    fn test_moex_contract_initial_margin_rejects_prior_orders() {
+        let mut future = nautilus_model::instruments::stubs::futures_contract_es(
+            Some(10.into()),
+            Some(20.into()),
+        );
+        future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        future.margin_init = dec!(0.1);
+        let instrument = InstrumentAny::FuturesContract(future);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let manager = AccountsManager::new(clock, Rc::new(RefCell::new(Cache::default())));
+        let mut account = build_margin_account_usd(100.0);
+        let make = |at: u64, qty: u64| {
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument.id())
+                .ts_init(at.into())
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(qty))
+                .price(Price::from("100.00"))
+                .build();
+            order
+                .apply(OrderEventAny::Submitted(order_submitted_for(&order)))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Accepted(order_accepted_for(
+                    &order,
+                    VenueOrderId::new("V-1"),
+                )))
+                .unwrap();
+            order
+        };
+        let current = make(10, 2);
+        let previous = make(9, 1);
+        let reserve = |account: &mut MarginAccount, order: &OrderAny| {
+            manager.apply_initial_margin(
+                account,
+                &instrument,
+                &[order],
+                Decimal::ZERO,
+                Decimal::ZERO,
+            )
+        };
+        reserve(&mut account, &current).unwrap();
+        let held = account.initial_margin(instrument.id());
+        assert!(held.is_positive());
+        assert!(reserve(&mut account, &previous).is_none());
+        assert_eq!(account.initial_margin(instrument.id()), held);
     }
 
     #[rstest]

@@ -31976,6 +31976,7 @@ fn test_modify_moex_contract_lifetime_on_arrival(
     );
     test_clock.borrow().set_time(10.into());
     let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .ts_init(10.into())
         .instrument_id(id)
         .side(OrderSide::Buy)
         .price(Price::from("100.00"))
@@ -32076,4 +32077,50 @@ fn test_moex_contract_book_rejects_mixed_batch_and_stale_depth() {
         .unwrap();
     assert_eq!(engine.best_bid_price(), None);
     assert_eq!(engine.best_ask_price(), Some(ask.price));
+}
+
+#[rstest]
+fn test_moex_contract_stale_order_on_venue_arrival(
+    account_id: AccountId,
+    test_clock: Rc<RefCell<VirtualClock>>,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let handler = order_event_handler_with_cache(cache.clone());
+    let mut engine = get_order_matching_engine(
+        InstrumentAny::FuturesContract(contract.clone()),
+        Some(Rc::clone(&test_clock)),
+        Some(Rc::clone(&cache)),
+        Some(AccountType::Margin),
+        None,
+    );
+    contract.activation_ns = 21.into();
+    contract.expiration_ns = 30.into();
+    assert!(
+        engine
+            .update_instrument(InstrumentAny::FuturesContract(contract))
+            .is_err()
+    );
+
+    test_clock.borrow().set_time(12.into());
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .ts_init(9.into())
+        .side(OrderSide::Buy)
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from(1))
+        .submit(true)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    engine.process_order(&mut order, account_id);
+    assert!(!engine.order_exists(order.client_order_id()));
+    let events = get_order_event_handler_messages(&handler);
+    assert!(
+        matches!(events.as_slice(), [OrderEventAny::Rejected(event)] if event.reason.as_str().contains("outside contract lifetime"))
+    );
 }

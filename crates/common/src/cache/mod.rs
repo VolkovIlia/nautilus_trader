@@ -98,7 +98,10 @@ use nautilus_model::{
         AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType,
         MarketStatusAction, OmsType, OrderSide, OrderStatus, PositionSide, PriceType, TimeInForce,
     },
-    events::{AccountState, OrderEventAny, OrderFilled, OrderSubmitted, PositionAdjusted},
+    events::{
+        AccountState, OrderEventAny, OrderFilled, OrderInitialized, OrderSubmitted,
+        PositionAdjusted,
+    },
     financial::{
         CashAuthority, FinancialProjection, FinancialScope, TermsBook, bond_order_notifications,
     },
@@ -1129,6 +1132,42 @@ impl Cache {
                 })
     }
 
+    /// Checks the original order decision against both the destination and trigger issues.
+    #[must_use]
+    pub fn conflicting_order_contract(&self, init: &OrderInitialized) -> Option<InstrumentId> {
+        std::iter::once(init.instrument_id)
+            .chain(init.trigger_instrument_id)
+            .find(|id| {
+                id.venue.as_str() == "MOEX"
+                    && self.instrument(id).is_some_and(|instrument| {
+                        !instrument.accepts_price_time(init.ts_event, init.ts_init)
+                    })
+            })
+    }
+
+    /// Checks open and in-flight orders for a different MOEX issue on one or all accounts.
+    #[must_use]
+    pub fn has_contract_order_conflict(
+        &self,
+        id: &InstrumentId,
+        account: Option<&AccountId>,
+    ) -> bool {
+        if self
+            .instrument(id)
+            .and_then(InstrumentAny::moex_derivative_lifetime)
+            .is_none()
+        {
+            return false;
+        }
+        self.orders_open_refs(None, Some(id), None, account, None)
+            .into_iter()
+            .chain(self.orders_inflight_refs(None, Some(id), None, account, None))
+            .any(|order| {
+                self.conflicting_order_contract(order.init_event())
+                    .is_some()
+            })
+    }
+
     /// Checks the routed client's current order release conditions.
     ///
     /// Reported bond stops require their original account and a release guard.
@@ -1155,6 +1194,13 @@ impl Cache {
             return false;
         }
 
+        if self
+            .conflicting_order_contract(order.init_event())
+            .is_some()
+        {
+            return false;
+        }
+
         if order.instrument_id().venue.as_str() != "MOEX"
             && self.client_release_checks.is_empty()
             && !self.has_execution_stream_checks()
@@ -1167,10 +1213,11 @@ impl Cache {
             .or_else(|| self.client_id(&order.client_order_id()))
             .or_else(|| self.client_id_for_venue(&order.instrument_id().venue));
 
-        if self.has_contract_position_conflict(
-            &order.instrument_id(),
-            client.and_then(|id| self.account_id_for_client(id)),
-        ) {
+        let owner = client.and_then(|id| self.account_id_for_client(id));
+
+        if self.has_contract_position_conflict(&order.instrument_id(), owner)
+            || self.has_contract_order_conflict(&order.instrument_id(), owner)
+        {
             return false;
         }
 

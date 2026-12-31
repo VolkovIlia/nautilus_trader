@@ -421,6 +421,15 @@ the open position with the broker before resuming. A missing definition
 cannot identify a conflict, so a false result alone does not establish
 readiness.
 
+Use `self.cache.has_contract_order_conflict(instrument_id, account_id)`
+to check working and in-flight orders on a registered derivative. Omit
+the account to check all accounts. An outstanding order from a previous
+issue blocks new submissions and amendments on its route. Cancel and
+reconcile it before continuing. A new command timestamp cannot make an
+old order eligible. The emulator checks both the traded contract and
+the trigger contract before transforming a held stop. Initial margin
+cannot be recalculated from orders opened under a previous issue.
+
 For a futures spread derived from put-call parity, register both options,
 the reference future and the target future before calling
 `calculator.cache_futures_spread(call_id, put_id, reference_id)`.

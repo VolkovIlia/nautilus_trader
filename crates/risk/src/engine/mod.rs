@@ -754,6 +754,16 @@ impl RiskEngine {
             return;
         }
 
+        let conflict = ExecutionEngine::conflicting_contract_order(&self.cache.borrow(), &command);
+
+        if let Some(id) = conflict {
+            self.deny_command(
+                command,
+                &format!("Order outside contract lifetime for {id}"),
+            );
+            return;
+        }
+
         let restricted = ExecutionEngine::restricted_order_entry(&self.cache.borrow(), &command);
 
         if let Some(id) = restricted {

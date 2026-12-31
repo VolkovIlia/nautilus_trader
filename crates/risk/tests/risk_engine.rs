@@ -16386,6 +16386,11 @@ fn submit_order_list_for_accounts(
         .into_iter()
         .map(|client_order_id| {
             OrderTestBuilder::new(OrderType::Limit)
+                .ts_init(
+                    instrument
+                        .moex_derivative_lifetime()
+                        .map_or_else(UnixNanos::default, |window| window.start),
+                )
                 .instrument_id(instrument.id())
                 .client_order_id(ClientOrderId::from(client_order_id))
                 .side(OrderSide::Buy)
@@ -20024,5 +20029,71 @@ fn test_moex_contract_prior_position_before_risk_bypass(
     assert_eq!(
         order_list_denials(&events).len(),
         if allowed { 0 } else { 2 }
+    );
+}
+
+#[rstest]
+#[case::prior_issue(9, true)]
+#[case::current_issue(10, false)]
+fn test_moex_contract_working_order_blocks_only_its_account(
+    #[case] created: u64,
+    #[case] conflict: bool,
+    #[values(false, true)] accepted: bool,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let instrument = InstrumentAny::FuturesContract(contract);
+    let (registered, orders, mut list) =
+        submit_order_list_for_accounts(&instrument, None, Some("BRAVO"));
+    list.ts_init = 12.into();
+    let owner = AccountId::from("SIM-002");
+    let other = AccountId::from("SIM-001");
+    let mut working = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .client_order_id(ClientOrderId::from("O-WORKING"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .price(Price::from("100.00"))
+        .ts_init(created.into())
+        .build();
+    let mut submitted = order_submitted(&working);
+    submitted.account_id = owner;
+    working.apply(OrderEventAny::Submitted(submitted)).unwrap();
+
+    if accepted {
+        working
+            .apply(OrderEventAny::Accepted(order_accepted(
+                &working,
+                Some(VenueOrderId::from("V-WORKING")),
+                Some(owner),
+            )))
+            .unwrap();
+    }
+    let mut change = modify_command(&working, Some(Quantity::from(2)), None, None);
+    change.ts_init = 12.into();
+    let mut cache = registered.cache().borrow_mut();
+    cache
+        .add_order(working, None, Some(ClientId::from("BRAVO")), false)
+        .unwrap();
+    assert_eq!(cache.has_contract_order_conflict(&id, None), conflict);
+    assert_eq!(
+        cache.has_contract_order_conflict(&id, Some(&owner)),
+        conflict
+    );
+    assert!(!cache.has_contract_order_conflict(&id, Some(&other)));
+    assert_eq!(
+        cache.can_release_order(Some(ClientId::from("BRAVO")), &orders[0]),
+        !conflict
+    );
+    assert!(cache.can_release_order(Some(ClientId::from("ALPHA")), &orders[0]));
+    let expected = conflict.then_some(id);
+    assert_eq!(
+        ExecutionEngine::conflicting_contract_order(&cache, &TradingCommand::ModifyOrder(change)),
+        expected
+    );
+    assert_eq!(
+        ExecutionEngine::conflicting_contract_order(&cache, &TradingCommand::SubmitOrderList(list)),
+        expected
     );
 }

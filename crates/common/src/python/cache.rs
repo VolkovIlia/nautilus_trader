@@ -696,6 +696,18 @@ impl PyCache {
             .has_contract_position_conflict(&instrument_id, account_id.as_ref())
     }
 
+    /// Checks open and in-flight orders for a different MOEX issue on one or all accounts.
+    #[pyo3(name = "has_contract_order_conflict", signature = (instrument_id, account_id=None))]
+    fn py_has_contract_order_conflict(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: Option<AccountId>,
+    ) -> bool {
+        self.0
+            .borrow()
+            .has_contract_order_conflict(&instrument_id, account_id.as_ref())
+    }
+
     /// Returns whether the instrument lost its trading status and awaits confirmation.
     #[pyo3(name = "has_trading_status_gap")]
     fn py_has_trading_status_gap(&self, instrument_id: InstrumentId) -> bool {
@@ -2863,6 +2875,16 @@ impl Cache {
         account_id: Option<AccountId>,
     ) -> bool {
         self.has_contract_position_conflict(&instrument_id, account_id.as_ref())
+    }
+
+    /// Checks open and in-flight orders for a different MOEX issue on one or all accounts.
+    #[pyo3(name = "has_contract_order_conflict", signature = (instrument_id, account_id=None))]
+    fn py_has_contract_order_conflict(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: Option<AccountId>,
+    ) -> bool {
+        self.has_contract_order_conflict(&instrument_id, account_id.as_ref())
     }
 
     /// Returns whether the instrument lost its trading status and awaits confirmation.

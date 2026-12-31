@@ -5038,6 +5038,16 @@ impl ExecutionEngine {
             return;
         }
 
+        let conflict = Self::conflicting_contract_order(&self.cache.borrow(), &command);
+
+        if let Some(id) = conflict {
+            self.deny_routed_command(
+                command,
+                &format!("Order outside contract lifetime for {id}"),
+            );
+            return;
+        }
+
         let restricted = Self::restricted_order_entry(&self.cache.borrow(), &command);
 
         if let Some(id) = restricted {
@@ -5497,6 +5507,55 @@ impl ExecutionEngine {
         }
     }
 
+    fn contract_account<'a>(cache: &'a Cache, command: &TradingCommand) -> Option<&'a AccountId> {
+        let client = Self::retained_client_for_command(cache, command)
+            .ok()?
+            .or_else(|| {
+                Self::routed_client(
+                    cache,
+                    command,
+                    |id| cache.account_id_for_client(&id).is_some(),
+                    |venue| cache.client_route_for_venue(&venue).copied(),
+                    cache.default_client_id(),
+                )
+            })?;
+        cache.account_id_for_client(&client)
+    }
+
+    /// Checks the original decision and outstanding orders before submission or amendment.
+    #[must_use]
+    pub fn conflicting_contract_order(
+        cache: &Cache,
+        command: &TradingCommand,
+    ) -> Option<InstrumentId> {
+        let account = std::cell::OnceCell::new();
+        let check = |init: &OrderInitialized| {
+            cache.conflicting_order_contract(init).or_else(|| {
+                let id = init.instrument_id;
+                if id.venue.as_str() != "MOEX" {
+                    return None;
+                }
+                let owner = account.get_or_init(|| Self::contract_account(cache, command));
+                cache.has_contract_order_conflict(&id, *owner).then_some(id)
+            })
+        };
+        let modification = |id| {
+            let order = cache.order_ref(&id)?;
+            check(order.init_event())
+        };
+
+        match command {
+            TradingCommand::SubmitOrder(cmd) => check(&cmd.order_init),
+            TradingCommand::SubmitOrderList(cmd) => cmd.order_inits.iter().find_map(check),
+            TradingCommand::ModifyOrder(cmd) => modification(cmd.client_order_id),
+            TradingCommand::ModifyOrders(cmd) => cmd
+                .modifies
+                .iter()
+                .find_map(|child| modification(child.client_order_id)),
+            _ => None,
+        }
+    }
+
     /// Checks open positions on the routed account before entry or amendment.
     /// A reused derivative symbol cannot offset exposure from an earlier issue.
     #[must_use]
@@ -5509,20 +5568,7 @@ impl ExecutionEngine {
             if id.venue.as_str() != "MOEX" {
                 return None;
             }
-            let owner = account.get_or_init(|| {
-                let client = Self::retained_client_for_command(cache, command)
-                    .ok()?
-                    .or_else(|| {
-                        Self::routed_client(
-                            cache,
-                            command,
-                            |id| cache.account_id_for_client(&id).is_some(),
-                            |venue| cache.client_route_for_venue(&venue).copied(),
-                            cache.default_client_id(),
-                        )
-                    })?;
-                cache.account_id_for_client(&client)
-            });
+            let owner = account.get_or_init(|| Self::contract_account(cache, command));
             cache
                 .has_contract_position_conflict(&id, *owner)
                 .then_some(id)

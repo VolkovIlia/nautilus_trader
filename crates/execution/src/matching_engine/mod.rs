@@ -1251,7 +1251,8 @@ impl OrderMatchingEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if `instrument.id()` does not match this engines instrument ID.
+    /// Returns an error if the ID or MOEX derivative lifetime changes,
+    /// or a bond that requires dated settlement accounting.
     pub fn update_instrument(&mut self, instrument: InstrumentAny) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.instrument.instrument_class() != InstrumentClass::Bond
@@ -1266,6 +1267,12 @@ impl OrderMatchingEngine {
                 instrument.id()
             );
         }
+
+        anyhow::ensure!(
+            self.instrument.moex_derivative_lifetime() == instrument.moex_derivative_lifetime(),
+            "Cannot reuse a matching engine for a different contract lifetime: {}",
+            instrument.id(),
+        );
 
         if self.requires_pending_resolution()
             && instrument.expiration_ns() != self.instrument.expiration_ns()
@@ -3049,6 +3056,23 @@ impl OrderMatchingEngine {
                         .into(),
                     );
                 }
+            }
+
+            // The order can reach the venue after a roll, including a deferred OTO child.
+            let init = order.init_event();
+
+            if !self
+                .instrument
+                .accepts_price_time(init.ts_event, init.ts_init)
+                || cache_borrow.conflicting_order_contract(init).is_some()
+            {
+                break 'validate Some(
+                    format!(
+                        "Order outside contract lifetime for {}",
+                        self.instrument.id()
+                    )
+                    .into(),
+                );
             }
 
             // An explicit close can settle the contract before its configured expiration
