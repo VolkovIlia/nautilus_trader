@@ -18,6 +18,7 @@ Check the public conversion of MOEX unit publications to clearing inputs.
 
 import hashlib
 import json
+from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -52,10 +53,12 @@ from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
+from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import Symbol
 from nautilus_trader.model import custom_data_backend_kind
 from nautilus_trader.persistence import DataCatalogConfig
@@ -695,21 +698,8 @@ def test_contract_config_requires_exact_mapping_coverage() -> None:
             MoexDataClientConfig(instruments, futures=cards)
 
 
-@pytest.mark.parametrize("chunk_size", [None, 1])
-@pytest.mark.parametrize("daily", [False, True])
-def test_reused_symbol_replay_excludes_prior_issue(
-    tmp_path: Path,
-    chunk_size: int | None,
-    daily: bool,
-) -> None:
-    """
-    Exclude a prior issue even when both observations arrived after activation.
-    """
-    identifier = InstrumentId.from_str("USDRUBF-SPBFUT.MOEX")
-    received = 1_800_000_000_000_000_001
-    activation = EFFECTIVE[1]
-
-    contract = FuturesContract(
+def _reused_contract(identifier: InstrumentId, activation: int, received: int) -> FuturesContract:
+    return FuturesContract(
         identifier,
         Symbol("USDRUBF"),
         AssetClass.FX,
@@ -725,6 +715,22 @@ def test_reused_symbol_replay_excludes_prior_issue(
         activation,
     )
 
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("daily", [False, True])
+def test_reused_symbol_replay_excludes_prior_issue(
+    tmp_path: Path,
+    chunk_size: int | None,
+    daily: bool,
+) -> None:
+    """
+    Exclude a prior issue even when both observations arrived after activation.
+    """
+    identifier = InstrumentId.from_str("USDRUBF-SPBFUT.MOEX")
+    received = 1_800_000_000_000_000_001
+    activation = EFFECTIVE[1]
+
+    contract = _reused_contract(identifier, activation, received)
     catalog = ParquetDataCatalog(str(tmp_path))
     catalog.write_instruments([contract])
     bar_type = BarType.from_str(f"{identifier}-1-HOUR-LAST-EXTERNAL")
@@ -798,3 +804,85 @@ def test_reused_symbol_replay_excludes_prior_issue(
         assert seen == ["2026-12-29" if daily else activation + 3_600_000_000_000]
     finally:
         node.dispose()
+
+
+@pytest.mark.parametrize("current", [False, True])
+def test_reused_symbol_history_filters_before_cache_and_strategy(
+    tmp_path: Path,
+    current: bool,
+) -> None:
+    """
+    History and cache must agree even if an entire response belongs to a prior issue.
+    """
+    identifier = InstrumentId.from_str("USDRUBF-SPBFUT.MOEX")
+    received = 1_800_000_000_000_000_000
+    activation = EFFECTIVE[1]
+    contract = _reused_contract(identifier, activation, received)
+    bar_type = BarType.from_str(f"{identifier}-1-HOUR-LAST-EXTERNAL")
+    price = Price.from_str("81")
+    size = Quantity.from_int(1)
+    events = [EFFECTIVE[0], activation + 3_600_000_000_000] if current else [EFFECTIVE[0]]
+    bars = [Bar(bar_type, price, price, price, price, size, event, received) for event in events]
+    quotes = [QuoteTick(identifier, price, price, size, size, event, received) for event in events]
+    kind = DataType("MoexFuturesSettlement", None, str(identifier))
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_bars(bars)
+    catalog.write_quotes(quotes)
+    rows = _history("RFUD", received).observations()
+    catalog.write_custom_data([CustomData(kind, row) for row in rows[: len(events)]])
+    observed_bars = []
+    observed_quotes = []
+    days = []
+    completed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            start = datetime.fromtimestamp(received // 1_000_000_000, tz=UTC)
+            self.request_bars(bar_type, start=start)
+            self.request_quotes(identifier, start=start)
+            self.request_data(
+                kind,
+                MOEX_ISS_CLIENT_ID,
+                params={"trade_date_from": "2026-12-28", "trade_date_to": "2026-12-29"},
+            )
+
+        def on_historical_bars(self, bars: list[Bar]) -> None:
+            observed_bars.extend(row.ts_event for row in bars)
+
+        def on_historical_quotes(self, quotes: list[QuoteTick]) -> None:
+            observed_quotes.extend(row.ts_event for row in quotes)
+
+        def on_historical_data(self, data: list[CustomData]) -> None:
+            days.extend(row.data.trade_date for row in data)
+
+        def on_data_response(self, response: DataResponse) -> None:
+            completed.append((response.completed, response.failure_reason))
+
+    config = BacktestEngineConfig(
+        bypass_logging=True,
+        run_analysis=False,
+        catalogs=[DataCatalogConfig(path=str(tmp_path))],
+    )
+
+    engine = BacktestEngine(config)
+    try:
+        engine.add_venue(
+            venue=identifier.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            book_type=BookType.L1_MBP,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("100000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(contract)
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data([Bar(bar_type, price, price, price, price, size, received, received)])
+        engine.run()
+        assert completed == [(True, None)] * 3
+        assert observed_bars == observed_quotes == events[1:]
+        assert days == (["2026-12-29"] if current else [])
+        assert all(row.ts_event > activation for row in engine.cache.bars(bar_type) or [])
+        assert all(row.ts_event >= activation for row in engine.cache.quotes(identifier) or [])
+    finally:
+        engine.dispose()

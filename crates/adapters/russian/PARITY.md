@@ -2623,6 +2623,16 @@ that changes the lifetime requires a separate run. A daily archive with
 no definition remains symbol-scoped. The lifetime guard does not validate
 sessions, infer an intraday trading cutoff or change direct catalog reads.
 
+Historical requests through the data engine use the definition in the cache
+at response time. This applies to catalog and client responses before
+aggregation, cache updates and strategy callbacks. It covers quotes, trades,
+bars, funding rates, depth snapshots and daily settlements. A response
+containing only rows from another issue can complete with no observations.
+A book or a delta stream outside the lifetime fails the request to avoid
+reconstructing a partial book. If the caller requests catalog write-back,
+a clipped client response reports a write-back failure and leaves coverage
+unchanged. Without a cached definition the history remains symbol-scoped.
+
 ### Indicative currency fixings
 
 Call `MoexIssClient::indicative_rates` in Rust or

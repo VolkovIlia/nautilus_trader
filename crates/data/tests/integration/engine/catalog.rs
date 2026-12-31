@@ -4770,3 +4770,105 @@ fn test_trade_schema_preserves_source_rows_and_catalog_isolation(
         );
     }
 }
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_moex_clipped_response_does_not_certify_catalog_coverage(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+) {
+    use nautilus_model::data::NautilusDataType;
+    use nautilus_persistence::catalog::traits::CatalogReader;
+
+    let _ = stub_msgbus;
+    let mut contract = make_es_future("SiM8-SPBFUT.MOEX", "SiM8");
+    contract.activation_ns = UnixNanos::from(2000);
+    let id = contract.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::FuturesContract(contract))
+        .unwrap();
+    let mut engine = DataEngine::new(data_engine_clock_at(4000), Rc::clone(&cache), None);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        id.venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let directory = CatalogTempDir::new("contract-issue-coverage");
+    let catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
+
+    engine.register_catalog(Box::new(catalog), Some("history"));
+    let root = UUID4::new();
+    let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&root, handler);
+    let params = params_from_json(json!({"update_catalog": true, "catalog_name": "history"}));
+
+    let request = RequestQuotes::new(
+        id,
+        Some(UnixNanos::from(1000).to_datetime_utc()),
+        Some(UnixNanos::from(3000).to_datetime_utc()),
+        None,
+        Some(client_id),
+        root,
+        UnixNanos::from(4000),
+        Some(params),
+    );
+    engine
+        .execute_request(RequestCommand::Quotes(request))
+        .unwrap();
+    let recorded = recorded_request_quotes(&recorder);
+    let child = &recorded[0];
+    let rows = vec![
+        quote_tick(id, "1.00000", "1.00010", 1500),
+        quote_tick(id, "2.00000", "2.00010", 2500),
+    ];
+
+    let response = QuotesResponse::new(
+        child.request_id,
+        client_id,
+        id,
+        rows.clone(),
+        Some(UnixNanos::from(1000)),
+        Some(UnixNanos::from(3000)),
+        UnixNanos::from(4100),
+        child.params.clone(),
+    );
+    engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Quotes(response),
+        true,
+        None,
+    ));
+    let replies = saver.get_messages();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].failure_reason(),
+        Some("Catalog write-back failed: response spans contract lifetimes")
+    );
+    let Some(DataResponse::Quotes(response)) = replies[0].response() else {
+        panic!("expected quotes");
+    };
+    assert_eq!(response.data.as_ref(), &rows[1..]);
+    assert_eq!(cache.borrow().quotes(&id), Some(vec![rows[1]]));
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
+    let missing = CatalogReader::get_missing_intervals_for_request(
+        &mut catalog,
+        UnixNanos::from(1000),
+        UnixNanos::from(3000),
+        NautilusDataType::QuoteTick,
+        Some(&id.to_string()),
+    )
+    .unwrap();
+    assert_eq!(missing, vec![(1000, 3000)]);
+}

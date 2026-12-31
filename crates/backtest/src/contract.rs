@@ -16,100 +16,12 @@
 //! Issue boundaries for MOEX symbols reused across derivative maturities.
 
 use ahash::AHashMap;
-use jiff::{civil::Date, tz::TimeZone};
-use nautilus_core::UnixNanos;
+use nautilus_data::contract::ContractWindow as Issue;
 use nautilus_model::{
     data::{Data, DataBatch, DataRef, NautilusDataType},
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
-
-#[derive(serde::Deserialize)]
-struct Settlement {
-    instrument_id: InstrumentId,
-    trade_date: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Issue {
-    start: UnixNanos,
-    end: UnixNanos,
-    first: Date,
-    last: Date,
-    option: bool,
-}
-
-impl Issue {
-    pub(crate) fn from_instrument(instrument: &InstrumentAny) -> anyhow::Result<Option<Self>> {
-        let id = instrument.id();
-
-        if id.venue.as_str() != "MOEX" {
-            return Ok(None);
-        }
-        let (start, end, option) = match instrument {
-            InstrumentAny::FuturesContract(f) if id.symbol.as_str().ends_with("-SPBFUT") => {
-                (f.activation_ns, f.expiration_ns, false)
-            }
-            InstrumentAny::OptionContract(o) if id.symbol.as_str().ends_with("-SPBOPT") => {
-                (o.activation_ns, o.expiration_ns, true)
-            }
-            _ => return Ok(None),
-        };
-        anyhow::ensure!(start < end, "Invalid contract lifetime for {id}");
-        let zone = TimeZone::get("Europe/Moscow")?;
-        Ok(Some(Self {
-            start,
-            end,
-            option,
-            first: start.to_datetime_utc().to_zoned(zone.clone()).date(),
-            last: end.to_datetime_utc().to_zoned(zone).date(),
-        }))
-    }
-
-    fn includes(self, row: DataRef<'_>) -> anyhow::Result<bool> {
-        let time = match row {
-            DataRef::Bar(bar) => return Ok(self.start < bar.ts_event && bar.ts_event <= self.end),
-            DataRef::Quote(q) => q.ts_event,
-            DataRef::Trade(t) => t.ts_event,
-            DataRef::BookDepth(depth) => depth.ts_event,
-            DataRef::BookDelta(delta) => delta.ts_event,
-            DataRef::BookDeltas(book) => {
-                let inside = (self.start..self.end).contains(&book.ts_event);
-                anyhow::ensure!(
-                    book.deltas
-                        .iter()
-                        .all(|d| d.instrument_id == book.instrument_id
-                            && (self.start..self.end).contains(&d.ts_event) == inside),
-                    "Book event spans contract boundaries for {}",
-                    book.instrument_id
-                );
-                return Ok(inside);
-            }
-            DataRef::MarkPrice(price) => price.ts_event,
-            DataRef::IndexPrice(price) => price.ts_event,
-            DataRef::OptionGreeks(greeks) => greeks.ts_event,
-            DataRef::FundingRate(rate) => rate.ts_event,
-            DataRef::InstrumentStatus(status) => {
-                return Ok((self.start..=self.end).contains(&status.ts_event));
-            }
-            DataRef::InstrumentClose(close) => {
-                return Ok((self.start..=self.end).contains(&close.ts_event));
-            }
-            DataRef::Instrument(instrument) => {
-                anyhow::ensure!(
-                    Self::from_instrument(instrument)? == Some(self),
-                    "Contract lifetime changed during replay for {}",
-                    instrument.id()
-                );
-                return Ok(true);
-            }
-            DataRef::Custom(_) => return Ok(true),
-            #[cfg(feature = "defi")]
-            DataRef::Defi(_) => return Ok(true),
-        };
-        Ok((self.start..self.end).contains(&time))
-    }
-}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContractWindows(AHashMap<InstrumentId, Issue>);
@@ -144,40 +56,7 @@ impl ContractWindows {
             return Ok(true);
         }
 
-        if let DataRef::Custom(custom) = row {
-            // Daily observations carry receipt clocks. Read the exchange date
-            // from the wire schema without linking the engine to an adapter.
-            let option = match custom.data_type.type_name() {
-                "MoexFuturesSettlement" => false,
-                "MoexOptionSettlement" => true,
-                _ => return Ok(true),
-            };
-            let value: Settlement = serde_json::from_str(&custom.data.to_json()?)?;
-            let id = value.instrument_id;
-            let day = value.trade_date.parse::<Date>()?;
-            anyhow::ensure!(
-                custom
-                    .data_type
-                    .identifier()
-                    .is_none_or(|key| key == id.to_string())
-                    && value.trade_date == day.to_string(),
-                "Inconsistent MOEX settlement"
-            );
-
-            if let Some(issue) = self.0.get(&id) {
-                anyhow::ensure!(
-                    issue.option == option,
-                    "Unexpected settlement type for {id}"
-                );
-                return Ok((issue.first..=issue.last).contains(&day));
-            }
-            return Ok(true);
-        }
-
-        match self.0.get(&row.instrument_id()) {
-            Some(issue) => issue.includes(row),
-            None => Ok(true),
-        }
+        Issue::accepts(row, |id| Ok(self.0.get(&id).copied()))
     }
 
     pub(crate) fn retain(&self, data: &mut Vec<Data>) -> anyhow::Result<()> {
@@ -347,13 +226,16 @@ mod tests {
                 event.into(),
                 50.into(),
             );
-            assert_eq!(issue.includes(DataRef::Bar(&bar)).unwrap(), accepted);
+            assert_eq!(
+                Issue::accepts(DataRef::Bar(&bar), |_| Ok(Some(issue))).unwrap(),
+                accepted
+            );
         }
         let mut changed = contract;
         let InstrumentAny::FuturesContract(f) = &mut changed else {
             unreachable!()
         };
         f.expiration_ns = 30.into();
-        assert!(issue.includes(DataRef::Instrument(&changed)).is_err());
+        assert!(Issue::accepts(DataRef::Instrument(&changed), |_| Ok(Some(issue))).is_err());
     }
 }

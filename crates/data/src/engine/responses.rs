@@ -18,14 +18,15 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use nautilus_common::messages::data::InstrumentsResponse;
 use nautilus_core::Params;
-use nautilus_model::data::BatchView;
+use nautilus_model::data::{BatchView, DataRef};
 
 use super::{
-    BookDeltasResponse, BookType, CustomData, CustomDataResponse, Data, DataEngine, DataResponse,
-    DataResponseEnvelope, Display, FromStr, HasTsInit, InstrumentAny, InstrumentId,
+    BookDeltasResponse, BookType, Cache, CustomData, CustomDataResponse, Data, DataEngine,
+    DataResponse, DataResponseEnvelope, Display, FromStr, HasTsInit, InstrumentAny, InstrumentId,
     NANOSECONDS_IN_DAY, OrderBook, OrderBookDeltas, RecordFlag, RequestCommand, UUID4, UnixNanos,
     requests::request_dates, type_name,
 };
+use crate::contract::ContractWindow;
 
 const PARAM_DATA_COUNT: &str = "data_count";
 
@@ -442,4 +443,194 @@ pub(super) fn rebind_response_correlation(mut resp: DataResponse, new_id: UUID4)
     }
 
     resp
+}
+
+// Reuse the last definition for runs of a single instrument, including
+// responses whose rows expand a requested parent symbol.
+pub(super) fn filter_response(response: &mut DataResponse, cache: &Cache) -> anyhow::Result<bool> {
+    let mut last = None;
+    let mut lookup = |id: InstrumentId| -> anyhow::Result<Option<ContractWindow>> {
+        if id.venue.as_str() != "MOEX" {
+            return Ok(None);
+        }
+
+        if let Some((previous, window)) = last
+            && previous == id
+        {
+            return Ok(window);
+        }
+        let window = cache
+            .instrument(&id)
+            .map(ContractWindow::from_instrument)
+            .transpose()?
+            .flatten();
+        last = Some((id, window));
+        Ok(window)
+    };
+
+    match response {
+        DataResponse::Bars(r) => filter_rows(&mut r.data, |row| {
+            ContractWindow::accepts(DataRef::Bar(row), &mut lookup)
+        }),
+        DataResponse::Quotes(r) => filter_rows(&mut r.data, |row| {
+            ContractWindow::accepts(DataRef::Quote(row), &mut lookup)
+        }),
+        DataResponse::Trades(r) => filter_rows(&mut r.data, |row| {
+            ContractWindow::accepts(DataRef::Trade(row), &mut lookup)
+        }),
+        DataResponse::FundingRates(r) => filter_rows(&mut r.data, |row| {
+            ContractWindow::accepts(DataRef::FundingRate(row), &mut lookup)
+        }),
+        DataResponse::BookDepth(r) => filter_rows(&mut r.data, |row| {
+            ContractWindow::accepts(DataRef::BookDepth(row), &mut lookup)
+        }),
+        DataResponse::BookDeltas(r) => {
+            // A delta stream can continue in another envelope. Never remove
+            // individual updates and leave a plausible but incomplete book.
+            for row in r.data.iter() {
+                anyhow::ensure!(
+                    ContractWindow::accepts(DataRef::BookDelta(row), &mut lookup)?,
+                    "Book delta outside contract lifetime for {}",
+                    row.instrument_id
+                );
+            }
+            Ok(false)
+        }
+        DataResponse::Book(r) => {
+            if let Some(issue) = lookup(r.data.instrument_id)? {
+                anyhow::ensure!(
+                    issue.contains_time(r.data.ts_last),
+                    "Book outside contract lifetime for {}",
+                    r.data.instrument_id
+                );
+            }
+            Ok(false)
+        }
+        DataResponse::Data(r)
+            if matches!(
+                r.data_type.type_name(),
+                "MoexFuturesSettlement" | "MoexOptionSettlement"
+            ) =>
+        {
+            let rows = custom_response_data(r, r.correlation_id)
+                .ok_or_else(|| anyhow::anyhow!("Invalid MOEX settlement response"))?;
+            let count = rows.len();
+            let mut retained = Vec::new();
+
+            for row in rows {
+                anyhow::ensure!(
+                    row.data_type.type_name() == r.data_type.type_name(),
+                    "Unexpected MOEX settlement type"
+                );
+
+                if ContractWindow::accepts(DataRef::Custom(&row), &mut lookup)? {
+                    retained.push(row);
+                }
+            }
+
+            if count == retained.len() {
+                return Ok(false);
+            }
+            r.data = Arc::new(retained);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+// Keep contiguous payloads as views. Allocate only for disjoint runs.
+fn filter_rows<T: Clone>(
+    rows: &mut BatchView<T>,
+    mut keep: impl FnMut(&T) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    let mut start = None;
+    let mut end = 0;
+    let mut disjoint = Vec::new();
+
+    for (index, row) in rows.iter().enumerate() {
+        if !keep(row)? {
+            continue;
+        }
+
+        if let Some(first) = start
+            && end != index
+            && disjoint.is_empty()
+        {
+            disjoint.extend_from_slice(&rows[first..end]);
+        }
+
+        if !disjoint.is_empty() {
+            disjoint.push(row.clone());
+        }
+        start.get_or_insert(index);
+        end = index + 1;
+    }
+
+    if rows.is_empty() || (start == Some(0) && end == rows.len() && disjoint.is_empty()) {
+        return Ok(false);
+    }
+    *rows = if disjoint.is_empty() {
+        rows.slice(start.unwrap_or(0), end)
+    } else {
+        disjoint.into()
+    };
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_common::messages::data::BookDeltasResponse;
+    use nautilus_core::UUID4;
+    use nautilus_model::{
+        data::OrderBookDelta, identifiers::ClientId, instruments::stubs::futures_contract_es,
+    };
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn filter_preserves_view_bounds_and_disjoint_order() {
+        let data = BatchView::from(vec![99, 1, 2, 3, 4, 5, 6, 99]);
+        let mut rows = data.slice(1, 7);
+        assert!(!filter_rows(&mut rows, |_| Ok(true)).unwrap());
+        assert!(filter_rows(&mut rows, |n| Ok(*n > 1 && *n < 6)).unwrap());
+        assert!(Arc::ptr_eq(data.arc(), rows.arc()));
+        assert_eq!(&rows[..], &[2, 3, 4, 5]);
+        assert!(filter_rows(&mut rows, |n| Ok(*n != 3)).unwrap());
+        assert_eq!(&rows[..], &[2, 4, 5]);
+        assert!(filter_rows(&mut rows, |_| Ok(false)).unwrap());
+        assert!(rows.is_empty());
+    }
+
+    #[rstest]
+    fn reject_book_deltas_across_issues() {
+        let mut contract = futures_contract_es(None, None);
+        let mut cache = Cache::default();
+        let id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        contract.id = id;
+        contract.activation_ns = 10.into();
+        contract.expiration_ns = 20.into();
+        cache
+            .add_instrument(InstrumentAny::FuturesContract(contract))
+            .unwrap();
+        let mut response = DataResponse::BookDeltas(BookDeltasResponse::new(
+            UUID4::new(),
+            ClientId::from("MOEX"),
+            id,
+            vec![
+                OrderBookDelta::clear(id, 1, 9.into(), 30.into()),
+                OrderBookDelta::clear(id, 2, 10.into(), 30.into()),
+            ],
+            None,
+            None,
+            30.into(),
+            None,
+        ));
+        assert!(
+            filter_response(&mut response, &cache)
+                .unwrap_err()
+                .to_string()
+                .contains("outside contract lifetime")
+        );
+    }
 }

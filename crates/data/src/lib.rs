@@ -134,6 +134,7 @@
 
 pub mod aggregation;
 pub mod client;
+pub mod contract;
 pub mod engine;
 pub mod option_chains;
 #[doc(hidden)]

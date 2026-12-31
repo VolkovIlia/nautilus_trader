@@ -246,6 +246,7 @@ impl DataEngine {
         &mut self,
         response: &DataResponse,
         request: &RequestCommand,
+        clipped: bool,
     ) -> anyhow::Result<()> {
         let Some(params) =
             request_params(request).filter(|p| p.get_bool(PARAM_UPDATE_CATALOG).unwrap_or(false))
@@ -259,6 +260,11 @@ impl DataEngine {
         {
             return Ok(());
         }
+
+        anyhow::ensure!(
+            !clipped,
+            "Catalog write-back failed: response spans contract lifetimes"
+        );
 
         if let DataResponse::Instrument(value) = response {
             return self.write_response_instruments(std::slice::from_ref(&value.data), params);

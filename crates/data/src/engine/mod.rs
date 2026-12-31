@@ -2076,6 +2076,20 @@ impl DataEngine {
         }
 
         let request = self.inflight_requests.remove(envelope.correlation_id());
+        // Filter before pipeline merging, cache insertion and callbacks. A clipped
+        // response cannot certify coverage of the original catalog interval.
+        let clipped = match envelope
+            .response_mut()
+            .map(|response| responses::filter_response(response, &self.cache.borrow()))
+        {
+            Some(Ok(clipped)) => clipped,
+            Some(Err(e)) => {
+                envelope =
+                    DataResponseEnvelope::terminal(*envelope.correlation_id(), Some(e.to_string()));
+                false
+            }
+            None => false,
+        };
         let source_completed = envelope.completed();
 
         #[cfg(feature = "streaming")]
@@ -2099,7 +2113,7 @@ impl DataEngine {
         }
 
         #[cfg(not(feature = "streaming"))]
-        let _ = catalog_writeback;
+        let _ = (catalog_writeback, clipped);
 
         let accepted = match envelope.response() {
             Some(response @ DataResponse::Instrument(value)) => {
@@ -2129,7 +2143,7 @@ impl DataEngine {
                     && envelope.completed()
                     && envelope.failure_reason().is_none() =>
             {
-                match self.update_catalog_from_response(response, request) {
+                match self.update_catalog_from_response(response, request, clipped) {
                     Ok(()) => envelope,
                     Err(e) => envelope.with_failure(e.to_string()),
                 }
