@@ -304,6 +304,27 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Retrieve up to 31 past Moscow dates of RFUD settlements, inclusive.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexFuturesHistory]", imports = ("typing",)))]
+    fn futures_history<'py>(
+        &self,
+        py: Python<'py>,
+        secid: String,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let from = futures_date(start)?;
+        let till = futures_date(end)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .futures_history(&secid, from, till)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyMoexFuturesHistory { inner })
+        })
+    }
+
     /// Discover all or selected bond references and settlement dates on one ISS board.
     #[pyo3(signature = (board, *, instrument_ids=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexBondBoard]", imports = ("typing",)))]
@@ -612,6 +633,90 @@ impl PyMoexBondBoard {
     #[getter]
     fn source_sha256(&self) -> &str {
         self.inner.source_sha256()
+    }
+}
+
+fn futures_date(text: &str) -> PyResult<jiff::civil::Date> {
+    let date = text.parse::<jiff::civil::Date>().map_err(to_pyvalue_err)?;
+    if date.to_string() != text {
+        return Err(to_pyvalue_err("expected YYYY-MM-DD"));
+    }
+    Ok(date)
+}
+
+type PySettlement = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<u64>,
+);
+
+/// Daily RFUD history with signed exchange funding amounts and original receipt clock.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "MoexFuturesHistory",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyMoexFuturesHistory {
+    inner: crate::moex::IssFuturesHistory,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexFuturesHistory {
+    /// Decode a bounded RFUD response for the given inclusive Moscow dates.
+    #[staticmethod]
+    fn from_response(
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        secid: &str,
+        start: &str,
+        end: &str,
+    ) -> PyResult<Self> {
+        let inner = crate::moex::IssFuturesHistory::from_response(
+            response,
+            received_ns.into(),
+            secid,
+            futures_date(start)?,
+            futures_date(end)?,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Trade date, settlement price, `SwapRate`, `SwapRateCurr` and open interest.
+    #[getter]
+    fn rows(&self) -> Vec<PySettlement> {
+        self.inner
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.trade_date.to_string(),
+                    row.settle_price.map(|v| v.to_string()),
+                    row.swap_rate_rub.map(|v| v.to_string()),
+                    row.swap_rate_curr.map(|v| v.to_string()),
+                    row.open_position,
+                )
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn secid(&self) -> &str {
+        &self.inner.secid
+    }
+
+    #[getter]
+    fn received_ns(&self) -> u64 {
+        self.inner.received_at.as_u64()
+    }
+
+    #[getter]
+    fn source_sha256(&self) -> &str {
+        &self.inner.source_sha256
     }
 }
 
@@ -9927,6 +10032,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexDataClientFactory>()?;
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
+    m.add_class::<PyMoexFuturesHistory>()?;
     m.add_class::<PyMoexShareBoard>()?;
     m.add_class::<PyMoexBondBoard>()?;
     m.add_class::<PyTBankCandleHistory>()?;

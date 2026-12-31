@@ -29,6 +29,7 @@ __all__ = [
     "MoexCandleHistory",
     "MoexDataClientConfig",
     "MoexDataClientFactory",
+    "MoexFuturesHistory",
     "MoexHistoryClient",
     "MoexSecurity",
     "MoexShareBoard",

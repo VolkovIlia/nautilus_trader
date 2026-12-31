@@ -20,6 +20,7 @@ __all__ = [
     "MoexCandleHistory",
     "MoexDataClientConfig",
     "MoexDataClientFactory",
+    "MoexFuturesHistory",
     "MoexHistoryClient",
     "MoexSecurity",
     "MoexShareBoard",
@@ -167,8 +168,26 @@ class MoexDataClientFactory:
     def name(self) -> str: ...
 
 @typing.final
+class MoexFuturesHistory:
+    @property
+    def rows(self) -> list[tuple[str, str | None, str | None, str | None, int | None]]: ...
+    @property
+    def secid(self) -> str: ...
+    @property
+    def received_ns(self) -> int: ...
+    @property
+    def source_sha256(self) -> str: ...
+    @staticmethod
+    def from_response(
+        response: bytes, received_ns: int, secid: str, start: str, end: str
+    ) -> MoexFuturesHistory: ...
+
+@typing.final
 class MoexHistoryClient:
     def __new__(cls, timeout_secs: int = 30) -> MoexHistoryClient: ...
+    def futures_history(
+        self, secid: str, start: str, end: str
+    ) -> typing.Awaitable[MoexFuturesHistory]: ...
     def bond_board(
         self, board: str, *, instrument_ids: typing.Sequence[model.InstrumentId] | None = None
     ) -> typing.Awaitable[MoexBondBoard]: ...

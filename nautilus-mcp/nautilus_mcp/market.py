@@ -21,11 +21,13 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC
+from datetime import date
 from datetime import datetime
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from typing import Annotated
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel
@@ -62,6 +64,39 @@ Selection = Annotated[list[Uid], Field(min_length=1, max_length=8)]
 MaxAge = Annotated[int, Field(strict=True, ge=1, le=60)]
 SECOND = 1_000_000_000
 MAX_CANDLES = 240
+MOSCOW = ZoneInfo("Europe/Moscow")
+FIRST_RFUD_YEAR = 2015
+MAX_RFUD_DAYS = 31
+
+
+ExchangeDate = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
+
+
+class Settlement(BaseModel):
+    """
+    Preserve signed ISS amounts in their original units.
+    """
+
+    trade_date: str
+    settle_price: str | None
+    swap_rate_rub: str | None
+    swap_rate_curr: str | None
+    open_position: str | None
+
+
+class FuturesHistory(BaseModel):
+    """
+    Describe the RFUD series separately from the current broker listing.
+    """
+
+    uid: str
+    instrument_id: str
+    source: Literal["moex_iss"] = "moex_iss"
+    board: Literal["RFUD"] = "RFUD"
+    secid: str
+    received_ns: str
+    source_sha256: str
+    rows: list[Settlement]
 
 
 class HistoricalBars(BaseModel):
@@ -150,6 +185,7 @@ def register_market(
     Restrict broker reads to unique catalog listings with matching native lot sizes.
     """
     reader = _MarketReader(catalog, client, lock)
+    server.add_tool(reader.futures_history, name="derivatives.futures_history", annotations=READ)
     server.add_tool(reader.history_bars, name="market.history_bars", annotations=READ)
     server.add_tool(reader.current_quotes, name="market.current_quotes", annotations=READ)
     server.add_tool(reader.current_depth, name="market.current_depth", annotations=READ)
@@ -204,6 +240,72 @@ class _MarketReader:
                         "Empty book without exchange timestamp. Check market.batch_status.",
                     ) from None
                 raise ValueError("Market observation unavailable or inconsistent") from None
+
+    async def futures_history(
+        self,
+        uid: Uid,
+        start: ExchangeDate,
+        end: ExchangeDate,
+    ) -> FuturesHistory:
+        """
+        Pull daily RFUD settlements and funding.
+
+        Supply up to 31 past Moscow dates inclusive. SwapRate and SwapRateCurr are
+        amounts under the contract specification. Zero alone cannot identify perpetuals.
+        The UID selects the current SECID. Verify historical contract identity before
+        replay, especially for reused tickers.
+
+        """
+        row = _resolve(self.catalog, uid)
+        first = date.fromisoformat(start)
+        last = date.fromisoformat(end)
+        today = datetime.fromtimestamp(time.time_ns() // SECOND, MOSCOW).date()
+
+        if (
+            row.family != "Futures"
+            or row.board != "SPBFUT"
+            or row.native_id != f"{row.ticker}-SPBFUT.MOEX"
+            or first.year < FIRST_RFUD_YEAR
+            or not first <= last < today
+            or (last - first).days >= MAX_RFUD_DAYS
+        ):
+            raise ValueError("Expected a SPBFUT future and up to 31 past Moscow dates")
+
+        async with self._selection([uid]) as (provider, ids):
+            window = provider.derivative_trading_window_ns(ids[0])
+            if window is None:
+                raise ValueError("Missing futures lifecycle")
+            activation, stop, expiry = window
+            first_day = datetime.fromtimestamp(activation // SECOND, MOSCOW).date()
+            last_day = datetime.fromtimestamp((min(stop, expiry) - 1) // SECOND, MOSCOW).date()
+            if first < first_day or last > last_day:
+                raise ValueError("Outside futures lifecycle")
+            history = await MoexHistoryClient(timeout_secs=12).futures_history(
+                row.ticker,
+                start,
+                end,
+            )
+
+            if history.secid != row.ticker:
+                raise ValueError("Changed ISS security")
+
+            return FuturesHistory(
+                uid=uid,
+                instrument_id=str(ids[0]),
+                secid=history.secid,
+                received_ns=str(history.received_ns),
+                source_sha256=history.source_sha256,
+                rows=[
+                    Settlement(
+                        trade_date=day,
+                        settle_price=price,
+                        swap_rate_rub=rub,
+                        swap_rate_curr=curr,
+                        open_position=None if interest is None else str(interest),
+                    )
+                    for day, price, rub, curr, interest in history.rows
+                ],
+            )
 
     async def history_bars(
         self,

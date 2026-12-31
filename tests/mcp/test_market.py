@@ -164,7 +164,17 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 6
+        assert len(tools) == 7
+        assert {tool.name for tool in tools} == {
+            "market.history_bars",
+            "market.current_quotes",
+            "market.current_depth",
+            "market.batch_status",
+            "market.session_close",
+            "market.recent_trades",
+            "derivatives.futures_history",
+        }
+
         for tool in tools:
             assert tool.annotations is not None
             assert tool.annotations.readOnlyHint
@@ -438,5 +448,104 @@ async def test_history_bars(
         assert (await client.call_tool("market.history_bars", query)).isError
         history.replay.side_effect = RuntimeError("private diagnostic")
         failure = await client.call_tool("market.history_bars", query)
+        assert failure.isError
+        assert "private diagnostic" not in str(failure.content)
+
+
+@pytest.mark.asyncio
+async def test_rfud_funding_amounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Preserve signed daily funding, missing values, and the ISS receipt clock.
+    """
+    from nautilus_trader.adapters.russian import MoexFuturesHistory
+
+    row = {
+        "family": "Futures",
+        "uid": "future",
+        "ticker": "USDRUBF",
+        "figi": None,
+        "board": "SPBFUT",
+        "native_id": "USDRUBF-SPBFUT.MOEX",
+        "broker_lot": 1,
+        "broker_tick": "0.01",
+        "api_trade_available": True,
+        "exact_native_grid": True,
+    }
+
+    path = tmp_path / "catalog.jsonl"
+    path.write_text(json.dumps(row), encoding="utf-8")
+    broker = Mock(spec=TBankHistoryClient)
+    broker.with_direct_lookups.return_value = broker
+    provider = Mock(spec=TBankInstrumentProvider)
+    provider.mappings = [(InstrumentId.from_str("USDRUBF-SPBFUT.MOEX"), "future", 2, 0, 1)]
+    broker.moex_instruments_by_uid = AsyncMock(return_value=provider)
+    server = FastMCP("sandbox")
+    market.register_market(server, Catalog(path), broker, asyncio.Lock())
+    monkeypatch.setattr(market, "time", SimpleNamespace(time_ns=lambda: NOW))
+    raw = json.dumps(
+        {
+            "history": {
+                "columns": [
+                    "BOARDID",
+                    "SECID",
+                    "TRADEDATE",
+                    "SETTLEPRICE",
+                    "SWAPRATE",
+                    "SWAPRATE_CURR",
+                    "OPENPOSITION",
+                ],
+                "data": [
+                    ["RFUD", "USDRUBF", "2026-12-28", 81.97, -0.12285, 0, 982728],
+                    ["RFUD", "USDRUBF", "2026-12-29", 82, None, None, None],
+                ],
+            },
+            "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 2, 100]]},
+        },
+    ).encode()
+    client = Mock()
+    history = MoexFuturesHistory.from_response(raw, NOW, "USDRUBF", "2026-12-28", "2026-12-29")
+    client.futures_history = AsyncMock(return_value=history)
+    monkeypatch.setattr(market, "MoexHistoryClient", Mock(return_value=client))
+    query = {"uid": "future", "start": "2026-12-28", "end": "2026-12-29"}
+    method = "derivatives.futures_history"
+    async with create_connected_server_and_client_session(server) as session:
+        for bad in [
+            {"start": "2026-11-28"},
+            {"end": "2026-12-27"},
+            {"end": "2026-12-32"},
+            {"uid": "unknown"},
+            {"start": "2027-01-15", "end": "2027-01-16"},
+        ]:
+            assert (await session.call_tool(method, query | bad)).isError
+        broker.moex_instruments_by_uid.assert_not_awaited()
+        # Only the two requested Moscow dates overlap this listing.
+        start_ns = 1_798_405_200_000_000_000
+        stop_ns = start_ns + 2 * 86_400_000_000_000
+        provider.derivative_trading_window_ns.return_value = None
+        assert (await session.call_tool(method, query)).isError
+        provider.derivative_trading_window_ns.return_value = (start_ns, stop_ns, NOW)
+
+        for outside in [{"start": "2026-12-27"}, {"end": "2026-12-30"}]:
+            assert (await session.call_tool(method, query | outside)).isError
+        client.futures_history.assert_not_awaited()
+        result = await session.call_tool(method, query)
+        assert not result.isError, result.content
+        data = result.structuredContent
+        assert data is not None
+        assert data["board"] == "RFUD"
+        assert data["instrument_id"] == row["native_id"]
+        assert data["received_ns"] == str(NOW)
+        assert data["source_sha256"] == history.source_sha256
+        first, second = data["rows"]
+        assert first["swap_rate_rub"] == "-0.12285"
+        assert first["swap_rate_curr"] == "0"
+        assert first["settle_price"] == "81.97"
+        assert first["open_position"] == "982728"
+        assert second["swap_rate_rub"] is second["open_position"] is None
+        client.futures_history.assert_awaited_once_with("USDRUBF", query["start"], query["end"])
+        client.futures_history.return_value = SimpleNamespace(secid="EURRUBF")
+        assert (await session.call_tool(method, query)).isError
+        client.futures_history.side_effect = RuntimeError("private diagnostic")
+        failure = await session.call_tool(method, query)
         assert failure.isError
         assert "private diagnostic" not in str(failure.content)

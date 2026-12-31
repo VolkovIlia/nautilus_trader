@@ -94,6 +94,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "market.batch_status": "Verify the board, listing UID, order permissions and timestamp.",
         "market.subscriptions": "Collect a bounded live sample. Empty streams are inconclusive.",
         "market.current_quotes": "Check the bid and ask age before using the spread.",
+        "derivatives.futures_history": "Pull RFUD settlements and signed daily funding amounts.",
         "market.history_bars": "Pull candles by UID from T-Bank or MOEX ISS.",
         "market.recent_trades": "Inspect the bounded trade window for the UID.",
         "market.current_depth": "Inspect the timestamp and available depth on both sides.",
@@ -113,6 +114,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
     },
     "research": {
         "catalog.series": "Select an archived bar series. Check coverage before replay.",
+        "derivatives.futures_history": "Pull RFUD settlements and signed daily funding amounts.",
         "market.history_bars": "Inspect remote candles outside the replay dataset.",
         "research.data": "Set a cutoff and inspect gaps before selecting observations.",
         "catalog.export": "Retain the digest of the input series.",

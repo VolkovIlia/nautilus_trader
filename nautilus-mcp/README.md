@@ -336,6 +336,22 @@ separately. The response includes the source archive digest. The receipt
 clock reflects the download. For historical replay use a versioned catalog
 with an explicit availability policy. Remote reads leave it unchanged.
 
+Use `derivatives.futures_history` with a current SPBFUT futures `uid` and
+inclusive `start` and `end` dates (YYYY-MM-DD, up to 31 past Moscow dates).
+The native client requests the corresponding RFUD security on MOEX ISS.
+The MCP server rejects dates outside the verified contract lifetime to avoid
+assigning old observations to a reused ticker.
+This read includes the response SHA-256 and actual receipt time. The trade
+date alone cannot establish when a settlement was available for replay.
+
+`settle_price` and `open_position` preserve the published settlement and
+open interest. `swap_rate_rub` and `swap_rate_curr` preserve the signed
+[ISS SwapRate and SwapRateCurr fields](https://docshub.moex.com/docs/protocols/ISS/futures/iss_engines_futures_markets_forts).
+Apply the contract specification before calculating account cash flows.
+These amounts are separate from the fractional updates in `derivatives.funding`.
+A dated future may publish zero. Missing fields are null. A valid empty
+response contains no observations.
+
 `market.last_price` returns the last exchange price in the broker's published
 units with separate UTC nanosecond event and receipt times. It may be stale.
 `instruments.schedule` uses the listing's exchange code, including weekend
