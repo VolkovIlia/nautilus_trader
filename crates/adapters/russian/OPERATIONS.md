@@ -338,6 +338,12 @@ A trigger held in the emulator has no DAY reservation until it releases.
 The ledger expires any remainder at the exclusive close before fills at
 that time. The native order retains DAY without an explicit GTD timestamp.
 
+Before accepting a reservation, list or batch update, the risk engine
+rechecks the earliest expiry or settlement in the simulated wallet.
+If a deadline has arrived during validation, the operation fails before
+consuming rate capacity or updating the cache. Matching also checks the
+wallet before applying a fill, even if a different order is due first.
+
 The emulator holds the stop without reserving cash. Enable
 `StrategyConfig(manage_gtd_expiry=True)` in Python or set
 `manage_gtd_expiry` to `true` in Rust to cancel an untriggered stop at

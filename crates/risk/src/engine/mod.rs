@@ -1375,12 +1375,6 @@ impl RiskEngine {
         )?;
         let mut staged = projection.clone();
         let receipt = staged.apply(book, event)?;
-        // The live clock can advance between the quote and risk checks. Check
-        // the resolved deadline, including a DAY close, before committing.
-        anyhow::ensure!(
-            staged.next_bond_deadline().is_some_and(|at| now < at),
-            "sandbox bond deadline elapsed during admission"
-        );
         anyhow::ensure!(
             receipt.revision > projection.revision(),
             "duplicate sandbox bond command"
@@ -1399,9 +1393,15 @@ impl RiskEngine {
         );
         let client = resolved.client_id.context("missing sandbox client")?;
         let position = resolved.position_id.context("missing sandbox position")?;
-        self.check_bond_submit(
+        self.validate_bond_submit(
             account, projection, &resolved, &bond, book, quote, fee_bound, clock.at,
         )?;
+        let commit_at = self.check_bond_commit_deadline(&staged, now)?;
+        anyhow::ensure!(
+            commit_at.as_u64() - clock.at.as_u64() <= max_age_ns,
+            "sandbox bond evidence expired during admission"
+        );
+        self.reserve_bond_submit_slot()?;
         {
             let mut cache = self.cache.borrow_mut();
             cache.apply_bond_order_observations(account, &events)?;
@@ -1450,26 +1450,29 @@ impl RiskEngine {
             "expected calculated backtest bond ledger"
         );
         let now = self.clock.borrow().timestamp_ns();
-        self.check_bond_submit(
-            account_id, projection, command, bond, book, quote, fee_bound, now,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn check_bond_submit(
-        &mut self,
-        account_id: AccountId,
-        projection: &FinancialProjection,
-        command: &SubmitOrder,
-        bond: &Bond,
-        book: &TermsBook,
-        quote: &PublishedBondQuote,
-        fee_bound: ExactMoney,
-        now: UnixNanos,
-    ) -> anyhow::Result<()> {
         self.validate_bond_submit(
             account_id, projection, command, bond, book, quote, fee_bound, now,
         )?;
+        self.reserve_bond_submit_slot()
+    }
+
+    // Evidence providers, release guards and notification reconstruction may
+    // span a session boundary. Check the entire wallet just before consuming
+    // rate capacity, including earlier legs of a batch and pending settlements.
+    fn check_bond_commit_deadline(
+        &self,
+        staged: &FinancialProjection,
+        started_at: UnixNanos,
+    ) -> anyhow::Result<UnixNanos> {
+        let now = self.clock.try_borrow()?.timestamp_ns();
+        anyhow::ensure!(
+            started_at <= now && staged.next_bond_deadline().is_some_and(|at| now < at),
+            "bond deadline elapsed during admission"
+        );
+        Ok(now)
+    }
+
+    fn reserve_bond_submit_slot(&mut self) -> anyhow::Result<()> {
         // Never bypass the dated-lane risk budget, even in a bypass-enabled engine.
         anyhow::ensure!(
             self.throttler_submit.try_reserve(1),
@@ -1759,6 +1762,7 @@ impl RiskEngine {
                 matches!(event, OrderEventAny::Accepted(a) if a.client_order_id == order.client_order_id)),
             "incomplete bond list acceptance"
         );
+        self.check_bond_commit_deadline(&staged, now)?;
         anyhow::ensure!(
             self.throttler_submit.try_reserve(orders.len()),
             "exceeded bond list submission rate"
@@ -1927,6 +1931,7 @@ impl RiskEngine {
         anyhow::ensure!(events.len() == commands.len() && events.iter().zip(commands).all(|(event, cmd)|
             matches!(event, OrderEventAny::Updated(update) if update.causation_id == Some(cmd.command_id))),
             "missing native bond update");
+        self.check_bond_commit_deadline(&staged, now)?;
         anyhow::ensure!(
             self.throttler_modify.try_reserve(commands.len()),
             "exceeded bond modification rate"

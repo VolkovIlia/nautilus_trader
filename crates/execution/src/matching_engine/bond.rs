@@ -620,6 +620,20 @@ impl OrderMatchingEngine {
         if total > displayed.as_decimal() {
             return Ok(None);
         }
+        // Preview can span a deadline on another reservation in this wallet.
+        // Leave both displayed quantity and collateral intact until it is processed.
+        let commit_at = self.clock.borrow().timestamp_ns();
+        anyhow::ensure!(
+            clock <= commit_at
+                && projection
+                    .next_bond_deadline()
+                    .is_none_or(|at| commit_at < at),
+            "sandbox bond deadline elapsed before execution"
+        );
+        anyhow::ensure!(
+            commit_at.as_u64().saturating_sub(tick.ts_event.as_u64()) <= max_age_ns,
+            "sandbox bond quote expired before execution"
+        );
         let revision = projection.revision();
         let receipt = projection.apply(terms, event)?;
         anyhow::ensure!(
@@ -2706,6 +2720,44 @@ mod tests {
         );
         assert_eq!(projection.revision(), 1);
         partial.expected_revision = 1;
+
+        // A different order expires at the matching clock. Neither its cash nor
+        // this tick's displayed quantity may be consumed until expiry is processed.
+        let mut due = projection.clone();
+        let mut earlier = projection.committed_events()[0].0.clone();
+        earlier.event_id = "earlier".into();
+        earlier.sequence = 2;
+        earlier.expected_revision = 1;
+        let FinancialAction::ReserveBondOrder {
+            order_id,
+            position_id,
+            limit,
+            delta,
+            expires_at,
+            ..
+        } = &mut earlier.action
+        else {
+            panic!("expected opening reservation");
+        };
+        *order_id = "other".into();
+        *position_id = "other-position".into();
+        *delta = Decimal::ONE;
+        limit.clean_percent = Decimal::from(10);
+        *expires_at = Some(now);
+        due.apply(&terms, earlier).unwrap();
+        let mut blocked = partial.clone();
+        blocked.sequence = 3;
+        blocked.expected_revision = 2;
+        assert!(
+            engine
+                .execute_sandbox_bond_limit(&mut due, &terms, blocked, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+        assert_eq!(due.revision(), 2);
+        assert_eq!(due.reserved_bond_orders().count(), 2);
+
         let (preview, _) = engine
             .execute_sandbox_bond_limit(&mut projection, &terms, partial, 1)
             .unwrap()
