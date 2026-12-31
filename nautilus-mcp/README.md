@@ -329,7 +329,7 @@ levels before using `market.depth` or `market.quotes` for execution research.
 ### Pull a pinned MOEX order log on demand
 
 The stdio option `--order-logs /absolute/path/index.json` and the HTTP setting
-`order_logs` enable two read tools for all readers of that server. Configure
+`order_logs` enable three read tools for all readers of that server. Configure
 only files those readers may access. No broker token, trading permission or
 catalog write access is needed. The index is a JSON array, for example
 
@@ -366,8 +366,25 @@ The example opts into visible-only reconstruction. Omit
    and quotes. It is null for independent trade replay. The exchange session
    coverage remains unverified even if the count of excess executions is zero.
 
+For a cross-section, filter `catalog.order_logs` by `board`, `trading_date`
+or `archive_sha256`. Call `market.order_log_scan` with `log_ids` for up to
+100 distinct instruments from the same ZIP member and source. Results follow
+the requested order. The first request partitions the verified file for
+the listed instruments. Subsequent reads of that member reuse the partition.
+A failed selection never returns partial results.
+
+Optional `start_ns` and `end_ns` restrict the scan to modeled UTC receipts in
+`[start_ns,end_ns)`. Empty windows have zero counts and null prices. Volume
+is the sum of paired print sizes in source units. Maximum spread uses
+two-sided snapshots only. A gap between depth samples can indicate inactivity
+or missing data. Compare instruments with matching sampling policies. The
+whole-file excess execution count is null for bounded windows. Replay
+validates the full input, so this retrospective scan cannot prove data
+availability at a historical decision time.
+
 With `moex_file_id`, the server fetches the fixed HTTPS path
-`fs.moex.com/f/{id}/orderlogYYYYMMDD.zip` without redirects. For a local
+`fs.moex.com/f/{id}/orderlogYYYYMMDD.zip` (FORTS uses `orderlogYYYYMMDD-a.zip`)
+without redirects. For a local
 archive, omit that field and store `<archive_sha256>.zip` beside the index.
 The member depends on the instrument's board.
 

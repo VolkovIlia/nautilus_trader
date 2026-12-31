@@ -394,3 +394,109 @@ async def test_fractional_contracts_keep_archive_identity_and_storage_precision(
     for invalid in ("NG2..8BV4-SPBOPT", "NG2.8BV4-SPBFUT", "../NG2.8BV4-SPBOPT", "ABC.X-SPBOPT"):
         with pytest.raises(ValueError, match="instrument_id"):
             _server(tmp_path, [source | {"instrument_id": f"{invalid}.MOEX"}])
+
+
+@pytest.mark.asyncio
+async def test_scan_shares_verified_partition_and_respects_receipt_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Preserve simultaneous prints and isolate replay policies within one member.
+    """
+    data = _zip()
+    source = _source(data) | {"sample": True}
+    (tmp_path / f"{source['archive_sha256']}.zip").write_bytes(data)
+    other = source | {"instrument_id": "SBERP-TQBR.MOEX"}
+    native = Mock(wraps=order_logs.MoexHistoryClient)
+    monkeypatch.setattr(order_logs, "MoexHistoryClient", native)
+    server = _server(tmp_path, [source, other, source | {"assumed_delay_ns": "20"}])
+
+    async with create_connected_server_and_client_session(server) as client:
+        filters = {
+            "board": "TQBR",
+            "trading_date": "2024-10-01",
+            "archive_sha256": source["archive_sha256"],
+        }
+
+        listing = await client.call_tool("catalog.order_logs", filters)
+        assert listing.structuredContent
+        a, b, delayed = (row["log_id"] for row in listing.structuredContent["result"])
+
+        for field, value in (
+            ("board", "CETS"),
+            ("trading_date", "2024-10-02"),
+            ("archive_sha256", "0" * 64),
+        ):
+            missing = await client.call_tool("catalog.order_logs", filters | {field: value})
+            assert missing.structuredContent
+            assert not missing.structuredContent["result"]
+
+        for invalid in ([], [a, a], [a, delayed], [a, "0" * 64], [a] * 101):
+            result = await client.call_tool("market.order_log_scan", {"log_ids": invalid})
+            assert result.isError
+        native.select_full_order_logs.assert_not_called()
+        result = await client.call_tool("market.order_log_scan", {"log_ids": [b, a]})
+        assert result.structuredContent
+        empty, full = result.structuredContent["result"]
+        assert empty["log_id"] == b
+        assert empty["first_init_ns"] is None
+        assert empty["max_spread"] is None
+        assert empty["volume"] == "0"
+        assert full["log_id"] == a
+        assert full["sample"]
+        assert not full["completeness_verified"]
+        assert full["trades"] == 101
+        assert full["volume"] == "101"
+        assert full["last_price"] == "71.25"
+        assert full["max_spread"] == "0.05"
+        assert (full["depth"], full["quotes"], full["one_sided"]) == (2, 2, 0)
+        assert full["max_depth_gap_ns"] == "1000000000"
+        assert full["excess_executions"] == 0
+        args = {"log_ids": [a], "end_ns": full["first_init_ns"]}
+        before = await client.call_tool("market.order_log_scan", args)
+        assert before.structuredContent
+        (row,) = before.structuredContent["result"]
+        assert row["trades"] == row["depth"] == 0
+        assert row["last_price"] is None
+        assert row["excess_executions"] is None
+        args.update(start_ns=full["first_init_ns"], end_ns=full["last_init_ns"])
+        bounded = await client.call_tool("market.order_log_scan", args)
+        assert bounded.structuredContent
+        (row,) = bounded.structuredContent["result"]
+        assert row["trades"] == 101
+        assert row["depth"] == 1
+        assert row["max_depth_gap_ns"] is None
+        assert row["excess_executions"] is None
+        later = await client.call_tool("market.order_log", {"log_id": delayed, "kind": "depth"})
+        assert later.structuredContent
+        assert int(later.structuredContent["first_init_ns"]) == int(full["first_init_ns"]) + 10
+        native.select_full_order_logs.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_scan_rejects_mixed_members_and_isolates_missing_symbol(tmp_path: Path) -> None:
+    """
+    Reject an invalid batch while keeping valid sibling records available.
+    """
+    data = _zip()
+    source = _source(data)
+    (tmp_path / f"{source['archive_sha256']}.zip").write_bytes(data)
+    missing = source | {"instrument_id": "MISSING-TQBR.MOEX"}
+    other = source | {"instrument_id": "OTHER-CETS.MOEX"}
+    server = _server(tmp_path, [source, missing, other])
+    async with create_connected_server_and_client_session(server) as client:
+        listing = await client.call_tool("catalog.order_logs", {})
+        assert listing.structuredContent
+        a, b, c = (row["log_id"] for row in listing.structuredContent["result"])
+        for ids in ([a, b], [a, c], [b]):
+            result = await client.call_tool("market.order_log_scan", {"log_ids": ids})
+            assert result.isError
+            assert str(tmp_path) not in str(result.content)
+        valid = await client.call_tool("market.order_log_scan", {"log_ids": [a]})
+        assert valid.structuredContent
+        assert valid.structuredContent["result"][0]["trades"] == 101
+        page = await client.call_tool("market.order_log", {"log_id": a, "kind": "trades"})
+        assert page.structuredContent
+        assert page.structuredContent["count"] == 101
+        assert (await client.call_tool("market.order_log", {"log_id": b, "kind": "trades"})).isError

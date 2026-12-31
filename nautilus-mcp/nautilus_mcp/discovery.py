@@ -74,6 +74,7 @@ _OBJECTIVES: dict[Topic, str] = {
 
 _ARCHIVED_MARKET_DATA = {
     "catalog.order_logs": "Find pinned MOEX order logs by trading date and instrument.",
+    "market.order_log_scan": "Compare activity, one-sided books and spreads for up to 100 IDs.",
     "market.order_log": "Pull historical trades, quotes or sampled depth. Check excess executions.",
     "catalog.series": "List archived market series by kind before requesting a range.",
     "catalog.coverage": "Check file ranges by native ID and data kind. Gaps can remain.",

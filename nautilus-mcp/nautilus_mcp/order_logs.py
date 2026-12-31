@@ -27,10 +27,12 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import date
 from decimal import Decimal
+from decimal import localcontext
 from functools import lru_cache
 from http import HTTPStatus
 from http.client import HTTPException
 from http.client import HTTPSConnection
+from itertools import pairwise
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Annotated
@@ -65,6 +67,7 @@ from nautilus_trader.persistence import ParquetDataCatalog
 
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Kind = Literal["depth", "quotes", "trades"]
+Board = Literal["TQBR", "TQOB", "TQCB", "CETS", "SPBFUT", "SPBOPT"]
 Instrument = Annotated[
     str,
     Field(
@@ -136,6 +139,28 @@ class Snapshot(BaseModel):
     depth: int
     excess_executions: int
     completeness_verified: Literal[False] = False
+
+
+class LogSummary(BaseModel):
+    """
+    Summarize a receipt window without imputing liquidity between snapshots.
+    """
+
+    log_id: Digest
+    instrument_id: Instrument
+    sample: bool
+    completeness_verified: Literal[False] = False
+    first_init_ns: str | None
+    last_init_ns: str | None
+    trades: int
+    volume: str
+    last_price: str | None
+    depth: int
+    quotes: int
+    one_sided: int
+    max_spread: str | None
+    max_depth_gap_ns: str | None
+    excess_executions: int | None
 
 
 class Page(BaseModel):
@@ -297,11 +322,22 @@ def _member_key(source: Listing) -> tuple[date, str, int | None, str]:
     return source.trading_date, source.archive_sha256, source.moex_file_id, segment
 
 
-def _replayer(index: Path, batch: list[Listing] | None = None) -> Callable:
+def _partition(csv: bytes, day: date, instruments: dict[str, InstrumentId]) -> dict[str, bytes]:
+    rows = MoexHistoryClient.select_full_order_logs(
+        csv,
+        list(instruments.values()),
+        day.isoformat(),
+    )
+    return dict(zip(instruments, rows, strict=True))
+
+
+def _replayer(index: Path, batch: list[Listing]) -> Callable:
     archive = lru_cache(maxsize=1)(_archive)
-    groups: dict[tuple[date, str, int | None, str], list[str]] = {}
-    for item in batch or []:
-        groups.setdefault(_member_key(item), []).append(item.instrument_id)
+    groups: dict[tuple[date, str, int | None, str], dict[str, InstrumentId]] = {}
+    for item in batch:
+        groups.setdefault(_member_key(item), {})[item.instrument_id] = InstrumentId.from_str(
+            item.instrument_id,
+        )
 
     @lru_cache(maxsize=1)
     def member(day: date, digest: str, file_id: int | None, segment: str) -> bytes:
@@ -309,35 +345,36 @@ def _replayer(index: Path, batch: list[Listing] | None = None) -> Callable:
         return _member(data, day, segment)
 
     @lru_cache(maxsize=1)
-    def partition(key: tuple[date, str, int | None, str]) -> dict[str, bytes]:
-        names = groups[key]
-        rows = MoexHistoryClient.select_full_order_logs(
-            member(*key),
-            [InstrumentId.from_str(name) for name in names],
-            key[0].isoformat(),
-        )
-        return dict(zip(names, rows, strict=True))
+    def selected(key: tuple[date, str, int | None, str]) -> dict[str, bytes] | None:
+        csv = member(*key)
+        try:
+            return _partition(csv, key[0], groups[key])
+        except ValueError:
+            # A missing sibling in the index must not hide a valid selection.
+            # The requested subset still passes the same strict native decoder.
+            return None
 
     @lru_cache(maxsize=1)
-    def selected(source: Listing) -> bytes:
-        key = _member_key(source)
-        if key in groups:
-            return partition(key)[source.instrument_id]
-        return MoexHistoryClient.select_full_order_log(
-            member(*key),
-            InstrumentId.from_str(source.instrument_id),
-            source.trading_date.isoformat(),
-        )
+    def subset(key: tuple[date, str, int | None, str], names: tuple[str, ...]) -> dict[str, bytes]:
+        return _partition(member(*key), key[0], {name: groups[key][name] for name in names})
 
     @lru_cache(maxsize=1)
     def replay(
         source: Listing,
         *,
         prints_only: bool,
+        requested: tuple[str, ...] = (),
     ) -> tuple[list[TradeTick], list[OrderBookDepth], list[QuoteTick], int | None]:
+        key = _member_key(source)
+        rows = selected(key)
+        if rows is None:
+            if not requested:
+                raise ValueError("Invalid snapshot selection")
+            rows = subset(key, requested)
+
         args = (
-            selected(source),
-            InstrumentId.from_str(source.instrument_id),
+            rows[source.instrument_id],
+            groups[key][source.instrument_id],
             source.trading_date.isoformat(),
             Price.from_str(source.price_increment),
         )
@@ -443,6 +480,74 @@ def build_order_log_catalog(index: Path, parent: Path) -> Path:
     return directory
 
 
+def _window[T: (TradeTick, QuoteTick, OrderBookDepth)](
+    rows: list[T],
+    start: int,
+    end: int,
+) -> list[T]:
+    left = bisect_left(rows, start, key=lambda row: row.ts_init)
+    right = bisect_left(rows, end, key=lambda row: row.ts_init)
+    return rows[left:right]
+
+
+def _summarize(
+    source: Listing,
+    replay: Callable,
+    requested: tuple[str, ...],
+    start: int,
+    end: int,
+) -> LogSummary:
+    trades, depths, quotes, excess = replay(source, prints_only=False, requested=requested)
+    trades = _window(trades, start, end)
+    depths = _window(depths, start, end)
+    quotes = _window(quotes, start, end)
+    populated = [rows for rows in (trades, depths) if rows]
+    gap = max((b.ts_init - a.ts_init for a, b in pairwise(depths)), default=None)
+
+    with localcontext() as context:
+        context.prec = 64
+        volume = sum((row.size.as_decimal() for row in trades), Decimal(0))
+        spread = max(
+            (row.ask_price.as_decimal() - row.bid_price.as_decimal() for row in quotes),
+            default=None,
+        )
+
+    return LogSummary(
+        log_id=source.log_id,
+        instrument_id=source.instrument_id,
+        sample=source.sample,
+        first_init_ns=str(min(rows[0].ts_init for rows in populated)) if populated else None,
+        last_init_ns=str(max(rows[-1].ts_init for rows in populated)) if populated else None,
+        trades=len(trades),
+        volume=str(volume),
+        last_price=str(trades[-1].price) if trades else None,
+        depth=len(depths),
+        quotes=len(quotes),
+        one_sided=len(depths) - len(quotes),
+        max_spread=str(spread) if spread is not None else None,
+        max_depth_gap_ns=str(gap) if gap is not None else None,
+        excess_executions=excess if start == 0 and end == 2**64 else None,
+    )
+
+
+def _scan_sources(
+    entries: dict[str, Listing],
+    log_ids: list[str],
+    start_ns: str | None,
+    end_ns: str | None,
+) -> tuple[list[Listing], tuple[str, ...], int, int]:
+    start = int(start_ns or "0")
+    end = int(end_ns) if end_ns is not None else 2**64
+    if start >= end or any(key not in entries for key in log_ids):
+        raise ValueError("Unknown order log or invalid window")
+    sources = [entries[key] for key in log_ids]
+    names = tuple(source.instrument_id for source in sources)
+    if len(set(names)) != len(names) or len({_member_key(row) for row in sources}) != 1:
+        raise ValueError("Expected distinct instruments in a single archive member")
+
+    return sources, names, start, end
+
+
 def register_order_logs(server: FastMCP, index: Path) -> None:
     """
     Register isolated read-only archives.
@@ -452,22 +557,26 @@ def register_order_logs(server: FastMCP, index: Path) -> None:
     """
     entries = _listings(index)
     lock = threading.Lock()
-    replay = _replayer(index)
+    replay = _replayer(index, list(entries.values()))
 
-    def read(source: Listing, kind: Kind, offset: int, start: int, end: int) -> Page:
+    def guarded[T](operation: Callable[[], T]) -> T:
         if not lock.acquire(blocking=False):
             raise ValueError("Order log reader busy")
         try:
-            trades, depths, quotes, excess = replay(source, prints_only=kind == "trades")
-            events = trades if kind == "trades" else depths if kind == "depth" else quotes
-            return _page(source, kind, events, excess, (offset, start, end))
+            return operation()
         except (BadZipFile, HTTPException, OSError, RuntimeError, ValueError):
             raise ValueError("Order log verification or replay failed") from None
         finally:
             lock.release()
 
     @server.tool(name="catalog.order_logs", annotations=READ)
-    def order_logs(instrument_id: Instrument | None = None, offset: Offset = 0) -> list[Listing]:
+    def order_logs(
+        instrument_id: Instrument | None = None,
+        offset: Offset = 0,
+        board: Board | None = None,
+        trading_date: date | None = None,
+        archive_sha256: Digest | None = None,
+    ) -> list[Listing]:
         """
         List pinned MOEX archives and sampling policies without fetching data.
 
@@ -478,7 +587,10 @@ def register_order_logs(server: FastMCP, index: Path) -> None:
         return [
             entry
             for entry in entries.values()
-            if instrument_id is None or entry.instrument_id == instrument_id
+            if (instrument_id is None or entry.instrument_id == instrument_id)
+            and (board is None or entry.board == board)
+            and (trading_date is None or entry.trading_date == trading_date)
+            and (archive_sha256 is None or entry.archive_sha256 == archive_sha256)
         ][offset : offset + PAGE_SIZE]
 
     @server.tool(name="market.order_log", annotations=PULL)
@@ -501,4 +613,36 @@ def register_order_logs(server: FastMCP, index: Path) -> None:
         end = int(end_ns) if end_ns is not None else 2**64
         if log_id not in entries or start >= end:
             raise ValueError("Unknown order log or invalid window")
-        return await asyncio.to_thread(read, entries[log_id], kind, offset, start, end)
+        source = entries[log_id]
+
+        def read() -> Page:
+            trades, depths, quotes, excess = replay(
+                source,
+                prints_only=kind == "trades",
+                requested=(source.instrument_id,),
+            )
+            events = trades if kind == "trades" else depths if kind == "depth" else quotes
+            return _page(source, kind, events, excess, (offset, start, end))
+
+        return await asyncio.to_thread(guarded, read)
+
+    @server.tool(name="market.order_log_scan", annotations=PULL)
+    async def order_log_scan(
+        log_ids: Annotated[list[Digest], Field(min_length=1, max_length=PAGE_SIZE)],
+        start_ns: Nanos | None = None,
+        end_ns: Nanos | None = None,
+    ) -> list[LogSummary]:
+        """
+        Scan up to 100 distinct instruments in one archive member in request order.
+
+        Use catalog.order_logs IDs. Filter by modeled UTC receipt in [start,end).
+        Quantities and spreads retain source units. Gaps measure time between observed
+        snapshots. Excess executions are reported only for whole files.
+
+        """
+        sources, names, start, end = _scan_sources(entries, log_ids, start_ns, end_ns)
+
+        def scan() -> list[LogSummary]:
+            return [_summarize(source, replay, names, start, end) for source in sources]
+
+        return await asyncio.to_thread(guarded, scan)
