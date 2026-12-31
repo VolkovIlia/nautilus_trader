@@ -178,6 +178,37 @@ type BondLimitTerms<T> = fn(
 type BondEvidence =
     Rc<dyn Fn(&Bond, OrderSide, Quantity, Price, UnixNanos) -> Option<BondOrderRequirements>>;
 
+// Retain the exchange timestamp even for fallback prices. A contract can
+// be registered or revised after the portfolio first observed this symbol.
+#[derive(Clone, Copy, Debug)]
+struct ValuationPrice {
+    value: Price,
+    event: UnixNanos,
+    received: UnixNanos,
+    bar_close: bool,
+}
+
+impl ValuationPrice {
+    fn point(value: Price, event: UnixNanos, received: UnixNanos) -> Self {
+        Self {
+            value,
+            event,
+            received,
+            bar_close: false,
+        }
+    }
+
+    fn visible(self, instrument: Option<&InstrumentAny>) -> bool {
+        instrument.is_none_or(|item| {
+            if self.bar_close {
+                item.accepts_bar_close_time(self.event, self.received)
+            } else {
+                item.accepts_price_time(self.event, self.received)
+            }
+        })
+    }
+}
+
 struct PortfolioState {
     // Configured routes survive a portfolio reset. Only the execution and
     // risk components retain the evidence source for the route's lifetime.
@@ -200,8 +231,8 @@ struct PortfolioState {
     mixed_position_revisions: AHashMap<AccountId, (String, u64)>,
     dated_positions: AHashMap<AccountId, DatedPositions>,
     pending_calcs: AHashSet<InstrumentId>,
-    bar_close_prices: AHashMap<InstrumentId, Price>,
-    last_prices: AHashMap<(InstrumentId, PositionSide), Price>,
+    bar_close_prices: AHashMap<InstrumentId, ValuationPrice>,
+    last_prices: AHashMap<(InstrumentId, PositionSide), ValuationPrice>,
     last_xrates: AHashMap<(Venue, Currency, Currency), (UnixNanos, Decimal)>,
     stale_prices: AHashSet<(InstrumentId, PositionSide)>,
     stale_xrates: AHashSet<(Venue, Currency, Currency)>,
@@ -5638,7 +5669,9 @@ impl Portfolio {
         };
         let valid_observation = |price: &Price| on_grid(*price) && is_valid(price);
         let mark_price = if self.config.use_mark_prices {
-            cache.mark_price(instrument_id).map(|mark| mark.value)
+            cache
+                .mark_price(instrument_id)
+                .map(|mark| ValuationPrice::point(mark.value, mark.ts_event, mark.ts_init))
         } else {
             None
         };
@@ -5654,39 +5687,44 @@ impl Portfolio {
                     _ => (quote.ask_price, quote.ask_size),
                 };
                 (is_valid(&price) && (price.as_decimal() > Decimal::ZERO || size.is_positive()))
-                    .then_some(price)
+                    .then_some(ValuationPrice::point(price, quote.ts_event, quote.ts_init))
             })
         };
         let current = mark_price
-            .filter(is_valid)
+            .filter(|mark| mark.visible(instrument) && is_valid(&mark.value))
             .or_else(quote_price)
             .or_else(|| {
                 cache
                     .trade(instrument_id)
                     .filter(|trade| instrument.is_none_or(|item| item.meets_trade_rules(trade)))
-                    .map(|trade| trade.price)
-                    .filter(is_valid)
+                    .filter(|trade| is_valid(&trade.price))
+                    .map(|trade| ValuationPrice::point(trade.price, trade.ts_event, trade.ts_init))
             })
             .or_else(|| {
                 self.inner
                     .borrow()
                     .bar_close_prices
                     .get(instrument_id)
-                    .filter(|price| valid_observation(price))
+                    .filter(|price| price.visible(instrument) && valid_observation(&price.value))
                     .copied()
             });
-        drop(cache);
 
         let key = (*instrument_id, side);
         let mut inner = self.inner.borrow_mut();
         if let Some(price) = current {
             inner.last_prices.insert(key, price);
             inner.stale_prices.remove(&key);
-            Some(price)
-        } else if let Some(price) = inner.last_prices.get(&key).copied() {
+            Some(price.value)
+        } else if let Some(price) = inner
+            .last_prices
+            .get(&key)
+            .copied()
+            .filter(|last| last.visible(instrument))
+        {
             inner.stale_prices.insert(key);
-            Some(price)
+            Some(price.value)
         } else {
+            inner.last_prices.remove(&key);
             inner.stale_prices.remove(&key);
             None
         }
@@ -5922,10 +5960,15 @@ fn update_bar(
     }
 
     let instrument_id = bar.bar_type.instrument_id();
-    inner
-        .borrow_mut()
-        .bar_close_prices
-        .insert(instrument_id, bar.close);
+    inner.borrow_mut().bar_close_prices.insert(
+        instrument_id,
+        ValuationPrice {
+            value: bar.close,
+            event: bar.ts_event,
+            received: bar.ts_init,
+            bar_close: true,
+        },
+    );
     update_instrument_id(cache, clock, inner, config, &instrument_id);
 }
 
@@ -7719,6 +7762,95 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn moex_contract_rechecks_cached_valuation(
+        #[values("quote", "trade", "bar", "mark")] source: &str,
+        #[values(PositionSide::Long, PositionSide::Short)] side: PositionSide,
+    ) {
+        use nautilus_model::{data::TradeTick, enums::AggressorSide};
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut portfolio = Portfolio::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            Some(PortfolioConfig {
+                use_mark_prices: true,
+                ..Default::default()
+            }),
+        );
+        let mut option = option_contract_appl();
+        option.id = InstrumentId::from("SR280CA7-SPBOPT.MOEX");
+        option.activation_ns = 10.into();
+        option.expiration_ns = 20.into();
+        let id = option.id;
+        let price = Price::from("100.00");
+        let size = Quantity::from(1);
+
+        match source {
+            "quote" => cache
+                .borrow_mut()
+                .add_quote(QuoteTick::new(
+                    id,
+                    price,
+                    price,
+                    size,
+                    size,
+                    9.into(),
+                    30.into(),
+                ))
+                .unwrap(),
+            "trade" => cache
+                .borrow_mut()
+                .add_trade(TradeTick::new(
+                    id,
+                    price,
+                    size,
+                    AggressorSide::Buy,
+                    TradeId::from("T-ISSUE"),
+                    9.into(),
+                    30.into(),
+                ))
+                .unwrap(),
+            "mark" => cache
+                .borrow_mut()
+                .add_mark_price(MarkPriceUpdate::new(id, price, 9.into(), 30.into()))
+                .unwrap(),
+            "bar" => portfolio.update_bar(&Bar::new(
+                "SR280CA7-SPBOPT.MOEX-1-MINUTE-LAST-EXTERNAL"
+                    .parse()
+                    .unwrap(),
+                price,
+                price,
+                price,
+                price,
+                size,
+                10.into(),
+                30.into(),
+            )),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(portfolio.price_for_side(&id, side), Some(price));
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::OptionContract(option))
+            .unwrap();
+        assert_eq!(portfolio.price_for_side(&id, side), None);
+        let fresh = Price::from("101.00");
+        cache
+            .borrow_mut()
+            .add_quote(QuoteTick::new(
+                id,
+                fresh,
+                fresh,
+                size,
+                size,
+                11.into(),
+                31.into(),
+            ))
+            .unwrap();
+        assert_eq!(portfolio.price_for_side(&id, side), Some(fresh));
+    }
 
     #[rstest]
     fn mixed_net_positions_offset_across_accounts_and_survive_native_updates() {

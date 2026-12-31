@@ -5677,6 +5677,15 @@ fallbacks. If no eligible observation remains, the existing stale-price rules
 apply until a valid price arrives. Explicit scenario prices and independently
 calculated mark prices can fall between ticks and keep their original meaning.
 
+For SPBFUT and SPBOPT, the registered contract lifetime also applies to
+automatic valuation, including a previously retained fallback price.
+The portfolio keeps event and receipt times so that a late definition
+cannot carry an earlier issue's price into the new position. Quotes,
+trades, marks and indices use the half-open lifetime. End-stamped bars
+exclude activation and include expiration. A price received before its
+event is ineligible. Raw cache history remains available for inspection.
+Use `cache.price` for the latest price checked against the definition.
+
 ## Market price age in RiskEngine
 
 Use the same age limit in live and backtest risk configurations to bound

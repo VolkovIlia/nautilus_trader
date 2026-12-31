@@ -82,6 +82,20 @@ impl InstrumentAny {
         }
     }
 
+    /// Checks the exchange and receipt clocks of a point price for a reusable MOEX symbol.
+    #[must_use]
+    pub fn accepts_price_time(&self, event: UnixNanos, received: UnixNanos) -> bool {
+        self.moex_derivative_lifetime()
+            .is_none_or(|window| event <= received && window.contains(&event))
+    }
+
+    /// Checks an end-stamped bar, including the close at expiration.
+    #[must_use]
+    pub fn accepts_bar_close_time(&self, event: UnixNanos, received: UnixNanos) -> bool {
+        self.moex_derivative_lifetime()
+            .is_none_or(|window| event <= received && window.start < event && event <= window.end)
+    }
+
     /// Checks the venue's mandatory price increment without rounding the observation.
     /// Venues with other tick rules retain their own validation.
     #[must_use]
@@ -110,6 +124,7 @@ impl InstrumentAny {
         self.id().venue.as_str() != "MOEX"
             || (quote.instrument_id == self.id()
                 && quote.ts_event <= quote.ts_init
+                && self.accepts_price_time(quote.ts_event, quote.ts_init)
                 && quote.bid_size.is_positive()
                 && quote.ask_size.is_positive()
                 && quote.bid_price <= quote.ask_price
@@ -123,6 +138,7 @@ impl InstrumentAny {
         self.id().venue.as_str() != "MOEX"
             || (trade.instrument_id == self.id()
                 && trade.ts_event <= trade.ts_init
+                && self.accepts_price_time(trade.ts_event, trade.ts_init)
                 && trade.size.is_positive()
                 && self.meets_market_price_rules(trade.price))
     }

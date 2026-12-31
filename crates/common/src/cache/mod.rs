@@ -2253,8 +2253,8 @@ impl Cache {
             PositionSide::Flat => return Some(Money::zero(position.settlement_currency)),
         };
 
-        let allows_negative_price = self
-            .instrument(instrument_id)
+        let instrument = self.instrument(instrument_id);
+        let allows_negative_price = instrument
             .map(Instrument::allows_negative_price)
             .or(position.allows_negative_price);
 
@@ -2280,17 +2280,22 @@ impl Cache {
         };
 
         let quote_price = || {
-            self.quote(instrument_id).and_then(|quote| {
-                let (price, size) = match price_type {
-                    PriceType::Bid => (quote.bid_price, quote.bid_size),
-                    _ => (quote.ask_price, quote.ask_size),
-                };
+            self.quote(instrument_id)
+                .filter(|quote| {
+                    instrument
+                        .is_none_or(|item| item.accepts_price_time(quote.ts_event, quote.ts_init))
+                })
+                .and_then(|quote| {
+                    let (price, size) = match price_type {
+                        PriceType::Bid => (quote.bid_price, quote.bid_size),
+                        _ => (quote.ask_price, quote.ask_size),
+                    };
 
-                // Older positions lack the instrument policy, so retain their quote valuation
-                (is_valid(&price, allows_non_positive(true))
-                    && (price.as_decimal() > Decimal::ZERO || size.is_positive()))
-                .then_some(price)
-            })
+                    // Older positions lack the instrument policy, so retain their quote valuation
+                    (is_valid(&price, allows_non_positive(true))
+                        && (price.as_decimal() > Decimal::ZERO || size.is_positive()))
+                    .then_some(price)
+                })
         };
 
         // Bars closing together rank in the fallback order above, then mid, then the opposite quote
@@ -2311,7 +2316,11 @@ impl Cache {
                     };
 
                     bars.front()
-                        .filter(|bar| fallback_is_valid(&bar.close))
+                        .filter(|bar| {
+                            instrument.is_none_or(|item| {
+                                item.accepts_bar_close_time(bar.ts_event, bar.ts_init)
+                            }) && fallback_is_valid(&bar.close)
+                        })
                         .map(|bar| ((Reverse(bar.ts_init), rank, bar.bar_type), bar.close))
                 })
                 .min_by_key(|(key, _)| *key)
@@ -8887,12 +8896,25 @@ impl Cache {
     /// so a midpoint of a float-convertible quote stays float-convertible.
     ///
     /// For `Index`, returns the most recently added index price update's value, or `None` if absent.
+    /// For a registered MOEX derivative, returns `None` if the latest observation
+    /// belongs to another issue or its event follows its receipt.
     #[must_use]
     pub fn price(&self, instrument_id: &InstrumentId, price_type: PriceType) -> Option<Price> {
+        let visible = |event, received| {
+            instrument_id.venue.as_str() != "MOEX"
+                || self
+                    .instrument(instrument_id)
+                    .is_none_or(|instrument| instrument.accepts_price_time(event, received))
+        };
+        let quote = || {
+            self.quote(instrument_id)
+                .filter(|q| visible(q.ts_event, q.ts_init))
+        };
+
         match price_type {
-            PriceType::Bid => self.quote(instrument_id).map(|quote| quote.bid_price),
-            PriceType::Ask => self.quote(instrument_id).map(|quote| quote.ask_price),
-            PriceType::Mid => self.quote(instrument_id).and_then(|quote| {
+            PriceType::Bid => quote().map(|quote| quote.bid_price),
+            PriceType::Ask => quote().map(|quote| quote.ask_price),
+            PriceType::Mid => quote().and_then(|quote| {
                 let bid = quote.bid_price;
                 let ask = quote.ask_price;
                 if bid.is_undefined() || bid.is_error() || ask.is_undefined() || ask.is_error() {
@@ -8938,9 +8960,18 @@ impl Cache {
                 let raw = PriceRaw::try_from(raw).ok()?;
                 Price::from_raw_checked(raw, precision).ok()
             }),
-            PriceType::Last => self.trade(instrument_id).map(|trade| trade.price),
-            PriceType::Mark => self.mark_price(instrument_id).map(|mark| mark.value),
-            PriceType::Index => self.index_price(instrument_id).map(|index| index.value),
+            PriceType::Last => self
+                .trade(instrument_id)
+                .filter(|row| visible(row.ts_event, row.ts_init))
+                .map(|trade| trade.price),
+            PriceType::Mark => self
+                .mark_price(instrument_id)
+                .filter(|row| visible(row.ts_event, row.ts_init))
+                .map(|mark| mark.value),
+            PriceType::Index => self
+                .index_price(instrument_id)
+                .filter(|row| visible(row.ts_event, row.ts_init))
+                .map(|index| index.value),
         }
     }
 
@@ -9003,7 +9034,10 @@ impl Cache {
                 self.bar(bar_type)
                     .filter(|bar| {
                         usable(bar.ts_event, bar.ts_init)
-                            && instrument.is_none_or(|i| i.meets_market_price_rules(bar.close))
+                            && instrument.is_none_or(|i| {
+                                i.accepts_bar_close_time(bar.ts_event, bar.ts_init)
+                                    && i.meets_market_price_rules(bar.close)
+                            })
                     })
                     .map(|bar| (bar.ts_init, *bar_type, bar.close))
             })

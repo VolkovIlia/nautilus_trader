@@ -22388,3 +22388,135 @@ fn test_instrument_status_gap_survives_history_eviction(
     cache.reset();
     assert!(!cache.has_trading_status_gap(&id));
 }
+
+#[rstest]
+#[case::prior_issue(9, false)]
+#[case::activation(10, true)]
+#[case::active(19, true)]
+#[case::expiration(20, false)]
+fn test_moex_contract_prices_loaded_before_definition(
+    mut cache: Cache,
+    #[case] event: u64,
+    #[case] visible: bool,
+) {
+    let mut contract =
+        nautilus_model::instruments::stubs::futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let size = Quantity::from(1);
+    let price = Price::from("100.00");
+    let quote = QuoteTick::new(id, price, price, size, size, event.into(), 30.into());
+    cache.add_quote(quote).unwrap();
+    cache
+        .add_trade(TradeTick::new(
+            id,
+            price,
+            size,
+            AggressorSide::Buy,
+            TradeId::from("T-ISSUE"),
+            event.into(),
+            30.into(),
+        ))
+        .unwrap();
+    cache
+        .add_mark_price(MarkPriceUpdate::new(id, price, event.into(), 30.into()))
+        .unwrap();
+    cache
+        .add_index_price(IndexPriceUpdate::new(id, price, event.into(), 30.into()))
+        .unwrap();
+    cache
+        .add_instrument(InstrumentAny::FuturesContract(contract))
+        .unwrap();
+
+    for kind in [
+        PriceType::Bid,
+        PriceType::Ask,
+        PriceType::Mid,
+        PriceType::Last,
+        PriceType::Mark,
+        PriceType::Index,
+    ] {
+        assert_eq!(cache.price(&id, kind), visible.then_some(price), "{kind}");
+    }
+    assert_eq!(
+        cache.market_order_price(&id, OrderSide::Buy),
+        visible.then_some(price)
+    );
+    assert_eq!(cache.quotes(&id).unwrap(), vec![quote]);
+}
+
+#[rstest]
+#[case::activation(10, false)]
+#[case::expiration(20, true)]
+#[case::next_issue(21, false)]
+fn test_moex_contract_bar_order_reference(
+    mut cache: Cache,
+    #[case] event: u64,
+    #[case] visible: bool,
+) {
+    let mut contract =
+        nautilus_model::instruments::stubs::futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let kind = BarType::from("SiM8-SPBFUT.MOEX-1-MINUTE-LAST-EXTERNAL");
+    let mut close = bar(kind, event.into(), "100.00");
+    close.ts_init = 30.into();
+    cache.add_bar(close).unwrap();
+    cache
+        .add_instrument(InstrumentAny::FuturesContract(contract))
+        .unwrap();
+    assert_eq!(
+        cache.market_order_price(&id, OrderSide::Sell),
+        visible.then_some(close.close)
+    );
+}
+
+#[rstest]
+fn test_moex_contract_pnl_skips_previous_issue_and_recovers(mut cache: Cache) {
+    let mut contract =
+        nautilus_model::instruments::stubs::futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let instrument = InstrumentAny::FuturesContract(contract);
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .build();
+    let fill = TestOrderEventStubs::filled(
+        &order,
+        &instrument,
+        Some(TradeId::new("T-ISSUE")),
+        Some(PositionId::new("P-ISSUE")),
+        Some(Price::from("100.00")),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let position = Position::new(&instrument, fill.into());
+    let size = Quantity::from(1);
+    let old = Price::from("101.00");
+    let kind = BarType::from("SiM8-SPBFUT.MOEX-1-MINUTE-LAST-EXTERNAL");
+    cache
+        .add_quote(QuoteTick::new(
+            id,
+            old,
+            old,
+            size,
+            size,
+            9.into(),
+            30.into(),
+        ))
+        .unwrap();
+    cache.add_bar(bar(kind, 10.into(), "101.00")).unwrap();
+    cache.add_instrument(instrument).unwrap();
+    assert_eq!(cache.calculate_unrealized_pnl(&position), None);
+    let close = bar(kind, 20.into(), "102.00");
+    cache.add_bar(close).unwrap();
+    assert_eq!(
+        cache.calculate_unrealized_pnl(&position),
+        Some(position.unrealized_pnl(close.close).unwrap())
+    );
+}
