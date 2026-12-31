@@ -212,7 +212,16 @@ fn history_key(
     )
 }
 
+const HALF_DAY_NS: i128 = 43_200_000_000_000;
+const HOURLY_PAGE_NS: i128 = 60 * HALF_DAY_NS;
+
 impl CandleHistory {
+    fn extended_pages(&self) -> bool {
+        self.evidence
+            .iter()
+            .any(|page| page.to.as_nanosecond() - page.from.as_nanosecond() > HALF_DAY_NS)
+    }
+
     /// Encode the verified responses in the same format as the Unix file archive.
     /// Keep the returned SHA-256 separately from the bytes.
     ///
@@ -228,7 +237,11 @@ impl CandleHistory {
     ) -> anyhow::Result<(String, Vec<u8>)> {
         self.replay(environment, instrument, mapping, from, to)?;
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"TBHIST01");
+        bytes.extend_from_slice(if self.extended_pages() {
+            b"TBHIST02"
+        } else {
+            b"TBHIST01"
+        });
         // A compact binary envelope avoids JSON arrays of individual bytes.
         let metadata = serde_json::to_vec(&(
             environment,
@@ -367,10 +380,11 @@ impl CandleHistory {
         to: Timestamp,
     ) -> anyhow::Result<Self> {
         segment(instrument)?;
-        anyhow::ensure!(
-            take_archive_bytes(&mut rest, 8)? == b"TBHIST01",
-            "invalid T-Bank archive version"
-        );
+        let extended = match take_archive_bytes(&mut rest, 8)? {
+            b"TBHIST01" => false,
+            b"TBHIST02" => true,
+            _ => anyhow::bail!("invalid T-Bank archive version"),
+        };
         let expected = serde_json::to_vec(&(
             environment,
             instrument,
@@ -386,7 +400,7 @@ impl CandleHistory {
             "T-Bank archive request mismatch"
         );
         let count = u32::from_le_bytes(take_archive_bytes(&mut rest, 4)?.try_into()?) as usize;
-        let windows = history_windows(mapping, from, to, count)?;
+        let windows = archive_windows(mapping, from, to, count, extended)?;
         anyhow::ensure!(
             windows.len() == count,
             "T-Bank archive window count mismatch"
@@ -464,7 +478,13 @@ impl CandleHistory {
         availability: ReplayAvailability,
     ) -> anyhow::Result<Vec<Bar>> {
         segment(instrument)?;
-        let windows = history_windows(mapping, from, to, self.evidence.len())?;
+        let windows = archive_windows(
+            mapping,
+            from,
+            to,
+            self.evidence.len(),
+            self.extended_pages(),
+        )?;
         let period = interval(mapping.minutes()?)?;
         anyhow::ensure!(
             windows.len() == self.evidence.len(),
@@ -762,7 +782,32 @@ fn history_windows(
     to: Timestamp,
     max_requests: usize,
 ) -> anyhow::Result<Vec<(Timestamp, Timestamp)>> {
-    history_windows_on_grid(mapping, from, to, max_requests, Timestamp::UNIX_EPOCH)
+    // A 30-day hourly page contains at most 720 closed bars, the same
+    // bound as a half-day minute page. Never widen stream repair windows.
+    let span = if mapping.minutes()? == 60 {
+        HOURLY_PAGE_NS
+    } else {
+        HALF_DAY_NS
+    };
+    partition_history(mapping, from, to, max_requests, Timestamp::UNIX_EPOCH, span)
+}
+
+fn archive_windows(
+    mapping: BarMapping,
+    from: Timestamp,
+    to: Timestamp,
+    count: usize,
+    extended: bool,
+) -> anyhow::Result<Vec<(Timestamp, Timestamp)>> {
+    if extended {
+        anyhow::ensure!(
+            mapping.minutes()? == 60 && to.as_nanosecond() - from.as_nanosecond() > HALF_DAY_NS,
+            "invalid extended T-Bank hourly archive"
+        );
+        history_windows(mapping, from, to, count)
+    } else {
+        history_windows_on_grid(mapping, from, to, count, Timestamp::UNIX_EPOCH)
+    }
 }
 
 fn history_windows_on_grid(
@@ -771,6 +816,17 @@ fn history_windows_on_grid(
     to: Timestamp,
     max_requests: usize,
     origin: Timestamp,
+) -> anyhow::Result<Vec<(Timestamp, Timestamp)>> {
+    partition_history(mapping, from, to, max_requests, origin, HALF_DAY_NS)
+}
+
+fn partition_history(
+    mapping: BarMapping,
+    from: Timestamp,
+    to: Timestamp,
+    max_requests: usize,
+    origin: Timestamp,
+    span_ns: i128,
 ) -> anyhow::Result<Vec<(Timestamp, Timestamp)>> {
     let minutes = mapping.minutes()?;
     interval(minutes)?;
@@ -783,7 +839,7 @@ fn history_windows_on_grid(
         "invalid T-Bank history range or budget"
     );
     let step = i128::try_from(minutes)? * 60_000_000_000;
-    let span = 43_200_000_000_000_i128 / step * step;
+    let span = span_ns / step * step;
     let mut cursor = from.as_nanosecond();
     let end = to.as_nanosecond();
     let mut windows = Vec::new();
@@ -2340,6 +2396,10 @@ impl TBankClient {
                         from,
                         to,
                     )?;
+                    anyhow::ensure!(
+                        history.evidence.len() <= max_requests,
+                        "cached T-Bank history request budget exhausted"
+                    );
                     history.check_cacheable(mapping)?;
                     Ok(history)
                 },
@@ -3253,6 +3313,69 @@ mod tests {
         );
         assert!(history_windows(mapping(), from, to, 2).is_err());
         assert!(history_windows(mapping(), to, from, 3).is_err());
+    }
+
+    #[rstest::rstest]
+    fn hourly_history_keeps_utc_cuts_and_separate_repair_budget() {
+        let hourly = BarMapping {
+            bar_type: "SBER.MOEX-1-HOUR-LAST-EXTERNAL".parse().unwrap(),
+            ..mapping()
+        };
+        let from = "2026-01-01T00:01:00Z".parse().unwrap();
+        let to = "2026-04-11T00:00:00Z".parse().unwrap();
+        let pages = history_windows(hourly, from, to, 4).unwrap();
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages[0], (from, "2026-01-31T00:00:00Z".parse().unwrap()));
+        assert_eq!(pages.last().unwrap().1, to);
+        assert!(pages.windows(2).all(|pair| pair[0].1 == pair[1].0));
+        assert!(history_windows(hourly, from, to, 3).is_err());
+        assert!(history_windows_on_grid(hourly, from, to, 4, from).is_err());
+        assert!(archive_windows(mapping(), from, to, 4, true).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(false, 26)]
+    #[case(true, 1)]
+    fn hourly_archive_layout_binds_page_boundaries(#[case] extended: bool, #[case] count: usize) {
+        let hourly = BarMapping {
+            bar_type: "SBER.MOEX-1-HOUR-LAST-EXTERNAL".parse().unwrap(),
+            ..mapping()
+        };
+        let from = "2026-01-01T00:00:00Z".parse().unwrap();
+        let to = "2026-01-14T00:00:00Z".parse().unwrap();
+        let env = Environment::Sandbox;
+        let bytes = br#"{"candles":[]}"#;
+        let pages = archive_windows(hourly, from, to, count, extended).unwrap();
+        assert_eq!(pages.len(), count);
+        let history = CandleHistory {
+            bars: vec![],
+            evidence: pages
+                .into_iter()
+                .map(|(from, to)| CandleEvidence {
+                    environment: env,
+                    instrument: "uid".into(),
+                    interval: interval(60).unwrap().into(),
+                    from,
+                    to,
+                    received_at: nautilus_core::datetime::try_datetime_to_unix_nanos(to).unwrap(),
+                    sha256: evidence_digest(bytes),
+                    bytes: bytes.to_vec(),
+                })
+                .collect(),
+        };
+        let (digest, mut blob) = history.to_archive(env, "uid", hourly, from, to).unwrap();
+        assert_eq!(&blob[..8], if extended { b"TBHIST02" } else { b"TBHIST01" });
+        let load = |data: &[u8]| {
+            CandleHistory::from_archive(data, &evidence_digest(data), env, "uid", hourly, from, to)
+        };
+        let restored = load(&blob).unwrap();
+        assert_eq!(restored.evidence.len(), count);
+        assert_eq!(
+            restored.to_archive(env, "uid", hourly, from, to).unwrap(),
+            (digest, blob.clone())
+        );
+        blob[7] = if extended { b'1' } else { b'2' };
+        assert!(load(&blob).is_err());
     }
 
     #[rstest::rstest]

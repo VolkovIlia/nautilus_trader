@@ -7141,6 +7141,76 @@ def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) ->
             TBankCandleHistory.from_archive(archive, digest, **(request | change))
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("version", "pages"), [(b"TBHIST01", 2), (b"TBHIST02", 1)])
+async def test_tbank_hourly_cache_counts_retained_pages(
+    tmp_path: Path,
+    version: bytes,
+    pages: int,
+) -> None:
+    """
+    Replay the same hourly request from either archive layout without repaging.
+    """
+    start = datetime(2025, 2, 3, tzinfo=UTC)
+    end = start + timedelta(days=1)
+    bar_type = BarType.from_str("SBER-TQBR.MOEX-1-HOUR-LAST-EXTERNAL")
+    mapping = RussianBarMapping(bar_type, 2, 0, "10")
+    metadata = json.dumps(
+        [
+            "Sandbox",
+            "uid",
+            str(bar_type),
+            2,
+            0,
+            "10",
+            "2025-02-03T00:00:00Z",
+            "2025-02-04T00:00:00Z",
+        ],
+        separators=(",", ":"),
+    ).encode()
+    archive = version + struct.pack("<I", len(metadata)) + metadata + struct.pack("<I", pages)
+    candles = [
+        {
+            "time": f"2025-02-03T{hour}:00:00Z",
+            "isComplete": True,
+            "volume": "3",
+            **{field: {"units": "100"} for field in ("open", "high", "low", "close")},
+        }
+        for hour in ("11", "12")
+    ]
+    received = int(end.timestamp()) * 10**9
+
+    for i in range(pages):
+        body = json.dumps({"candles": candles if pages == 1 else [candles[i]]}).encode()
+        archive += struct.pack("<QI", received + i, len(body)) + body
+    digest = hashlib.sha256(archive).hexdigest()
+    history = TBankCandleHistory.from_archive(
+        archive,
+        digest,
+        environment="sandbox",
+        instrument_id="uid",
+        mapping=mapping,
+        start=start,
+        end=end,
+    )
+    assert history.publish_to_cache(tmp_path) == digest
+    client = TBankHistoryClient("sandbox", "test-token")
+    args = ("uid", mapping, start, end)
+
+    if pages > 1:
+        with pytest.raises(RuntimeError, match="budget exhausted"):
+            await client.history(*args, max_requests=1, cache_directory=tmp_path, offline=True)
+    restored = await client.history(
+        *args,
+        max_requests=pages,
+        cache_directory=tmp_path,
+        offline=True,
+    )
+    assert restored.to_archive() == (digest, archive)
+    assert [bar.ts_init for bar in restored.replay()] == [received, received + pages - 1]
+
+
 def _publish_legacy_provisional_candle(tmp_path: Path) -> TBankCandleHistory:
     archive, digest, request, body, _ = _candle_archive()
     original = TBankCandleHistory.from_archive(archive, digest, **request)
@@ -10939,7 +11009,13 @@ async def test_history_requires_dated_provider_and_valid_budget() -> None:
         await client.dated_history(provider, bar_type, start, end, max_requests=2)
     mapping = RussianBarMapping(bar_type, 2, 0, "10")
     with pytest.raises(RuntimeError, match="budget exhausted"):
-        await client.history("share-uid", mapping, start, end, max_requests=1)
+        await client.history(
+            "share-uid",
+            mapping,
+            start,
+            start + timedelta(days=31),
+            max_requests=1,
+        )
 
 
 @pytest.mark.asyncio
@@ -10970,7 +11046,8 @@ async def test_history_range_rejects_invalid_windows_before_io() -> None:
     bar = BarType.from_str("SBER-TQBR.MOEX-1-HOUR-LAST-EXTERNAL")
     mapping = RussianBarMapping(bar, 2, 0, "10")
     start = datetime(2026, 3, 16, 7, 30, tzinfo=UTC)
-    end = datetime(2026, 3, 17, 7, 30, tzinfo=UTC)
+    # The first 30-day page cuts back to the hour, leaving a third partial page.
+    end = start + timedelta(days=60)
     with pytest.raises(RuntimeError, match="budget exhausted"):
         await client.bars_range("share-uid", mapping, start, end, max_requests=2)
 

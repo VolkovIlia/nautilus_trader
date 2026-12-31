@@ -906,7 +906,10 @@ period. Use the calendar to check for missing trading slots.
 
 `TBankHistoryClient.bars` reads a single window of up to 12 hours.
 `bars_range` and `history` plan the entire interval before the first
-request. The caller sets `max_requests` between 1 and 1,000. The client
+request. For fixed mappings, one-hour bars use up to 30 days per page
+(720 full periods). Other intervals, dated history and stream repairs keep
+the 12-hour cap. See the [broker interval limits](https://developer.tbank.ru/invest/services/quotes/faq_marketdata).
+The caller sets `max_requests` between 1 and 1,000. The client
 aligns internal boundaries to UTC candle starts, excludes partial candles
 and rejects duplicate or out-of-order bars. A successful response can
 include empty sessions. Validate coverage against the trading calendar.
@@ -932,8 +935,12 @@ digest, payload = history.to_archive()
 observed = history.replay()
 ```
 
-Store the SHA-256 in a trusted record separate from the archive. The
-`TBHIST01` archive contains the request identity and original responses.
+Store the SHA-256 in a trusted record separate from the archive.
+`TBHIST01` retains the 12-hour page layout. Hourly requests with longer
+pages use `TBHIST02`. Both versions bind the request identity to the original
+responses. Old archives retain their exact bytes and receipt times.
+Cache hits count the original pages against the budget, even when a fresh
+download would use fewer requests.
 `history.receipts` lists the receipt time in nanoseconds and response digest
 for each page. The archive can be verified without a network connection.
 
