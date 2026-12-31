@@ -26,11 +26,14 @@ import pytest
 
 from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexContractSnapshot
+from nautilus_trader.adapters.russian import MoexDataClientConfig
 from nautilus_trader.adapters.russian import MoexFuturesDescription
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexFuturesSettlement
 from nautilus_trader.adapters.russian import MoexIndicativeRate
 from nautilus_trader.adapters.russian import MoexOptionHistory
+from nautilus_trader.adapters.russian import MoexSecurity
+from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
@@ -40,6 +43,7 @@ from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.common import DataResponse
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import BarType
 from nautilus_trader.model import BookType
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
@@ -610,3 +614,75 @@ def test_futures_description_preserves_units_at_receipt(tmp_path: Path) -> None:
     assert stored.data.contract_lot == "1"
     with pytest.raises(ValueError, match="unexpected ISS board identity"):
         MoexFuturesDescription.from_response(body, received, "BTH7")
+
+
+def _contract_card(first: str, received: int, secid: str = "USDRUBF") -> MoexFuturesDescription:
+    return MoexFuturesDescription(
+        InstrumentId.from_str(f"{secid}-SPBFUT.MOEX"),
+        "USD",
+        "RUB",
+        "RUB per USD",
+        "1000",
+        "2022-04-23",
+        first,
+        "2100-01-01",
+        "2100-01-01",
+        "a" * 64,
+        received,
+        received,
+    )
+
+
+def test_issue_bound_history_rejects_mixed_pages_and_future_evidence() -> None:
+    """
+    Keep a reused symbol from silently importing another issue's settlement.
+    """
+    at = 1_800_000_000_000_000_001
+    history = _history("RFUD", at)
+    assert isinstance(history, MoexFuturesHistory)
+    card = _contract_card("2026-12-28", at + 1)
+    first, last = history.observations_for(card, at + 1)
+    assert first.ts_init == first.ts_event == last.ts_init == at + 1
+    assert first.source_sha256 == history.source_sha256
+    assert history.observations()[0].ts_init == at
+
+    with pytest.raises(ValueError, match="unavailable RFUD"):
+        history.observations_for(card, at)
+    with pytest.raises(ValueError, match="conflicts with contract"):
+        history.observations_for(_contract_card("2026-12-29", at), at)
+    with pytest.raises(ValueError, match="conflicts with contract"):
+        history.observations_for(_contract_card("2026-12-28", at, "EURRUBF"), at)
+    with pytest.raises(ValueError, match="observation clock"):
+        history.observations_for(_contract_card("2026-12-28", at - 1), at - 1)
+
+    kind, params = card.settlement_request("2026-12-28", "2026-12-29", at + 1)
+    assert kind.identifier == str(card.instrument_id)
+    assert kind.type_name == "MoexFuturesSettlement"
+    assert params == {"trade_date_from": "2026-12-28", "trade_date_to": "2026-12-29"}
+
+    with pytest.raises(ValueError, match="outside RFUD"):
+        card.settlement_request("2026-12-27", "2026-12-29", at + 1)
+    with pytest.raises(ValueError, match="outside RFUD"):
+        card.check_bar_window(1, 2, at + 1)
+
+
+def test_contract_config_requires_exact_mapping_coverage() -> None:
+    """
+    Pin all intervals for each RFUD mapping to one and only one issue.
+    """
+    card = _contract_card("2026-12-28", 100)
+    security = MoexSecurity("futures", "forts", "RFUD", "USDRUBF")
+    instruments = []
+
+    for interval in ("1-HOUR", "10-MINUTE"):
+        bar = BarType.from_str(f"{card.instrument_id}-{interval}-LAST-EXTERNAL")
+        instruments.append((RussianBarMapping(bar, 4, 0, "1"), security))
+
+    config = MoexDataClientConfig(instruments, futures=[card])
+    assert config.futures is not None
+    assert config.futures[0].instrument_id == card.instrument_id
+    assert MoexDataClientConfig(instruments).futures is None
+    other = _contract_card("2026-12-28", 100, "EURRUBF")
+    for cards in ([], [card, card], [card, other], [other]):
+        with pytest.raises(ValueError, match="RFUD"):
+            MoexDataClientConfig(instruments, futures=cards)

@@ -2577,6 +2577,37 @@ of broker cash postings. Keep the exchange lot distinct from broker
 basicAssetSize, especially for index contracts. A dated specification
 must establish how each quoted unit converts to a monetary tick.
 
+### Reused RFUD symbols
+
+ISS can return daily records from a previous contract under today's
+short code. A matching SECID, board and instrument identifier alone cannot
+establish the issue. Pin a retained security card for every RFUD instrument
+in the client with `MoexDataClientConfig(mappings, futures=[card])`. In Rust
+wrap the base or cached configuration in `MoexContractDataConfig` before
+adding session policies. One card covers all intervals of that instrument.
+This mode checks the full candle window and daily requests before cache
+access, including offline reads. It also checks current snapshot dates.
+
+Use the same strategy for live and catalog requests. Supply a card visible
+at the strategy clock. Its first and last trading dates are inclusive
+Moscow dates. An earlier board listing date cannot extend that window.
+
+```python
+kind, params = card.settlement_request(start, end, self.clock.timestamp_ns())
+self.request_data(kind, MOEX_ISS_CLIENT_ID, params=params)
+```
+
+For direct ingestion call `history.observations_for(card, as_of_ns)`.
+It rejects the entire page on a mismatched issue or an unavailable input.
+Both clocks on the bound observations reflect the later receipt.
+The history and card retain their original digests and receipt clocks.
+Before a direct or catalog-only candle query call
+`card.check_bar_window(start_ns, end_ns, as_of_ns)` on its half-open source
+window. Client-side checks cannot guard a request served entirely from a
+catalog. Raw archives, `observations()` and clients without pinned cards
+remain symbol-scoped. Keep separate catalog roots for different issues
+under one identifier. These day bounds do not certify intraday sessions.
+
 ### Indicative currency fixings
 
 Call `MoexIssClient::indicative_rates` in Rust or

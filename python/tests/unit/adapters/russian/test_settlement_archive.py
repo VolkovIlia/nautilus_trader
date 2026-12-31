@@ -28,6 +28,7 @@ import pytest
 from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexDataClientConfig
 from nautilus_trader.adapters.russian import MoexDataClientFactory
+from nautilus_trader.adapters.russian import MoexFuturesDescription
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
@@ -35,6 +36,7 @@ from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import BarType
 from nautilus_trader.model import DataType
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import TraderId
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
@@ -101,10 +103,12 @@ def _publish_daily_page(
 @pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("board", "market", "secid", "suffix", "name"),
+    ("board", "market", "secid", "suffix", "name", "first"),
     [
-        ("RFUD", "forts", "USDRUBF", "SPBFUT", "MoexFuturesSettlement"),
-        ("ROPD", "options", "SR280CA7", "SPBOPT", "MoexOptionSettlement"),
+        ("RFUD", "forts", "USDRUBF", "SPBFUT", "MoexFuturesSettlement", None),
+        ("RFUD", "forts", "USDRUBF", "SPBFUT", "MoexFuturesSettlement", "2024-12-10"),
+        ("RFUD", "forts", "USDRUBF", "SPBFUT", "MoexFuturesSettlement", "2024-12-11"),
+        ("ROPD", "options", "SR280CA7", "SPBOPT", "MoexOptionSettlement", None),
     ],
 )
 async def test_import_daily_archive_for_offline_live_node(
@@ -114,6 +118,7 @@ async def test_import_daily_archive_for_offline_live_node(
     secid: str,
     suffix: str,
     name: str,
+    first: str | None,
 ) -> None:
     """
     Replay the pinned observation after a conflicting import.
@@ -151,10 +156,31 @@ async def test_import_daily_archive_for_offline_live_node(
             completed.append((response.completed, response.failure_reason))
             handle.stop()
 
+    cards = None
+
+    if first is not None:
+        card = MoexFuturesDescription(
+            InstrumentId.from_str(identifier),
+            "USD",
+            "RUB",
+            "RUB per USD",
+            "1000",
+            "2022-04-23",
+            first,
+            "2100-01-01",
+            "2100-01-01",
+            "a" * 64,
+            receipt,
+            receipt,
+        )
+
+        cards = [card]
+
     config = MoexDataClientConfig(
         [(RussianBarMapping(bar_type, 6, 0, "1"), security)],
         cache_directory=tmp_path,
         offline=True,
+        futures=cards,
     )
 
     node = (
@@ -169,8 +195,13 @@ async def test_import_daily_archive_for_offline_live_node(
     timeout = asyncio.get_running_loop().call_later(5, handle.stop)
     try:
         await node.run_async()
-        assert completed == [(True, None)]
-        assert received == [(identifier, day, receipt)]
+
+        if first and first > day:
+            assert completed == [(True, "Data client MOEX_ISS request failed")]
+            assert not received
+        else:
+            assert completed == [(True, None)]
+            assert received == [(identifier, day, receipt)]
     finally:
         timeout.cancel()
         node.dispose()

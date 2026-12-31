@@ -64,6 +64,7 @@ async fn read(
     kind: &DataType,
     range: Option<(Date, Date)>,
     policy: Option<&HistoricalCachePolicy>,
+    card: Option<&MoexFuturesDescription>,
 ) -> anyhow::Result<Vec<CustomData>> {
     let Some(security) = security else {
         anyhow::ensure!(
@@ -87,11 +88,30 @@ async fn read(
 
         if kind.type_name() == MoexFuturesDescription::type_name_static() {
             let row = client.futures_description(&security.secid).await?;
+
+            if let Some(card) = card {
+                anyhow::ensure!(
+                    row.instrument_id == card.instrument_id
+                        && row.first_trade_date == card.first_trade_date
+                        && row.last_trade_date == card.last_trade_date
+                        && row.last_delivery_date == card.last_delivery_date,
+                    "RFUD description changed contract"
+                );
+            }
             return Ok(vec![CustomData::new(Arc::new(row), kind.clone())]);
         }
         let row = client
             .contract_snapshot(&security.board, &security.secid)
             .await?;
+
+        if let Some(card) = card {
+            anyhow::ensure!(
+                row.instrument_id == card.instrument_id
+                    && row.last_trade_date == card.last_trade_date
+                    && row.last_delivery_date == card.last_delivery_date,
+                "RFUD snapshot changed contract"
+            );
+        }
         return Ok(vec![CustomData::new(Arc::new(row), kind.clone())]);
     };
     let archive: Option<(String, Vec<u8>)> = match policy {
@@ -118,8 +138,13 @@ async fn read(
             history.received_at <= get_atomic_clock_realtime().get_time_ns(),
             "future ISS futures observation"
         );
-        Ok(history
-            .observations()?
+        let rows = match card {
+            Some(card) => {
+                history.observations_for(card, get_atomic_clock_realtime().get_time_ns())?
+            }
+            None => history.observations()?,
+        };
+        Ok(rows
             .into_iter()
             .map(|row| CustomData::new(Arc::new(row), kind.clone()))
             .collect())
@@ -168,13 +193,31 @@ impl RussianHistoryDataClient {
         } else {
             Some(dates(&request)?)
         };
+        let card = if let Some(security) = security.as_ref()
+            && security.board == "RFUD"
+            && !self.futures.is_empty()
+        {
+            let id = request
+                .data_type
+                .identifier()
+                .context("missing RFUD identifier")?
+                .parse::<InstrumentId>()?;
+            let card = self.futures.get(&id).context("missing RFUD contract")?;
+
+            if let Some((from, till)) = range {
+                card.check_dates(from, till, get_atomic_clock_realtime().get_time_ns())?;
+            }
+            Some(card.clone())
+        } else {
+            None
+        };
         let client = client.clone();
         let cancel = self.tasks.cancellation_token();
         self.spawn_request(request.request_id, None, |sender| async move {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                result = read(&client, security.as_ref(), &request.data_type, range, policy.as_ref()) => result,
+                result = read(&client, security.as_ref(), &request.data_type, range, policy.as_ref(), card.as_ref()) => result,
             };
 
             if cancel.is_cancelled() {

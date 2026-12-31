@@ -3,16 +3,20 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
-use jiff::civil::Date;
-use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_model::{custom_data, identifiers::InstrumentId};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use nautilus_core::{Params, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::{
+    custom_data,
+    data::{CustomDataTrait, DataType},
+    identifiers::InstrumentId,
+};
 #[cfg(feature = "arrow")]
 use nautilus_serialization::arrow_custom_data;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use url::Url;
 
-use super::{BASE, MAX_PAGE_BYTES, MoexIssClient, Table, digest};
+use super::{BASE, MAX_PAGE_BYTES, MoexFuturesSettlement, MoexIssClient, Table, daily, digest};
 use crate::common::segment;
 
 const DESCRIPTION: &[&str] = &[
@@ -73,6 +77,92 @@ pub struct MoexFuturesDescription {
 }
 
 impl MoexFuturesDescription {
+    pub(crate) fn trading_dates(&self, as_of: UnixNanos) -> anyhow::Result<(Date, Date)> {
+        let first = self.first_trade_date.parse::<Date>()?;
+        let last = self.last_trade_date.parse::<Date>()?;
+        anyhow::ensure!(
+            first <= last
+                && first.to_string() == self.first_trade_date
+                && last.to_string() == self.last_trade_date
+                && self.instrument_id.to_string().ends_with("-SPBFUT.MOEX")
+                && !self.ts_init.is_zero()
+                && self.ts_event == self.ts_init
+                && self.ts_init <= as_of
+                && self.source_sha256.len() == 64
+                && self
+                    .source_sha256
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "invalid or unavailable RFUD contract reference"
+        );
+        Ok((first, last))
+    }
+
+    pub(crate) fn check_dates(
+        &self,
+        from: Date,
+        till: Date,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let (first, last) = self.trading_dates(as_of)?;
+        anyhow::ensure!(
+            first <= from && from <= till && till <= last,
+            "outside RFUD contract trading dates"
+        );
+        Ok(())
+    }
+
+    /// Check a half-open candle window in Moscow civil time.
+    ///
+    /// # Errors
+    /// Returns an error if the reference is unavailable or the range crosses an issue boundary.
+    pub fn check_bar_window(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(from < to, "empty RFUD bar range");
+        let zone = TimeZone::get("Europe/Moscow")?;
+        let last = Timestamp::from_nanosecond(to.as_nanosecond() - 1)?;
+        self.check_dates(
+            from.to_zoned(zone.clone()).date(),
+            last.to_zoned(zone).date(),
+            as_of,
+        )
+    }
+
+    /// Construct a daily strategy request for this issue at the strategy clock.
+    ///
+    /// # Errors
+    /// Returns an error if the range is invalid or outside the visible contract.
+    pub fn settlement_request(
+        &self,
+        from: Date,
+        till: Date,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<(DataType, Params)> {
+        self.check_dates(from, till, as_of)?;
+        let id = self.instrument_id.to_string();
+        daily::validate(&id, from, till, as_of)?;
+        let kind = DataType::new(MoexFuturesSettlement::type_name_static(), None, Some(id));
+        let params = Params::new(
+            [
+                (
+                    "trade_date_from".to_owned(),
+                    serde_json::json!(from.to_string()),
+                ),
+                (
+                    "trade_date_to".to_owned(),
+                    serde_json::json!(till.to_string()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        Ok((kind, params))
+    }
+
     /// Decode an ISS security card at its original receipt time.
     ///
     /// # Errors
@@ -223,6 +313,29 @@ mod tests {
 
     fn decode(body: &Value) -> anyhow::Result<MoexFuturesDescription> {
         MoexFuturesDescription::from_response(&serde_json::to_vec(body)?, 10.into(), "APM7")
+    }
+
+    #[rstest]
+    fn contract_scope_checks_visibility_and_half_open_moscow_windows() {
+        let card = decode(&page()).unwrap();
+        let start = "2026-12-13T21:00:00Z".parse::<Timestamp>().unwrap();
+        let end = "2027-06-18T21:00:00Z".parse::<Timestamp>().unwrap();
+        let before = Timestamp::from_nanosecond(start.as_nanosecond() - 1).unwrap();
+        let after = Timestamp::from_nanosecond(end.as_nanosecond() + 1).unwrap();
+        assert!(card.check_bar_window(start, end, 10.into()).is_ok());
+        assert!(card.check_bar_window(before, end, 10.into()).is_err());
+        assert!(card.check_bar_window(start, after, 10.into()).is_err());
+        assert!(card.check_bar_window(start, start, 10.into()).is_err());
+        assert!(card.check_bar_window(start, end, 9.into()).is_err());
+        let day = "2026-12-14".parse::<Date>().unwrap();
+        let at = 1_800_000_000_000_000_000_u64.into();
+        let (kind, params) = card.settlement_request(day, day, at).unwrap();
+        assert_eq!(kind.identifier(), Some("APM7-SPBFUT.MOEX"));
+        assert_eq!(params.get_str("trade_date_from"), Some("2026-12-14"));
+        assert!(
+            card.settlement_request("2026-12-13".parse().unwrap(), day, at)
+                .is_err()
+        );
     }
 
     #[rstest]

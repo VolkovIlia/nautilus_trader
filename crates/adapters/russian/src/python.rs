@@ -26,8 +26,8 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{
-        Bar, BarType, BlackScholesGreeksResult, CustomDataTrait, InstrumentClose, InstrumentStatus,
-        OrderBookDepth, QuoteTick, TradeTick, ensure_py_extractor_registered,
+        Bar, BarType, BlackScholesGreeksResult, CustomDataTrait, DataType, InstrumentClose,
+        InstrumentStatus, OrderBookDepth, QuoteTick, TradeTick, ensure_py_extractor_registered,
         ensure_rust_extractor_registered, get_rust_extractor,
     },
     enums::OrderSide,
@@ -59,10 +59,10 @@ use crate::{
     },
     data::{
         CalendarPolicy, HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig,
-        MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
-        SessionDataConfig, TBankBookDataConfig, TBankCachedDataConfig, TBankCachedMarketDataConfig,
-        TBankCalendarDataConfig, TBankDataClientFactory, TBankDataConfig, TBankDatedDataConfig,
-        TBankInitialQuoteConfig, TBankProviderDataConfig,
+        MoexContractDataConfig, MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig,
+        MoexFixedCachedDataConfig, SessionDataConfig, TBankBookDataConfig, TBankCachedDataConfig,
+        TBankCachedMarketDataConfig, TBankCalendarDataConfig, TBankDataClientFactory,
+        TBankDataConfig, TBankDatedDataConfig, TBankInitialQuoteConfig, TBankProviderDataConfig,
     },
     execution_client::{
         ContractPolicy, DerivativeMode, TBankProductionExecutionConfig,
@@ -1163,6 +1163,44 @@ impl MoexIndicativeRate {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl MoexFuturesDescription {
+    /// Build a strategy request restricted to this contract at the supplied clock.
+    #[pyo3(name = "settlement_request")]
+    fn py_settlement_request(
+        &self,
+        start: &str,
+        end: &str,
+        as_of_ns: u64,
+    ) -> PyResult<(DataType, HashMap<String, String>)> {
+        let (kind, params) = self
+            .settlement_request(
+                derivative_date(start)?,
+                derivative_date(end)?,
+                as_of_ns.into(),
+            )
+            .map_err(to_pyvalue_err)?;
+        let dates = params
+            .iter()
+            .map(|(key, value)| {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| to_pyvalue_err("invalid settlement date"))?;
+                Ok((key.clone(), text.to_owned()))
+            })
+            .collect::<PyResult<_>>()?;
+        Ok((kind, dates))
+    }
+
+    /// Check a half-open candle range against the contract's Moscow trading dates.
+    #[pyo3(name = "check_bar_window")]
+    fn py_check_bar_window(&self, start_ns: u64, end_ns: u64, as_of_ns: u64) -> PyResult<()> {
+        self.check_bar_window(
+            UnixNanos::from(start_ns).to_datetime_utc(),
+            UnixNanos::from(end_ns).to_datetime_utc(),
+            as_of_ns.into(),
+        )
+        .map_err(to_pyvalue_err)
+    }
+
     /// Decode an ISS security card with the original receipt time.
     #[staticmethod]
     #[pyo3(name = "from_response")]
@@ -1267,6 +1305,17 @@ struct PyMoexFuturesHistory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyMoexFuturesHistory {
+    /// Bind the whole page to one contract at the later of the two receipt clocks.
+    fn observations_for(
+        &self,
+        card: &MoexFuturesDescription,
+        as_of_ns: u64,
+    ) -> PyResult<Vec<MoexFuturesSettlement>> {
+        self.inner
+            .observations_for(card, as_of_ns.into())
+            .map_err(to_pyvalue_err)
+    }
+
     /// Return native daily observations at the original receipt time.
     fn observations(&self) -> PyResult<Vec<MoexFuturesSettlement>> {
         self.inner.observations().map_err(to_pyvalue_err)
@@ -6661,6 +6710,7 @@ impl TBankDataClientConfig {
     from_py_object
 )]
 pub struct MoexDataClientConfig {
+    futures: Option<Vec<MoexFuturesDescription>>,
     terms_json: Option<String>,
     calendars: Option<Vec<PyRussianTradingCalendar>>,
     base: MoexDataConfig,
@@ -6675,7 +6725,7 @@ pub struct MoexDataClientConfig {
 #[pymethods]
 impl MoexDataClientConfig {
     #[new]
-    #[pyo3(signature=(instruments,timeout_secs=30,max_pages=40,*,terms_json=None,volume_units=None,cache_directory=None,offline=false,calendars=None))]
+    #[pyo3(signature=(instruments,timeout_secs=30,max_pages=40,*,terms_json=None,volume_units=None,cache_directory=None,offline=false,calendars=None,futures=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "independent ISS request, volume, cache and session settings"
@@ -6689,6 +6739,7 @@ impl MoexDataClientConfig {
         cache_directory: Option<PathBuf>,
         offline: bool,
         calendars: Option<Vec<PyRussianTradingCalendar>>,
+        futures: Option<Vec<MoexFuturesDescription>>,
     ) -> PyResult<Self> {
         if instruments.is_empty() || !(1..=1000).contains(&max_pages) {
             return Err(to_pyvalue_err(
@@ -6724,14 +6775,29 @@ impl MoexDataClientConfig {
             timeout_secs,
             max_pages,
         };
+
+        if let Some(cards) = &futures {
+            MoexContractDataConfig::validate(
+                cards,
+                &base,
+                get_atomic_clock_realtime().get_time_ns(),
+            )
+            .map_err(to_pyvalue_err)?;
+        }
         Ok(Self {
             base,
+            futures,
             terms_json: terms_json.map(str::to_owned),
             dated,
             history,
             calendars: checked_calendars(calendars)?,
         })
     }
+    #[getter]
+    fn futures(&self) -> Option<Vec<MoexFuturesDescription>> {
+        self.futures.clone()
+    }
+
     #[getter]
     fn instruments(&self) -> Vec<(PyRussianBarMapping, PyMoexSecurity)> {
         self.base
@@ -11131,7 +11197,13 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
         .register_config_extractor("MoexDataClientConfig".to_owned(), |py, config| {
             let mut config = config.extract::<MoexDataClientConfig>(py)?;
             let calendars = std::mem::take(&mut config.calendars);
-            Ok(with_calendars(config.into_config(), calendars))
+            let futures = config.futures.take();
+            let base = config.into_config();
+            let scoped: Box<dyn ClientConfig> = match futures {
+                Some(futures) => Box::new(MoexContractDataConfig { base, futures }),
+                None => base,
+            };
+            Ok(with_calendars(scoped, calendars))
         })
         .map_err(to_pyruntime_err)?;
     registry

@@ -194,6 +194,35 @@ daily_variation!(MoexFuturesSettlement, "-SPBFUT.MOEX", Futures);
 daily_variation!(MoexOptionSettlement, "-SPBOPT.MOEX", MarginedOption);
 
 impl IssFuturesHistory {
+    /// Bind an entire page to one visible contract, including archived pages.
+    ///
+    /// # Errors
+    /// Returns an error if the identity, visibility or any trading date conflicts.
+    pub fn observations_for(
+        &self,
+        card: &MoexFuturesDescription,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<Vec<MoexFuturesSettlement>> {
+        let (first, last) = card.trading_dates(as_of)?;
+        anyhow::ensure!(
+            card.instrument_id.to_string() == format!("{}-SPBFUT.MOEX", self.secid)
+                && !self.received_at.is_zero()
+                && self.received_at <= as_of
+                && self
+                    .rows
+                    .iter()
+                    .all(|row| (first..=last).contains(&row.trade_date)),
+            "RFUD history conflicts with contract or observation clock"
+        );
+        let mut rows = self.observations()?;
+
+        for row in &mut rows {
+            row.ts_init = row.ts_init.max(card.ts_init);
+            row.ts_event = row.ts_init;
+        }
+        Ok(rows)
+    }
+
     /// Preserve the source receipt as both observation clocks for every daily row.
     ///
     /// # Errors

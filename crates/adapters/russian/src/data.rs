@@ -50,7 +50,7 @@ use crate::{
     BarMapping,
     common::ReplayAvailability,
     market::MarketMapping,
-    moex::{MoexIssClient, Security},
+    moex::{MoexFuturesDescription, MoexIssClient, Security},
     provider::{TBankInstrumentProvider, TBankInstrumentUniverse},
     subscriptions::{Consumer, Subscriptions, candles, snapshot::Kind},
     tbank::{Environment, TBankClient},
@@ -339,6 +339,63 @@ pub struct CalendarPolicy {
     pub reject_outside_session: bool,
 }
 
+/// Pin each RFUD mapping to a particular issue, including offline requests.
+/// Wrap the cache or dated configuration inside this one and sessions outside.
+#[derive(Debug)]
+pub struct MoexContractDataConfig {
+    pub base: Box<dyn ClientConfig>,
+    pub futures: Vec<MoexFuturesDescription>,
+}
+
+impl ClientConfig for MoexContractDataConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl MoexContractDataConfig {
+    pub(crate) fn validate(
+        cards: &[MoexFuturesDescription],
+        base: &MoexDataConfig,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<HashMap<InstrumentId, MoexFuturesDescription>> {
+        let mut index = HashMap::new();
+
+        for card in cards {
+            card.trading_dates(as_of)?;
+            anyhow::ensure!(
+                index.insert(card.instrument_id, card.clone()).is_none(),
+                "duplicate RFUD contract"
+            );
+        }
+        let mut matched = std::collections::HashSet::new();
+
+        for (mapping, security) in &base.instruments {
+            let id = mapping.bar_type.instrument_id();
+
+            if security.board == "RFUD"
+                || id.to_string().ends_with("-SPBFUT.MOEX")
+                || index.contains_key(&id)
+            {
+                anyhow::ensure!(
+                    security.engine == "futures"
+                        && security.market == "forts"
+                        && security.board == "RFUD"
+                        && id.to_string() == format!("{}-SPBFUT.MOEX", security.secid)
+                        && index.contains_key(&id),
+                    "missing or mismatched RFUD contract"
+                );
+                matched.insert(id);
+            }
+        }
+        anyhow::ensure!(
+            !index.is_empty() && matched.len() == index.len(),
+            "unused or empty RFUD contracts"
+        );
+        Ok(index)
+    }
+}
+
 /// Attach published sessions to fixed, dated, cached or provider-backed clients.
 #[derive(Debug)]
 pub struct SessionDataConfig {
@@ -489,6 +546,7 @@ pub struct RussianHistoryDataClient {
     instruments: Option<TBankInstrumentProvider>,
     definitions: Arc<Mutex<InstrumentStore>>,
     selections: HashMap<BarType, Selection>,
+    futures: HashMap<InstrumentId, MoexFuturesDescription>,
     sender: EventSender<DataEvent>,
     tasks: TaskGroup,
     request_slots: Arc<tokio::sync::Semaphore>,
@@ -556,6 +614,7 @@ impl RussianHistoryDataClient {
             definitions: Arc::new(Mutex::new(definitions)),
             instruments,
             selections: index,
+            futures: HashMap::new(),
             sender,
             tasks: TaskGroup::new(),
             request_slots: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -1114,6 +1173,10 @@ impl DataClient for RussianHistoryDataClient {
             request.limit.is_some(),
         )?;
         anyhow::ensure!(from < to, "invalid historical window");
+
+        if let Some(card) = self.futures.get(&bar_type.instrument_id()) {
+            card.check_bar_window(from, to, get_atomic_clock_realtime().get_time_ns())?;
+        }
         let historical_terms = self.historical_terms.clone();
         #[cfg(unix)]
         let history_cache = self.history_cache.clone();
@@ -1764,6 +1827,12 @@ impl DataClientFactory for MoexDataClientFactory {
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
         let (config, mut calendars) = SessionDataConfig::unwrap_config(config);
+        let (config, cards) =
+            if let Some(scope) = config.as_any().downcast_ref::<MoexContractDataConfig>() {
+                (scope.base.as_ref(), Some(scope.futures.as_slice()))
+            } else {
+                (config, None)
+            };
         let (config, history_cache): (&dyn ClientConfig, _) = if let Some(value) =
             config.as_any().downcast_ref::<MoexCachedDataConfig>()
         {
@@ -1830,6 +1899,14 @@ impl DataClientFactory for MoexDataClientFactory {
             RussianHistoryDataClient::new(ClientId::from(name), provider, selections, None)?;
         client.historical_terms = terms;
         client.iss_volume_units = units;
+
+        if let Some(cards) = cards {
+            client.futures = MoexContractDataConfig::validate(
+                cards,
+                config,
+                get_atomic_clock_realtime().get_time_ns(),
+            )?;
+        }
         client.install_calendars(calendars)?;
         client.history_cache = history_cache;
         Ok(Box::new(client))
