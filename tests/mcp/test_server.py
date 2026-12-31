@@ -16,6 +16,7 @@
 Exercise both MCP transports and the native Parquet integration.
 """
 
+import asyncio
 import hashlib
 import json
 import sys
@@ -686,6 +687,94 @@ TRIAL = {
     "monday": "2026-11-23",
     "fee": "0.001",
 }
+
+
+@pytest.mark.asyncio
+async def test_weekly_stdio_restart(capture: Path) -> None:
+    """
+    Start and stop a real worker and reclaim an offline submission on reconnect.
+    """
+    from nautilus_mcp.jobs import Queue
+    from nautilus_mcp.jobs import Trial
+
+    root = Path(__file__).parents[2]
+    worker = root / "examples" / "live" / "russian" / "weekly_worker.py"
+    db = capture.with_suffix(".db")
+    queue = Queue(db, "weekly")
+    catalog = capture.parent / "parquet"
+    catalog.mkdir()
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        cwd=root / "nautilus-mcp",
+        args=[
+            "-m",
+            "nautilus_mcp.server",
+            str(capture),
+            "--jobs",
+            str(db),
+            "--dataset",
+            "weekly",
+            "--parquet",
+            str(catalog),
+            "--weekly-worker",
+            str(worker),
+        ],
+    )
+
+    async with stdio_client(params) as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        async with asyncio.timeout(30):
+            while not queue.last_poll_ns():
+                await asyncio.sleep(0.1)
+        cfg = _content(await client.call_tool("system.configuration", {}))
+        assert cfg["research_access"] == "enabled"
+        assert cfg["trading"] == "disabled"
+
+    # No worker should consume the next job while disconnected.
+    job = queue.command("test", "create", "create", Trial.model_validate(TRIAL))
+    queue.command("test", "run", "run", job.job_id)
+    await asyncio.sleep(1.5)
+    assert queue.get("test", job.job_id).status == "queued"
+    async with stdio_client(params) as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        async with asyncio.timeout(30):
+            while queue.get("test", job.job_id).status in {"queued", "running"}:
+                await asyncio.sleep(0.1)
+        # This empty catalog has no evidence to support a completed backtest.
+        assert queue.get("test", job.job_id).status == "failed"
+        assert queue.get("test", job.job_id).result is None
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [],
+        ["--jobs", "jobs", "--dataset", "weekly"],
+        ["--jobs", "jobs", "--dataset", "weekly", "--parquet", ".", "--catalog-write"],
+    ],
+)
+def test_weekly_worker_requires_read_only_queue(
+    capture: Path,
+    extra: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject incomplete or writable worker profiles before opening the queue.
+    """
+    from nautilus_mcp.server import main
+
+    worker = Path(__file__).resolve().parents[2] / "examples/live/russian/weekly_worker.py"
+    monkeypatch.chdir(capture.parent)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nautilus-mcp", str(capture), "--weekly-worker", str(worker), *extra],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert not Path("jobs").exists()
 
 
 @pytest.mark.asyncio

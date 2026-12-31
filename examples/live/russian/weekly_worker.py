@@ -20,11 +20,14 @@ import argparse
 import hashlib
 import json
 import multiprocessing
+import os
 import shutil
 import time
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from threading import Thread
 
 from weekly_backtest import run_fold
 from weekly_catalog import bar_type
@@ -144,6 +147,13 @@ def run_one(queue: Queue, catalog: Path) -> bool:
     return True
 
 
+def _watch_parent(stop: Event) -> None:
+    try:
+        os.read(0, 1)
+    finally:
+        stop.set()
+
+
 def main() -> None:
     """
     Consume only trials for the configured revision.
@@ -152,18 +162,24 @@ def main() -> None:
     parser.add_argument("jobs", type=Path)
     parser.add_argument("dataset")
     parser.add_argument("catalog", type=Path)
-    parser.add_argument("--once", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true")
+    mode.add_argument("--until-stdin-closes", action="store_true")
     args = parser.parse_args()
     if not args.catalog.is_dir():
         parser.error("Expected a native catalog directory")
     queue = Queue(args.jobs, args.dataset)
-    while True:
+    stop = Event()
+    if args.until_stdin_closes:
+        Thread(target=_watch_parent, args=(stop,), daemon=True).start()
+
+    while not stop.is_set():
         ran = run_one(queue, args.catalog)
         if args.once:
             return
 
         if not ran:
-            time.sleep(1)
+            stop.wait(1)
 
 
 if __name__ == "__main__":

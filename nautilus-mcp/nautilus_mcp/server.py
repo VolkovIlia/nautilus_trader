@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sys
 import tomllib
 from collections import Counter
 from collections import defaultdict
@@ -730,6 +731,7 @@ def main() -> None:
     parser.add_argument("--catalog-write", action="store_true")
     parser.add_argument("--repair-delay-ns", type=int)
     parser.add_argument("--jobs", type=Path)
+    parser.add_argument("--weekly-worker", type=Path, help="Trusted weekly_worker.py path")
     parser.add_argument("--paper-control", type=Path)
     parser.add_argument("--archives", type=Path)
     parser.add_argument("--recovery", type=Path)
@@ -744,6 +746,20 @@ def main() -> None:
     args = parser.parse_args()
     if bool(args.jobs) != bool(args.dataset):
         parser.error("--jobs and --dataset must be supplied together")
+    worker = args.weekly_worker
+    if worker is not None and (
+        not args.jobs
+        or not args.parquet
+        or not args.parquet.is_dir()
+        or args.catalog_write
+        or not worker.is_absolute()
+        or worker.name != "weekly_worker.py"
+        or not worker.is_file()
+    ):
+        parser.error(
+            "--weekly-worker needs an absolute weekly_worker.py path, jobs and read-only Parquet",
+        )
+
     queue = Queue(args.jobs, args.dataset) if args.jobs else None
     server = FastMCP("nautilus-mcp", instructions=INSTRUCTIONS)
     register(
@@ -767,7 +783,53 @@ def main() -> None:
             repair_delay_ns=args.repair_delay_ns,
         ),
     )
-    server.run(transport="stdio")
+
+    if worker is None:
+        server.run(transport="stdio")
+        return
+
+    asyncio.run(_serve_weekly(server, worker, args.jobs, args.dataset, args.parquet))
+
+
+async def _serve_weekly(
+    server: FastMCP,
+    worker: Path,
+    jobs: Path,
+    dataset: str,
+    catalog: Path,
+) -> None:
+    # Only the operator can select the worker. Keep protocol stdout and broker
+    # credentials out of the backtest process and its spawned children.
+    keys = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-E",
+        "-s",
+        str(worker),
+        "--until-stdin-closes",
+        "--",
+        str(jobs),
+        dataset,
+        str(catalog),
+        env={key: os.environ[key] for key in keys if key in os.environ},
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL,
+    )
+    pipe = process.stdin
+    if pipe is None:
+        raise RuntimeError("Missing worker control pipe")
+
+    async def monitor() -> None:
+        rc = await process.wait()
+        if rc or not pipe.is_closing():
+            raise RuntimeError("Weekly research worker stopped unexpectedly")
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(monitor())
+        try:
+            await server.run_stdio_async()
+        finally:
+            pipe.close()
 
 
 if __name__ == "__main__":

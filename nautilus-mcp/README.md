@@ -258,6 +258,25 @@ python/.venv/bin/python -m nautilus_mcp.server "$GRID" --parquet "$CATALOG" --jo
 python/.venv/bin/python examples/live/russian/weekly_worker.py "$DB" "$REVISION" "$CATALOG"
 ```
 
+For a local stdio client that starts and stops its own server, use one command
+to run a worker for the lifetime of that connection.
+
+```bash
+python/.venv/bin/python -m nautilus_mcp.server "$GRID" --parquet "$CATALOG" \
+  --jobs "$DB" --dataset "$REVISION" \
+  --weekly-worker "$PWD/examples/live/russian/weekly_worker.py"
+```
+
+Supply an absolute path to the trusted worker from the same checkout.
+The option is local to the command line and incompatible with catalog writes.
+Each stdio server starts one independent worker. The child receives the queue
+path, revision and catalog. It inherits only temporary directory and Windows
+system paths. This limits accidental credential exposure. Run under a dedicated
+user for filesystem isolation. A disconnected worker finishes its current fold
+and stops polling. Queued work survives disconnects and resumes when the next
+worker starts. A killed fold can be reclaimed after its five-minute lease.
+Use a separately supervised worker for unattended runs or HTTP clients.
+
 The weekly worker copies the selected instrument's equity and hourly Parquet
 files into a temporary directory beside the queue, verifies the copy and
 runs the native backtest against it. Allow disk space for each concurrent
