@@ -31,6 +31,7 @@ python_exports = [
   "MoexOptionHistory",
   "MoexSecurity",
   "MoexShareBoard",
+  "RussianBarComparison",
   "RussianBarCoverage",
   "RussianBarMapping",
   "RussianTradingCalendar",

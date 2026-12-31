@@ -50,7 +50,7 @@ use crate::{
     BarMapping,
     accounts::WithdrawalObservation,
     broker_report::{BrokerReportCoverage, BrokerReportPeriod, BrokerReportTask},
-    calendar::{CoverageReport, HistoricalCalendar, TradingSession},
+    calendar::{BarComparison, CoverageReport, HistoricalCalendar, TradingSession},
     catalog::{
         CatalogIdentity,
         dfa::DfaListing,
@@ -223,6 +223,103 @@ impl PyRussianBarMapping {
         };
         inner.minutes().map_err(to_pyvalue_err)?;
         Ok(Self { inner })
+    }
+
+    /// Compare ordered native series by close in `(start_ns, end_ns]` without filling gaps.
+    #[pyo3(signature=(reference,candidate,*,start_ns,end_ns,as_of_ns))]
+    fn compare_bars(
+        &self,
+        py: Python<'_>,
+        reference: Vec<Bar>,
+        candidate: Vec<Bar>,
+        start_ns: u64,
+        end_ns: u64,
+        as_of_ns: u64,
+    ) -> PyResult<PyRussianBarComparison> {
+        let mapping = self.inner;
+        let inner = py
+            .detach(move || {
+                mapping.compare_bars(
+                    &reference,
+                    &candidate,
+                    start_ns.into(),
+                    end_ns.into(),
+                    as_of_ns.into(),
+                )
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok(PyRussianBarComparison { inner })
+    }
+}
+
+/// Exchange close times in UTC nanoseconds, grouped by discrepancy.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "RussianBarComparison",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyRussianBarComparison {
+    inner: BarComparison,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyRussianBarComparison {
+    #[getter]
+    fn shared(&self) -> usize {
+        self.inner.shared
+    }
+
+    /// True for nonempty matching close times and OHLCV, ignoring receipt times.
+    #[getter]
+    fn same_values(&self) -> bool {
+        self.inner.same_values()
+    }
+
+    #[getter]
+    fn reference_only(&self) -> Vec<u64> {
+        self.inner
+            .reference_only
+            .iter()
+            .map(|time| time.as_u64())
+            .collect()
+    }
+
+    #[getter]
+    fn candidate_only(&self) -> Vec<u64> {
+        self.inner
+            .candidate_only
+            .iter()
+            .map(|time| time.as_u64())
+            .collect()
+    }
+
+    #[getter]
+    fn price_mismatches(&self) -> Vec<u64> {
+        self.inner
+            .price_mismatches
+            .iter()
+            .map(|time| time.as_u64())
+            .collect()
+    }
+
+    #[getter]
+    fn volume_mismatches(&self) -> Vec<u64> {
+        self.inner
+            .volume_mismatches
+            .iter()
+            .map(|time| time.as_u64())
+            .collect()
+    }
+
+    #[getter]
+    fn receipt_mismatches(&self) -> Vec<u64> {
+        self.inner
+            .receipt_mismatches
+            .iter()
+            .map(|time| time.as_u64())
+            .collect()
     }
 }
 
@@ -10477,6 +10574,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     );
     m.add_class::<PyRussianBarMapping>()?;
     m.add_class::<PyRussianTradingCalendar>()?;
+    m.add_class::<PyRussianBarComparison>()?;
     m.add_class::<PyRussianBarCoverage>()?;
     m.add_class::<PyMoexCandleHistory>()?;
     m.add_class::<MoexDataClientConfig>()?;

@@ -4535,6 +4535,29 @@ for admission. Clients with a REST baseline reopen orders and trades only.
 Their commands are bound to the current private order session.
 REST-only clients without private readers do not register this endpoint.
 
+## Compare candle sources before replay
+
+Use Rust `BarMapping::compare_bars` or Python `RussianBarMapping.compare_bars`
+with two ordered series in the same native units. Include indicator warmup.
+The comparison uses exchange closes in `(start_ns, end_ns]`. Both series must
+have been available by `as_of_ns`. A later receipt, overlap, duplicate or
+different bar type fails the comparison.
+
+```python
+report = mapping.compare_bars(
+    reference, candidate, start_ns=start_ns, end_ns=end_ns, as_of_ns=as_of_ns
+)
+if not report.same_values or report.receipt_mismatches:
+    raise ValueError("Check source coverage, prices, volumes and receipt clocks")
+```
+
+`shared` counts paired closes. Inspect `reference_only`, `candidate_only`,
+`price_mismatches`, `volume_mismatches` and `receipt_mismatches` for the
+affected UTC close times in nanoseconds. A close can have multiple differences.
+`same_values` requires nonempty matching closes and OHLCV. Assess common gaps
+against a published calendar separately. For simulated replay, apply the
+same explicit availability model to each source before comparing receipts.
+
 ## Session coverage for historical requests
 
 Attach a `RussianTradingCalendar` to a configured or provider-resolved bar type in Python.

@@ -23,6 +23,14 @@ python/.venv/bin/python examples/live/russian/weekly_backtest.py \
   /path/to/capture /path/to/research
 ```
 
+To compare two historical feeds, pass `--reference-catalog /path/to/other/catalog`
+to `weekly_backtest.py`. Use the same modeled delay and units in both catalogs.
+The optional check compares the instrument terms and hourly data for every
+training fold including the preceding 14 days. Empty, missing or different
+candles and different receipts stop the run before ranking. Holdout checks
+apply only to the frozen winner. Smoke mode checks its single fold.
+Identical inputs can still share missing sessions.
+
 To use T-Bank sandbox history, supply a token file. This short example
 captures three listings for a single research window. For the full set of
 training and holdout weeks, omit the date and ticker overrides.

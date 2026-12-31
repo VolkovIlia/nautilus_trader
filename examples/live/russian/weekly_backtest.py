@@ -35,6 +35,7 @@ from weekly_strategy import RUB
 from weekly_strategy import WeeklyCash
 from weekly_strategy import WeeklyCashConfig
 
+from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.analysis.tearsheet import create_tearsheet
 from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.common import LogLevel
@@ -53,6 +54,7 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import Venue
+from nautilus_trader.persistence import ParquetDataCatalog
 
 
 STARTING_CASH = Decimal(300000)
@@ -94,6 +96,49 @@ def weeks(first, count) -> Iterator[tuple[str, str]]:
 
 TRAIN = tuple(weeks("2026-08-03", 12))
 HOLDOUT = (*weeks("2026-10-26", 6), ("2026-12-07", "2026-12-10"))
+
+
+def check_reference(
+    catalog: Path,
+    reference: Path,
+    instrument: str,
+    windows: tuple[tuple[str, str], ...],
+) -> None:
+    """
+    Require identical hourly inputs including warmup and availability for each fold.
+    """
+    source = ParquetDataCatalog(str(reference))
+    target = ParquetDataCatalog(str(catalog))
+    (expected,) = source.instruments([instrument])
+    (actual,) = target.instruments([instrument])
+    for field in ("id", "lot_size", "price_increment", "size_increment", "quote_currency"):
+        if getattr(expected, field) != getattr(actual, field):
+            raise ValueError(f"{instrument} reference mismatch in {field}")
+
+    kind = bar_type(actual.id)
+    mapping = RussianBarMapping(kind, actual.price_precision, actual.size_precision, "1")
+
+    for start, end in windows:
+        first = ns(instant(start) - timedelta(days=14))
+        last = ns(instant(end, 19))
+        # The catalog and BacktestNode filter by receipt. Include late arrivals
+        # whose exchange closes preceded the first selected receipt.
+        report = mapping.compare_bars(
+            source.query_bars([str(kind)], first, last),
+            target.query_bars([str(kind)], first, last),
+            start_ns=0,
+            end_ns=last,
+            as_of_ns=last,
+        )
+
+        if not report.same_values or report.receipt_mismatches:
+            raise ValueError(
+                f"{instrument} {start} reference mismatch "
+                f"shared={report.shared} reference_only={len(report.reference_only)} "
+                f"candidate_only={len(report.candidate_only)} "
+                f"prices={len(report.price_mismatches)} volumes={len(report.volume_mismatches)} "
+                f"receipts={len(report.receipt_mismatches)}",
+            )
 
 
 def run_fold(
@@ -241,13 +286,24 @@ def write(path, value) -> None:
         file.write("\n")
 
 
-def research(data, reports, instruments, *, limit_offset_ticks: int | None = None) -> None:
+def research(
+    data,
+    reports,
+    instruments,
+    *,
+    limit_offset_ticks: int | None = None,
+    reference_catalog: Path | None = None,
+) -> None:
     """
     Rank candidates on training weeks and evaluate them on held-out data.
     """
     fees = Decimal("0.0010")
-    reports.mkdir(mode=0o700, exist_ok=True)
     catalog = data / "catalog"
+
+    if reference_catalog is not None:
+        for instrument in instruments:
+            check_reference(catalog, reference_catalog, instrument, TRAIN)
+    reports.mkdir(mode=0o700, exist_ok=True)
     rankings: list[dict[str, Any]] = []
 
     for instrument in instruments:
@@ -310,6 +366,10 @@ def research(data, reports, instruments, *, limit_offset_ticks: int | None = Non
     if limit_offset_ticks is not None:
         frozen["limit_offset_ticks"] = limit_offset_ticks
     write(reports / "frozen.json", frozen)
+
+    if reference_catalog is not None:
+        check_reference(catalog, reference_catalog, candidate["instrument"], HOLDOUT)
+
     for name, fee in (("base", Decimal("0.0005")), ("stress", fees)):
         audit = reports / name
         audit.mkdir(mode=0o700)
@@ -358,6 +418,11 @@ if __name__ == "__main__":
     parser.add_argument("reports", type=Path)
     parser.add_argument("--instrument")
     parser.add_argument(
+        "--reference-catalog",
+        type=Path,
+        help="Require matching hourly candles and receipts in a second Parquet catalog",
+    )
+    parser.add_argument(
         "--limit-offset-ticks",
         type=int,
         help="Use DAY limits this many ticks through the bar close",
@@ -372,6 +437,8 @@ if __name__ == "__main__":
         universe = [args.instrument]
 
     if args.smoke:
+        if args.reference_catalog is not None:
+            check_reference(args.data / "catalog", args.reference_catalog, universe[0], TRAIN[:1])
         print(
             run_fold(
                 args.data / "catalog",
@@ -389,5 +456,6 @@ if __name__ == "__main__":
             args.data,
             args.reports,
             universe,
+            reference_catalog=args.reference_catalog,
             limit_offset_ticks=args.limit_offset_ticks,
         )

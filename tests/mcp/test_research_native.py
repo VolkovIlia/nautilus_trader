@@ -259,6 +259,7 @@ async def test_hypothesis_runs_native_weekly_worker(
     from nautilus_trader.persistence import ParquetDataCatalog
 
     monkeypatch.syspath_prepend(str(EXAMPLES))
+    from examples.live.russian.weekly_backtest import check_reference
     from examples.live.russian.weekly_backtest import instant
     from examples.live.russian.weekly_backtest import ns
     from examples.live.russian.weekly_catalog import bar_type
@@ -299,6 +300,15 @@ async def test_hypothesis_runs_native_weekly_worker(
                 Bar(bar_type(instrument.id), price, price, price, price, size, ts, ts + 10**9),
             )
     catalog.write_bars(bars)
+    comparison = tmp_path / "second"
+    comparison.mkdir()
+    reference = ParquetDataCatalog(str(comparison))
+    reference.write_instruments([instrument])
+    reference.write_bars(bars[1:])
+    windows = (("2026-11-23", "2026-11-27"),)
+    check_reference(root, root, str(instrument.id), windows)
+    with pytest.raises(ValueError, match="candidate_only=1"):
+        check_reference(root, comparison, str(instrument.id), windows)
 
     queue = Queue(tmp_path / "jobs.db", "native-v1")
     async with create_connected_server_and_client_session(_server(queue)) as client:

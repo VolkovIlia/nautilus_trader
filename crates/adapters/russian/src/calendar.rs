@@ -37,6 +37,106 @@ pub struct CoverageReport {
     pub partial_or_unaligned: Vec<UnixNanos>,
 }
 
+/// Differences at exchange close times. Identical feeds can still share gaps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BarComparison {
+    pub shared: usize,
+    pub reference_only: Vec<UnixNanos>,
+    pub candidate_only: Vec<UnixNanos>,
+    pub price_mismatches: Vec<UnixNanos>,
+    pub volume_mismatches: Vec<UnixNanos>,
+    pub receipt_mismatches: Vec<UnixNanos>,
+}
+
+impl BarComparison {
+    /// Require at least one observation and identical close times and OHLCV.
+    /// Receipt clocks are reported separately because they affect availability.
+    #[must_use]
+    pub fn same_values(&self) -> bool {
+        self.shared > 0
+            && self.reference_only.is_empty()
+            && self.candidate_only.is_empty()
+            && self.price_mismatches.is_empty()
+            && self.volume_mismatches.is_empty()
+    }
+}
+
+impl crate::BarMapping {
+    /// Compare two ordered native series by close in (from, to] through an information cutoff.
+    /// Each source must already use the same price and volume units.
+    ///
+    /// # Errors
+    /// Returns an error if bars overlap, have invalid clocks or fall outside the requested series or window.
+    pub fn compare_bars(
+        self,
+        reference: &[Bar],
+        candidate: &[Bar],
+        from: UnixNanos,
+        to: UnixNanos,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<BarComparison> {
+        anyhow::ensure!(from < to && to <= as_of, "invalid comparison window");
+        let period = u64::try_from(self.minutes()?)?
+            .checked_mul(60_000_000_000)
+            .context("comparison interval overflow")?;
+
+        for rows in [reference, candidate] {
+            anyhow::ensure!(rows.len() <= 1_000_000, "comparison bar budget exceeded");
+            let mut previous = 0;
+
+            for bar in rows {
+                let close = bar.ts_event;
+                anyhow::ensure!(
+                    bar.bar_type == self.bar_type
+                        && from < close
+                        && close <= to
+                        && close <= bar.ts_init
+                        && bar.ts_init <= as_of,
+                    "bar outside comparison scope or information cutoff"
+                );
+                anyhow::ensure!(
+                    close.as_u64().saturating_sub(previous) >= period,
+                    "overlapping or unordered comparison bars"
+                );
+                previous = close.as_u64();
+            }
+        }
+
+        let mut report = BarComparison::default();
+        let mut remaining = candidate.iter().peekable();
+
+        for left in reference {
+            let at = left.ts_event;
+            while let Some(earlier) = remaining.next_if(|right| right.ts_event < at) {
+                report.candidate_only.push(earlier.ts_event);
+            }
+            let Some(right) = remaining.next_if(|right| right.ts_event == at) else {
+                report.reference_only.push(at);
+                continue;
+            };
+            report.shared += 1;
+
+            if (left.open, left.high, left.low, left.close)
+                != (right.open, right.high, right.low, right.close)
+            {
+                report.price_mismatches.push(at);
+            }
+
+            if left.volume != right.volume {
+                report.volume_mismatches.push(at);
+            }
+
+            if left.ts_init != right.ts_init {
+                report.receipt_mismatches.push(at);
+            }
+        }
+        report
+            .candidate_only
+            .extend(remaining.map(|bar| bar.ts_event));
+        Ok(report)
+    }
+}
+
 impl HistoricalCalendar {
     /// Build a TQBR minute calendar from explicitly selected T-Bank phases.
     ///
@@ -341,6 +441,57 @@ mod tests {
             volume_multiplier: Decimal::ONE,
         }
     }
+
+    #[rstest::rstest]
+    fn compares_closes_without_pairing_across_gaps() {
+        let bar = |close: u64| {
+            Bar::new_checked(
+                mapping().bar_type,
+                Price::from("100.00"),
+                Price::from("101.00"),
+                Price::from("99.00"),
+                Price::from("100.00"),
+                Quantity::from(1),
+                (close * M).into(),
+                (close * M).into(),
+            )
+            .unwrap()
+        };
+        let compare = |a: &[Bar], b: &[Bar]| {
+            mapping().compare_bars(a, b, M.into(), (9 * M).into(), (10 * M).into())
+        };
+        let reference = [bar(2), bar(4), bar(5), bar(7)];
+        let mut candidate = [bar(3), bar(4), bar(5), bar(8)];
+        candidate[1].high = Price::from("101.01");
+        candidate[1].volume = Quantity::from(2);
+        candidate[2].ts_init = (6 * M).into();
+        let report = compare(&reference, &candidate).unwrap();
+        assert_eq!(report.shared, 2);
+        assert_eq!(report.reference_only, [2 * M, 7 * M]);
+        assert_eq!(report.candidate_only, [3 * M, 8 * M]);
+        assert_eq!(report.price_mismatches, [4 * M]);
+        assert_eq!(report.volume_mismatches, [4 * M]);
+        assert_eq!(report.receipt_mismatches, [5 * M]);
+        assert!(!report.same_values());
+        assert!(compare(&reference, &reference).unwrap().same_values());
+        assert!(
+            compare(&reference[2..3], &candidate[2..3])
+                .unwrap()
+                .same_values()
+        );
+        assert!(!compare(&[], &[]).unwrap().same_values());
+        assert_eq!(compare(&[], &candidate).unwrap().candidate_only.len(), 4);
+        assert!(compare(&[bar(1)], &[]).is_err());
+        assert!(compare(&[bar(10)], &[]).is_err());
+        assert!(compare(&[], &[bar(2), bar(2)]).is_err());
+        assert!(compare(&[bar(4), bar(3)], &[]).is_err());
+        let mut invalid = bar(4);
+        invalid.ts_init = (11 * M).into();
+        assert!(compare(&[], &[invalid]).is_err());
+        invalid.ts_init = (3 * M).into();
+        assert!(compare(&[], &[invalid]).is_err());
+    }
+
     #[rstest::rstest]
     fn published_schedule_only_assesses_elapsed_windows() {
         let m = mapping();

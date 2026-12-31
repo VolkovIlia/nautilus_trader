@@ -34,6 +34,7 @@ __all__ = [
     "MoexOptionHistory",
     "MoexSecurity",
     "MoexShareBoard",
+    "RussianBarComparison",
     "RussianBarCoverage",
     "RussianBarMapping",
     "RussianTradingCalendar",

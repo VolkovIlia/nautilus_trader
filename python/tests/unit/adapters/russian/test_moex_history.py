@@ -135,6 +135,35 @@ def _load(start=START, precision=2, multiplier="1", volume=30):
     )
 
 
+def test_compare_native_iss_candles_by_exchange_close() -> None:
+    """
+    Distinguish source values, delayed receipt and missing observations.
+    """
+    first = _load()
+    observed = first.replay()
+    simulated = first.replay(assumed_delay_ns=1)
+    second = _load(START + HOUR).replay()
+    start = int(START.timestamp()) * 10**9
+    end = second[0].ts_event
+    cutoff = second[0].ts_init
+    bounds = {"start_ns": start, "end_ns": end, "as_of_ns": cutoff}
+    report = MAPPING.compare_bars(observed, simulated, **bounds)
+    assert report.shared == 1
+    assert report.same_values
+    assert report.receipt_mismatches == [observed[0].ts_event]
+    revised = _load(volume=40).replay()
+    report = MAPPING.compare_bars(observed, revised + second, **bounds)
+    assert not report.same_values
+    assert report.volume_mismatches == [observed[0].ts_event]
+    assert report.candidate_only == [end]
+    assert report.reference_only == report.price_mismatches == []
+    with pytest.raises(ValueError, match="cutoff"):
+        MAPPING.compare_bars(observed, second, **(bounds | {"as_of_ns": cutoff - 1}))
+    other = BarType.from_str("OTHER-TQBR.MOEX-1-HOUR-LAST-EXTERNAL")
+    with pytest.raises(ValueError, match="scope"):
+        RussianBarMapping(other, 2, 0, "1").compare_bars(observed, observed, **bounds)
+
+
 @pytest.mark.parametrize("last_second", [3599, 1282, 0])
 def test_iss_receipt_and_exclusive_close_are_distinct(last_second: int) -> None:
     """

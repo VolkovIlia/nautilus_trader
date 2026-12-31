@@ -25,6 +25,7 @@ __all__ = [
     "MoexOptionHistory",
     "MoexSecurity",
     "MoexShareBoard",
+    "RussianBarComparison",
     "RussianBarCoverage",
     "RussianBarMapping",
     "RussianTradingCalendar",
@@ -322,6 +323,23 @@ class MoexShareBoard:
     ) -> MoexShareBoard: ...
 
 @typing.final
+class RussianBarComparison:
+    @property
+    def shared(self) -> int: ...
+    @property
+    def same_values(self) -> bool: ...
+    @property
+    def reference_only(self) -> list[int]: ...
+    @property
+    def candidate_only(self) -> list[int]: ...
+    @property
+    def price_mismatches(self) -> list[int]: ...
+    @property
+    def volume_mismatches(self) -> list[int]: ...
+    @property
+    def receipt_mismatches(self) -> list[int]: ...
+
+@typing.final
 class RussianBarCoverage:
     @property
     def expected_full_slots(self) -> int: ...
@@ -343,6 +361,15 @@ class RussianBarMapping:
         size_precision: int,
         volume_multiplier: str,
     ) -> RussianBarMapping: ...
+    def compare_bars(
+        self,
+        reference: typing.Sequence[model.Bar],
+        candidate: typing.Sequence[model.Bar],
+        *,
+        start_ns: int,
+        end_ns: int,
+        as_of_ns: int,
+    ) -> RussianBarComparison: ...
 
 @typing.final
 class RussianTradingCalendar:
