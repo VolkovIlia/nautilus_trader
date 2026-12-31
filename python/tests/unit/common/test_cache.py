@@ -368,6 +368,13 @@ def test_bond_stop_requires_a_registered_route() -> None:
     """
     cache = Cache()
     instrument = InstrumentId.from_str("OFZ.MOEX")
+    assert not cache.supports_bond_trigger_tif(instrument, STRATEGY_ID, TimeInForce.GTD)
+    assert not cache.supports_bond_trigger_tif(
+        instrument,
+        STRATEGY_ID,
+        TimeInForce.DAY,
+        client_id=ClientId("SIM"),
+    )
     assert not cache.has_guarded_bond_route(ClientId("SIM"), instrument)
     assert not cache.supports_guarded_bond_tif(ClientId("SIM"), instrument, TimeInForce.FOK)
 

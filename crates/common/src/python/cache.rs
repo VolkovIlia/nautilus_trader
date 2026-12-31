@@ -131,6 +131,23 @@ impl PyCache {
             .has_guarded_bond_route(client_id, instrument_id)
     }
 
+    /// Check a local bond trigger on a calculated or guarded broker route.
+    ///
+    /// Pass the same client selection as `submit_order`. This checks route support
+    /// only. Expiry, funding and market conditions still apply.
+    #[pyo3(name = "supports_bond_trigger_tif", signature = (instrument_id, strategy_id, tif, client_id=None))]
+    fn py_supports_bond_trigger_tif(
+        &self,
+        instrument_id: InstrumentId,
+        strategy_id: StrategyId,
+        tif: TimeInForce,
+        client_id: Option<ClientId>,
+    ) -> bool {
+        self.0
+            .borrow()
+            .supports_bond_trigger_tif(instrument_id, strategy_id, client_id, tif)
+    }
+
     /// Check the released limit instruction supported by a guarded bond route.
     #[pyo3(name = "supports_guarded_bond_tif")]
     fn py_supports_guarded_bond_tif(

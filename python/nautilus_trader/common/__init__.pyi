@@ -81,6 +81,13 @@ class Cache:
     def has_guarded_bond_route(
         self, client_id: model.ClientId, instrument_id: model.InstrumentId
     ) -> bool: ...
+    def supports_bond_trigger_tif(
+        self,
+        instrument_id: model.InstrumentId,
+        strategy_id: model.StrategyId,
+        tif: model.TimeInForce,
+        client_id: model.ClientId | None = None,
+    ) -> bool: ...
     def supports_guarded_bond_tif(
         self, client_id: model.ClientId, instrument_id: model.InstrumentId, tif: model.TimeInForce
     ) -> bool: ...

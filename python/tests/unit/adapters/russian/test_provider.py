@@ -7840,6 +7840,11 @@ def _bond_stop_strategy(
 ) -> Strategy:
     class BondStop(Strategy):
         def on_start(self) -> None:
+            supports = self.cache.supports_bond_trigger_tif
+            assert supports(bond.id, self.strategy_id, TimeInForce.GTD, client)
+            assert not supports(bond.id, self.strategy_id, TimeInForce.GTD)
+            for tif in (TimeInForce.DAY, TimeInForce.IOC, TimeInForce.FOK):
+                assert not supports(bond.id, self.strategy_id, tif, client)
             self.subscribe_quotes(bond.id)
 
         def on_quote(self, quote: QuoteTick) -> None:
@@ -8208,6 +8213,55 @@ def _bond_day_sessions(wire: str, bond: Bond, close: int = 106) -> str:
         )
         actions.insert(index, {"day_session": session})
     return json.dumps(replay)
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_mixed_bond_trigger_capabilities(scheduled: bool, explicit: bool) -> None:
+    """
+    Query the exact strategy route at startup before funding or matching.
+    """
+    bond, equity, wire = _mixed_bond_stop_portfolio(False)
+    owner = StrategyId("BONDS-001")
+    client = ClientId("MOEX") if explicit else None
+    if explicit:
+        wire = json.dumps(json.loads(wire) | {"client_id": "MOEX"})
+
+    if scheduled:
+        wire = _bond_day_sessions(wire, bond)
+
+    supported = set()
+
+    class Probe(Strategy):
+        def on_start(self) -> None:
+            check = self.cache.supports_bond_trigger_tif
+            other = None if explicit else ClientId("MOEX")
+
+            for tif in (
+                TimeInForce.GTD,
+                TimeInForce.DAY,
+                TimeInForce.IOC,
+                TimeInForce.FOK,
+                TimeInForce.GTC,
+            ):
+                assert not check(bond.id, StrategyId("OTHER-001"), tif, client)
+                assert not check(equity.id, self.strategy_id, tif, client)
+                assert not check(bond.id, self.strategy_id, tif, other)
+                if check(bond.id, self.strategy_id, tif, client):
+                    supported.add(tif)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(wire, [bond, equity])
+        engine.add_strategy(Probe(StrategyConfig(strategy_id=owner)))
+        engine.run(start=100, end=120)
+    finally:
+        engine.dispose()
+
+    expected = {TimeInForce.GTD, TimeInForce.IOC, TimeInForce.FOK}
+    if scheduled:
+        expected.add(TimeInForce.DAY)
+    assert supported == expected
 
 
 class _MixedStop(Strategy):

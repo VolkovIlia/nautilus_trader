@@ -756,6 +756,24 @@ impl Cache {
             .contains(&(instrument, strategy, client, tif))
     }
 
+    /// Check the time in force for a locally emulated bond limit on the selected route.
+    ///
+    /// Calculated routes belong to a strategy and its exact client selection. Broker
+    /// routes require an explicit client with a release guard and matching account.
+    /// This does not validate the trigger, expiry, funding or current session.
+    #[must_use]
+    pub fn supports_bond_trigger_tif(
+        &self,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        client: Option<ClientId>,
+        tif: TimeInForce,
+    ) -> bool {
+        self.supports_calculated_bond_tif(instrument, strategy, client, tif)
+            || (matches!(tif, TimeInForce::Day | TimeInForce::Ioc | TimeInForce::Fok)
+                && client.is_some_and(|id| self.supports_guarded_bond_tif(id, instrument, tif)))
+    }
+
     /// Check that a reported bond stop has a pricing route and a live release guard.
     /// The guard itself must still approve the trigger at release time.
     #[must_use]

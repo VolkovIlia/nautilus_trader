@@ -295,6 +295,21 @@ raise an error. The preview does not reserve funds, consume liquidity or send
 orders. Generic sandbox matching cannot restore open bonds without the original
 dated settlement route.
 
+### Select a local bond trigger in a strategy
+
+After the route is registered, check the intended time in force with
+`self.cache.supports_bond_trigger_tif(bond.id, self.strategy_id, tif, client_id)`
+in Python or `cache.supports_bond_trigger_tif(instrument, strategy, client, tif)`
+in Rust. Pass the same client as in the submission. In a simulation that
+registers the strategy without a client, use `None`. A broker route requires
+an explicit client, the original account and a release guard.
+
+The same check applies to stop-limit and limit-if-touched orders. Select
+the desired instruction in the strategy configuration. If it is unavailable,
+skip the order or report a configuration error. A supported instruction
+does not guarantee a current session, funds, settlement terms or admission
+at the trigger.
+
 ### Replay a local bond trigger with calculated settlement
 
 For a standalone bond strategy in BacktestEngine, BacktestNode or the

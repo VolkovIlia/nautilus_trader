@@ -3508,39 +3508,25 @@ where
         );
 
         if let Some(trigger) = order.emulation_trigger() {
-            let routed = match order.time_in_force() {
-                TimeInForce::Gtd => {
-                    order.expire_time().is_some_and(|at| ts_init < at)
-                        && core.cache_ref().has_calculated_bond_route(
-                            order.instrument_id(),
-                            strategy_id,
-                            client_id,
-                        )
-                }
-                tif @ (TimeInForce::Day | TimeInForce::Ioc | TimeInForce::Fok)
-                    if core.cache_ref().supports_calculated_bond_tif(
-                        order.instrument_id(),
-                        strategy_id,
-                        client_id,
-                        tif,
-                    ) =>
-                {
-                    order.expire_time().is_none()
-                }
-                tif @ (TimeInForce::Day | TimeInForce::Ioc | TimeInForce::Fok) => {
-                    let client =
-                        client_id.context("bond stop requires an explicit execution client")?;
-                    order.expire_time().is_none()
-                        && core.cache_ref().supports_guarded_bond_tif(
-                            client,
-                            order.instrument_id(),
-                            tif,
-                        )
-                }
-                _ => false,
+            let tif = order.time_in_force();
+            let routed = core.cache_ref().supports_bond_trigger_tif(
+                order.instrument_id(),
+                strategy_id,
+                client_id,
+                tif,
+            );
+
+            if !routed && matches!(tif, TimeInForce::Day | TimeInForce::Ioc | TimeInForce::Fok) {
+                client_id.context("bond stop requires an explicit execution client")?;
+            }
+
+            let valid_expiry = match tif {
+                TimeInForce::Gtd => order.expire_time().is_some_and(|at| ts_init < at),
+                _ => order.expire_time().is_none(),
             };
             anyhow::ensure!(
                 routed
+                    && valid_expiry
                     && matches!(
                         order.order_type(),
                         OrderType::StopLimit | OrderType::LimitIfTouched

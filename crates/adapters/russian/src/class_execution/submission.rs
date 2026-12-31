@@ -7107,13 +7107,23 @@ mod tests {
             strategy.submit_order(order, target, client, None)
         };
         assert!(submit(&mut strategy, order.clone(), Some(client)).is_err());
+        let supports = |client, tif| {
+            cache
+                .borrow()
+                .supports_bond_trigger_tif(instrument, list.strategy_id, client, tif)
+        };
         risk.register_reported_bond_client(adapter.clone()).unwrap();
+        assert!(!supports(Some(client), tif));
         assert!(submit(&mut strategy, order.clone(), Some(client)).is_err());
         cache
             .borrow_mut()
             .set_order_release_check(client, adapter.order_release_check());
         let risk = Rc::new(RefCell::new(risk));
         RiskEngine::register_msgbus_handlers(&risk);
+        assert!(supports(Some(client), tif));
+        assert!(!supports(Some(client), TimeInForce::Gtd));
+        assert!(!supports(None, tif));
+        assert!(!supports(Some(ClientId::from("OTHER")), tif));
         assert!(submit(&mut strategy, order.clone(), None).is_err());
         assert!(submit(&mut strategy, order.clone(), Some(ClientId::from("OTHER"))).is_err());
         assert!(
@@ -7139,6 +7149,7 @@ mod tests {
                 .bind_reported_bond_stop_routes(client, account, &[instrument], &[TimeInForce::Day])
                 .unwrap();
             assert!(cache.borrow().has_guarded_bond_route(client, instrument));
+            assert!(!supports(Some(client), tif));
             assert!(submit(&mut strategy, order.clone(), Some(client)).is_err());
             cache
                 .borrow_mut()
@@ -7180,6 +7191,7 @@ mod tests {
         cache
             .borrow_mut()
             .add_client_account(client, AccountId::from("TBANK_SANDBOX-other"));
+        assert!(!supports(Some(client), tif));
         held();
         cache.borrow_mut().add_client_account(client, account);
         assert!(
