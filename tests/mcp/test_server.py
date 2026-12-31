@@ -1610,3 +1610,63 @@ def test_concurrent_workers_pin_one_instrument_revision(tmp_path: Path) -> None:
         else:
             assert job.result is None
             assert job.input_sha256 is None
+
+
+@pytest.mark.asyncio
+async def test_decimal_option_history(tmp_path: Path) -> None:
+    """
+    Preserve decimal strikes across listing, coverage, research and quote reads.
+    """
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.history import register_history
+
+    from nautilus_trader.model import Bar
+    from nautilus_trader.model import BarType
+    from nautilus_trader.model import InstrumentId
+    from nautilus_trader.model import Price
+    from nautilus_trader.model import Quantity
+    from nautilus_trader.model import QuoteTick
+    from nautilus_trader.persistence import ParquetDataCatalog
+
+    identifier = "CR12.4CA7-SPBOPT.MOEX"
+    excluded = "CR12.5CA7-SPBOPT.MOEX"
+    price = Price.from_str("0.12")
+    size = Quantity.from_int(1)
+    start = 1_798_500_000_000_000_000
+    catalog = ParquetDataCatalog(str(tmp_path))
+
+    for name in (identifier, excluded):
+        kind = BarType.from_str(f"{name}-1-HOUR-LAST-EXTERNAL")
+        catalog.write_bars([Bar(kind, price, price, price, price, size, start, start)])
+        symbol = InstrumentId.from_str(name)
+        catalog.write_quotes([QuoteTick(symbol, price, price, size, size, start, start)])
+
+    invalid = {
+        "../CR12.4CA7-SPBOPT.MOEX",
+        "CR12..4CA7-SPBOPT.MOEX",
+        "CR12.4CA7-SPBOPT.RTS",
+        "CR12.4CA7-TQBR.MOEX",
+        "ABC.DEF-SPBOPT.MOEX",
+    }
+
+    server = FastMCP("options")
+    register_history(server, tmp_path, invalid | {identifier})
+    query = {"instrument_id": identifier, "interval": "1-HOUR"}
+    window = {"start_ns": str(start), "end_ns": str(start + 1)}
+    async with create_connected_server_and_client_session(server) as client:
+        rows = _content(await client.call_tool("catalog.series", {}))["result"]
+        assert rows == [query | {"kind": "bars"}]
+        coverage = _content(await client.call_tool("catalog.coverage", query))
+        assert coverage["result"] == [[str(start), str(start)]]
+        bars = await client.call_tool(
+            "research.data",
+            query | window | {"as_of_ns": str(start + 1)},
+        )
+        assert _content(bars)["rows"][0]["close"] == "0.12"
+        quotes = await client.call_tool("market.quotes", window | {"instrument_id": identifier})
+        assert len(_content(quotes)["result"]) == 1
+
+        for name in invalid | {excluded}:
+            result = await client.call_tool("catalog.coverage", query | {"instrument_id": name})
+            assert result.isError

@@ -63,6 +63,10 @@ ISS_INTERVALS = {"1-MINUTE", "10-MINUTE", "1-HOUR"}
 Nanos = Annotated[str, Field(pattern=r"^[0-9]{1,19}$")]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 DAY_NS = 86400 * 10**9
+# Fractional SPBOPT strikes include a decimal point inside the exchange code.
+_MOEX_ID = re.compile(
+    r"(?:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]*[0-9]\.[0-9][a-zA-Z0-9_-]*-SPBOPT)\.MOEX",
+)
 
 
 Kind = Literal["bars", "quotes", "trades", "depth", "status", "greeks", "funding"]
@@ -141,7 +145,7 @@ class Dataset(BaseModel):
 
 
 def _check_instrument(identifiers: set[str], instrument_id: str) -> None:
-    if instrument_id not in identifiers or not re.fullmatch(r"[a-zA-Z0-9_-]+\.MOEX", instrument_id):
+    if instrument_id not in identifiers or not _MOEX_ID.fullmatch(instrument_id):
         raise ValueError("Unknown MOEX instrument")
 
 
@@ -180,7 +184,7 @@ def _register_series(server: FastMCP, directory: Path, identifiers: set[str]) ->
                     continue
                 name = name.removesuffix(f"-{interval}-LAST-EXTERNAL")
 
-            if name in identifiers and re.fullmatch(r"[a-zA-Z0-9_-]+\.MOEX", name):
+            if name in identifiers and _MOEX_ID.fullmatch(name):
                 if offset:
                     offset -= 1
                     continue
