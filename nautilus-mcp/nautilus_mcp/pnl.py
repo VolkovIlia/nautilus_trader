@@ -34,6 +34,7 @@ from nautilus_mcp.jobs import MAX_TRIALS
 from nautilus_mcp.jobs import Job
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Queue
+from nautilus_mcp.jobs import Signal
 from nautilus_mcp.jobs import research_principal
 from nautilus_trader.analysis import CAGR
 from nautilus_trader.analysis import CalmarRatio
@@ -90,7 +91,7 @@ class CashResults(BaseModel):
     source: Literal["weekly_cash_backtest"] = "weekly_cash_backtest"
     capital_reset_each_week: Literal[True] = True
     instrument_id: str
-    signal: str
+    signal: Signal
     fast: int
     slow: int
     fee_rate: str

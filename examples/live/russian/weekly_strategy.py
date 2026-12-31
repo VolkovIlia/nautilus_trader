@@ -16,6 +16,7 @@
 Reusable long-only Nautilus strategy for weekly MOEX replay and live execution.
 """
 
+import json
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
@@ -44,6 +45,7 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
+from nautilus_trader.trading import IndicatorRules
 from nautilus_trader.trading import Strategy
 
 
@@ -54,6 +56,15 @@ SIGNAL_MAX_AGE_NS = 120_000_000_000
 
 def _whole_seconds_ns(value: datetime) -> int:
     return int(value.timestamp()) * 1_000_000_000
+
+
+def _compile_signal(signal: object) -> IndicatorRules | None:
+    if isinstance(signal, dict):
+        return IndicatorRules(json.dumps(signal, allow_nan=False))
+
+    if signal not in ("passive", "trend", "breakout", "reversion"):
+        raise ValueError("unknown cash strategy")
+    return None
 
 
 class WeeklyCashConfig(StrategyConfig):
@@ -118,8 +129,7 @@ class WeeklyCashConfig(StrategyConfig):
         if strategy_id is not None and self.strategy_id != strategy_id:
             raise ValueError("strategy identity mismatch")
 
-        if signal not in ("passive", "trend", "breakout", "reversion"):
-            raise ValueError("unknown cash strategy")
+        self.rules = _compile_signal(signal)
 
         if type(fast) is not int or type(slow) is not int or not 1 <= fast < slow:
             raise ValueError("invalid signal periods")
@@ -509,10 +519,19 @@ class WeeklyCash(Strategy):
         self.last_bar = bar.ts_event
         self._pending_exit = None
 
-    def signals(self, bar, prior_upper) -> tuple[bool, bool]:
+    def signals(self, bar, prior_upper, prior_lower) -> tuple[bool, bool]:
         """
         Evaluate entry and exit signals for the configured strategy.
         """
+        if self.weekly_config.rules is not None:
+            return self.weekly_config.rules.evaluate(
+                bar.close,
+                self.fast.value,
+                self.slow.value,
+                self.rsi.value,
+                prior_upper,
+                prior_lower,
+            )
         close = float(bar.close.as_decimal())
 
         match self.weekly_config.signal:
@@ -575,6 +594,7 @@ class WeeklyCash(Strategy):
         if bar.bar_type != self.weekly_config.bar_type or bar.ts_event <= self.last_bar:
             return
         prior_upper = self.channel.upper
+        prior_lower = self.channel.lower
         prior_initialized = self.channel.initialized
         self.update_indicators(bar)
         if bar.ts_event < self.weekly_config.first_trade or not prior_initialized:
@@ -591,7 +611,7 @@ class WeeklyCash(Strategy):
         decision_time = self.clock.timestamp_ns() if self.weekly_config.live else bar.ts_event
         finishing = decision_time >= self.weekly_config.final_exit
         finishing |= date.weekday() == 4 and date.time() >= time(16)
-        enter, exit_now = self.signals(bar, prior_upper)
+        enter, exit_now = self.signals(bar, prior_upper, prior_lower)
         self._trade_bar(bar, enter, finishing or exit_now)
 
     def _trade_bar(self, bar: Bar, enter: bool, exit_now: bool) -> None:

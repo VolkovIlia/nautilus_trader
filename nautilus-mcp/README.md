@@ -211,6 +211,26 @@ in the server TOML. Each researcher must also be a reader and have both
 `read` and `research` token scopes. Jobs are private to issuer, subject and
 OAuth client. Local stdio processes sharing a database share one local owner.
 
+For example, extend the Streamable HTTP settings above with these top-level
+keys. Replace the example revision with the worker's exact revision. Set
+`parquet` above to the same snapshot used by that worker.
+
+```toml
+jobs = "/data/research/jobs.sqlite"
+dataset = "weekly-example-v1"
+researchers = ["operator-subject"]
+sandbox_data_token_file = "/etc/nautilus/sandbox-data-token"
+```
+
+Omit the token file for offline replay. After restarting the service, renew
+the connection with both scopes. Verify `market_data=parquet` and
+`research_access=enabled`. Check `catalog.series` and `catalog.coverage` for
+each requested data kind. Read archived rows via `market.bars`, `market.trades`,
+`market.quotes` and `market.depth`. Use `research.data` for a historical bar
+cutoff and `market.history_bars` for a fresh download. The separate
+`archives.list` permission exposes stopped account journals and is unnecessary
+for market history.
+
 Use `system.configuration` to distinguish `research_access=not_configured`
 from `permission_required`. Only authorized researchers see the dataset
 and `research_worker_last_poll_ns`. An empty timestamp means no worker poll
@@ -250,6 +270,30 @@ Call `backtest.create` with a fresh `idempotency_key` and this example `trial`.
   "fee": "0.001"
 }
 ```
+
+The `signal` field accepts `passive`, `trend`, `breakout`, `reversion` or
+a pair of entry and exit rules. For example, use the following object as
+the value of `signal` for a trend breakout.
+
+```json
+{
+  "entry": {"mode": "all", "conditions": ["fast_above_slow", "close_above_channel"]},
+  "exit": {"mode": "any", "conditions": ["fast_below_slow", {"rsi_below": 20}]}
+}
+```
+
+Each group accepts one to eight distinct conditions. Use `all` for conjunction
+or `any` for disjunction. Compare the fast EMA to the slow EMA, or replace
+`channel` with `fast` or `slow` to compare the close to an EMA. Both
+`above` and `below` are strict. The EMAs and fast-period RSI include the
+completed bar. The slow-period Donchian channel excludes it. RSI thresholds
+are integers from 0 to 100. Exit takes precedence. Keep condition order
+unchanged when reusing an idempotency key or registering a tested signal.
+
+Rust `nautilus_trading::rules::IndicatorRules::from_json` and Python
+`nautilus_trader.trading.IndicatorRules(json)` validate these rules. WeeklyCash
+evaluates them without executing user code. Position sizing, forced exits and
+risk checks still apply.
 
 The fee is a fraction of turnover. WeeklyCash uses hourly bars, a 14-day
 warmup window and 300000 RUB starting cash. It checks warmup and exit coverage.
@@ -833,7 +877,7 @@ and paper operator membership plus `read`, `research`, `strategy` and
 current deployment ID. The server never accepts module names or code.
 
 1. Check `node.status` for the expected `dataset`, instrument and ready phase.
-2. Call `strategy.register` with a built-in WeeklyCash `signal`.
+2. Call `strategy.register` with a WeeklyCash preset or tested rule set.
 3. Call `strategy.configure` with the returned `registration_id` and a
    completed historical `job_id` from the same revision. The trial must
    match the instrument and signal, use the paper fee fraction `0.0005`

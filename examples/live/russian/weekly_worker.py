@@ -55,7 +55,7 @@ def evaluate(catalog: Path, trial: Trial, sender) -> None:
         result = run_fold(
             catalog,
             trial.instrument_id,
-            trial.signal,
+            trial.model_dump(mode="json")["signal"],
             trial.fast,
             trial.slow,
             trial.window(),

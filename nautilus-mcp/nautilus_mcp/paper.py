@@ -1103,7 +1103,7 @@ def _register_choices(
         idempotency_key: Key,
     ) -> registry.Registration:
         """
-        Register a built-in WeeklyCash signal on the prepared paper instrument.
+        Register a WeeklyCash signal on the prepared paper instrument.
         """
         owner = principal()
         research_principal(remote=remote)

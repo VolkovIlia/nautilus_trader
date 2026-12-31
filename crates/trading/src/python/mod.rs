@@ -22,6 +22,7 @@
 
 pub mod algorithm;
 pub mod controller;
+pub mod rules;
 pub mod sessions;
 pub mod strategy;
 
@@ -39,6 +40,7 @@ use pyo3::{prelude::*, pymodule};
 /// Returns an error if registering any module components fails.
 #[pymodule]
 pub fn trading(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<crate::rules::IndicatorRules>()?;
     m.add_class::<crate::sessions::ForexSession>()?;
     m.add_function(wrap_pyfunction!(sessions::py_fx_local_from_utc, m)?)?;
     m.add_function(wrap_pyfunction!(sessions::py_fx_next_start, m)?)?;

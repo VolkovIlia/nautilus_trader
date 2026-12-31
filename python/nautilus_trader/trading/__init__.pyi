@@ -30,6 +30,7 @@ __all__ = [
     "ImportableControllerConfig",
     "ImportableExecutionAlgorithmConfig",
     "ImportableStrategyConfig",
+    "IndicatorRules",
     "OrderBookImbalance",
     "OrderBookImbalanceConfig",
     "SplitAlgorithm",
@@ -519,6 +520,19 @@ class ImportableStrategyConfig:
     def __new__(
         cls, strategy_path: str, config_path: str, config: dict
     ) -> ImportableStrategyConfig: ...
+
+@typing.final
+class IndicatorRules:
+    def __new__(cls, json: str) -> IndicatorRules: ...
+    def evaluate(
+        self,
+        close: model.Price,
+        fast: float,
+        slow: float,
+        rsi: float,
+        prior_upper: float,
+        prior_lower: float,
+    ) -> tuple[bool, bool]: ...
 
 @typing.final
 class OrderBookImbalance:

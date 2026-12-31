@@ -17,6 +17,7 @@ Evaluate bounded grids of independently funded weekly cash backtests.
 """
 
 import asyncio
+import json
 from datetime import date
 from datetime import timedelta
 from decimal import Decimal
@@ -152,7 +153,17 @@ def _pnl(job: Job) -> Decimal:
 
 
 def _identity(trial: Trial) -> tuple[str, int, int, Decimal]:
-    return trial.signal, trial.fast, trial.slow, Decimal(trial.fee)
+    if isinstance(trial.signal, str):
+        signal = trial.signal
+    else:
+        # Keep the original payload for replay, but compare commutative groups by content.
+        rules = trial.signal.model_dump(mode="json")
+        for group in rules.values():
+            group["conditions"].sort(key=json.dumps)
+            if len(group["conditions"]) == 1:
+                group["mode"] = "all"
+        signal = json.dumps(rules, sort_keys=True)
+    return signal, trial.fast, trial.slow, Decimal(trial.fee)
 
 
 def _folds(jobs: list[Job], training: int) -> list[Fold]:

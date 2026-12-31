@@ -57,7 +57,7 @@ class Configuration(Registration):
     job_id: JobId
     trial: Trial
 
-    def candidate(self) -> dict[str, str | int]:
+    def candidate(self) -> dict[str, str | int | dict[str, object]]:
         """
         Forward only the parameters consumed by WeeklyCashConfig.from_candidate.
         """
@@ -72,7 +72,7 @@ class Configuration(Registration):
 
         return {
             "instrument": self.instrument_id,
-            "signal": self.signal,
+            "signal": self.trial.model_dump(mode="json")["signal"],
             "fast": self.trial.fast,
             "slow": self.trial.slow,
         }
@@ -157,7 +157,13 @@ def register(
     """
     Persist a signal without granting permission to start the deployment.
     """
-    return _save(db, owner, key, json.dumps(["register", entry.signal]), entry)
+    return _save(
+        db,
+        owner,
+        key,
+        json.dumps(["register", entry.model_dump(mode="json")["signal"]]),
+        entry,
+    )
 
 
 def configure(

@@ -27,18 +27,82 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 from typing import Literal
+from typing import Self
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import model_validator
 
 from nautilus_mcp.history import READ
+from nautilus_trader.trading import IndicatorRules
+
+
+Threshold = Annotated[int, Field(ge=0, le=100, strict=True)]
+
+
+class RsiAbove(BaseModel, extra="forbid", frozen=True):
+    """
+    Require RSI strictly above a threshold.
+    """
+
+    rsi_above: Threshold
+
+
+class RsiBelow(BaseModel, extra="forbid", frozen=True):
+    """
+    Require RSI strictly below a threshold.
+    """
+
+    rsi_below: Threshold
+
+
+Condition = (
+    Literal[
+        "fast_above_slow",
+        "fast_below_slow",
+        "close_above_fast",
+        "close_below_fast",
+        "close_above_slow",
+        "close_below_slow",
+        "close_above_channel",
+        "close_below_channel",
+    ]
+    | RsiAbove
+    | RsiBelow
+)
+
+
+class RuleGroup(BaseModel, extra="forbid", frozen=True):
+    """
+    Combine strict comparisons using the previous bar's channel boundaries.
+    """
+
+    mode: Literal["all", "any"]
+    conditions: Annotated[tuple[Condition, ...], Field(min_length=1, max_length=8)]
+
+
+class Rules(BaseModel, extra="forbid", frozen=True):
+    """
+    Describe WeeklyCash signals with exit taking precedence over entry.
+    """
+
+    entry: RuleGroup
+    exit: RuleGroup
+
+    @model_validator(mode="after")
+    def validate_rules(self) -> Self:
+        """
+        Reject invalid combinations before scheduling a worker.
+        """
+        IndicatorRules(self.model_dump_json())
+        return self
 
 
 MAX_TRIALS = 64
-Signal = Literal["passive", "trend", "reversion", "breakout"]
+Signal = Literal["passive", "trend", "reversion", "breakout"] | Rules
 Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9._-]{1,128}$")]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 

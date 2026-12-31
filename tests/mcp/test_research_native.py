@@ -316,3 +316,28 @@ async def test_hypothesis_runs_native_weekly_worker(
         assert Decimal(week["baseline_pnl_rub"]) < 0
         assert Decimal(report["total_excess_rub"]) == -Decimal(week["baseline_pnl_rub"])
         assert report["exceeded_threshold"] is True
+
+
+@pytest.mark.asyncio
+async def test_hypothesis_rejects_reordered_equivalent_rules(tmp_path: Path) -> None:
+    """
+    Compare groups independently of order and singleton mode.
+    """
+    queue = Queue(tmp_path / "jobs.sqlite", "v1")
+    entry = ["fast_above_slow", {"rsi_above": 35}]
+
+    signal = {
+        "entry": {"mode": "all", "conditions": entry},
+        "exit": {"mode": "any", "conditions": ["close_below_fast"]},
+    }
+
+    equivalent = {
+        "entry": {"mode": "all", "conditions": entry[::-1]},
+        "exit": {"mode": "all", "conditions": ["close_below_fast"]},
+    }
+
+    experiment = EXPERIMENT | {"candidate": CANDIDATE | {"signal": signal}}
+    duplicate = experiment | {"baseline": BASELINE | {"signal": equivalent}}
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        assert (await client.call_tool("research.hypothesis", duplicate)).isError
+        assert not (await client.call_tool("research.hypothesis", experiment)).isError

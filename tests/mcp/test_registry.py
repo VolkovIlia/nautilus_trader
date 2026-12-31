@@ -106,22 +106,22 @@ async def _call(client: ClientSession, name: str, args: dict) -> dict:
     return response.structuredContent
 
 
-async def _backtest(client: ClientSession, queue: Queue, catalog: Path) -> str:
+async def _backtest(client: ClientSession, queue: Queue, catalog: Path, trial: dict) -> str:
     from examples.live.russian.weekly_worker import run_one
 
-    created = await _call(client, "backtest.create", {"trial": TRIAL, "idempotency_key": "create"})
+    created = await _call(client, "backtest.create", {"trial": trial, "idempotency_key": "create"})
     job_id = created["job_id"]
     await _call(client, "backtest.run", {"job_id": job_id, "idempotency_key": "enqueue"})
     assert run_one(queue, catalog)
     job = await _call(client, "backtest.result", {"job_id": job_id})
     assert job["status"] == "completed"
-    assert job["trial"] == TRIAL
+    assert job["trial"] == trial
     assert job["result"]["closed_positions"] == 1
     assert job["result"]["denied_orders"] == 0
     return job_id
 
 
-def _worker(path: Path, job_id: str) -> None:
+def _worker(path: Path, job_id: str, trial: dict) -> None:
     from nautilus_mcp.paper import run_configured_paper_node
     from nautilus_mcp.registry import Configuration
 
@@ -136,7 +136,7 @@ def _worker(path: Path, job_id: str) -> None:
     def make_strategy(config: Configuration) -> WeeklyCash:
         assert config.job_id == job_id
         assert config.dataset == DATASET
-        assert config.trial.model_dump(mode="json") == TRIAL
+        assert config.trial.model_dump(mode="json") == trial
         # Keep the node before the first trading session, without a market data client.
         today = datetime.now(tz=MOSCOW).replace(hour=0, minute=0, second=0, microsecond=0)
         monday = today + timedelta(days=7 - today.weekday())
@@ -172,21 +172,33 @@ def _worker(path: Path, job_id: str) -> None:
         assert instance.failure is None
         settings = instance.weekly_config
         assert str(settings.instrument_id) == INSTRUMENT
-        assert settings.signal == TRIAL["signal"]
-        assert settings.fast == TRIAL["fast"]
-        assert settings.slow == TRIAL["slow"]
+        assert settings.signal == trial["signal"]
+        assert settings.fast == trial["fast"]
+        assert settings.slow == trial["slow"]
     finally:
         node.dispose()
 
 
+@pytest.mark.parametrize(
+    "signal",
+    [
+        "trend",
+        {
+            "entry": {"mode": "all", "conditions": ["fast_above_slow", "close_above_channel"]},
+            "exit": {"mode": "any", "conditions": ["fast_below_slow", {"rsi_below": 20}]},
+        },
+    ],
+)
 @pytest.mark.asyncio
 async def test_registered_weekly_cash_runs_on_live_node(
+    signal: str | dict,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Run BacktestNode and start exactly one matching paper strategy after configuration.
     """
+    trial = TRIAL | {"signal": signal}
     monkeypatch.syspath_prepend(str(EXAMPLES))
     catalog = tmp_path / "catalog"
     _catalog(catalog)
@@ -196,8 +208,8 @@ async def test_registered_weekly_cash_runs_on_live_node(
     register_jobs(server, queue, {INSTRUMENT}, remote=False)
     register_paper(server, path, queue=queue, instruments={INSTRUMENT})
     async with create_connected_server_and_client_session(server) as client:
-        job_id = await _backtest(client, queue, catalog)
-        worker = asyncio.create_task(asyncio.to_thread(_worker, path, job_id))
+        job_id = await _backtest(client, queue, catalog, trial)
+        worker = asyncio.create_task(asyncio.to_thread(_worker, path, job_id, trial))
         ready = await _wait(client, "phase", "ready")
         target = {"deployment_id": ready["deployment_id"]}
         try:
@@ -205,11 +217,11 @@ async def test_registered_weekly_cash_runs_on_live_node(
             assert ready["configuration_id"] is None
             start = target | {"idempotency_key": "premature"}
             assert (await client.call_tool("strategy.start", start)).isError
-            register = target | {"signal": "trend", "idempotency_key": "register"}
+            register = target | {"signal": signal, "idempotency_key": "register"}
             registered = await _call(client, "strategy.register", register)
             assert await _call(client, "strategy.register", register) == registered
             assert registered["instrument_id"] == INSTRUMENT
-            assert registered["signal"] == TRIAL["signal"]
+            assert registered["signal"] == trial["signal"]
             conflict = register | {"signal": "passive"}
             assert (await client.call_tool("strategy.register", conflict)).isError
             other = await _call(
@@ -231,7 +243,7 @@ async def test_registered_weekly_cash_runs_on_live_node(
             assert (await client.call_tool("strategy.configure", mismatch)).isError
             configured = await _call(client, "strategy.configure", configure)
             assert await _call(client, "strategy.configure", configure) == configured
-            assert configured["trial"] == TRIAL
+            assert configured["trial"] == trial
             assert configured["job_id"] == job_id
             assert configured["registration_id"] == registered["registration_id"]
             configuration_id = configured["configuration_id"]
@@ -251,3 +263,35 @@ async def test_registered_weekly_cash_runs_on_live_node(
             await worker
 
         await _wait(client, "phase", "stopped")
+
+
+@pytest.mark.parametrize(
+    "conditions",
+    [
+        [],
+        ["fast_above_slow"] * 2,
+        ["execute()"],
+        [{"rsi_above": True}],
+        [{"rsi_below": 101}],
+        [{"rsi_below": 20, "order": "buy"}],
+        [{"rsi_above": i} for i in range(9)],
+    ],
+)
+@pytest.mark.asyncio
+async def test_invalid_signal_rejected_before_enqueue(tmp_path: Path, conditions: list) -> None:
+    """
+    Reject invalid expressions at the MCP boundary.
+    """
+    server = FastMCP("weekly")
+    queue = Queue(tmp_path / "jobs.sqlite", DATASET)
+    register_jobs(server, queue, {INSTRUMENT}, remote=False)
+
+    signal = {
+        "entry": {"mode": "all", "conditions": conditions},
+        "exit": {"mode": "any", "conditions": ["close_below_fast"]},
+    }
+
+    args = {"trial": TRIAL | {"signal": signal}, "idempotency_key": "create"}
+    async with create_connected_server_and_client_session(server) as client:
+        assert (await client.call_tool("backtest.create", args)).isError
+        assert not (await client.call_tool("backtest.create", args | {"trial": TRIAL})).isError

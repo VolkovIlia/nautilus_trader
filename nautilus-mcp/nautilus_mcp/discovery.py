@@ -186,7 +186,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
     "execution": {
         "node.status": "Verify the paper deployment ID and current state.",
         "node.start": "Start the prepared paper node and its fixed strategy together.",
-        "strategy.register": "On a dataset-enabled worker register one built-in signal.",
+        "strategy.register": "On a dataset-enabled worker register a preset or indicator rules.",
         "strategy.configure": "Freeze a matching completed job. Verify the fee and parameters.",
         "strategy.start": "Start only the prepared paper strategy once when authorized.",
         "risk.halt": "Halt new orders. This deployment cannot resume after a halt.",
