@@ -514,7 +514,10 @@ impl GreeksCalculator {
         });
 
         if let (Some(at), Some(pos)) = (cutoff, &position) {
-            check_position_at(&instrument, pos, at)?;
+            anyhow::ensure!(
+                pos.history_visible_at(&instrument, at),
+                "Position unavailable at MOEX valuation time for {instrument_id}",
+            );
         }
 
         if instrument.instrument_class() != InstrumentClass::Option {
@@ -1790,34 +1793,6 @@ impl GreeksCalculator {
 struct IndexPrices {
     index: Option<f64>,
     volatility: Option<f64>,
-}
-
-fn check_position_at(
-    instrument: &InstrumentAny,
-    position: &Position,
-    at: UnixNanos,
-) -> anyhow::Result<()> {
-    let visible = |event, receipt| instrument.accepts_price_time(event, receipt) && receipt <= at;
-    anyhow::ensure!(
-        position.instrument_id == instrument.id()
-            && visible(position.ts_opened, position.ts_init)
-            && position.ts_last <= at
-            && position
-                .events
-                .iter()
-                .all(|fill| visible(fill.ts_event, fill.ts_init))
-            && position
-                .adjustments
-                .iter()
-                .all(|item| visible(item.ts_event, item.ts_init))
-            && position
-                .fill_voids
-                .iter()
-                .all(|item| visible(item.event.ts_event, item.event.ts_init)),
-        "Position unavailable at MOEX valuation time for {}",
-        instrument.id()
-    );
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]

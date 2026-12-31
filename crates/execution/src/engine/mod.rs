@@ -5028,12 +5028,16 @@ impl ExecutionEngine {
             return;
         }
 
-        let conflict = Self::conflicting_contract_position(&self.cache.borrow(), &command);
+        let conflict = Self::conflicting_contract_position_at(
+            &self.cache.borrow(),
+            &command,
+            Some(self.clock.borrow().timestamp_ns()),
+        );
 
         if let Some(id) = conflict {
             self.deny_routed_command(
                 command,
-                &format!("Open position outside contract lifetime for {id}"),
+                &format!("Open position outside contract lifetime or unavailable at decision time for {id}"),
             );
             return;
         }
@@ -5563,6 +5567,16 @@ impl ExecutionEngine {
         cache: &Cache,
         command: &TradingCommand,
     ) -> Option<InstrumentId> {
+        Self::conflicting_contract_position_at(cache, command, None)
+    }
+
+    /// Checks the routed account's MOEX positions at the risk or dispatch clock.
+    #[must_use]
+    pub fn conflicting_contract_position_at(
+        cache: &Cache,
+        command: &TradingCommand,
+        cutoff: Option<UnixNanos>,
+    ) -> Option<InstrumentId> {
         let account = std::cell::OnceCell::new();
         let conflict = |id: InstrumentId| {
             if id.venue.as_str() != "MOEX" {
@@ -5570,7 +5584,7 @@ impl ExecutionEngine {
             }
             let owner = account.get_or_init(|| Self::contract_account(cache, command));
             cache
-                .has_contract_position_conflict(&id, *owner)
+                .has_contract_position_conflict_at(&id, *owner, cutoff)
                 .then_some(id)
         };
 

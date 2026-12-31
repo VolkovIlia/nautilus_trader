@@ -420,6 +420,23 @@ It waits for a valid observation if the latest one is outside this window.
 An opening from an earlier issue blocks settlement. Physical delivery also
 checks existing positions in the underlying on the receiving account.
 
+Use `position.history_visible_at(instrument, cutoff_ns)` in Python or
+`Position::history_visible_at` in Rust to check the retained events before
+using a position. The cutoff includes receipts at that instant. An earlier
+fill, adjustment or void received later invalidates the check even when
+the latest fill was already visible. MOEX derivative greeks, option expiry
+and physical delivery into an existing MOEX futures position apply this
+check. Purged history cannot be reconstructed by this method.
+
+Risk admission, dispatch and emulated release check the routed account's
+MOEX derivative positions at their own clocks. If a position event is
+unavailable, the emulator holds the order for another trigger. Risk and
+execution deny entry or amendment. Cancellation remains available. Pass
+`cutoff_ns` to Python `cache.has_contract_position_conflict` or
+`cache.can_release_order` for the same check. In Rust, pass `Some(cutoff)`
+to `Cache::has_contract_position_conflict_at` or `Cache::can_release_order_at`.
+Omitting the cutoff preserves the original issue check.
+
 For registered MOEX futures, `instrument_greeks` uses the strategy clock
 when you omit `ts_event`. A quote received after the valuation time or
 a contract outside its active lifetime cannot supply a price. The same

@@ -70,6 +70,7 @@ def _make_fill(
     currency: object = None,
     event_id: object = None,
     ts_event: object = 0,
+    ts_init: int = 0,
 ) -> object:
     if instrument is None:
         instrument = AUDUSD_SIM
@@ -96,7 +97,7 @@ def _make_fill(
         liquidity_side=LiquiditySide.TAKER,
         event_id=event_id,
         ts_event=ts_event,
-        ts_init=0,
+        ts_init=ts_init,
         reconciliation=False,
         position_id=None if position_id is None else PositionId(position_id),
         commission=Money.from_str_exact(commission),
@@ -119,6 +120,19 @@ def short_position() -> object:
     """
     fill = _make_fill(order_side=OrderSide.SELL)
     return Position(instrument=AUDUSD_SIM, fill=fill)
+
+
+def test_position_history_visible_at_uses_each_receipt() -> None:
+    """
+    Reject late intermediate fills and mismatched instrument definitions.
+    """
+    position = Position(AUDUSD_SIM, _make_fill())
+    position.apply(_make_fill(trade_id="late", ts_event=1, ts_init=5))
+    position.apply(_make_fill(trade_id="next", ts_event=2, ts_init=2))
+
+    assert not position.history_visible_at(AUDUSD_SIM, 4)
+    assert position.history_visible_at(AUDUSD_SIM, cutoff_ns=5)
+    assert not position.history_visible_at(GBPUSD_SIM, 5)
 
 
 def test_position_rejects_missing_position_id() -> None:

@@ -1631,6 +1631,22 @@ impl<'a> CacheApi<'a> {
             .has_contract_position_conflict(instrument_id, account_id)
     }
 
+    /// Checks the MOEX issue and optionally the visibility of retained position events.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache is already mutably borrowed.
+    #[must_use]
+    pub fn has_contract_position_conflict_at(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: Option<&AccountId>,
+        cutoff: Option<UnixNanos>,
+    ) -> bool {
+        self.cache()
+            .has_contract_position_conflict_at(instrument_id, account_id, cutoff)
+    }
+
     /// Checks dispatched, in-flight and open orders for a different MOEX issue.
     ///
     /// # Panics

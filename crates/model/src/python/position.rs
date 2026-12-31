@@ -354,6 +354,22 @@ impl Position {
         self.events.len()
     }
 
+    /// Checks the retained position history against an inclusive receipt cutoff.
+    ///
+    /// MOEX derivative events must also belong to the supplied issue. Settlement closes
+    /// may occur at expiration. This checks retained evidence only and cannot reconstruct
+    /// purged history or establish that a broker supplied every event.
+    #[pyo3(name = "history_visible_at")]
+    fn py_history_visible_at(
+        &self,
+        py: Python,
+        instrument: Py<PyAny>,
+        cutoff_ns: u64,
+    ) -> PyResult<bool> {
+        let instrument = pyobject_to_instrument_any(py, instrument)?;
+        Ok(self.history_visible_at(&instrument, cutoff_ns.into()))
+    }
+
     /// Returns whether the position is currently open (has quantity and no close timestamp).
     #[getter]
     #[pyo3(name = "is_open")]

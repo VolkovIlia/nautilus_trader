@@ -166,15 +166,19 @@ impl PyCache {
     ///
     /// Reported bond stops require the original account and a guard. This snapshot
     /// does not reserve the client or replace risk and execution admission.
-    #[pyo3(name = "can_release_order", signature = (order, client_id=None))]
+    #[pyo3(name = "can_release_order", signature = (order, client_id=None, cutoff_ns=None))]
     fn py_can_release_order(
         &self,
         py: Python,
         order: Py<PyAny>,
         client_id: Option<ClientId>,
+        cutoff_ns: Option<u64>,
     ) -> PyResult<bool> {
         let order = pyobject_to_order_any(py, order)?;
-        Ok(self.0.borrow().can_release_order(client_id, &order))
+        Ok(self
+            .0
+            .borrow()
+            .can_release_order_at(client_id, &order, cutoff_ns.map(Into::into)))
     }
 
     /// Return the writer's observed health, or None without a reporting backing.
@@ -699,15 +703,18 @@ impl PyCache {
     }
 
     /// Checks open positions against the registered MOEX issue across one or all accounts.
-    #[pyo3(name = "has_contract_position_conflict", signature = (instrument_id, account_id=None))]
+    #[pyo3(name = "has_contract_position_conflict", signature = (instrument_id, account_id=None, cutoff_ns=None))]
     fn py_has_contract_position_conflict(
         &self,
         instrument_id: InstrumentId,
         account_id: Option<AccountId>,
+        cutoff_ns: Option<u64>,
     ) -> bool {
-        self.0
-            .borrow()
-            .has_contract_position_conflict(&instrument_id, account_id.as_ref())
+        self.0.borrow().has_contract_position_conflict_at(
+            &instrument_id,
+            account_id.as_ref(),
+            cutoff_ns.map(Into::into),
+        )
     }
 
     /// Checks dispatched, in-flight and open orders for a different MOEX issue.
@@ -2882,13 +2889,18 @@ impl Cache {
 
     /// Returns whether an open position belongs to a different MOEX contract issue.
     /// Without a resolved account, check every account holding the symbol.
-    #[pyo3(name = "has_contract_position_conflict", signature = (instrument_id, account_id=None))]
+    #[pyo3(name = "has_contract_position_conflict", signature = (instrument_id, account_id=None, cutoff_ns=None))]
     fn py_has_contract_position_conflict(
         &self,
         instrument_id: InstrumentId,
         account_id: Option<AccountId>,
+        cutoff_ns: Option<u64>,
     ) -> bool {
-        self.has_contract_position_conflict(&instrument_id, account_id.as_ref())
+        self.has_contract_position_conflict_at(
+            &instrument_id,
+            account_id.as_ref(),
+            cutoff_ns.map(Into::into),
+        )
     }
 
     /// Checks outstanding orders for a different MOEX issue on one or all accounts.

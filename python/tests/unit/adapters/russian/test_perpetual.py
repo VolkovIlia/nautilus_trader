@@ -1334,6 +1334,10 @@ def test_moex_contract_open_position_valuation() -> None:
                 return
 
             (position,) = self.cache.positions_open(instrument_id=contract.id)
+            assert position.history_visible_at(contract, 150)
+            assert not position.history_visible_at(contract, 149)
+            assert self.cache.has_contract_position_conflict(contract.id, cutoff_ns=149)
+            assert not self.cache.has_contract_position_conflict(contract.id, cutoff_ns=150)
             seen.append(
                 (
                     position.quantity,

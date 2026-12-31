@@ -743,13 +743,16 @@ impl RiskEngine {
             return;
         }
 
-        let conflict =
-            ExecutionEngine::conflicting_contract_position(&self.cache.borrow(), &command);
+        let conflict = ExecutionEngine::conflicting_contract_position_at(
+            &self.cache.borrow(),
+            &command,
+            Some(self.clock.borrow().timestamp_ns()),
+        );
 
         if let Some(id) = conflict {
             self.deny_command(
                 command,
-                &format!("Open position outside contract lifetime for {id}"),
+                &format!("Open position outside contract lifetime or unavailable at decision time for {id}"),
             );
             return;
         }

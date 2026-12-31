@@ -129,10 +129,7 @@ impl OrderMatchingEngine {
         if self.instrument.moex_derivative_lifetime().is_some() {
             for position in &positions {
                 anyhow::ensure!(
-                    self.instrument
-                        .accepts_price_time(position.ts_opened, position.ts_init)
-                        && position.ts_init <= ts_now
-                        && position.ts_last <= ts_now,
+                    position.history_visible_at(&self.instrument, ts_now),
                     "Option position {} is unavailable for {instrument_id} at {ts_now}",
                     position.id,
                 );
@@ -422,10 +419,20 @@ impl OrderMatchingEngine {
 
         let account_type = {
             let cache = self.cache.borrow();
-            anyhow::ensure!(
-                !cache.has_contract_position_conflict(&underlying_id, Some(&position.account_id)),
-                "Cannot deliver {underlying_id} into a position from a different contract",
-            );
+            if underlying_instrument.moex_derivative_lifetime().is_some() {
+                let open = cache.positions_open_refs(
+                    None,
+                    Some(&underlying_id),
+                    None,
+                    Some(&position.account_id),
+                    None,
+                );
+                anyhow::ensure!(
+                    open.iter()
+                        .all(|held| held.history_visible_at(underlying_instrument, ts_now)),
+                    "Cannot deliver {underlying_id} into a position from a different contract or with unavailable history",
+                );
+            }
             let account = cache.account_ref(&position.account_id);
             if futures_style {
                 if let Some(close) = cache.instrument_expiry_close(&underlying_id)

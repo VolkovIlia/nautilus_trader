@@ -1120,6 +1120,17 @@ impl Cache {
         id: &InstrumentId,
         account: Option<&AccountId>,
     ) -> bool {
+        self.has_contract_position_conflict_at(id, account, None)
+    }
+
+    /// Checks the MOEX issue and optionally the visibility of retained position events.
+    #[must_use]
+    pub fn has_contract_position_conflict_at(
+        &self,
+        id: &InstrumentId,
+        account: Option<&AccountId>,
+        cutoff: Option<UnixNanos>,
+    ) -> bool {
         let Some(instrument) = self.instrument(id) else {
             return false;
         };
@@ -1127,8 +1138,9 @@ impl Cache {
             && self
                 .positions_open_refs(None, Some(id), None, account, None)
                 .iter()
-                .any(|position| {
-                    !instrument.accepts_price_time(position.ts_opened, position.ts_init)
+                .any(|position| match cutoff {
+                    Some(at) => !position.history_visible_at(instrument, at),
+                    None => !instrument.accepts_price_time(position.ts_opened, position.ts_init),
                 })
     }
 
@@ -1196,6 +1208,17 @@ impl Cache {
     /// or replace risk and execution admission.
     #[must_use]
     pub fn can_release_order(&self, client_id: Option<ClientId>, order: &OrderAny) -> bool {
+        self.can_release_order_at(client_id, order, None)
+    }
+
+    /// Checks release conditions with an optional receipt cutoff for MOEX positions.
+    #[must_use]
+    pub fn can_release_order_at(
+        &self,
+        client_id: Option<ClientId>,
+        order: &OrderAny,
+        cutoff: Option<UnixNanos>,
+    ) -> bool {
         if order.emulation_trigger().is_some()
             && !self.reported_bond_routes.is_empty()
             && let Some(owner) = self
@@ -1236,7 +1259,7 @@ impl Cache {
 
         let owner = client.and_then(|id| self.account_id_for_client(id));
 
-        if self.has_contract_position_conflict(&order.instrument_id(), owner)
+        if self.has_contract_position_conflict_at(&order.instrument_id(), owner, cutoff)
             || self.has_contract_order_conflict(&order.instrument_id(), owner)
         {
             return false;

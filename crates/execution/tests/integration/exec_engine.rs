@@ -30671,6 +30671,7 @@ fn nack_order_fill_void(fill: &OrderFilled, voided_qty: Quantity) -> OrderFillVo
 #[case::queued_at_expiry(19, 20, false, None, 10)]
 #[case::prior_position(11, 12, false, Some(9), 10)]
 #[case::current_position(11, 12, true, Some(10), 10)]
+#[case::unreceived_position(11, 11, false, Some(10), 10)]
 #[case::prior_order(11, 12, false, None, 9)]
 fn test_moex_contract_lifetime_before_dispatch(
     #[case] decision: u64,

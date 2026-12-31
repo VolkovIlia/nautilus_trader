@@ -92,7 +92,10 @@ class Cache:
         self, client_id: model.ClientId, instrument_id: model.InstrumentId, tif: model.TimeInForce
     ) -> bool: ...
     def can_release_order(
-        self, order: typing.Any, client_id: model.ClientId | None = None
+        self,
+        order: typing.Any,
+        client_id: model.ClientId | None = None,
+        cutoff_ns: int | None = None,
     ) -> bool: ...
     def persistence_healthy(self) -> bool | None: ...
     def reset(self) -> None: ...
@@ -206,7 +209,10 @@ class Cache:
         self, instrument_id: model.InstrumentId
     ) -> tuple[bool, bool] | None: ...
     def has_contract_position_conflict(
-        self, instrument_id: model.InstrumentId, account_id: model.AccountId | None = None
+        self,
+        instrument_id: model.InstrumentId,
+        account_id: model.AccountId | None = None,
+        cutoff_ns: int | None = None,
     ) -> bool: ...
     def has_contract_order_conflict(
         self, instrument_id: model.InstrumentId, account_id: model.AccountId | None = None

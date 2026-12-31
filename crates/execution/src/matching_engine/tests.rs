@@ -3738,7 +3738,13 @@ fn test_moex_option_expiry_price(
 }
 
 #[rstest]
-fn test_moex_delivery_rejects_earlier_underlying_issue() {
+#[case::prior_issue(0, 0, "different contract")]
+#[case::unreceived(1, 3, "unavailable history")]
+fn test_moex_delivery_rejects_unavailable_underlying_position(
+    #[case] event: u64,
+    #[case] receipt: u64,
+    #[case] reason: &str,
+) {
     let mut future = futures_contract_es(Some(1.into()), Some(5.into()));
     future.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
     let mut option = option_contract_appl();
@@ -3750,18 +3756,52 @@ fn test_moex_delivery_rejects_earlier_underlying_issue() {
     let underlying = InstrumentAny::FuturesContract(future);
     let mut engine = option_settlement_engine(option.into(), underlying.clone(), "2");
     let id = PositionId::from("PREVIOUS-FUTURE");
-    let (_, fill) = pending_position_fill(&underlying, id, "PREVIOUS", OrderSide::Buy, "1");
+    let (_, mut fill) = pending_position_fill(&underlying, id, "PREVIOUS", OrderSide::Buy, "1");
+    fill.ts_event = event.into();
+    fill.ts_init = receipt.into();
     engine
         .cache
         .borrow_mut()
         .add_position(&Position::new(&underlying, fill), OmsType::Netting)
         .unwrap();
 
-    assert_option_settlement_error(&mut engine, "different contract", "2");
+    assert_option_settlement_error(&mut engine, reason, "2");
     assert_eq!(
         engine.cache.borrow().position_ref(&id).unwrap().quantity,
         Quantity::from(1)
     );
+}
+
+#[rstest]
+fn test_moex_option_expiry_rejects_unreceived_intermediate_fill() {
+    let underlying = equity_aapl();
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("SiM8C-SPBOPT.MOEX");
+    option.underlying_instrument_id = Some(underlying.id);
+    option.activation_ns = 0.into();
+    option.expiration_ns = 5.into();
+    option.settlement_type = Some(SettlementType::Cash);
+    let mut engine = option_settlement_engine(option.into(), underlying.into(), "2");
+    let id = PositionId::from("OPTION-POSITION");
+
+    for (name, event, receipt) in [("LATE", 2_u64, 6_u64), ("LAST", 3, 3)] {
+        let (_, mut fill) =
+            pending_position_fill(&engine.instrument, id, name, OrderSide::Buy, "1");
+        fill.ts_event = UnixNanos::from(event);
+        fill.ts_init = UnixNanos::from(receipt);
+        engine
+            .cache
+            .borrow_mut()
+            .position_mut(&id)
+            .unwrap()
+            .try_apply(&fill)
+            .unwrap();
+    }
+
+    assert_option_settlement_error_at(&mut engine, "is unavailable", "4", 5.into());
+    let cache = engine.cache.borrow();
+    let position = cache.position_ref(&id).unwrap();
+    assert!(position.history_visible_at(&engine.instrument, 6.into()));
 }
 
 #[rstest]

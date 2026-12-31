@@ -20033,6 +20033,66 @@ fn test_moex_contract_prior_position_before_risk_bypass(
 }
 
 #[rstest]
+#[case::late_same_account("SIM-002", 12, false)]
+#[case::visible_same_account("SIM-002", 11, true)]
+#[case::late_other_account("SIM-001", 12, true)]
+fn test_moex_contract_position_receipt_before_risk_bypass(
+    #[case] owner: &str,
+    #[case] receipt: u64,
+    #[case] allowed: bool,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let instrument = InstrumentAny::FuturesContract(contract);
+    let (registered, orders, mut list) =
+        submit_order_list_for_accounts(&instrument, None, Some("BRAVO"));
+    list.ts_init = 11.into();
+    let fill = OrderFilledSpec::builder()
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("OPEN"))
+        .position_id(PositionId::from("P-OPEN"))
+        .trade_id(TradeId::from("T-OPEN"))
+        .account_id(AccountId::from(owner))
+        .order_side(OrderSide::Buy)
+        .last_qty(Quantity::from(1))
+        .last_px(Price::from("10.00"))
+        .currency(Currency::USD())
+        .ts_event(10.into())
+        .ts_init(receipt.into())
+        .build();
+    let now = UnixNanos::from(11);
+    {
+        let mut cache = registered.cache().borrow_mut();
+        cache
+            .add_position_without_order(&Position::new(&instrument, fill), OmsType::Netting)
+            .unwrap();
+        assert_eq!(
+            cache.can_release_order_at(Some(ClientId::from("BRAVO")), &orders[0], Some(now)),
+            allowed,
+        );
+    }
+
+    let clock = VirtualClock::new();
+    clock.set_time(now);
+    let mut risk = get_risk_engine(
+        Some(Rc::clone(registered.cache())),
+        None,
+        Some(Rc::new(RefCell::new(clock))),
+        true,
+    );
+    risk.execute(TradingCommand::SubmitOrderList(list));
+    let commands = get_execute_order_event_handler_messages(&execute_order_event_handler);
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    assert_eq!(commands.len(), usize::from(allowed));
+    assert_eq!(
+        order_list_denials(&events).len(),
+        if allowed { 0 } else { 2 }
+    );
+}
+
+#[rstest]
 #[case::prior_issue(9, true)]
 #[case::current_issue(10, false)]
 fn test_moex_contract_working_order_blocks_only_its_account(

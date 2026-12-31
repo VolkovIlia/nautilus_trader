@@ -4593,6 +4593,65 @@ mod tests {
     }
 
     #[rstest]
+    fn moex_stop_waits_for_position_receipt(mut instrument: CryptoPerpetual) {
+        let (clock, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.position_receipt");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.position_receipt");
+        instrument.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+        instrument.lot_size = Quantity::from(1);
+        let mut future = nautilus_model::instruments::stubs::futures_contract_es(
+            Some(90.into()),
+            Some(110.into()),
+        );
+        future.id = instrument.id;
+        let contract = InstrumentAny::FuturesContract(future);
+        cache.borrow_mut().add_instrument(contract.clone()).unwrap();
+        set_trigger_time(&clock, 100);
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id)
+            .ts_init(100.into())
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("100.00"))
+            .quantity(Quantity::from(2))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+
+        let entry = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from("PRIOR"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .build();
+        let mut fill: OrderFilled = OrderFilledTestBuilder::new(&entry, &contract)
+            .trade_id(TradeId::from("T-ENTRY"))
+            .position_id(PositionId::from("P-ENTRY"))
+            .last_qty(Quantity::from(1))
+            .last_px(Price::from("99.00"))
+            .ts_event(100.into())
+            .build()
+            .into();
+        fill.ts_init = 102.into();
+        cache
+            .borrow_mut()
+            .add_position_without_order(&Position::new(&contract, fill), OmsType::Netting)
+            .unwrap();
+
+        for now in [101_u64, 102] {
+            set_trigger_time(&clock, now);
+            let mut tick = create_quote_tick(&instrument, "100.00", "101.00");
+            tick.ts_event = now.into();
+            tick.ts_init = now.into();
+            emulator.borrow_mut().on_quote_tick(tick);
+            assert_eq!(risk.get_messages().len(), usize::from(now == 102));
+            assert_eq!(
+                emulator.borrow().get_submit_order_commands().len(),
+                usize::from(now == 101)
+            );
+        }
+    }
+
+    #[rstest]
     #[case::before_activation(89, 100, false, (90, false))]
     #[case::at_activation(90, 100, true, (90, false))]
     #[case::at_expiration(109, 110, false, (90, false))]

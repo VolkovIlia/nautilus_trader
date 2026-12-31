@@ -87,8 +87,11 @@ impl OrderManager {
 
     pub(crate) fn can_release_order(&self, order: &OrderAny) -> bool {
         let cache = self.cache.borrow();
+        let cutoff = (order.instrument_id().venue.as_str() == "MOEX")
+            .then(|| self.clock.borrow().timestamp_ns());
+        let can_release = |client| cache.can_release_order_at(client, order, cutoff);
         let Some(command) = self.submit_order_commands.get(&order.client_order_id()) else {
-            return cache.can_release_order(None, order);
+            return can_release(None);
         };
         let requested = command.client_id;
         if !cache.has_execution_stream_checks()
@@ -96,7 +99,7 @@ impl OrderManager {
                 cache.account_id_for_client(&id).is_some() || cache.is_external_exec_client(&id)
             })
         {
-            return cache.can_release_order(requested, order);
+            return can_release(requested);
         }
 
         // A missing or unregistered command client can fall back to a
@@ -111,10 +114,10 @@ impl OrderManager {
             cache.default_client_id(),
         );
 
-        if original.is_some() && original != routed && !cache.can_release_order(original, order) {
+        if original.is_some() && original != routed && !can_release(original) {
             return false;
         }
-        cache.can_release_order(routed.or(original), order)
+        can_release(routed.or(original))
     }
 
     /// Caches a submit order command for later processing.

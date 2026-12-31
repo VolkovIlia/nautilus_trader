@@ -3042,6 +3042,46 @@ impl Position {
         self.side == PositionSide::Short
     }
 
+    /// Checks the retained position history against an inclusive receipt cutoff.
+    ///
+    /// MOEX derivative events must also belong to the supplied issue. Settlement closes
+    /// may occur at expiration. This checks retained evidence only and cannot reconstruct
+    /// purged history or establish that a broker supplied every event.
+    #[must_use]
+    pub fn history_visible_at(&self, instrument: &InstrumentAny, cutoff: UnixNanos) -> bool {
+        let visible = |event, receipt| {
+            event <= receipt && receipt <= cutoff && instrument.accepts_price_time(event, receipt)
+        };
+
+        self.instrument_id == instrument.id()
+            && instrument.ts_init() <= cutoff
+            && visible(self.ts_opened, self.ts_init)
+            && self.ts_last <= cutoff
+            && self.ts_closed.is_none_or(|ts| ts <= cutoff)
+            && self
+                .events
+                .iter()
+                .all(|fill| visible(fill.ts_event, fill.ts_init))
+            && self
+                .adjustments
+                .iter()
+                .all(|item| visible(item.ts_event, item.ts_init))
+            && self
+                .fill_voids
+                .iter()
+                .all(|item| visible(item.event.ts_event, item.event.ts_init))
+            && self.replay_events.iter().all(|event| match event {
+                PositionReplayEvent::Filled(fill) => visible(fill.ts_event, fill.ts_init),
+                PositionReplayEvent::Adjusted(item) => visible(item.ts_event, item.ts_init),
+                PositionReplayEvent::InstrumentClosed(close)
+                | PositionReplayEvent::Settled { close, .. } => {
+                    close.ts_event <= close.ts_init
+                        && close.ts_init <= cutoff
+                        && instrument.accepts_lifecycle_time(close.ts_event, close.ts_init)
+                }
+            })
+    }
+
     /// Returns whether the position is currently open (has quantity and no close timestamp).
     #[must_use]
     pub fn is_open(&self) -> bool {
@@ -11130,6 +11170,33 @@ mod tests {
     fn btcusdt_position() -> Position {
         let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
         Position::new(&instrument, btcusdt_fill("1", "O-001", "1.0"))
+    }
+
+    #[rstest]
+    fn test_history_visible_at_delayed_adjustment() {
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let mut position = btcusdt_position();
+        let mut payment = funding_payment(&position, -10.0);
+        payment.ts_init = 8.into();
+        position.apply_adjustment(payment).unwrap();
+
+        assert!(!position.history_visible_at(&instrument, 7.into()));
+        assert!(position.history_visible_at(&instrument, 8.into()));
+    }
+
+    #[rstest]
+    fn test_history_visible_at_delayed_fill_void() {
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let fill = btcusdt_fill("1", "O-001", "2.0");
+        let qty = Quantity::from("1.0");
+        let mut void = matching_fill_void(&fill, qty, None);
+        void.ts_event = 4.into();
+        void.ts_init = 7.into();
+        let mut position = Position::new(&instrument, fill);
+        position.apply_fill_void(void, qty, None).unwrap();
+
+        assert!(!position.history_visible_at(&instrument, 6.into()));
+        assert!(position.history_visible_at(&instrument, 7.into()));
     }
 
     #[rstest]
