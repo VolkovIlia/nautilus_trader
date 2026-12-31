@@ -108,6 +108,7 @@ CACHE_NONE_CASES = [
     ("position_id", (CLIENT_ORDER_ID,)),
     ("position_snapshot_bytes", (POSITION_ID,)),
     ("price", (INSTRUMENT_ID, PriceType.MID)),
+    ("price_at_receipt", (INSTRUMENT_ID, PriceType.MID, 1)),
     ("quote", (INSTRUMENT_ID, 1)),
     ("quotes", (INSTRUMENT_ID,)),
     ("strategy_id_for_order", (CLIENT_ORDER_ID,)),

@@ -401,6 +401,15 @@ When valuing a MOEX option at an explicit time, the calculator excludes
 later cached greeks and later direct premium and underlying observations.
 A previously stored result alone does not establish freshness.
 
+Use `self.cache.price_at_receipt(instrument_id, PriceType.MID, cutoff_ns)`
+in a Python strategy or `Cache::price_at_receipt` in Rust to check the latest
+insertion against an inclusive receipt cutoff. Both the market event and
+its receipt must be visible in order. A registered MOEX derivative also
+requires a visible definition and an active contract at the cutoff.
+If the latest insertion arrived later, the lookup returns `None`. Replay
+the history up to the cutoff to reconstruct an earlier cache state.
+Raw quote and trade histories remain available for inspection.
+
 For registered MOEX futures, `instrument_greeks` uses the strategy clock
 when you omit `ts_event`. A quote received after the valuation time or
 a contract outside its active lifetime cannot supply a price. The same
@@ -422,8 +431,11 @@ cannot identify a conflict, so a false result alone does not establish
 readiness.
 
 Use `self.cache.has_contract_order_conflict(instrument_id, account_id)`
-to check working and in-flight orders on a registered derivative. Omit
-the account to check all accounts. An outstanding order from a previous
+to check working and in-flight orders on a registered derivative. This covers
+the interval between dispatch and the first status update. The cache keeps
+the account identified at dispatch even when the route changes. An unknown
+account blocks every account for the affected issue. Omit the account
+to check all accounts. An outstanding order from a previous
 issue blocks new submissions and amendments on its route. Cancel and
 reconcile it before continuing. A new command timestamp cannot make an
 old order eligible. The emulator checks both the traded contract and

@@ -22390,6 +22390,77 @@ fn test_instrument_status_gap_survives_history_eviction(
 }
 
 #[rstest]
+#[case::moex("SiM8-SPBFUT.MOEX", true)]
+#[case::other("ESZ21.GLBX", false)]
+fn test_price_at_receipt_checks_definition_and_latest_insertion(
+    mut cache: Cache,
+    #[case] symbol: &str,
+    #[case] bounded: bool,
+) {
+    let mut contract =
+        nautilus_model::instruments::stubs::futures_contract_es(Some(10.into()), Some(20.into()));
+    let id = InstrumentId::from(symbol);
+    contract.id = id;
+    contract.ts_init = 15.into();
+    cache
+        .add_instrument(InstrumentAny::FuturesContract(contract))
+        .unwrap();
+    let size = Quantity::from(1);
+    let price = Price::from("100.00");
+    let quote = |event: u64, received: u64| {
+        QuoteTick::new(id, price, price, size, size, event.into(), received.into())
+    };
+    cache.add_quote(quote(10, 12)).unwrap();
+    for kind in [PriceType::Bid, PriceType::Ask, PriceType::Mid] {
+        assert_eq!(cache.price_at_receipt(&id, kind, 11.into()), None);
+        assert_eq!(
+            cache.price_at_receipt(&id, kind, 12.into()),
+            (!bounded).then_some(price)
+        );
+        assert_eq!(cache.price_at_receipt(&id, kind, 15.into()), Some(price));
+        assert_eq!(
+            cache.price_at_receipt(&id, kind, 20.into()),
+            (!bounded).then_some(price)
+        );
+    }
+    cache
+        .add_mark_price(MarkPriceUpdate::new(id, price, 13.into(), 16.into()))
+        .unwrap();
+    cache
+        .add_index_price(IndexPriceUpdate::new(id, price, 13.into(), 16.into()))
+        .unwrap();
+    cache
+        .add_trade(TradeTick::new(
+            id,
+            price,
+            size,
+            AggressorSide::Buy,
+            TradeId::from("T-CUTOFF"),
+            13.into(),
+            16.into(),
+        ))
+        .unwrap();
+
+    for kind in [PriceType::Mark, PriceType::Index, PriceType::Last] {
+        assert_eq!(cache.price_at_receipt(&id, kind, 15.into()), None);
+        assert_eq!(cache.price_at_receipt(&id, kind, 16.into()), Some(price));
+        assert_eq!(
+            cache.price_at_receipt(&id, kind, 20.into()),
+            (!bounded).then_some(price)
+        );
+    }
+    cache.add_quote(quote(16, 18)).unwrap();
+    assert_eq!(cache.price_at_receipt(&id, PriceType::Ask, 17.into()), None);
+    assert_eq!(
+        cache.price_at_receipt(&id, PriceType::Ask, 18.into()),
+        Some(price)
+    );
+    cache.add_quote(quote(19, 18)).unwrap();
+    assert_eq!(cache.price_at_receipt(&id, PriceType::Ask, 19.into()), None);
+    assert_eq!(cache.quotes(&id).unwrap().len(), 3);
+}
+
+#[rstest]
 #[case::prior_issue(9, false)]
 #[case::activation(10, true)]
 #[case::active(19, true)]

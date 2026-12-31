@@ -582,6 +582,20 @@ impl PyCache {
         self.0.borrow().price(&instrument_id, price_type)
     }
 
+    /// Check the latest price against an inclusive UTC nanosecond cutoff.
+    /// A later receipt returns None without searching for an older price.
+    #[pyo3(name = "price_at_receipt")]
+    fn py_price_at_receipt(
+        &self,
+        instrument_id: InstrumentId,
+        price_type: PriceType,
+        cutoff_ns: u64,
+    ) -> Option<Price> {
+        self.0
+            .borrow()
+            .price_at_receipt(&instrument_id, price_type, cutoff_ns.into())
+    }
+
     /// Returns the current order book for the `instrument_id`, or `None` if absent.
     ///
     /// The cache holds the current book state, not a history of book updates.
@@ -696,7 +710,7 @@ impl PyCache {
             .has_contract_position_conflict(&instrument_id, account_id.as_ref())
     }
 
-    /// Checks open and in-flight orders for a different MOEX issue on one or all accounts.
+    /// Checks dispatched, in-flight and open orders for a different MOEX issue.
     #[pyo3(name = "has_contract_order_conflict", signature = (instrument_id, account_id=None))]
     fn py_has_contract_order_conflict(
         &self,
@@ -2877,7 +2891,9 @@ impl Cache {
         self.has_contract_position_conflict(&instrument_id, account_id.as_ref())
     }
 
-    /// Checks open and in-flight orders for a different MOEX issue on one or all accounts.
+    /// Checks outstanding orders for a different MOEX issue on one or all accounts.
+    /// Includes dispatched orders awaiting their first client status. An unresolved
+    /// dispatch account blocks every account for the affected contract.
     #[pyo3(name = "has_contract_order_conflict", signature = (instrument_id, account_id=None))]
     fn py_has_contract_order_conflict(
         &self,
@@ -3791,6 +3807,21 @@ impl Cache {
     #[pyo3(name = "price")]
     fn py_price(&self, instrument_id: InstrumentId, price_type: PriceType) -> Option<Price> {
         self.price(&instrument_id, price_type)
+    }
+
+    /// Returns the latest inserted price only if both clocks are visible at the cutoff.
+    ///
+    /// The cutoff is inclusive. A later receipt or inverted clocks return `None` without
+    /// falling back to an older insertion. A registered MOEX derivative must also have
+    /// a visible definition and be active at the cutoff.
+    #[pyo3(name = "price_at_receipt")]
+    fn py_price_at_receipt(
+        &self,
+        instrument_id: InstrumentId,
+        price_type: PriceType,
+        cutoff_ns: u64,
+    ) -> Option<Price> {
+        self.price_at_receipt(&instrument_id, price_type, cutoff_ns.into())
     }
 
     /// Returns a decimal conversion rate using current cached prices in the inclusive event window.

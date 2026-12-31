@@ -20097,3 +20097,56 @@ fn test_moex_contract_working_order_blocks_only_its_account(
         expected
     );
 }
+
+#[rstest]
+#[case::unresolved(None, true)]
+#[case::routed(Some("BRAVO"), false)]
+fn test_moex_contract_dispatch_keeps_original_account_until_status(
+    #[case] client: Option<&str>,
+    #[case] blocks_other: bool,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let instrument = InstrumentAny::FuturesContract(contract);
+    let (registered, orders, mut list) =
+        submit_order_list_for_accounts(&instrument, None, Some("BRAVO"));
+    list.ts_init = 12.into();
+    let owner = AccountId::from("SIM-002");
+    let other = AccountId::from("SIM-001");
+    let pending = ClientOrderId::from("O-AWAITING-STATUS");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .client_order_id(pending)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .price(Price::from("100.00"))
+        .ts_init(9.into())
+        .build();
+    let mut cache = registered.cache().borrow_mut();
+    cache
+        .add_order(order, None, client.map(ClientId::from), false)
+        .unwrap();
+    assert!(!cache.has_contract_order_conflict(&id, None));
+    cache.mark_orders_dispatched([pending]);
+    assert!(cache.has_contract_order_conflict(&id, None));
+    assert!(cache.has_contract_order_conflict(&id, Some(&owner)));
+    assert_eq!(
+        cache.has_contract_order_conflict(&id, Some(&other)),
+        blocks_other
+    );
+    assert!(!cache.can_release_order(Some(ClientId::from("BRAVO")), &orders[0]));
+    assert_eq!(
+        ExecutionEngine::conflicting_contract_order(&cache, &TradingCommand::SubmitOrderList(list)),
+        Some(id)
+    );
+    cache.add_client_account(ClientId::from("BRAVO"), other);
+    cache.mark_orders_dispatched([pending]);
+    assert!(cache.has_contract_order_conflict(&id, Some(&owner)));
+    assert_eq!(
+        cache.has_contract_order_conflict(&id, Some(&other)),
+        blocks_other
+    );
+    cache.clear_order_dispatch(&pending);
+    assert!(!cache.has_contract_order_conflict(&id, None));
+}

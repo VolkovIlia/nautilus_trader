@@ -1730,17 +1730,9 @@ impl GreeksCalculator {
     ) -> Option<Price> {
         let cache = self.cache.borrow();
 
-        if let Some(at) = cutoff
-            && let Some(instrument) = cache.instrument(instrument_id)
-            && let Some(window) = instrument.moex_derivative_lifetime()
-            && (!window.contains(&at) || instrument.ts_init() > at)
-        {
-            return None;
-        }
-
         let price = cache
-            .price_at_receipt(instrument_id, PriceType::Mid, cutoff)
-            .or_else(|| cache.price_at_receipt(instrument_id, PriceType::Last, cutoff));
+            .price_with_cutoff(instrument_id, PriceType::Mid, cutoff)
+            .or_else(|| cache.price_with_cutoff(instrument_id, PriceType::Last, cutoff));
 
         // For index-class futures, prefer tradable quotes over the published index
         // price since index price is the spot level and may diverge from futures basis.
@@ -1753,7 +1745,7 @@ impl GreeksCalculator {
             }
 
             if let Some(index_price) =
-                cache.price_at_receipt(instrument_id, PriceType::Index, cutoff)
+                cache.price_with_cutoff(instrument_id, PriceType::Index, cutoff)
             {
                 return Some(index_price);
             }

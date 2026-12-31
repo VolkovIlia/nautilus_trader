@@ -1080,6 +1080,11 @@ async def test_live_cache_price_after_late_definition() -> None:
             self.subscribe_trades(identifier)
 
         def on_trade(self, trade):
+            lookup = self.cache.price_at_receipt
+            assert lookup(identifier, PriceType.LAST, received) is None
+            assert lookup(identifier, PriceType.LAST, received + 1) == fresh
+            assert lookup(identifier, PriceType.BID, received + 1) is None
+            assert lookup(identifier, PriceType.LAST, contract.expiration_ns) is None
             observed.append(
                 (
                     self.cache.instrument(trade.instrument_id).activation_ns,
@@ -1268,6 +1273,10 @@ def test_moex_future_greeks_use_strategy_clock_and_quote_receipt() -> None:
             self.subscribe_quotes(contract.id)
 
         def on_quote(self, quote: QuoteTick) -> None:
+            lookup = self.cache.price_at_receipt
+            assert lookup(contract.id, PriceType.MID, quote.ts_init - 1) is None
+            assert lookup(contract.id, PriceType.MID, quote.ts_init) == price
+            assert lookup(contract.id, PriceType.MID, contract.expiration_ns) is None
             calculator = GreeksCalculator(self.cache, self.clock)
             for at in (quote.ts_init - 1, 0, quote.ts_init, contract.expiration_ns):
                 result = calculator.instrument_greeks(contract.id, ts_event=at)

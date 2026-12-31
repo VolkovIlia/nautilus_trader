@@ -30775,3 +30775,99 @@ fn test_moex_contract_lifetime_before_dispatch(
         ));
     }
 }
+
+#[rstest]
+fn test_moex_contract_roll_during_dispatch_waits_for_terminal_status() {
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow().set_time(10.into());
+    let mut engine = ExecutionEngine::new(clock.clone(), test_cache(), None);
+    let account = AccountId::from("TBANK-001");
+    let mut contract = nautilus_model::instruments::stubs::option_contract_appl();
+    contract.id = InstrumentId::from("SR280CA7-SPBOPT.MOEX");
+    contract.activation_ns = 10.into();
+    contract.expiration_ns = 20.into();
+    let id = contract.id;
+    let client = StubExecutionClient::new(
+        ClientId::from("TBANK"),
+        account,
+        id.venue,
+        OmsType::Netting,
+        None,
+    );
+    let submitted = client.submitted_order_ids();
+    engine.register_default_client(Box::new(client));
+    let submit = |engine: &mut ExecutionEngine, name: &str, at: u64| {
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from(name))
+            .ts_init(at.into())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .build();
+        engine
+            .cache()
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        engine.execute(TradingCommand::SubmitOrder(SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            None,
+            None,
+            UUID4::new(),
+            at.into(),
+        )));
+        order
+    };
+    engine
+        .cache()
+        .borrow_mut()
+        .add_instrument(InstrumentAny::OptionContract(contract.clone()))
+        .unwrap();
+    let first = submit(&mut engine, "O-FIRST", 10);
+    assert!(
+        engine
+            .cache()
+            .borrow()
+            .is_order_dispatched(&first.client_order_id())
+    );
+
+    clock.borrow().set_time(20.into());
+    contract.activation_ns = 20.into();
+    contract.expiration_ns = 30.into();
+    engine
+        .cache()
+        .borrow_mut()
+        .add_instrument(InstrumentAny::OptionContract(contract))
+        .unwrap();
+    let pending = submit(&mut engine, "O-PENDING", 20);
+    assert_eq!(
+        cached_order_or(&engine, &pending).status(),
+        OrderStatus::Denied
+    );
+
+    engine.process(&TestOrderEventStubs::submitted(&first, account));
+    assert!(
+        !engine
+            .cache()
+            .borrow()
+            .is_order_dispatched(&first.client_order_id())
+    );
+    let inflight = submit(&mut engine, "O-INFLIGHT", 20);
+    assert_eq!(
+        cached_order_or(&engine, &inflight).status(),
+        OrderStatus::Denied
+    );
+    engine.process(&OrderEventAny::Rejected(build_order_rejected(
+        first.trader_id(),
+        first.strategy_id(),
+        id,
+        first.client_order_id(),
+        account,
+    )));
+    let next = submit(&mut engine, "O-NEXT", 20);
+    assert_eq!(
+        submitted.borrow().as_slice(),
+        &[first.client_order_id(), next.client_order_id()]
+    );
+}

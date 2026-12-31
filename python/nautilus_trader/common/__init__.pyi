@@ -184,6 +184,9 @@ class Cache:
     def price(
         self, instrument_id: model.InstrumentId, price_type: model.PriceType
     ) -> model.Price | None: ...
+    def price_at_receipt(
+        self, instrument_id: model.InstrumentId, price_type: model.PriceType, cutoff_ns: int
+    ) -> model.Price | None: ...
     def order_book(self, instrument_id: model.InstrumentId) -> model.OrderBook | None: ...
     def top_of_book(
         self, instrument_id: model.InstrumentId

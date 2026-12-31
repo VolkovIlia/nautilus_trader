@@ -370,7 +370,7 @@ pub struct Cache {
     orders: AHashMap<ClientOrderId, SharedCell<OrderAny>>,
     order_lists: AHashMap<OrderListId, OrderList>,
     orders_algorithm_handed_off: AHashSet<ClientOrderId>,
-    orders_dispatched: AHashSet<ClientOrderId>,
+    orders_dispatched: AHashMap<ClientOrderId, Option<AccountId>>,
     cancel_all_derived_commands: AHashSet<UUID4>,
     orders_purged: PurgedOrders,
     positions: AHashMap<PositionId, SharedCell<Position>>,
@@ -513,7 +513,7 @@ impl Cache {
             orders: AHashMap::new(),
             order_lists: AHashMap::new(),
             orders_algorithm_handed_off: AHashSet::new(),
-            orders_dispatched: AHashSet::new(),
+            orders_dispatched: AHashMap::new(),
             cancel_all_derived_commands: AHashSet::new(),
             orders_purged: PurgedOrders::default(),
             positions: AHashMap::new(),
@@ -1145,7 +1145,9 @@ impl Cache {
             })
     }
 
-    /// Checks open and in-flight orders for a different MOEX issue on one or all accounts.
+    /// Checks outstanding orders for a different MOEX issue on one or all accounts.
+    /// Includes dispatched orders awaiting their first client status. An unresolved
+    /// dispatch account blocks every account for the affected contract.
     #[must_use]
     pub fn has_contract_order_conflict(
         &self,
@@ -1159,6 +1161,25 @@ impl Cache {
         {
             return false;
         }
+        // A client handoff can precede Submitted. Until then neither the open
+        // nor the in-flight index covers this order, and its route can change.
+        if let Some(ids) = self.index.instrument_orders.get(id)
+            && self.orders_dispatched.iter().any(|(order_id, owner)| {
+                ids.contains(order_id)
+                    && account.zip(owner.as_ref()).is_none_or(|(a, b)| a == b)
+                    && self.order_ref(order_id).is_some_and(|order| {
+                        matches!(
+                            order.status(),
+                            OrderStatus::Initialized | OrderStatus::Released
+                        ) && self
+                            .conflicting_order_contract(order.init_event())
+                            .is_some()
+                    })
+            })
+        {
+            return true;
+        }
+
         self.orders_open_refs(None, Some(id), None, account, None)
             .into_iter()
             .chain(self.orders_inflight_refs(None, Some(id), None, account, None))
@@ -7776,7 +7797,13 @@ impl Cache {
         &mut self,
         client_order_ids: impl IntoIterator<Item = ClientOrderId>,
     ) {
-        self.orders_dispatched.extend(client_order_ids);
+        for id in client_order_ids {
+            let owner = self
+                .client_id(&id)
+                .and_then(|client| self.account_id_for_client(client))
+                .copied();
+            self.orders_dispatched.entry(id).or_insert(owner);
+        }
     }
 
     /// Removes the execution dispatch record for an order.
@@ -7787,7 +7814,7 @@ impl Cache {
     /// Returns whether an order was dispatched and awaits its first status transition.
     #[must_use]
     pub fn is_order_dispatched(&self, client_order_id: &ClientOrderId) -> bool {
-        self.orders_dispatched.contains(client_order_id)
+        self.orders_dispatched.contains_key(client_order_id)
     }
 
     /// Records a derived `CancelOrder` command emitted after venue `CancelAllOrders`.
@@ -9096,17 +9123,40 @@ impl Cache {
     /// belongs to another issue or its event follows its receipt.
     #[must_use]
     pub fn price(&self, instrument_id: &InstrumentId, price_type: PriceType) -> Option<Price> {
-        self.price_at_receipt(instrument_id, price_type, None)
+        self.price_with_cutoff(instrument_id, price_type, None)
+    }
+
+    /// Returns the latest inserted price only if both clocks are visible at the cutoff.
+    ///
+    /// The cutoff is inclusive. A later receipt or inverted clocks return `None` without
+    /// falling back to an older insertion. A registered MOEX derivative must also have
+    /// a visible definition and be active at the cutoff.
+    #[must_use]
+    pub fn price_at_receipt(
+        &self,
+        instrument_id: &InstrumentId,
+        price_type: PriceType,
+        cutoff: UnixNanos,
+    ) -> Option<Price> {
+        self.price_with_cutoff(instrument_id, price_type, Some(cutoff))
     }
 
     // Apply the valuation cutoff to the same observation selected for price().
     // Never replace a rejected observation with an older insertion.
-    pub(crate) fn price_at_receipt(
+    pub(crate) fn price_with_cutoff(
         &self,
         instrument_id: &InstrumentId,
         price_type: PriceType,
         cutoff: Option<UnixNanos>,
     ) -> Option<Price> {
+        if let Some(at) = cutoff
+            && instrument_id.venue.as_str() == "MOEX"
+            && let Some(instrument) = self.instrument(instrument_id)
+            && let Some(window) = instrument.moex_derivative_lifetime()
+            && (!window.contains(&at) || instrument.ts_init() > at)
+        {
+            return None;
+        }
         let visible = |event, received| {
             self.accepts_price_time(instrument_id, event, received)
                 && cutoff.is_none_or(|at| event <= received && received <= at)

@@ -1267,6 +1267,24 @@ impl<'a> CacheApi<'a> {
         self.cache().price(instrument_id, price_type)
     }
 
+    /// Checks the latest price against an inclusive receipt cutoff.
+    ///
+    /// See [`Cache::price_at_receipt`] for observation and contract lifetime rules.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache is already mutably borrowed.
+    #[must_use]
+    pub fn price_at_receipt(
+        &self,
+        instrument_id: &InstrumentId,
+        price_type: PriceType,
+        cutoff: UnixNanos,
+    ) -> Option<Price> {
+        self.cache()
+            .price_at_receipt(instrument_id, price_type, cutoff)
+    }
+
     /// Returns cached quotes for the `instrument_id`, most recently added first.
     ///
     /// See [`Cache::quotes`] for ordering and missing-data behavior.
@@ -1613,7 +1631,7 @@ impl<'a> CacheApi<'a> {
             .has_contract_position_conflict(instrument_id, account_id)
     }
 
-    /// Checks open and in-flight orders for a different MOEX issue on one or all accounts.
+    /// Checks dispatched, in-flight and open orders for a different MOEX issue.
     ///
     /// # Panics
     ///
