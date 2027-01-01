@@ -131,8 +131,9 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "market.current_depth": "Inspect the timestamp and available depth on both sides.",
         "market.last_price": "Distinguish a last trade from an executable quote.",
         "market.session_close": "Check the closing session. A later evening trade can differ.",
-        "catalog.import": "Stage an export or T-Bank or ISS share history with a new key.",
-        "market.gap_repair": "Compare boundary bars before replaying T-Bank or ISS share data.",
+        "catalog.import": "Stage exports, T-Bank shares or ISS shares and derivatives.",
+        "market.gap_repair": "Verify both endpoints before replaying bars.",
+        "catalog.publish": "Pin staged bars for research.preflight_v2 by catalog_revision.",
         **_ARCHIVED_MARKET_DATA,
     },
     "research": {

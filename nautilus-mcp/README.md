@@ -162,10 +162,32 @@ Use a delay from zero up to but excluding one minute. Actual receipt times
 are unknown. Supply an artifact with `first_close_ns` and `last_close_ns`
 as inclusive UTC event times in nanosecond strings spanning at most one
 day of candles. The server verifies the listing, lot and tick before replay.
-For TQBR shares set `source="moex_iss"` inside the import artifact or as a
+For TQBR shares, SPBFUT futures and SPBOPT options set `source="moex_iss"` inside the import artifact or as a
 top-level argument to `market.gap_repair`. The default is `tbank_sandbox`.
 The journal retains the selected source's original archive alongside the
 receipt. Changing source requires a new key. No automatic fallback occurs.
+
+For ISS derivatives the service checks the RFUD or ROPD instrument card and
+trading dates. Volume counts contracts. An expired SPBFUT listing without
+a broker tick requires a unique operator-provided native futures definition
+in staging. Its grid and lifetime apply to ISS imports only. Current reference
+data alone cannot establish point-in-time contract terms.
+
+To publish from an HTTP native research server, set `catalog_staging` to a
+separate existing directory with trusted native instrument definitions.
+Keep `parquet` as the original read-only research catalog. Grant the writer
+and research permissions separately. Share the queue directory with the
+native worker, including its `catalog-revisions` subdirectory. Monitor free
+space there. Each distinct publication copies up to 2 GiB of selected files.
+
+Call `catalog.publish` with `data.series` containing the staged bars and
+optional inclusive `data.start_ns` and `data.end_ns` in receipt time. The
+result pins the common window, instrument definitions and overlapping files.
+Pass the returned `catalog_revision`, `series`, `start_ns` and `end_ns`
+inside `data` to `research.preflight_v2` and `backtest.create_v2`. Publication
+requires native specifications. It does not create historical margin terms,
+clearing calendars or missing book events. Further imports and gap repairs
+leave published copies and the default research catalog unchanged.
 
 For `market.gap_repair`, replace the artifact with `left_ns` and `right_ns`
 from two stored boundary candles. Use `ts_event` for both. The source must

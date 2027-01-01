@@ -56,6 +56,7 @@ class Settings(BaseModel):
     parquet: Path | None = None
     reference_catalog: Path | None = None
     catalog_writers: set[str] = set()
+    catalog_staging: Path | None = None
     repair_delay_ns: int | None = None
     sandbox_data_token_file: Path | None = None
     sandbox_accounts: Path | None = None
@@ -249,6 +250,7 @@ def build_server(settings: Settings) -> FastMCP:
             sandbox_admin=settings.sandbox_admin,
             recovery=settings.recovery,
             catalog_write=bool(settings.catalog_writers),
+            catalog_staging=settings.catalog_staging,
             repair_delay_ns=settings.repair_delay_ns,
         ),
     )

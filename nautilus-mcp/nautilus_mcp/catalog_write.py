@@ -50,12 +50,16 @@ from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import _series
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import Key
+from nautilus_mcp.research_data import DataSelection
+from nautilus_mcp.research_data import ResolvedData
+from nautilus_mcp.research_data import publish_selection
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
+from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import Price
@@ -86,7 +90,7 @@ class Artifact(BaseModel, strict=True, extra="forbid"):
 
 class HistoryWindow(BaseModel, strict=True, extra="forbid"):
     """
-    Request share history by inclusive UTC candle close times in nanoseconds.
+    Request candle history by inclusive UTC candle close times in nanoseconds.
     """
 
     first_close_ns: Nanos
@@ -467,37 +471,21 @@ class Journal:
             return receipt
 
 
-async def _history(
+async def _share_mapping(
     client: TBankHistoryClient,
     reference: "Reference",
-    interval: Interval,
-    window: HistoryWindow,
-    delay: int,
-) -> tuple[list[Bar], bytes]:
-    left, right = int(window.first_close_ns), int(window.last_close_ns)
-    period = PERIOD_NS[interval]
+    series: str,
+    *,
+    iss: bool,
+) -> RussianBarMapping:
+    if not reference.native_id:
+        raise ValueError("Missing native listing")
 
-    if (
-        reference.family != "Shares"
-        or not reference.native_id
-        or left <= period
-        or left % MINUTE
-        or right % MINUTE
-        or not 0 <= right - left <= DAY_NS - period
-        or (right - left) % period
-        or right + delay > time.time_ns()
+    if reference.family != "Shares" or (
+        iss
+        and (reference.board != "TQBR" or reference.native_id != f"{reference.ticker}-TQBR.MOEX")
     ):
-        raise ValueError("Invalid share history range")
-    iss = window.source == "moex_iss"
-    if iss and interval not in ISS_INTERVALS:
-        raise ValueError("Unsupported ISS interval")
-
-    if iss and (
-        reference.board != "TQBR" or reference.native_id != f"{reference.ticker}-TQBR.MOEX"
-    ):
-        raise ValueError("Expected a TQBR share for ISS")
-
-    series = _series({reference.native_id}, reference.native_id, interval)
+        raise ValueError("Expected a supported share listing")
     symbol = InstrumentId.from_str(reference.native_id)
     provider, (instrument,) = await client.moex_shares([symbol])
 
@@ -510,26 +498,79 @@ async def _history(
     ):
         raise ValueError("Share listing changed")
 
-    mapping = RussianBarMapping(
+    return RussianBarMapping(
         BarType.from_str(series),
         instrument.price_precision,
         instrument.size_precision,
         "1" if iss else str(instrument.lot_size),
     )
 
+
+async def _history(  # noqa: PLR0913 - Preserve the optional dated contract.
+    client: TBankHistoryClient,
+    reference: "Reference",
+    interval: Interval,
+    window: HistoryWindow,
+    delay: int,
+    *,
+    archived: FuturesContract | None = None,
+) -> tuple[list[Bar], bytes]:
+    left, right = int(window.first_close_ns), int(window.last_close_ns)
+    period = PERIOD_NS[interval]
+
+    if (
+        not reference.native_id
+        or left <= period
+        or left % MINUTE
+        or right % MINUTE
+        or not 0 <= right - left <= DAY_NS - period
+        or (right - left) % period
+        or right + delay > time.time_ns()
+    ):
+        raise ValueError("Invalid history range")
+    iss = window.source == "moex_iss"
+    if iss and interval not in ISS_INTERVALS:
+        raise ValueError("Unsupported ISS interval")
+
+    series = _series({reference.native_id}, reference.native_id, interval)
     start = datetime.fromtimestamp((left - period) // 10**9, UTC)
     end = datetime.fromtimestamp(right // 10**9, UTC)
 
-    if iss:
-        history = await MoexHistoryClient(timeout_secs=12).history(
-            MoexSecurity("stock", "shares", "TQBR", reference.ticker),
+    if iss and reference.family in {"Futures", "Options"}:
+        from nautilus_mcp.market import ISS_CANDLE_ROUTES  # noqa: PLC0415
+        from nautilus_mcp.market import _describe  # noqa: PLC0415
+
+        route = ISS_CANDLE_ROUTES.get((reference.family, reference.board))
+        if not route or reference.native_id != f"{reference.ticker}-{reference.board}.MOEX":
+            raise ValueError("Unsupported ISS derivative")
+        exchange = MoexHistoryClient(timeout_secs=12)
+        if archived is None:
+            card, _ = await _describe(exchange, route[2], reference.ticker)
+            card.check_bar_window(left - period, right, time.time_ns())
+        elif not archived.activation_ns <= left - period < right <= archived.expiration_ns:
+            raise ValueError("Outside archived futures lifetime")
+        tick = Decimal(reference.broker_tick or "0")
+        precision = max(0, -int(tick.normalize().as_tuple().exponent))
+        mapping = RussianBarMapping(BarType.from_str(series), precision, 0, "1")
+        history = await exchange.history(
+            MoexSecurity(*route, reference.ticker),
             mapping,
             start,
             end,
             max_pages=8,
         )
     else:
-        history = await client.history(reference.uid, mapping, start, end, max_requests=3)
+        mapping = await _share_mapping(client, reference, series, iss=iss)
+        if iss:
+            history = await MoexHistoryClient(timeout_secs=12).history(
+                MoexSecurity("stock", "shares", "TQBR", reference.ticker),
+                mapping,
+                start,
+                end,
+                max_pages=8,
+            )
+        else:
+            history = await client.history(reference.uid, mapping, start, end, max_requests=3)
     bars = history.replay(assumed_delay_ns=delay)
     if not bars or bars[0].ts_event < left or bars[-1].ts_event > right:
         raise ValueError("Unexpected history coverage")
@@ -568,6 +609,30 @@ class Publisher:
             if r.native_id and r.exact_native_grid and catalog.ids[r.native_id] == 1
         }
 
+        # Expired futures often have no current broker grid. Only use a unique
+        # operator-provided contract definition, never infer a tick from candles.
+        missing = {
+            r.native_id: r
+            for r in catalog.rows
+            if r.family == "Futures"
+            and r.board == "SPBFUT"
+            and r.native_id
+            and not r.broker_tick
+            and catalog.ids[r.native_id] == 1
+        }
+        self.archived: dict[str, FuturesContract] = {}
+
+        if missing:
+            for contract in ParquetDataCatalog(str(directory)).instruments(list(missing)):
+                key = str(contract.id)
+                if isinstance(contract, FuturesContract) and key in missing:
+                    if key in self.references:
+                        raise ValueError("Ambiguous historical futures grid")
+                    self.archived[key] = contract
+                    self.references[key] = missing[key].model_copy(
+                        update={"broker_tick": str(contract.price_increment)},
+                    )
+
     def _authorize(self, instrument_id: str, interval: Interval) -> tuple[str, str, int]:
         owner = principal(remote=self.remote)
         if not owner:
@@ -589,7 +654,15 @@ class Publisher:
         left, right = int(window.first_close_ns), int(window.last_close_ns)
         if repair and right - left < 2 * period:
             raise ValueError("Gap needs two boundary candles")
-        bars, archive = await _history(self.client, reference, interval, window, self.delay_ns)
+        bars, archive = await _history(
+            self.client,
+            reference,
+            interval,
+            window,
+            self.delay_ns,
+            archived=self.archived.get(reference.native_id or ""),
+        )
+
         if repair and (bars[0].ts_event != left or bars[-1].ts_event != right):
             raise ValueError("Missing source boundary bars")
 
@@ -617,6 +690,8 @@ class Publisher:
         """
         owner, series, period = self._authorize(instrument_id, interval)
         reference = self.references[instrument_id]
+        if instrument_id in self.archived and isinstance(artifact, Artifact):
+            raise ValueError("Archived grids require ISS")
         try:
             if isinstance(artifact, Artifact):
                 batch = Batch(
@@ -669,12 +744,14 @@ class Publisher:
             raise ValueError(message) from None
 
 
-def register_publications(
+def register_publications(  # noqa: PLR0913 - Optional native queue path.
     server: FastMCP,
     directory: Path,
     catalog: "Catalog",
     client: TBankHistoryClient | None,
     delay_ns: int | None,
+    *,
+    jobs: Path | None = None,
 ) -> None:
     """
     Register explicit catalog write grants for both transports.
@@ -702,9 +779,30 @@ def register_publications(
         idempotency_key: Key,
     ) -> Publication:
         """
-        Import a trusted export or fetch a share history window from T-Bank or ISS.
+        Import exports, T-Bank shares or ISS share and derivative candles.
         """
         return await publisher.publish(instrument_id, interval, artifact, idempotency_key)
+
+    if jobs is not None:
+
+        @server.tool(name="catalog.publish", annotations=WRITE)
+        async def publish(data: DataSelection) -> ResolvedData:
+            """
+            Freeze staged bars with instrument definitions.
+
+            Pass catalog_revision to preflight_v2.
+
+            """
+            if not principal(remote=publisher.remote):
+                raise ValueError("Catalog write access required")
+            async with publisher.lock:
+                return await asyncio.to_thread(
+                    publish_selection,
+                    directory,
+                    jobs,
+                    data,
+                    set(publisher.references),
+                )
 
     if client is None or delay_ns is None:
         return
@@ -720,7 +818,7 @@ def register_publications(
         source: HistorySource = "tbank_sandbox",
     ) -> Publication:
         """
-        Recover share bars between stored UTC event times from T-Bank or ISS.
+        Recover matching candles between stored UTC closes, including ISS derivatives.
         """
         window = HistoryWindow(first_close_ns=left_ns, last_close_ns=right_ns, source=source)
         return await publisher.publish(

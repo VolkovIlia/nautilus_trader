@@ -25,8 +25,11 @@ import pytest
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import ResolvedData
 from nautilus_mcp.research_data import SeriesSpec
+from nautilus_mcp.research_data import publish_selection
 from nautilus_mcp.research_data import resolve_data
+from nautilus_mcp.research_data import revision_root
 from nautilus_mcp.research_data import snapshot_data
+from nautilus_mcp.research_data import verify_published_bars
 
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.model import Bar
@@ -188,3 +191,42 @@ def test_snapshot_rejects_linked_inputs(catalog: Path, tmp_path: Path) -> None:
     file.symlink_to(outside)
     with pytest.raises(ValueError, match=r"catalog path|Missing research series"):
         resolve_data(catalog, PANEL, {KEY})
+
+
+def test_publish_revision(catalog: Path, tmp_path: Path) -> None:
+    """
+    Preserve selected inputs across further staging changes, retries and worker copies.
+    """
+    jobs = tmp_path / "jobs.sqlite"
+    data = publish_selection(catalog, jobs, PANEL, {KEY})
+    assert data.catalog_revision == data.sha256
+    assert publish_selection(catalog, jobs, PANEL, {KEY}) == data
+    root = revision_root(catalog, jobs, data)
+    assert root != catalog
+    verify_published_bars(root, data, 4)
+    with pytest.raises(RuntimeError, match="expected 4 bars"):
+        verify_published_bars(root, data, 3)
+    shutil.rmtree(catalog)
+    output = tmp_path / "worker"
+    output.mkdir()
+    snapshot_data(root, data, output)
+    assert len(list(output.rglob("*.parquet"))) == 3
+    with pytest.raises(ValueError, match="Unknown catalog"):
+        revision_root(catalog, jobs, DataSelection(series=[HOUR], catalog_revision="0" * 64))
+    with pytest.raises(ValueError, match="staged bars"):
+        publish_selection(catalog, jobs, data, {KEY})
+    with pytest.raises(ValueError, match="catalog_revision"):
+        DataSelection(series=[HOUR], catalog_revision="../source")
+
+
+def test_reject_inconsistent_bar_precision(catalog: Path) -> None:
+    """
+    Reject otherwise exact prices whose precision shuts down native matching.
+    """
+    price = Price.from_str("10.000000000")
+    series = SeriesSpec(kind="bars", instrument_id=KEY, interval="10-MINUTE")
+    kind = BarType.from_str(series.identifier)
+    bar = Bar(kind, price, price, price, price, Quantity.from_int(1), 49, 50)
+    ParquetDataCatalog(str(catalog)).write_bars([bar])
+    with pytest.raises(ValueError, match="Bar precision"):
+        resolve_data(catalog, DataSelection(series=[series]), {KEY})

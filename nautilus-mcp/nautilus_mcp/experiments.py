@@ -41,6 +41,7 @@ from nautilus_mcp.native_run import moex_inputs
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import ResolvedData
 from nautilus_mcp.research_data import resolve_data
+from nautilus_mcp.research_data import revision_root
 from nautilus_mcp.sources import load_source
 from nautilus_mcp.sources import register_sources
 
@@ -130,7 +131,9 @@ def register_experiments(
 
         trial = Experiment(
             strategies=strategies,
-            data=_resolve(parquet, instruments, data, settings) if data else None,
+            data=_resolve(revision_root(parquet, queue.path, data), instruments, data, settings)
+            if data
+            else None,
             settings=settings,
             image=image,
             runner_sha256=runner,
@@ -156,7 +159,12 @@ def register_experiments(
         Resolve common catalog bounds and inspect warnings before a native run.
         """
         research_principal(remote=remote)
-        return _resolve(parquet, instruments, data, settings or RunSettings())
+        return _resolve(
+            revision_root(parquet, queue.path, data),
+            instruments,
+            data,
+            settings or RunSettings(),
+        )
 
     @server.tool(name="backtest.create_v2", annotations=WRITE)
     def create(

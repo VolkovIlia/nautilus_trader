@@ -20,6 +20,7 @@ import hashlib
 import json
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 from typing import Self
 
@@ -75,6 +76,7 @@ class DataSelection(BaseModel, extra="forbid", frozen=True):
     Request inclusive bounds in receipt time across a panel of series.
     """
 
+    catalog_revision: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     moex_calendar: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     series: list[SeriesSpec] = Field(min_length=1, max_length=128)
     start_ns: Nanos | Literal["earliest"] = "earliest"
@@ -110,7 +112,7 @@ def _definition(
     identifier: str,
     start: int,
     warnings: list[str],
-) -> Path:
+) -> tuple[Path, tuple[str, str]]:
     definitions = source.instruments([identifier])
     if len(definitions) != 1 or str(definitions[0].id) != identifier:
         raise ValueError(f"Expected one instrument definition for {identifier}")
@@ -124,7 +126,7 @@ def _definition(
     paths = source.query_files(instrument_type, [identifier])
     if len(paths) != 1:
         raise ValueError(f"Ambiguous instrument files for {identifier}")
-    return Path(paths[0])
+    return Path(paths[0]), (str(definition.price_precision), str(definition.size_precision))
 
 
 def _bounds(
@@ -203,8 +205,10 @@ def _files(
             warnings.append(f"Check gaps between files for {item.kind} {item.identifier}")
         files.update(Path(name) for name in paths)
 
+    precisions = {}
     for identifier in sorted({item.instrument_id for item in selection.series}):
-        files.add(_definition(source, identifier, start, warnings))
+        path, precisions[identifier] = _definition(source, identifier, start, warnings)
+        files.add(path)
 
     _validate_files(root, files)
 
@@ -221,6 +225,13 @@ def _files(
             for row in metadata.values()
         ):
             raise ValueError(f"Inconsistent catalog metadata for {item.identifier}")
+
+        if item.kind == "bars" and any(
+            (row.get("price_precision"), row.get("size_precision"))
+            != precisions[item.instrument_id]
+            for row in metadata.values()
+        ):
+            raise ValueError(f"Bar precision differs from native instrument for {item.identifier}")
     return start, end, warnings, files
 
 
@@ -245,6 +256,7 @@ def _digest(root: Path, selection: DataSelection, files: set[Path]) -> str:
             hashes[path.as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
     # Preserve pre-calendar snapshot identities for ordinary research jobs.
     selected = selection.model_dump()
+    del selected["catalog_revision"]
     if selection.moex_calendar is None:
         del selected["moex_calendar"]
     manifest = {"selection": selected, "files": hashes}
@@ -266,6 +278,7 @@ def resolve_data(catalog: Path, selection: DataSelection, instruments: set[str])
         start_ns=str(start),
         end_ns=str(end),
         moex_calendar=selection.moex_calendar,
+        catalog_revision=selection.catalog_revision,
     )
 
     return ResolvedData(
@@ -289,6 +302,7 @@ def snapshot_data(catalog: Path, data: ResolvedData, destination: Path) -> None:
         start_ns=data.start_ns,
         end_ns=data.end_ns,
         moex_calendar=data.moex_calendar,
+        catalog_revision=data.catalog_revision,
     )
 
     _, _, _, files = _files(root, ParquetDataCatalog(str(root)), selection)
@@ -313,3 +327,65 @@ def snapshot_data(catalog: Path, data: ResolvedData, destination: Path) -> None:
         or resolve_data(root, selection, instruments) != data
     ):
         raise ValueError("Research inputs changed during snapshot")
+
+
+def revision_root(default: Path, jobs: Path, selection: DataSelection) -> Path:
+    """
+    Locate an immutable publication in the API and worker's shared job directory.
+    """
+    if not selection.catalog_revision:
+        return default
+    root = jobs.parent / "catalog-revisions" / selection.catalog_revision
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Unknown catalog revision")
+    return root
+
+
+def publish_selection(
+    staging: Path,
+    jobs: Path,
+    selection: DataSelection,
+    instruments: set[str],
+) -> ResolvedData:
+    """
+    Publish an exact panel of staged bars and verified definitions by content digest.
+    """
+    if (
+        selection.catalog_revision
+        or selection.moex_calendar
+        or any(item.kind != "bars" for item in selection.series)
+    ):
+        raise ValueError("Expected staged bars without a calendar or revision")
+    data = resolve_data(staging, selection, instruments)
+    revisions = jobs.parent / "catalog-revisions"
+    revisions.mkdir(mode=0o700, exist_ok=True)
+    target = revisions / data.sha256
+    if not target.exists():
+        with TemporaryDirectory(dir=revisions) as directory:
+            output = Path(directory) / "snapshot"
+            output.mkdir()
+            snapshot_data(staging, data, output)
+            try:
+                output.rename(target)
+            except OSError:
+                if not target.is_dir():
+                    raise
+    pinned = data.model_copy(update={"catalog_revision": data.sha256})
+    request = DataSelection.model_validate(pinned.model_dump(exclude={"warnings", "sha256"}))
+    if resolve_data(revision_root(staging, jobs, request), request, instruments) != pinned:
+        raise ValueError("Published snapshot verification failed")
+    return pinned
+
+
+def verify_published_bars(root: Path, data: ResolvedData, iterations: object) -> None:
+    """
+    Count selected receipts independently of native execution for bar-only revisions.
+    """
+    source = ParquetDataCatalog(str(root))
+    expected = sum(
+        len(source.query_bars([item.identifier], int(data.start_ns), int(data.end_ns)))
+        for item in data.series
+    )
+
+    if iterations != expected:
+        raise RuntimeError(f"Incomplete published replay, expected {expected} bars")

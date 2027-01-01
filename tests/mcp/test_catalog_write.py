@@ -380,3 +380,63 @@ async def test_intraday_intervals_round_trip(tmp_path: Path, reference: Catalog)
         listed = await second.call_tool("catalog.series", {})
         assert listed.structuredContent is not None
         assert {item["interval"] for item in listed.structuredContent["result"]} == set(intervals)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "board", "exchange_board"),
+    [("Futures", "SPBFUT", "RFUD"), ("Options", "SPBOPT", "ROPD")],
+)
+async def test_derivative_import(
+    tmp_path: Path,
+    reference: Catalog,
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    board: str,
+    exchange_board: str,
+) -> None:
+    """
+    Require an exchange card and contract window, with no broker history fallback.
+    """
+    from nautilus_mcp import market
+
+    key = f"TEST-{board}.MOEX"
+    row = reference.rows[0].model_copy(
+        update={
+            "native_id": key,
+            "family": family,
+            "board": board,
+            "ticker": "TEST",
+            "broker_lot": 1,
+        },
+    )
+    source = tmp_path / "listing"
+    source.write_text(row.model_dump_json(), encoding="utf-8")
+    broker = Mock(spec=TBankHistoryClient)
+    exchange = Mock()
+    card = Mock()
+    describe = AsyncMock(return_value=(card, None))
+    monkeypatch.setattr(market, "_describe", describe)
+    monkeypatch.setattr(catalog_write, "MoexHistoryClient", Mock(return_value=exchange))
+    snapshot = Mock()
+    kind = BarType.from_str(f"{key}-1-MINUTE-LAST-EXTERNAL")
+    bar = _bar(0)
+
+    snapshot.replay.return_value = [
+        Bar(kind, bar.open, bar.high, bar.low, bar.close, bar.volume, START, START + DELAY),
+    ]
+
+    snapshot.to_archive.return_value = (hashlib.sha256(b"native").hexdigest(), b"native")
+    exchange.history = AsyncMock(return_value=snapshot)
+    server = _server(tmp_path / "stage", Catalog(source), broker)
+    args = _history_request("catalog.import", "moex_iss") | {"instrument_id": key}
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool("catalog.import", args)
+        assert result.structuredContent
+        assert result.structuredContent["inserted"] == 1
+        describe.assert_awaited_once_with(exchange, exchange_board, "TEST")
+        assert card.check_bar_window.call_args.args[:2] == (START - STEP, START + 2 * STEP)
+        card.check_bar_window.side_effect = ValueError("expired")
+        assert (await client.call_tool("catalog.import", args | {"idempotency_key": "bad"})).isError
+        assert exchange.history.await_count == 1
+        assert not broker.mock_calls

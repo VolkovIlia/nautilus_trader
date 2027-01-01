@@ -35,7 +35,9 @@ from nautilus_mcp.jobs import Experiment
 from nautilus_mcp.jobs import NativeResult
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import runner_digest
+from nautilus_mcp.research_data import revision_root
 from nautilus_mcp.research_data import snapshot_data
+from nautilus_mcp.research_data import verify_published_bars
 from nautilus_mcp.sources import load_source
 
 
@@ -78,7 +80,7 @@ def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: P
 
     if trial.data:
         (root / "catalog").mkdir()
-        snapshot_data(parquet, trial.data, root / "catalog")
+        snapshot_data(revision_root(parquet, queue.path, trial.data), trial.data, root / "catalog")
 
     params = {
         "projects": projects,
@@ -224,6 +226,9 @@ def work_once(queue: Queue, parquet: Path, timeout: int = 900) -> bool:
             if not queue.heartbeat(job.job_id, lease):
                 return True
             reply = _run(root, queue, job.job_id, lease, timeout)
+            data = job.trial.data
+            if data and data.catalog_revision and not reply.error:
+                verify_published_bars(root / "catalog", data, reply.metrics.get("iterations"))
         result = NativeResult(metrics=reply.metrics, error=reply.error)
         queue.finish_native(job.job_id, lease, result, reply.artifacts)
     except Exception as e:  # noqa: BLE001 - Fence individual job failures

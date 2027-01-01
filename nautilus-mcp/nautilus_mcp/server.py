@@ -279,6 +279,7 @@ class ServerSources(SandboxReads):
     production_accounts: Path | None = None
     sandbox_admin: Path | None = None
     catalog_write: bool = False
+    catalog_staging: Path | None = None
     repair_delay_ns: int | None = None
     recovery: Path | None = None
     trade_cache: Path | None = None
@@ -336,6 +337,7 @@ def _register_publications(
     catalog: Catalog,
     parquet: Path | None,
     sources: SandboxReads,
+    queue: Queue | None,
 ) -> Callable[[], list[str]]:
     if not isinstance(sources, ServerSources):
         return list
@@ -350,8 +352,16 @@ def _register_publications(
 
     if parquet is None:
         raise ValueError("Catalog writes require a Parquet directory")
-    register_publications(server, parquet, catalog, sources.market, delay)
+    staging = sources.catalog_staging
     operations = MATRIX["mcp"]["imports"].copy()
+    jobs = None
+
+    if staging is not None:
+        if not queue or not queue.native_image or not staging.is_dir() or staging.samefile(parquet):
+            raise ValueError("Expected distinct staging and native research catalogs")
+        jobs = queue.path
+        operations.append("catalog.publish")
+    register_publications(server, staging or parquet, catalog, sources.market, delay, jobs=jobs)
     if delay is not None:
         operations.extend(MATRIX["mcp"]["repair"])
 
@@ -572,7 +582,7 @@ def register(
         if isinstance(sandbox, ServerSources) and sandbox.recovery is not None
         else None
     )
-    publications = _register_publications(server, catalog, parquet, sandbox)
+    publications = _register_publications(server, catalog, parquet, sandbox, queue)
     production = _register_production(server, sandbox)
     visible = _register_sources(server, catalog, sandbox, production, recovery)
     reports = (
