@@ -36,6 +36,7 @@ from nautilus_mcp.amendments import terms
 from nautilus_mcp.entries import BuyLimit
 from nautilus_mcp.entries import DirectedCash
 from nautilus_mcp.entries import EntryWindow
+from nautilus_mcp.entries import FuturesCollateral
 from nautilus_mcp.exits import ExitTerms
 from nautilus_mcp.exits import Protection
 from nautilus_mcp.exits import exit_terms
@@ -44,10 +45,12 @@ from nautilus_mcp.paper_bonds import BondCycle
 from nautilus_mcp.paper_bonds import BondExit
 from nautilus_mcp.paper_bonds import Dated
 from nautilus_mcp.paper_bonds import bond_cycle
+from nautilus_mcp.paper_futures import DirectedFuture
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import matches_exit_lot
 from nautilus_trader.common import DataActor
 from nautilus_trader.model import Equity
+from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
@@ -191,6 +194,7 @@ class Observation(BaseModel):
     orders_inflight: int
     orders_closed: int
     entry: EntryWindow | None = None
+    futures: FuturesCollateral | None = None
     cancelable: list[RestingOrder] = Field(default_factory=list)
     pause_id: str | None
     bond_exit: BondExit | None = None
@@ -294,7 +298,7 @@ class PaperActor(DataActor):
         lot = None
 
         if (
-            isinstance(instrument, Equity)
+            isinstance(instrument, (Equity, FuturesContract))
             and str(instrument.id.venue) == "MOEX"
             and instrument.lot_size is not None
         ):
@@ -462,6 +466,7 @@ class PaperActor(DataActor):
             cancelable=self._resting(count),
             bond_exit=self._bond_exit(dated),
             entry=None if dated else self._entry(),
+            futures=self.target.collateral() if isinstance(self.target, DirectedFuture) else None,
             orders_emulated=self.cache.orders_emulated_count(strategy_id=sid),
             orders_inflight=self.cache.orders_inflight_count(strategy_id=sid),
             orders_closed=self.cache.orders_closed_count(strategy_id=sid),

@@ -30,6 +30,8 @@ from nautilus_mcp.entries import DirectedConfig
 from nautilus_mcp.entries import EntryProfile
 from nautilus_mcp.paper import PaperDeployment
 from nautilus_mcp.paper import run_paper_node
+from nautilus_mcp.paper_futures import DirectedFuture
+from nautilus_mcp.paper_futures import valid_contract
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import PAPER_FEE
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
@@ -59,6 +61,15 @@ async def _listing(token: str, instrument: InstrumentId) -> TBankInstrumentProvi
     client = TBankHistoryClient("sandbox", token, 12)
 
     board_code = str(instrument.symbol).rsplit("-", 1)[-1]
+    if board_code == "SPBFUT":
+        provider = await client.with_direct_lookups().moex_instruments([("future", instrument)])
+        (contract,) = await provider.load("sandbox", token, [instrument], timeout_secs=12)
+        if contract.id != instrument or not valid_contract(contract):
+            raise ValueError(
+                "Expected a RUB futures contract with unit multiplier and broker margin",
+            )
+        return provider
+
     if board_code in {"TQOB", "TQCB"}:
         board = await MoexHistoryClient().bond_board(board_code, instrument_ids=[instrument])
         provider = await client.moex_board_bonds(board, [instrument])
@@ -93,7 +104,8 @@ def _prepare(profile: EntryProfile, token_file: Path) -> tuple[LiveNode, Directe
     trader = TraderId("PAPER-001")
     bond = profile.bond
 
-    strategy = DirectedCash(
+    strategy_type = DirectedFuture if profile.future else DirectedCash
+    strategy = strategy_type(
         DirectedConfig(
             profile=profile,
             data_client=TBANK_CLIENT_ID,
@@ -108,7 +120,7 @@ def _prepare(profile: EntryProfile, token_file: Path) -> tuple[LiveNode, Directe
         starting_balances=[Money.from_str(f"{profile.starting_cash_rub} RUB")],
         base_currency=RUB,
         oms_type=OmsType.NETTING,
-        account_type=AccountType.CASH,
+        account_type=AccountType.MARGIN if profile.future else AccountType.CASH,
         book_type=BookType.L1_MBP,
         fee_model=FixedFeeModel(Money.from_str(f"{bond.fee_rub} RUB"))
         if bond
@@ -174,7 +186,7 @@ def run(profile: EntryProfile, token_file: Path, control: Path) -> bool:
 
         config = PaperDeployment(
             control,
-            "DirectedCash",
+            "DirectedFuture" if profile.future else "DirectedCash",
             profile.instrument_id,
             profile.close_ns,
             profile.bond.stop_at_ns if profile.bond else profile.close_ns,

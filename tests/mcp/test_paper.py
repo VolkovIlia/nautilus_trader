@@ -2199,3 +2199,218 @@ async def test_parallel_paper_control(tmp_path: Path) -> None:
             ).isError
             assert all(await asyncio.gather(*tasks))
             await wait_phases(["stopped", "stopped"])
+
+
+async def _submit_single_future(server: FastMCP, deployment: str) -> None:
+    async with create_connected_server_and_client_session(server) as client:
+        sample = (await client.call_tool("reports.strategy", {})).structuredContent["sample"]
+        assert Decimal(sample["futures"]["buy_rub"]) == Decimal("961.97")
+        assert Decimal(sample["futures"]["sell_rub"]) == Decimal("965.63")
+        window = sample["entry"]
+        assert window["futures"] == sample["futures"]
+        order = {"version": window["version"], "units": 1, "limit_price": "9455.1"}
+        args = {"deployment_id": deployment, "idempotency_key": "future"}
+
+        for change in ({"units": 2}, {"limit_price": "9455.0"}):
+            assert (
+                await client.call_tool("orders.limit", args | {"order": order | change})
+            ).isError
+        response = await client.call_tool("orders.limit", args | {"order": order})
+        assert not response.isError, response.content
+
+
+async def _close_single_future(server: FastMCP, deployment: str) -> None:
+    async with create_connected_server_and_client_session(server) as client:
+        sample = (await client.call_tool("reports.strategy", {})).structuredContent["sample"]
+        assert sample["position"]["signed_units"] == "1"
+        assert sample["futures"]["initial_rub"] == "961.97"
+        assert sample["futures"]["free_rub"] == "299033.30"
+        result = await client.call_tool(
+            "positions.close",
+            {
+                "deployment_id": deployment,
+                "idempotency_key": "exit",
+                "position_version": sample["position"]["version"],
+                "limit_price": "9455.0",
+                "units": 1,
+            },
+        )
+        assert not result.isError, result.content
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fill",
+        "exit",
+        "stale",
+        "insufficient",
+        "no_status",
+        "missing",
+        "multiplier",
+        "paused",
+        "stale_quote",
+        "no_limit",
+    ],
+)
+def test_directed_future(tmp_path: Path, case: str) -> None:
+    """
+    Run native margin admission, simulated fills and collateral accounting via MCP.
+    """
+    from nautilus_mcp.entries import DirectedConfig
+    from nautilus_mcp.entries import EntryProfile
+    from nautilus_mcp.paper import _observe
+    from nautilus_mcp.paper_futures import DirectedFuture
+
+    from nautilus_trader.model import AssetClass
+    from nautilus_trader.model import FuturesContract
+    from nautilus_trader.model import InstrumentStatus
+    from nautilus_trader.model import MarketStatusAction
+    from nautilus_trader.model import Symbol
+
+    base = 1_700_000_000_000_000_000
+    key = InstrumentId.from_str("GLDRUBF-SPBFUT.MOEX")
+    rub = Currency.from_str("RUB")
+
+    info = {
+        "nautilus.futures_margin_per_lot.v1": {
+            "instrument": str(key),
+            "currency": "RUB",
+            "lot_size": "1",
+            "buy": "310000" if case == "insufficient" else "961.97",
+            "sell": "965.63",
+        },
+    }
+
+    one = Quantity.from_int(1)
+    received = base - (121_000_000_000 if case == "stale" else 0)
+
+    item = FuturesContract(
+        key,
+        Symbol("GLDRUBF"),
+        AssetClass.COMMODITY,
+        "GLD",
+        base - 600_000_000_000,
+        base + 600_000_000_000,
+        rub,
+        1,
+        Price.from_str("0.1"),
+        Quantity.from_int(2 if case == "multiplier" else 1),
+        one,
+        received,
+        received,
+        info={} if case == "missing" else info,
+    )
+
+    actor = PaperActor()
+    server, deployment, path = _paper_server(tmp_path, key)
+
+    profile = EntryProfile(
+        instrument_id=str(key),
+        starting_cash_rub="300000",
+        max_loss_rub="15000",
+        max_order_rub="15000",
+        max_position_units=1,
+        max_entries=1,
+        open_ns=base,
+        close_ns=base + 5_000_000_000,
+    )
+
+    windows = []
+
+    class Probe(DirectedFuture):
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == base + 1_000_000_000:
+                windows.append(self.entry_window())
+
+                if case in {"fill", "exit"}:
+                    _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                    asyncio.run(_submit_single_future(server, deployment))
+                    _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+
+            if case == "exit" and quote.ts_init == base + 3_000_000_000:
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+                asyncio.run(_close_single_future(server, deployment))
+                _observe(path, deployment, "running", "ACTIVE", actor.mailbox)
+
+    owner = Probe(DirectedConfig(profile=profile))
+    actor.target = owner
+    actor.instrument = key
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=key.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=rub,
+            starting_balances=[Money.from_str("300000 RUB")],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal("0.0005"),
+                taker_rate=Decimal("0.0005"),
+            ),
+        )
+        engine.add_instrument(item)
+        engine.add_actor(actor)
+        engine.add_strategy(owner)
+        if case != "no_status":
+            engine.add_data(
+                [
+                    InstrumentStatus(
+                        key,
+                        MarketStatusAction.TRADING
+                        if case != "paused"
+                        else MarketStatusAction.PAUSE,
+                        base,
+                        base,
+                        is_trading=case != "paused",
+                        trading_event=InstrumentStatus.order_entry_event(
+                            limit=case != "no_limit",
+                            market=True,
+                        ),
+                    ),
+                ],
+            )
+        engine.add_data(
+            [
+                QuoteTick(
+                    key,
+                    Price.from_str("9455.0"),
+                    Price.from_str("9455.1"),
+                    one,
+                    one,
+                    ts - (8_000_000_000 if case == "stale_quote" else 0),
+                    ts,
+                )
+                for ts in (
+                    base + 1,
+                    base + 1_000_000_000,
+                    base + 2_000_000_000,
+                    base + 3_000_000_000,
+                    base + 4_000_000_000,
+                )
+            ],
+        )
+        engine.run()
+        assert len(windows) == 1
+
+        if case == "fill":
+            (order,) = engine.cache.orders()
+            assert order.status == OrderStatus.FILLED, order.events()
+            assert order.time_in_force == TimeInForce.IOC
+            account = engine.cache.account_for_venue(key.venue)
+            assert account.initial_margin(key).as_decimal() == Decimal("961.97")
+            assert account.balance_free(rub).as_decimal() == Decimal("299033.30")
+            assert account.balance_total(rub).as_decimal() == Decimal("299995.27")
+            assert engine.cache.positions_open_count() == 1
+        elif case == "exit":
+            assert engine.cache.orders_total_count() == 2
+            assert engine.cache.positions_open_count() == 0
+            assert engine.cache.positions_closed_count() == 1
+            account = engine.cache.account_for_venue(key.venue)
+            assert account.total_initial_margin(rub).as_decimal() == 0
+            assert account.balance_free(rub).as_decimal() == Decimal("299990.44")
+        else:
+            assert windows == [None]
+            assert engine.cache.orders_total_count() == 0
+    finally:
+        engine.dispose()

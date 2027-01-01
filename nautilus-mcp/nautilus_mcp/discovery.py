@@ -258,7 +258,8 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "positions.long": "Backtest a long round trip on synthetic quotes with fees per fill.",
         "positions.short": "Backtest a short round trip using synthetic quotes and 1x margin.",
         "orders.limit": (
-            "Use sample.entry on DirectedCash. For entry.bond send max_units and "
+            "Use sample.entry. For entry.futures send one contract at ask for IOC. "
+            "For entry.bond send max_units and "
             "ask in clean percent for GTD. Shares use RUB per share for DAY."
         ),
         "orders.linked": "Use sample.entry for a paper limit buy with a stop and profit limit.",

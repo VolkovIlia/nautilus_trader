@@ -880,9 +880,9 @@ def _register_order_commands(
         """
         Request a paper buy using the entry version from reports.strategy.
 
-        For entry.bond use exactly max_units and ask in clean percent for GTD. Otherwise
-        use whole shares and exact RUB per share for DAY. Check the subsequent order and
-        position.
+        For entry.bond use exactly max_units and ask in clean percent for GTD. For
+        entry.futures use one contract at the exact ask for IOC. Otherwise use whole
+        shares and exact RUB per share for DAY. Check the subsequent order and position.
 
         """
         return command(deployment_id, idempotency_key, "limit", order.model_dump_json())

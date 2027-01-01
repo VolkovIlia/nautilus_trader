@@ -84,7 +84,10 @@ class EntryProfile(BaseModel, frozen=True, extra="forbid", strict=True):
     Limit one virtual cash deployment to one listing and one bounded window.
     """
 
-    instrument_id: Annotated[str, Field(pattern=r"^[A-Z0-9]{1,16}-(?:TQBR|TQOB|TQCB)[.]MOEX$")]
+    instrument_id: Annotated[
+        str,
+        Field(pattern=r"^[A-Z0-9]{1,16}-(?:TQBR|TQOB|TQCB|SPBFUT)[.]MOEX$"),
+    ]
     bond: BondWindow | None = None
     starting_cash_rub: Rub
     max_order_rub: Rub
@@ -93,6 +96,13 @@ class EntryProfile(BaseModel, frozen=True, extra="forbid", strict=True):
     max_entries: Annotated[int, Field(ge=1, le=1000)]
     open_ns: Annotated[int, Field(gt=0)]
     close_ns: Annotated[int, Field(gt=0, lt=2**63)]
+
+    @property
+    def future(self) -> bool:
+        """
+        Use a margin account for the futures board.
+        """
+        return self.instrument_id.endswith("-SPBFUT.MOEX")
 
     @model_validator(mode="after")
     def validate_bounds(self) -> Self:
@@ -113,6 +123,9 @@ class EntryProfile(BaseModel, frozen=True, extra="forbid", strict=True):
         if self.instrument_id.endswith(("-TQOB.MOEX", "-TQCB.MOEX")) != (self.bond is not None):
             raise ValueError("Only TQOB and TQCB require a dedicated bond window")
 
+        if self.future and self.max_position_units != 1:
+            raise ValueError("Directed futures require a single contract")
+
         if self.bond and self.bond.stop_at_ns <= self.close_ns:
             raise ValueError("Expected a post-expiry delivery window")
         return self
@@ -128,6 +141,19 @@ class BondReservation(BaseModel, frozen=True):
     fee_rub: str
     settlement_ns: str
     expire_time_ns: str
+
+
+class FuturesCollateral(BaseModel, frozen=True):
+    """
+    Report broker collateral and native account reservations in RUB.
+    """
+
+    buy_rub: str
+    sell_rub: str
+    received_ns: str
+    free_rub: str
+    initial_rub: str
+    maintenance_rub: str
 
 
 class EntryWindow(BaseModel, frozen=True):
@@ -146,6 +172,7 @@ class EntryWindow(BaseModel, frozen=True):
     ask: str
     quote_ns: str
     bond: BondReservation | None = None
+    futures: FuturesCollateral | None = None
 
 
 class BuyLimit(BaseModel, frozen=True, extra="forbid", strict=True):
@@ -181,6 +208,14 @@ class BuyLimit(BaseModel, frozen=True, extra="forbid", strict=True):
             return
         gross = self.units * price
         fee = (gross * PAPER_FEE).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+
+        if window.futures:
+            if type(self) is not BuyLimit or self.units != 1 or price != Decimal(window.ask):
+                raise ValueError("Expected one IOC futures contract at the observed ask")
+
+            if Decimal(window.futures.buy_rub) + fee > Decimal(window.futures.free_rub):
+                raise ValueError("Insufficient futures collateral")
+
         if gross + fee > Decimal(window.budget_rub):
             raise ValueError("Paper entry exceeds budget")
 
@@ -309,7 +344,9 @@ class DirectedCash(Strategy):
         if (
             account is None
             or account.id != ACCOUNT
-            or not account.is_cash_account()
+            or not (
+                account.is_margin_account() if self.profile.future else account.is_cash_account()
+            )
             or (
                 account.base_currency != RUB
                 and not (
@@ -350,6 +387,9 @@ class DirectedCash(Strategy):
         grid = window.lot, window.tick
         if window.bond:
             grid = (*grid, window.ask, window.bond, window.budget_rub)
+
+        if window.futures:
+            grid = (*grid, window.ask, window.futures.buy_rub, window.futures.sell_rub)
 
         if self._grid != grid:
             self.version = uuid.uuid4().hex

@@ -2227,6 +2227,25 @@ timestamps with UTC nanoseconds for the intended window, at most 24 hours.
 }
 ```
 
+For a virtual `DirectedFuture` account, set `instrument_id` to an SPBFUT
+listing such as `GLDRUBF-SPBFUT.MOEX` and `max_position_units` to 1.
+The contract must have a RUB settlement currency, unit lot and multiplier,
+and broker collateral for each side. The worker uses simulated margin
+execution and the native per-lot model. Check `reports.strategy.sample.futures`
+for both per-lot amounts, their receipt time, free cash and account reservations.
+The broker's margin reference price can predate the current quote.
+
+The entry requires a continuous exchange session with limit permission, a
+fresh two-sided exchange quote from this session and collateral observed
+within 120 seconds. Set the order and loss limits high enough to cover
+the entire contract notional plus the modeled entry fee. For a nonempty
+`sample.entry.futures`, pass one unit and the exact ask to `orders.limit`.
+The worker submits an IOC buy, so an unfilled remainder cannot rest.
+Use `positions.close` for a reduce-only exit. This is a long-only execution
+test. It does not model a clearing cycle, variation margin, funding,
+expiry, or liquidation. Stop before a clearing boundary and verify that
+positions are flat before stopping the node.
+
 For RUB bonds use a TQOB listing such as `SU26238RMFS4-TQOB.MOEX` or a TQCB
 listing such as `RU000A105RF6-TQCB.MOEX`. Amortizing issues require a
 complete ISS payment schedule verified by the provider. Both nominal and
