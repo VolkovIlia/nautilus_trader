@@ -703,3 +703,62 @@ def test_historical_margin() -> None:
     block["data"].append(row)
     with pytest.raises(ValueError, match="Ambiguous"):
         risk_tiers(json.dumps({"limits": block}).encode(), row[0], {"CNY"})
+
+
+def test_point_in_time_ncc_categories() -> None:
+    """
+    Exclude post-close revisions and unrelated risk categories regardless of row order.
+    """
+    day = "2026-06-03"
+    base = [day, "SBERF", "L", "0.406503", "0.46", "0.53", 1000000, 2000000]
+
+    rows = [
+        [*base, "2026-06-03 23:50:31"],
+        [day, "SBERF", "H", "0.17", *base[4:], "2026-06-01 05:56:04"],
+        [*base, "2026-06-01 05:56:04"],
+        [day, "SBERF", "L", "0.38", *base[4:], "2026-05-21 05:56:04"],
+    ]
+
+    columns = ["tradedate", "assetcode", "level", "mr1", "mr2", "mr3", "lk1", "lk2", "updatetime"]
+    raw = json.dumps({"rclimits": {"columns": columns, "data": rows}}).encode()
+    cutoff = 1_780_500_000_000_000_000
+    low = risk_tiers(raw, day, {"SBERF"}, category="L", as_of_ns=cutoff)["SBERF"]
+    assert low["updated_at"] == "2026-06-01T05:56:04+03:00"
+    assert low["rates"][0] == "0.406503"
+    high = risk_tiers(raw, day, {"SBERF"}, category="H", as_of_ns=cutoff)["SBERF"]
+    assert high["rates"][0] == "0.17"
+    assert not risk_tiers(raw, day, {"SBERF"}, category="M", as_of_ns=cutoff)
+    assert not risk_tiers(raw, day, {"SBERF"}, category="H", as_of_ns=1)
+
+
+def test_paginated_risk() -> None:
+    """
+    Refuse missing pages even if the first page contains the requested asset.
+    """
+    day = "2026-12-01"
+    pages = []
+
+    for offset, asset in enumerate(["CNY", "SBERF"]):
+        block = {
+            "columns": [
+                "tradedate",
+                "assetcode",
+                "level",
+                "mr1",
+                "mr2",
+                "mr3",
+                "lk1",
+                "lk2",
+                "updatetime",
+            ],
+            "data": [[day, asset, "H", "0.17", "0.23", "0.30", 10, 50, "2026-11-30 06:00:00"]],
+        }
+
+        cursor = {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[offset, 2, 1]]}
+        pages.append(json.dumps({"rclimits": block, "rclimits.cursor": cursor}).encode())
+    with pytest.raises(ValueError, match="Incomplete NCC"):
+        risk_tiers(pages[0], day, {"CNY"}, category="H")
+    with pytest.raises(ValueError, match="Invalid NCC page"):
+        risk_tiers(pages[::-1], day, {"CNY"}, category="H")
+    actual = risk_tiers(pages, day, {"SBERF"}, category="H")
+    assert actual["SBERF"]["source_sha256"] == hashlib.sha256(pages[1]).hexdigest()

@@ -230,7 +230,8 @@ no order was denied or rejected. Check fills and remaining exposure separately.
 
 For a published clearing scenario choose the entire `series` list, revision
 and calendar digest returned by `research.moex_calendars`. A `bar_envelope`
-panel includes minute bars, statuses and modeled one-lot quotes. Its
+panel includes one-minute or hourly bars, statuses and modeled one-lot
+quotes. Keep the interval from the pinned calendar. Its
 `source_revision` identifies the original bar panel. Use the scheduled
 L3 configuration below. The fill count is reported as modeled.
 
@@ -699,7 +700,10 @@ and `SRZ6-SPBFUT.MOEX` from `2026-11-09` through `2026-11-13`.
 The result groups RFUD and ROPD observations by exchange trade date and
 retains source hashes, observation times, signed swaps and missing legs.
 Set `include_risk=true` to look up dated NCC rates and concentration limits
-by the exchange asset code. Unmatched assets return null. These observations
+by the exchange asset code. Pass `risk_category` (L, M, H or E) for
+category-specific initial margin rates from the NCC `rclimits` archive.
+Daily lookups use the latest update available by 08:45 Moscow time.
+Unmatched assets return null. These observations
 describe risk tiers. Use verified directional collateral in dated terms for
 actual margin replay. The optional Python helper `moex_risk.standalone_margin`
 estimates one first-tier lot from a known RUB notional and the published

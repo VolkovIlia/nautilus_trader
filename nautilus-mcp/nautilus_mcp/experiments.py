@@ -42,6 +42,7 @@ from nautilus_mcp.market import MOSCOW
 from nautilus_mcp.market import ExchangeDate
 from nautilus_mcp.market import _listing
 from nautilus_mcp.moex_calendar import load_calendar
+from nautilus_mcp.moex_risk import RiskCategory
 from nautilus_mcp.moex_risk import fetch_risk_tiers
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import configure_series
@@ -82,7 +83,9 @@ async def _daily_calendar(
     end: str,
     *,
     include_risk: bool = False,
+    risk_category: RiskCategory | None = None,
 ) -> dict:
+    include_risk = include_risk or risk_category is not None
     contracts = _calendar_contracts(ids, start, end)
     client = MoexHistoryClient(timeout_secs=12)
     dates: dict[str, dict] = {}
@@ -124,7 +127,12 @@ async def _daily_calendar(
 
         if include_risk:
             tiers = (
-                await asyncio.to_thread(fetch_risk_tiers, day, set(assets.values()))
+                await asyncio.to_thread(
+                    fetch_risk_tiers,
+                    day,
+                    set(assets.values()),
+                    category=risk_category,
+                )
                 if assets
                 else {}
             )
@@ -163,21 +171,38 @@ def _register_calendars(
         end: ExchangeDate | None = None,
         *,
         include_risk: bool = False,
+        risk_category: RiskCategory | None = None,
     ) -> list[dict]:
         """
         List pinned L3 calendars or build a daily ISS settlement calendar.
 
         Supply instrument_ids and inclusive Moscow dates start and end for up to 31 past
-        dates. Set include_risk to request NCC asset tiers, not broker collateral.
-        Missing mappings return null. Daily observations are informational.
+        dates. Set include_risk to request NCC asset tiers, not broker collateral. Use
+        risk_category for NCC category rates as of 08:45 Moscow. Missing mappings return
+        null. Daily observations are informational.
 
         """
         research_principal(remote=remote)
 
-        if include_risk or instrument_ids is not None or start is not None or end is not None:
+        if (
+            include_risk
+            or risk_category
+            or instrument_ids is not None
+            or start is not None
+            or end is not None
+        ):
             if not instrument_ids or not start or not end or not set(instrument_ids) <= instruments:
                 raise ValueError("Expected known instrument_ids, start and end")
-            return [await _daily_calendar(instrument_ids, start, end, include_risk=include_risk)]
+
+            return [
+                await _daily_calendar(
+                    instrument_ids,
+                    start,
+                    end,
+                    include_risk=include_risk,
+                    risk_category=risk_category,
+                ),
+            ]
         rows = []
 
         revisions = jobs.parent / "catalog-revisions"
@@ -199,7 +224,11 @@ def _register_calendars(
                             for key in ids
                         ]
                         + [
-                            {"instrument_id": key, "kind": "bars", "interval": "1-MINUTE"}
+                            {
+                                "instrument_id": key,
+                                "kind": "bars",
+                                "interval": calendar.bar_interval,
+                            }
                             for key in ids
                         ]
                         if calendar.modeled_book
