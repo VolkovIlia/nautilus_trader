@@ -733,6 +733,16 @@ Use either of the following timing policies.
   each outgoing native expiration. Choose times within executable sessions.
   There is no implicit holiday or liquidity adjustment.
 
+For either policy, optionally set `roll_min_volume` to a positive number
+of contracts, for example `1000`. Supply completed external hourly LAST
+bars stamped at the close for every dated contract. After entry, the first
+matched hour with replacement volume strictly above outgoing volume and
+both at or above the threshold advances the roll. Both bars must arrive
+within `ttl_ns` of the same close. The roll needs a full order lifetime
+before the scheduled deadline. Otherwise that deadline remains in effect.
+An early roll consumes its scheduled boundary exactly once. Volume is a
+signal only. The order book determines whether either order can fill.
+
 The example submits GTD limits, waits for the outgoing contract to fill
 and then submits its replacement. A blocked leg can leave an unhedged
 position. An unfinished roll fails the example. With `carry_to_end=true`

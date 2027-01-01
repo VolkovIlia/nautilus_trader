@@ -19,6 +19,7 @@ Exercise native clearing on a deterministic three-contract L3 book.
 import hashlib
 import json
 from copy import deepcopy
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -36,11 +37,15 @@ from nautilus_mcp.research_data import snapshot_data
 
 from examples.live.russian.calendar_spread import CalendarSpread
 from nautilus_trader.model import AssetClass
+from nautilus_trader.model import Bar
+from nautilus_trader.model import BarType
 from nautilus_trader.model import BookAction
 from nautilus_trader.model import BookOrder
 from nautilus_trader.model import Currency
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import InstrumentStatus
+from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
@@ -221,12 +226,13 @@ def _selection(folder: Path, cal: dict) -> DataSelection:
     key = hashlib.sha256(raw).hexdigest()
     (folder / "moex").mkdir()
     (folder / "moex" / f"{key}.json").write_bytes(raw)
-    return DataSelection.model_validate(
-        {
-            "series": [{"kind": "deltas", "instrument_id": str(i)} for i in ids],
-            "moex_calendar": key,
-        },
-    )
+    series = [{"kind": "deltas", "instrument_id": str(i)} for i in ids]
+    if cal.get("modeled_book"):
+        series.extend({"kind": "status", "instrument_id": str(i)} for i in ids)
+        series.extend(
+            {"kind": "bars", "instrument_id": str(i), "interval": cal["bar_interval"]} for i in ids
+        )
+    return DataSelection.model_validate({"series": series, "moex_calendar": key})
 
 
 def _config() -> dict:
@@ -248,6 +254,7 @@ def _run(
     *,
     stress: bool = False,
     carry: bool = False,
+    roll_min_volume: int | None = None,
 ) -> dict:
     selection = _selection(folder, cal)
     data = resolve_data(folder, selection, set(map(str, ids)))
@@ -274,6 +281,9 @@ def _run(
 
     if cal.get("cash_expiries"):
         project["config"]["roll_before_days"] = 1
+
+    if roll_min_volume is not None:
+        project["config"]["roll_min_volume"] = roll_min_volume
 
     if carry:
         project["config"]["carry_to_end"] = True
@@ -405,6 +415,63 @@ def test_dividend_is_carried_once(tmp_path: Path) -> None:
     assert result["metrics"]["dividend_credit_nanos"] == "7860000000"
     assert result["metrics"]["closing_cash_nanos"] == "965860000000"
     assert result["artifacts"]["moex_samples"][1]["cash_nanos"] == "985000000000"
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+@pytest.mark.parametrize("case", ["cross", "tie", "thin", "different_hour", "stale"])
+def test_hourly_volume_roll(tmp_path: Path, mode: str, case: str) -> None:
+    """
+    Only matched fresh volume can advance a roll before its deadline.
+    """
+    cal = _calendar(tmp_path)
+    cal.update(
+        modeled_book="bar_envelope",
+        bar_interval="1-HOUR",
+        assumptions="Synthetic one-hour volumes with resting test orders",
+        source_revision="a" * 64,
+    )
+    catalog = ParquetDataCatalog(str(tmp_path))
+    close = T + 22 * D
+    volumes = [1, 9 if case == "thin" else 10, 10 if case == "tie" else 11]
+    for instrument, volume in zip(ids, volumes, strict=True):
+        at = close
+        if instrument == ids[2] and case == "different_hour":
+            at += 3600 * 10**9
+        received = at + (6 * D if case == "stale" else 0)
+        price = Price.from_str("100")
+        catalog.write_bars(
+            [
+                Bar(
+                    BarType.from_str(f"{instrument}-1-HOUR-LAST-EXTERNAL"),
+                    price,
+                    price,
+                    price,
+                    price,
+                    Quantity.from_int(volume),
+                    at,
+                    received,
+                ),
+            ],
+        )
+        catalog.write_instrument_statuses(
+            [
+                InstrumentStatus(
+                    instrument,
+                    MarketStatusAction.TRADING,
+                    T + D,
+                    T + 2 * D,
+                    is_trading=True,
+                ),
+            ],
+        )
+    report = _run(tmp_path, cal, mode, roll_min_volume=10)
+    fills = report["artifacts"]["fills"]
+    assert report["metrics"]["execution_valid"]
+    assert report["metrics"]["open_positions"] == 0
+    assert [row["instrument_id"] for row in fills] == [str(ids[n]) for n in [0, 1, 1, 2, 2, 0]]
+    expected = close if case == "cross" else T + 30 * D
+    assert datetime.fromisoformat(fills[2]["ts_event"]).timestamp() == expected // 10**9
+    assert fills[2]["ts_event"] == fills[3]["ts_event"]
 
 
 def test_roll_requires_confirmed_close(tmp_path: Path) -> None:
