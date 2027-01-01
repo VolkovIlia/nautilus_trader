@@ -193,6 +193,9 @@ def _calendar_warnings(root: Path, digest: str, end: int, last: int) -> list[str
     if calendar.assumptions:
         warnings.append(f"Operator assumptions: {calendar.assumptions}")
 
+    if calendar.observed_l3_end_ns is not None:
+        warnings.append(f"Modeled execution after {calendar.observed_l3_end_ns} ns.")
+
     if calendar.market_end_ns is not None:
         if end != last or end != calendar.market_end_ns:
             raise ValueError("Expected the final L3 receipt before post-market clearing")
@@ -303,10 +306,19 @@ def resolve_data(catalog: Path, selection: DataSelection, instruments: set[str])
         catalog_revision=selection.catalog_revision,
     )
 
+    digest = _digest(root, resolved, files)
+
+    if (
+        selection.moex_calendar
+        and selection.catalog_revision
+        and digest != selection.catalog_revision
+    ):
+        raise ValueError("MOEX revision differs from pinned selection")
+
     return ResolvedData(
         **resolved.model_dump(),
         warnings=warnings,
-        sha256=_digest(root, resolved, files),
+        sha256=digest,
     )
 
 
@@ -416,6 +428,35 @@ def publish_selection(
         or any(item.kind != "bars" for item in selection.series)
     ):
         raise ValueError("Expected staged bars without a calendar or revision")
+    return _publish_snapshot(staging, jobs, selection, instruments, model_static=model_static)
+
+
+def publish_calendar(
+    staging: Path,
+    jobs: Path,
+    selection: DataSelection,
+    instruments: set[str],
+) -> ResolvedData:
+    """
+    Pin an operator-provided L3 calendar separately from imported market bars.
+    """
+    if (
+        selection.catalog_revision
+        or not selection.moex_calendar
+        or any(item.kind != "deltas" for item in selection.series)
+    ):
+        raise ValueError("Expected unpinned L3 series and calendar")
+    return _publish_snapshot(staging, jobs, selection, instruments, model_static=False)
+
+
+def _publish_snapshot(
+    staging: Path,
+    jobs: Path,
+    selection: DataSelection,
+    instruments: set[str],
+    *,
+    model_static: bool,
+) -> ResolvedData:
     data = resolve_data(staging, selection, instruments)
     revisions = jobs.parent / "catalog-revisions"
     revisions.mkdir(mode=0o700, exist_ok=True)

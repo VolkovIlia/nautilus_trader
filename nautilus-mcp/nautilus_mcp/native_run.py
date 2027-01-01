@@ -33,6 +33,7 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import model_validator
 
+from nautilus_mcp.moex_calendar import load_calendar
 from nautilus_mcp.moex_calendar import prepare_calendar
 from nautilus_mcp.native_reports import collect
 from nautilus_trader.backtest import BacktestEngine
@@ -437,6 +438,14 @@ def _schedule(catalog: Path, data: dict, cfg: RunSettings, context: dict) -> dic
     if not tag or project["config"].get("strategy_id") is not None:
         raise ValueError("Use a class-derived strategy ID with an explicit order_id_tag")
     replay["strategy_id"] = f"{project['strategy_path'].split(':')[1]}-{tag}"
+    observed = load_calendar(catalog, data["moex_calendar"]).observed_l3_end_ns
+    if observed is not None:
+        context["observed_l3_end_ns"] = str(observed)
+    context["variation_only_ns"] = [
+        session["at"]
+        for session in replay["historical"]["clearing"]
+        if session.pop("variation_only_for", None)
+    ]
     context["calendar"] = replay
 
     return {

@@ -667,6 +667,13 @@ dates, up to 31 completed days). For example, request `SBERF-SPBFUT.MOEX`
 and `SRZ6-SPBFUT.MOEX` from `2026-11-09` through `2026-11-13`.
 The result groups RFUD and ROPD observations by exchange trade date and
 retains source hashes, observation times, signed swaps and missing legs.
+Set `include_risk=true` to look up dated NCC rates and concentration limits
+by the exchange asset code. Unmatched assets return null. These observations
+describe risk tiers. Use verified directional collateral in dated terms for
+actual margin replay. The optional Python helper `moex_risk.standalone_margin`
+estimates one first-tier lot from a known RUB notional and the published
+rate. This estimate excludes offsets and broker adjustments.
+
 A missing day does not establish a holiday. These records have
 `executable=false` because historical clearing instants, cash postings,
 portfolio margin and order book liquidity require separate evidence.
@@ -734,15 +741,27 @@ input format. The fixture uses synthetic prices and dates.
 By default the terminal financial sample must coincide with the last
 selected market receipt. To process a later clearing, pin the panel's
 last L3 receipt in the optional calendar field `market_end_ns`. There
-must be one subsequent clearing at the terminal sample. The book age
-limit for each instrument must be shorter than this gap. Reports with
+must be a clearing at the terminal sample. The book age limit for each
+instrument must be shorter than the gap to the first subsequent clearing. Reports with
 executions after the final receipt fail validation. No quotes are added
 to extend coverage. The tool returns separate market and settlement
 boundaries. Set `assumptions` on the calendar to document reconstructed
 publication times, modeled costs, margin or other historical limitations.
 Discovery, preflight and the result expose these operator assumptions.
 
-Each perpetual mark supplies a `perpetual` object with `specification` and
+For interim variation, set `variation_only_for` on the clearing session to
+the Moscow date (`YYYY-MM-DD`). Omit the perpetual payment from these marks.
+A final clearing for that date must follow. Only final fixings appear in
+`perpetual_fixings`. The interim ledger records zero funding and dividends.
+
+Operators can use `research_data.publish_calendar` to isolate a panel in a
+content-addressed revision. Pass the returned `catalog_revision` together
+with `moex_calendar` and the original ordered series. For scenarios with
+modeled liquidity after observed L3, set `observed_l3_end_ns` and describe
+the construction in `assumptions`. The report counts fills after that cutoff
+in `modeled_fills`. The server never generates quotes from bars automatically.
+
+Each final perpetual mark supplies a `perpetual` object with `specification` and
 `fixing` as documented in the [MOEX clearing guide](../crates/adapters/russian/PARITY.md#daily-perpetual-futures-clearing).
 Both funding and dividend amounts must be explicit, including zeroes.
 When RFUD pages are supplied, every perpetual price and funding value

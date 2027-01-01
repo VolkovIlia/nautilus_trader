@@ -16,6 +16,7 @@
 Schedule isolated native runs without importing any uploaded modules.
 """
 
+import asyncio
 import hashlib
 import json
 from datetime import date
@@ -41,6 +42,7 @@ from nautilus_mcp.market import MOSCOW
 from nautilus_mcp.market import ExchangeDate
 from nautilus_mcp.market import _listing
 from nautilus_mcp.moex_calendar import load_calendar
+from nautilus_mcp.moex_risk import fetch_risk_tiers
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import configure_series
 from nautilus_mcp.native_run import moex_inputs
@@ -74,11 +76,18 @@ def _calendar_contracts(ids: list[str], start: str, end: str) -> dict[str, tuple
     return contracts
 
 
-async def _daily_calendar(ids: list[str], start: str, end: str) -> dict:
+async def _daily_calendar(
+    ids: list[str],
+    start: str,
+    end: str,
+    *,
+    include_risk: bool = False,
+) -> dict:
     contracts = _calendar_contracts(ids, start, end)
     client = MoexHistoryClient(timeout_secs=12)
     dates: dict[str, dict] = {}
     sources = {}
+    assets = {}
 
     for key, (ticker, route) in contracts.items():
         try:
@@ -88,6 +97,9 @@ async def _daily_calendar(ids: list[str], start: str, end: str) -> dict:
         page = listing.history
         if not page or not page.rows:
             raise ValueError(f"{key}: no ISS settlement observations in range")
+
+        if include_risk and listing.asset_code:
+            assets[key] = listing.asset_code
 
         sources[key] = {
             "board": route,
@@ -108,7 +120,16 @@ async def _daily_calendar(ids: list[str], start: str, end: str) -> dict:
 
     for day, marks in sorted(dates.items()):
         missing = [key for key in ids if marks.get(key, {}).get("settle_price") is None]
-        sessions.append({"trade_date": day, "marks": marks, "missing_settlements": missing})
+        session: dict = {"trade_date": day, "marks": marks, "missing_settlements": missing}
+
+        if include_risk:
+            tiers = (
+                await asyncio.to_thread(fetch_risk_tiers, day, set(assets.values()))
+                if assets
+                else {}
+            )
+            session["ncc_risk_tiers"] = {key: tiers.get(assets.get(key, "")) for key in marks}
+        sessions.append(session)
 
     return {
         "source": "moex_iss",
@@ -130,6 +151,7 @@ async def _daily_calendar(ids: list[str], start: str, end: str) -> dict:
 def _register_calendars(
     server: FastMCP,
     parquet: Path,
+    jobs: Path,
     instruments: set[str],
     *,
     remote: bool,
@@ -139,29 +161,45 @@ def _register_calendars(
         instrument_ids: Annotated[list[str], Field(min_length=1, max_length=8)] | None = None,
         start: ExchangeDate | None = None,
         end: ExchangeDate | None = None,
+        *,
+        include_risk: bool = False,
     ) -> list[dict]:
         """
         List pinned L3 calendars or build a daily ISS settlement calendar.
 
         Supply instrument_ids and inclusive Moscow dates start and end for up to 31 past
-        dates. Daily observations are informational, without L3 execution.
+        dates. Set include_risk to request NCC asset tiers, not broker collateral.
+        Missing mappings return null. Daily observations are informational.
 
         """
         research_principal(remote=remote)
 
-        if instrument_ids is not None or start is not None or end is not None:
+        if include_risk or instrument_ids is not None or start is not None or end is not None:
             if not instrument_ids or not start or not end or not set(instrument_ids) <= instruments:
                 raise ValueError("Expected known instrument_ids, start and end")
-            return [await _daily_calendar(instrument_ids, start, end)]
+            return [await _daily_calendar(instrument_ids, start, end, include_risk=include_risk)]
         rows = []
 
-        for path in sorted((parquet / "moex").glob("*.json")):
-            calendar = load_calendar(parquet, path.stem)
+        revisions = jobs.parent / "catalog-revisions"
+        paths = sorted((parquet / "moex").glob("*.json"))
+        paths.extend(sorted(revisions.glob("[0-9a-f]*/moex/*.json")))
+        for path in paths:
+            root = path.parent.parent
+            calendar = load_calendar(root, path.stem)
             ids = [item["instrument"] for item in calendar.instruments]
             if set(ids) <= instruments:
                 rows.append(
                     {
                         "moex_calendar": path.stem,
+                        "catalog_revision": None if root == parquet else root.name,
+                        "observed_l3_end_ns": str(calendar.observed_l3_end_ns)
+                        if calendar.observed_l3_end_ns
+                        else None,
+                        "variation_only_ns": [
+                            str(row["at"])
+                            for row in calendar.clearing
+                            if "variation_only_for" in row
+                        ],
                         "instrument_ids": ids,
                         "perpetuals": calendar.perpetuals,
                         "open_ns": str(calendar.open_ns),
@@ -204,7 +242,7 @@ def register_experiments(
         raise ValueError("Missing worker image")
     register_sources(server, queue, remote=remote)
 
-    _register_calendars(server, parquet, instruments, remote=remote)
+    _register_calendars(server, parquet, queue.path, instruments, remote=remote)
 
     def submit(
         strategies: list[StrategyRef],

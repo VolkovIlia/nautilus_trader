@@ -19,9 +19,11 @@ Bind an operator's dated MOEX publications to the native mixed strategy route.
 import hashlib
 import json
 import re
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 from pydantic import Field
@@ -43,6 +45,7 @@ class Calendar(BaseModel, extra="forbid", strict=True):
     schema_version: Literal["moex-futures/v1"]
     open_ns: int = Field(gt=0)
     market_end_ns: int | None = Field(default=None, gt=0)
+    observed_l3_end_ns: int | None = Field(default=None, gt=0)
     assumptions: str | None = Field(default=None, min_length=1, max_length=1024)
     instruments: list[dict] = Field(min_length=1, max_length=128)
     terms: list[dict] = Field(min_length=1)
@@ -68,7 +71,15 @@ def load_calendar(root: Path, digest: str) -> Calendar:
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("MOEX calendar checksum mismatch")
-    return Calendar.model_validate_json(raw)
+    calendar = Calendar.model_validate_json(raw)
+    if calendar.observed_l3_end_ns is not None and (
+        not calendar.assumptions
+        or not calendar.open_ns
+        < calendar.observed_l3_end_ns
+        < (calendar.market_end_ns or calendar.samples[-1]["at"])
+    ):
+        raise ValueError("Expected a disclosed modeled tail after observed L3")
+    return calendar
 
 
 def _payment(raw: dict, at: int, instrument: str) -> dict:
@@ -94,8 +105,57 @@ def _inventory(calendar: Calendar, ids: set[str]) -> set[str]:
     return perpetuals
 
 
+def _intraday_dates(calendar: Calendar) -> dict[int, str]:
+    dates = {}
+    final = None
+
+    for session in reversed(calendar.clearing):
+        at = session["at"]
+        day = datetime.fromtimestamp(at // 10**9, ZoneInfo("Europe/Moscow")).date().isoformat()
+        if "variation_only_for" not in session:
+            final = day
+            continue
+
+        if session["variation_only_for"] != day or final != day:
+            raise ValueError("Intraday variation requires a later final clearing that Moscow day")
+        dates[at] = day
+    return dates
+
+
+def _variation_only(mark: dict, at: int) -> dict:
+    # Native schedules require evidence for every perpetual mark, even without cash carry.
+    if "perpetual" in mark:
+        raise ValueError("Intraday variation cannot also settle funding or dividends")
+
+    return {
+        "instrument": mark["instrument"],
+        "at": at,
+        "available_at": mark["available_at"],
+        "source_sha256": mark["source_sha256"],
+        "funding_kopecks": 0,
+        "dividend_kopecks": 0,
+    }
+
+
+def _final_payment(mark: dict, at: int, pending: str | None, seen: set) -> None:
+    instrument = mark["instrument"]
+    if not mark.get("perpetual"):
+        raise ValueError("Missing final perpetual payment")
+    raw = mark["perpetual"]
+    identity = (instrument, raw["fixing"]["trade_date"])
+    if pending and identity[1] != pending:
+        raise ValueError("Intraday and final fixing dates differ")
+
+    if identity in seen:
+        raise ValueError("Duplicate daily perpetual payment")
+    seen.add(identity)
+    mark["perpetual"] = _payment(raw, at, instrument)
+
+
 def _clearing(calendar: Calendar, ids: set[str], end: int) -> list[dict]:
     perpetuals = _inventory(calendar, ids)
+    intraday = _intraday_dates(calendar)
+    pending = None
     previous = calendar.open_ns
     seen = set()
 
@@ -105,6 +165,7 @@ def _clearing(calendar: Calendar, ids: set[str], end: int) -> list[dict]:
             raise ValueError("Expected increasing in-range clearing times")
         previous = at
         instruments = set()
+        pending = intraday.get(at, pending)
 
         for mark in session["marks"]:
             instrument = mark["instrument"]
@@ -112,19 +173,18 @@ def _clearing(calendar: Calendar, ids: set[str], end: int) -> list[dict]:
                 raise ValueError("Invalid or late clearing mark")
             instruments.add(instrument)
             if instrument in perpetuals:
-                if not mark.get("perpetual"):
-                    raise ValueError("Missing final perpetual payment")
-                raw = mark["perpetual"]
-                identity = (instrument, raw["fixing"]["trade_date"])
-                if identity in seen:
-                    raise ValueError("Duplicate daily perpetual payment")
-                seen.add(identity)
-                mark["perpetual"] = _payment(raw, at, instrument)
+                if at in intraday:
+                    mark["perpetual"] = _variation_only(mark, at)
+                    continue
+                _final_payment(mark, at, pending, seen)
             elif "perpetual" in mark:
                 raise ValueError("Unexpected perpetual payment")
 
         if not perpetuals <= instruments:
             raise ValueError("Incomplete perpetual clearing coverage")
+
+        if at not in intraday:
+            pending = None
     return calendar.clearing
 
 
@@ -145,12 +205,12 @@ def prepare_calendar(
 
     if calendar.market_end_ns is not None:
         final = calendar.samples[-1]["at"]
+        first = min((row["at"] for row in calendar.clearing if row["at"] > end), default=end)
 
         if (
             calendar.market_end_ns != end
             or not end < final == calendar.clearing[-1]["at"]
-            or any(end < row["at"] < final for row in calendar.clearing)
-            or any(fee["max_age_ns"] >= final - end for fee in calendar.fees)
+            or any(fee["max_age_ns"] >= first - end for fee in calendar.fees)
         ):
             raise ValueError("Invalid post-market clearing boundary or stale book limit")
         end = final

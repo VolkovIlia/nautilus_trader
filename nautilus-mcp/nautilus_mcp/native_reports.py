@@ -273,6 +273,14 @@ def _scheduled(
     if report["failed"] or not report["complete"]:
         raise RuntimeError("Incomplete MOEX financial ledger")
     _check_market_end(report, artifacts, metrics)
+
+    if "observed_l3_end_ns" in context:
+        cutoff = context["observed_l3_end_ns"]
+        metrics["observed_l3_end_ns"] = cutoff
+        metrics["modeled_fills"] = sum(
+            event["type"] == "OrderFilled" and int(event["ts_event"]) > int(cutoff)
+            for event in artifacts["order_events"]
+        )
     samples = report["samples"]
     final = samples[-1]
     metrics.update(
@@ -316,6 +324,7 @@ def _scheduled(
     artifacts["perpetual_fixings"] = [
         m["perpetual"]
         for session in artifacts["clearing"]
+        if session["at"] not in context.get("variation_only_ns", [])
         for m in session["marks"]
         if "perpetual" in m
     ]

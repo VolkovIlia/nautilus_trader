@@ -18,14 +18,20 @@ Exercise native clearing on a deterministic three-contract L3 book.
 
 import hashlib
 import json
+from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from nautilus_mcp.moex_risk import risk_tiers
+from nautilus_mcp.moex_risk import standalone_margin
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import execute
 from nautilus_mcp.native_run import moex_inputs
 from nautilus_mcp.research_data import DataSelection
+from nautilus_mcp.research_data import publish_calendar
 from nautilus_mcp.research_data import resolve_data
+from nautilus_mcp.research_data import revision_root
 from nautilus_mcp.research_data import snapshot_data
 
 from examples.live.russian.calendar_spread import CalendarSpread
@@ -538,7 +544,8 @@ def test_dividend_after_roll_and_exit(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("mode", ["node", "engine"])
-def test_settle_after_last_receipt(tmp_path: Path, mode: str) -> None:
+@pytest.mark.parametrize("interim", [False, True])
+def test_settle_after_last_receipt(tmp_path: Path, mode: str, *, interim: bool) -> None:
     """
     Run the final clearing timer without inventing another market event.
     """
@@ -561,6 +568,21 @@ def test_settle_after_last_receipt(tmp_path: Path, mode: str) -> None:
     ]
 
     cal["samples"].append({"at": at, "marks": sample})
+    if interim:
+        mid = deepcopy(cal["clearing"][-1])
+        mid.update(id="interim", at=at - D // 2, variation_only_for="2025-06-18")
+        del mid["marks"][0]["perpetual"]
+        for row in mid["marks"]:
+            row["available_at"] = mid["at"]
+        cal["clearing"].insert(-1, mid)
+        fixing["trade_date"] = mid["variation_only_for"]
+        cal["samples"].insert(
+            -1,
+            {
+                "at": mid["at"],
+                "marks": [{"other": dict(row, observed_at=mid["at"])} for row in mid["marks"]],
+            },
+        )
     report = _run(tmp_path, cal, mode, stress=True)
     metrics = report["metrics"]
     assert metrics["market_end_ns"] == str(T + 70 * D)
@@ -589,3 +611,95 @@ def test_reject_stale_market_boundary(tmp_path: Path) -> None:
     sel = _selection(tmp_path, cal)
     with pytest.raises(ValueError, match="final L3 receipt"):
         resolve_data(tmp_path, sel, set(map(str, ids)))
+
+
+def _intraday(path: Path) -> dict:
+    cal = _calendar(path)
+    first, second = cal["clearing"]
+    first["marks"][0]["perpetual"]["fixing"]["trade_date"] = "2025-06-16"
+    second["marks"][0]["perpetual"]["fixing"]["trade_date"] = "2025-06-17"
+    mid = deepcopy(first)
+    del mid["marks"][0]["perpetual"]
+    mid.update(id="mid", variation_only_for="2025-06-16", at=T + 15 * D)
+    for mark in mid["marks"]:
+        mark.update(available_at=mid["at"], price="101")
+    cal["clearing"].insert(0, mid)
+    cal["samples"].insert(
+        0,
+        {
+            "at": mid["at"],
+            "marks": [{"other": dict(m, observed_at=mid["at"])} for m in mid["marks"]],
+        },
+    )
+    return cal
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_intraday_variation(tmp_path: Path, mode: str) -> None:
+    """
+    Settle interim variation without duplicating daily cash carry.
+    """
+    cal = _intraday(tmp_path)
+    cal.update(observed_l3_end_ns=T + 45 * D, assumptions="Modeled exit")
+    report = _run(tmp_path, cal, mode)
+    assert report["metrics"]["modeled_fills"] == 2
+    assert report["metrics"]["funding_debit_nanos"] == "6000000000"
+    assert len(report["artifacts"]["perpetual_fixings"]) == 2
+    postings = report["artifacts"]["clearing_postings"]
+    assert len(postings) == 6
+    assert all(int(row["funding_debit_nanos"]) == 0 for row in postings[:2])
+    assert any(int(row["variation_nanos"]) for row in postings[:2])
+
+
+@pytest.mark.parametrize("case", ["payment", "date", "orphan"])
+def test_wrong_intraday(tmp_path: Path, case: str) -> None:
+    """
+    Reject orphan intraday marks and inconsistent payments.
+    """
+    cal = _intraday(tmp_path)
+    mid, first, final = cal["clearing"]
+    if case == "payment":
+        mid["marks"][0]["perpetual"] = first["marks"][0]["perpetual"]
+    elif case == "date":
+        first["marks"][0]["perpetual"]["fixing"]["trade_date"] = "2025-06-15"
+    else:
+        final["variation_only_for"] = "2025-06-17"
+    with pytest.raises(ValueError, match="Intraday"):
+        _run(tmp_path, cal, "engine")
+
+
+def test_l3_revision(tmp_path: Path) -> None:
+    """
+    Bind the operator calendar to the exact L3 selection.
+    """
+    selection = _selection(tmp_path, _intraday(tmp_path))
+    instruments = set(map(str, ids))
+    jobs = tmp_path / "jobs.sqlite"
+    pinned = publish_calendar(tmp_path, jobs, selection, instruments)
+    assert pinned.catalog_revision == pinned.sha256
+    root = revision_root(tmp_path, jobs, pinned)
+    selection = selection.model_copy(update={"catalog_revision": pinned.sha256})
+    assert resolve_data(root, selection, instruments) == pinned
+    selection = selection.model_copy(update={"catalog_revision": "0" * 64})
+    with pytest.raises(ValueError, match="pinned selection"):
+        resolve_data(root, selection, instruments)
+
+
+def test_historical_margin() -> None:
+    """
+    Check tier availability and exact upward rounding.
+    """
+    row = ["2024-10-01", "CNY", 0.08, 0.10, 0.12, 1500000000, 7500000000, "2024-09-30 05:55:43"]
+
+    block = {
+        "columns": ["tradedate", "assetcode", "mr1", "mr2", "mr3", "lk1", "lk2", "updatetime"],
+        "data": [row],
+    }
+
+    tier = risk_tiers(json.dumps({"limits": block}).encode(), row[0], {"CNY"})["CNY"]
+    assert standalone_margin(tier, Decimal("13220.01"), T) == "1057.61"
+    with pytest.raises(ValueError, match="unavailable"):
+        standalone_margin(tier, Decimal(13220), 1)
+    block["data"].append(row)
+    with pytest.raises(ValueError, match="Ambiguous"):
+        risk_tiers(json.dumps({"limits": block}).encode(), row[0], {"CNY"})

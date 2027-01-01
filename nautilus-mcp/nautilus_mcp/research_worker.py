@@ -227,7 +227,7 @@ def work_once(queue: Queue, parquet: Path, timeout: int = 900) -> bool:
                 return True
             reply = _run(root, queue, job.job_id, lease, timeout)
             data = job.trial.data
-            if data and data.catalog_revision and not reply.error:
+            if data and data.catalog_revision and not data.moex_calendar and not reply.error:
                 verify_published_bars(root / "catalog", data, reply.metrics.get("iterations"))
         result = NativeResult(metrics=reply.metrics, error=reply.error)
         queue.finish_native(job.job_id, lease, result, reply.artifacts)
