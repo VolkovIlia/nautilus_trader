@@ -84,6 +84,16 @@ DATA_TYPES = {
 }
 
 
+class Coverage(BaseModel):
+    """
+    Summarize file intervals without implying continuous trading or complete data.
+    """
+
+    first_ns: str | None
+    last_ns: str | None
+    interval_count: int
+
+
 class Series(BaseModel):
     """
     Identify one available market data series without exposing storage paths.
@@ -92,6 +102,7 @@ class Series(BaseModel):
     instrument_id: str
     kind: Kind
     interval: Interval | None
+    coverage: Coverage | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Candle(BaseModel):
@@ -156,14 +167,36 @@ def _series(identifiers: set[str], instrument_id: str, interval: Interval) -> st
     return f"{instrument_id}-{interval}-LAST-EXTERNAL"
 
 
+def _coverage(catalog: ParquetDataCatalog, kind: Kind, identifier: str) -> Coverage:
+    try:
+        ranges = catalog.get_intervals(DATA_TYPES[kind], identifier)
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("Catalog metadata unavailable") from None
+
+    if not ranges:
+        return Coverage(first_ns=None, last_ns=None, interval_count=0)
+
+    return Coverage(
+        first_ns=str(min(start for start, _ in ranges)),
+        last_ns=str(max(end for _, end in ranges)),
+        interval_count=len(ranges),
+    )
+
+
 def _register_series(server: FastMCP, directory: Path, identifiers: set[str]) -> None:
     @server.tool(name="catalog.series", annotations=READ)
     def series(
         kind: Kind = "bars",
         offset: Annotated[int, Field(ge=0)] = 0,
+        *,
+        include_coverage: bool = False,
     ) -> list[Series]:
         """
         List up to 100 archived market series in identifier order.
+
+        Include file interval counts and inclusive UTC nanosecond bounds on request.
+        Null bounds mean no dated intervals. Use catalog.coverage for individual ranges.
+
         """
         try:
             catalog = ParquetDataCatalog(str(directory))
@@ -190,7 +223,15 @@ def _register_series(server: FastMCP, directory: Path, identifiers: set[str]) ->
                 if offset:
                     offset -= 1
                     continue
-                result.append(Series(instrument_id=name, kind=kind, interval=interval))
+                result.append(
+                    Series(
+                        instrument_id=name,
+                        kind=kind,
+                        interval=interval,
+                        coverage=_coverage(catalog, kind, identifier) if include_coverage else None,
+                    ),
+                )
+
                 if len(result) == PAGE_SIZE:
                     break
         return result

@@ -539,6 +539,95 @@ def test_contract_snapshot_as_of_strategy_clock(tmp_path: Path, board: str) -> N
         assert row.underlying_asset == "SBER"
 
 
+@pytest.mark.parametrize("chunk_size", [None, 1, 3])
+def test_backtest_node_merges_settlements_and_fixings(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Deliver both rows of each daily page around a separate currency publication.
+    """
+    at = 1_800_000_000_000_000_001
+    catalog = ParquetDataCatalog(str(tmp_path))
+    location = DataCatalogConfig(path=str(tmp_path))
+    fx = DataType("MoexIndicativeRate", None, "USD")
+    rate = MoexIndicativeRate("USD", "2026-12-29", "19:00:00", "mc", "83.0028", "a" * 64, at, at)
+    catalog.write_custom_data([CustomData(fx, rate)])
+
+    sources = [
+        BacktestDataConfig(
+            data_type=NautilusDataType.Custom("MoexIndicativeRate"),
+            catalog=location,
+            custom_identifiers=["USD"],
+        ),
+    ]
+
+    subscriptions = [fx]
+    future = "USDRUBF-SPBFUT.MOEX"
+    option = "SR280CA7-SPBOPT.MOEX"
+
+    for board, name, identifier, receipt in [
+        ("ROPD", "MoexOptionSettlement", option, at + 1),
+        ("RFUD", "MoexFuturesSettlement", future, at - 1),
+    ]:
+        kind = DataType(name, None, identifier)
+        subscriptions.append(kind)
+        rows = _history(board, receipt).observations()
+        catalog.write_custom_data([CustomData(kind, row) for row in rows])
+        sources.append(
+            BacktestDataConfig(
+                data_type=NautilusDataType.Custom(name),
+                catalog=location,
+                instrument_ids=[InstrumentId.from_str(identifier)],
+            ),
+        )
+
+    observed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            for subscription in subscriptions:
+                self.subscribe_data(subscription)
+
+        def on_data(self, data: CustomData) -> None:
+            assert self.clock.timestamp_ns() == data.ts_init
+            observed.append((data.data_type.identifier, data.data.trade_date, data.ts_init))
+
+    venue = BacktestVenueConfig(
+        name="MOEX",
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        book_type=BookType.L1_MBP,
+        starting_balances=["100000 RUB"],
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+    )
+
+    config = BacktestRunConfig(
+        venues=[venue],
+        data=sources,
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        chunk_size=chunk_size,
+        raise_exception=True,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        node.add_strategy(config.id, Reader(StrategyConfig()))
+        (result,) = node.run()
+        assert result.iterations == 5
+    finally:
+        node.dispose()
+
+    assert observed == [
+        (future, "2026-12-28", at - 1),
+        (future, "2026-12-29", at - 1),
+        ("USD", "2026-12-29", at),
+        (option, "2026-12-28", at + 1),
+        (option, "2026-12-29", at + 1),
+    ]
+
+
 @pytest.mark.parametrize("chunk_size", [None, 1])
 def test_backtest_node_routes_fixings_by_currency(tmp_path: Path, chunk_size: int | None) -> None:
     """

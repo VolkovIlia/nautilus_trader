@@ -16,7 +16,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | DataClient         | [TBankDataClientFactory](src/data.rs) publishes and refreshes verified definitions. Bars, L2 snapshots, trades, indices, status and quotes use the native data channel.                   | Extend candle recovery beyond bounded windows and verify additional indices. Extend trade history beyond the recent exchange window. The public trade feed lacks stable venue trade IDs.                 |
 | ExecutionClient    | [Cash](src/execution_client.rs) and [class sandbox](src/class_execution.rs) clients support native order, fill and position queries and scoped cancellation. Cash replacement is limited. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine/mod.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                      | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
-| BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py), historical portfolios and L3 futures use native runs. Parquet sessions stream currency fixings by identifier.       | Validate scheduled strategies across research folds and stream settlement evidence from catalogs.                                                                                                        |
+| BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py), portfolios and L3 futures use native runs. Parquet sessions merge FX fixings with RFUD and ROPD settlements.        | Validate scheduled strategies across research folds and verify settlement revisions against broker postings.                                                                                             |
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) reports equity, PnL and clean and accrued bond values for scheduled and broker accounts.                                                    | Confirm multi-issue broker valuations and coupon attribution. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                                  |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) uses the same class and frozen signal settings for replay, paper and broker nodes.                                        | Verify broker execution with open orders and positions across restart in each environment.                                                                                                               |
@@ -3090,6 +3090,17 @@ source = BacktestDataConfig(
 The Rust builder accepts `.custom_identifiers(vec!["USD".into(), "CNY".into()])`.
 These names select custom data streams without loading tradable instruments.
 Instrument-specific RFUD and ROPD settlements still require instrument IDs.
+
+For a mixed replay, put all three sources in the same `BacktestRunConfig.data`.
+Use `instrument_ids` for `MoexFuturesSettlement` and `MoexOptionSettlement`.
+Subscribe to each with its full instrument ID as the `DataType` identifier.
+The [mixed replay test](../../../python/tests/unit/adapters/russian/test_perpetual.py)
+shows a currency fixing arriving between two settlement pages. BacktestNode
+orders the records by receipt even when a chunk ends inside a daily page.
+A strategy can receive several trade dates at the same clock time.
+Preserve the trade date when selecting revisions. Streaming loads files on
+demand and can hold several overlapping files in memory. The chunk size
+limits replay batches and does not bound the size of an individual file.
 
 For long histories, set a positive `chunk_size` on `BacktestRunConfig`.
 The Parquet catalog opens dated files as their time ranges enter replay

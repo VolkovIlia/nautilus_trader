@@ -331,6 +331,17 @@ async def test_history(capture: Path) -> None:
         params = {"instrument_id": "ABC-A.MOEX", "interval": "1-MINUTE"}
         available = _content(await client.call_tool("catalog.series", {}))["result"]
         assert available == [params | {"kind": "bars"}]
+        summary = await client.call_tool("catalog.series", {"include_coverage": True})
+        assert _content(summary)["result"] == [
+            available[0]
+            | {
+                "coverage": {
+                    "first_ns": str(start),
+                    "last_ns": str(start + 60000000000),
+                    "interval_count": 1,
+                },
+            },
+        ]
         assert not _content(await client.call_tool("catalog.series", {"offset": 1}))["result"]
         assert not _content(await client.call_tool("catalog.series", {"kind": "trades"}))["result"]
         result = await client.call_tool("catalog.coverage", params)
@@ -719,6 +730,21 @@ async def test_events(capture: Path, event_catalog: Path) -> None:
             request = {"instrument_id": "ABC-A.MOEX", "kind": kind}
             available = await client.call_tool("catalog.series", {"kind": kind})
             assert _content(available)["result"] == [request | {"interval": None}]
+            summary = await client.call_tool(
+                "catalog.series",
+                {"kind": kind, "include_coverage": True},
+            )
+            assert _content(summary)["result"] == [
+                request
+                | {
+                    "interval": None,
+                    "coverage": {
+                        "first_ns": str(start),
+                        "last_ns": str(start),
+                        "interval_count": 1,
+                    },
+                },
+            ]
             coverage = await client.call_tool("catalog.coverage", request)
             assert _content(coverage)["result"] == [[str(start), str(start)]]
             assert (
@@ -1744,6 +1770,19 @@ async def test_decimal_option_history(tmp_path: Path) -> None:
         assert _content(bars)["rows"][0]["close"] == "0.12"
         quotes = await client.call_tool("market.quotes", window | {"instrument_id": identifier})
         assert len(_content(quotes)["result"]) == 1
+
+        later = start + 2 * 3_600_000_000_000
+        bar_type = BarType.from_str(f"{identifier}-1-HOUR-LAST-EXTERNAL")
+        catalog.write_bars([Bar(bar_type, price, price, price, price, size, later, later)])
+        summary = await client.call_tool("catalog.series", {"include_coverage": True})
+        assert _content(summary)["result"] == [
+            rows[0]
+            | {
+                "coverage": {"first_ns": str(start), "last_ns": str(later), "interval_count": 2},
+            },
+        ]
+        page = await client.call_tool("catalog.series", {"offset": 1, "include_coverage": True})
+        assert _content(page)["result"] == []
 
         for name in invalid | {excluded}:
             result = await client.call_tool("catalog.coverage", query | {"instrument_id": name})

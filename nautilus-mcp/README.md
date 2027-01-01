@@ -179,7 +179,11 @@ when the broker supplies no observations.
 
 Set `--parquet` for stdio or `parquet` for HTTPS. Start with
 `catalog.series(kind="bars")`. It returns up to 100 accessible series
-per page. Increase `offset` by 100 until a short page arrives. Use the same
+per page. Increase `offset` by 100 until a short page arrives. Set
+`include_coverage=true` to get the earliest and latest file timestamps
+(`first_ns`, `last_ns`, inclusive UTC nanosecond strings) and `interval_count`
+for each series. A zero count with null bounds means no dated file ranges
+were found. This query reads catalog metadata only. Use the same
 `kind` and `instrument_id` in `catalog.coverage`. Include `interval` only for
 bars. Other kinds are `quotes`, `trades`, `depth`, `status`, `greeks` and
 `funding`. A file range can contain gaps. The separate `archives.list` tool
@@ -783,6 +787,16 @@ returned `listed_till`. The native adapter checks the daily page against
 the issue. Use up to 31 past Moscow dates. Retain the card and history
 digests separately and use the later receipt time for the combined result.
 This read does not verify broker eligibility or authorize orders.
+
+When a broker UID is unavailable, use `derivatives.iss_bars` with
+`board="RFUD"` or `board="ROPD"`, `secid`, `interval`, `start_ns` and
+`end_ns`. The time bounds and three ISS intervals follow `market.history_bars`.
+The native security card must cover the entire window. The result includes
+the card digest in `listing.source_sha256`, the candle archive digest and
+each candle's receipt time. Check `listing.broker_verified` (always false).
+Prices are exchange quotes and volumes count contracts. No historical tick
+grid, broker identity or execution eligibility is implied. A valid window
+can contain no trades. This read leaves the research catalog unchanged.
 
 For exchange-only daily observations, call `derivatives.iss_history` with
 `board` (`RFUD` or `ROPD`), `secid`, `start` and `end` (up to 31 past Moscow

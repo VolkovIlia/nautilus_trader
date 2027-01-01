@@ -166,7 +166,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 15
+        assert len(tools) == 16
         assert {tool.name for tool in tools} == {
             "market.history_bars",
             "market.history_trades",
@@ -180,6 +180,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
             "derivatives.indicative_rates",
             "derivatives.iss_contract",
             "derivatives.iss_history",
+            "derivatives.iss_bars",
             "derivatives.iss_listing",
             "derivatives.option_history",
             "derivatives.option_model",
@@ -1217,6 +1218,122 @@ async def test_exchange_listing(
             assert (await session.call_tool(method, query | window)).isError
         query_history.side_effect = RuntimeError("private diagnostic")
         failure = await session.call_tool(method, query | window)
+        assert failure.isError
+        assert "private diagnostic" not in str(failure.content)
+        broker.moex_instruments_by_uid.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("board", ["RFUD", "ROPD"])
+async def test_issue_candles_without_broker(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    board: str,
+) -> None:
+    """
+    Only deliver candles within one visible exchange issue, even for an inactive option.
+    """
+    from nautilus_trader.adapters.russian import MoexFuturesDescription
+    from nautilus_trader.adapters.russian import MoexOptionDescription
+
+    server, broker = feed
+    client = Mock()
+    monkeypatch.setattr(market, "MoexHistoryClient", Mock(return_value=client))
+
+    terms = {
+        "face_unit": "RUB",
+        "contract_lot": "10",
+        "listed_from": "2026-12-01",
+        "first_trade_date": "2026-12-01",
+        "last_trade_date": "2027-01-13",
+        "last_delivery_date": "2027-01-13",
+        "source_sha256": "a" * 64,
+        "ts_event": NOW - 10,
+        "ts_init": NOW - 10,
+    }
+
+    if board == "ROPD":
+        secid = "CR12.3CA7"
+        key = InstrumentId.from_str(f"{secid}-SPBOPT.MOEX")
+
+        card = MoexOptionDescription(
+            instrument_id=key,
+            underlying_asset="CNY",
+            option_type="C",
+            strike="12.3",
+            is_traded=False,
+            listed_till="2026-12-29",
+            expiration_time="19:00:00",
+            **terms,
+        )
+
+        client.option_description = AsyncMock(return_value=card)
+    else:
+        secid = "SiH7"
+        key = InstrumentId.from_str(f"{secid}-SPBFUT.MOEX")
+
+        card = MoexFuturesDescription(
+            instrument_id=key,
+            asset_code="Si",
+            quotation="RUB per contract",
+            **terms,
+        )
+
+        client.futures_description = AsyncMock(return_value=card)
+
+    method = "derivatives.iss_bars"
+    end = 1_798_538_400_000_000_000
+    hour = 3600 * 10**9
+
+    query = {
+        "board": board,
+        "secid": secid,
+        "interval": "1-HOUR",
+        "start_ns": str(end - hour),
+        "end_ns": str(end),
+    }
+
+    history = Mock()
+    kind = BarType.from_str(f"{key}-1-HOUR-LAST-EXTERNAL")
+    bar = Bar(kind, BID, ASK, BID, ASK, SIZE, end, NOW)
+    history.replay.return_value = [bar]
+    history.to_archive.return_value = ("b" * 64, b"")
+    client.history = AsyncMock(return_value=history)
+    async with create_connected_server_and_client_session(server) as session:
+        for bad in [
+            {"secid": "OTHER"},
+            {"interval": "5-MINUTE"},
+            {"start_ns": str(end - 241 * hour)},
+            {"start_ns": str(end - 800 * hour), "end_ns": str(end - 799 * hour)},
+            {"start_ns": str(end - hour + 1)},
+            {"end_ns": str(NOW + 1)},
+        ]:
+            assert (await session.call_tool(method, query | bad)).isError
+        client.history.assert_not_awaited()
+        result = await session.call_tool(method, query)
+        assert not result.isError, result.content
+        data = result.structuredContent
+        assert data is not None
+        assert data["archive_sha256"] == "b" * 64
+        assert data["listing"]["source_sha256"] == card.source_sha256
+        assert data["listing"]["broker_verified"] is False
+        assert data["rows"][0]["close"] == str(ASK)
+        assert data["rows"][0]["ts_init"] == str(NOW)
+
+        for records in [
+            [bar, bar],
+            [Bar(kind, BID, ASK, BID, ASK, SIZE, end - hour, NOW)],
+            [Bar(kind, BID, ASK, BID, ASK, SIZE, end, NOW + 1)],
+            [Bar(kind, BID, ASK, BID, ASK, SIZE, end, NOW - 11)],
+        ]:
+            history.replay.return_value = records
+            assert (await session.call_tool(method, query)).isError
+        history.replay.return_value = []
+        empty = await session.call_tool(method, query)
+        assert empty.structuredContent is not None
+        assert empty.structuredContent["rows"] == []
+        client.history.side_effect = RuntimeError("private diagnostic")
+        failure = await session.call_tool(method, query)
         assert failure.isError
         assert "private diagnostic" not in str(failure.content)
         broker.moex_instruments_by_uid.assert_not_awaited()

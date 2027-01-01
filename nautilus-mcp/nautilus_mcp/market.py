@@ -56,6 +56,8 @@ from nautilus_mcp.option_model import estimate
 from nautilus_mcp.snapshots import READ
 from nautilus_mcp.snapshots import Uid
 from nautilus_mcp.snapshots import _resolve
+from nautilus_trader.adapters.russian import MoexCandleHistory
+from nautilus_trader.adapters.russian import MoexFuturesDescription
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexOptionDescription
@@ -316,13 +318,11 @@ class ExchangeListing(BaseModel):
     history: ExchangeHistory | None = None
 
 
-async def _listing(
+async def _describe(
     client: MoexHistoryClient,
     board: Literal["RFUD", "ROPD"],
     secid: str,
-    start: str | None,
-    end: str | None,
-) -> ExchangeListing:
+) -> tuple[MoexOptionDescription | MoexFuturesDescription, ExchangeListing]:
     card = (
         await client.futures_description(secid)
         if board == "RFUD"
@@ -354,10 +354,23 @@ async def _listing(
         listing.expiration_time_moscow = card.expiration_time
         listing.listed_till = card.listed_till
         listing.is_traded = card.is_traded
-        first, last = card.listed_from, card.listed_till
     else:
         listing.asset_code = card.asset_code
         listing.quotation = card.quotation
+    return card, listing
+
+
+async def _listing(
+    client: MoexHistoryClient,
+    board: Literal["RFUD", "ROPD"],
+    secid: str,
+    start: str | None,
+    end: str | None,
+) -> ExchangeListing:
+    card, listing = await _describe(client, board, secid)
+    if isinstance(card, MoexOptionDescription):
+        first, last = card.listed_from, card.listed_till
+    else:
         first, last = card.first_trade_date, card.last_trade_date
 
     if start is None or end is None:
@@ -386,6 +399,69 @@ async def _listing(
     )
 
     return listing
+
+
+class ExchangeBars(BaseModel):
+    """
+    Report the exchange issue, candle archive digest and observations.
+    """
+
+    listing: ExchangeListing
+    interval: Interval
+    archive_sha256: str
+    rows: list[Candle]
+
+
+def _exchange_bars(
+    history: MoexCandleHistory,
+    listing: ExchangeListing,
+    kind: BarType,
+    window: tuple[int, int],
+    interval: Interval,
+) -> ExchangeBars:
+    start, end = window
+    period = PERIOD_NS[interval]
+    records = history.replay()
+    if len(records) > MAX_CANDLES:
+        raise ValueError("Unexpected candle count")
+
+    earliest = start + 1
+    received = int(listing.received_ns)
+    now = time.time_ns()
+
+    for bar in records:
+        if (
+            bar.bar_type != kind
+            or not earliest <= bar.ts_event <= end
+            or not max(received, bar.ts_event) <= bar.ts_init <= now
+        ):
+            raise ValueError("Unexpected exchange candle")
+        earliest, received = bar.ts_event + period, bar.ts_init
+
+    digest, _ = history.to_archive()
+
+    return ExchangeBars(
+        listing=listing,
+        interval=interval,
+        archive_sha256=digest,
+        rows=[Candle.from_bar(bar) for bar in records],
+    )
+
+
+def _candle_window(start_ns: str, end_ns: str, interval: Interval) -> tuple[int, int, int]:
+    start, end = int(start_ns), int(end_ns)
+    period = PERIOD_NS[interval]
+
+    if (
+        start <= 0
+        or start % MINUTE
+        or (end - start) % period
+        or not 0 < end - start <= min(MAX_HISTORY_NS, MAX_CANDLES * period)
+        or end > time.time_ns()
+    ):
+        raise ValueError("Invalid completed candle window")
+
+    return start, end, period
 
 
 class HistoricalBars(BaseModel):
@@ -522,6 +598,7 @@ def register_market(
     server.add_tool(reader.share_history, name="market.share_history", annotations=READ)
     server.add_tool(reader.indicative_rates, name="derivatives.indicative_rates", annotations=READ)
     server.add_tool(reader.iss_contract, name="derivatives.iss_contract", annotations=READ)
+    server.add_tool(reader.iss_bars, name="derivatives.iss_bars", annotations=READ)
     server.add_tool(reader.iss_listing, name="derivatives.iss_listing", annotations=READ)
     server.add_tool(reader.iss_history, name="derivatives.iss_history", annotations=READ)
     server.add_tool(reader.option_model, name="derivatives.option_model", annotations=READ)
@@ -799,6 +876,44 @@ class _MarketReader:
             except (OSError, ValueError, RuntimeError, TypeError):
                 raise ValueError("Invalid or unavailable MOEX listing or history") from None
 
+    async def iss_bars(
+        self,
+        board: Literal["RFUD", "ROPD"],
+        secid: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")],
+        interval: Literal["1-MINUTE", "10-MINUTE", "1-HOUR"],
+        start_ns: Nanos,
+        end_ns: Nanos,
+    ) -> ExchangeBars:
+        """
+        Pull up to 240 MOEX candles by issue without a broker UID.
+
+        Use UTC closes in (start, end] within the visible contract dates. Prices use
+        exchange units and volume counts contracts. No historical tick grid is inferred.
+
+        """
+        start, end, _ = _candle_window(start_ns, end_ns, interval)
+
+        if self.lock.locked():
+            raise ValueError("Market data request in progress")
+
+        async with self.lock:
+            try:
+                client = MoexHistoryClient(timeout_secs=12)
+                card, listing = await _describe(client, board, secid)
+                card.check_bar_window(start, end, time.time_ns())
+                market = "forts" if board == "RFUD" else "options"
+                kind = BarType.from_str(f"{card.instrument_id}-{interval}-LAST-EXTERNAL")
+                history = await client.history(
+                    MoexSecurity("futures", market, board, secid),
+                    RussianBarMapping(kind, 9, 0, "1"),
+                    datetime.fromtimestamp(start // SECOND, UTC),
+                    datetime.fromtimestamp(end // SECOND, UTC),
+                    max_pages=8,
+                )
+                return _exchange_bars(history, listing, kind, (start, end), interval)
+            except (OSError, ValueError, RuntimeError, TypeError, OverflowError):
+                raise ValueError("Invalid or unavailable MOEX issue or candles") from None
+
     async def iss_history(
         self,
         board: Literal["RFUD", "ROPD"],
@@ -954,18 +1069,7 @@ class _MarketReader:
         writes or trading.
 
         """
-        start, end = int(start_ns), int(end_ns)
-        period = PERIOD_NS[interval]
-
-        if (
-            start <= 0
-            or start % MINUTE
-            or (end - start) % period
-            or not 0 < end - start <= min(MAX_HISTORY_NS, MAX_CANDLES * period)
-            or end > time.time_ns()
-        ):
-            raise ValueError("Invalid completed candle window")
-
+        start, end, period = _candle_window(start_ns, end_ns, interval)
         row = _resolve(self.catalog, uid)
         iss = source == "moex_iss"
         security = None
