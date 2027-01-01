@@ -642,7 +642,11 @@ Use either of the following timing policies.
 
 The example submits GTD limits, waits for the outgoing contract to fill
 and then submits its replacement. A blocked leg can leave an unhedged
-position. An unfinished roll fails the example. This is a research example
+position. An unfinished roll fails the example. With `carry_to_end=true`
+the final boundary remains a scheduling horizon and no exit is submitted.
+The strategy verifies the open perpetual and final hedge at shutdown.
+Use this mode to inspect funding when no later book covers a close.
+An open portfolio valuation is not a realized round trip. This is a research example
 and has no broker recovery policy.
 
 Use the same objects for `research.preflight_v2` and `backtest.create_v2`.
@@ -650,7 +654,7 @@ Use the same objects for `research.preflight_v2` and `backtest.create_v2`.
 - Set `data.moex_calendar` to the chosen SHA-256. Include exactly one
   `kind="deltas"` series per calendar instrument. Use `earliest` to start
   from the first catalog receipt across the panel. Set `end_ns` to the
-  terminal sample time. Books can have different update times.
+  last selected market receipt. Books can have different update times.
 - Set `settings.account_type="MARGIN"`, `book_type="L3_MBO"`, one RUB
   starting balance and an explicit `liquidation_enabled` choice.
   Use `mode="node"` for streaming or `mode="engine"` for in-memory runs.
@@ -675,6 +679,17 @@ input format. The fixture uses synthetic prices and dates.
 | `samples`, `max_mark_age_ns` | Native mixed marks for each clearing and the final observation, with a staleness bound                                               |
 | `cash_expiries`              | Explicit native cash settlement evidence for contracts expiring within the run                                                       |
 | `rfud`                       | Optional RFUD page descriptors from `catalog.settlements`, with the corresponding digest-named `.issday` files in the same directory |
+
+By default the terminal financial sample must coincide with the last
+selected market receipt. To process a later clearing, pin the panel's
+last L3 receipt in the optional calendar field `market_end_ns`. There
+must be one subsequent clearing at the terminal sample. The book age
+limit for each instrument must be shorter than this gap. Reports with
+executions after the final receipt fail validation. No quotes are added
+to extend coverage. The tool returns separate market and settlement
+boundaries. Set `assumptions` on the calendar to document reconstructed
+publication times, modeled costs, margin or other historical limitations.
+Discovery, preflight and the result expose these operator assumptions.
 
 Each perpetual mark supplies a `perpetual` object with `specification` and
 `fixing` as documented in the [MOEX clearing guide](../crates/adapters/russian/PARITY.md#daily-perpetual-futures-clearing).

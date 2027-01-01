@@ -235,7 +235,14 @@ def _config() -> dict:
     }
 
 
-def _run(folder: Path, cal: dict, mode: str, *, stress: bool = False) -> dict:
+def _run(
+    folder: Path,
+    cal: dict,
+    mode: str,
+    *,
+    stress: bool = False,
+    carry: bool = False,
+) -> dict:
     selection = _selection(folder, cal)
     data = resolve_data(folder, selection, set(map(str, ids)))
     snap = folder / "snapshot"
@@ -261,6 +268,9 @@ def _run(folder: Path, cal: dict, mode: str, *, stress: bool = False) -> dict:
 
     if cal.get("cash_expiries"):
         project["config"]["roll_before_days"] = 1
+
+    if carry:
+        project["config"]["carry_to_end"] = True
 
     if stress:
         project["strategy_path"] = f"{__name__}:Hold"
@@ -525,3 +535,57 @@ def test_dividend_after_roll_and_exit(tmp_path: Path) -> None:
     assert final["dividend_credit_nanos"] == "7860000000"
     assert report["metrics"]["closing_cash_nanos"] == "965860000000"
     assert report["metrics"]["pending_perpetual_carry"] is False
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_settle_after_last_receipt(tmp_path: Path, mode: str) -> None:
+    """
+    Run the final clearing timer without inventing another market event.
+    """
+    cal = _calendar(tmp_path)
+    cal["market_end_ns"] = T + 70 * D
+    cal["assumptions"] = "Scenario fees"
+    at = T + 81 * D
+
+    for fee in cal["fees"]:
+        fee["max_age_ns"] = 10 * D
+
+    marks = [{**m, "available_at": at} for m in cal["clearing"][-1]["marks"]]
+    payment = marks[0]["perpetual"]
+    fixing = {**payment["fixing"], "trade_date": "2025-06-17", "available_at": at}
+    marks[0]["perpetual"] = {**payment, "fixing": fixing}
+    cal["clearing"].append({"id": "final", "at": at, "marks": marks})
+    sample = [
+        {"other": {**m["other"], "available_at": at, "observed_at": at}}
+        for m in cal["samples"][-1]["marks"]
+    ]
+
+    cal["samples"].append({"at": at, "marks": sample})
+    report = _run(tmp_path, cal, mode, stress=True)
+    metrics = report["metrics"]
+    assert metrics["market_end_ns"] == str(T + 70 * D)
+    assert metrics["settlement_end_ns"] == str(at)
+    assert metrics["funding_debit_nanos"] == "9000000000"
+    assert "Operator assumptions: Scenario fees" in metrics["warnings"]
+
+
+def test_carry_rolled_pair(tmp_path: Path) -> None:
+    """
+    Retain only the perpetual and the replacement short at the end.
+    """
+    report = _run(tmp_path, _calendar(tmp_path), "engine", carry=True)
+    assert len(report["artifacts"]["fills"]) == 4
+    assert {
+        row["instrument_id"]: row["signed_quantity"] for row in report["artifacts"]["positions"]
+    } == {str(ids[0]): "1", str(ids[2]): "-1"}
+
+
+def test_reject_stale_market_boundary(tmp_path: Path) -> None:
+    """
+    Reject a calendar that truncates the selected panel before its final receipt.
+    """
+    cal = _calendar(tmp_path)
+    cal["market_end_ns"] = T + 69 * D
+    sel = _selection(tmp_path, cal)
+    with pytest.raises(ValueError, match="final L3 receipt"):
+        resolve_data(tmp_path, sel, set(map(str, ids)))

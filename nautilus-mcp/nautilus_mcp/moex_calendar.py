@@ -42,6 +42,8 @@ class Calendar(BaseModel, extra="forbid", strict=True):
 
     schema_version: Literal["moex-futures/v1"]
     open_ns: int = Field(gt=0)
+    market_end_ns: int | None = Field(default=None, gt=0)
+    assumptions: str | None = Field(default=None, min_length=1, max_length=1024)
     instruments: list[dict] = Field(min_length=1, max_length=128)
     terms: list[dict] = Field(min_length=1)
     fees: list[dict] = Field(min_length=1)
@@ -140,6 +142,18 @@ def prepare_calendar(
     calendar = load_calendar(path, digest)
     ids = {row["instrument_id"] for row in data["series"]}
     start, end = int(data["start_ns"]), int(data["end_ns"])
+
+    if calendar.market_end_ns is not None:
+        final = calendar.samples[-1]["at"]
+
+        if (
+            calendar.market_end_ns != end
+            or not end < final == calendar.clearing[-1]["at"]
+            or any(end < row["at"] < final for row in calendar.clearing)
+            or any(fee["max_age_ns"] >= final - end for fee in calendar.fees)
+        ):
+            raise ValueError("Invalid post-market clearing boundary or stale book limit")
+        end = final
     source = ParquetDataCatalog(str(path))
     definitions = source.instruments(sorted(ids))
     contracts = [c for c in definitions if isinstance(c, FuturesContract)]

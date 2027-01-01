@@ -73,7 +73,9 @@ def _register_calendars(
                         "instrument_ids": ids,
                         "perpetuals": calendar.perpetuals,
                         "open_ns": str(calendar.open_ns),
-                        "end_ns": str(calendar.samples[-1]["at"]),
+                        "end_ns": str(calendar.market_end_ns or calendar.samples[-1]["at"]),
+                        "settlement_end_ns": str(calendar.samples[-1]["at"]),
+                        "assumptions": calendar.assumptions,
                         "sessions": len(calendar.clearing),
                     },
                 )

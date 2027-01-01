@@ -159,14 +159,30 @@ def _bounds(
         if start != first:
             raise ValueError("MOEX L3 replay must start from the first catalog receipt")
         warnings[0] = "Native MOEX clearing uses operator-supplied terms and daily fixings."
-        calendar = load_calendar(root, selection.moex_calendar)
-        if calendar.rfud:
-            from nautilus_mcp.settlements import verify_perpetual_archive  # noqa: PLC0415
-
-            verify_perpetual_archive(root / "moex", calendar.rfud, calendar.clearing)
-        elif calendar.perpetuals:
-            warnings.append("Perpetual fixings were not cross-checked against RFUD archives.")
+        warnings.extend(_calendar_warnings(root, selection.moex_calendar, end, last))
     return start, end, warnings
+
+
+def _calendar_warnings(root: Path, digest: str, end: int, last: int) -> list[str]:
+    warnings = []
+    calendar = load_calendar(root, digest)
+    if calendar.assumptions:
+        warnings.append(f"Operator assumptions: {calendar.assumptions}")
+
+    if calendar.market_end_ns is not None:
+        if end != last or end != calendar.market_end_ns:
+            raise ValueError("Expected the final L3 receipt before post-market clearing")
+        warnings.append(
+            f"L3 ends at {end} ns. Settlement only through {calendar.samples[-1]['at']} ns.",
+        )
+
+    if calendar.rfud:
+        from nautilus_mcp.settlements import verify_perpetual_archive  # noqa: PLC0415
+
+        verify_perpetual_archive(root / "moex", calendar.rfud, calendar.clearing)
+    elif calendar.perpetuals:
+        warnings.append("Perpetual fixings were not cross-checked against RFUD archives.")
+    return warnings
 
 
 def _files(

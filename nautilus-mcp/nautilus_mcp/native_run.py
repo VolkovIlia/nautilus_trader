@@ -441,7 +441,7 @@ def _schedule(catalog: Path, data: dict, cfg: RunSettings, context: dict) -> dic
 
     return {
         "start": start,
-        "end": int(data["end_ns"]),
+        "end": replay["historical"]["samples"][-1]["at"],
         "mixed_strategy": (json.dumps(replay), definitions),
     }
 

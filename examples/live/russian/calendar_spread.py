@@ -44,6 +44,7 @@ class SpreadConfig(StrategyConfig):
         limits: dict[str, list[str]],
         ttl_ns: str,
         roll_before_days: int | None = None,
+        carry_to_end: bool = False,
     ) -> None:
         """
         Check roll ordering and limit coverage.
@@ -53,6 +54,10 @@ class SpreadConfig(StrategyConfig):
         self.chain = [InstrumentId.from_str(key) for key in chain]
         self.times = list(map(int, boundaries))
         self.ttl = int(ttl_ns)
+
+        if type(carry_to_end) is not bool:
+            raise ValueError("Expected boolean carry_to_end")
+        self.carry_to_end = carry_to_end
         self.roll_before_days = roll_before_days
         if roll_before_days is not None and (
             type(roll_before_days) is not int or roll_before_days <= 0
@@ -112,7 +117,8 @@ class CalendarSpread(Strategy):
             ):
                 raise ValueError("Roll outside strategy window")
 
-        for index, at in enumerate(self.times):
+        alerts = self.times[:-1] if cfg.carry_to_end else self.times
+        for index, at in enumerate(alerts):
             self.clock.set_time_alert_ns(str(index), at)
 
     def on_time_event(self, event: TimeEvent) -> None:
@@ -166,5 +172,16 @@ class CalendarSpread(Strategy):
         """
         Reject an incomplete example run rather than assume missing fills.
         """
-        if self.pending is not None or not self.portfolio.is_completely_net_flat():
+        if self.pending is not None:
+            raise RuntimeError("Unfilled spread leg at shutdown")
+        cfg = self.plan
+        if cfg.carry_to_end:
+            for instrument in [cfg.perpetual, *cfg.chain]:
+                expected = (
+                    1 if instrument == cfg.perpetual else -1 if instrument == cfg.chain[-1] else 0
+                )
+
+                if self.portfolio.net_position(instrument) != expected:
+                    raise RuntimeError("Unexpected final spread exposure")
+        elif not self.portfolio.is_completely_net_flat():
             raise RuntimeError("Spread did not close")

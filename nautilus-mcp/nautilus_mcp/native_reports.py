@@ -239,6 +239,23 @@ def collect(
     return {"metrics": _json(metrics), "artifacts": _json(artifacts)}
 
 
+def _check_market_end(report: dict, artifacts: dict, metrics: dict) -> None:
+    market_end = int(artifacts["data_manifest"][0]["end_ns"])
+    final = int(report["samples"][-1]["at_ns"])
+    metrics.update(market_end_ns=str(market_end), settlement_end_ns=str(final))
+    if final <= market_end:
+        return
+
+    if any(
+        event["type"] == "OrderFilled" and int(event["ts_event"]) > market_end
+        for event in artifacts["order_events"]
+    ) or any(
+        call["liquidation_fills"] and int(call["at_ns"]) > market_end
+        for call in report["margin_calls"]
+    ):
+        raise RuntimeError("Execution after the final L3 receipt")
+
+
 def _scheduled(
     runner: BacktestEngine | BacktestNode,
     result: BacktestResult,
@@ -255,6 +272,7 @@ def _scheduled(
     (report,) = json.loads(raw)["accounts"]
     if report["failed"] or not report["complete"]:
         raise RuntimeError("Incomplete MOEX financial ledger")
+    _check_market_end(report, artifacts, metrics)
     samples = report["samples"]
     final = samples[-1]
     metrics.update(
