@@ -19,12 +19,14 @@ Record authorized T-Bank sandbox depth in one native data-only LiveNode.
 import asyncio
 import hashlib
 import json
+import os
 import shutil
 import threading
 import time
 from collections.abc import Awaitable
 from collections.abc import Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated
 from typing import Self
 
@@ -43,6 +45,7 @@ from nautilus_mcp.market import Selection
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import SeriesSpec
 from nautilus_mcp.research_data import _publish_snapshot
+from nautilus_mcp.research_data import _validate_files
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.common import DataActor
@@ -61,10 +64,70 @@ SelectionReader = Callable[[list[str]], Awaitable[tuple[str, list[InstrumentId]]
 NodeFactory = Callable[[TBankInstrumentProvider, SecretStr, list], LiveNode]
 
 
-def _save(root: Path, state: dict) -> None:
-    temp = root / "status.tmp"
-    temp.write_bytes(json.dumps(state, allow_nan=False).encode())
-    temp.replace(root / "status.json")
+def _save(root: Path, state: dict, name: str = "status") -> None:
+    temp = root / f"{name}.tmp"
+    with temp.open("wb") as stream:
+        stream.write(json.dumps(state, allow_nan=False).encode())
+        if name == "checkpoint" or state.get("status") == "published":
+            stream.flush()
+            os.fsync(stream.fileno())
+    temp.replace(root / f"{name}.json")
+
+
+def _hash(file: Path) -> str:
+    with file.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _publish_capture(source: Path, jobs: Path, state: dict) -> None:
+    series = state["series"]
+    if not all(row["depth"] for row in series.values()):
+        state["status"] = "incomplete" if any(row["depth"] for row in series.values()) else "empty"
+        return
+    specs = [
+        SeriesSpec(kind=kind, instrument_id=key)
+        for key, row in series.items()
+        for kind in ("depth", "quotes")
+        if row[kind]
+    ]
+    data = _publish_snapshot(
+        source,
+        jobs,
+        DataSelection(series=specs),
+        set(series),
+        model_static=False,
+    )
+    state["data"] = data.model_dump(exclude={"warnings", "sha256"})
+    state["status"] = "published"
+
+
+def _publish_checkpoint(root: Path, jobs: Path) -> dict:
+    # Ignore all files outside the last atomic checkpoint, including a depth
+    # file whose matching quotes were still being written at interruption.
+    checkpoint = json.loads((root / "checkpoint.json").read_bytes())
+    state = checkpoint["progress"]
+    source = (root / "capture").resolve(strict=True)
+    files = {Path(key): digest for key, digest in checkpoint["files"].items()}
+    _validate_files(source, set(files))
+    if source != root.resolve() / "capture" or not files:
+        raise ValueError("Invalid recording directory")
+    with TemporaryDirectory(dir=root) as directory:
+        copy = Path(directory)
+        for relative, digest in files.items():
+            dest = copy / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / relative, dest)
+            if _hash(dest) != digest:
+                raise ValueError("Recording checksum mismatch")
+        _publish_capture(copy, jobs, state)
+    return state
+
+
+def _recover(root: Path, jobs: Path) -> None:
+    state = _publish_checkpoint(root, jobs)
+    state["recovered"] = True
+    state["recovered_ns"] = str(time.time_ns())
+    _save(root, state)
 
 
 class _DepthRecorder(DataActor):
@@ -82,6 +145,7 @@ class _DepthRecorder(DataActor):
         self.started = False
         self.failed = False
         self.count = 0
+        self.files: dict[str, str] = {}
         self.flushed = 0
         self.last_flush = time.monotonic()
         self.saved = 0.0
@@ -130,7 +194,6 @@ class _DepthRecorder(DataActor):
             if shutil.disk_usage(self.root).free < 2 * 1024**3:
                 raise RuntimeError("Low disk space")
             self.flush()
-            self.flushed = self.count
             self.last_flush = now
 
         if now - self.saved >= _SAVE_SECONDS:
@@ -138,10 +201,12 @@ class _DepthRecorder(DataActor):
             self.saved = now
 
     def flush(self) -> None:
+        changed = []
+
         for key, rows in self.pending.items():
             if not rows:
                 continue
-            self.catalog.write_order_book_depths(rows)
+            changed.append(Path(self.catalog.write_order_book_depths(rows)))
             quotes = []
 
             for row in rows:
@@ -168,31 +233,32 @@ class _DepthRecorder(DataActor):
                     )
 
             if quotes:
-                self.catalog.write_quotes(quotes)
+                changed.append(Path(self.catalog.write_quotes(quotes)))
                 self.progress["series"][str(key)]["quotes"] += len(quotes)
             rows.clear()
 
+        if changed:
+            self._commit(changed)
+
+    def _commit(self, changed: list[Path]) -> None:
+        source = (self.root / "capture").resolve()
+        if not self.files:
+            # Include the instrument definitions on the first successful flush.
+            changed = [file.relative_to(source) for file in source.rglob("*.parquet")]
+        _validate_files(source, set(changed))
+        for relative in changed:
+            self.files[relative.as_posix()] = _hash(source / relative)
+        self.flushed = self.count
+        self.progress["checkpoint_depth"] = self.flushed
+        _save(self.root, {"progress": self.progress, "files": self.files}, "checkpoint")
+
     def publish(self, jobs: Path) -> None:
         self.flush()
-        series = self.progress["series"]
-        if not all(row["depth"] for row in series.values()):
-            self.progress["status"] = "incomplete" if self.count else "empty"
-            return
-        specs = [
-            SeriesSpec(kind=kind, instrument_id=key)
-            for key, row in series.items()
-            for kind in ("depth", "quotes")
-            if row[kind]
-        ]
-        data = _publish_snapshot(
-            self.root / "capture",
-            jobs,
-            DataSelection(series=specs),
-            set(series),
-            model_static=False,
-        )
-        self.progress["data"] = data.model_dump(exclude={"warnings", "sha256"})
-        self.progress["status"] = "published"
+
+        if self.flushed:
+            self.progress.update(_publish_checkpoint(self.root, jobs))
+        else:
+            self.progress["status"] = "empty"
 
 
 async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event) -> None:
@@ -270,7 +336,8 @@ class _Recording:
             actor.publish(self.jobs)
 
             if state["status"] == "published":
-                shutil.rmtree(root / "capture")
+                _save(root, state)
+                shutil.rmtree(root / "capture", ignore_errors=True)
         except Exception:  # noqa: BLE001 - Do not expose credentials or vendor exceptions
             state["status"] = "failed"
         finally:
@@ -285,6 +352,9 @@ class _Recording:
             root != self.active or not self.worker or not self.worker.is_alive()
         ):
             state["status"] = "interrupted"
+        state["checkpoint_available"] = (
+            state["status"] in {"interrupted", "failed"} and (root / "checkpoint.json").is_file()
+        )
         latest = [int(row["last_ns"]) for row in state["series"].values()]
         state["receipt_skew_ns"] = str(max(latest) - min(latest)) if all(latest) else None
         return state
@@ -354,12 +424,26 @@ class _Recording:
 
     async def record_stop(self, record_id: JobId) -> dict[str, JsonValue]:
         """
-        Request a stop and poll status until publication or an explicit failure.
+        Request a stop or recover the last verified checkpoint after interruption.
+
+        A recovered panel excludes uncommitted updates and sets recovered=true.
+
         """
         async with self.guard:
             root = self.directory(record_id)
-            if root == self.active:
+            state = self.read(root)
+            if root == self.active and self.worker and self.worker.is_alive():
                 self.stop.set()
+            elif state["checkpoint_available"]:
+                try:
+                    task = asyncio.create_task(asyncio.to_thread(_recover, root, self.jobs))
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        await task
+                        raise
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                    raise ValueError("Cannot verify or publish recording checkpoint") from None
             return self.read(root)
 
 

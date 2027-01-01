@@ -455,3 +455,62 @@ async def test_record_stop_empty_stream(
             await asyncio.sleep(0.01)
         assert out["status"] == "empty"
         assert "data" not in out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt", [True, False])
+async def test_record_recovery(tmp_path: Path, share_definition: dict, *, corrupt: bool) -> None:
+    """
+    Exclude a torn final flush and reject damaged committed data after restart.
+    """
+    jobs = tmp_path / "jobs.db"
+    service = recording._Recording(jobs, Mock(), SecretStr("test-only"), Mock(), remote=False)
+    record_id = "a" * 32
+    root = service.directory(record_id)
+    root.mkdir(parents=True)
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    key = shares[0].id
+
+    state = {
+        "status": "running",
+        "record_id": record_id,
+        "series": {str(key): {"depth": 0, "quotes": 0, "last_ns": "0", "max_gap_ns": "0"}},
+        "limit": 10,
+    }
+
+    actor = recording._DepthRecorder([key], root, state)
+    actor.catalog.write_instruments(shares)
+    now = time.time_ns()
+    for ts in (now - 200, now - 100):
+        actor.on_book_depth(_depth(key, ts))
+        actor.flush()
+    actor.on_book_depth(_depth(key, now))
+    recording._save(root, state)
+    actor.catalog.write_order_book_depths([_depth(key, now)])
+    status = await service.record_status(record_id)
+    assert status["status"] == "interrupted"
+    assert status["checkpoint_available"]
+    assert status["series"][str(key)]["depth"] == 3
+
+    if corrupt:
+        (root / "capture" / next(iter(actor.files))).write_bytes(b"corrupt")
+        with pytest.raises(ValueError, match="Cannot verify"):
+            await service.record_stop(record_id)
+        assert not (tmp_path / "catalog-revisions").exists()
+        return
+    result = await service.record_stop(record_id)
+    assert result["status"] == "published"
+    assert result["recovered"]
+    assert result["checkpoint_depth"] == 2
+    assert result["series"][str(key)]["depth"] == 2
+    assert await service.record_stop(record_id) == result
+
+    catalog = ParquetDataCatalog(
+        str(tmp_path / "catalog-revisions" / result["data"]["catalog_revision"]),
+    )
+
+    assert [row.ts_init for row in catalog.query_order_book_depths([str(key)])] == [
+        now - 200,
+        now - 100,
+    ]
+    assert len(catalog.query_quotes([str(key)])) == 2

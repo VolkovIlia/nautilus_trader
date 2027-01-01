@@ -688,7 +688,12 @@ loss. Use `market.record_stop` to request early publication and keep polling.
 Only a published panel provides `data` for research. Two-sided quotes use
 the same depth events. A symbol without two-sided prices contributes only
 depth. Missing streams, disjoint periods, empty sessions and failed checks
-cannot certify a complete panel. A restart interrupts the capture. Use a
+cannot certify a complete panel. A restart interrupts the capture.
+For interrupted or failed recordings with `checkpoint_available=true`,
+call `market.record_stop` to verify the last saved Parquet files against
+their SHA-256 digests and publish only that prefix. Check `recovered`,
+`checkpoint_depth` and the resulting time window. Updates since the last
+flush (normally every 30 seconds or 2,048 updates) are excluded. Use a
 fresh key to start another. A recording after hours can be empty even when
 the node started successfully. None of these calls submit orders.
 
