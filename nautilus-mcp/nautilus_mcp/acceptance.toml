@@ -129,6 +129,7 @@ catalog = [
   "fixings",
   "settlements",
   "import",
+  "import_range",
   "export",
   "coverage",
   "quality"
@@ -421,7 +422,7 @@ native_research = [
 ]
 sandbox_admin = ["sandbox.create", "sandbox.fund", "sandbox.close"]
 imports = ["catalog.import"]
-repair = ["market.gap_repair"]
+repair = ["market.gap_repair", "catalog.import_range"]
 production_accounts = ["accounts.margin"]
 spot_review = ["reconciliation.spot", "reconciliation.request_ids"]
 cash_day = ["accounts.cash_day"]

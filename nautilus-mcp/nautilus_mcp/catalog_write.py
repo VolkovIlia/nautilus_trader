@@ -53,6 +53,7 @@ from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import _series
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import Key
+from nautilus_mcp.moex_status import StatusPanel
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import publish_selection
 from nautilus_trader.adapters.russian import MoexHistoryClient
@@ -520,6 +521,14 @@ async def _share_mapping(
     )
 
 
+def _history_bounds(bars: list[Bar], left: int, right: int) -> None:
+    if not bars:
+        raise EmptyHistoryError("No bars in source response")
+
+    if bars[0].ts_event < left or bars[-1].ts_event > right:
+        raise ValueError("Unexpected history coverage")
+
+
 async def _history(  # noqa: PLR0913 - Preserve the optional dated contract.
     client: TBankHistoryClient,
     reference: "Reference",
@@ -586,8 +595,7 @@ async def _history(  # noqa: PLR0913 - Preserve the optional dated contract.
         else:
             history = await client.history(reference.uid, mapping, start, end, max_requests=3)
     bars = history.replay(assumed_delay_ns=delay)
-    if not bars or bars[0].ts_event < left or bars[-1].ts_event > right:
-        raise ValueError("Unexpected history coverage")
+    _history_bounds(bars, left, right)
     digest, archive = history.to_archive()
     if hashlib.sha256(archive).hexdigest() != digest:
         raise ValueError("Archive mismatch")
@@ -823,6 +831,8 @@ class Publisher:
                         repair=repair,
                     )
                 return await asyncio.to_thread(self.journal.commit, owner, key, batch)
+        except EmptyHistoryError:
+            raise
         except (
             OSError,
             sqlite3.Error,
@@ -832,13 +842,112 @@ class Publisher:
             ArithmeticError,
             RecursionError,
             IndexError,
-        ):
+        ) as e:
             message = (
                 "Cannot verify or publish gap repair"
                 if repair
                 else "Invalid or conflicting catalog import"
             )
-            raise ValueError(message) from None
+            raise ValueError(message) from e
+
+
+class EmptyHistoryError(ValueError):
+    """
+    Distinguish a successful empty response from an unavailable provider.
+    """
+
+
+class RangeResult(BaseModel):
+    """
+    Summarize durable daily receipts and the first unresolved window.
+    """
+
+    series: str
+    complete: bool
+    pages: list[dict]
+    inserted: int
+    failed_close_ns: str | None
+
+
+async def _range_page(
+    publisher: Publisher,
+    key: str,
+    interval: Interval,
+    window: HistoryWindow,
+    token: str,
+) -> dict:
+    for delay in (0, 0.25, 1):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            receipt = await publisher.publish(key, interval, window, token)
+        except EmptyHistoryError:
+            return {"status": "empty"}
+        except ValueError as e:
+            if not isinstance(e.__cause__, (OSError, RuntimeError)):
+                return {
+                    "status": "failed",
+                    "reason": "Invalid request, history or catalog conflict",
+                }
+        else:
+            return {"status": "published", "receipt": receipt.model_dump()}
+    return {"status": "failed", "reason": "History unavailable after three attempts"}
+
+
+async def _import_range(
+    publisher: Publisher,
+    instrument_id: str,
+    interval: Interval,
+    window: HistoryWindow,
+    key: str,
+) -> dict:
+    owner, series, period = publisher._authorize(instrument_id, interval)  # noqa: SLF001
+    left, right = int(window.first_close_ns), int(window.last_close_ns)
+
+    if (
+        left <= period
+        or left % MINUTE
+        or (right - left) % period
+        or not 0 <= right - left < 366 * DAY_NS
+        or right + (publisher.delay_ns or 0) > time.time_ns()
+        or (window.source == "moex_iss" and interval not in ISS_INTERVALS)
+    ):
+        raise ValueError("Expected up to 366 completed days aligned to the requested interval")
+    request = json.dumps(
+        [
+            "range",
+            series,
+            window.model_dump(),
+            publisher.delay_ns,
+            publisher.catalog.quality.sha256,
+        ],
+    )
+    await asyncio.to_thread(publisher.journal.reserve, owner, key, request)
+    pages = []
+    cursor = left
+    while cursor <= right:
+        stop = min(cursor + DAY_NS - period, right)
+
+        part = HistoryWindow(
+            first_close_ns=str(cursor),
+            last_close_ns=str(stop),
+            source=window.source,
+        )
+
+        token = hashlib.sha256(json.dumps([key, request, cursor]).encode()).hexdigest()
+        result = await _range_page(publisher, instrument_id, interval, part, token)
+        pages.append({**part.model_dump(), **result})
+        if result["status"] == "failed":
+            break
+        cursor = stop + period
+
+    return {
+        "series": series,
+        "complete": cursor > right,
+        "pages": pages,
+        "inserted": sum(page.get("receipt", {}).get("inserted", 0) for page in pages),
+        "failed_close_ns": str(cursor) if cursor <= right else None,
+    }
 
 
 def register_publications(  # noqa: PLR0913 - Optional native queue path.
@@ -885,6 +994,7 @@ def register_publications(  # noqa: PLR0913 - Optional native queue path.
         @server.tool(name="catalog.publish", annotations=online if delay_ns is not None else WRITE)
         async def publish(
             data: DataSelection,
+            status_panel: StatusPanel | None = None,
             contract_model: Literal["observed", "static_at_start"] = "observed",
         ) -> CallToolResult:
             """
@@ -892,7 +1002,9 @@ def register_publications(  # noqa: PLR0913 - Optional native queue path.
 
             Pass catalog_revision to preflight_v2. Observed definitions cannot trade
             before receipt. Use static_at_start only to simulate constant terms
-            retrospectively, without historical margin or cash clearing.
+            retrospectively, without historical margin or cash clearing. Optional
+            status_panel accepts archive events or moex_main_20260323 for one weekday
+            main session. Use the complete returned series in the job.
 
             """
             if not principal(remote=publisher.remote):
@@ -907,6 +1019,7 @@ def register_publications(  # noqa: PLR0913 - Optional native queue path.
                         data,
                         set(publisher.references),
                         model_static=contract_model == "static_at_start",
+                        status_panel=status_panel,
                     )
             except ValueError as e:
                 details = {"code": "INVALID_ARGUMENT", "reason": str(e)}
@@ -924,6 +1037,24 @@ def register_publications(  # noqa: PLR0913 - Optional native queue path.
 
     if client is None or delay_ns is None:
         return
+
+    @server.tool(name="catalog.import_range", annotations=online)
+    async def import_range(
+        instrument_id: str,
+        interval: Interval,
+        window: HistoryWindow,
+        idempotency_key: Key,
+    ) -> RangeResult:
+        """
+        Import up to 366 days by inclusive UTC close times in daily windows.
+
+        Retry the identical request and key to resume. Empty responses do not prove
+        holidays. Complete means every request succeeded, not gap-free coverage.
+
+        """
+        return RangeResult.model_validate(
+            await _import_range(publisher, instrument_id, interval, window, idempotency_key),
+        )
 
     @server.tool(name="market.gap_repair", annotations=online)
     async def gap_repair(  # noqa: PLR0913 - Preserve the flat MCP tool schema.

@@ -438,7 +438,10 @@ def _schedule(catalog: Path, data: dict, cfg: RunSettings, context: dict) -> dic
     if not tag or project["config"].get("strategy_id") is not None:
         raise ValueError("Use a class-derived strategy ID with an explicit order_id_tag")
     replay["strategy_id"] = f"{project['strategy_path'].split(':')[1]}-{tag}"
-    observed = load_calendar(catalog, data["moex_calendar"]).observed_l3_end_ns
+    calendar = load_calendar(catalog, data["moex_calendar"])
+    if calendar.modeled_book:
+        context["modeled_book"] = calendar.modeled_book
+    observed = calendar.observed_l3_end_ns
     if observed is not None:
         context["observed_l3_end_ns"] = str(observed)
     context["variation_only_ns"] = [
@@ -534,6 +537,18 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
             wire, definitions = schedule["mixed_strategy"]
             engine.add_mixed_strategy_replay_json(wire, definitions)
             source = ParquetDataCatalog(str(catalog))
+
+            for item in series:
+                if item.data_type != NautilusDataType.OrderBookDelta:
+                    engine.add_data(
+                        source.query(
+                            item.data_type,
+                            item.bar_types or [str(item.instrument_id)],
+                            item.start_time,
+                            item.end_time,
+                        ),
+                        sort=False,
+                    )
             engine.add_data(
                 source.query_order_book_deltas(
                     [str(item.id) for item in definitions],
@@ -541,6 +556,7 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
                     int(data["end_ns"]),
                 ),
             )
+            engine.sort_data()
         else:
             engine.add_venue(
                 venue=Venue(cfg.venue),

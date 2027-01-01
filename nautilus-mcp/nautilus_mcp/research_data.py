@@ -34,6 +34,9 @@ from nautilus_mcp.history import Kind
 from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import _check_instrument
 from nautilus_mcp.moex_calendar import load_calendar
+from nautilus_mcp.moex_status import SCHEDULE
+from nautilus_mcp.moex_status import StatusPanel
+from nautilus_mcp.moex_status import write_statuses
 from nautilus_trader.model import Equity
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import NautilusDataType
@@ -135,6 +138,11 @@ def _definition(
                 "constant. This scenario uses hindsight and cannot establish historical returns.",
             )
         else:
+            if definition.ts_init > start:
+                warnings.append(
+                    f"{identifier}: orders before {definition.ts_init} will be denied. "
+                    "Republish with contract_model=static_at_start for a retrospective scenario.",
+                )
             warnings.append(
                 f"{identifier} uses retrospective static terms observed at {definition.ts_init}. "
                 "No historical margin, expiry processing or point-in-time specification.",
@@ -156,8 +164,11 @@ def _bounds(
     source: ParquetDataCatalog,
     selection: DataSelection,
 ) -> tuple[int, int, list[str]]:
+    has_bars = any(row.kind == "bars" for row in selection.series)
     coverage = [
-        source.get_intervals(_TYPES[item.kind], item.identifier) for item in selection.series
+        source.get_intervals(_TYPES[item.kind], item.identifier)
+        for item in selection.series
+        if item.kind != "status" or not has_bars
     ]
 
     if not all(coverage):
@@ -236,7 +247,7 @@ def _files(
         files.add(path)
 
     _validate_files(root, files)
-
+    _check_statuses(source, selection, start, end, warnings)
     for item in selection.series:
         metadata = source.query_metadata(_TYPES[item.kind], [item.identifier], start, end)
         if not metadata:
@@ -258,6 +269,33 @@ def _files(
         ):
             raise ValueError(f"Bar precision differs from native instrument for {item.identifier}")
     return start, end, warnings, files
+
+
+def _check_statuses(
+    source: ParquetDataCatalog,
+    selection: DataSelection,
+    start: int,
+    end: int,
+    warnings: list[str],
+) -> None:
+    bars = {
+        row.instrument_id
+        for row in selection.series
+        if row.kind == "bars" and row.instrument_id.endswith("-SPBFUT.MOEX")
+    }
+    statuses = {row.instrument_id for row in selection.series if row.kind == "status"}
+    for key in sorted(bars):
+        if key not in statuses:
+            warnings.append(f"{key}: no InstrumentStatus selected. Halts are not modeled.")
+            continue
+        rows = source.query_instrument_statuses([key], start, end)
+        if not rows or rows[0].ts_init != start:
+            raise ValueError(f"{key}: missing initial trading status")
+
+        if rows[0].reason == SCHEDULE:
+            warnings.append(f"{key}: {SCHEDULE}. Assumes no unscheduled halts or holidays.")
+        else:
+            warnings.append(f"{key}: caller-supplied statuses. Archive completeness unverified.")
 
 
 def _validate_files(root: Path, files: set[Path]) -> None:
@@ -309,9 +347,13 @@ def resolve_data(catalog: Path, selection: DataSelection, instruments: set[str])
     digest = _digest(root, resolved, files)
 
     if (
-        selection.moex_calendar
-        and selection.catalog_revision
+        selection.catalog_revision
         and digest != selection.catalog_revision
+        and (
+            selection.moex_calendar
+            or (root / "moex").exists()
+            or source.list_instruments(NautilusDataType.InstrumentStatus)
+        )
     ):
         raise ValueError("MOEX revision differs from pinned selection")
 
@@ -411,13 +453,14 @@ def _model_contracts(root: Path, data: ResolvedData) -> None:
     source.write_instruments(modeled)
 
 
-def publish_selection(
+def publish_selection(  # noqa: PLR0913 - Explicit independent modeling choices.
     staging: Path,
     jobs: Path,
     selection: DataSelection,
     instruments: set[str],
     *,
     model_static: bool = False,
+    status_panel: StatusPanel | None = None,
 ) -> ResolvedData:
     """
     Publish an exact panel of staged bars and verified definitions by content digest.
@@ -428,7 +471,14 @@ def publish_selection(
         or any(item.kind != "bars" for item in selection.series)
     ):
         raise ValueError("Expected staged bars without a calendar or revision")
-    return _publish_snapshot(staging, jobs, selection, instruments, model_static=model_static)
+    return _publish_snapshot(
+        staging,
+        jobs,
+        selection,
+        instruments,
+        model_static=model_static,
+        status_panel=status_panel,
+    )
 
 
 def publish_calendar(
@@ -443,31 +493,46 @@ def publish_calendar(
     if (
         selection.catalog_revision
         or not selection.moex_calendar
-        or any(item.kind != "deltas" for item in selection.series)
+        or not any(item.kind == "deltas" for item in selection.series)
+        or any(item.kind not in {"deltas", "status", "bars"} for item in selection.series)
     ):
         raise ValueError("Expected unpinned L3 series and calendar")
     return _publish_snapshot(staging, jobs, selection, instruments, model_static=False)
 
 
-def _publish_snapshot(
+def _publish_snapshot(  # noqa: PLR0913 - Shared immutable publication path.
     staging: Path,
     jobs: Path,
     selection: DataSelection,
     instruments: set[str],
     *,
     model_static: bool,
+    status_panel: StatusPanel | None = None,
 ) -> ResolvedData:
     data = resolve_data(staging, selection, instruments)
     revisions = jobs.parent / "catalog-revisions"
     revisions.mkdir(mode=0o700, exist_ok=True)
     target = revisions / data.sha256
-    if model_static or not target.exists():
+    if model_static or status_panel or not target.exists():
         with TemporaryDirectory(dir=revisions) as directory:
             output = Path(directory) / "snapshot"
             output.mkdir()
             snapshot_data(staging, data, output)
             if model_static:
                 _model_contracts(output, data)
+
+            if status_panel:
+                ids = sorted({item.instrument_id for item in selection.series})
+                write_statuses(output, status_panel, set(ids), int(data.start_ns), int(data.end_ns))
+
+                selection = DataSelection(
+                    start_ns=data.start_ns,
+                    end_ns=data.end_ns,
+                    series=[SeriesSpec(kind="status", instrument_id=key) for key in ids]
+                    + data.series,
+                )
+
+            if model_static or status_panel:
                 data = resolve_data(output, selection, instruments)
                 target = revisions / data.sha256
             try:
@@ -484,13 +549,22 @@ def _publish_snapshot(
 
 def verify_published_bars(root: Path, data: ResolvedData, iterations: object) -> None:
     """
-    Count selected receipts independently of native execution for bar-only revisions.
+    Count selected bars and status receipts independently of native execution.
     """
     source = ParquetDataCatalog(str(root))
     expected = sum(
-        len(source.query_bars([item.identifier], int(data.start_ns), int(data.end_ns)))
+        len(
+            source.query(
+                _TYPES[item.kind],
+                [item.identifier],
+                int(data.start_ns),
+                int(data.end_ns),
+            ),
+        )
         for item in data.series
     )
 
     if iterations != expected:
-        raise RuntimeError(f"Incomplete published replay, expected {expected} bars")
+        raise RuntimeError(
+            f"Incomplete published replay, expected {expected} bars and status events",
+        )

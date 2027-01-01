@@ -183,13 +183,40 @@ def _coverage(catalog: ParquetDataCatalog, kind: Kind, identifier: str) -> Cover
     )
 
 
-def _register_series(server: FastMCP, directory: Path, identifiers: set[str]) -> None:
+def _series_root(
+    server: FastMCP,
+    directory: Path,
+    jobs: Path | None,
+    catalog_revision: str | None,
+) -> Path:
+    selected = directory
+
+    if catalog_revision:
+        from nautilus_mcp.jobs import research_principal  # noqa: PLC0415
+
+        research_principal(remote=server.settings.auth is not None)
+
+        if jobs is None:
+            raise ValueError("No research revisions")
+        selected = jobs.parent / "catalog-revisions" / catalog_revision
+        if selected.is_symlink() or not selected.is_dir():
+            raise ValueError("Unknown catalog revision")
+    return selected
+
+
+def _register_series(
+    server: FastMCP,
+    directory: Path,
+    identifiers: set[str],
+    jobs: Path | None,
+) -> None:
     @server.tool(name="catalog.series", annotations=READ)
     def series(
         kind: Kind = "bars",
         offset: Annotated[int, Field(ge=0)] = 0,
         *,
         include_coverage: bool = False,
+        catalog_revision: Annotated[str, Field(pattern="^[a-f0-9]{64}$")] | None = None,
     ) -> list[Series]:
         """
         List up to 100 archived market series in identifier order.
@@ -198,8 +225,9 @@ def _register_series(server: FastMCP, directory: Path, identifiers: set[str]) ->
         Null bounds mean no dated intervals. Use catalog.coverage for individual ranges.
 
         """
+        selected = _series_root(server, directory, jobs, catalog_revision)
         try:
-            catalog = ParquetDataCatalog(str(directory))
+            catalog = ParquetDataCatalog(str(selected))
             names = catalog.list_instruments(DATA_TYPES[kind])
         except (OSError, RuntimeError, ValueError):
             raise ValueError("Catalog metadata unavailable") from None
@@ -237,7 +265,13 @@ def _register_series(server: FastMCP, directory: Path, identifiers: set[str]) ->
         return result
 
 
-def register_history(server: FastMCP, directory: Path, identifiers: set[str]) -> None:
+def register_history(
+    server: FastMCP,
+    directory: Path,
+    identifiers: set[str],
+    *,
+    jobs: Path | None = None,
+) -> None:
     """
     Limit requests to known native MOEX IDs and a server-owned catalog.
     """
@@ -246,7 +280,7 @@ def register_history(server: FastMCP, directory: Path, identifiers: set[str]) ->
 
     _register_events(server, EventReader(directory, identifiers))
 
-    _register_series(server, directory, identifiers)
+    _register_series(server, directory, identifiers, jobs)
 
     @server.tool(name="catalog.coverage", annotations=READ)
     def coverage(

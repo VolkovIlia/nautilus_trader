@@ -132,8 +132,9 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "market.last_price": "Distinguish a last trade from an executable quote.",
         "market.session_close": "Check the closing session. A later evening trade can differ.",
         "catalog.import": "Stage exports, T-Bank shares or ISS shares and derivatives.",
+        "catalog.import_range": "Stage daily history windows. Retry the same key to resume.",
         "market.gap_repair": "Verify both endpoints before replaying bars.",
-        "catalog.publish": "Use static_at_start for hypothetical contract execution only.",
+        "catalog.publish": "Choose static_at_start and optional status_panel for research.",
         **_ARCHIVED_MARKET_DATA,
     },
     "research": {

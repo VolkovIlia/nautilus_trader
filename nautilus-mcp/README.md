@@ -209,6 +209,37 @@ It retains the original card digest and observation time. The preflight and
 reports flag hindsight. Do not use such runs as evidence of historical
 performance or margin feasibility.
 
+For SPBFUT research, `catalog.publish` also accepts an optional `status_panel`:
+
+- `{"model":"moex_main_20260323"}` reconstructs the scheduled open for one
+  weekday within the [MOEX main session](https://www.moex.com/n95317?nt=107)
+  from 23 March 2026. Verify the trading date separately. This assumes
+  continuous trading and cannot reconstruct holidays or unexpected halts.
+- `{"model":"archive","events":[...]}` imports caller-supplied transitions.
+  Each entry needs `instrument_id`, `action` (TRADING, HALT, PAUSE, SUSPEND or
+  CLOSE), string UTC nanoseconds `ts_event` and `ts_init`, and `source_sha256`.
+  Include the initial state at the first receipt for each leg. Subsequent
+  receipts must increase. Source hashes are declarations by the caller.
+
+Use `catalog.series(kind="status", catalog_revision=...)` to inspect these
+inputs. Keep all returned series in the specified order. Preflight warns
+about absent statuses and definitions received after the start. A completed
+job can still contain denied or rejected orders. Check `denied_orders`,
+`denial_reasons`, `rejected_orders` and `execution_valid`. The latter means
+no order was denied or rejected. Check fills and remaining exposure separately.
+
+For a published clearing scenario choose the entire `series` list, revision
+and calendar digest returned by `research.moex_calendars`. A `bar_envelope`
+panel includes minute bars, statuses and modeled one-lot quotes. Its
+`source_revision` identifies the original bar panel. Use the scheduled
+L3 configuration below. The fill count is reported as modeled.
+
+`catalog.import_range` takes `instrument_id`, `interval`, `idempotency_key`
+and a `window` with `first_close_ns`, `last_close_ns` and `source`.
+It splits up to 366 days into consecutive windows and retries transient
+failures twice. Repeat the identical request after an interruption. The
+inserted count includes cached receipts. Review empty windows separately.
+
 For `market.gap_repair`, replace the artifact with `left_ns` and `right_ns`
 from two stored boundary candles. Use `ts_event` for both. The source must
 confirm the boundaries and existing observations, including `ts_init`.

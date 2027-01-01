@@ -209,6 +209,13 @@ def collect(
         for timestamp, value in sorted(returns.items())
     ]
 
+    denials = [row for row in artifacts["order_events"] if row["type"] == "OrderDenied"]
+    rejected = sum(row["type"] == "OrderRejected" for row in artifacts["order_events"])
+    if denials or rejected:
+        warnings.append(
+            "Execution invalid. Inspect denied and rejected orders before using results.",
+        )
+
     metrics = {
         "mode": settings["mode"],
         "iterations": result.iterations,
@@ -217,7 +224,10 @@ def collect(
         "open_positions": len(cache.positions_open()),
         "closed_positions": sum(row["ts_closed"] is not None for row in artifacts["positions"]),
         "total_fills": len(artifacts["fills"]),
-        "rejected_orders": sum(row["status"] == "REJECTED" for row in artifacts["orders"]),
+        "rejected_orders": rejected,
+        "denied_orders": len(denials),
+        "denial_reasons": [row.get("reason") for row in denials],
+        "execution_valid": not (denials or rejected),
         "starting_balances": settings["starting_balances"],
         "final_balances": _amounts(account.balances_total()),
         "final_equity": None if missing_prices else _amounts(portfolio.equity(venue)),
@@ -273,6 +283,9 @@ def _scheduled(
     if report["failed"] or not report["complete"]:
         raise RuntimeError("Incomplete MOEX financial ledger")
     _check_market_end(report, artifacts, metrics)
+    if "modeled_book" in context:
+        metrics["modeled_book"] = context["modeled_book"]
+        metrics["modeled_fills"] = len(artifacts["fills"])
 
     if "observed_l3_end_ns" in context:
         cutoff = context["observed_l3_end_ns"]
@@ -307,7 +320,6 @@ def _scheduled(
         total_positions=None,
         closed_positions=None,
         liquidation_fills=sum(call["liquidation_fills"] for call in report["margin_calls"]),
-        denied_orders=sum(row["status"] == "DENIED" for row in artifacts["orders"]),
     )
     metrics["warnings"].append(
         "Open inventory only. Liquidations are separate from strategy fills.",

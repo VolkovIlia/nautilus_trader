@@ -25,9 +25,12 @@ import pytest
 from nautilus_mcp import experiments
 from nautilus_mcp.catalog_definitions import derivative_definition
 from nautilus_mcp.market import Settlement
+from nautilus_mcp.moex_status import StatusPanel
+from nautilus_mcp.native_run import execute
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import publish_selection
 from nautilus_mcp.research_data import revision_root
+from nautilus_mcp.research_data import verify_published_bars
 from nautilus_mcp.server import Catalog
 
 from nautilus_trader.adapters.russian import MoexFuturesDescription
@@ -226,3 +229,99 @@ def test_static_terms_are_isolated(tmp_path: Path) -> None:
         if result == modeled:
             assert item.info["card_received_ns"] == str(card.ts_init)
     assert source.instruments()[0].ts_init == card.ts_init
+
+
+@pytest.mark.parametrize("mode", ["engine", "node"])
+@pytest.mark.parametrize("scenario", ["observed", "schedule", "halt"])
+def test_status_and_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    scenario: str,
+) -> None:
+    """
+    Distinguish stale contract denial, scheduled execution and exchange rejection.
+    """
+    catalog = _reference(tmp_path)
+    row = catalog.by_uid["derivative"]
+    key = row.native_id
+
+    card = MoexFuturesDescription(
+        instrument_id=InstrumentId.from_str(key),
+        asset_code="SBRF",
+        quotation="\u0412 RUB \u0437\u0430 \u043b\u043e\u0442",
+        **TERMS,
+    )
+
+    source = ParquetDataCatalog(str(tmp_path))
+    source.write_instruments([derivative_definition(catalog, row, card)])
+    start = card.ts_init - 60_000_000_000
+    price = Price.from_str("301.00")
+    kind = BarType.from_str(f"{key}-1-MINUTE-LAST-EXTERNAL")
+    source.write_bars([Bar(kind, price, price, price, price, Quantity.from_int(5), start, start)])
+
+    selection = DataSelection(
+        series=[{"kind": "bars", "interval": "1-MINUTE", "instrument_id": key}],
+    )
+
+    jobs = tmp_path / "jobs.sqlite"
+    panel = None
+
+    if scenario == "schedule":
+        panel = StatusPanel(model="moex_main_20260323")
+    elif scenario == "halt":
+        panel = StatusPanel(
+            model="archive",
+            events=[
+                {
+                    "action": "HALT",
+                    "instrument_id": key,
+                    "ts_event": str(start),
+                    "ts_init": str(start),
+                    "source_sha256": "b" * 64,
+                },
+            ],
+        )
+    data = publish_selection(
+        tmp_path,
+        jobs,
+        selection,
+        {key},
+        model_static=scenario != "observed",
+        status_panel=panel,
+    )
+    root = revision_root(tmp_path, jobs, data)
+    code = f"""
+from nautilus_trader.model import BarType, OrderSide, Quantity
+from nautilus_trader.trading import Strategy, StrategyConfig
+class Config(StrategyConfig):
+    pass
+class Demo(Strategy):
+    def on_start(self):
+        self.subscribe_bars(BarType.from_str("{kind}"))
+    def on_bar(self,bar):
+        self.submit_order(self.order_factory.market(bar.bar_type.instrument_id,OrderSide.BUY,Quantity.from_int(1)))
+"""
+    (tmp_path / "status_example.py").write_text(code)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    report = execute(
+        [
+            {
+                "strategy_path": "status_example:Demo",
+                "config_path": "status_example:Config",
+                "config": {},
+            },
+        ],
+        root,
+        data.model_dump(),
+        {"mode": mode, "account_type": "MARGIN", "starting_balances": ["100000 RUB"]},
+    )
+    metrics = report["metrics"]
+    verify_published_bars(root, data, metrics["iterations"])
+    assert metrics["execution_valid"] is (scenario == "schedule")
+    assert metrics["denied_orders"] == int(scenario == "observed")
+    assert metrics["rejected_orders"] == int(scenario == "halt")
+    assert metrics["total_fills"] == int(scenario == "schedule")
+    if scenario == "observed":
+        assert metrics["denial_reasons"] == [f"Trading status unavailable for {key}"]
+        assert any("will be denied" in warning for warning in data.warnings)

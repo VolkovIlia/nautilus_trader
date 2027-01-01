@@ -484,3 +484,35 @@ async def test_publish_resolves_missing_equity(
         retry = await client.call_tool("catalog.publish", query)
         assert retry.structuredContent == result.structuredContent
         broker.moex_shares.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_import_range(
+    tmp_path: Path,
+    reference: Catalog,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Retry transient failure and resume a split import using durable window receipts.
+    """
+    market = Mock(spec=TBankHistoryClient)
+    server = _server(tmp_path / "range", reference, market)
+    first, second = [_bar(0)], [_bar(1440)]
+    history = AsyncMock(side_effect=[OSError("timeout"), (first, b"first"), (second, b"second")])
+    monkeypatch.setattr(catalog_write, "_history", history)
+    args = QUERY | {
+        "idempotency_key": "bulk",
+        "window": {"first_close_ns": str(START), "last_close_ns": str(START + 1440 * STEP)},
+    }
+    async with create_connected_server_and_client_session(server) as client:
+        for _ in range(2):
+            reply = await client.call_tool("catalog.import_range", args)
+            assert not reply.isError
+            result = reply.structuredContent
+            assert result["complete"]
+            assert result["inserted"] == 2
+            assert len(result["pages"]) == 2
+            assert int(result["pages"][0]["last_close_ns"]) + STEP == int(
+                result["pages"][1]["first_close_ns"],
+            )
+    assert history.await_count == 3

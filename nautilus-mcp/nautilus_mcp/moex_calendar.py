@@ -45,6 +45,8 @@ class Calendar(BaseModel, extra="forbid", strict=True):
     schema_version: Literal["moex-futures/v1"]
     open_ns: int = Field(gt=0)
     market_end_ns: int | None = Field(default=None, gt=0)
+    source_revision: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    modeled_book: Literal["bar_envelope"] | None = None
     observed_l3_end_ns: int | None = Field(default=None, gt=0)
     assumptions: str | None = Field(default=None, min_length=1, max_length=1024)
     instruments: list[dict] = Field(min_length=1, max_length=128)
@@ -188,6 +190,26 @@ def _clearing(calendar: Calendar, ids: set[str], end: int) -> list[dict]:
     return calendar.clearing
 
 
+def _validate_market_inputs(calendar: Calendar, data: dict, ids: set[str]) -> None:
+    kinds = {"deltas"}
+
+    if calendar.modeled_book:
+        if not calendar.assumptions or calendar.observed_l3_end_ns or not calendar.source_revision:
+            raise ValueError("Disclose the fully modeled order book")
+
+        if any(
+            row["kind"] == "bars" and row.get("interval") != "1-MINUTE" for row in data["series"]
+        ):
+            raise ValueError("Expected one-minute inputs for bar envelope")
+        kinds.update({"bars", "status"})
+
+    if any(
+        {row["kind"] for row in data["series"] if row["instrument_id"] == key} != kinds
+        for key in ids
+    ):
+        raise ValueError("MOEX clearing requires catalog L3 deltas and matching calendar inputs")
+
+
 def prepare_calendar(
     path: Path,
     data: dict,
@@ -227,8 +249,7 @@ def prepare_calendar(
     ):
         raise ValueError("Expected futures contracts known at the opening boundary")
 
-    if any(row["kind"] != "deltas" for row in data["series"]):
-        raise ValueError("MOEX clearing requires catalog L3 deltas only")
+    _validate_market_inputs(calendar, data, ids)
 
     if (
         not calendar.open_ns < start

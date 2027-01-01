@@ -530,6 +530,7 @@ def _register_history(
     catalog: Catalog,
     parquet: Path | None,
     settlements: Path | None,
+    jobs: Path | None,
 ) -> list[str]:
     available = MATRIX["mcp"]["read"].copy()
 
@@ -548,6 +549,7 @@ def _register_history(
                 and (r.exact_native_grid or r.is_index)
                 and catalog.ids[r.native_id] == 1
             },
+            jobs=jobs,
         )
         available.extend(MATRIX["mcp"]["parquet"])
 
@@ -566,7 +568,13 @@ def register(
     Register the read surface shared by both transports.
     """
     settlements = sandbox.settlements if isinstance(sandbox, ServerSources) else None
-    available = _register_history(server, catalog, parquet, settlements)
+    available = _register_history(
+        server,
+        catalog,
+        parquet,
+        settlements,
+        queue.path if queue else None,
+    )
     order_logs = sandbox.order_logs if isinstance(sandbox, ServerSources) else None
     if order_logs is not None:
         register_order_logs(server, order_logs)
