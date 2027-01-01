@@ -127,6 +127,18 @@ pub(crate) fn mixed_reports_json(
                 "after_required_nanos": call.after_required_nanos.to_string(),
                 "after_maintenance_nanos": call.after_maintenance_nanos.to_string(),
             })).collect::<Vec<_>>(),
+            "clearing_postings": report.clearing_postings.iter().map(|row| json!({
+                "revision": row.revision.to_string(),
+                "at_ns": row.at.as_u64().to_string(),
+                "instrument_id": row.instrument.to_string(),
+                "position_id": row.position_id,
+                "quantity": row.quantity.to_string(),
+                "currency": row.net.currency.code.as_str(),
+                "variation_nanos": row.amounts.variation.amount_nanos.to_string(),
+                "funding_debit_nanos": row.amounts.funding_debit.amount_nanos.to_string(),
+                "dividend_credit_nanos": row.amounts.dividend_credit.amount_nanos.to_string(),
+                "net_nanos": row.net.amount_nanos.to_string(),
+            })).collect::<Vec<_>>(),
             "samples": samples, "performance": metrics,
         }))
     }).collect::<anyhow::Result<Vec<_>>>()?;

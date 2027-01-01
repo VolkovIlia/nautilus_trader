@@ -37,6 +37,15 @@ pub enum PositionTreatment {
     MarginedOption(VariationFormula),
 }
 
+/// Native cash components calculated before the clearing basis is reset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClearingAmounts {
+    pub variation: ExactMoney,
+    /// Positive values debit the position.
+    pub funding_debit: ExactMoney,
+    pub dividend_credit: ExactMoney,
+}
+
 /// Independent money effects; commissions retain their actual currency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PositionEffects {
@@ -515,6 +524,7 @@ impl FinancialPosition {
         price: Decimal,
     ) -> anyhow::Result<(Self, PositionEffects)> {
         self.prepare_settlement(terms, at, price, None)
+            .map(|(state, effects, _)| (state, effects))
     }
 
     pub(super) fn has_pending_carry(&self) -> bool {
@@ -528,13 +538,22 @@ impl FinancialPosition {
         at: UnixNanos,
         price: Decimal,
         settlement: Option<&super::PerpetualSettlement>,
-    ) -> anyhow::Result<(Self, PositionEffects)> {
+    ) -> anyhow::Result<(Self, PositionEffects, ClearingAmounts)> {
         let Some(row) = settlement else {
             anyhow::ensure!(
                 self.perpetual_snapshot.is_none(),
                 "missing perpetual settlement"
             );
-            return self.prepare_revaluation(terms, at, price);
+            let (next, effects) = self.prepare_revaluation(terms, at, price)?;
+            return Ok((
+                next,
+                effects,
+                ClearingAmounts {
+                    variation: effects.consideration,
+                    funding_debit: self.money(0),
+                    dividend_credit: self.money(0),
+                },
+            ));
         };
         row.validate()?;
         anyhow::ensure!(
@@ -566,12 +585,17 @@ impl FinancialPosition {
         };
         let funding = scaled(&[self.quantity, Decimal::from(row.funding_kopecks)], &[], 7)?;
         let dividend = scaled(&[previous, Decimal::from(row.dividend_kopecks)], &[], 7)?;
+        let amounts = ClearingAmounts {
+            variation: effects.consideration,
+            funding_debit: self.money(funding),
+            dividend_credit: self.money(dividend),
+        };
         let adjustment = self.money(sub(dividend, funding)?);
         next.add_realized(adjustment)?;
         next.perpetual_snapshot = Some((at, self.quantity));
         next.last_at = at;
         effects.consideration = effects.consideration.checked_add(adjustment)?;
-        Ok((next, effects))
+        Ok((next, effects, amounts))
     }
 
     fn prepare_revaluation(

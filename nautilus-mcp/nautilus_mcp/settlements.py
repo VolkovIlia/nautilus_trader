@@ -18,6 +18,7 @@ Read operator-pinned MOEX settlement pages without a broker connection.
 
 import datetime as dt
 import json
+from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from typing import Annotated
@@ -374,6 +375,49 @@ def _read(path: Path, limit: int) -> bytes:
 def _archive_args(directory: Path, page: Page) -> tuple[bytes, str, str, str, str]:
     data = _read(directory / f"{page.archive_sha256}.issday", MAX_ARCHIVE)
     return data, page.archive_sha256, page.secid, page.start, page.end
+
+
+def _rfud_observations(directory: Path, archives: list[dict]) -> dict:
+    observations = {}
+
+    for entry in archives:
+        page = Page.model_validate(entry)
+        if page.board != "RFUD":
+            raise ValueError("Expected RFUD settlement archive")
+        history = MoexFuturesHistory.from_archive(*_archive_args(directory, page))
+        for day, price, swap, _, _ in history.rows:
+            key = (page.secid, day)
+            if key in observations:
+                raise ValueError("Ambiguous RFUD revisions in calendar")
+            observations[key] = (history.received_ns, price, swap)
+    return observations
+
+
+def verify_perpetual_archive(directory: Path, archives: list[dict], clearing: list[dict]) -> None:
+    """
+    Compare final fixings against the selected RFUD pages at their receipt times.
+    """
+    observations = _rfud_observations(directory, archives)
+
+    for session in clearing:
+        for mark in session["marks"]:
+            if "perpetual" not in mark:
+                continue
+            fixing = mark["perpetual"]["fixing"]
+            key = (fixing["secid"], fixing["trade_date"])
+            if key not in observations:
+                raise ValueError("Missing daily RFUD evidence")
+            received, price, swap = observations[key]
+            if received > min(session["at"], mark["available_at"], fixing["available_at"]):
+                raise ValueError("Retrospective RFUD observation")
+
+            if (
+                price is None
+                or swap is None
+                or Decimal(price) != Decimal(mark["price"])
+                or Decimal(swap) != Decimal(fixing["funding_rub"])
+            ):
+                raise ValueError("RFUD settlement or funding disagreement")
 
 
 def _restore(directory: Path, page: Page) -> Observation:

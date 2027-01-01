@@ -16,6 +16,7 @@
 Collect native reports before their engine is disposed.
 """
 
+import json
 import math
 from datetime import datetime
 from decimal import Decimal
@@ -29,6 +30,7 @@ from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.backtest import BacktestResult
 from nautilus_trader.common import Cache
 from nautilus_trader.model import PortfolioSnapshot
+from nautilus_trader.model import StrategyId
 from nautilus_trader.model import Venue
 from nautilus_trader.portfolio import Portfolio
 
@@ -132,6 +134,19 @@ def _reports(
     return portfolio, cache, {name: _records(frame) for name, frame in reports.items()}
 
 
+def _warnings(data: dict, context: dict) -> list[str]:
+    settings = context["settings"]
+    warnings = list(data["warnings"])
+    if "calendar" not in context and not any(
+        settings[k] for k in ("maker_rate", "fixed_commission", "per_contract_commission")
+    ):
+        warnings.append("Default zero-fee model. Set maker_rate and taker_rate for commissions.")
+
+    if any(item["kind"] == "funding" for item in data["series"]):
+        warnings.append("Funding updates are informational. No MOEX settlement module configured.")
+    return warnings
+
+
 def collect(
     runner: BacktestEngine | BacktestNode,
     result: BacktestResult,
@@ -144,12 +159,7 @@ def collect(
     """
     settings = context["settings"]
     venue = Venue(settings["venue"])
-    warnings = list(data["warnings"])
-    if not any(settings[k] for k in ("maker_rate", "fixed_commission", "per_contract_commission")):
-        warnings.append("Default zero-fee model. Set maker_rate and taker_rate for commissions.")
-
-    if any(item["kind"] == "funding" for item in data["series"]):
-        warnings.append("Funding updates are informational. No MOEX settlement module configured.")
+    warnings = _warnings(data, context)
     portfolio, cache, reports = _reports(runner, run_id, venue)
     account = portfolio.account(venue)
     if account is None or result.iterations == 0:
@@ -223,4 +233,82 @@ def collect(
 
     if any(value is None or not math.isfinite(value) for value in stats.values()):
         warnings.append("Undefined native return statistics are null for the observed sample.")
+
+    if "calendar" in context:
+        _scheduled(runner, result, metrics, artifacts, portfolio)
     return {"metrics": _json(metrics), "artifacts": _json(artifacts)}
+
+
+def _scheduled(
+    runner: BacktestEngine | BacktestNode,
+    result: BacktestResult,
+    metrics: dict,
+    artifacts: dict,
+    portfolio: Portfolio,
+) -> None:
+    context = artifacts["run_config"][0]
+    raw = (
+        runner.mixed_run_reports_json()
+        if isinstance(runner, BacktestEngine)
+        else result.summary["mixed_run_reports_json"]
+    )
+    (report,) = json.loads(raw)["accounts"]
+    if report["failed"] or not report["complete"]:
+        raise RuntimeError("Incomplete MOEX financial ledger")
+    samples = report["samples"]
+    final = samples[-1]
+    metrics.update(
+        moex_performance=report["performance"],
+        cash_default_nanos=report["cash_default_nanos"],
+        margin_calls=len(report["margin_calls"]),
+        closing_cash_nanos=final["cash_nanos"],
+        closing_equity_nanos=final["equity_nanos"],
+        max_sampled_collateral_nanos=str(max(int(s["required_collateral_nanos"]) for s in samples)),
+    )
+    positions = portfolio.dated_positions(StrategyId(context["calendar"]["strategy_id"]))
+    artifacts["positions"] = [
+        {
+            "account_id": str(a),
+            "instrument_id": str(i),
+            "position_id": str(p),
+            "signed_quantity": str(q),
+        }
+        for a, i, p, q in positions
+        if q
+    ]
+    metrics.update(
+        open_positions=len(artifacts["positions"]),
+        total_positions=None,
+        closed_positions=None,
+        liquidation_fills=sum(call["liquidation_fills"] for call in report["margin_calls"]),
+        denied_orders=sum(row["status"] == "DENIED" for row in artifacts["orders"]),
+    )
+    metrics["warnings"].append(
+        "Open inventory only. Liquidations are separate from strategy fills.",
+    )
+    postings = report.get("clearing_postings")
+    if postings is None:
+        raise RuntimeError("Update the worker image for native clearing attribution")
+    artifacts["clearing_postings"] = postings
+    for field in ("variation_nanos", "funding_debit_nanos", "dividend_credit_nanos"):
+        metrics[field] = str(sum(int(posting[field]) for posting in postings))
+    artifacts["moex_samples"] = samples
+    artifacts["margin_calls"] = report["margin_calls"]
+    artifacts["clearing"] = context["calendar"]["historical"]["clearing"]
+    artifacts["perpetual_fixings"] = [
+        m["perpetual"]
+        for session in artifacts["clearing"]
+        for m in session["marks"]
+        if "perpetual" in m
+    ]
+    perpetuals = {row["instrument"] for row in artifacts["perpetual_fixings"]}
+    carry = {
+        (row["instrument_id"], row["position_id"]): row["quantity"]
+        for row in postings
+        if row["instrument_id"] in perpetuals
+    }
+    metrics["pending_perpetual_carry"] = any(Decimal(qty) for qty in carry.values())
+    if metrics["pending_perpetual_carry"]:
+        metrics["warnings"].append(
+            "Include the next daily fixing for dividend entitlements after the last clearing.",
+        )

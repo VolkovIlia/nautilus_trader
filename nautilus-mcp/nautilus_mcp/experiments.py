@@ -34,8 +34,10 @@ from nautilus_mcp.jobs import Key
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import StrategyRef
 from nautilus_mcp.jobs import research_principal
+from nautilus_mcp.moex_calendar import load_calendar
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import configure_series
+from nautilus_mcp.native_run import moex_inputs
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import ResolvedData
 from nautilus_mcp.research_data import resolve_data
@@ -44,6 +46,51 @@ from nautilus_mcp.sources import register_sources
 
 
 _MAX_CONFIG_BYTES = 65536
+
+
+def _register_calendars(
+    server: FastMCP,
+    parquet: Path,
+    instruments: set[str],
+    *,
+    remote: bool,
+) -> None:
+    @server.tool(name="research.moex_calendars", annotations=READ)
+    def calendars() -> list[dict]:
+        """
+        List operator-pinned MOEX L3 clearing calendars and contract inventories.
+        """
+        research_principal(remote=remote)
+        rows = []
+
+        for path in sorted((parquet / "moex").glob("*.json")):
+            calendar = load_calendar(parquet, path.stem)
+            ids = [item["instrument"] for item in calendar.instruments]
+            if set(ids) <= instruments:
+                rows.append(
+                    {
+                        "moex_calendar": path.stem,
+                        "instrument_ids": ids,
+                        "perpetuals": calendar.perpetuals,
+                        "open_ns": str(calendar.open_ns),
+                        "end_ns": str(calendar.samples[-1]["at"]),
+                        "sessions": len(calendar.clearing),
+                    },
+                )
+        return rows
+
+
+def _resolve(
+    parquet: Path,
+    instruments: set[str],
+    data: DataSelection,
+    settings: RunSettings,
+) -> ResolvedData:
+    result = resolve_data(parquet, data, instruments)
+    configure_series(parquet, result.model_dump(), settings)
+    if data.moex_calendar:
+        moex_inputs(parquet, result.model_dump(), settings)
+    return result
 
 
 def register_experiments(
@@ -63,10 +110,7 @@ def register_experiments(
         raise ValueError("Missing worker image")
     register_sources(server, queue, remote=remote)
 
-    def resolve(data: DataSelection, settings: RunSettings) -> ResolvedData:
-        result = resolve_data(parquet, data, instruments)
-        configure_series(parquet, result.model_dump(), settings)
-        return result
+    _register_calendars(server, parquet, instruments, remote=remote)
 
     def submit(
         strategies: list[StrategyRef],
@@ -75,12 +119,16 @@ def register_experiments(
         key: str,
     ) -> Job:
         owner = research_principal(remote=remote)
+
+        if data and data.moex_calendar and len(strategies) != 1:
+            raise ValueError("One strategy owns the mixed MOEX account")
+
         for ref in strategies:
             load_source(queue, owner, ref.strategy_id, ref.version)
 
         trial = Experiment(
             strategies=strategies,
-            data=resolve(data, settings) if data else None,
+            data=_resolve(parquet, instruments, data, settings) if data else None,
             settings=settings,
             image=image,
             runner_sha256=runner,
@@ -106,7 +154,7 @@ def register_experiments(
         Resolve common catalog bounds and inspect warnings before a native run.
         """
         research_principal(remote=remote)
-        return resolve(data, settings or RunSettings())
+        return _resolve(parquet, instruments, data, settings or RunSettings())
 
     @server.tool(name="backtest.create_v2", annotations=WRITE)
     def create(

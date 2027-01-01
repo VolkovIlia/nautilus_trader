@@ -616,6 +616,88 @@ filesystem and no network. Input files are limited to 2 GiB and the JSON
 reply to 16 MiB. Oversized replies fail the job. Keep configurations within
 64 KiB. No automatic retention policy is applied to the private database.
 
+### MOEX futures spreads
+
+Select `research.moex_calendars` to discover operator-published inputs.
+An empty list means no calendar has been installed for the accessible
+instruments. A generic venue cannot substitute for this mode. The server,
+worker and native wheel must include the same clearing report support.
+
+Register [calendar_spread.py](../examples/live/russian/calendar_spread.py)
+as a research project with entrypoints `calendar_spread:CalendarSpread`
+and `calendar_spread:SpreadConfig`. This example holds one long perpetual
+and one short dated contract. It tests execution mechanics with operator
+limits, without attempting to find a profitable spread. Provide an
+`order_id_tag` such as `001`, a `perpetual` instrument ID, an ordered
+`chain` of dated IDs, `ttl_ns` as a decimal string and a `limits` mapping
+from every ID to a pair of decimal strings (minimum sell, maximum buy).
+Use either of the following timing policies.
+
+- Set `boundaries` to entry, each rollover and final exit in nanosecond
+  strings. Leave `roll_before_days` unset.
+- Set `boundaries` to entry and exit only. Set `roll_before_days` to a
+  positive integer. The strategy subtracts that many 24-hour periods from
+  each outgoing native expiration. Choose times within executable sessions.
+  There is no implicit holiday or liquidity adjustment.
+
+The example submits GTD limits, waits for the outgoing contract to fill
+and then submits its replacement. A blocked leg can leave an unhedged
+position. An unfinished roll fails the example. This is a research example
+and has no broker recovery policy.
+
+Use the same objects for `research.preflight_v2` and `backtest.create_v2`.
+
+- Set `data.moex_calendar` to the chosen SHA-256. Include exactly one
+  `kind="deltas"` series per calendar instrument. Use `earliest` to start
+  from the first catalog receipt across the panel. Set `end_ns` to the
+  terminal sample time. Books can have different update times.
+- Set `settings.account_type="MARGIN"`, `book_type="L3_MBO"`, one RUB
+  starting balance and an explicit `liquidation_enabled` choice.
+  Use `mode="node"` for streaming or `mode="engine"` for in-memory runs.
+  The scheduled venue uses its own dated fee and matching policies.
+  Generic latency and fill overrides are rejected.
+- One class-derived strategy ID owns all positions. Supply its explicit
+  `order_id_tag`. Verify common underlying, contract ratios, active trading
+  windows and risk limits independently when using other strategies.
+
+The operator stores the UTF-8 calendar under
+`<catalog>/moex/<sha256>.json` using the digest of the complete file.
+The [calendar model](nautilus_mcp/moex_calendar.py) and
+[three-contract fixture](../tests/mcp/test_moex_calendar.py) define its
+input format. The fixture uses synthetic prices and dates.
+
+| Calendar field               | Contents                                                                                                                             |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `schema_version`, `open_ns`  | `moex-futures/v1` and the opening clock before any market event                                                                      |
+| `instruments`, `terms`       | Native futures treatments and dated monetary terms with tick values and directional margins                                          |
+| `fees`, `day_sessions`       | Catalog matching policies per instrument and any published DAY windows                                                               |
+| `perpetuals`, `clearing`     | Perpetual IDs and increasing daily settlement sessions with complete marks                                                           |
+| `samples`, `max_mark_age_ns` | Native mixed marks for each clearing and the final observation, with a staleness bound                                               |
+| `cash_expiries`              | Explicit native cash settlement evidence for contracts expiring within the run                                                       |
+| `rfud`                       | Optional RFUD page descriptors from `catalog.settlements`, with the corresponding digest-named `.issday` files in the same directory |
+
+Each perpetual mark supplies a `perpetual` object with `specification` and
+`fixing` as documented in the [MOEX clearing guide](../crates/adapters/russian/PARITY.md#daily-perpetual-futures-clearing).
+Both funding and dividend amounts must be explicit, including zeroes.
+When RFUD pages are supplied, every perpetual price and funding value
+must agree with a unique observation received by the declared publication
+time. Without these pages the report flags the lack of archive verification.
+Operators remain responsible for source authenticity, complete trading
+dates, margin publications, expiry terms and dividend inputs. Only
+contracts already known and active at the opening clock are admitted.
+This route does not reconstruct missing history or provide portfolio
+margin offsets between contracts.
+
+Read `moex_samples`, `margin_calls`, `clearing_postings`, `perpetual_fixings`
+and `fills` with `backtest.artifacts`. The per-contract fixings are input
+evidence. The postings are actual cash effects from the native journal.
+Positive funding debits reduce cash. Liquidation fills appear separately
+in the margin calls. Use `moex_performance` for the shared ledger. Peak
+sampled collateral may miss intraday highs between observations.
+The portfolio reports open dated positions, with lifetime position counts
+unavailable. Check `pending_perpetual_carry` even after closing the spread.
+Include the next daily fixing to settle any remaining dividend entitlement.
+
 ## Weekly cash research
 
 Use an immutable native RUB equity catalog from the weekly workflow. Assign

@@ -347,6 +347,18 @@ pub struct FinancialEvent {
     pub action: FinancialAction,
 }
 
+/// Calculated clearing cash committed to a single position in revision order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClearingPosting {
+    pub revision: u64,
+    pub at: UnixNanos,
+    pub instrument: InstrumentId,
+    pub position_id: String,
+    pub quantity: Decimal,
+    pub amounts: super::ClearingAmounts,
+    pub net: ExactMoney,
+}
+
 /// Immutable receipt of an accepted transition.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FinancialReceipt {
@@ -512,6 +524,7 @@ pub struct FinancialProjection {
     // closing fills and fees, must never be reported as clearing payments.
     posted_margin: HashMap<Currency, (super::PostedVariationMargin, UnixNanos)>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
+    clearing_postings: Vec<ClearingPosting>,
     receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
 }
 
@@ -677,6 +690,7 @@ impl FinancialProjection {
             option_cash: HashMap::new(),
             posted_margin: HashMap::new(),
             rights: HashSet::new(),
+            clearing_postings: Vec::new(),
             receipts: HashMap::new(),
         })
     }
@@ -712,6 +726,12 @@ impl FinancialProjection {
             .collect();
         events.sort_unstable_by_key(|(_, receipt)| receipt.revision);
         events
+    }
+
+    /// Committed calculated cash only. Recovery rebuilds this view from the event journal.
+    #[must_use]
+    pub fn clearing_postings(&self) -> &[ClearingPosting] {
+        &self.clearing_postings
     }
 
     #[must_use]
@@ -1370,6 +1390,7 @@ impl FinancialProjection {
             .revision
             .checked_add(1)
             .context("projection revision overflow")?;
+        let mut posting = None;
         let mut replacements = Vec::new();
         let mut trade = None;
         let mut reported = None;
@@ -2080,12 +2101,24 @@ impl FinancialProjection {
                     &terms.id == terms_id && terms.source_sha256 == event.source_sha256,
                     "clearing terms/source mismatch"
                 );
-                let (state, effect) = prior.state.prepare_settlement(
+                let (state, effect, amounts) = prior.state.prepare_settlement(
                     terms.money,
                     event.effective_at,
                     *price,
                     settlement,
                 )?;
+
+                if self.authority == CashAuthority::Calculated {
+                    posting = Some(ClearingPosting {
+                        revision,
+                        at: event.effective_at,
+                        instrument: *instrument,
+                        position_id: position_id.clone(),
+                        quantity: prior.state.quantity(),
+                        amounts,
+                        net: effect.consideration,
+                    });
+                }
                 replacements.push((
                     position_id.clone(),
                     PositionRecord {
@@ -3412,6 +3445,7 @@ impl FinancialProjection {
             self.corporate_losses.insert(currency, loss);
         }
         self.option_cash.extend(option_cash);
+        self.clearing_postings.extend(posting);
         self.posted_margin.extend(clearing);
         self.transfers.extend(transfer);
         self.fx_cash_flows.extend(fx_staged);

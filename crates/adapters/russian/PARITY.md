@@ -3342,6 +3342,27 @@ Adding the closing gain again to wallet equity would double count it.
 The Python engine and node test covers both sides of this example in
 `python/tests/unit/backtest/test_backtest_engine_statistics.py`.
 
+### Clearing attribution for mixed strategies
+
+Read `FinancialProjection::clearing_postings()` or the
+`MixedRunReport.clearing_postings` vector for calculated clearing cash
+in revision order. Financial archive recovery reconstructs this view
+from accepted events. The original receipt and archive formats are
+unchanged. Broker-reported cash and closing fills are outside this view.
+
+In Python, read `accounts[0]["clearing_postings"]` from the decoded
+`engine.mixed_run_reports_json()` or the matching BacktestNode result
+summary. Each row identifies the position, native instrument, currency,
+quantity and settlement time. Exact monetary fields are decimal integer
+strings in nanounits. The signed `net_nanos` already includes
+`variation_nanos` minus `funding_debit_nanos` plus `dividend_credit_nanos`.
+A zero quantity can still have a dividend credit for a previously closed
+cycle. Never apply the reported amounts to the wallet again.
+
+See the [Python calendar spread example](../../../examples/live/russian/calendar_spread.py)
+and [research workflow](../../../nautilus-mcp/README.md#moex-futures-spreads)
+for a fill-dependent roll using individual contract books on one account.
+
 ### Futures wallet transfers
 
 For an isolated derivatives account use

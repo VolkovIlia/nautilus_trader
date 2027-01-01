@@ -17,6 +17,7 @@ Run registered projects inside an isolated worker against a pinned native catalo
 """
 
 import inspect
+import json
 from collections.abc import Callable
 from contextlib import ExitStack
 from decimal import Decimal
@@ -32,6 +33,7 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import model_validator
 
+from nautilus_mcp.moex_calendar import prepare_calendar
 from nautilus_mcp.native_reports import collect
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestNode
@@ -230,6 +232,31 @@ def _venue_options(cfg: RunSettings) -> dict[str, Any]:
     }
 
 
+def moex_inputs(path: Path, data: dict, cfg: RunSettings) -> tuple:
+    """
+    Reject generic execution settings that the scheduled route cannot apply.
+    """
+    expected = RunSettings(
+        account_type="MARGIN",
+        book_type="L3_MBO",
+        mode=cfg.mode,
+        starting_balances=cfg.starting_balances,
+        chunk_size=cfg.chunk_size,
+        liquidation_enabled=cfg.liquidation_enabled,
+        actors=cfg.actors,
+        exec_algorithms=cfg.exec_algorithms,
+    )
+
+    if expected != cfg:
+        raise ValueError("MOEX clearing uses MARGIN, L3_MBO and the dated calendar fee policies")
+    return prepare_calendar(
+        path,
+        data,
+        balance=cfg.starting_balances[0],
+        liquidate=cfg.liquidation_enabled,
+    )
+
+
 def configure_series(path: Path, data: dict, cfg: RunSettings) -> list[BacktestDataConfig]:
     """
     Check execution compatibility and build native catalog readers.
@@ -244,7 +271,7 @@ def configure_series(path: Path, data: dict, cfg: RunSettings) -> list[BacktestD
         if str(instrument.venue) != cfg.venue:
             raise ValueError(f"Unexpected venue for {symbol}")
         kind = item["kind"]
-        if kind == "deltas" and cfg.mode == "engine":
+        if kind == "deltas" and cfg.mode == "engine" and not data.get("moex_calendar"):
             raise ValueError("Book deltas require node mode for native F_LAST batching")
         kinds.setdefault(symbol, set()).add(kind)
         bars = [f"{symbol}-{item['interval']}-LAST-EXTERNAL"] if kind == "bars" else None
@@ -269,6 +296,11 @@ def configure_series(path: Path, data: dict, cfg: RunSettings) -> list[BacktestD
         if cfg.book_type == "L2_MBP" and not inputs.intersection({"depth", "deltas"}):
             raise ValueError(f"L2 requires book data for {symbol}")
     return series
+
+
+def _raise_callback(errors: list[BaseException]) -> None:
+    if errors:
+        raise errors[0]
 
 
 def _capture(method: Callable, errors: list[BaseException]) -> Callable:
@@ -395,6 +427,25 @@ def _load(engine: BacktestEngine, catalog: Path, series: list[BacktestDataConfig
     engine.sort_data()
 
 
+def _schedule(catalog: Path, data: dict, cfg: RunSettings, context: dict) -> dict:
+    replay, definitions, start = moex_inputs(catalog, data, cfg)
+
+    if len(context["strategies"]) != 1:
+        raise ValueError("One strategy owns the mixed MOEX account")
+    project = context["strategies"][0]
+    tag = project["config"].get("order_id_tag")
+    if not tag or project["config"].get("strategy_id") is not None:
+        raise ValueError("Use a class-derived strategy ID with an explicit order_id_tag")
+    replay["strategy_id"] = f"{project['strategy_path'].split(':')[1]}-{tag}"
+    context["calendar"] = replay
+
+    return {
+        "start": start,
+        "end": int(data["end_ns"]),
+        "mixed_strategy": (json.dumps(replay), definitions),
+    }
+
+
 def execute(projects: list[dict], catalog: Path | None, data: dict | None, settings: dict) -> dict:
     """
     Validate projects or run them in one shared portfolio in the isolated worker.
@@ -404,6 +455,8 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
     cfg = RunSettings.model_validate(settings)
     errors: list[BaseException] = []
     with ExitStack() as stack:
+        # Preserve the first strategy failure even if native shutdown also fails.
+        stack.callback(_raise_callback, errors)
         strategies = _prepare(projects, cfg, stack, errors)
 
         engine_cfg = BacktestEngineConfig(
@@ -425,22 +478,35 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
             raise ValueError("Missing catalog")
         series = configure_series(catalog, data, cfg)
         context = {"settings": cfg.model_dump(), "strategies": projects}
-        venue = Venue(cfg.venue)
-        options = _venue_options(cfg)
+        schedule = {}
+        options = {}
+
+        if data.get("moex_calendar"):
+            schedule = _schedule(catalog, data, cfg, context)
+        else:
+            options = _venue_options(cfg)
+
         if cfg.mode == "node":
-            run = BacktestRunConfig(
-                venues=[
+            venues = (
+                []
+                if schedule
+                else [
                     BacktestVenueConfig(
                         name=cfg.venue,
                         starting_balances=cfg.starting_balances,
                         **options,
                     ),
-                ],
+                ]
+            )
+
+            run = BacktestRunConfig(
+                venues=venues,
                 data=series,
                 engine=engine_cfg,
                 chunk_size=cfg.chunk_size,
                 dispose_on_completion=False,
                 raise_exception=True,
+                **schedule,
             )
 
             node = BacktestNode([run])
@@ -449,21 +515,31 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
             _register(node, cfg, strategies, run.id)
             (result,) = node.run()
 
-            if errors:
-                raise errors[0]
+            _raise_callback(errors)
             return collect(node, result, context, data, run.id)
 
         engine = BacktestEngine(engine_cfg)
         stack.callback(engine.dispose)
-        engine.add_venue(
-            venue=venue,
-            starting_balances=[Money.from_str(s) for s in cfg.starting_balances],
-            **options,
-        )
-        _load(engine, catalog, series)
-        _register(engine, cfg, strategies)
-        engine.run()
 
-        if errors:
-            raise errors[0]
+        if schedule:
+            wire, definitions = schedule["mixed_strategy"]
+            engine.add_mixed_strategy_replay_json(wire, definitions)
+            source = ParquetDataCatalog(str(catalog))
+            engine.add_data(
+                source.query_order_book_deltas(
+                    [str(item.id) for item in definitions],
+                    int(data["start_ns"]),
+                    int(data["end_ns"]),
+                ),
+            )
+        else:
+            engine.add_venue(
+                venue=Venue(cfg.venue),
+                starting_balances=[Money.from_str(s) for s in cfg.starting_balances],
+                **options,
+            )
+            _load(engine, catalog, series)
+        _register(engine, cfg, strategies)
+        engine.run(start=schedule.get("start"), end=schedule.get("end"))
+        _raise_callback(errors)
         return collect(engine, engine.get_result(), context, data)

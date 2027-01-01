@@ -48,12 +48,12 @@ pub use futures_risk::{
     CashOrderIntent, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent,
     FuturesOrderReservations, FxMarginMark, RecoveryHead,
 };
-pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
+pub use position::{ClearingAmounts, FinancialPosition, PositionEffects, PositionTreatment};
 pub use posted_margin::{PostedOptionCash, PostedVariationMargin};
 pub use projection::{
-    CashAuthority, CashReason, DeferredOptionFill, DeferredPremium, FeeCorrection, FinancialAction,
-    FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope, PendingBondFill,
-    PremiumFunding, ReservedBondOrder,
+    CashAuthority, CashReason, ClearingPosting, DeferredOptionFill, DeferredPremium, FeeCorrection,
+    FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope,
+    PendingBondFill, PremiumFunding, ReservedBondOrder,
 };
 pub use replay::{FinancialArchive, capture_financial_archive, restore_financial_archive};
 pub use reported_bond::{ReportedBondHistory, ReportedBondTrade, ReportedBondValuation};

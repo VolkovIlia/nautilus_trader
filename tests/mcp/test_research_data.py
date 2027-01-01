@@ -16,6 +16,7 @@
 Exercise content-pinned research snapshots against the native catalog.
 """
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -78,6 +79,21 @@ def test_snapshot_intersection(catalog: Path, tmp_path: Path) -> None:
     snapshot_data(catalog, data, output)
     assert len(list(output.rglob("*.parquet"))) == 3
     assert resolve_data(output, PANEL, {KEY}) == data
+
+    # An existing ordinary snapshot must retain its pre-calendar digest.
+    manifest = {
+        "selection": {
+            "series": [item.model_dump() for item in PANEL.series],
+            "start_ns": "25",
+            "end_ns": "30",
+        },
+        "files": {
+            path.relative_to(output).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in output.rglob("*.parquet")
+        },
+    }
+
+    assert hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest() == data.sha256
 
     _write(ParquetDataCatalog(str(catalog)), HOUR, 45, 50)
     assert resolve_data(catalog, DataSelection(series=PANEL.series, end_ns="30"), {KEY}) == data

@@ -395,7 +395,7 @@ impl FuturesClearingSchedule {
             );
             let terms = book.resolve(mark.instrument, at, mark.available_at)?;
             let settlement = mark.perpetual.as_ref();
-            let (_, effects) =
+            let (_, effects, _) =
                 position.prepare_settlement(terms.money, at, mark.price, settlement)?;
             variation = variation.checked_add(effects.consideration)?;
             sequence = sequence
@@ -655,6 +655,17 @@ mod tests {
             .unwrap();
         assert_eq!(second, expected);
         assert_eq!(second.variation.amount_nanos, 4_400_000_000);
+        assert_eq!(restored.clearing_postings(), projection.clearing_postings());
+        let postings = restored.clearing_postings();
+        assert_eq!(postings.len(), 3);
+        assert_eq!(postings[0].amounts.funding_debit, money(3));
+        assert_eq!(postings[1].quantity, Decimal::ZERO);
+        assert_eq!(
+            postings[1].amounts.dividend_credit.amount_nanos,
+            6_400_000_000
+        );
+        assert_eq!(postings[2].amounts.funding_debit, money(2));
+        assert_eq!(postings[2].net, money(-2));
         assert_eq!(
             restored.position("long").unwrap().realized(currency),
             3_400_000_000

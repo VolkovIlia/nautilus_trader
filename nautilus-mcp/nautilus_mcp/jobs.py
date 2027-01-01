@@ -176,7 +176,7 @@ class StrategyRef(BaseModel, extra="forbid"):
     config: dict[str, JsonValue] = Field(default_factory=dict)
 
 
-RUNNER_FILES = ("native_child.py", "native_run.py", "native_reports.py")
+RUNNER_FILES = ("moex_calendar.py", "native_child.py", "native_run.py", "native_reports.py")
 
 
 def runner_digest(directory: Path) -> str:

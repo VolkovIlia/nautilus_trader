@@ -1,0 +1,527 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Exercise native clearing on a deterministic three-contract L3 book.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+from nautilus_mcp.native_run import RunSettings
+from nautilus_mcp.native_run import execute
+from nautilus_mcp.native_run import moex_inputs
+from nautilus_mcp.research_data import DataSelection
+from nautilus_mcp.research_data import resolve_data
+from nautilus_mcp.research_data import snapshot_data
+
+from examples.live.russian.calendar_spread import CalendarSpread
+from nautilus_trader.model import AssetClass
+from nautilus_trader.model import BookAction
+from nautilus_trader.model import BookOrder
+from nautilus_trader.model import Currency
+from nautilus_trader.model import FuturesContract
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderBookDelta
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import RecordFlag
+from nautilus_trader.model import Symbol
+from nautilus_trader.persistence import ParquetDataCatalog
+
+
+T = 1750000000000000000
+D = 3000000000000
+symbols = ["SBERF", "SRM5", "SRU5"]
+ids = [InstrumentId.from_str(s + "-SPBFUT.MOEX") for s in symbols]
+formula = "PriceDifferenceCurrentPointValue"
+
+
+def _calendar(path: Path, *, expires: bool = False) -> dict:
+    expiry = T + 30 * D + (1 if expires else 2) * 86400 * 10**9
+    cat = ParquetDataCatalog(str(path))
+    terms = []
+    fees = []
+
+    for sym, i in zip(symbols, ids, strict=True):
+        f = FuturesContract(
+            i,
+            Symbol(sym),
+            AssetClass.INDEX,
+            "SBER",
+            T - 100,
+            expiry if i == ids[1] else T + 1000 * D,
+            Currency.from_str("RUB"),
+            0,
+            Price.from_str("1"),
+            Quantity.from_int(1),
+            Quantity.from_int(1),
+            T - 100,
+            T - 100,
+        )
+
+        cat.write_instruments([f])
+        terms.append(
+            {
+                "id": sym,
+                "instrument": str(i),
+                "effective_from": T - 100,
+                "available_at": T - 100,
+                "source_sha256": "a" * 64,
+                "money": {
+                    "currency": "RUB",
+                    "lot_size": "1",
+                    "quantity_increment": "1",
+                    "price_increment": "1",
+                    "quotation": {"Points": {"tick_value": "10"}},
+                    "margin": {
+                        "initial_buy": "150",
+                        "initial_sell": "180",
+                        "maintenance_buy": "100",
+                        "maintenance_sell": "120",
+                    },
+                },
+            },
+        )
+        fees.append(
+            {
+                "instrument": str(i),
+                "at": T + D,
+                "fee_per_unit": {"currency": "RUB", "amount_nanos": 1000000000},
+                "source_sha256": "b" * 64,
+                "max_age_ns": 100 * D,
+            },
+        )
+        deltas = []
+
+        for seq, (at, side) in enumerate(
+            [(2, OrderSide.BUY), (3, OrderSide.SELL), (70, OrderSide.SELL)],
+            1,
+        ):
+            if T + at * D >= f.expiration_ns:
+                continue
+
+            order = BookOrder(
+                side,
+                Price.from_str("100" if side == OrderSide.BUY else "101"),
+                Quantity.from_int(10),
+                seq,
+            )
+
+            deltas.append(
+                OrderBookDelta(
+                    i,
+                    BookAction.ADD,
+                    order,
+                    RecordFlag.F_LAST.value,
+                    seq,
+                    T + at * D,
+                    T + at * D,
+                ),
+            )
+        cat.write_order_book_deltas(deltas)
+    samples = []
+    clearing: list[dict] = []
+
+    for n in [20, 40, 70]:
+        marks = []
+
+        for sym, i in zip(symbols, ids, strict=True):
+            if i == ids[1] and T + n * D >= expiry:
+                continue
+
+            m = {
+                "instrument": str(i),
+                "terms_id": sym,
+                "source_sha256": "a" * 64,
+                "available_at": T + n * D,
+                "price": "102",
+                "formula": formula,
+            }
+
+            marks.append(m)
+        samples.append(
+            {"at": T + n * D, "marks": [{"other": dict(m, observed_at=T + n * D)} for m in marks]},
+        )
+
+        if n != 70:
+            clearing.append({"id": str(n), "at": T + n * D, "marks": marks})
+
+    cal: dict = {
+        "schema_version": "moex-futures/v1",
+        "open_ns": T,
+        "instruments": [{"instrument": str(i), "treatment": {"futures": formula}} for i in ids],
+        "terms": terms,
+        "fees": fees,
+        "perpetuals": [str(ids[0])],
+        "clearing": clearing,
+        "samples": samples,
+        "max_mark_age_ns": 0,
+    }
+
+    if expires:
+        cal["cash_expiries"] = [
+            {
+                "instrument": str(ids[1]),
+                "terms_id": symbols[1],
+                "authorization_id": "expiry",
+                "at": expiry,
+                "available_at": expiry,
+                "source_sha256": "a" * 64,
+                "settlement_fee_per_contract": "2",
+                "contract": {"future": {"formula": formula, "settlement_price": "104"}},
+            },
+        ]
+
+    for n, session in enumerate(clearing):
+        session["marks"][0]["perpetual"] = {
+            "specification": {
+                "secid": "SBERF",
+                "from": "2025-01-01",
+                "till": "2025-12-31",
+                "units_per_contract": 1,
+                "midpoint": "reject",
+                "available_at": T - 1,
+                "source_sha256": "c" * 64,
+            },
+            "fixing": {
+                "secid": "SBERF",
+                "trade_date": ["2025-06-15", "2025-06-16"][n],
+                "funding_rub": "3",
+                "dividend_rub": "0",
+                "available_at": session["at"],
+                "source_sha256": "e" * 64,
+            },
+        }
+    return cal
+
+
+def _selection(folder: Path, cal: dict) -> DataSelection:
+    raw = json.dumps(cal).encode()
+    key = hashlib.sha256(raw).hexdigest()
+    (folder / "moex").mkdir()
+    (folder / "moex" / f"{key}.json").write_bytes(raw)
+    return DataSelection.model_validate(
+        {
+            "series": [{"kind": "deltas", "instrument_id": str(i)} for i in ids],
+            "moex_calendar": key,
+        },
+    )
+
+
+def _config() -> dict:
+    return {
+        "order_id_tag": "001",
+        "perpetual": str(ids[0]),
+        "chain": list(map(str, ids[1:])),
+        "boundaries": [str(T + n * D) for n in (10, 50)],
+        "roll_before_days": 2,
+        "limits": {str(i): ["100", "101"] for i in ids},
+        "ttl_ns": str(5 * D),
+    }
+
+
+def _run(folder: Path, cal: dict, mode: str, *, stress: bool = False) -> dict:
+    selection = _selection(folder, cal)
+    data = resolve_data(folder, selection, set(map(str, ids)))
+    snap = folder / "snapshot"
+    snap.mkdir()
+    snapshot_data(folder, data, snap)
+
+    settings = {
+        "mode": mode,
+        "account_type": "MARGIN",
+        "book_type": "L3_MBO",
+        "starting_balances": ["1000 RUB"],
+        "liquidation_enabled": True,
+    }
+
+    if mode == "node":
+        settings["chunk_size"] = 1
+
+    project = {
+        "strategy_path": "examples.live.russian.calendar_spread:CalendarSpread",
+        "config_path": "examples.live.russian.calendar_spread:SpreadConfig",
+        "config": _config(),
+    }
+
+    if cal.get("cash_expiries"):
+        project["config"]["roll_before_days"] = 1
+
+    if stress:
+        project["strategy_path"] = f"{__name__}:Hold"
+    return execute([project], snap, data.model_dump(), settings)
+
+
+class Hold(CalendarSpread):
+    """
+    Hold the opening pair through a margin breach.
+    """
+
+    def on_start(self) -> None:
+        """
+        Enter once before the adverse fixing.
+        """
+        self.times = self.plan.times
+        self.clock.set_time_alert_ns("0", self.plan.times[0])
+
+    def on_stop(self) -> None:
+        """
+        Keep the surviving inventory for reconciliation.
+        """
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+@pytest.mark.parametrize(("payment", "cash"), [("3", "958000000000"), ("-3", "970000000000")])
+def test_roll(tmp_path: Path, mode: str, payment: str, cash: str) -> None:
+    """
+    Settle two days of signed funding and roll the short once.
+    """
+    calendar = _calendar(tmp_path)
+    for row in calendar["clearing"]:
+        row["marks"][0]["perpetual"]["fixing"]["funding_rub"] = payment
+    report = _run(tmp_path, calendar, mode)
+    metrics = report["metrics"]
+    assert metrics["closing_cash_nanos"] == cash
+    assert metrics["moex_performance"]["closing_equity_nanos"] == cash
+    assert metrics["commissions"] == {"RUB": "6.00"}
+    assert metrics["open_positions"] == 0
+    assert metrics["pending_perpetual_carry"] is True
+    assert metrics["margin_calls"] == 0
+    artifacts = report["artifacts"]
+    assert len(artifacts["perpetual_fixings"]) == 2
+    postings = artifacts["clearing_postings"]
+    assert len(postings) == 4
+    assert metrics["funding_debit_nanos"] == ("6000000000" if payment == "3" else "-6000000000")
+    assert [row["quantity"] for row in postings if row["instrument_id"] == str(ids[0])] == [
+        "1",
+        "1",
+    ]
+
+    for row in postings:
+        assert int(row["net_nanos"]) == int(row["variation_nanos"]) - int(
+            row["funding_debit_nanos"],
+        ) + int(row["dividend_credit_nanos"])
+    assert [row["instrument_id"] for row in artifacts["fills"]] == [
+        str(ids[n]) for n in [0, 1, 1, 2, 2, 0]
+    ]
+    assert len({row["account_id"] for row in artifacts["fills"]}) == 1
+    samples = artifacts["moex_samples"]
+    assert [row["required_collateral_nanos"] for row in samples] == [
+        "0",
+        "330000000000",
+        "330000000000",
+        "0",
+    ]
+
+    if payment == "3":
+        assert samples[1]["cash_nanos"] == "985000000000"
+        assert samples[2]["cash_nanos"] == "970000000000"
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_funding_triggers_liquidation(tmp_path: Path, mode: str) -> None:
+    """
+    Use the debited wallet at clearing for the maintenance check.
+    """
+    cal = _calendar(tmp_path)
+    cal["clearing"][0]["marks"][0]["perpetual"]["fixing"]["funding_rub"] = "790"
+    result = _run(tmp_path, cal, mode, stress=True)
+    call = result["artifacts"]["margin_calls"][0]
+    assert call["before_cash_nanos"] == "198000000000"
+    assert call["before_maintenance_nanos"] == "220000000000"
+    assert call["liquidation_fills"] == 1
+    assert result["metrics"]["open_positions"] == 1
+
+
+@pytest.mark.parametrize("case", ["duplicate", "missing", "late", "digest", "commission"])
+def test_reject_incomplete_calendar(tmp_path: Path, case: str) -> None:
+    """
+    Do not infer missing funding or silently substitute generic venue settings.
+    """
+    cal = _calendar(tmp_path)
+    mark = cal["clearing"][1]["marks"][0]
+    if case == "duplicate":
+        mark["perpetual"]["fixing"]["trade_date"] = "2025-06-15"
+
+    if case == "late":
+        mark["available_at"] += 1
+
+    if case == "missing":
+        del mark["perpetual"]
+    sel = _selection(tmp_path, cal)
+    data = resolve_data(tmp_path, sel, set(map(str, ids)))
+    if case == "digest":
+        (tmp_path / "moex" / f"{sel.moex_calendar}.json").write_bytes(b"{}")
+
+    cfg = RunSettings(
+        account_type="MARGIN",
+        book_type="L3_MBO",
+        fixed_commission="2 RUB" if case == "commission" else None,
+    )
+
+    with pytest.raises(ValueError, match=r"Duplicate|Missing|late|checksum|fee policies"):
+        moex_inputs(tmp_path, data.model_dump(), cfg)
+
+
+def test_dividend_is_carried_once(tmp_path: Path) -> None:
+    """
+    Credit only the contract held across the preceding clearing.
+    """
+    cal = _calendar(tmp_path)
+    for row in cal["clearing"]:
+        row["marks"][0]["perpetual"]["fixing"]["dividend_rub"] = "7.86"
+    result = _run(tmp_path, cal, "node")
+    assert result["metrics"]["dividend_credit_nanos"] == "7860000000"
+    assert result["metrics"]["closing_cash_nanos"] == "965860000000"
+    assert result["artifacts"]["moex_samples"][1]["cash_nanos"] == "985000000000"
+
+
+def test_roll_requires_confirmed_close(tmp_path: Path) -> None:
+    """
+    Do not open a replacement when the old hedge cannot be covered.
+    """
+    cal = _calendar(tmp_path)
+    sel = _selection(tmp_path, cal)
+    data = resolve_data(tmp_path, sel, set(map(str, ids)))
+    config = _config()
+    config["limits"][str(ids[1])][1] = "99"
+
+    project = {
+        "strategy_path": "examples.live.russian.calendar_spread:CalendarSpread",
+        "config_path": "examples.live.russian.calendar_spread:SpreadConfig",
+        "config": config,
+    }
+
+    with pytest.raises(RuntimeError, match="Prior spread leg did not fill"):
+        execute(
+            [project],
+            tmp_path,
+            data.model_dump(),
+            {"account_type": "MARGIN", "book_type": "L3_MBO"},
+        )
+
+
+@pytest.mark.parametrize("case", ["match", "corrupt", "late", "different"])
+def test_archive_cross_check(tmp_path: Path, case: str) -> None:
+    """
+    Compare both funding and price before using a day in a backtest.
+    """
+    cal = _calendar(tmp_path)
+    cal["rfud"] = []
+    for session in cal["clearing"]:
+        at = session["at"]
+        fixing = session["marks"][0]["perpetual"]["fixing"]
+        day = fixing["trade_date"]
+        metadata = json.dumps(["RFUD", "SBERF", day, day], separators=(",", ":")).encode()
+        response = json.dumps(
+            {
+                "history": {
+                    "columns": [
+                        "BOARDID",
+                        "SECID",
+                        "TRADEDATE",
+                        "SETTLEPRICE",
+                        "SWAPRATE",
+                        "SWAPRATE_CURR",
+                        "OPENPOSITION",
+                    ],
+                    "data": [["RFUD", "SBERF", day, 102, 3, 0, None]],
+                },
+                "history.cursor": {
+                    "columns": ["INDEX", "TOTAL", "PAGESIZE"],
+                    "data": [[0, 1, 100]],
+                },
+            },
+        ).encode()
+        raw = b"ISSDAY01" + len(metadata).to_bytes(4, "little") + metadata
+        raw += (
+            (at + int(case == "late")).to_bytes(8, "little")
+            + len(response).to_bytes(4, "little")
+            + response
+        )
+        digest = hashlib.sha256(raw).hexdigest()
+        cal["rfud"].append(
+            {"board": "RFUD", "secid": "SBERF", "start": day, "end": day, "archive_sha256": digest},
+        )
+        (tmp_path / f"{digest}.issday").write_bytes(raw if case != "corrupt" else b"bad")
+        if case == "different":
+            fixing["funding_rub"] = "0"
+    selection = _selection(tmp_path, cal)
+    for archive in tmp_path.glob("*.issday"):
+        archive.rename(tmp_path / "moex" / archive.name)
+
+    if case == "match":
+        data = resolve_data(tmp_path, selection, set(map(str, ids)))
+        assert not any("not cross-checked" in text for text in data.warnings)
+    else:
+        with pytest.raises(ValueError, match=r"RFUD|archive|digest"):
+            resolve_data(tmp_path, selection, set(map(str, ids)))
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_expiry_after_roll(tmp_path: Path, mode: str) -> None:
+    """
+    A closed front contract must not incur another settlement at expiry.
+    """
+    result = _run(tmp_path, _calendar(tmp_path, expires=True), mode)
+    assert result["metrics"]["closing_cash_nanos"] == "958000000000"
+    assert result["metrics"]["total_fills"] == 6
+
+
+def test_cash_expiry_without_roll(tmp_path: Path) -> None:
+    """
+    Settle an outstanding short and retain only the perpetual leg.
+    """
+    result = _run(tmp_path, _calendar(tmp_path, expires=True), "node", stress=True)
+    # First clearing 985 RUB, second funding debit 3, expiry loss 20 and expiry fee 2.
+    assert result["artifacts"]["moex_samples"][2]["cash_nanos"] == "982000000000"
+    assert result["metrics"]["closing_cash_nanos"] == "960000000000"
+    assert result["metrics"]["open_positions"] == 1
+    assert result["artifacts"]["positions"][0]["instrument_id"] == str(ids[0])
+
+
+def test_dividend_after_roll_and_exit(tmp_path: Path) -> None:
+    """
+    Pay the retained dividend once without funding the closed position.
+    """
+    cal = _calendar(tmp_path)
+    at = T + 70 * D
+    mark = cal["clearing"][-1]["marks"][0]
+    prior = mark["perpetual"]
+
+    payment = {
+        "specification": prior["specification"],
+        "fixing": {
+            **prior["fixing"],
+            "trade_date": "2025-06-17",
+            "funding_rub": "999",
+            "dividend_rub": "7.86",
+            "available_at": at,
+        },
+    }
+
+    cal["clearing"].append(
+        {"id": "exit", "at": at, "marks": [{**mark, "available_at": at, "perpetual": payment}]},
+    )
+    report = _run(tmp_path, cal, "node")
+    final = report["artifacts"]["clearing_postings"][-1]
+    assert final["quantity"] == "0"
+    assert final["funding_debit_nanos"] == "0"
+    assert final["dividend_credit_nanos"] == "7860000000"
+    assert report["metrics"]["closing_cash_nanos"] == "965860000000"
+    assert report["metrics"]["pending_perpetual_carry"] is False
