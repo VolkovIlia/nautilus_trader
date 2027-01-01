@@ -29,6 +29,9 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from nautilus_mcp import recording
 from nautilus_mcp import subscriptions
+from nautilus_mcp.research_data import DataSelection
+from nautilus_mcp.research_data import resolve_data
+from nautilus_mcp.research_data import snapshot_data
 from nautilus_mcp.server import Catalog
 from nautilus_mcp.subscriptions import _Collector
 from nautilus_mcp.subscriptions import _Request
@@ -514,3 +517,111 @@ async def test_record_recovery(tmp_path: Path, share_definition: dict, *, corrup
         now - 100,
     ]
     assert len(catalog.query_quotes([str(key)])) == 2
+
+
+@pytest.mark.parametrize("offset", [50, 300])
+def test_record_joint_trades(tmp_path: Path, share_definition: dict, offset: int) -> None:
+    """
+    Preserve both independent histories even when the feeds never overlap.
+    """
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    key = shares[0].id
+
+    state = {
+        "series": {str(key): {"depth": 0, "quotes": 0, "last_ns": "0", "max_gap_ns": "0"}},
+        "limit": 3,
+    }
+
+    actor = recording._DepthRecorder([key], tmp_path, state)
+    actor.catalog.write_instruments(shares)
+    start = time.time_ns() - 1000
+    event = start - 20
+    actor.on_book_depth(_depth(key, start))
+    actor.flush()
+    if offset > 200:
+        actor.on_book_depth(_depth(key, start + 200))
+
+    for index in range(2):
+        actor.on_trade(
+            TradeTick(
+                key,
+                BID,
+                SIZE,
+                AggressorSide.BUY,
+                TradeId(f"print-{index}"),
+                event,
+                start + offset + index,
+            ),
+        )
+        actor.flush()
+
+    if offset < 200:
+        actor.on_book_depth(_depth(key, start + offset))
+        actor.on_book_depth(_depth(key, start + 200))
+    jobs = tmp_path / "jobs.db"
+    actor.publish(jobs)
+    assert state["status"] == "published"
+    assert state["checkpoint_depth"] == (3 if offset < 200 else 2)
+    assert state["checkpoint_trades"] == 2
+    assert state["series"][str(key)]["max_trade_gap_ns"] == "1"
+    assert state["data"]["start_ns"] == str(start)
+    assert state["data"]["end_ns"] == str(start + 200)
+    assert len(state["streams"]) == 3
+    root = tmp_path / "catalog-revisions" / state["data"]["catalog_revision"]
+    for stream in state["streams"]:
+        resolve_data(root, DataSelection.model_validate(stream), {str(key)})
+
+    if offset > 200:
+        assert state["joint_data"] is None
+    else:
+        selection = DataSelection.model_validate(state["joint_data"])
+        assert {item.kind for item in selection.series} == {"trades", "depth", "quotes"}
+        assert selection.start_ns == str(start + offset)
+        assert selection.end_ns == str(start + offset + 1)
+        data = resolve_data(root, selection, {str(key)})
+        target = tmp_path / "worker"
+        target.mkdir()
+        snapshot_data(root, data, target)
+        root = target
+    catalog = ParquetDataCatalog(str(root))
+    assert [
+        (str(row.trade_id), row.ts_event, row.ts_init) for row in catalog.query_trades([str(key)])
+    ] == [(f"print-{i}", event, start + offset + i) for i in range(2)]
+
+
+def test_record_trade_only_recovery(tmp_path: Path, share_definition: dict) -> None:
+    """
+    Recover a trade-only checkpoint without claiming complete book coverage.
+    """
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    key = shares[0].id
+
+    state = {
+        "series": {str(key): {"depth": 0, "quotes": 0, "last_ns": "0", "max_gap_ns": "0"}},
+        "limit": 1,
+    }
+
+    actor = recording._DepthRecorder([key], tmp_path, state)
+    actor.catalog.write_instruments(shares)
+    now = time.time_ns()
+    actor.on_trade(
+        TradeTick(key, BID, SIZE, AggressorSide.BUY, TradeId("print-1"), now - 2, now - 1),
+    )
+    assert actor.at_limit()
+    actor.on_book_depth(_depth(key, now))
+    actor.flush()
+    jobs = tmp_path / "jobs.db"
+    recording._recover(tmp_path, jobs)
+    result = json.loads((tmp_path / "status.json").read_bytes())
+    assert result["status"] == "incomplete"
+    assert result["checkpoint_trades"] == 1
+    assert result["checkpoint_depth"] == 0
+    assert "data" not in result
+    assert len(result["streams"]) == 1
+    selection = DataSelection.model_validate(result["streams"][0])
+    root = tmp_path / "catalog-revisions" / selection.catalog_revision
+    resolve_data(root, selection, {str(key)})
+    recording._recover(tmp_path, jobs)
+    next(root.rglob("*.parquet")).write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="differs from checkpoint"):
+        recording._recover(tmp_path, jobs)

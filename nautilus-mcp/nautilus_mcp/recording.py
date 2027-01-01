@@ -13,7 +13,7 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-Record authorized T-Bank sandbox depth in one native data-only LiveNode.
+Record T-Bank sandbox depth and public trades in one data-only LiveNode.
 """
 
 import asyncio
@@ -36,16 +36,18 @@ from pydantic import JsonValue
 from pydantic import SecretStr
 
 from nautilus_mcp.catalog_write import principal
+from nautilus_mcp.history import DATA_TYPES
 from nautilus_mcp.history import READ
 from nautilus_mcp.history import depth_row
+from nautilus_mcp.history import trade_row
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Key
 from nautilus_mcp.market import Selection
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import SeriesSpec
-from nautilus_mcp.research_data import _publish_snapshot
 from nautilus_mcp.research_data import _validate_files
+from nautilus_mcp.research_data import resolve_data
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.common import DataActor
@@ -54,6 +56,7 @@ from nautilus_trader.model import BookType
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import TradeTick
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
@@ -79,26 +82,74 @@ def _hash(file: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _publish_capture(source: Path, jobs: Path, state: dict) -> None:
-    series = state["series"]
-    if not all(row["depth"] for row in series.values()):
-        state["status"] = "incomplete" if any(row["depth"] for row in series.values()) else "empty"
-        return
-    specs = [
-        SeriesSpec(kind=kind, instrument_id=key)
-        for key, row in series.items()
-        for kind in ("depth", "quotes")
-        if row[kind]
-    ]
-    data = _publish_snapshot(
+def _panel(source: Path, revision: str, specs: list[SeriesSpec]) -> dict | None:
+    # A rare trade must not truncate the independently usable depth history.
+    catalog = ParquetDataCatalog(str(source))
+    coverage = [catalog.get_intervals(DATA_TYPES[item.kind], item.identifier) for item in specs]
+    start = max(min(lo for lo, _ in spans) for spans in coverage)
+    end = min(max(hi for _, hi in spans) for spans in coverage)
+    if start > end or any(
+        not catalog.query_files(DATA_TYPES[item.kind], [item.identifier], start, end)
+        for item in specs
+    ):
+        return None
+    data = resolve_data(
         source,
-        jobs,
-        DataSelection(series=specs),
-        set(series),
-        model_static=False,
+        DataSelection(series=specs, catalog_revision=revision),
+        {item.instrument_id for item in specs},
     )
-    state["data"] = data.model_dump(exclude={"warnings", "sha256"})
-    state["status"] = "published"
+    return data.model_dump(exclude={"warnings", "sha256"})
+
+
+def _publish_capture(source: Path, jobs: Path, state: dict, files: dict[Path, str]) -> None:
+    # Address the entire verified capture, including files outside the common
+    # window. Each worker still pins and verifies its specific selection.
+    manifest = {key.as_posix(): digest for key, digest in files.items()}
+    revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    series = state["series"]
+    depth = []
+    trades = []
+    streams = []
+
+    for key, row in series.items():
+        for kind in ("depth", "quotes", "trades"):
+            if not row.get(kind):
+                continue
+            spec = SeriesSpec(kind=kind, instrument_id=key)
+            (trades if kind == "trades" else depth).append(spec)
+            stream = _panel(source, revision, [spec])
+            if stream is None:
+                raise ValueError("Missing recording series")
+            streams.append(stream)
+
+    state["streams"] = streams
+    state["status"] = "incomplete"
+
+    if all(row["depth"] for row in series.values()):
+        data = _panel(source, revision, depth)
+        if data:
+            state["data"] = data
+            state["status"] = "published"
+            if len(trades) == len(series):
+                state["joint_data"] = _panel(source, revision, depth + trades)
+
+    _install_revision(source, jobs, revision, files)
+
+
+def _install_revision(source: Path, jobs: Path, revision: str, files: dict[Path, str]) -> None:
+    revisions = jobs.parent / "catalog-revisions"
+    revisions.mkdir(mode=0o700, exist_ok=True)
+    target = revisions / revision
+    try:
+        source.rename(target)
+    except OSError:
+        if target.is_symlink() or not target.is_dir():
+            raise
+        _validate_files(target, set(files))
+        if {path.relative_to(target) for path in target.rglob("*.parquet")} != set(files) or any(
+            _hash(target / path) != digest for path, digest in files.items()
+        ):
+            raise ValueError("Published recording differs from checkpoint") from None
 
 
 def _publish_checkpoint(root: Path, jobs: Path) -> dict:
@@ -112,14 +163,14 @@ def _publish_checkpoint(root: Path, jobs: Path) -> dict:
     if source != root.resolve() / "capture" or not files:
         raise ValueError("Invalid recording directory")
     with TemporaryDirectory(dir=root) as directory:
-        copy = Path(directory)
+        copy = Path(directory) / "snapshot"
         for relative, digest in files.items():
             dest = copy / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / relative, dest)
             if _hash(dest) != digest:
                 raise ValueError("Recording checksum mismatch")
-        _publish_capture(copy, jobs, state)
+        _publish_capture(copy, jobs, state, files)
     return state
 
 
@@ -142,6 +193,8 @@ class _DepthRecorder(DataActor):
         (root / "capture").mkdir(mode=0o700)
         self.catalog = ParquetDataCatalog(str(root / "capture"))
         self.pending: dict[InstrumentId, list[OrderBookDepth]] = {key: [] for key in keys}
+        self.trades: dict[InstrumentId, list[TradeTick]] = {key: [] for key in keys}
+        self.trade_count = 0
         self.started = False
         self.failed = False
         self.count = 0
@@ -157,6 +210,7 @@ class _DepthRecorder(DataActor):
             return
         self.catalog.write_instruments(definitions)
         self.subscribe_book_depth(self.keys, BookType.L2_MBP, depth=10, client_id=TBANK_CLIENT_ID)
+        self.subscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
         self.progress["started_ns"] = str(time.time_ns())
         self.started = True
         self.failed = False
@@ -164,9 +218,36 @@ class _DepthRecorder(DataActor):
     def on_stop(self) -> None:
         if self.started:
             self.unsubscribe_book_depth(self.keys, client_id=TBANK_CLIENT_ID)
+            self.unsubscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
+
+    def at_limit(self) -> bool:
+        return max(self.count, self.trade_count) >= self.progress["limit"]
+
+    def on_trade(self, trade: TradeTick) -> None:
+        if self.failed or self.at_limit():
+            return
+        self.failed = True
+        key = trade.instrument_id
+        if key not in self.trades or not 0 < trade.ts_event <= trade.ts_init <= time.time_ns():
+            return
+        series = self.progress["series"][str(key)]
+        last = int(series.get("last_trade_ns", 0))
+        if last and trade.ts_init <= last:
+            return
+
+        if last:
+            series["max_trade_gap_ns"] = str(
+                max(int(series.get("max_trade_gap_ns", 0)), trade.ts_init - last),
+            )
+        series["last_trade_ns"] = str(trade.ts_init)
+        series["latest_trade"] = trade_row(trade).model_dump()
+        series["trades"] = series.get("trades", 0) + 1
+        self.trades[key].append(trade)
+        self.trade_count += 1
+        self.failed = False
 
     def on_book_depth(self, depth: OrderBookDepth) -> None:
-        if self.failed or self.count >= self.progress["limit"]:
+        if self.failed or self.at_limit():
             return
         self.failed = True
         key = depth.instrument_id
@@ -188,8 +269,9 @@ class _DepthRecorder(DataActor):
         self.failed = False
 
     def checkpoint(self, now: float) -> None:
-        if self.count - self.flushed >= _FLUSH_COUNT or (
-            self.count > self.flushed and now - self.last_flush >= _FLUSH_SECONDS
+        total = self.count + self.trade_count
+        if total - self.flushed >= _FLUSH_COUNT or (
+            total > self.flushed and now - self.last_flush >= _FLUSH_SECONDS
         ):
             if shutil.disk_usage(self.root).free < 2 * 1024**3:
                 raise RuntimeError("Low disk space")
@@ -237,6 +319,11 @@ class _DepthRecorder(DataActor):
                 self.progress["series"][str(key)]["quotes"] += len(quotes)
             rows.clear()
 
+        for ticks in self.trades.values():
+            if ticks:
+                changed.append(Path(self.catalog.write_trades(ticks)))
+                ticks.clear()
+
         if changed:
             self._commit(changed)
 
@@ -248,8 +335,9 @@ class _DepthRecorder(DataActor):
         _validate_files(source, set(changed))
         for relative in changed:
             self.files[relative.as_posix()] = _hash(source / relative)
-        self.flushed = self.count
-        self.progress["checkpoint_depth"] = self.flushed
+        self.flushed = self.count + self.trade_count
+        self.progress["checkpoint_depth"] = self.count
+        self.progress["checkpoint_trades"] = self.trade_count
         _save(self.root, {"progress": self.progress, "files": self.files}, "checkpoint")
 
     def publish(self, jobs: Path) -> None:
@@ -273,7 +361,7 @@ async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event)
             if actor.failed or (not actor.started and now >= startup):
                 raise RuntimeError("Recording unavailable")
 
-            if stop.is_set() or actor.count >= actor.progress["limit"]:
+            if stop.is_set() or actor.at_limit():
                 break
 
             if actor.started:
@@ -293,7 +381,7 @@ async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event)
         await task
 
     if actor.failed:
-        raise RuntimeError("Invalid depth")
+        raise RuntimeError("Invalid market observation")
 
 
 class _Recording:
@@ -335,7 +423,7 @@ class _Recording:
                 node.dispose()
             actor.publish(self.jobs)
 
-            if state["status"] == "published":
+            if state.get("streams"):
                 _save(root, state)
                 shutil.rmtree(root / "capture", ignore_errors=True)
         except Exception:  # noqa: BLE001 - Do not expose credentials or vendor exceptions
@@ -357,6 +445,8 @@ class _Recording:
         )
         latest = [int(row["last_ns"]) for row in state["series"].values()]
         state["receipt_skew_ns"] = str(max(latest) - min(latest)) if all(latest) else None
+        trades = [int(row.get("last_trade_ns", 0)) for row in state["series"].values()]
+        state["trade_receipt_skew_ns"] = str(max(trades) - min(trades)) if all(trades) else None
         return state
 
     async def record_start(
@@ -367,11 +457,12 @@ class _Recording:
         limit: Annotated[int, Field(ge=1, le=250000, strict=True)] = 100000,
     ) -> dict[str, JsonValue]:
         """
-        Record L2 and derived two-sided quotes for 1-8 sandbox UIDs in one LiveNode.
+        Record L2, two-sided quotes and trades for 1-8 sandbox UIDs.
 
-        Limit counts depth updates across all instruments. Poll market.record_status. A
-        published data selection is usable with research.run_python. Silence does not
-        establish a healthy feed. Recording ends on server restart.
+        Stop when either total depth updates or total trades reaches limit. Poll
+        market.record_status for independent streams, depth data and joint_data when
+        both feeds overlap on all instruments. Use with research.run_python. Silence
+        does not establish a healthy feed. Recording ends on server restart.
 
         """
         record_id = hashlib.sha256(idempotency_key.encode()).hexdigest()[:32]
@@ -398,7 +489,15 @@ class _Recording:
                 record_id=record_id,
                 status="starting",
                 series={
-                    str(key): {"depth": 0, "quotes": 0, "last_ns": "0", "max_gap_ns": "0"}
+                    str(key): {
+                        "depth": 0,
+                        "quotes": 0,
+                        "trades": 0,
+                        "last_trade_ns": "0",
+                        "max_trade_gap_ns": "0",
+                        "last_ns": "0",
+                        "max_gap_ns": "0",
+                    }
                     for key in keys
                 },
             )
@@ -418,7 +517,7 @@ class _Recording:
 
     async def record_status(self, record_id: JobId) -> dict[str, JsonValue]:
         """
-        Read current depth, receipt skew, gaps and the published revision.
+        Read depth, public trades, receipt skew, gaps and published selections.
         """
         return self.read(self.directory(record_id))
 

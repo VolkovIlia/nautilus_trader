@@ -679,20 +679,29 @@ when SQL is preferable. No scripts run in the broker process.
 With a stream token, native research and catalog write access, pass
 `uids` (one to eight distinct catalog UIDs), `duration_seconds`, `limit`
 and an `idempotency_key` to `market.record_start`. One data-only node records
-ten-level depth updates, with a combined cap of 250,000 updates or 24 hours.
+ten-level depth and public trades in parallel. Recording stops at 24 hours
+or earlier when either depth updates or trades across the panel reach
+`limit` (maximum 250,000 per channel).
 Use `market.record_status` with the returned `record_id` for current books,
 counts, longest observed receipt intervals and skew between last receipts.
 Receipts retain their individual timestamps. Gaps do not establish packet
 loss. Use `market.record_stop` to request early publication and keep polling.
 
-Only a published panel provides `data` for research. Two-sided quotes use
-the same depth events. A symbol without two-sided prices contributes only
+Each entry of `streams` is a complete individual series selection for
+`research.run_python`, even when the panel is incomplete. A published
+`data` selection covers the common depth and derived quote interval.
+`joint_data` adds trades when all symbols have overlapping file coverage.
+Check actual receipt times before pairing observations. Neither a shared
+file interval nor identical exchange timestamps guarantee simultaneity.
+Public trade IDs identify feed observations within a subscription. They
+cannot reconcile private executions or deduplicate historical downloads.
+Two-sided quotes use the same depth events. A symbol without two-sided prices contributes only
 depth. Missing streams, disjoint periods, empty sessions and failed checks
 cannot certify a complete panel. A restart interrupts the capture.
 For interrupted or failed recordings with `checkpoint_available=true`,
 call `market.record_stop` to verify the last saved Parquet files against
 their SHA-256 digests and publish only that prefix. Check `recovered`,
-`checkpoint_depth` and the resulting time window. Updates since the last
+`checkpoint_depth`, `checkpoint_trades` and the resulting time window. Updates since the last
 flush (normally every 30 seconds or 2,048 updates) are excluded. Use a
 fresh key to start another. A recording after hours can be empty even when
 the node started successfully. None of these calls submit orders.
