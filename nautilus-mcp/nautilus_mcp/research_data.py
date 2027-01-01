@@ -35,8 +35,10 @@ from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import _check_instrument
 from nautilus_mcp.moex_calendar import load_calendar
 from nautilus_trader.model import Equity
+from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import NautilusInstrumentType
+from nautilus_trader.model import OptionContract
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
@@ -111,13 +113,33 @@ def _definition(
     source: ParquetDataCatalog,
     identifier: str,
     start: int,
+    end: int,
     warnings: list[str],
 ) -> tuple[Path, tuple[str, str]]:
     definitions = source.instruments([identifier])
     if len(definitions) != 1 or str(definitions[0].id) != identifier:
         raise ValueError(f"Expected one instrument definition for {identifier}")
     definition = definitions[0]
-    if definition.ts_init > start:
+    if isinstance(definition, (FuturesContract, OptionContract)) and (definition.info or {}).get(
+        "moex_static_card",
+    ):
+        if not definition.activation_ns <= start <= end < definition.expiration_ns:
+            raise ValueError(
+                f"{identifier}: outside verified contract window or on futures expiry day",
+            )
+
+        if definition.info.get("contract_model") == "static_at_start":
+            received = definition.info["card_received_ns"]
+            warnings.append(
+                f"{identifier} static_at_start assumes terms observed at {received} were "
+                "constant. This scenario uses hindsight and cannot establish historical returns.",
+            )
+        else:
+            warnings.append(
+                f"{identifier} uses retrospective static terms observed at {definition.ts_init}. "
+                "No historical margin, expiry processing or point-in-time specification.",
+            )
+    elif definition.ts_init > start:
         if not isinstance(definition, Equity):
             raise ValueError(f"No historical definition for {identifier}")
         warnings.append(f"{identifier} uses retrospective static equity specifications")
@@ -207,7 +229,7 @@ def _files(
 
     precisions = {}
     for identifier in sorted({item.instrument_id for item in selection.series}):
-        path, precisions[identifier] = _definition(source, identifier, start, warnings)
+        path, precisions[identifier] = _definition(source, identifier, start, end, warnings)
         files.add(path)
 
     _validate_files(root, files)
@@ -341,11 +363,49 @@ def revision_root(default: Path, jobs: Path, selection: DataSelection) -> Path:
     return root
 
 
+def _model_contracts(root: Path, data: ResolvedData) -> None:
+    # Operate only on a private verified snapshot. The receipt of the actual
+    # exchange card stays in the source catalog and in the scenario metadata.
+    source = ParquetDataCatalog(str(root))
+    start = int(data.start_ns)
+    modeled = []
+
+    for item in source.instruments():
+        if not isinstance(item, (FuturesContract, OptionContract)):
+            continue
+
+        if not (item.info or {}).get("moex_static_card") or item.ts_init <= start:
+            continue
+        fields = item.to_dict()
+
+        fields["info"] = {
+            **item.info,
+            "contract_model": "static_at_start",
+            "card_received_ns": str(item.ts_init),
+        }
+
+        fields["ts_init"] = fields["ts_event"] = start
+        contract = type(item).from_dict(fields)
+        kind = getattr(NautilusInstrumentType, type(item).__name__)
+        (name,) = source.query_files(kind, [str(item.id)])
+        path = root / name
+        if path.resolve(strict=True) != path or not path.is_relative_to(root / "data"):
+            raise ValueError("Invalid snapshot definition path")
+        path.unlink()
+        modeled.append(contract)
+
+    if not modeled:
+        raise ValueError("No auto-resolved retrospective contracts in selection")
+    source.write_instruments(modeled)
+
+
 def publish_selection(
     staging: Path,
     jobs: Path,
     selection: DataSelection,
     instruments: set[str],
+    *,
+    model_static: bool = False,
 ) -> ResolvedData:
     """
     Publish an exact panel of staged bars and verified definitions by content digest.
@@ -360,11 +420,15 @@ def publish_selection(
     revisions = jobs.parent / "catalog-revisions"
     revisions.mkdir(mode=0o700, exist_ok=True)
     target = revisions / data.sha256
-    if not target.exists():
+    if model_static or not target.exists():
         with TemporaryDirectory(dir=revisions) as directory:
             output = Path(directory) / "snapshot"
             output.mkdir()
             snapshot_data(staging, data, output)
+            if model_static:
+                _model_contracts(output, data)
+                data = resolve_data(output, selection, instruments)
+                target = revisions / data.sha256
             try:
                 output.rename(target)
             except OSError:

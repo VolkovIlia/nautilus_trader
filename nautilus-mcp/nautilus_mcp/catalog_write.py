@@ -37,10 +37,13 @@ from typing import Literal
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult
+from mcp.types import TextContent
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from pydantic import Field
 
+from nautilus_mcp.catalog_definitions import derivative_definition
 from nautilus_mcp.history import DAY_NS
 from nautilus_mcp.history import ISS_INTERVALS
 from nautilus_mcp.history import PERIOD_NS
@@ -51,7 +54,6 @@ from nautilus_mcp.history import _series
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import Key
 from nautilus_mcp.research_data import DataSelection
-from nautilus_mcp.research_data import ResolvedData
 from nautilus_mcp.research_data import publish_selection
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexSecurity
@@ -59,9 +61,11 @@ from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
+from nautilus_trader.model import Equity
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import NautilusDataType
+from nautilus_trader.model import OptionContract
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.persistence import ParquetDataCatalog
@@ -402,6 +406,16 @@ class Journal:
             _install(target, content, replace=original is not None)
         db.execute("DELETE FROM pending")
 
+    def install_definition(self, instrument: Equity | FuturesContract | OptionContract) -> None:
+        """
+        Serialize the final existence check with all staging writers.
+        """
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self._begin(db)
+
+            if not ParquetDataCatalog(str(self.root)).instruments([str(instrument.id)]):
+                _install_definition(self.root, instrument)
+
     def reserve(self, owner: str, key: str, request: str) -> Publication | None:
         """
         Reject reuse for different inputs, including after interrupted writes.
@@ -580,6 +594,23 @@ async def _history(  # noqa: PLR0913 - Preserve the optional dated contract.
     return bars, archive
 
 
+def _install_definition(root: Path, instrument: Equity | FuturesContract | OptionContract) -> None:
+    with TemporaryDirectory(dir=root, prefix=".definition-") as directory:
+        staged = ParquetDataCatalog(directory)
+        (relative,) = staged.write_instruments([instrument])
+        (saved,) = staged.instruments([str(instrument.id)])
+        target = root / relative
+
+        if (
+            saved.to_dict() != instrument.to_dict()
+            or target.suffix != ".parquet"
+            or not target.resolve().is_relative_to(root / "data")
+            or target.resolve() != target
+        ):
+            raise ValueError(f"{instrument.id}: instrument round trip failed")
+        _install(target, (Path(directory) / relative).read_bytes(), replace=False)
+
+
 class Publisher:
     """
     Bind the staging journal to the operator's catalog and history settings.
@@ -632,6 +663,72 @@ class Publisher:
                     self.references[key] = missing[key].model_copy(
                         update={"broker_tick": str(contract.price_increment)},
                     )
+
+    async def _resolve_definition(
+        self,
+        row: "Reference",
+    ) -> Equity | FuturesContract | OptionContract:
+        if self.client is None or self.delay_ns is None or not row.native_id:
+            raise ValueError("Automatic reference lookup is disabled")
+
+        if row.family == "Shares":
+            key = InstrumentId.from_str(row.native_id)
+            provider, (instrument,) = await self.client.moex_shares([key])
+
+            if (
+                instrument.id != key
+                or provider.id_by_uid(row.uid) != key
+                or not instrument.lot_size
+                or instrument.lot_size.as_decimal() != row.broker_lot
+                or instrument.price_increment.as_decimal() != Decimal(row.broker_tick or "0")
+            ):
+                raise ValueError("Share listing differs from the native reference")
+            return instrument
+
+        client = MoexHistoryClient(timeout_secs=12)
+        if row.family == "Futures" and row.board == "SPBFUT":
+            card = await client.futures_description(row.ticker)
+        elif row.family == "Options" and row.board == "SPBOPT":
+            card = await client.option_description(row.ticker)
+        else:
+            raise ValueError("Unsupported native instrument family or board")
+        return derivative_definition(self.catalog, row, card)
+
+    async def ensure_definitions(self, data: DataSelection) -> None:
+        """
+        Resolve only missing definitions after checking every requested series.
+        """
+        if (
+            data.catalog_revision
+            or data.moex_calendar
+            or any(item.kind != "bars" for item in data.series)
+        ):
+            raise ValueError("Expected staged bars without a calendar or revision")
+        source = ParquetDataCatalog(str(self.journal.root))
+        ids = set()
+
+        for item in data.series:
+            key = item.instrument_id
+            if key not in self.references:
+                raise ValueError(f"{key}: unknown, ambiguous or missing a verified price grid")
+
+            if not source.get_intervals(NautilusDataType.Bar, item.identifier):
+                raise ValueError(f"{item.identifier}: no staged bars, call catalog.import first")
+            ids.add(key)
+
+        for key in sorted(ids):
+            definitions = source.instruments([key])
+            if definitions:
+                continue
+            try:
+                definition = await self._resolve_definition(self.references[key])
+            except (RuntimeError, OSError, KeyError, TypeError) as e:
+                raise ValueError(
+                    f"{key}: native reference unavailable, check listing and expiry",
+                ) from e
+            except ValueError as e:
+                raise ValueError(f"{key}: {e}") from e
+            await asyncio.to_thread(self.journal.install_definition, definition)
 
     def _authorize(self, instrument_id: str, interval: Interval) -> tuple[str, str, int]:
         owner = principal(remote=self.remote)
@@ -785,24 +882,45 @@ def register_publications(  # noqa: PLR0913 - Optional native queue path.
 
     if jobs is not None:
 
-        @server.tool(name="catalog.publish", annotations=WRITE)
-        async def publish(data: DataSelection) -> ResolvedData:
+        @server.tool(name="catalog.publish", annotations=online if delay_ns is not None else WRITE)
+        async def publish(
+            data: DataSelection,
+            contract_model: Literal["observed", "static_at_start"] = "observed",
+        ) -> CallToolResult:
             """
             Freeze staged bars with instrument definitions.
 
-            Pass catalog_revision to preflight_v2.
+            Pass catalog_revision to preflight_v2. Observed definitions cannot trade
+            before receipt. Use static_at_start only to simulate constant terms
+            retrospectively, without historical margin or cash clearing.
 
             """
             if not principal(remote=publisher.remote):
                 raise ValueError("Catalog write access required")
-            async with publisher.lock:
-                return await asyncio.to_thread(
-                    publish_selection,
-                    directory,
-                    jobs,
-                    data,
-                    set(publisher.references),
+            try:
+                async with publisher.lock:
+                    await publisher.ensure_definitions(data)
+                    result = await asyncio.to_thread(
+                        publish_selection,
+                        directory,
+                        jobs,
+                        data,
+                        set(publisher.references),
+                        model_static=contract_model == "static_at_start",
+                    )
+            except ValueError as e:
+                details = {"code": "INVALID_ARGUMENT", "reason": str(e)}
+
+                return CallToolResult(
+                    isError=True,
+                    content=[TextContent(type="text", text=json.dumps(details))],
+                    structuredContent=details,
                 )
+
+            return CallToolResult(
+                content=[TextContent(type="text", text=result.model_dump_json())],
+                structuredContent=result.model_dump(mode="json"),
+            )
 
     if client is None or delay_ns is None:
         return

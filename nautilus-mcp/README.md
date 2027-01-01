@@ -162,7 +162,8 @@ Use a delay from zero up to but excluding one minute. Actual receipt times
 are unknown. Supply an artifact with `first_close_ns` and `last_close_ns`
 as inclusive UTC event times in nanosecond strings spanning at most one
 day of candles. The server verifies the listing, lot and tick before replay.
-For TQBR shares, SPBFUT futures and SPBOPT options set `source="moex_iss"` inside the import artifact or as a
+For TQBR shares, SPBFUT futures and SPBOPT options set `source="moex_iss"`
+inside the import artifact or as a
 top-level argument to `market.gap_repair`. The default is `tbank_sandbox`.
 The journal retains the selected source's original archive alongside the
 receipt. Changing source requires a new key. No automatic fallback occurs.
@@ -188,6 +189,25 @@ inside `data` to `research.preflight_v2` and `backtest.create_v2`. Publication
 requires native specifications. It does not create historical margin terms,
 clearing calendars or missing book events. Further imports and gap repairs
 leave published copies and the default research catalog unchanged.
+
+With online replay enabled, publication resolves missing equities through
+the T-Bank provider. For RFUD share and currency futures quoted in RUB per
+lot or unit and European cash-settled ROPD premium options on shares, the
+service checks the ISS card against the broker grid, underlying and expiry.
+It preserves the observation timestamp and flags retrospective specifications
+in the result. Static futures replay excludes the final trading day when
+only a date is known. Point quotations require separate monetary tick terms.
+A failed publication returns an MCP error with `code` and `reason`.
+Pre-existing instrument definitions and published snapshots stay unchanged.
+
+The default `contract_model="observed"` preserves the receipt time. Risk
+checks deny derivative orders before that observation. For a hypothetical
+execution test, pass `contract_model="static_at_start"` alongside `data` to
+`catalog.publish`. This produces a separate revision that assumes constant
+terms for automatically resolved contracts at the first receipt in the panel.
+It retains the original card digest and observation time. The preflight and
+reports flag hindsight. Do not use such runs as evidence of historical
+performance or margin feasibility.
 
 For `market.gap_repair`, replace the artifact with `left_ns` and `right_ns`
 from two stored boundary candles. Use `ts_event` for both. The source must
@@ -640,7 +660,16 @@ reply to 16 MiB. Oversized replies fail the job. Keep configurations within
 
 ### MOEX futures spreads
 
-Select `research.moex_calendars` to discover operator-published inputs.
+Call `research.moex_calendars` without arguments to discover operator-published inputs.
+To build a daily settlement calendar, supply `instrument_ids` (up to eight
+native SPBFUT or SPBOPT identifiers), `start` and `end` (inclusive Moscow
+dates, up to 31 completed days). For example, request `SBERF-SPBFUT.MOEX`
+and `SRZ6-SPBFUT.MOEX` from `2026-11-09` through `2026-11-13`.
+The result groups RFUD and ROPD observations by exchange trade date and
+retains source hashes, observation times, signed swaps and missing legs.
+A missing day does not establish a holiday. These records have
+`executable=false` because historical clearing instants, cash postings,
+portfolio margin and order book liquidity require separate evidence.
 An empty list means no calendar has been installed for the accessible
 instruments. A generic venue cannot substitute for this mode. The server,
 worker and native wheel must include the same clearing report support.

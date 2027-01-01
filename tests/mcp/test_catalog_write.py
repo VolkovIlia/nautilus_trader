@@ -440,3 +440,47 @@ async def test_derivative_import(
         assert (await client.call_tool("catalog.import", args | {"idempotency_key": "bad"})).isError
         assert exchange.history.await_count == 1
         assert not broker.mock_calls
+
+
+@pytest.mark.asyncio
+async def test_publish_resolves_missing_equity(
+    tmp_path: Path,
+    reference: Catalog,
+    share_definition: dict,
+) -> None:
+    """
+    Build one verified instrument on demand and keep the original receipt on retry.
+    """
+    staging = tmp_path / "stage"
+    staging.mkdir()
+    broker = Mock(spec=TBankHistoryClient)
+
+    broker.moex_shares = AsyncMock(
+        return_value=TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1),
+    )
+
+    server = FastMCP()
+    catalog_write.register_publications(
+        server,
+        staging,
+        reference,
+        broker,
+        DELAY,
+        jobs=tmp_path / "jobs.db",
+    )
+    query = {"data": {"series": [QUERY | {"kind": "bars"}]}}
+    async with create_connected_server_and_client_session(server) as client:
+        bad = await client.call_tool("catalog.publish", query)
+        assert bad.isError
+        assert bad.structuredContent
+        assert bad.structuredContent["code"] == "INVALID_ARGUMENT"
+        assert SERIES in bad.structuredContent["reason"]
+        broker.moex_shares.assert_not_called()
+        ParquetDataCatalog(str(staging)).write_bars([_bar(0), _bar(1)])
+        result = await client.call_tool("catalog.publish", query)
+        assert not result.isError, result.content
+        assert result.structuredContent
+        assert result.structuredContent["catalog_revision"] == result.structuredContent["sha256"]
+        retry = await client.call_tool("catalog.publish", query)
+        assert retry.structuredContent == result.structuredContent
+        broker.moex_shares.assert_awaited_once()

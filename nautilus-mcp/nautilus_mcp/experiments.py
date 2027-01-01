@@ -18,6 +18,8 @@ Schedule isolated native runs without importing any uploaded modules.
 
 import hashlib
 import json
+from datetime import date
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -34,6 +36,10 @@ from nautilus_mcp.jobs import Key
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import StrategyRef
 from nautilus_mcp.jobs import research_principal
+from nautilus_mcp.market import MAX_DERIVATIVE_DAYS
+from nautilus_mcp.market import MOSCOW
+from nautilus_mcp.market import ExchangeDate
+from nautilus_mcp.market import _listing
 from nautilus_mcp.moex_calendar import load_calendar
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import configure_series
@@ -44,9 +50,81 @@ from nautilus_mcp.research_data import resolve_data
 from nautilus_mcp.research_data import revision_root
 from nautilus_mcp.sources import load_source
 from nautilus_mcp.sources import register_sources
+from nautilus_trader.adapters.russian import MoexHistoryClient
 
 
 _MAX_CONFIG_BYTES = 65536
+
+
+def _calendar_contracts(ids: list[str], start: str, end: str) -> dict[str, tuple[str, str]]:
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    if not 0 <= (last - first).days < MAX_DERIVATIVE_DAYS or last >= datetime.now(tz=MOSCOW).date():
+        raise ValueError("Expected 1 to 31 completed Moscow dates")
+
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate contract in settlement calendar")
+    contracts = {}
+
+    for key in ids:
+        ticker, _, board = key.rpartition("-")
+        if not ticker or board not in {"SPBFUT.MOEX", "SPBOPT.MOEX"}:
+            raise ValueError(f"{key}: expected a MOEX future or option")
+        contracts[key] = (ticker, "RFUD" if board == "SPBFUT.MOEX" else "ROPD")
+
+    return contracts
+
+
+async def _daily_calendar(ids: list[str], start: str, end: str) -> dict:
+    contracts = _calendar_contracts(ids, start, end)
+    client = MoexHistoryClient(timeout_secs=12)
+    dates: dict[str, dict] = {}
+    sources = {}
+
+    for key, (ticker, route) in contracts.items():
+        try:
+            listing = await _listing(client, route, ticker, start, end)
+        except (RuntimeError, ValueError, OSError, TypeError) as e:
+            raise ValueError(f"{key}: cannot verify ISS issue or settlement range") from e
+        page = listing.history
+        if not page or not page.rows:
+            raise ValueError(f"{key}: no ISS settlement observations in range")
+
+        sources[key] = {
+            "board": route,
+            "card_sha256": listing.source_sha256,
+            "history_sha256": page.source_sha256,
+            "received_ns": page.received_ns,
+            "last_trade_date": listing.last_trade_date,
+        }
+
+        for item in page.rows:
+            day = item.trade_date
+            marks = dates.setdefault(day, {})
+            if key in marks or not start <= day <= end:
+                raise ValueError(f"{key}: duplicate or out-of-range settlement on {day}")
+            marks[key] = item.model_dump(exclude={"trade_date"})
+
+    sessions = []
+
+    for day, marks in sorted(dates.items()):
+        missing = [key for key in ids if marks.get(key, {}).get("settle_price") is None]
+        sessions.append({"trade_date": day, "marks": marks, "missing_settlements": missing})
+
+    return {
+        "source": "moex_iss",
+        "instrument_ids": ids,
+        "start": start,
+        "end": end,
+        "executable": False,
+        "moex_calendar": None,
+        "sessions": len(sessions),
+        "sources": sources,
+        "daily_settlements": sessions,
+        "limitations": [
+            "Observed exchange dates only. Missing dates do not prove a holiday.",
+            "Daily marks do not establish clearing times, receipt times or margin.",
+        ],
+    }
 
 
 def _register_calendars(
@@ -57,11 +135,24 @@ def _register_calendars(
     remote: bool,
 ) -> None:
     @server.tool(name="research.moex_calendars", annotations=READ)
-    def calendars() -> list[dict]:
+    async def calendars(
+        instrument_ids: Annotated[list[str], Field(min_length=1, max_length=8)] | None = None,
+        start: ExchangeDate | None = None,
+        end: ExchangeDate | None = None,
+    ) -> list[dict]:
         """
-        List operator-pinned MOEX L3 clearing calendars and contract inventories.
+        List pinned L3 calendars or build a daily ISS settlement calendar.
+
+        Supply instrument_ids and inclusive Moscow dates start and end for up to 31 past
+        dates. Daily observations are informational, without L3 execution.
+
         """
         research_principal(remote=remote)
+
+        if instrument_ids is not None or start is not None or end is not None:
+            if not instrument_ids or not start or not end or not set(instrument_ids) <= instruments:
+                raise ValueError("Expected known instrument_ids, start and end")
+            return [await _daily_calendar(instrument_ids, start, end)]
         rows = []
 
         for path in sorted((parquet / "moex").glob("*.json")):
