@@ -242,6 +242,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "monitoring.logs": "Read a bounded set of recent events for this alias.",
     },
     "execution": {
+        "node.list": "List prepared paper deployments and heartbeat freshness.",
         "node.status": "Verify the paper deployment ID and current state.",
         "node.start": "Start the prepared paper node and its fixed strategy together.",
         "strategy.register": "On a dataset-enabled worker register a preset or indicator rules.",

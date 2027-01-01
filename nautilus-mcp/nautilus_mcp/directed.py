@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import time
 from decimal import Decimal
+from multiprocessing import get_context
 from pathlib import Path
 
 from nautilus_mcp.entries import ACCOUNT
@@ -184,21 +185,61 @@ def run(profile: EntryProfile, token_file: Path, control: Path) -> bool:
         node.dispose()
 
 
+_MAX_NODES = 8
+
+
+def _isolated(profile: EntryProfile, token_file: Path, control: Path) -> None:
+    if not run(profile, token_file, control):
+        raise SystemExit(1)
+
+
+def run_group(profiles: list[EntryProfile], token_file: Path, control: Path) -> list[bool]:
+    """
+    Run independent data and virtual execution nodes in an operator directory.
+    """
+    if not control.is_dir() or not 1 <= len(profiles) <= _MAX_NODES:
+        raise ValueError("Expected a paper directory and one to eight profiles")
+
+    if len({profile.instrument_id for profile in profiles}) != len(profiles):
+        raise ValueError("Duplicate paper instrument")
+    # LiveNode owns process-global resources. Never fork a configured runtime.
+    context = get_context("spawn")
+    children = []
+    try:
+        for profile in profiles:
+            process = context.Process(target=_isolated, args=(profile, token_file, control))
+            process.start()
+            children.append(process)
+
+        for process in children:
+            process.join()
+        return [process.exitcode == 0 for process in children]
+    finally:
+        for process in children:
+            if process.is_alive():
+                process.terminate()
+            process.join()
+            process.close()
+
+
 def main() -> None:
     """
     Read operator files locally without exposing credentials through MCP.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", required=True, type=Path)
+    parser.add_argument("--profile", required=True, type=Path, action="append")
     parser.add_argument("--token-file", required=True, type=Path)
     parser.add_argument("--control", required=True, type=Path)
     args = parser.parse_args()
     try:
-        profile = EntryProfile.model_validate_json(args.profile.read_bytes())
+        profiles = [EntryProfile.model_validate_json(file.read_bytes()) for file in args.profile]
     except (ValueError, OSError):
         parser.error("Cannot load paper entry profile")
 
-    if not run(profile, args.token_file, args.control):
+    if len(profiles) > 1:
+        if not all(run_group(profiles, args.token_file, args.control)):
+            raise SystemExit("One or more paper nodes did not complete")
+    elif not run(profiles[0], args.token_file, args.control):
         raise SystemExit("Paper strategy did not start")
 
 

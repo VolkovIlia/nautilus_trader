@@ -17,6 +17,7 @@ Control an operator-prepared native paper deployment through a private local dat
 """
 
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -163,6 +164,18 @@ class Receipt(BaseModel):
     deployment_id: str
     action: Command
     accepted_ns: str
+
+
+def _control_file(path: Path, deployment: str | None) -> Path:
+    if not path.is_dir():
+        return path
+
+    if not deployment or not re.fullmatch(r"[a-f0-9]{32}", deployment):
+        raise ValueError("Select an explicit deployment from node.list")
+    target = path / f"paper-{deployment}.sqlite"
+    if target.is_symlink():
+        raise ValueError("Invalid paper control file")
+    return target
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -346,7 +359,7 @@ def _request(
 ) -> Receipt:
     action = intent.action
     payload = intent.payload()
-    with closing(_connect(path)) as db, db:
+    with closing(_connect(_control_file(path, deployment))) as db, db:
         db.execute("BEGIN IMMEDIATE")
         status = _status(db)
         if deployment != status.deployment_id:
@@ -567,9 +580,9 @@ def _run(
     dataset: str | None,
     prepare: Callable[[str], None] | None,
 ) -> bool:
-    path = config.path
     handle = node.handle()
     deployment = uuid.uuid4().hex
+    path = _control_file(config.path, deployment)
     path.touch(mode=0o600, exist_ok=False)
     with closing(_connect(path)) as db, db:
         registry.initialize(db)
@@ -691,7 +704,7 @@ def register_paper(
     instruments: set[str] | None = None,
 ) -> None:
     """
-    Expose one preconfigured paper deployment.
+    Expose a preconfigured paper control file or an operator-owned directory.
 
     No client-supplied code, paths or limits.
 
@@ -1000,6 +1013,25 @@ def _register_start(
             raise ValueError("Paper control unavailable") from None
 
 
+def _list_nodes(path: Path, offset: int) -> list[Status]:
+    try:
+        paths = sorted(path.glob("paper-*.sqlite")) if path.is_dir() else [path]
+        statuses = []
+
+        for item in paths[offset : offset + 32]:
+            if item.is_symlink() or not item.is_file():
+                raise ValueError("Invalid paper control file")
+            with closing(_connect(item)) as db:
+                status = _status(db)
+
+            if _control_file(path, status.deployment_id) != item:
+                raise ValueError("Wrong deployment")
+            statuses.append(status)
+    except (sqlite3.Error, OSError):
+        raise ValueError("Paper control unavailable") from None
+    return statuses
+
+
 def _register_observations(server: FastMCP, path: Path, principal: Callable[[], str]) -> None:
     def scoped(status: Status) -> Status:
         token = get_access_token()
@@ -1008,28 +1040,45 @@ def _register_observations(server: FastMCP, path: Path, principal: Callable[[], 
             status.configuration_id = None
         return status
 
+    @server.tool(name="node.list", annotations=READ)
+    def list_nodes(offset: Annotated[int, Field(ge=0, strict=True)] = 0) -> list[Status]:
+        """
+        List up to 32 prepared virtual accounts, including stale and stopped nodes.
+
+        Each ID has an independent balance and command history. Never sum them as a
+        shared account. Use the ID for node.status and reports.strategy.
+
+        """
+        principal()
+        return [scoped(row) for row in _list_nodes(path, offset)]
+
     @server.tool(name="node.status", annotations=READ)
-    def status() -> Status:
+    def status(deployment_id: Deployment | None = None) -> Status:
         """
         Read the paper deployment, last applied risk state and UTC nanosecond heartbeat.
         """
         principal()
         try:
-            with closing(_connect(path)) as db:
-                return scoped(_status(db))
+            with closing(_connect(_control_file(path, deployment_id))) as db:
+                current = _status(db)
+                if deployment_id is not None and current.deployment_id != deployment_id:
+                    raise ValueError("Wrong deployment")
+                return scoped(current)
         except (sqlite3.Error, OSError):
             raise ValueError("Paper control unavailable") from None
 
     @server.tool(name="reports.strategy", annotations=READ)
-    def report() -> Report:
+    def report(deployment_id: Deployment | None = None) -> Report:
         """
         Read strategy-scoped native cache counts and the last processed paper action.
         """
         principal()
         try:
-            with closing(_connect(path)) as db:
+            with closing(_connect(_control_file(path, deployment_id))) as db:
                 db.execute("BEGIN")
                 result = _report(db)
+                if deployment_id is not None and result.node.deployment_id != deployment_id:
+                    raise ValueError("Wrong deployment")
                 result.node = scoped(result.node)
                 return result
         except (sqlite3.Error, OSError):
@@ -1081,7 +1130,7 @@ def _register_choices(
     @contextmanager
     def transaction(deployment: str) -> Generator[tuple[sqlite3.Connection, Status]]:
         try:
-            with closing(_connect(path)) as db, db:
+            with closing(_connect(_control_file(path, deployment))) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 status = _status(db)
 

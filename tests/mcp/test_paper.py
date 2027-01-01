@@ -21,8 +21,10 @@ import json
 import sqlite3
 import time
 import traceback
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from decimal import Decimal
+from multiprocessing import get_context
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -2143,3 +2145,57 @@ def test_directed_profile_rejects_mismatched_settlement_window(
             close_ns=20,
             bond=bond,
         )
+
+
+@pytest.mark.asyncio
+async def test_parallel_paper_control(tmp_path: Path) -> None:
+    """
+    Start and halt independent native workers without sharing idempotency records.
+    """
+    server = FastMCP("paper")
+    register_paper(server, tmp_path)
+    async with create_connected_server_and_client_session(server) as client:
+        with ProcessPoolExecutor(max_workers=2, mp_context=get_context("spawn")) as pool:
+            tasks = [
+                asyncio.get_running_loop().run_in_executor(pool, _worker, tmp_path)
+                for _ in range(2)
+            ]
+
+            async def wait_phases(phases: list[str]) -> list[dict]:
+                async with asyncio.timeout(11):
+                    while True:
+                        reply = await client.call_tool("node.list", {})
+                        if not reply.isError:
+                            rows = reply.structuredContent["result"]
+                            if [item["phase"] for item in rows] == phases:
+                                return rows
+                        await asyncio.sleep(0.1)
+
+            rows = await wait_phases(["ready", "ready"])
+            ids = [r["deployment_id"] for r in rows]
+            assert len(set(ids)) == 2
+            assert (await client.call_tool("node.status", {})).isError
+            for key in ids:
+                res = await client.call_tool(
+                    "strategy.start",
+                    {"deployment_id": key, "idempotency_key": "go"},
+                )
+                assert not res.isError
+            await wait_phases(["running", "running"])
+            assert not (
+                await client.call_tool(
+                    "node.stop",
+                    {"deployment_id": ids[0], "idempotency_key": "stop"},
+                )
+            ).isError
+            await wait_phases(["stopped", "running"])
+            sibling = await client.call_tool("node.status", {"deployment_id": ids[1]})
+            assert sibling.structuredContent["phase"] == "running"
+            assert not (
+                await client.call_tool(
+                    "node.stop",
+                    {"deployment_id": ids[1], "idempotency_key": "stop"},
+                )
+            ).isError
+            assert all(await asyncio.gather(*tasks))
+            await wait_phases(["stopped", "stopped"])

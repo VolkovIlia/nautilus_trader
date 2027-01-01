@@ -1741,6 +1741,29 @@ describe a hypothetical reinvested series. Undefined ratios are null.
 Short samples give unreliable annual estimates. Paper and broker accounts
 are excluded.
 
+## Parallel paper deployments
+
+Use a private existing directory as `--control` for the worker and as
+`--paper-control` for MCP (HTTP setting `paper_control`). Pass one to eight
+different listing profiles. Each worker owns a native LiveNode, simulated
+cash account, risk limits and idempotency records. The group uses separate
+spawned processes because Nautilus allows one LiveNode per process.
+
+```bash
+nautilus-mcp-paper --profile cash-a.json --profile cash-b.json \
+  --token-file sandbox-token.txt --control /private/paper/
+```
+
+With the existing paper permissions, use `node.list` to read up to 32
+deployments per page. Pass the selected `deployment_id` to `node.status`,
+`reports.strategy` and every command. File mode still supports calls
+without an ID for the two observations. Each deployment starts only after
+its own authorization. Check the heartbeat before starting. Provision
+another worker for a new window. Terminated nodes stay in the directory.
+Independent accounts do not simulate two legs sharing a margin balance.
+Only operator-prepared profiles are permitted. Research scripts never run
+on a node connected to the broker.
+
 ## One-shot paper execution
 
 Follow the [weekly paper workflow](../examples/live/russian/weekly_workflow.md#forward-paper-run)
