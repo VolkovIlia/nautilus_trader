@@ -18,18 +18,21 @@ Lease Python experiments and supervise one disposable container per job.
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 from pydantic import BaseModel
 from pydantic import Field
 from pydantic import JsonValue
 
+from nautilus_mcp.jobs import PAPER_RUNNER_FILES
 from nautilus_mcp.jobs import RUNNER_FILES
 from nautilus_mcp.jobs import Experiment
 from nautilus_mcp.jobs import NativeResult
@@ -56,10 +59,11 @@ def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: P
     package = root / "nautilus_mcp"
     package.mkdir()
     (package / "__init__.py").touch()
-    for name in RUNNER_FILES:
+    files = PAPER_RUNNER_FILES if trial.paper else RUNNER_FILES
+    for name in files:
         shutil.copyfile(Path(__file__).with_name(name), package / name)
 
-    if runner_digest(package) != trial.runner_sha256:
+    if runner_digest(package, files) != trial.runner_sha256:
         raise ValueError("Worker source changed after submission")
     projects = []
 
@@ -91,6 +95,12 @@ def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: P
         "settings": trial.settings.model_dump(),
     }
 
+    if trial.paper:
+        # Reuse the networkless child analysis entrypoint. Supply a trusted
+        # analysis module and an empty catalog, never a broker credential.
+        (root / "catalog").mkdir()
+        (package / "paper_session.py").rename(root / "analysis.py")
+        params = {"data": {"projects": projects, "paper": trial.paper.model_dump()}}
     (root / "request.json").write_bytes(json.dumps(params, allow_nan=False).encode())
     for entry in root.rglob("*"):
         entry.chmod(0o755 if entry.is_dir() else 0o444)
@@ -223,14 +233,26 @@ def work_once(queue: Queue, parquet: Path, timeout: int = 900) -> bool:
     if not isinstance(job.trial, Experiment) or job.trial.image != queue.native_image:
         raise ValueError("Invalid experiment image")
     try:
-        with tempfile.TemporaryDirectory(dir=queue.path.parent) as temp:
+        with tempfile.TemporaryDirectory(dir=queue.path.parent) as temp, ExitStack() as cleanup:
             root = Path(temp).resolve() / "input"
             _prepare(root, queue, owner, job.trial, parquet)
             if not queue.heartbeat(job.job_id, lease):
                 return True
+
+            if session := job.trial.paper:
+                directory = session.directory(queue.path, owner)
+                feed = root / "feed"
+                feed.touch(exist_ok=False)
+                feed.chmod(0o644)
+                link = directory / f"paper-{uuid.uuid4().hex}.ndjson"
+                os.link(feed, link)
+                cleanup.callback(link.unlink, missing_ok=True)
             reply = _run(root, queue, job.job_id, lease, timeout)
             data = job.trial.data
-            if job.trial.script is not None and not reply.error:
+            if job.trial.paper and not reply.error:
+                reply.metrics["mode"] = "paper"
+                reply.metrics["record_id"] = job.trial.paper.record_id
+            elif job.trial.script is not None and not reply.error:
                 reply.metrics["mode"] = "analysis"
                 reply.metrics["execution_valid"] = None
             elif data and data.catalog_revision and not data.moex_calendar and not reply.error:

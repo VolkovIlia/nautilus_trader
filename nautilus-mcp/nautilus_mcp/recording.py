@@ -56,6 +56,7 @@ from nautilus_trader.common import DataActor
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import BookType
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import TradeTick
@@ -223,6 +224,24 @@ def _empty_series() -> dict:
     }
 
 
+def _best_quote(row: OrderBookDepth) -> QuoteTick | None:
+    bids, asks = row.bids, row.asks
+    if not bids or not asks or bids[0].side is None or asks[0].side is None:
+        return None
+    bid, ask = bids[0], asks[0]
+    if bid.price < ask.price and bid.size.as_decimal() > 0 and ask.size.as_decimal() > 0:
+        return QuoteTick(
+            row.instrument_id,
+            bid.price,
+            ask.price,
+            bid.size,
+            ask.size,
+            row.ts_event,
+            row.ts_init,
+        )
+    return None
+
+
 class _Capture:
     def __init__(self, keys: list[InstrumentId], root: Path, state: dict) -> None:
         super().__init__()
@@ -314,27 +333,9 @@ class _Capture:
             quotes = []
 
             for row in rows:
-                bids, asks = row.bids, row.asks
-                if not bids or not asks or bids[0].side is None or asks[0].side is None:
-                    continue
-                bid, ask = bids[0], asks[0]
-
-                if (
-                    bid.price < ask.price
-                    and bid.size.as_decimal() > 0
-                    and ask.size.as_decimal() > 0
-                ):
-                    quotes.append(
-                        QuoteTick(
-                            key,
-                            bid.price,
-                            ask.price,
-                            bid.size,
-                            ask.size,
-                            row.ts_event,
-                            row.ts_init,
-                        ),
-                    )
+                quote = _best_quote(row)
+                if quote is not None:
+                    quotes.append(quote)
 
             if quotes:
                 changed.append(Path(self.catalog.write_quotes(quotes)))
@@ -461,6 +462,68 @@ class _Fallback:
         row["last_event_ns"] = str(depth.ts_event)
 
 
+_FEED_LINKS = 2
+
+
+class _PaperFeeds:
+    # Each file links to exactly one read-only child input. Recording never reads
+    # from it, and the worker removes the link when the lease ends.
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.active: set[Path] = set()
+        self.checked = 0.0
+        self.subscribed = False
+
+    def send(self, frame: dict, only: Path | None = None) -> None:
+        if not self.active:
+            return
+        payload = json.dumps(frame).encode() + b"\n"
+
+        for path in self.active.copy():
+            if only and path != only:
+                continue
+            try:
+                # Open existing files only. A concurrent cancellation must never
+                # recreate the link or interfere with recording.
+                with path.open("r+b", buffering=0) as stream:
+                    if (
+                        os.fstat(stream.fileno()).st_nlink != _FEED_LINKS
+                        or stream.seek(0, 2) >= 128 * 1024**2
+                    ):
+                        self.active.remove(path)
+                        continue
+
+                    if stream.write(payload) != len(payload):
+                        self.active.remove(path)
+            except OSError:
+                self.active.remove(path)
+
+    def update(self, now: float, actor: "_DepthRecorder") -> None:
+        if now - self.checked < 1:
+            return
+        self.checked = now
+
+        for path in self.root.glob("paper-*.ndjson"):
+            if path in self.active:
+                continue
+            try:
+                if path.is_symlink() or path.stat().st_size != 0:
+                    continue
+            except OSError:
+                continue
+
+            if not self.subscribed:
+                actor.subscribe_instrument_status(actor.keys, client_id=TBANK_CLIENT_ID)
+                self.subscribed = True
+            self.active.add(path)
+            self.send({"listings": [actor.cache.instrument(k).to_dict() for k in actor.keys]}, path)
+            for key in actor.keys:
+                status = actor.cache.instrument_status(key)
+                if status:
+                    self.send({"status": status.to_dict()}, path)
+        self.send({"beat": time.time_ns()})
+
+
 class _DepthRecorder(_Capture, DataActor):
     def __new__(cls, *_args: object, **_kwargs: object) -> Self:
         return super().__new__(cls)
@@ -470,13 +533,23 @@ class _DepthRecorder(_Capture, DataActor):
         self.stream_config: TBankDataClientConfig | None = None
         self.fallback: _Fallback | None = None
         self.last_stream: dict[InstrumentId, float] = {}
+        self.feeds = _PaperFeeds(root)
+
+    def on_instrument_status(self, status: InstrumentStatus) -> None:
+        if self.feeds.active and status.instrument_id in self.pending:
+            self.feeds.send({"status": status.to_dict()})
 
     def quiet(self, key: InstrumentId, now: float) -> bool:
         return now - self.last_stream.get(key, now) >= _QUIET_SECONDS
 
     def on_book_depth(self, depth: OrderBookDepth) -> None:
         self.last_stream[depth.instrument_id] = time.monotonic()
+        before = self.count
         super().on_book_depth(depth)
+        if self.feeds.active and self.count > before:
+            quote = _best_quote(depth)
+            if quote is not None:
+                self.feeds.send({"quote": quote.to_dict()})
 
     def at_limit(self) -> bool:
         rest = self.fallback.capture.count if self.fallback else 0
@@ -487,6 +560,7 @@ class _DepthRecorder(_Capture, DataActor):
             self.progress["book_streams"] = json.loads(self.stream_config.book_stream_status_json())
 
     def checkpoint(self, now: float) -> None:
+        self.feeds.update(now, self)
         if now - self.saved >= _SAVE_SECONDS:
             self.diagnostics()
 
@@ -517,6 +591,9 @@ class _DepthRecorder(_Capture, DataActor):
 
     def on_stop(self) -> None:
         if self.started:
+            self.feeds.send({"end": True})
+            if self.feeds.subscribed:
+                self.unsubscribe_instrument_status(self.keys, client_id=TBANK_CLIENT_ID)
             self.unsubscribe_book_depth(self.keys, client_id=TBANK_CLIENT_ID)
             self.unsubscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
 

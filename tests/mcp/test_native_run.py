@@ -17,18 +17,23 @@ Verify native Python projects against an on-disk multi-instrument Parquet catalo
 """
 
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import execute
+from nautilus_mcp.paper_session import execute_paper
 
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Currency
 from nautilus_trader.model import Equity
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import InstrumentStatus
+from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
@@ -338,3 +343,73 @@ class Spread(Pair):
     assert Decimal(metrics["commissions"]["RUB"]) == Decimal("4.10")
     assert Decimal(metrics["final_balances"]["RUB"]) == Decimal("999993.90")
     assert len({row["account_id"] for row in result["artifacts"]["fills"]}) == 1
+
+
+def test_live_pair(project: dict, tmp_path: Path) -> None:
+    """
+    Run the same pair strategy against the virtual exchange and skip stale quotes.
+    """
+    path = tmp_path / "feed"
+    keys = [InstrumentId.from_str(f"{s}-TQBR.MOEX") for s in ("SBER", "GAZP")]
+    listings = [
+        Equity(
+            k,
+            Symbol(str(k.symbol)),
+            Currency.from_str("RUB"),
+            2,
+            Price.from_str("0.01"),
+            1,
+            1,
+            lot_size=Quantity.from_str("1"),
+        ).to_dict()
+        for k in keys
+    ]
+    size = Quantity.from_str("100")
+    with path.open("w") as stream, ThreadPoolExecutor(max_workers=1) as pool:
+
+        def emit(frame: dict) -> None:
+            stream.write(json.dumps(frame) + "\n")
+            stream.flush()
+
+        emit({"listings": listings})
+
+        def send() -> None:
+            time.sleep(1)
+            for key in keys:
+                now = time.time_ns()
+
+                status = InstrumentStatus(
+                    key,
+                    MarketStatusAction.TRADING,
+                    now,
+                    now,
+                    is_trading=True,
+                    trading_event=InstrumentStatus.order_entry_event(limit=True, market=True),
+                )
+
+                emit({"status": status.to_dict()})
+
+            for price in (0, 99, 105):
+                time.sleep(0.25)
+                for key in keys:
+                    now = time.time_ns()
+
+                    tick = QuoteTick(
+                        key,
+                        Price.from_str(f"{price or 1}.00"),
+                        Price.from_str(f"{(price or 1) + 1}.00"),
+                        size,
+                        size,
+                        now if price else 1,
+                        now,
+                    )
+
+                    emit({"quote": tick.to_dict()})
+
+        sender = pool.submit(send)
+        result = execute_paper(path, [project], {"cash_rub": "300000", "seconds": 3})
+        sender.result()
+    assert result["metrics"]["skipped_quotes"] == 2
+    assert result["metrics"]["execution_valid"]
+    assert result["metrics"]["orders"] == 4
+    assert len(result["artifacts"]["fills"]) == 4

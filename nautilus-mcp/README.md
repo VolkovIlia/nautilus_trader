@@ -2204,6 +2204,48 @@ Native Rust and Python callers can read these postings with
 `TBankOptionExpirationPosting.from_account_state`. The caller supplies
 the reported T-Bank margin account event.
 
+## Isolated Python paper sessions
+
+Use the same Strategy and StrategyConfig as in backtest.create_v2. The worker
+imports the registered project inside a disposable networkless container.
+It starts a sandbox LiveNode with a simulated MOEX cash account. No account
+credentials, broker execution client or paper control database enter the
+container. A session requires paper, strategy, research and catalog write access.
+
+1. Register the project with `research.strategy_register`. Subscribe to
+   quotes in `on_start`. The client name is MOEX.
+2. Start `market.record_start` with TQBR share UIDs. Allow time for queueing,
+   container startup and the observation window. Wait for running status.
+3. Call `paper.run_python` with the recording ID and the immutable version.
+
+```json
+{
+  "strategy": {"strategy_id": "<strategy_id>", "version": 1, "config": {}},
+  "record_id": "<record_id>",
+  "cash_rub": "300000",
+  "seconds": 60,
+  "idempotency_key": "pair-forward-1"
+}
+```
+
+The observation window is 10 to 600 seconds. The recording must have at least
+ten additional seconds remaining when the worker claims the job. The worker
+and server must share the same private jobs filesystem with hard links.
+The child receives a read-only file containing instrument definitions,
+exchange trading statuses, heartbeats and best quotes derived from exchange
+depth. REST snapshots never drive fills. A lost heartbeat or stopped recorder
+fails the session. A quiet stream with zero delivered quotes reports
+`execution_valid=false`. A recorder heartbeat alone says nothing about market
+activity. The strategy is free to request shutdown before the deadline.
+
+Inspect `backtest.result` and the `order_events` and `fills` artifacts.
+Treat results as untrusted. Cancel via `backtest.stop`. A new observation
+window requires a new job. No positions carry over between sessions.
+The L1 model consumes displayed liquidity, charges 0.05% per fill and uses
+a five-second market price age limit. Order submissions and modifications
+each have a limit of six per minute. Futures use the separate prepared
+DirectedFuture node described below.
+
 ## Directed paper orders
 
 The operator can start a dedicated `DirectedCash` strategy on one native

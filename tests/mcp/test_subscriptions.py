@@ -727,3 +727,43 @@ async def test_record_stream_preempts_pending_rest(
     assert actor.count == 1
     assert actor.fallback.capture.count == 0
     assert not actor.quiet(KEY, time.monotonic())
+
+
+def test_direct_exchange_feed(tmp_path: Path, share_definition: dict) -> None:
+    """
+    Forward fresh exchange depth only, preserve other sessions and stop on unlink.
+    """
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    key = shares[0].id
+    state = {"series": {str(key): recording._empty_series()}, "limit": 5}
+    actor = recording._DepthRecorder([key], tmp_path, state)
+    client = Mock(keys=[key])
+    client.cache.instrument.return_value = shares[0]
+    client.cache.instrument_status.return_value = None
+    feed = tmp_path / "feed"
+    feed.touch()
+    link = tmp_path / "paper-a.ndjson"
+    link.hardlink_to(feed)
+    actor.feeds.update(10, client)
+    client.subscribe_instrument_status.assert_called_once()
+    first = time.time_ns()
+    actor.on_book_depth(_depth(key, first))
+    other = tmp_path / "other"
+    other.touch()
+    (tmp_path / "paper-b.ndjson").hardlink_to(other)
+    actor.feeds.update(12, client)
+    assert [next(iter(json.loads(line))) for line in feed.read_bytes().splitlines()] == [
+        "listings",
+        "beat",
+        "quote",
+        "beat",
+    ]
+    assert [next(iter(json.loads(line))) for line in other.read_bytes().splitlines()] == [
+        "listings",
+        "beat",
+    ]
+    link.unlink()
+    actor.on_book_depth(_depth(key, time.time_ns()))
+    assert not link.exists()
+    assert len(feed.read_bytes().splitlines()) == 4
+    assert len(other.read_bytes().splitlines()) == 3

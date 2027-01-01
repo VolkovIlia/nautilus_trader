@@ -42,14 +42,21 @@ from pydantic import StrictBool
 
 from nautilus_mcp import registry
 from nautilus_mcp.amendments import Amendment
+from nautilus_mcp.catalog_write import principal as catalog_principal
 from nautilus_mcp.entries import BuyBracket
 from nautilus_mcp.entries import BuyLimit
 from nautilus_mcp.entries import BuyStopLimit
 from nautilus_mcp.entries import LimitPrice
 from nautilus_mcp.exits import Protection
+from nautilus_mcp.jobs import Experiment
+from nautilus_mcp.jobs import Job
+from nautilus_mcp.jobs import JobId
+from nautilus_mcp.jobs import PaperSession
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import Signal
+from nautilus_mcp.jobs import StrategyRef
 from nautilus_mcp.jobs import research_principal
+from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.paper_actor import MAX_CANCEL
 from nautilus_mcp.paper_actor import CancelOrders
 from nautilus_mcp.paper_actor import ClosePosition
@@ -61,6 +68,7 @@ from nautilus_mcp.paper_bonds import BondClose
 from nautilus_mcp.paper_bonds import Expiry
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import ExitUnits
+from nautilus_mcp.sources import load_source
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import InstrumentId
@@ -744,11 +752,55 @@ def register_paper(
     if queue is not None and instruments is not None:
         _register_choices(server, path, principal, queue, instruments)
 
+    if queue and queue.native_image and queue.paper_sha256:
+        _register_python(server, queue, principal)
     _register_start(server, path, principal, queue)
     _register_observations(server, path, principal)
     _register_commands(server, command)
     _register_order_commands(server, command)
     _register_protection(server, command)
+
+
+def _register_python(server: FastMCP, queue: Queue, principal: Callable[[], str]) -> None:
+    remote = server.settings.auth is not None
+
+    @server.tool(name="paper.run_python", annotations=WRITE)
+    def forward(
+        strategy: StrategyRef,
+        record_id: JobId,
+        idempotency_key: Key,
+        seconds: Annotated[int, Field(strict=True, ge=10, le=600)] = 60,
+        cash_rub: str = "300000",
+    ) -> Job:
+        """
+        Queue one isolated LiveNode on an owned running market.record_start TQBR panel.
+
+        Register with research.strategy_register. Subscribe to quotes in on_start.
+        Exchange L1 only, virtual cash, 0.05% per fill, no REST, no broker orders.
+        Inspect backtest.result and backtest.artifacts or cancel via backtest.stop.
+        Results are untrusted. A live session cannot be replayed via backtest.repeat.
+
+        """
+        principal()
+        owner = research_principal(remote=remote)
+        if catalog_principal(remote=remote) != owner:
+            raise ValueError("Recording access required")
+        load_source(queue, owner, strategy.strategy_id, strategy.version)
+        session = PaperSession(record_id=record_id, seconds=seconds, cash_rub=cash_rub)
+
+        trial = Experiment(
+            strategies=[strategy],
+            paper=session,
+            data=None,
+            settings=RunSettings(),
+            image=queue.native_image,
+            runner_sha256=queue.paper_sha256,
+        )
+
+        max_bytes = 65536
+        if len(trial.model_dump_json().encode()) > max_bytes:
+            raise ValueError("Configuration exceeds 64 KiB")
+        return queue.command(owner, idempotency_key, "create", trial)
 
 
 def _register_close(

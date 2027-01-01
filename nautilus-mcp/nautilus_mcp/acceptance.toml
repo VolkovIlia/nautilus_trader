@@ -170,6 +170,7 @@ backtest = [
 ]
 optimization = ["bayesian", "grid", "sensitivity", "stability"]
 strategy = ["register", "configure", "start", "pause", "stop"]
+paper = ["run_python"]
 node = ["list", "status", "start", "stop", "diagnostics", "recovery"]
 accounts = ["cash_day", "transfers", "list", "balance", "margin", "limits"]
 orders = [
@@ -456,6 +457,7 @@ postings = [
   "corporate_actions.tax",
   "derivatives.variation_margin",
 ]
+python_paper = ["paper.run_python"]
 registry = ["strategy.register", "strategy.configure"]
 paper = [
   "node.list",

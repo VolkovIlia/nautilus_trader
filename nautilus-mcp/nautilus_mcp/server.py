@@ -563,6 +563,14 @@ def _register_history(
     return available
 
 
+def _paper_actions(control: list[str], experiments: list[str], writes: list[str]) -> list[str]:
+    if control and experiments:
+        control = control + MATRIX["mcp"]["registry"]
+        if "market.record_start" in writes and "research.strategy_register" in experiments:
+            control = control + MATRIX["mcp"]["python_paper"]
+    return control
+
+
 def register(
     server: FastMCP,
     catalog: Catalog,
@@ -685,8 +693,7 @@ def register(
 
         experiments = research if _research_access(remote=remote) else []
         control = MATRIX["mcp"]["paper"] if paper and paper_principal(remote=remote) else []
-        if control and experiments:
-            control = control + MATRIX["mcp"]["registry"]
+        control = _paper_actions(control, experiments, writes)
 
         return {
             "read": reads,

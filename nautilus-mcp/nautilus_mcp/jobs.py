@@ -185,15 +185,49 @@ RUNNER_FILES = (
     "native_reports.py",
 )
 
+PAPER_RUNNER_FILES = (*RUNNER_FILES, "paper_session.py", "paper_limits.py")
 
-def runner_digest(directory: Path) -> str:
+
+def runner_digest(directory: Path, files: tuple[str, ...] = RUNNER_FILES) -> str:
     """
     Identify the trusted Python files mounted alongside the image.
     """
     digest = hashlib.sha256()
-    for name in RUNNER_FILES:
+    for name in files:
         digest.update(hashlib.sha256((directory / name).read_bytes()).digest())
     return digest.hexdigest()
+
+
+class PaperSession(BaseModel, extra="forbid", frozen=True):
+    """
+    Forward-test an owned strategy on a live recording with virtual RUB.
+    """
+
+    record_id: JobId
+    seconds: int = Field(strict=True, ge=10, le=600)
+    cash_rub: str = Field(pattern=r"^[1-9][0-9]{0,8}$")
+
+    def directory(self, jobs: Path, owner: str) -> Path:
+        """
+        Derive the recorder directory from the authenticated queue owner.
+        """
+        root = (
+            jobs.parent / "recordings" / hashlib.sha256(owner.encode()).hexdigest() / self.record_id
+        )
+        try:
+            state = json.loads((root / "status.json").read_bytes())
+        except OSError:
+            raise ValueError("Unknown recording") from None
+
+        if state["status"] != "running" or state["source"] != "tbank_exchange_stream":
+            raise ValueError("Expected an active exchange recording")
+
+        if not state["series"] or not all(k.endswith("-TQBR.MOEX") for k in state["series"]):
+            raise ValueError("Python forward tests require a TQBR equity panel")
+        end = int(state["started_ns"]) + state["duration_seconds"] * 10**9
+        if time.time_ns() + (self.seconds + 10) * 10**9 > end:
+            raise ValueError("Insufficient recording time remaining")
+        return root
 
 
 class Experiment(BaseModel, extra="forbid"):
@@ -203,6 +237,8 @@ class Experiment(BaseModel, extra="forbid"):
 
     kind: Literal["python"] = "python"
     strategies: list[StrategyRef] = Field(max_length=8)
+
+    paper: PaperSession | None = Field(default=None, exclude_if=lambda v: v is None)
 
     script: str | None = Field(
         default=None,
@@ -221,6 +257,9 @@ class Experiment(BaseModel, extra="forbid"):
         """
         Keep data analysis separate from constructor checks and trade simulation.
         """
+        if self.paper is not None and (self.data is not None or self.script is not None):
+            raise ValueError("Paper sessions require live data only")
+
         if self.script is None:
             if not self.strategies:
                 raise ValueError("Missing strategies")
@@ -477,6 +516,9 @@ class Queue(JobHistory):
             raise ValueError("Expected immutable worker image ID")
         self.native_image = native_image
         self.runner_sha256 = runner_digest(Path(__file__).parent) if native_image else None
+        self.paper_sha256 = (
+            runner_digest(Path(__file__).parent, PAPER_RUNNER_FILES) if native_image else None
+        )
         super().__init__(path, dataset)
         self.archives: dict[str, JobHistory] = {}
 
@@ -579,11 +621,16 @@ class Queue(JobHistory):
             raise ValueError("Unavailable worker image")
         return "native_queued"
 
-    def _initial_status(self, value: Trial | Experiment) -> str:
+    def _initial_status(self, value: Trial | Experiment, principal: str) -> str:
         if isinstance(value, Trial):
             value.window()
-        elif value.image != self.native_image or value.runner_sha256 != self.runner_sha256:
+        elif value.image != self.native_image or value.runner_sha256 != (
+            self.paper_sha256 if value.paper else self.runner_sha256
+        ):
             raise ValueError("Unavailable worker image")
+        elif value.paper:
+            value.paper.directory(self.path, principal)
+            return "native_queued"
         elif value.data is None or value.script is not None:
             return "native_queued"
         return "created"
@@ -613,7 +660,7 @@ class Queue(JobHistory):
                 return Job.model_validate_json(prior[1])
 
             if isinstance(value, (Trial, Experiment)) and action == "create":
-                status = self._initial_status(value)
+                status = self._initial_status(value, principal)
                 job_id = uuid.uuid4().hex
                 db.execute(
                     "INSERT INTO jobs(id,principal,dataset,trial,created,status) "
@@ -624,6 +671,9 @@ class Queue(JobHistory):
                 source = self._get(db, principal, value)
                 if source.status != "completed" or source.result is None:
                     raise ValueError("Expected a completed source job")
+
+                if isinstance(source.trial, Experiment) and source.trial.paper:
+                    raise ValueError("A live paper session cannot be repeated")
                 status = self._queued(source)
                 if isinstance(source.trial, Trial):
                     source.trial.window()
@@ -726,6 +776,22 @@ class Queue(JobHistory):
             if native and not self.native_image:
                 raise ValueError("Missing worker image")
 
+            if native:
+                # A new lease cannot reproduce a lost live observation window.
+                db.execute(
+                    """UPDATE jobs SET status='failed',lease=NULL,expires=NULL,result=?
+                    WHERE dataset=? AND status='native_running' AND expires<=?
+                    AND json_type(trial,'$.paper')='object'""",
+                    (
+                        NativeResult(
+                            metrics={},
+                            error="Paper session lease expired",
+                        ).model_dump_json(),
+                        self.dataset,
+                        now,
+                    ),
+                )
+
             if not native:
                 db.execute(
                     """INSERT INTO worker_polls VALUES(?,?)
@@ -738,7 +804,9 @@ class Queue(JobHistory):
                 """SELECT principal,id FROM jobs WHERE dataset=? AND
                 (status=? OR (status=? AND expires<=?))
                 AND (?=0 OR (json_extract(trial,'$.image')=?
-                AND json_extract(trial,'$.runner_sha256')=?)) ORDER BY created LIMIT 1""",
+                AND json_extract(trial,'$.runner_sha256')=CASE
+                    WHEN json_type(trial,'$.paper')='object' THEN ? ELSE ? END))
+                ORDER BY created LIMIT 1""",
                 (
                     self.dataset,
                     prefix + "queued",
@@ -746,6 +814,7 @@ class Queue(JobHistory):
                     now,
                     native,
                     self.native_image,
+                    self.paper_sha256,
                     self.runner_sha256,
                 ),
             ).fetchone()

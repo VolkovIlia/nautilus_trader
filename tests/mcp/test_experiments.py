@@ -19,6 +19,7 @@ Exercise registered research projects and the shared worker queue through MCP.
 import hashlib
 import json
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from nautilus_mcp.experiments import register_experiments
 from nautilus_mcp.jobs import NativeResult
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import register_jobs
+from nautilus_mcp.paper import register_paper
 from test_research_data import HOUR
 from test_research_data import KEY
 from test_research_data import _write
@@ -406,3 +408,82 @@ async def test_compare_native_equity(
                 {},
             )
         assert (await _call(client, "backtest.compare", ids))["pnl_difference_rub"] == expected
+
+
+@pytest.mark.asyncio
+async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Forward jobs require an owned active recording and never expose its directory.
+    """
+    server = _server(queue)
+    register_paper(server, queue.path.parent / "control", queue=queue)
+    record_id = "f" * 32
+    directory = queue.path.parent / "recordings" / hashlib.sha256(b"stdio").hexdigest() / record_id
+    directory.mkdir(parents=True)
+
+    state = {
+        "status": "running",
+        "source": "tbank_exchange_stream",
+        "series": {"SBER-TQBR.MOEX": {}},
+        "duration_seconds": 120,
+        "started_ns": str(time.time_ns()),
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        args = {
+            "strategy": await _strategy(client),
+            "record_id": record_id,
+            "idempotency_key": "live",
+        }
+
+        assert (await client.call_tool("paper.run_python", args)).isError
+        (directory / "status.json").write_text(json.dumps(state))
+
+        for changes in (
+            {"record_id": "../bad"},
+            {"seconds": 120},
+            {"cash_rub": "0"},
+            {"seconds": False},
+        ):
+            assert (await client.call_tool("paper.run_python", args | changes)).isError
+        job = await _call(client, "paper.run_python", args)
+        assert job["status"] == "queued"
+        assert queue.claim() is None
+
+        def run(root: Path, *_args: object) -> research_worker._Reply:
+            assert queue.paper_sha256 != queue.runner_sha256
+            assert (root / "analysis.py").read_bytes() == Path(research_worker.__file__).with_name(
+                "paper_session.py",
+            ).read_bytes()
+            assert not (root / "status.json").exists()
+            assert (root / "feed").samefile(next(directory.glob("paper-*.ndjson")))
+            assert (
+                json.loads((root / "request.json").read_bytes())["data"]["paper"]["record_id"]
+                == record_id
+            )
+            return research_worker._Reply(metrics={}, artifacts={})
+
+        monkeypatch.setattr(research_worker, "_run", run)
+        assert research_worker.work_once(queue, queue.path.parent)
+        assert not list(directory.glob("paper-*.ndjson"))
+        assert queue.get("stdio", job["job_id"]).result.metrics["mode"] == "paper"
+        abandoned = await _call(client, "paper.run_python", args | {"idempotency_key": "lost"})
+        claimed, lease = queue.claim(native=True)
+        assert claimed.job_id == abandoned["job_id"]
+
+        with closing(sqlite3.connect(queue.path)) as db, db:
+            db.execute("UPDATE jobs SET expires=0 WHERE id=?", (claimed.job_id,))
+
+        assert queue.claim(native=True) is None
+        expired = queue.get("stdio", claimed.job_id)
+        assert expired.status == "failed"
+        assert expired.result.error == "Paper session lease expired"
+        assert queue.heartbeat(claimed.job_id, lease) is None
+        (directory / "status.json").unlink()
+        assert await _call(client, "paper.run_python", args) == job
+        assert (
+            await client.call_tool(
+                "backtest.repeat",
+                {"job_id": job["job_id"], "idempotency_key": "repeat-live"},
+            )
+        ).isError
