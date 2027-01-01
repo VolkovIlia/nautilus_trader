@@ -273,6 +273,19 @@ pub struct TBankDataConfig {
     pub timeout_secs: u64,
 }
 
+/// Observe depth subscriptions without altering publication or retry policy.
+#[derive(Debug)]
+pub struct TBankMonitoredDataConfig {
+    pub base: Box<dyn ClientConfig>,
+    pub diagnostics: crate::grpc::BookDiagnostics,
+}
+
+impl ClientConfig for TBankMonitoredDataConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Outermost online configuration for a bounded initial two-sided quote.
 ///
 /// After stream acknowledgement, request a depth-one snapshot unless a
@@ -1996,6 +2009,8 @@ impl DataClientFactory for TBankDataClientFactory {
         _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
+        let monitored = config.as_any().downcast_ref::<TBankMonitoredDataConfig>();
+        let config = monitored.map_or(config, |policy| policy.base.as_ref());
         let initial = config.as_any().downcast_ref::<TBankInitialQuoteConfig>();
         let config = initial.map_or(config, |policy| policy.base.as_ref());
         let policy = config.as_any().downcast_ref::<TBankBookDataConfig>();
@@ -2061,6 +2076,8 @@ impl DataClientFactory for TBankDataClientFactory {
             Some(policy) => client.with_max_book_age_ns(policy.max_book_age_ns),
             None => client,
         };
+
+        client.book_diagnostics = monitored.map(|policy| policy.diagnostics.clone());
 
         if let Some(initial) = initial {
             anyhow::ensure!(

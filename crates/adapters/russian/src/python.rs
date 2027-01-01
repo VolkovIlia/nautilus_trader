@@ -6871,6 +6871,7 @@ fn with_calendars(
     from_py_object
 )]
 pub struct TBankDataClientConfig {
+    book_diagnostics: crate::grpc::BookDiagnostics,
     dated: Option<std::sync::Arc<TermsBook>>,
     max_book_age_ns: Option<NonZeroU64>,
     initial_quote_max_age_ns: Option<NonZeroU64>,
@@ -6896,6 +6897,7 @@ impl From<TBankDataConfig> for TBankDataClientConfig {
         Self {
             dated: None,
             max_book_age_ns: None,
+            book_diagnostics: crate::grpc::BookDiagnostics::default(),
             initial_quote_max_age_ns: None,
             history: None,
             provider: None,
@@ -6988,6 +6990,7 @@ impl TBankDataClientConfig {
         }
         Ok(Self {
             max_book_age_ns: checked_book_age(max_book_age_ns)?,
+            book_diagnostics: crate::grpc::BookDiagnostics::default(),
             initial_quote_max_age_ns: None,
             dated,
             history: history_cache_policy("T-Bank", cache_directory, offline)?,
@@ -6998,6 +7001,11 @@ impl TBankDataClientConfig {
             token: token.into(),
             timeout_secs,
         })
+    }
+
+    /// Return exchange depth acknowledgements and pre-filter frame counts by instrument.
+    fn book_stream_status_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.book_diagnostics.snapshot()).map_err(to_pyvalue_err)
     }
 
     /// Request one age-limited initial quote after the broker acknowledges the stream.
@@ -11705,13 +11713,14 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                 None => base,
             };
 
-            match config.initial_quote_max_age_ns {
-                Some(max_age_ns) => {
-                    Ok(Box::new(TBankInitialQuoteConfig { base, max_age_ns })
-                        as Box<dyn ClientConfig>)
-                }
-                None => Ok(base),
-            }
+            let base: Box<dyn ClientConfig> = match config.initial_quote_max_age_ns {
+                Some(max_age_ns) => Box::new(TBankInitialQuoteConfig { base, max_age_ns }),
+                None => base,
+            };
+            Ok(Box::new(crate::data::TBankMonitoredDataConfig {
+                base,
+                diagnostics: config.book_diagnostics,
+            }) as Box<dyn ClientConfig>)
         })
         .map_err(to_pyruntime_err)?;
     registry

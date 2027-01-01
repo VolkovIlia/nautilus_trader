@@ -1644,6 +1644,14 @@ async fn wait_for_exchange(
             return Ok(paused);
         }
 
+        if policy == PausePolicy::Book
+            && let Some(diag) = &client.book_diagnostics
+        {
+            diag.update(&mapping.instrument.to_string(), |row| {
+                row.waiting_for_exchange = true;
+            });
+        }
+
         if !paused {
             log::info!(
                 "T-Bank exchange paused for {} ({})",
@@ -1706,7 +1714,16 @@ async fn run(
     };
     let mut last = None;
 
+    let diagnostics = client
+        .book_diagnostics
+        .as_ref()
+        .filter(|_| consumer == Consumer::Depth);
+    let key = mapping.instrument.to_string();
+
     'session: loop {
+        if let Some(diag) = diagnostics {
+            diag.opening(&key);
+        }
         let mut regression = None;
         let session = tokio::select! {
             biased;
@@ -1716,6 +1733,9 @@ async fn run(
 
         match session {
             Ok(mut stream) => {
+                if let Some(diag) = diagnostics {
+                    stream.monitor(diag.clone(), key.clone());
+                }
                 let Some(transport) = Session::open(&publication) else {
                     return;
                 };
@@ -1799,11 +1819,25 @@ async fn run(
                                     );
                                     continue;
                                 }
-                                Ok(_) => anyhow::anyhow!(
-                                    "T-Bank idle book differs from REST for {}",
-                                    mapping.instrument
-                                ),
-                                Err(e) => e.context("T-Bank idle book verification failed"),
+                                Ok(_) => {
+                                    if let Some(diag) = diagnostics {
+                                        diag.update(&key, |row| {
+                                            row.last_error = Some("idle_book_differs_from_rest");
+                                        });
+                                    }
+                                    anyhow::anyhow!(
+                                        "T-Bank idle book differs from REST for {}",
+                                        mapping.instrument
+                                    )
+                                }
+                                Err(e) => {
+                                    if let Some(diag) = diagnostics {
+                                        diag.update(&key, |row| {
+                                            row.last_error = Some("idle_check_failed");
+                                        });
+                                    }
+                                    e.context("T-Bank idle book verification failed")
+                                }
                             }
                         }
                         // Do not publish auction crosses or spend the retry budget
@@ -1819,6 +1853,9 @@ async fn run(
                         }
                     };
 
+                    if let Some(diag) = diagnostics {
+                        diag.update(&key, |row| row.acknowledged = false);
+                    }
                     drop(stream);
                     drop(transport);
                     {
@@ -1848,7 +1885,12 @@ async fn run(
                     break;
                 }
             }
-            Err(e) => log::warn!("T-Bank subscription connection failed: {e:#}"),
+            Err(e) => {
+                if let Some(diag) = diagnostics {
+                    diag.update(&key, |row| row.last_error = Some("connection_failed"));
+                }
+                log::warn!("T-Bank subscription connection failed: {e:#}");
+            }
         }
         let delay = {
             let Ok(mut state) = publication.lock() else {

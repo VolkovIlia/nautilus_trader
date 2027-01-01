@@ -423,7 +423,11 @@ async def test_record_stop_empty_stream(
     """
     _, client, lock = feed
     server = FastMCP()
-    monkeypatch.setattr(subscriptions, "_data_node", lambda *_: Mock())
+    monkeypatch.setattr(
+        subscriptions,
+        "_data_node",
+        lambda *_: (Mock(), Mock(book_stream_status_json=Mock(return_value="{}"))),
+    )
 
     async def wait_for_stop(node, actor, stop):
         while not stop.is_set():
@@ -625,3 +629,101 @@ def test_record_trade_only_recovery(tmp_path: Path, share_definition: dict) -> N
     next(root.rglob("*.parquet")).write_bytes(b"damaged")
     with pytest.raises(ValueError, match="differs from checkpoint"):
         recording._recover(tmp_path, jobs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_returns", [False, True])
+async def test_record_rest_isolation(
+    tmp_path: Path,
+    share_definition: dict,
+    *,
+    stream_returns: bool,
+) -> None:
+    """
+    Recover only verified snapshots and never publish them in the exchange panel.
+    """
+    provider, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    key = shares[0].id
+    jobs = tmp_path / "jobs.db"
+    state = {"series": {str(key): recording._empty_series()}, "status": "running", "limit": 10}
+    actor = recording._DepthRecorder([key], tmp_path, state)
+    client = Mock(spec=TBankHistoryClient)
+    fallback = recording._Fallback(actor, provider, client)
+    actor.fallback = fallback
+    actor.catalog.write_instruments(shares)
+    fallback.capture.catalog.write_instruments(shares)
+    actor.last_stream[key] = time.monotonic() - 10
+    recording._save(tmp_path, state)
+    now = time.time_ns()
+
+    client.order_book_depth = AsyncMock(
+        side_effect=[
+            RuntimeError("secret-token"),
+            _depth(key, now - 90_000_000_000),
+            _depth(key, now - 500),
+            _depth(key, now - 500),
+            _depth(key, now - 400),
+        ],
+    )
+
+    await fallback.sample(actor, key)
+    row = state["fallback"]["series"][str(key)]
+    assert row["last_error"] == "snapshot_unavailable"
+    assert "secret-token" not in json.dumps(state)
+    await fallback.sample(actor, key)
+    assert row["last_error"] == "invalid_or_stale_snapshot"
+    await fallback.sample(actor, key)
+    fallback.capture.flush()
+    await fallback.sample(actor, key)
+    await fallback.sample(actor, key)
+    assert row["depth"] == 2
+    assert row["unchanged_or_older"] == 1
+    assert state["series"][str(key)]["depth"] == 0
+    if stream_returns:
+        actor.on_book_depth(_depth(key, now - 200))
+        actor.flush()
+    recording._recover(tmp_path, jobs)
+    recovered = json.loads((tmp_path / "status.json").read_bytes())
+    assert recovered["recovered"]
+    assert recovered["fallback"]["checkpoint_depth"] == 1
+    assert recovered["data_source"] == ("tbank_exchange_stream" if stream_returns else "tbank_rest")
+    actor.publish(jobs)
+    assert row["requests"] == 5
+    assert state["fallback"]["source"] == "tbank_rest"
+    assert state["fallback"]["checkpoint_depth"] == 2
+    assert state["status"] == "published"
+    assert state["stream_status"] == ("published" if stream_returns else "empty")
+    assert state["data_source"] == recovered["data_source"]
+    root = tmp_path / "catalog-revisions"
+    stream = ParquetDataCatalog(str(root / state["data"]["catalog_revision"]))
+    rest = ParquetDataCatalog(str(root / state["fallback"]["data"]["catalog_revision"]))
+    assert [r.ts_init for r in rest.query_quotes([str(key)])] == [now - 500, now - 400]
+    assert [r.ts_init for r in stream.query_quotes([str(key)])] == (
+        [now - 200] if stream_returns else [now - 500, now - 400]
+    )
+
+
+@pytest.mark.asyncio
+async def test_record_stream_preempts_pending_rest(
+    tmp_path: Path,
+    provider: TBankInstrumentProvider,
+) -> None:
+    """
+    Discard a pending REST response after a live exchange update.
+    """
+    state = {"series": {str(KEY): recording._empty_series()}, "limit": 5}
+    actor = recording._DepthRecorder([KEY], tmp_path, state)
+    client = Mock(spec=TBankHistoryClient)
+    actor.last_stream[KEY] = time.monotonic() - 10
+
+    async def snapshot(*args: object, **kwargs: object) -> OrderBookDepth:
+        now = time.time_ns()
+        actor.on_book_depth(_depth(KEY, now - 1))
+        return _depth(KEY, now)
+
+    client.order_book_depth = AsyncMock(side_effect=snapshot)
+    actor.fallback = recording._Fallback(actor, provider, client)
+    await actor.fallback.sample(actor, KEY)
+    assert actor.count == 1
+    assert actor.fallback.capture.count == 0
+    assert not actor.quiet(KEY, time.monotonic())

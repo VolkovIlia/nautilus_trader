@@ -49,6 +49,8 @@ from nautilus_mcp.research_data import SeriesSpec
 from nautilus_mcp.research_data import _validate_files
 from nautilus_mcp.research_data import resolve_data
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+from nautilus_trader.adapters.russian import TBankDataClientConfig
+from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.common import DataActor
 from nautilus_trader.live import LiveNode
@@ -64,7 +66,10 @@ _FLUSH_COUNT = 2048
 _FLUSH_SECONDS = 30
 _SAVE_SECONDS = 2
 SelectionReader = Callable[[list[str]], Awaitable[tuple[str, list[InstrumentId]]]]
-NodeFactory = Callable[[TBankInstrumentProvider, SecretStr, list], LiveNode]
+NodeFactory = Callable[
+    [TBankInstrumentProvider, SecretStr, list],
+    tuple[LiveNode, TBankDataClientConfig],
+]
 
 
 def _save(root: Path, state: dict, name: str = "status") -> None:
@@ -174,17 +179,51 @@ def _publish_checkpoint(root: Path, jobs: Path) -> dict:
     return state
 
 
+def _finish(state: dict, fallback: dict) -> None:
+    state["stream_status"] = state["status"]
+    state["fallback"] = fallback
+    if "data" in state:
+        state["data_source"] = "tbank_exchange_stream"
+    elif "data" in fallback:
+        state["data_source"] = "tbank_rest"
+        state["data"] = fallback["data"]
+        state["status"] = "published"
+    elif fallback["status"] == "incomplete" and state["status"] == "empty":
+        state["status"] = "incomplete"
+
+
 def _recover(root: Path, jobs: Path) -> None:
-    state = _publish_checkpoint(root, jobs)
+    if (root / "checkpoint.json").is_file():
+        state = _publish_checkpoint(root, jobs)
+    else:
+        state = json.loads((root / "status.json").read_bytes())
+        state["series"] = {key: _empty_series() for key in state["series"]}
+        state["status"] = "empty"
+
+    if (root / "rest" / "checkpoint.json").is_file():
+        _finish(state, _publish_checkpoint(root / "rest", jobs))
+    else:
+        state.pop("fallback", None)
+        if "data" in state:
+            state["data_source"] = "tbank_exchange_stream"
     state["recovered"] = True
     state["recovered_ns"] = str(time.time_ns())
     _save(root, state)
 
 
-class _DepthRecorder(DataActor):
-    def __new__(cls, *_args: object, **_kwargs: object) -> Self:
-        return super().__new__(cls)
+def _empty_series() -> dict:
+    return {
+        "depth": 0,
+        "quotes": 0,
+        "trades": 0,
+        "last_trade_ns": "0",
+        "max_trade_gap_ns": "0",
+        "last_ns": "0",
+        "max_gap_ns": "0",
+    }
 
+
+class _Capture:
     def __init__(self, keys: list[InstrumentId], root: Path, state: dict) -> None:
         super().__init__()
         self.keys = keys
@@ -202,23 +241,6 @@ class _DepthRecorder(DataActor):
         self.flushed = 0
         self.last_flush = time.monotonic()
         self.saved = 0.0
-
-    def on_start(self) -> None:
-        self.failed = True
-        definitions = [self.cache.instrument(key) for key in self.keys]
-        if any(item is None for item in definitions):
-            return
-        self.catalog.write_instruments(definitions)
-        self.subscribe_book_depth(self.keys, BookType.L2_MBP, depth=10, client_id=TBANK_CLIENT_ID)
-        self.subscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
-        self.progress["started_ns"] = str(time.time_ns())
-        self.started = True
-        self.failed = False
-
-    def on_stop(self) -> None:
-        if self.started:
-            self.unsubscribe_book_depth(self.keys, client_id=TBANK_CLIENT_ID)
-            self.unsubscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
 
     def at_limit(self) -> bool:
         return max(self.count, self.trade_count) >= self.progress["limit"]
@@ -344,9 +366,165 @@ class _DepthRecorder(DataActor):
         self.flush()
 
         if self.flushed:
-            self.progress.update(_publish_checkpoint(self.root, jobs))
+            published = _publish_checkpoint(self.root, jobs)
+            for name in ("data", "streams", "status", "joint_data"):
+                if name in published:
+                    self.progress[name] = published[name]
         else:
             self.progress["status"] = "empty"
+
+
+_QUIET_SECONDS = 5
+_MAX_AGE_NS = 60_000_000_000
+
+
+class _Fallback:
+    """
+    Collect REST snapshots independently of the exchange subscription.
+    """
+
+    def __init__(
+        self,
+        actor: "_DepthRecorder",
+        provider: TBankInstrumentProvider,
+        client: TBankHistoryClient,
+    ) -> None:
+        self.provider = provider
+        self.client = client
+        root = actor.root / "rest"
+        root.mkdir(mode=0o700)
+
+        state = {
+            "source": "tbank_rest",
+            "status": "waiting",
+            "limit": actor.progress["limit"],
+            "series": {str(key): _empty_series() for key in actor.keys},
+        }
+
+        actor.progress["fallback"] = state
+        self.capture = _Capture(actor.keys, root, state)
+        self.due: dict[InstrumentId, float] = {}
+        self.index = 0
+
+    async def poll(self, actor: "_DepthRecorder", stop: threading.Event) -> None:
+        while not stop.is_set() and not actor.at_limit():
+            key = actor.keys[self.index]
+            self.index = (self.index + 1) % len(actor.keys)
+            now = time.monotonic()
+            if now >= self.due.get(key, 0) and actor.quiet(key, now):
+                self.due[key] = now + _QUIET_SECONDS
+                await self.sample(actor, key)
+            await asyncio.sleep(0.5)
+
+    async def sample(self, actor: "_DepthRecorder", key: InstrumentId) -> None:
+        row = self.capture.progress["series"][str(key)]
+        row["requests"] = row.get("requests", 0) + 1
+        self.capture.progress["status"] = "sampling"
+        try:
+            async with asyncio.timeout(4):
+                depth = await self.client.order_book_depth(
+                    self.provider,
+                    key,
+                    10,
+                    max_book_age_ns=_MAX_AGE_NS,
+                )
+        except TimeoutError:
+            row["last_error"] = "snapshot_timeout"
+            return
+        except (OSError, ValueError, RuntimeError) as e:
+            if str(e).startswith("stale T-Bank order book"):
+                row["last_error"] = "stale_snapshot"
+            elif str(e) == "T-Bank order book unavailable: empty book without exchange timestamp":
+                row["last_error"] = "no_timestamped_book"
+            else:
+                row["last_error"] = "snapshot_unavailable"
+            return
+
+        if not actor.quiet(key, time.monotonic()) or actor.at_limit():
+            return
+        now = time.time_ns()
+
+        if (
+            depth.instrument_id != key
+            or not 0 < depth.ts_event <= depth.ts_init <= now
+            or now - depth.ts_event > _MAX_AGE_NS
+        ):
+            row["last_error"] = "invalid_or_stale_snapshot"
+            return
+
+        if depth.ts_event <= int(row.get("last_event_ns", 0)) or depth.ts_init <= int(
+            row["last_ns"],
+        ):
+            row["unchanged_or_older"] = row.get("unchanged_or_older", 0) + 1
+            return
+        self.capture.on_book_depth(depth)
+        row["last_event_ns"] = str(depth.ts_event)
+
+
+class _DepthRecorder(_Capture, DataActor):
+    def __new__(cls, *_args: object, **_kwargs: object) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, keys: list[InstrumentId], root: Path, state: dict) -> None:
+        super().__init__(keys, root, state)
+        self.stream_config: TBankDataClientConfig | None = None
+        self.fallback: _Fallback | None = None
+        self.last_stream: dict[InstrumentId, float] = {}
+
+    def quiet(self, key: InstrumentId, now: float) -> bool:
+        return now - self.last_stream.get(key, now) >= _QUIET_SECONDS
+
+    def on_book_depth(self, depth: OrderBookDepth) -> None:
+        self.last_stream[depth.instrument_id] = time.monotonic()
+        super().on_book_depth(depth)
+
+    def at_limit(self) -> bool:
+        rest = self.fallback.capture.count if self.fallback else 0
+        return super().at_limit() or self.count + rest >= self.progress["limit"]
+
+    def diagnostics(self) -> None:
+        if self.stream_config is not None:
+            self.progress["book_streams"] = json.loads(self.stream_config.book_stream_status_json())
+
+    def checkpoint(self, now: float) -> None:
+        if now - self.saved >= _SAVE_SECONDS:
+            self.diagnostics()
+
+        if self.fallback:
+            self.fallback.capture.checkpoint(now)
+        super().checkpoint(now)
+
+    def publish(self, jobs: Path) -> None:
+        super().publish(jobs)
+        if self.fallback:
+            self.fallback.capture.publish(jobs)
+            _finish(self.progress, self.fallback.capture.progress)
+
+    def on_start(self) -> None:
+        self.failed = True
+        definitions = [self.cache.instrument(key) for key in self.keys]
+        if any(item is None for item in definitions):
+            return
+        self.catalog.write_instruments(definitions)
+        if self.fallback:
+            self.fallback.capture.catalog.write_instruments(definitions)
+        self.subscribe_book_depth(self.keys, BookType.L2_MBP, depth=10, client_id=TBANK_CLIENT_ID)
+        self.subscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
+        self.last_stream = dict.fromkeys(self.keys, time.monotonic())
+        self.progress["started_ns"] = str(time.time_ns())
+        self.started = True
+        self.failed = False
+
+    def on_stop(self) -> None:
+        if self.started:
+            self.unsubscribe_book_depth(self.keys, client_id=TBANK_CLIENT_ID)
+            self.unsubscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
+
+
+def _start_polling(actor: _DepthRecorder, stop: threading.Event) -> asyncio.Task[None] | None:
+    if actor.fallback:
+        return asyncio.create_task(actor.fallback.poll(actor, stop))
+    return None
 
 
 async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event) -> None:
@@ -354,6 +532,7 @@ async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event)
     handle = node.handle()
     task = asyncio.create_task(node.run_async())
     startup = time.monotonic() + 20
+    polling = None
     deadline = None
     try:
         while not task.done():
@@ -368,6 +547,10 @@ async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event)
                 if deadline is None:
                     deadline = now + actor.progress["duration_seconds"]
                     actor.progress["status"] = "running"
+                    polling = _start_polling(actor, stop)
+
+                if polling and polling.done():
+                    polling.result()
 
                 if now >= deadline:
                     break
@@ -378,6 +561,10 @@ async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event)
             raise RuntimeError("Live node exited unexpectedly")
     finally:
         handle.stop()
+
+        if polling:
+            polling.cancel()
+            await asyncio.gather(polling, return_exceptions=True)
         await task
 
     if actor.failed:
@@ -416,17 +603,27 @@ class _Recording:
         try:
             provider = TBankInstrumentProvider.from_snapshot_json(snapshot)
             actor = _DepthRecorder([provider.id_by_uid(uid) for uid in state["uids"]], root, state)
-            node = self.factory(provider, self.token, [])
+
+            actor.fallback = _Fallback(
+                actor,
+                provider,
+                TBankHistoryClient("sandbox", self.token.get_secret_value(), 4),
+            )
+
+            node, actor.stream_config = self.factory(provider, self.token, [])
             try:
                 asyncio.run(_observe(node, actor, self.stop))
             finally:
                 node.dispose()
+                actor.diagnostics()
             actor.publish(self.jobs)
 
-            if state.get("streams"):
+            if state.get("streams") or state["fallback"].get("streams"):
                 _save(root, state)
                 shutil.rmtree(root / "capture", ignore_errors=True)
+                shutil.rmtree(root / "rest" / "capture", ignore_errors=True)
         except Exception:  # noqa: BLE001 - Do not expose credentials or vendor exceptions
+            state["last_error"] = "recording_" + state["status"] + "_failed"
             state["status"] = "failed"
         finally:
             state["ended_ns"] = str(time.time_ns())
@@ -440,9 +637,14 @@ class _Recording:
             root != self.active or not self.worker or not self.worker.is_alive()
         ):
             state["status"] = "interrupted"
-        state["checkpoint_available"] = (
-            state["status"] in {"interrupted", "failed"} and (root / "checkpoint.json").is_file()
+        state["checkpoint_available"] = state["status"] in {"interrupted", "failed"} and any(
+            (folder / "checkpoint.json").is_file() for folder in (root, root / "rest")
         )
+
+        if "fallback" in state:
+            fallback = state["fallback"]
+            stamps = [int(row["last_ns"]) for row in fallback["series"].values()]
+            fallback["receipt_skew_ns"] = str(max(stamps) - min(stamps)) if all(stamps) else None
         latest = [int(row["last_ns"]) for row in state["series"].values()]
         state["receipt_skew_ns"] = str(max(latest) - min(latest)) if all(latest) else None
         trades = [int(row.get("last_trade_ns", 0)) for row in state["series"].values()]
@@ -459,7 +661,8 @@ class _Recording:
         """
         Record L2, two-sided quotes and trades for 1-8 sandbox UIDs.
 
-        Stop when either total depth updates or total trades reaches limit. Poll
+        After five seconds without depth, poll REST into a separate revision. Stop when
+        either combined depth updates or total trades reaches limit. Poll
         market.record_status for independent streams, depth data and joint_data when
         both feeds overlap on all instruments. Use with research.run_python. Silence
         does not establish a healthy feed. Recording ends on server restart.
@@ -488,18 +691,8 @@ class _Recording:
                 **args,
                 record_id=record_id,
                 status="starting",
-                series={
-                    str(key): {
-                        "depth": 0,
-                        "quotes": 0,
-                        "trades": 0,
-                        "last_trade_ns": "0",
-                        "max_trade_gap_ns": "0",
-                        "last_ns": "0",
-                        "max_gap_ns": "0",
-                    }
-                    for key in keys
-                },
+                source="tbank_exchange_stream",
+                series={str(key): _empty_series() for key in keys},
             )
             root.mkdir(mode=0o700, parents=True)
             _save(root, state)
@@ -517,7 +710,12 @@ class _Recording:
 
     async def record_status(self, record_id: JobId) -> dict[str, JsonValue]:
         """
-        Read depth, public trades, receipt skew, gaps and published selections.
+        Read broker acknowledgements, raw book frames, errors and capture counts.
+
+        book_streams counts gRPC messages before validation. acknowledgements counts
+        verified subscriptions. series covers exchange streams only. fallback holds
+        separate REST observations. Check data_source before replay.
+
         """
         return self.read(self.directory(record_id))
 

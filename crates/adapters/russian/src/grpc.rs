@@ -242,6 +242,50 @@ fn orders(
         .collect()
 }
 
+/// Per-instrument observations for depth subscriptions on one data client.
+/// No tokens, subscription IDs or provider error bodies are retained.
+#[derive(Clone, Debug, Default)]
+pub struct BookDiagnostics(Arc<std::sync::Mutex<std::collections::BTreeMap<String, BookStatus>>>);
+
+/// Frame counts span reconnects. Acknowledgement applies only to the latest attempt.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct BookStatus {
+    pub attempts: u64,
+    pub acknowledged: bool,
+    pub acknowledgements: u64,
+    pub messages: u64,
+    pub books: u64,
+    pub pings: u64,
+    pub waiting_for_exchange: bool,
+    pub last_error: Option<&'static str>,
+}
+
+impl BookDiagnostics {
+    /// Copies the latest observations without holding a lock across network I/O.
+    #[must_use]
+    pub fn snapshot(&self) -> std::collections::BTreeMap<String, BookStatus> {
+        self.0.lock().map_or_default(|rows| rows.clone())
+    }
+
+    pub(crate) fn update(&self, key: &str, update: impl FnOnce(&mut BookStatus)) {
+        if let Ok(mut rows) = self.0.lock() {
+            if let Some(row) = rows.get_mut(key) {
+                update(row);
+            } else {
+                update(rows.entry(key.to_owned()).or_default());
+            }
+        }
+    }
+
+    pub(crate) fn opening(&self, key: &str) {
+        self.update(key, |row| {
+            row.attempts += 1;
+            row.waiting_for_exchange = false;
+            row.acknowledged = false;
+        });
+    }
+}
+
 /// The transport acknowledgement identity of this fixed subscription.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionIdentity {
@@ -251,6 +295,7 @@ pub struct SubscriptionIdentity {
 
 #[derive(Debug)]
 struct Gate {
+    diagnostics: Option<(BookDiagnostics, String)>,
     terms: Option<Arc<TermsBook>>,
     max_book_age_ns: Option<NonZeroU64>,
     mapping: MarketMapping,
@@ -264,6 +309,7 @@ struct Gate {
 impl Gate {
     fn new(mapping: MarketMapping, depth: usize) -> Self {
         Self {
+            diagnostics: None,
             mapping,
             depth,
             max_book_age_ns: None,
@@ -272,6 +318,16 @@ impl Gate {
             last_event: None,
             last_ping: None,
             failed: false,
+        }
+    }
+
+    fn received(&self, response: &wire::Response) {
+        if let Some((diagnostics, key)) = &self.diagnostics {
+            diagnostics.update(key, |row| {
+                row.messages += 1;
+                row.books += u64::from(response.book.is_some());
+                row.pings += u64::from(response.ping.is_some());
+            });
         }
     }
 
@@ -294,7 +350,26 @@ impl Gate {
         received: UnixNanos,
     ) -> anyhow::Result<Option<MarketSnapshot>> {
         anyhow::ensure!(!self.failed, "subscription session has failed");
+        let ack = response.ack.is_some();
         let result = self.accept_inner(response, received);
+        if (ack || result.is_err())
+            && let Some((diagnostics, key)) = &self.diagnostics
+        {
+            diagnostics.update(key, |row| {
+                if result.is_err() {
+                    row.last_error = Some(if ack {
+                        "ack_rejected"
+                    } else {
+                        "frame_rejected"
+                    });
+                    row.acknowledged = false;
+                } else if ack {
+                    row.acknowledged = true;
+                    row.acknowledgements += 1;
+                }
+            });
+        }
+
         if result.is_err() {
             self.failed = true;
             self.identity = None;
@@ -532,6 +607,10 @@ impl Debug for BookStream {
 }
 
 impl BookStream {
+    pub(crate) fn monitor(&mut self, diagnostics: BookDiagnostics, key: String) {
+        self.gate.diagnostics = Some((diagnostics, key));
+    }
+
     pub(crate) fn set_terms(&mut self, terms: Option<Arc<TermsBook>>) {
         self.gate.terms = terms;
     }
@@ -604,6 +683,7 @@ impl BookStream {
                     })?
                     .context("T-Bank stream ended")?;
 
+                self.gate.received(&response);
                 processing_frame = true;
                 let init = stream_init_time(
                     response
@@ -642,8 +722,22 @@ impl BookStream {
                 Ok(None)
             }
             other => {
+                let rejected = self.gate.failed;
                 self.gate.failed = true;
                 let acknowledged = self.gate.identity.take().is_some();
+                if let Some((diagnostics, key)) = &self.gate.diagnostics {
+                    diagnostics.update(key, |row| {
+                        row.acknowledged = false;
+                        if !rejected {
+                            row.last_error = Some(match &other {
+                                Err(_) if acknowledged => "snapshot_timeout",
+                                Err(_) => "ack_timeout",
+                                _ if processing_frame => "frame_rejected",
+                                _ => "stream_interrupted",
+                            });
+                        }
+                    });
+                }
 
                 match other {
                     Ok(Err(e)) => Err(e),
@@ -715,6 +809,31 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[rstest::rstest]
+    fn diagnostics_require_matching_ack_and_count_rejected_frames() {
+        let diag = BookDiagnostics::default();
+        let key = "SBER.MOEX";
+        diag.opening(key);
+        let mut gate = Gate::new(mapping(), 1);
+        gate.diagnostics = Some((diag.clone(), key.into()));
+        let received = UnixNanos::from(11_000_000_000_u64);
+        gate.received(&ack());
+        gate.accept(ack(), received).unwrap();
+        assert!(diag.snapshot()[key].acknowledged);
+        let mut bad = book();
+        bad.book.as_mut().unwrap().source = 2;
+        gate.received(&bad);
+        assert!(gate.accept(bad, received).is_err());
+        diag.opening(key);
+        let row = &diag.snapshot()[key];
+        assert!(!row.acknowledged);
+        assert_eq!(
+            (row.attempts, row.acknowledgements, row.messages, row.books),
+            (2, 1, 2, 1)
+        );
+        assert_eq!(row.last_error, Some("frame_rejected"));
     }
 
     #[rstest::rstest]

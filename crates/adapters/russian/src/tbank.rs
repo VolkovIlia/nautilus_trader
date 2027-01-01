@@ -530,6 +530,7 @@ impl CandleHistory {
 
 #[derive(Clone, Debug)]
 pub struct TBankClient {
+    pub(crate) book_diagnostics: Option<crate::grpc::BookDiagnostics>,
     pub(crate) cash_preview_value_limit: Option<i128>,
     pub(crate) snapshot_terms: Option<std::sync::Arc<TermsBook>>,
     pub(crate) max_book_age_ns: Option<NonZeroU64>,
@@ -1857,6 +1858,7 @@ impl TBankClient {
             "invalid API token"
         );
         Ok(Self {
+            book_diagnostics: None,
             direct_lookups: false,
             cash_preview_value_limit: None,
             http: transport(timeout_secs)?,

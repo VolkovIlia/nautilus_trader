@@ -70,6 +70,16 @@ The `provider` module implements the UID/board/currency/lot/tick cross-check pat
 
 The T-Bank factory supports native `SubscribeQuotes`, `SubscribeBookDepth` and `SubscribeBookDeltas` on independent fixed-depth streams. [Managed L2 books](PARITY.md#managed-l2-books) receive complete snapshot batches. Each new session waits for an exact acknowledgement and a consistent full book. Up to three consecutive reconnects use exponential delays. An advancing usable book after the first usable snapshot restores the retry budget. Unsubscribing stops further publication. Previously queued events may still arrive. Reconnection cannot reconstruct changes between snapshots, and cached quotes may be stale. Strategies must enforce freshness.
 
+Rust clients can wrap the data configuration in `TBankMonitoredDataConfig`
+and retain a clone of `BookDiagnostics` to call `snapshot()`. Python clients
+can read `book_stream_status_json()` on the same `TBankDataClientConfig` used
+to build the node. Use one configuration per node. The counters cover
+`SubscribeBookDepth` only. Received frame and image counts precede validation.
+The acknowledgement count requires the expected exchange, UID and depth.
+A paused session can retain previous acknowledgements while
+`waiting_for_exchange` is true. These diagnostics do not establish permission
+to trade or continuous book coverage.
+
 ## Exchange candle and trade streams
 
 Native fixed gRPC streams require exchange-only source and matching ACK. Closed candle timestamps represent the interval end. Anonymous trades preserve multiplicity without fabricating stable venue IDs. Failure invalidates the session; reconnection cannot prove continuity.

@@ -684,6 +684,28 @@ or earlier when either depth updates or trades across the panel reach
 `limit` (maximum 250,000 per channel).
 Use `market.record_status` with the returned `record_id` for current books,
 counts, longest observed receipt intervals and skew between last receipts.
+In `book_streams`, check each instrument's `attempts`, `acknowledgements`,
+`acknowledged`, `messages`, `books`, `pings`, `waiting_for_exchange` and
+`last_error`. Counts cover the depth RPC across reconnects and include
+received frames before validation. Only matching exchange acknowledgements
+count. The latest status describes the last observed session. A ping does
+not establish fresh liquidity. Dealer trading can coexist with a paused
+exchange stream.
+
+After five seconds without depth on a listing, the recorder requests a
+ten-level REST snapshot at most once per five seconds per listing, with
+one request in flight across the panel. It discards responses overtaken
+by a stream update, non-advancing exchange times and images older than
+60 seconds. REST is sampled liquidity of unverified venue origin. It never
+updates the strategy cache, authorizes a trade or restores stream continuity.
+
+Check `data_source` before using `data`. The exchange panel takes priority.
+When only the REST panel is complete, `data_source=tbank_rest`.
+`stream_status`, `series`, `streams` and `joint_data` always describe the
+exchange subscription. `fallback.series`, `fallback.streams` and
+`fallback.data` describe the separate REST revision. A single missing
+listing can prevent a panel while leaving individual streams available.
+The depth limit counts both sources. Their receipt skew is separate.
 Receipts retain their individual timestamps. Gaps do not establish packet
 loss. Use `market.record_stop` to request early publication and keep polling.
 

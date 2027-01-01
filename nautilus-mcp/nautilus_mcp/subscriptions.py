@@ -190,10 +190,14 @@ def _node(actor: _Collector) -> LiveNode:
     if actor.bar_type is not None:
         mappings.append(actor.provider.bar_mapping(actor.bar_type))
 
-    return _data_node(actor.provider, actor.request.token, mappings)
+    return _data_node(actor.provider, actor.request.token, mappings)[0]
 
 
-def _data_node(provider: TBankInstrumentProvider, token: SecretStr, mappings: list) -> LiveNode:
+def _data_node(
+    provider: TBankInstrumentProvider,
+    token: SecretStr,
+    mappings: list,
+) -> tuple[LiveNode, TBankDataClientConfig]:
     config = TBankDataClientConfig(
         mappings,
         "sandbox",
@@ -212,7 +216,8 @@ def _data_node(provider: TBankInstrumentProvider, token: SecretStr, mappings: li
         .with_timeout_portfolio_secs(5)
         .with_delay_post_stop_secs(0)
         .add_data_client(None, TBankDataClientFactory(), config)
-        .build()
+        .build(),
+        config,
     )
 
 

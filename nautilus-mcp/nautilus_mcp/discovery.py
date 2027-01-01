@@ -108,7 +108,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "corporate_actions.amortization": "Check nominal intervals. Verify payments separately.",
         "market.batch_status": "Verify the board, listing UID, order permissions and timestamp.",
         "market.record_start": "Record L2 and trades for up to eight sandbox instruments.",
-        "market.record_status": "Check latest depth, gaps and cross-instrument receipt skew.",
+        "market.record_status": "Check broker ACKs, frame counts, errors and REST snapshots.",
         "market.record_stop": "Stop recording and poll for publication.",
         "market.subscriptions": "Collect a bounded live sample. Empty streams are inconclusive.",
         "market.current_quotes": "Check the bid and ask age before using the spread.",
