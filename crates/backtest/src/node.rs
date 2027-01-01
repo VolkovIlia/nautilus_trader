@@ -886,8 +886,15 @@ fn run_streaming(
                     })
                 }))
             } else {
-                let batches =
-                    dispatch_batch_query(catalog, data_config, start, end, QueryMode::Replay)?;
+                let batches = dispatch_batch_query(
+                    catalog,
+                    data_config,
+                    start,
+                    end,
+                    QueryMode::Replay,
+                    matches!(data_config.data_type(), NautilusDataType::Custom { .. })
+                        .then_some(chunk_size),
+                )?;
                 Box::new(batches.map(|item| item.map(ReplayBatch::Typed)))
             };
 
@@ -1199,7 +1206,7 @@ fn dispatch_query(
     end: Option<UnixNanos>,
     mode: QueryMode,
 ) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<Data>>>> {
-    let batches = dispatch_batch_query(catalog, config, start, end, mode)?;
+    let batches = dispatch_batch_query(catalog, config, start, end, mode, None)?;
 
     let rows = batches
         .map(|batch| batch.map(|batch| batch.to_data_vec_for_compat()))
@@ -1257,11 +1264,12 @@ fn dispatch_batch_query(
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
     mode: QueryMode,
+    chunk_size: Option<usize>,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<DataBatch>> + use<>> {
     catalog.reset_session();
     let query = build_catalog_query(config, start, end, mode);
     let start = max_opt(config.start_time(), start);
-    let mut session = catalog.query_batch_session(&query, None)?;
+    let mut session = catalog.query_batch_session(&query, chunk_size)?;
     let mut failed = false;
     Ok(std::iter::from_fn(move || {
         if failed {

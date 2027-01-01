@@ -454,11 +454,9 @@ impl ParquetDataCatalog {
     pub(crate) fn clear_session_tables(&mut self) {
         self.session.clear_registered_tables();
     }
-}
 
-impl CatalogReader for ParquetDataCatalog {
-    fn fork_query_catalog(&self) -> anyhow::Result<Option<DataCatalog>> {
-        Ok(Some(Box::new(Self {
+    fn fork_reader(&self) -> Self {
+        Self {
             base_path: self.base_path.clone(),
             original_uri: self.original_uri.clone(),
             object_store: self.object_store.clone(),
@@ -466,7 +464,13 @@ impl CatalogReader for ParquetDataCatalog {
             batch_size: self.batch_size,
             compression: self.compression,
             max_row_group_size: self.max_row_group_size,
-        })))
+        }
+    }
+}
+
+impl CatalogReader for ParquetDataCatalog {
+    fn fork_query_catalog(&self) -> anyhow::Result<Option<DataCatalog>> {
+        Ok(Some(Box::new(self.fork_reader())))
     }
 
     fn query_batch_session(
@@ -485,9 +489,12 @@ impl CatalogReader for ParquetDataCatalog {
                         )?;
                         Ok(Box::new(TypedDataBatchSession::new(pages, chunk_size)) as DataBatchQueryResult)
                     },)+
+                    NautilusDataType::Custom { type_name } => {
+                        let pages = self.query_custom_pages(query, type_name, chunk_size)?;
+                        Ok(Box::new(TypedDataBatchSession::new(pages, chunk_size)))
+                    }
                     _ => match self.query_batch(query)? {
                         DataBatch::Instrument(data) => Ok(Box::new(TypedDataBatchSession::from_vec(data.as_ref().to_vec(), chunk_size))),
-                        DataBatch::Custom(data) => Ok(Box::new(TypedDataBatchSession::from_vec(data.as_ref().to_vec(), chunk_size))),
                         _ => anyhow::bail!("Unsupported Parquet query family"),
                     },
                 }

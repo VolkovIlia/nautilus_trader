@@ -9764,6 +9764,115 @@ fn quote_precisions(quotes: &[QuoteTick]) -> Vec<(u8, u8)> {
         .collect()
 }
 
+fn write_custom_series(
+    catalog: &ParquetDataCatalog,
+    identifier: &str,
+    times: &[u64],
+) -> std::path::PathBuf {
+    let kind = DataType::new("RustTestCustomData", None, Some(identifier.to_string()));
+    let rows = times
+        .iter()
+        .map(|&ts| {
+            let item = RustTestCustomData::new(
+                InstrumentId::from("CUSTOM.REPLAY"),
+                ts as f64,
+                true,
+                ts.into(),
+                ts.into(),
+            );
+            CustomData::new(Arc::new(item), kind.clone())
+        })
+        .collect::<Vec<_>>();
+    catalog
+        .write_custom_data_batch(rows, None, None, Some(false))
+        .unwrap()
+}
+
+#[rstest]
+#[case::unfiltered(None)]
+#[case::empty_file_and_late_first_row(Some("value > 15.0"))]
+fn custom_session_merges_overlapping_files_in_catalog_order(#[case] predicate: Option<&str>) {
+    ensure_test_custom_data_registered();
+    let (_directory, mut catalog) = create_temp_catalog();
+    write_custom_series(&catalog, "USD", &[40, 10, 30, 30]);
+    write_custom_series(&catalog, "EUR", &[5]);
+    write_custom_series(&catalog, "EUR", &[20, 30, 50]);
+    let query = CatalogQuery::new(NautilusDataType::Custom {
+        type_name: "RustTestCustomData".to_string(),
+    })
+    .with_where_clause(predicate.map(str::to_string));
+    let expected = CatalogReader::query_batch(&mut catalog, &query)
+        .unwrap()
+        .to_data_vec_for_compat();
+    let mut session = CatalogReader::query_batch_session(&mut catalog, &query, Some(1)).unwrap();
+    drop(catalog);
+    let mut actual = Vec::new();
+    let mut sizes = Vec::new();
+
+    while let Some(batch) = session.next_batch().unwrap() {
+        sizes.push(batch.len());
+        actual.extend(batch.to_data_vec_for_compat());
+    }
+
+    assert_eq!(actual, expected);
+    assert_eq!(
+        sizes,
+        if predicate.is_some() {
+            vec![1, 3, 1, 1]
+        } else {
+            vec![1, 1, 1, 3, 1, 1]
+        }
+    );
+}
+
+#[rstest]
+fn custom_session_defers_future_files_and_stops_on_failure() {
+    ensure_test_custom_data_registered();
+    let (directory, mut catalog) = create_temp_catalog();
+    write_custom_series(&catalog, "USD", &[10, 20, 30]);
+    let later = write_custom_series(&catalog, "USD", &[40]);
+    write_custom_series(&catalog, "USD", &[50]);
+    let query = CatalogQuery::new(NautilusDataType::Custom {
+        type_name: "RustTestCustomData".to_string(),
+    });
+    let mut session = CatalogReader::query_batch_session(&mut catalog, &query, Some(1)).unwrap();
+    fs::remove_file(directory.path().join(later)).unwrap();
+
+    for ts in [10_u64, 20] {
+        let batch = session.next_batch().unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.get(0).unwrap().ts_init(), UnixNanos::from(ts));
+    }
+
+    // Reading the boundary after 30 must surface the missing file, not skip to 50.
+    assert!(session.next_batch().is_err());
+    assert!(session.next_batch().unwrap().is_none());
+}
+
+#[rstest]
+fn custom_session_rejects_misdated_file_before_replay() {
+    ensure_test_custom_data_registered();
+    let (directory, mut catalog) = create_temp_catalog();
+    let file = write_custom_series(&catalog, "USD", &[10]);
+    let other = write_custom_series(&catalog, "EUR", &[20]);
+    let source = directory.path().join(file);
+    fs::rename(&source, source.with_file_name(other.file_name().unwrap())).unwrap();
+    let query = CatalogQuery::new(NautilusDataType::Custom {
+        type_name: "RustTestCustomData".to_string(),
+    })
+    .with_identifiers(Some(vec!["USD".to_string()]));
+    let eager_err = CatalogReader::query_batch(&mut catalog, &query).unwrap_err();
+    assert!(
+        eager_err
+            .to_string()
+            .contains("outside catalog file interval")
+    );
+    let mut session = CatalogReader::query_batch_session(&mut catalog, &query, Some(1)).unwrap();
+    let err = session.next_batch().unwrap_err();
+    assert!(err.to_string().contains("outside catalog file interval"));
+    assert!(session.next_batch().unwrap().is_none());
+}
+
 #[rstest]
 fn custom_catalog_rows_match_timestamp_aligned_batches(#[values(1, 2, 5)] chunk_size: usize) {
     ensure_test_custom_data_registered();

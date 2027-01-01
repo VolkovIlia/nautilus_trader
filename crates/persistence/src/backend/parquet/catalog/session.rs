@@ -25,8 +25,13 @@ use nautilus_serialization::arrow::DecodeTypedFromRecordBatch;
 
 pub(super) type TypedPages<T> = Box<dyn Iterator<Item = anyhow::Result<Vec<T>>> + Send>;
 
+enum Sources<T> {
+    Streams(Vec<TypedPages<T>>),
+    Files(Box<dyn FnMut(usize) -> anyhow::Result<Vec<T>> + Send>),
+}
+
 pub(super) struct MergedPages<T> {
-    sources: Vec<TypedPages<T>>,
+    sources: Sources<T>,
     buffers: Vec<VecDeque<T>>,
     heads: BinaryHeap<Reverse<(UnixNanos, usize)>>,
     page_size: usize,
@@ -38,10 +43,36 @@ impl<T: HasTsInit> MergedPages<T> {
     pub(super) fn new(sources: Vec<TypedPages<T>>, page_size: usize) -> Self {
         Self {
             buffers: (0..sources.len()).map(|_| VecDeque::new()).collect(),
-            sources,
+            sources: Sources::Streams(sources),
             heads: BinaryHeap::new(),
             page_size: page_size.max(1),
             initialized: false,
+            finished: false,
+        }
+    }
+
+    // A filename supplies a lower bound, not necessarily the first matching row.
+    // Replace that bound with the actual head before emitting anything from the file.
+    pub(super) fn from_files(
+        files: Vec<String>,
+        page_size: usize,
+        mut read: impl FnMut(&[String]) -> anyhow::Result<Vec<T>> + Send + 'static,
+    ) -> Self {
+        // An untimed legacy file can contain the earliest row.
+        let heads = files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let lower = super::parse_filename_timestamps(file).map_or(0, |(start, _)| start);
+                Reverse((UnixNanos::from(lower), index))
+            })
+            .collect::<BinaryHeap<_>>();
+        Self {
+            buffers: (0..heads.len()).map(|_| VecDeque::new()).collect(),
+            sources: Sources::Files(Box::new(move |i| read(&files[i..=i]))),
+            heads,
+            page_size: page_size.max(1),
+            initialized: true,
             finished: false,
         }
     }
@@ -50,7 +81,7 @@ impl<T: HasTsInit> MergedPages<T> {
         if !self.initialized {
             self.initialized = true;
 
-            for index in 0..self.sources.len() {
+            for index in 0..self.buffers.len() {
                 self.advance(index)?;
             }
         }
@@ -60,6 +91,14 @@ impl<T: HasTsInit> MergedPages<T> {
             let Some(Reverse((_, index))) = self.heads.pop() else {
                 break;
             };
+
+            if self.buffers[index].is_empty()
+                && let Sources::Files(read) = &mut self.sources
+            {
+                self.buffers[index] = read(index)?.into();
+                self.advance(index)?;
+                continue;
+            }
 
             page.push(
                 self.buffers[index]
@@ -74,8 +113,14 @@ impl<T: HasTsInit> MergedPages<T> {
 
     fn advance(&mut self, index: usize) -> anyhow::Result<()> {
         while self.buffers[index].is_empty() {
-            match self.sources[index].next() {
-                Some(page) => self.buffers[index].extend(page?),
+            let Sources::Streams(streams) = &mut self.sources else {
+                // Release the decoded file as soon as its last row has been consumed.
+                self.buffers[index] = VecDeque::new();
+                return Ok(());
+            };
+
+            match streams[index].next() {
+                Some(page) => self.buffers[index] = page?.into(),
                 None => return Ok(()),
             }
         }

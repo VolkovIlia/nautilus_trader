@@ -27,13 +27,13 @@ use nautilus_serialization::arrow::{
 };
 
 use super::{
-    ArrowSchemaProvider, Bar, CustomDataDecoder, Data, DecodeTypedFromRecordBatch,
-    FundingRateUpdate, HasCatalogDataType, HasTsInit, HashMap, INSTRUMENT_PATH_PREFIXES,
-    InstrumentAny, InstrumentClose, NautilusDataType, OptionGreeks, OrderBookDelta, OrderBookDepth,
-    ParquetDataCatalog, Path, QuoteTick, RecordBatch, TradeTick, UnixNanos, build_query,
-    catalog_record_batch_to_display, datafusion, decode_object_store_segment,
-    extract_bar_type_instrument_id, extract_identifier_from_path, extract_sql_safe_filename,
-    filter_instruments_for_request_range, instrument_path_prefix,
+    ArrowSchemaProvider, Bar, CatalogQuery, CustomData, CustomDataDecoder, Data,
+    DecodeTypedFromRecordBatch, FundingRateUpdate, HasCatalogDataType, HasTsInit, HashMap,
+    INSTRUMENT_PATH_PREFIXES, InstrumentAny, InstrumentClose, NautilusDataType, OptionGreeks,
+    OrderBookDelta, OrderBookDepth, ParquetDataCatalog, Path, QuoteTick, RecordBatch, TradeTick,
+    UnixNanos, build_query, catalog_record_batch_to_display, datafusion,
+    decode_object_store_segment, extract_bar_type_instrument_id, extract_identifier_from_path,
+    extract_sql_safe_filename, filter_instruments_for_request_range, instrument_path_prefix,
     is_monotonically_increasing_by_init, make_object_store_path, make_sql_safe_identifier,
     parquet_data_path_prefix, parse_filename_timestamps, query_intersects_filename,
     read_parquet_from_object_store, read_parquet_schema_from_object_store,
@@ -738,6 +738,44 @@ impl ParquetDataCatalog {
             )?
         };
 
+        let rows =
+            self.read_custom_files(type_name, start, end, where_clause, &files, check_directory)?;
+        Ok(rows.into_iter().map(Data::Custom).collect())
+    }
+
+    pub(super) fn query_custom_pages(
+        &self,
+        query: &CatalogQuery,
+        type_name: &str,
+        chunk_size: Option<usize>,
+    ) -> anyhow::Result<TypedPages<CustomData>> {
+        let files = self.list_parquet_files_with_criteria(
+            &CatalogDataType::Data(query.data_type.clone()),
+            query.identifiers.as_deref(),
+            query.start,
+            query.end,
+        )?;
+        let mut reader = self.fork_reader();
+        let type_name = type_name.to_string();
+        let (start, end, predicate) = (query.start, query.end, query.where_clause.clone());
+        let page_size = chunk_size.map_or(self.batch_size, |size| size.min(self.batch_size));
+        let pages = MergedPages::from_files(files, page_size, move |file| {
+            reader.clear_session_tables();
+            reader.register_remote_object_store()?;
+            reader.read_custom_files(&type_name, start, end, predicate.as_deref(), file, true)
+        });
+        Ok(Box::new(pages))
+    }
+
+    fn read_custom_files(
+        &mut self,
+        type_name: &str,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        where_clause: Option<&str>,
+        files: &[String],
+        check_directory: bool,
+    ) -> anyhow::Result<Vec<CustomData>> {
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -757,8 +795,8 @@ impl ParquetDataCatalog {
 
         let mut all_data = Vec::new();
 
-        for (index, file) in files.into_iter().enumerate() {
-            let object_path = self.to_object_path_parsed(&file)?;
+        for (index, file) in files.iter().enumerate() {
+            let object_path = self.to_object_path_parsed(file)?;
 
             let mut decode_metadata = self.execute_async(|| async {
                 let schema =
@@ -775,14 +813,14 @@ impl ParquetDataCatalog {
                 "Custom Parquet type does not match requested type '{type_name}'"
             );
             decode_metadata.extend(lookup_metadata.clone());
-            let identifier = extract_identifier_from_path(&file)
+            let identifier = extract_identifier_from_path(file)
                 .ok_or_else(|| anyhow::anyhow!("Cannot extract identifier from path '{file}'"))?;
             let safe_type_name = make_sql_safe_identifier(type_name);
             let safe_sql_identifier = make_sql_safe_identifier(identifier);
-            let safe_filename = extract_sql_safe_filename(&file);
+            let safe_filename = extract_sql_safe_filename(file);
             let table_name =
                 format!("custom_{safe_type_name}_{safe_sql_identifier}_{safe_filename}_{index}");
-            let resolved_path = self.resolve_path_for_datafusion(&file);
+            let resolved_path = self.resolve_path_for_datafusion(file);
             let sql_query = build_query(&table_name, start, end, where_clause);
 
             // Use schemaless registration so DataFusion preserves the parquet file's
@@ -795,11 +833,19 @@ impl ParquetDataCatalog {
             )?;
 
             let directory = decode_object_store_segment(identifier);
+            let interval = parse_filename_timestamps(file);
 
             for batch in batches {
                 let rows = CustomDataDecoder::decode_custom_batch(&decode_metadata, &batch)?;
                 if check_directory {
                     for row in &rows {
+                        anyhow::ensure!(
+                            interval
+                                .is_none_or(|(lower, upper)| (lower..=upper)
+                                    .contains(&row.ts_init().as_u64())),
+                            "Custom data outside catalog file interval '{file}'"
+                        );
+
                         if let Some(id) = row.data_type.identifier().filter(|id| !id.is_empty()) {
                             anyhow::ensure!(
                                 urisafe_instrument_id(id) == directory,
@@ -808,7 +854,7 @@ impl ParquetDataCatalog {
                         }
                     }
                 }
-                all_data.extend(rows.into_iter().map(Data::Custom));
+                all_data.extend(rows);
             }
         }
 
