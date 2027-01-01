@@ -5,8 +5,8 @@ use anyhow::Context;
 use jiff::civil::Date;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{BookOrder, OrderBookDepth, QuoteTick, TradeTick},
-    enums::{BookType, OrderSide, RecordFlag},
+    data::{BookOrder, OrderBookDelta, OrderBookDepth, QuoteTick, TradeTick},
+    enums::{BookAction, BookType, OrderSide, RecordFlag},
     identifiers::InstrumentId,
     orderbook::{BookLevel, OrderBook},
     types::{Price, Quantity},
@@ -59,12 +59,58 @@ pub fn full_order_log(
     price_increment: Price,
     sampling: FullOrderLogSampling,
 ) -> anyhow::Result<FullOrderLog> {
+    replay_log(archive, instrument_id, day, price_increment, sampling, None)
+}
+
+/// Replay a single session and retain every displayed L3 order change.
+///
+/// The sequence is a local, one-based visible change index. The final change
+/// at each exchange timestamp carries `F_LAST`. Zero-price market orders never
+/// enter the book. Feed delay applies to the actual change, not the sample end.
+///
+/// # Errors
+///
+/// Returns an error if the log is inconsistent, execution exceeds size or time overflows.
+pub fn full_order_log_l3(
+    archive: &[u8],
+    instrument_id: InstrumentId,
+    day: Date,
+    price_increment: Price,
+    sampling: FullOrderLogSampling,
+) -> anyhow::Result<(FullOrderLog, Vec<OrderBookDelta>)> {
+    anyhow::ensure!(
+        !sampling.allow_excess_executions,
+        "L3 requires strict execution sizes"
+    );
+    let mut deltas = Vec::new();
+    let result = replay_log(
+        archive,
+        instrument_id,
+        day,
+        price_increment,
+        sampling,
+        Some(&mut deltas),
+    )?;
+    let last = deltas.last_mut().context("missing displayed orders")?;
+    last.flags = RecordFlag::F_LAST as u8;
+    Ok((result, deltas))
+}
+
+fn replay_log(
+    archive: &[u8],
+    instrument_id: InstrumentId,
+    day: Date,
+    price_increment: Price,
+    sampling: FullOrderLogSampling,
+    deltas: Option<&mut Vec<OrderBookDelta>>,
+) -> anyhow::Result<FullOrderLog> {
     anyhow::ensure!(
         (1..=3600).contains(&sampling.interval_secs),
         "invalid sample interval"
     );
     anyhow::ensure!((1..=50).contains(&sampling.levels), "invalid depth limit");
     let mut replay = Replay {
+        deltas,
         book: OrderBook::new(instrument_id, BookType::L3_MBO),
         active: HashMap::new(),
         sampling,
@@ -88,7 +134,8 @@ pub fn full_order_log(
     Ok(replay.result)
 }
 
-struct Replay {
+struct Replay<'a> {
+    deltas: Option<&'a mut Vec<OrderBookDelta>>,
     book: OrderBook,
     active: HashMap<u64, BookOrder>,
     sampling: FullOrderLogSampling,
@@ -97,7 +144,36 @@ struct Replay {
     result: FullOrderLog,
 }
 
-impl Replay {
+impl Replay<'_> {
+    fn record(
+        &mut self,
+        action: BookAction,
+        order: BookOrder,
+        event: UnixNanos,
+    ) -> anyhow::Result<()> {
+        if let Some(deltas) = &mut self.deltas {
+            if let Some(last) = deltas.last_mut()
+                && last.ts_event != event
+            {
+                last.flags = RecordFlag::F_LAST as u8;
+            }
+            let init = event
+                .as_u64()
+                .checked_add(self.sampling.assumed_delay_ns)
+                .context("delay overflow")?;
+            deltas.push(OrderBookDelta::new_checked(
+                self.book.instrument_id,
+                action,
+                order,
+                0,
+                u64::try_from(deltas.len())? + 1,
+                event,
+                init.into(),
+            )?);
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, row: &Row) -> anyhow::Result<()> {
         if let Some((time, sequence)) = self.last {
             anyhow::ensure!(row.time >= time, "unordered order log");
@@ -132,6 +208,7 @@ impl Replay {
 
             if !price.is_zero() {
                 self.book.add(order, 0, row.sequence, event);
+                self.record(BookAction::Add, order, event)?;
             }
             return Ok(());
         }
@@ -154,11 +231,16 @@ impl Replay {
         if volume < remaining {
             order.size = Quantity::from_decimal_dp(remaining - volume, 0)?;
             if !price.is_zero() {
-                self.book.update(*order, 0, row.sequence, event);
+                let updated = *order;
+                self.book.update(updated, 0, row.sequence, event);
+                self.record(BookAction::Update, updated, event)?;
             }
         } else {
             if !price.is_zero() {
-                self.book.delete(*order, 0, row.sequence, event);
+                let mut removed = *order;
+                self.book.delete(removed, 0, row.sequence, event);
+                removed.size = Quantity::zero(0);
+                self.record(BookAction::Delete, removed, event)?;
             }
             self.active.remove(&row.order);
         }
@@ -239,6 +321,39 @@ mod tests {
                 allow_excess_executions: allow,
             },
         )
+    }
+
+    #[rstest]
+    fn l3_changes_keep_exchange_identity_volume_and_batch_end() {
+        let sampling = FullOrderLogSampling {
+            interval_secs: 1,
+            levels: 1,
+            assumed_delay_ns: 127,
+            allow_excess_executions: false,
+        };
+        let (log, changes) = full_order_log_l3(
+            format!("{HEADER}\n{ROWS}").as_bytes(),
+            InstrumentId::from("SBER-TQBR.MOEX"),
+            jiff::civil::date(2014, 9, 1),
+            Price::from("0.01"),
+            sampling,
+        )
+        .unwrap();
+        assert_eq!(log.trades.len(), 1);
+        assert_eq!(changes.len(), 9);
+        assert_eq!(changes[0].flags, 0);
+        assert_eq!(changes[1].flags, RecordFlag::F_LAST as u8);
+        assert_eq!(changes[4].action, BookAction::Update);
+        assert_eq!(changes[4].order.order_id, 10);
+        assert_eq!(changes[4].order.size, Quantity::from(30_u64));
+        assert_eq!(changes[5].action, BookAction::Delete);
+        assert!(changes[5].order.size.is_zero());
+        assert_eq!(changes[8].flags, RecordFlag::F_LAST as u8);
+        for (i, delta) in changes.iter().enumerate() {
+            assert_eq!(delta.sequence, i as u64 + 1);
+            assert_eq!(delta.ts_init.as_u64(), delta.ts_event.as_u64() + 127);
+            assert_ne!(delta.order.order_id, 15);
+        }
     }
 
     #[rstest]

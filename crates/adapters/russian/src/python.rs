@@ -27,8 +27,8 @@ use nautilus_core::{
 use nautilus_model::{
     data::{
         Bar, BarType, BlackScholesGreeksResult, CustomDataTrait, DataType, InstrumentClose,
-        InstrumentStatus, OrderBookDepth, QuoteTick, TradeTick, ensure_py_extractor_registered,
-        ensure_rust_extractor_registered, get_rust_extractor,
+        InstrumentStatus, OrderBookDelta, OrderBookDepth, QuoteTick, TradeTick,
+        ensure_py_extractor_registered, ensure_rust_extractor_registered, get_rust_extractor,
     },
     enums::OrderSide,
     events::{AccountState, OrderInitialized, OrderSubmitted},
@@ -518,6 +518,44 @@ impl PyMoexHistoryClient {
             )
         })
         .map_err(to_pyvalue_err)
+    }
+
+    /// Return strict single-session trades, depth, quotes and incremental L3 changes.
+    ///
+    /// Changes use one-based local sequences, one batch per exchange timestamp,
+    /// original order IDs and remaining sizes. The receipt delay is modeled.
+    #[staticmethod]
+    #[pyo3(signature = (archive, instrument_id, date, price_increment, *, interval_secs, levels, assumed_delay_ns))]
+    #[expect(clippy::too_many_arguments)]
+    fn full_order_log_l3(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        instrument_id: InstrumentId,
+        date: &str,
+        price_increment: Price,
+        interval_secs: u32,
+        levels: usize,
+        assumed_delay_ns: u64,
+    ) -> PyResult<PyFullOrderLogL3> {
+        let day = derivative_date(date)?;
+        let sampling = crate::moex::FullOrderLogSampling {
+            interval_secs,
+            levels,
+            assumed_delay_ns,
+            allow_excess_executions: false,
+        };
+        let (log, deltas) = py
+            .detach(|| {
+                crate::moex::full_order_log_l3(
+                    archive,
+                    instrument_id,
+                    day,
+                    price_increment,
+                    sampling,
+                )
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok((log.trades, log.depths, log.quotes, deltas))
     }
 
     /// Return trades, sampled depth, two-sided quotes and the excess execution count.
@@ -1097,6 +1135,12 @@ impl PyMoexHistoryClient {
     }
 }
 
+type PyFullOrderLogL3 = (
+    Vec<TradeTick>,
+    Vec<OrderBookDepth>,
+    Vec<QuoteTick>,
+    Vec<OrderBookDelta>,
+);
 type PyFullOrderLog = (Vec<TradeTick>, Vec<OrderBookDepth>, Vec<QuoteTick>, usize);
 
 type PyBondListing = (

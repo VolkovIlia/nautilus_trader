@@ -33,6 +33,8 @@ from nautilus_mcp.history import Interval
 from nautilus_mcp.history import Kind
 from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import _check_instrument
+from nautilus_mcp.moex_archive import Page
+from nautilus_mcp.moex_archive import verify_perpetual_archive
 from nautilus_mcp.moex_calendar import load_calendar
 from nautilus_mcp.moex_status import SCHEDULE
 from nautilus_mcp.moex_status import StatusPanel
@@ -215,9 +217,16 @@ def _calendar_warnings(root: Path, digest: str, end: int, last: int) -> list[str
         )
 
     if calendar.rfud:
-        from nautilus_mcp.settlements import verify_perpetual_archive  # noqa: PLC0415
+        retrospective = calendar.rfud_timing == "retrospective"
+        verify_perpetual_archive(
+            root / "moex",
+            calendar.rfud,
+            calendar.clearing,
+            retrospective=retrospective,
+        )
 
-        verify_perpetual_archive(root / "moex", calendar.rfud, calendar.clearing)
+        if retrospective:
+            warnings.append("RFUD matched retrospectively. Historical availability is unverified.")
     elif calendar.perpetuals:
         warnings.append("Perpetual fixings were not cross-checked against RFUD archives.")
     return warnings
@@ -389,7 +398,21 @@ def snapshot_data(catalog: Path, data: ResolvedData, destination: Path) -> None:
         relative = Path("moex") / f"{data.moex_calendar}.json"
         (destination / "moex").mkdir()
         shutil.copyfile(root / relative, destination / relative)
-        load_calendar(destination, data.moex_calendar)
+        calendar = load_calendar(destination, data.moex_calendar)
+        if calendar.rfud:
+            for entry in calendar.rfud:
+                name = Page.model_validate(entry).archive_sha256 + ".issday"
+                shutil.copyfile(
+                    root / "moex" / name,
+                    destination / "moex" / name,
+                    follow_symlinks=False,
+                )
+            verify_perpetual_archive(
+                destination / "moex",
+                calendar.rfud,
+                calendar.clearing,
+                retrospective=calendar.rfud_timing == "retrospective",
+            )
 
     for path in files:
         target = destination / path
@@ -494,7 +517,7 @@ def publish_calendar(
         selection.catalog_revision
         or not selection.moex_calendar
         or not any(item.kind == "deltas" for item in selection.series)
-        or any(item.kind not in {"deltas", "status", "bars"} for item in selection.series)
+        or any(item.kind not in {"deltas", "status", "bars", "quotes"} for item in selection.series)
     ):
         raise ValueError("Expected unpinned L3 series and calendar")
     return _publish_snapshot(staging, jobs, selection, instruments, model_static=False)

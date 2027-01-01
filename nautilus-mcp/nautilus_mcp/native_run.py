@@ -33,8 +33,10 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import model_validator
 
+from nautilus_mcp.moex_archive import verify_perpetual_archive
 from nautilus_mcp.moex_calendar import load_calendar
 from nautilus_mcp.moex_calendar import prepare_calendar
+from nautilus_mcp.native_reports import attach_execution_quotes
 from nautilus_mcp.native_reports import collect
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestNode
@@ -439,6 +441,18 @@ def _schedule(catalog: Path, data: dict, cfg: RunSettings, context: dict) -> dic
         raise ValueError("Use a class-derived strategy ID with an explicit order_id_tag")
     replay["strategy_id"] = f"{project['strategy_path'].split(':')[1]}-{tag}"
     calendar = load_calendar(catalog, data["moex_calendar"])
+    if calendar.quote_interval_secs:
+        context["quote_interval_secs"] = calendar.quote_interval_secs
+
+    if calendar.rfud:
+        context["rfud_timing"] = calendar.rfud_timing
+        context["rfud_evidence"] = verify_perpetual_archive(
+            catalog / "moex",
+            calendar.rfud,
+            calendar.clearing,
+            retrospective=calendar.rfud_timing == "retrospective",
+        )
+
     if calendar.modeled_book:
         context["modeled_book"] = calendar.modeled_book
     observed = calendar.observed_l3_end_ns
@@ -498,6 +512,8 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
         else:
             options = _venue_options(cfg)
 
+        quotes = ParquetDataCatalog(str(catalog)) if "quote_interval_secs" in context else None
+
         if cfg.mode == "node":
             venues = (
                 []
@@ -528,7 +544,7 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
             (result,) = node.run()
 
             _raise_callback(errors)
-            return collect(node, result, context, data, run.id)
+            return attach_execution_quotes(collect(node, result, context, data, run.id), quotes)
 
         engine = BacktestEngine(engine_cfg)
         stack.callback(engine.dispose)
@@ -567,4 +583,4 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
         _register(engine, cfg, strategies)
         engine.run(start=schedule.get("start"), end=schedule.get("end"))
         _raise_callback(errors)
-        return collect(engine, engine.get_result(), context, data)
+        return attach_execution_quotes(collect(engine, engine.get_result(), context, data), quotes)

@@ -656,16 +656,14 @@ impl VerifiedInstrument {
 
     // Pin the same contract fields as a live refresh, excluding mutable ACI.
     // The broker UID and terms ID alone do not identify a coupon revision.
-    pub(crate) fn floating_bond_contract(&self) -> anyhow::Result<Option<Box<str>>> {
+    pub(crate) fn floating_bond_contract(&self) -> anyhow::Result<Option<String>> {
         if self.manifest.family != InstrumentFamily::Bond
             || self.source["instrument"]["floatingCouponFlag"] != true
         {
             return Ok(None);
         }
         let details = listing_details(InstrumentFamily::Bond, &self.source["instrument"])?;
-        Ok(Some(
-            evidence_digest(&serde_json::to_vec(&details)?).into_boxed_str(),
-        ))
+        Ok(Some(evidence_digest(&serde_json::to_vec(&details)?)))
     }
 
     pub(crate) fn requires_reported_bond_quote(&self) -> bool {

@@ -48,12 +48,14 @@ class Calendar(BaseModel, extra="forbid", strict=True):
     source_revision: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     bar_interval: Literal["1-MINUTE", "1-HOUR"] = "1-MINUTE"
     modeled_book: Literal["bar_envelope"] | None = None
+    quote_interval_secs: int | None = Field(default=None, ge=1, le=3600)
     observed_l3_end_ns: int | None = Field(default=None, gt=0)
     assumptions: str | None = Field(default=None, min_length=1, max_length=1024)
     instruments: list[dict] = Field(min_length=1, max_length=128)
     terms: list[dict] = Field(min_length=1)
     fees: list[dict] = Field(min_length=1)
     day_sessions: list[dict] = Field(default_factory=list)
+    rfud_timing: Literal["point_in_time", "retrospective"] = "point_in_time"
     rfud: list[dict] = Field(default_factory=list, max_length=512)
     cash_expiries: list[dict] = Field(default_factory=list)
     perpetuals: list[str] = Field(default_factory=list)
@@ -75,6 +77,9 @@ def load_calendar(root: Path, digest: str) -> Calendar:
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("MOEX calendar checksum mismatch")
     calendar = Calendar.model_validate_json(raw)
+    if calendar.rfud_timing == "retrospective" and not calendar.rfud:
+        raise ValueError("Retrospective RFUD verification requires archived pages")
+
     if calendar.observed_l3_end_ns is not None and (
         not calendar.assumptions
         or not calendar.open_ns
@@ -193,6 +198,11 @@ def _clearing(calendar: Calendar, ids: set[str], end: int) -> list[dict]:
 
 def _validate_market_inputs(calendar: Calendar, data: dict, ids: set[str]) -> None:
     kinds = {"deltas"}
+
+    if calendar.quote_interval_secs is not None:
+        if calendar.modeled_book or calendar.observed_l3_end_ns:
+            raise ValueError("Sampled L3 quotes require an observed order log throughout replay")
+        kinds.add("quotes")
 
     if calendar.modeled_book:
         if not calendar.assumptions or calendar.observed_l3_end_ns or not calendar.source_revision:

@@ -218,6 +218,7 @@ def _register_calendars(
                         "moex_calendar": path.stem,
                         "modeled_book": calendar.modeled_book,
                         "source_revision": calendar.source_revision,
+                        "rfud_timing": calendar.rfud_timing if calendar.rfud else None,
                         "series": [
                             {"instrument_id": key, "kind": kind}
                             for kind in ("status", "deltas")
@@ -232,7 +233,16 @@ def _register_calendars(
                             for key in ids
                         ]
                         if calendar.modeled_book
-                        else [{"instrument_id": key, "kind": "deltas"} for key in ids],
+                        else [
+                            {"instrument_id": key, "kind": kind}
+                            for kind in (
+                                ("deltas", "quotes")
+                                if calendar.quote_interval_secs
+                                else ("deltas",)
+                            )
+                            for key in ids
+                        ],
+                        "quote_interval_secs": calendar.quote_interval_secs,
                         "catalog_revision": None if root == parquet else root.name,
                         "observed_l3_end_ns": str(calendar.observed_l3_end_ns)
                         if calendar.observed_l3_end_ns

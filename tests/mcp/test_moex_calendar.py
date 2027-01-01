@@ -50,6 +50,7 @@ from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
+from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import RecordFlag
 from nautilus_trader.model import Symbol
 from nautilus_trader.persistence import ParquetDataCatalog
@@ -227,6 +228,9 @@ def _selection(folder: Path, cal: dict) -> DataSelection:
     (folder / "moex").mkdir()
     (folder / "moex" / f"{key}.json").write_bytes(raw)
     series = [{"kind": "deltas", "instrument_id": str(i)} for i in ids]
+    if cal.get("quote_interval_secs"):
+        series.extend({"kind": "quotes", "instrument_id": str(i)} for i in ids)
+
     if cal.get("modeled_book"):
         series.extend({"kind": "status", "instrument_id": str(i)} for i in ids)
         series.extend(
@@ -418,6 +422,43 @@ def test_dividend_is_carried_once(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("mode", ["node", "engine"])
+def test_quote_attribution_preserves_l3_fills(tmp_path: Path, mode: str) -> None:
+    """
+    Exclude a late quote and ignore stale samples without changing execution.
+    """
+    cal = _calendar(tmp_path)
+    cal["quote_interval_secs"] = 1
+    source = ParquetDataCatalog(str(tmp_path))
+    at = T + 10 * D
+    for instrument in ids:
+        receipt = at + int(instrument == ids[1])
+        source.write_quotes(
+            [
+                QuoteTick(
+                    instrument,
+                    Price.from_str("99"),
+                    Price.from_str("103"),
+                    Quantity.from_int(20),
+                    Quantity.from_int(12),
+                    at - 5,
+                    receipt,
+                ),
+            ],
+        )
+    report = _run(tmp_path, cal, mode)
+    assert report["metrics"]["closing_cash_nanos"] == "958000000000"
+    assert report["metrics"]["fills_with_quotes"] == 1
+    rows = report["artifacts"]["execution_quotes"]
+    assert len(rows) == 6
+    row = next(item for item in rows if item["quote"])
+    assert row["instrument_id"] == str(ids[0])
+    assert row["quote"]["ask_size"] == "12"
+    assert row["quote"]["spread"] == "4"
+    assert row["quote"]["cost_vs_mid"] == "0"
+    assert row["quote"]["cost_vs_touch"] == "-2"
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
 @pytest.mark.parametrize("case", ["cross", "tie", "thin", "different_hour", "stale"])
 def test_hourly_volume_roll(tmp_path: Path, mode: str, case: str) -> None:
     """
@@ -499,13 +540,19 @@ def test_roll_requires_confirmed_close(tmp_path: Path) -> None:
         )
 
 
-@pytest.mark.parametrize("case", ["match", "corrupt", "late", "different"])
+@pytest.mark.parametrize(
+    "case",
+    ["match", "corrupt", "late", "different", "retrospective", "revised"],
+)
 def test_archive_cross_check(tmp_path: Path, case: str) -> None:
     """
     Compare both funding and price before using a day in a backtest.
     """
     cal = _calendar(tmp_path)
     cal["rfud"] = []
+    if case in {"retrospective", "revised"}:
+        cal["rfud_timing"] = "retrospective"
+
     for session in cal["clearing"]:
         at = session["at"]
         fixing = session["marks"][0]["perpetual"]["fixing"]
@@ -533,7 +580,7 @@ def test_archive_cross_check(tmp_path: Path, case: str) -> None:
         ).encode()
         raw = b"ISSDAY01" + len(metadata).to_bytes(4, "little") + metadata
         raw += (
-            (at + int(case == "late")).to_bytes(8, "little")
+            (at + int(case in {"late", "retrospective", "revised"})).to_bytes(8, "little")
             + len(response).to_bytes(4, "little")
             + response
         )
@@ -542,15 +589,38 @@ def test_archive_cross_check(tmp_path: Path, case: str) -> None:
             {"board": "RFUD", "secid": "SBERF", "start": day, "end": day, "archive_sha256": digest},
         )
         (tmp_path / f"{digest}.issday").write_bytes(raw if case != "corrupt" else b"bad")
-        if case == "different":
+        if case in {"different", "revised"}:
             fixing["funding_rub"] = "0"
     selection = _selection(tmp_path, cal)
     for archive in tmp_path.glob("*.issday"):
         archive.rename(tmp_path / "moex" / archive.name)
 
-    if case == "match":
+    if case in {"match", "retrospective"}:
         data = resolve_data(tmp_path, selection, set(map(str, ids)))
         assert not any("not cross-checked" in text for text in data.warnings)
+        assert any("retrospectively" in text for text in data.warnings) == (case == "retrospective")
+        jobs = tmp_path / "jobs.sqlite"
+        published = publish_calendar(tmp_path, jobs, selection, set(map(str, ids)))
+        root = revision_root(tmp_path, jobs, published)
+        snap = tmp_path / "isolated"
+        snap.mkdir()
+        snapshot_data(root, published, snap)
+
+        project = {
+            "strategy_path": "examples.live.russian.calendar_spread:CalendarSpread",
+            "config_path": "examples.live.russian.calendar_spread:SpreadConfig",
+            "config": _config(),
+        }
+
+        cfg = {"account_type": "MARGIN", "book_type": "L3_MBO", "starting_balances": ["1000 RUB"]}
+        result = execute([project], snap, published.model_dump(), cfg)
+        assert result["metrics"]["rfud_verified_fixings"] == 2
+        assert result["metrics"]["rfud_verification"] == cal.get("rfud_timing", "point_in_time")
+        rows = result["artifacts"]["rfud_evidence"]
+        assert [row["received_by_cutoff"] for row in rows] == [case == "match"] * 2
+        next((snap / "moex").glob("*.issday")).write_bytes(b"tampered")
+        with pytest.raises(ValueError, match=r"archive|digest"):
+            execute([project], snap, published.model_dump(), cfg)
     else:
         with pytest.raises(ValueError, match=r"RFUD|archive|digest"):
             resolve_data(tmp_path, selection, set(map(str, ids)))

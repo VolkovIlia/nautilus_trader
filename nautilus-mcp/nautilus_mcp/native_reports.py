@@ -18,6 +18,7 @@ Collect native reports before their engine is disposed.
 
 import json
 import math
+from bisect import bisect_right
 from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -32,6 +33,7 @@ from nautilus_trader.common import Cache
 from nautilus_trader.model import PortfolioSnapshot
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import Venue
+from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.portfolio import Portfolio
 
 
@@ -145,6 +147,85 @@ def _warnings(data: dict, context: dict) -> list[str]:
     if any(item["kind"] == "funding" for item in data["series"]):
         warnings.append("Funding updates are informational. No MOEX settlement module configured.")
     return warnings
+
+
+def attach_execution_quotes(report: dict, source: ParquetDataCatalog | None) -> dict:
+    """
+    Attach sampled price comparisons without changing the engine ledger.
+    """
+    if source is not None:
+        artifacts = report["artifacts"]
+        samples = _execution_quotes(
+            source,
+            artifacts["order_events"],
+            artifacts["run_config"][0]["quote_interval_secs"],
+        )
+        artifacts["execution_quotes"] = samples
+        report["metrics"]["fills_with_quotes"] = sum(row["quote"] is not None for row in samples)
+    return report
+
+
+def _execution_quotes(
+    source: ParquetDataCatalog,
+    events: list[dict],
+    interval_secs: int,
+) -> list[dict]:
+    # Read only occupied hours, including one preceding quote interval.
+    period = interval_secs * 10**9
+    hour = 3600 * 10**9
+    groups: dict[tuple[str, int], list[dict]] = {}
+
+    for event in events:
+        if event["type"] == "OrderFilled":
+            key = event["instrument_id"], int(event["ts_event"]) // hour
+            groups.setdefault(key, []).append(event)
+
+    rows = []
+
+    for (instrument, bucket), fills in groups.items():
+        end = max(int(fill["ts_event"]) for fill in fills)
+        quotes = source.query_quotes([instrument], max(0, bucket * hour - period), end)
+
+        for fill in fills:
+            at = int(fill["ts_event"])
+
+            row = {
+                "instrument_id": instrument,
+                "trade_id": fill["trade_id"],
+                "ts_event": str(at),
+                "side": fill["order_side"],
+                "fill_price": fill["last_px"],
+                "quantity": fill["last_qty"],
+                "quote": None,
+            }
+
+            rows.append(row)
+            i = bisect_right(quotes, at, key=lambda q: q.ts_init)
+            if not i or at - quotes[i - 1].ts_init >= period:
+                continue
+            q = quotes[i - 1]
+            if q.ts_event > q.ts_init or (i > 1 and quotes[i - 2].ts_init == q.ts_init):
+                raise ValueError("Invalid or ambiguous L3 quote receipt")
+            bid = q.bid_price.as_decimal()
+            ask = q.ask_price.as_decimal()
+            if ask <= bid:
+                raise ValueError("Crossed or locked L3 quote")
+            px = Decimal(str(fill["last_px"]))
+            buy = fill["order_side"] == "BUY"
+            midpoint = (bid + ask) / 2
+
+            row["quote"] = {
+                "ts_event": str(q.ts_event),
+                "ts_init": str(q.ts_init),
+                "bid": str(bid),
+                "ask": str(ask),
+                "bid_size": str(q.bid_size),
+                "ask_size": str(q.ask_size),
+                "spread": str(ask - bid),
+                "cost_vs_mid": str(px - midpoint if buy else midpoint - px),
+                "cost_vs_touch": str(px - ask if buy else bid - px),
+            }
+    return sorted(rows, key=lambda row: int(row["ts_event"]))
 
 
 def collect(
@@ -283,6 +364,11 @@ def _scheduled(
     if report["failed"] or not report["complete"]:
         raise RuntimeError("Incomplete MOEX financial ledger")
     _check_market_end(report, artifacts, metrics)
+    evidence = context.pop("rfud_evidence", [])
+    metrics["rfud_verification"] = context.get("rfud_timing", "unverified")
+    metrics["rfud_verified_fixings"] = len(evidence)
+    artifacts["rfud_evidence"] = evidence
+
     if "modeled_book" in context:
         metrics["modeled_book"] = context["modeled_book"]
         metrics["modeled_fills"] = len(artifacts["fills"])

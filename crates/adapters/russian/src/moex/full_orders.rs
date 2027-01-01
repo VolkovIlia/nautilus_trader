@@ -59,7 +59,7 @@ struct Print {
 
 mod depth;
 
-pub use depth::{FullOrderLog, FullOrderLogSampling, full_order_log};
+pub use depth::{FullOrderLog, FullOrderLogSampling, full_order_log, full_order_log_l3};
 
 struct Row {
     sequence: u64,

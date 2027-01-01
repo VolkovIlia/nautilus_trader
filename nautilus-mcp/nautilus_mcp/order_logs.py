@@ -58,6 +58,7 @@ from nautilus_mcp.history import quote_row
 from nautilus_mcp.history import trade_row
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import Price
 from nautilus_trader.model import QuoteTick
@@ -66,7 +67,7 @@ from nautilus_trader.persistence import ParquetDataCatalog
 
 
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-Kind = Literal["depth", "quotes", "trades"]
+Kind = Literal["depth", "quotes", "trades", "deltas"]
 Board = Literal["TQBR", "TQOB", "TQCB", "CETS", "SPBFUT", "SPBOPT"]
 Instrument = Annotated[
     str,
@@ -137,6 +138,7 @@ class Snapshot(BaseModel):
     trades: int
     quotes: int
     depth: int
+    deltas: int = 0
     excess_executions: int
     completeness_verified: Literal[False] = False
 
@@ -163,6 +165,40 @@ class LogSummary(BaseModel):
     excess_executions: int | None
 
 
+class Delta(BaseModel):
+    """
+    One visible L3 change with a session-local sequence and remaining quantity.
+    """
+
+    action: str
+    side: str
+    order_id: str
+    price: str
+    size: str
+    sequence: str
+    flags: int
+    ts_event: str
+    ts_init: str
+
+
+def _delta_row(delta: OrderBookDelta) -> Delta:
+    order = delta.order
+    if order.side is None:
+        raise ValueError("Missing order side")
+
+    return Delta(
+        action=delta.action.name,
+        side=order.side.name,
+        order_id=str(order.order_id),
+        price=str(order.price),
+        size=str(order.size),
+        sequence=str(delta.sequence),
+        flags=delta.flags,
+        ts_event=str(delta.ts_event),
+        ts_init=str(delta.ts_init),
+    )
+
+
 class Page(BaseModel):
     """
     Pair a bounded result with modeled availability times and archive limitations.
@@ -176,7 +212,7 @@ class Page(BaseModel):
     last_init_ns: str | None
     count: int
     next_offset: int | None
-    rows: list[Quote] | list[Depth] | list[Trade]
+    rows: list[Quote] | list[Depth] | list[Trade] | list[Delta]
 
 
 def _download(trading_date: date, file_id: int, *, forts: bool) -> bytes:
@@ -263,7 +299,7 @@ def _member(data: bytes, trading_date: date, segment: str) -> bytes:
 def _page(
     source: Listing,
     kind: Kind,
-    events: list[OrderBookDepth] | list[QuoteTick] | list[TradeTick],
+    events: list[OrderBookDepth] | list[QuoteTick] | list[TradeTick] | list[OrderBookDelta],
     excess: int | None,
     window: tuple[int, int, int],
 ) -> Page:
@@ -271,9 +307,11 @@ def _page(
     left = bisect_left(events, start, key=lambda row: row.ts_init)
     right = bisect_left(events, end, key=lambda row: row.ts_init)
     page = events[left + offset : min(left + offset + PAGE_SIZE, right)]
-    rows: list[Quote] | list[Trade] | list[Depth]
+    rows: list[Quote] | list[Trade] | list[Depth] | list[Delta]
 
-    if kind == "quotes":
+    if kind == "deltas":
+        rows = [_delta_row(row) for row in page if isinstance(row, OrderBookDelta)]
+    elif kind == "quotes":
         rows = [quote_row(row) for row in page if isinstance(row, QuoteTick)]
     elif kind == "trades":
         rows = [trade_row(row) for row in page if isinstance(row, TradeTick)]
@@ -331,6 +369,59 @@ def _partition(csv: bytes, day: date, instruments: dict[str, InstrumentId]) -> d
     return dict(zip(instruments, rows, strict=True))
 
 
+def _decode_log(
+    source: Listing,
+    raw: bytes,
+    instrument: InstrumentId,
+    *,
+    prints_only: bool,
+    l3: bool,
+) -> tuple[
+    list[TradeTick],
+    list[OrderBookDepth],
+    list[QuoteTick],
+    int | None,
+    list[OrderBookDelta],
+]:
+    args = (
+        raw,
+        instrument,
+        source.trading_date.isoformat(),
+        Price.from_str(source.price_increment),
+    )
+
+    delay = int(source.assumed_delay_ns)
+
+    if prints_only:
+        return (
+            MoexHistoryClient.full_order_log_trades(*args, assumed_delay_ns=delay),
+            [],
+            [],
+            None,
+            [],
+        )
+
+    if l3:
+        if source.allow_excess_executions:
+            raise ValueError("L3 replay requires strict visible quantities")
+        trades, depths, quotes, deltas = MoexHistoryClient.full_order_log_l3(
+            *args,
+            interval_secs=source.interval_secs,
+            levels=source.levels,
+            assumed_delay_ns=delay,
+        )
+        return trades, depths, quotes, 0, deltas
+    trades, depths, quotes, excess = MoexHistoryClient.full_order_log(
+        *args,
+        interval_secs=source.interval_secs,
+        levels=source.levels,
+        assumed_delay_ns=delay,
+        allow_excess_executions=source.allow_excess_executions,
+    )
+
+    return trades, depths, quotes, excess, []
+
+
 def _replayer(index: Path, batch: list[Listing]) -> Callable:
     archive = lru_cache(maxsize=1)(_archive)
     groups: dict[tuple[date, str, int | None, str], dict[str, InstrumentId]] = {}
@@ -363,8 +454,15 @@ def _replayer(index: Path, batch: list[Listing]) -> Callable:
         source: Listing,
         *,
         prints_only: bool,
+        l3: bool = False,
         requested: tuple[str, ...] = (),
-    ) -> tuple[list[TradeTick], list[OrderBookDepth], list[QuoteTick], int | None]:
+    ) -> tuple[
+        list[TradeTick],
+        list[OrderBookDepth],
+        list[QuoteTick],
+        int | None,
+        list[OrderBookDelta],
+    ]:
         key = _member_key(source)
         rows = selected(key)
         if rows is None:
@@ -372,34 +470,18 @@ def _replayer(index: Path, batch: list[Listing]) -> Callable:
                 raise ValueError("Invalid snapshot selection")
             rows = subset(key, requested)
 
-        args = (
+        return _decode_log(
+            source,
             rows[source.instrument_id],
             groups[key][source.instrument_id],
-            source.trading_date.isoformat(),
-            Price.from_str(source.price_increment),
-        )
-
-        delay = int(source.assumed_delay_ns)
-
-        if prints_only:
-            return (
-                MoexHistoryClient.full_order_log_trades(*args, assumed_delay_ns=delay),
-                [],
-                [],
-                None,
-            )
-        return MoexHistoryClient.full_order_log(
-            *args,
-            interval_secs=source.interval_secs,
-            levels=source.levels,
-            assumed_delay_ns=delay,
-            allow_excess_executions=source.allow_excess_executions,
+            prints_only=prints_only,
+            l3=l3,
         )
 
     return replay
 
 
-def _store[T: (TradeTick, QuoteTick, OrderBookDepth)](
+def _store[T: (TradeTick, QuoteTick, OrderBookDepth, OrderBookDelta)](
     rows: list[T],
     write: Callable[[list[T]], str],
     query: Callable[[list[str], int, int], list[T]],
@@ -416,7 +498,7 @@ def _store[T: (TradeTick, QuoteTick, OrderBookDepth)](
         raise ValueError("Order log Parquet verification failed")
 
 
-def build_order_log_catalog(index: Path, parent: Path) -> Path:
+def build_order_log_catalog(index: Path, parent: Path, *, include_l3: bool = False) -> Path:
     """
     Build a new native Parquet snapshot from pinned market archives.
 
@@ -438,6 +520,9 @@ def build_order_log_catalog(index: Path, parent: Path) -> Path:
     if not entries or len(sessions) != len(entries):
         raise ValueError("Expected one replay policy per instrument and session")
 
+    if include_l3 and len({row.instrument_id for row in entries}) != len(entries):
+        raise ValueError("Use one session per instrument for L3 replay")
+
     replay = _replayer(index, entries)
     previous: dict[str, int] = {}
     with ExitStack() as cleanup:
@@ -446,8 +531,12 @@ def build_order_log_catalog(index: Path, parent: Path) -> Path:
         catalog = ParquetDataCatalog(str(directory))
         with (directory / "order_logs.jsonl").open("x", encoding="utf-8", newline="\n") as stream:
             for source in entries:
-                trades, depths, quotes, excess = replay(source, prints_only=False)
-                populated = [rows for rows in (trades, depths, quotes) if rows]
+                trades, depths, quotes, excess, deltas = replay(
+                    source,
+                    prints_only=False,
+                    l3=include_l3,
+                )
+                populated = [rows for rows in (trades, depths, quotes, deltas) if rows]
                 if not populated:
                     raise ValueError("Empty order log replay")
                 first = min(rows[0].ts_init for rows in populated)
@@ -465,7 +554,15 @@ def build_order_log_catalog(index: Path, parent: Path) -> Path:
                     depth_row,
                 )
 
+                _store(
+                    deltas,
+                    catalog.write_order_book_deltas,
+                    catalog.query_order_book_deltas,
+                    _delta_row,
+                )
+
                 record = Snapshot(
+                    deltas=len(deltas),
                     source=source,
                     first_init_ns=str(first),
                     last_init_ns=str(last),
@@ -497,7 +594,7 @@ def _summarize(
     start: int,
     end: int,
 ) -> LogSummary:
-    trades, depths, quotes, excess = replay(source, prints_only=False, requested=requested)
+    trades, depths, quotes, excess, _ = replay(source, prints_only=False, requested=requested)
     trades = _window(trades, start, end)
     depths = _window(depths, start, end)
     quotes = _window(quotes, start, end)
@@ -604,9 +701,11 @@ def register_order_logs(server: FastMCP, index: Path) -> None:
         """
         Pull a pinned MOEX log and page 100 rows by modeled UTC receipt in [start,end).
 
-        Check first and last receipt, count and excess executions. Trades can be read
-        independently of book reconstruction. Completeness is unverified. No changes to
-        the backtest catalog or account.
+        Strict deltas carry remaining displayed sizes and local sequences. Read through
+        F_LAST (128) before matching, even across page boundaries. Check first and last
+        receipt, count and excess executions. Trades can be read independently of book
+        reconstruction. Completeness is unverified. No changes to the backtest catalog
+        or account.
 
         """
         start = int(start_ns or "0")
@@ -616,12 +715,13 @@ def register_order_logs(server: FastMCP, index: Path) -> None:
         source = entries[log_id]
 
         def read() -> Page:
-            trades, depths, quotes, excess = replay(
+            trades, depths, quotes, excess, deltas = replay(
                 source,
+                l3=kind == "deltas",
                 prints_only=kind == "trades",
                 requested=(source.instrument_id,),
             )
-            events = trades if kind == "trades" else depths if kind == "depth" else quotes
+            events = {"trades": trades, "depth": depths, "quotes": quotes, "deltas": deltas}[kind]
             return _page(source, kind, events, excess, (offset, start, end))
 
         return await asyncio.to_thread(guarded, read)

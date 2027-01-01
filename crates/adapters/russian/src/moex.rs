@@ -20,7 +20,7 @@ pub use contract::MoexContractSnapshot;
 pub use derivatives::{FuturesSettlement, IssFuturesHistory, IssOptionHistory, OptionSettlement};
 pub use description::{MoexFuturesDescription, MoexOptionDescription};
 pub use full_orders::{
-    FullOrderLog, FullOrderLogSampling, full_order_log, full_order_log_trades,
+    FullOrderLog, FullOrderLogSampling, full_order_log, full_order_log_l3, full_order_log_trades,
     select_full_order_log, select_full_order_logs,
 };
 pub use indicative::{IssIndicativeHistory, MoexIndicativeRate};

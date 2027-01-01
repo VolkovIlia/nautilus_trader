@@ -744,7 +744,7 @@ pub struct PreparedOrder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     production_bond_nominal: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    floating_bond_contract: Option<Box<str>>,
+    floating_bond_contract: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     production_delivery_nominal: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -18,7 +18,6 @@ Read operator-pinned MOEX settlement pages without a broker connection.
 
 import datetime as dt
 import json
-from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from typing import Annotated
@@ -29,12 +28,21 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import TypeAdapter
 
+from nautilus_mcp import moex_archive
 from nautilus_mcp.history import Nanos
 from nautilus_mcp.market import ExchangeDate
 from nautilus_mcp.market import OptionSettlement
 from nautilus_mcp.market import Settlement
 from nautilus_mcp.market import futures_rows
 from nautilus_mcp.market import option_rows
+from nautilus_mcp.moex_archive import MAX_ARCHIVE
+from nautilus_mcp.moex_archive import MAX_SERIES_BYTES
+from nautilus_mcp.moex_archive import Board
+from nautilus_mcp.moex_archive import Digest
+from nautilus_mcp.moex_archive import Page
+from nautilus_mcp.moex_archive import Security
+from nautilus_mcp.moex_archive import archive_args
+from nautilus_mcp.moex_archive import read_archive
 from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import MoexFuturesHistory
 from nautilus_trader.adapters.russian import MoexFuturesSettlement
@@ -44,26 +52,9 @@ from nautilus_trader.adapters.russian import MoexOptionHistory
 from nautilus_trader.adapters.russian import MoexOptionSettlement
 
 
-Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-Board = Literal["RFUD", "ROPD"]
-Security = Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]{1,128}$")]
-MAX_ARCHIVE = 8 * 1024 * 1024 + 512
 MAX_INDEX = 8 * 1024 * 1024
 MAX_SERIES_DAYS = 366
 MAX_SERIES_PAGES = 64
-MAX_SERIES_BYTES = 32 * 1024 * 1024
-
-
-class Page(BaseModel, extra="forbid", frozen=True):
-    """
-    Pin an inclusive exchange request to a specific observation.
-    """
-
-    board: Board
-    secid: Security
-    start: ExchangeDate
-    end: ExchangeDate
-    archive_sha256: Digest
 
 
 class Observation(Page):
@@ -287,11 +278,11 @@ def _position(
     if (left.board == "RFUD") != (query.treatment == "future"):
         raise ValueError("Wrong contract type")
     decoder = MoexFuturesHistory if left.board == "RFUD" else MoexOptionHistory
-    rows = list(decoder.from_archive(*_archive_args(directory, left)).observations())
+    rows = list(decoder.from_archive(*archive_args(directory, left)).observations())
     if left != right:
         if (dt.date.fromisoformat(right.start) - dt.date.fromisoformat(left.end)).days != 1:
             raise ValueError("Noncontiguous archive windows")
-        rows.extend(decoder.from_archive(*_archive_args(directory, right)).observations())
+        rows.extend(decoder.from_archive(*archive_args(directory, right)).observations())
 
     previous, current = query.previous, query.current
     matches = [
@@ -361,67 +352,15 @@ def _position(
     )
 
 
-def _read(path: Path, limit: int) -> bytes:
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("Expected a regular file")
-    with path.open("rb") as stream:
-        data = stream.read(limit + 1)
-
-    if len(data) > limit:
-        raise ValueError("Oversized settlement archive")
-    return data
-
-
-def _archive_args(directory: Path, page: Page) -> tuple[bytes, str, str, str, str]:
-    data = _read(directory / f"{page.archive_sha256}.issday", MAX_ARCHIVE)
-    return data, page.archive_sha256, page.secid, page.start, page.end
-
-
-def _rfud_observations(directory: Path, archives: list[dict]) -> dict:
-    observations = {}
-
-    for entry in archives:
-        page = Page.model_validate(entry)
-        if page.board != "RFUD":
-            raise ValueError("Expected RFUD settlement archive")
-        history = MoexFuturesHistory.from_archive(*_archive_args(directory, page))
-        for day, price, swap, _, _ in history.rows:
-            key = (page.secid, day)
-            if key in observations:
-                raise ValueError("Ambiguous RFUD revisions in calendar")
-            observations[key] = (history.received_ns, price, swap)
-    return observations
-
-
 def verify_perpetual_archive(directory: Path, archives: list[dict], clearing: list[dict]) -> None:
     """
-    Compare final fixings against the selected RFUD pages at their receipt times.
+    Require verified RFUD evidence received by each declared cutoff.
     """
-    observations = _rfud_observations(directory, archives)
-
-    for session in clearing:
-        for mark in session["marks"]:
-            if "perpetual" not in mark:
-                continue
-            fixing = mark["perpetual"]["fixing"]
-            key = (fixing["secid"], fixing["trade_date"])
-            if key not in observations:
-                raise ValueError("Missing daily RFUD evidence")
-            received, price, swap = observations[key]
-            if received > min(session["at"], mark["available_at"], fixing["available_at"]):
-                raise ValueError("Retrospective RFUD observation")
-
-            if (
-                price is None
-                or swap is None
-                or Decimal(price) != Decimal(mark["price"])
-                or Decimal(swap) != Decimal(fixing["funding_rub"])
-            ):
-                raise ValueError("RFUD settlement or funding disagreement")
+    moex_archive.verify_perpetual_archive(directory, archives, clearing)
 
 
 def _restore(directory: Path, page: Page) -> Observation:
-    args = _archive_args(directory, page)
+    args = archive_args(directory, page)
     if page.board == "RFUD":
         futures = MoexFuturesHistory.from_archive(*args)
 
@@ -468,7 +407,7 @@ def _fixing_rows(
     sources = {}
 
     for page in sorted(matching, key=lambda p: p.archive_sha256):
-        data = _read(directory / f"{page.archive_sha256}.issday", MAX_ARCHIVE)
+        data = read_archive(directory / f"{page.archive_sha256}.issday", MAX_ARCHIVE)
         remaining -= len(data)
         if remaining < 0:
             raise ValueError("Fixing request too large")
@@ -527,7 +466,7 @@ def _series_marks(
     sources = {}
 
     for page in sorted(pages, key=lambda p: p.archive_sha256):
-        args = _archive_args(directory, page)
+        args = archive_args(directory, page)
         remaining -= len(args[0])
         if remaining < 0:
             raise ValueError("Settlement request too large")
@@ -564,7 +503,7 @@ def _series_marks(
 def _funding(directory: Path, page: Page, specifications: Specifications) -> FundingHistory:
     if page.board != "RFUD":
         raise ValueError("Expected RFUD")
-    history = MoexFuturesHistory.from_archive(*_archive_args(directory, page))
+    history = MoexFuturesHistory.from_archive(*archive_args(directory, page))
     inputs = [
         {"from": spec.start, "till": spec.end, **spec.model_dump(exclude={"start", "end"})}
         for spec in specifications
@@ -601,7 +540,7 @@ def register_settlements(server: FastMCP, manifest: Path) -> None:
     """
     Freeze the operator index at startup and verify original bytes on every read.
     """
-    entries = TypeAdapter(list[Page | FixingPage]).validate_json(_read(manifest, MAX_INDEX))
+    entries = TypeAdapter(list[Page | FixingPage]).validate_json(read_archive(manifest, MAX_INDEX))
     pages = [entry for entry in entries if isinstance(entry, Page)]
     fixings = [entry for entry in entries if isinstance(entry, FixingPage)]
     index = {page.archive_sha256: page for page in pages}

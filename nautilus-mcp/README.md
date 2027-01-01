@@ -454,6 +454,35 @@ cannot establish hidden sizes, queue position or exchange completeness.
 Keep the count with the dataset and independently verify reconstructed
 levels before using `market.depth` or `market.quotes` for execution research.
 
+### Replay individual displayed orders
+
+Use Rust `nautilus_russian::moex::full_order_log_l3` or Python
+`MoexHistoryClient.full_order_log_l3` for one complete instrument session.
+The Python call takes the same arguments as `full_order_log` except for
+`allow_excess_executions` and returns trades, depths, quotes and L3 deltas.
+Strict replay rejects executions exceeding visible size. Market orders
+never become resting liquidity. Deltas use original order IDs, remaining
+sizes, a one-based local sequence, and the exchange time plus modeled delay.
+The final change at each exchange timestamp has flag `F_LAST` (128).
+
+Request `kind="deltas"` from `market.order_log` to page changes. A page
+can split a timestamp. To persist all four series, call
+`build_order_log_catalog(index, parent, include_l3=True)` with one session
+per instrument, strict sizing and independently checked tick sizes. Supply
+the native instruments and dated terms separately. A sample archive only
+covers its recorded interval and cannot establish a full trading day.
+
+For a clearing calendar with observed L3 throughout, set
+`quote_interval_secs` to the sampling interval and select both `deltas` and
+`quotes` for each instrument. Quotes support strategy signals and execution
+diagnostics. Only displayed L3 orders provide executable volume. The
+`execution_quotes` artifact reports the latest two-sided sample received
+by the fill timestamp, including equal timestamps. A missing or older
+sample (at least one full interval since receipt) yields a null quote.
+Signed `cost_vs_mid` and `cost_vs_touch` are per-unit price differences
+in native quotation units. Positive values are adverse. They are never
+debited from the account. These samples do not establish queue priority.
+
 ### Pull a pinned MOEX order log on demand
 
 The stdio option `--order-logs /absolute/path/index.json` and the HTTP setting
@@ -810,8 +839,16 @@ Each final perpetual mark supplies a `perpetual` object with `specification` and
 `fixing` as documented in the [MOEX clearing guide](../crates/adapters/russian/PARITY.md#daily-perpetual-futures-clearing).
 Both funding and dividend amounts must be explicit, including zeroes.
 When RFUD pages are supplied, every perpetual price and funding value
-must agree with a unique observation received by the declared publication
-time. Without these pages the report flags the lack of archive verification.
+must agree with a unique observation. The default `rfud_timing="point_in_time"`
+requires a receipt by the declared publication time. For a retrospective
+audit of a reconstructed calendar, set `rfud_timing="retrospective"` and
+provide the actual archive receipts. This mode checks the values but
+cannot establish historical availability. It never substitutes a revised
+value into the simulation. The calendar revision pins each archive digest.
+Workers verify the files again and expose receipt times and digests in
+`backtest.artifacts(artifact="rfud_evidence")`. See `rfud_verification`
+and `rfud_verified_fixings` in the metrics. Without pages verification
+remains `unverified`. Neither mode verifies dividend inputs.
 Operators remain responsible for source authenticity, complete trading
 dates, margin publications, expiry terms and dividend inputs. Only
 contracts already known and active at the opening clock are admitted.

@@ -247,6 +247,50 @@ async def test_order_log_selects_board_member(
 
 
 @pytest.mark.asyncio
+async def test_l3_snapshot_preserves_orders_across_pages(tmp_path: Path) -> None:
+    """
+    Preserve order identity and remaining volume across a split execution batch.
+    """
+    raw = _zip()
+    source = _source(raw)
+    (tmp_path / f"{source['archive_sha256']}.zip").write_bytes(raw)
+    server = _server(tmp_path, [source])
+    async with create_connected_server_and_client_session(server) as client:
+        listing = await client.call_tool("catalog.order_logs", {})
+        assert listing.structuredContent
+        key = listing.structuredContent["result"][0]["log_id"]
+        pages = []
+
+        for offset in (0, 100):
+            result = await client.call_tool(
+                "market.order_log",
+                {"log_id": key, "kind": "deltas", "offset": offset},
+            )
+            assert result.structuredContent
+            pages.append(result.structuredContent)
+    assert pages[0]["next_offset"] == 100
+    assert pages[0]["rows"][-1]["flags"] == 0
+    assert pages[1]["rows"][-2]["flags"] == 128
+    rows = pages[0]["rows"] + pages[1]["rows"]
+    assert len(rows) == 104
+    assert rows[-2]["order_id"] == "10"
+    assert rows[-2]["size"] == "99"
+    assert rows[-1]["action"] == "DELETE"
+    assert rows[-1]["size"] == "0"
+    snapshot = order_logs.build_order_log_catalog(
+        tmp_path / "index.json",
+        tmp_path,
+        include_l3=True,
+    )
+    record = json.loads((snapshot / "order_logs.jsonl").read_bytes())
+    assert record["deltas"] == len(rows)
+    catalog = ParquetDataCatalog(str(snapshot))
+    changes = catalog.query_order_book_deltas(["SBER-TQBR.MOEX"])
+    assert [str(delta.sequence) for delta in changes] == [row["sequence"] for row in rows]
+    assert all(delta.ts_init == delta.ts_event + 10 for delta in changes)
+
+
+@pytest.mark.asyncio
 async def test_order_log_snapshot_serves_typed_rows_after_source_removal(tmp_path: Path) -> None:
     """
     Query equal-time executions and depth from an independent native snapshot.

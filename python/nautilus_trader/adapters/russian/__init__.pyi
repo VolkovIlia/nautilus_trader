@@ -439,6 +439,22 @@ class MoexHistoryClient:
         assumed_delay_ns: int,
     ) -> list[model.TradeTick]: ...
     @staticmethod
+    def full_order_log_l3(
+        archive: bytes,
+        instrument_id: model.InstrumentId,
+        date: str,
+        price_increment: model.Price,
+        *,
+        interval_secs: int,
+        levels: int,
+        assumed_delay_ns: int,
+    ) -> tuple[
+        list[model.TradeTick],
+        list[model.OrderBookDepth],
+        list[model.QuoteTick],
+        list[model.OrderBookDelta],
+    ]: ...
+    @staticmethod
     def full_order_log(
         archive: bytes,
         instrument_id: model.InstrumentId,
