@@ -18,6 +18,7 @@ Private entrypoint for the disposable, networkless container.
 
 import json
 import os
+import runpy
 import sys
 import traceback
 from importlib.util import find_spec
@@ -44,7 +45,14 @@ def main() -> None:
 
         _add_project(root)
         params = json.loads((root / "request.json").read_bytes())
-        result = execute(catalog=root / "catalog" if params["data"] else None, **params)
+        script = root / "analysis.py"
+        if script.is_file():
+            from nautilus_trader.persistence import ParquetDataCatalog  # noqa: PLC0415 - Container only
+
+            analyze = runpy.run_path(str(script))["analyze"]
+            result = analyze(ParquetDataCatalog(str(root / "catalog")), params["data"])
+        else:
+            result = execute(catalog=root / "catalog" if params["data"] else None, **params)
         reply = json.dumps(result, allow_nan=False)
     except BaseException:  # noqa: BLE001 - Report user code failures including SystemExit
         reply = json.dumps(

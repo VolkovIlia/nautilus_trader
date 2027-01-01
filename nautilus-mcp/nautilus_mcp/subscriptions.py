@@ -37,6 +37,7 @@ from nautilus_mcp.history import Quote
 from nautilus_mcp.history import Trade
 from nautilus_mcp.market import SECOND
 from nautilus_mcp.market import _MarketReader
+from nautilus_mcp.recording import register_recording
 from nautilus_mcp.snapshots import READ
 from nautilus_mcp.snapshots import Uid
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
@@ -189,12 +190,16 @@ def _node(actor: _Collector) -> LiveNode:
     if actor.bar_type is not None:
         mappings.append(actor.provider.bar_mapping(actor.bar_type))
 
+    return _data_node(actor.provider, actor.request.token, mappings)
+
+
+def _data_node(provider: TBankInstrumentProvider, token: SecretStr, mappings: list) -> LiveNode:
     config = TBankDataClientConfig(
         mappings,
         "sandbox",
-        actor.request.token.get_secret_value(),
+        token.get_secret_value(),
         10,
-        provider=actor.provider,
+        provider=provider,
         max_book_age_ns=60 * SECOND,
     )
 
@@ -283,6 +288,10 @@ async def _stream(request: _Request) -> Sample:
 
 
 class _Subscriptions(_MarketReader):
+    async def selection(self, uids: list[str]) -> tuple[str, list[InstrumentId]]:
+        async with self._selection(uids) as (provider, keys):
+            return provider.snapshot_json(), keys
+
     async def snapshot(self, uid: str) -> str:
         async with self._selection([uid]) as (provider, _):
             if len(provider.mappings) != 1:
@@ -290,12 +299,14 @@ class _Subscriptions(_MarketReader):
             return provider.snapshot_json()
 
 
-def register_subscriptions(
+def register_subscriptions(  # noqa: PLR0913 - Optional recording store.
     server: FastMCP,
     catalog: "Catalog",
     client: TBankHistoryClient,
     lock: asyncio.Lock,
     token_file: Path,
+    *,
+    jobs: Path | None = None,
 ) -> None:
     """
     Scope streaming to the same operator catalog and credentials as sandbox snapshots.
@@ -309,6 +320,9 @@ def register_subscriptions(
         raise ValueError("Empty sandbox subscription credentials")
     reader = _Subscriptions(catalog, client, lock)
     active = asyncio.Lock()
+
+    if jobs is not None:
+        register_recording(server, jobs, reader.selection, token, _data_node)
 
     @server.tool(name="market.subscriptions", annotations=READ)
     async def subscriptions(

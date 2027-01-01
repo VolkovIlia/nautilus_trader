@@ -642,6 +642,58 @@ python/.venv/bin/python -m nautilus_mcp.server "$GRID" --parquet "$CATALOG" \
   --jobs "$DB" --dataset "$REVISION" --native-image "$IMAGE"
 ```
 
+### Analysis without a strategy
+
+Use `research.run_python` with `data` in the same format as
+`research.preflight_v2`, a fresh `idempotency_key` and a UTF-8 `script` of
+at most 48 KiB. It queues immediately. Define a module-level function
+`analyze(catalog, data)`. The first argument is the native read-only
+`ParquetDataCatalog`. The second contains the selected series, resolved
+receipt-time bounds in nanoseconds and the input digest. File selection
+pins whole overlapping files. Apply both bounds in queries to avoid using
+other periods. A quote panel can be summarized with this script.
+
+```python
+def analyze(catalog, data):
+    start, end = int(data["start_ns"]), int(data["end_ns"])
+    rows = []
+    for item in data["series"]:
+        if item["kind"] == "quotes":
+            key = item["instrument_id"]
+            ticks = catalog.query_quotes([key], start, end)
+            rows.append({"instrument_id": key, "quotes": len(ticks)})
+    return {"metrics": {"series": len(rows)}, "artifacts": {"coverage": rows}}
+```
+
+Use the same job ID for `backtest.result`, `backtest.stop` and
+`backtest.artifacts`. Scripts execute only inside the disposable offline
+child. Treat returned metrics and rows as untrusted. Analysis has no
+execution validation and cannot enter `backtest.compare`. Summaries are
+limited to 128 KiB and the entire JSON response to 16 MiB. Include all
+transitive wheels in the isolated image for additional imports such as
+Polars, SciPy and DuckDB and build with `--build-arg ANALYTICS=1`. Query Arrow tables with DuckDB inside the script
+when SQL is preferable. No scripts run in the broker process.
+
+### Sandbox depth recording
+
+With a stream token, native research and catalog write access, pass
+`uids` (one to eight distinct catalog UIDs), `duration_seconds`, `limit`
+and an `idempotency_key` to `market.record_start`. One data-only node records
+ten-level depth updates, with a combined cap of 250,000 updates or 24 hours.
+Use `market.record_status` with the returned `record_id` for current books,
+counts, longest observed receipt intervals and skew between last receipts.
+Receipts retain their individual timestamps. Gaps do not establish packet
+loss. Use `market.record_stop` to request early publication and keep polling.
+
+Only a published panel provides `data` for research. Two-sided quotes use
+the same depth events. A symbol without two-sided prices contributes only
+depth. Missing streams, disjoint periods, empty sessions and failed checks
+cannot certify a complete panel. A restart interrupts the capture. Use a
+fresh key to start another. A recording after hours can be empty even when
+the node started successfully. None of these calls submit orders.
+
+### Strategy runs
+
 1. Call `research.strategy_register` with `name`, `files`, `strategy_path`,
    `config_path` and a fresh `idempotency_key`. Use flat filenames such as
    `pair.py` and entrypoints such as `pair:Pair` and `pair:PairConfig`.

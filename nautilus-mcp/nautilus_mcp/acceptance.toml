@@ -118,6 +118,9 @@ market = [
   "status",
   "batch_status",
   "subscriptions",
+  "record_start",
+  "record_status",
+  "record_stop",
   "gap_repair",
   "index",
   "last_price",
@@ -139,6 +142,7 @@ research = [
   "strategy_list",
   "strategy_get",
   "strategy_validate",
+  "run_python",
   "moex_calendars",
   "preflight_v2",
   "evaluate",
@@ -415,6 +419,7 @@ native_research = [
   "research.strategy_list",
   "research.strategy_get",
   "research.strategy_validate",
+  "research.run_python",
   "research.moex_calendars",
   "research.preflight_v2",
   "backtest.create_v2",
@@ -422,6 +427,11 @@ native_research = [
 ]
 sandbox_admin = ["sandbox.create", "sandbox.fund", "sandbox.close"]
 imports = ["catalog.import"]
+recording = [
+  "market.record_start",
+  "market.record_status",
+  "market.record_stop"
+]
 repair = ["market.gap_repair", "catalog.import_range"]
 production_accounts = ["accounts.margin"]
 spot_review = ["reconciliation.spot", "reconciliation.request_ids"]

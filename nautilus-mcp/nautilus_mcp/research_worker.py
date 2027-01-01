@@ -78,6 +78,9 @@ def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: P
             },
         )
 
+    if trial.script is not None:
+        (root / "analysis.py").write_bytes(trial.script.encode())
+
     if trial.data:
         (root / "catalog").mkdir()
         snapshot_data(revision_root(parquet, queue.path, trial.data), trial.data, root / "catalog")
@@ -227,7 +230,10 @@ def work_once(queue: Queue, parquet: Path, timeout: int = 900) -> bool:
                 return True
             reply = _run(root, queue, job.job_id, lease, timeout)
             data = job.trial.data
-            if data and data.catalog_revision and not data.moex_calendar and not reply.error:
+            if job.trial.script is not None and not reply.error:
+                reply.metrics["mode"] = "analysis"
+                reply.metrics["execution_valid"] = None
+            elif data and data.catalog_revision and not data.moex_calendar and not reply.error:
                 verify_published_bars(root / "catalog", data, reply.metrics.get("iterations"))
         result = NativeResult(metrics=reply.metrics, error=reply.error)
         queue.finish_native(job.job_id, lease, result, reply.artifacts)

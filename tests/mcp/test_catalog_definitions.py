@@ -35,6 +35,7 @@ from nautilus_mcp.server import Catalog
 
 from nautilus_trader.adapters.russian import MoexFuturesDescription
 from nautilus_trader.adapters.russian import MoexOptionDescription
+from nautilus_trader.model import AssetClass
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import InstrumentId
@@ -325,3 +326,54 @@ class Demo(Strategy):
     if scenario == "observed":
         assert metrics["denial_reasons"] == [f"Trading status unavailable for {key}"]
         assert any("will be denied" in warning for warning in data.warnings)
+
+
+def test_gold_contract_without_position_uid(tmp_path: Path) -> None:
+    """
+    Require exact gram and spot identity when the gold UID is unavailable.
+    """
+    catalog = _reference(tmp_path)
+    base = catalog.by_uid["cash"]
+    spot = base.model_copy(
+        update={
+            "ticker": "GLDRUB_TOM",
+            "family": "Currencies",
+            "board": "CETS",
+            "native_id": "GLDRUB_TOM-CETS.MOEX",
+            "specification": base.specification.model_copy(update={"currency": "rub"}),
+        },
+    )
+    original = catalog.by_uid["derivative"]
+    spec = original.specification.model_copy(
+        update={
+            "basic_asset": "\u0417\u043e\u043b\u043e\u0442\u043e \u0432 \u0440\u0443\u0431\u043b\u044f\u0445",
+            "basic_asset_position_uid": "",
+            "basic_asset_size": "1",
+        },
+    )
+    row = original.model_copy(
+        update={
+            "ticker": "GLDRUBF",
+            "native_id": "GLDRUBF-SPBFUT.MOEX",
+            "broker_tick": "0.1",
+            "specification": spec,
+        },
+    )
+
+    card = MoexFuturesDescription(
+        instrument_id=InstrumentId.from_str(row.native_id),
+        asset_code="GLDRUBTOM",
+        quotation="\u0412 RUB \u0437\u0430 1 \u0433\u0440\u0430\u043c\u043c",
+        **(TERMS | {"contract_lot": "1"}),
+    )
+
+    with pytest.raises(ValueError, match="gold gram"):
+        derivative_definition(catalog, row, card)
+    path = tmp_path / "gold.jsonl"
+    path.write_text(spot.model_dump_json() + "\n" + row.model_dump_json(), encoding="utf-8")
+    definition = derivative_definition(Catalog(path), row, card)
+    assert definition.asset_class == AssetClass.COMMODITY
+    assert definition.underlying == "GLDRUB_TOM"
+    assert definition.multiplier.as_decimal() == 1
+    with pytest.raises(ValueError, match="gold gram"):
+        derivative_definition(Catalog(path), row.model_copy(update={"broker_tick": "1"}), card)

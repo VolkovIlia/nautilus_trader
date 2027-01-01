@@ -26,6 +26,7 @@ from contextlib import closing
 from datetime import date
 from datetime import timedelta
 from decimal import Decimal
+from decimal import localcontext
 from pathlib import Path
 from typing import Annotated
 from typing import Literal
@@ -201,11 +202,31 @@ class Experiment(BaseModel, extra="forbid"):
     """
 
     kind: Literal["python"] = "python"
-    strategies: list[StrategyRef] = Field(min_length=1, max_length=8)
+    strategies: list[StrategyRef] = Field(max_length=8)
+
+    script: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=49152,
+        exclude_if=lambda v: v is None,
+    )
+
     data: ResolvedData | None
     settings: RunSettings
     image: str
     runner_sha256: str
+
+    @model_validator(mode="after")
+    def check_mode(self) -> Self:
+        """
+        Keep data analysis separate from constructor checks and trade simulation.
+        """
+        if self.script is None:
+            if not self.strategies:
+                raise ValueError("Missing strategies")
+        elif self.strategies or self.data is None or not self.script.strip():
+            raise ValueError("Analysis needs a script and a dataset without strategies")
+        return self
 
 
 class NativeResult(BaseModel, extra="forbid", allow_inf_nan=False):
@@ -563,7 +584,7 @@ class Queue(JobHistory):
             value.window()
         elif value.image != self.native_image or value.runner_sha256 != self.runner_sha256:
             raise ValueError("Unavailable worker image")
-        elif value.data is None:
+        elif value.data is None or value.script is not None:
             return "native_queued"
         return "created"
 
@@ -924,17 +945,43 @@ def _register_history(
         return queue.command(owner, idempotency_key, "repeat", job_id)
 
 
+def _rub_equity(result: Outcome | NativeResult | None) -> Decimal | None:
+    if not isinstance(result, NativeResult) or result.metrics.get("execution_valid") is not True:
+        return None
+    metrics = result.metrics
+    if "closing_equity_nanos" in metrics:
+        raw = metrics["closing_equity_nanos"]
+        if isinstance(raw, str) and re.fullmatch(r"-?[0-9]{1,39}", raw):
+            return Decimal(raw).scaleb(-9)
+        return None
+    equity = metrics.get("final_equity")
+    if isinstance(equity, dict) and set(equity) == {"RUB"}:
+        amount = equity["RUB"]
+        if isinstance(amount, str) and re.fullmatch(r"-?[0-9]{1,39}(?:\.[0-9]{1,16})?", amount):
+            return Decimal(amount)
+    return None
+
+
 def _compare_native(a: Job, b: Job) -> Comparison:
     if (
         not isinstance(a.trial, Experiment)
         or not isinstance(b.trial, Experiment)
         or a.status != "completed"
         or b.status != "completed"
+        or a.trial.script is not None
         or a.trial.data is None
         or a.trial.model_dump(exclude={"strategies"}) != b.trial.model_dump(exclude={"strategies"})
     ):
         raise ValueError("Expected completed native runs with identical inputs and settings")
-    return Comparison(left=a, right=b, pnl_difference_rub=None)
+    difference = None
+    balances = a.trial.settings.starting_balances
+    if len(balances) == 1 and balances[0].endswith(" RUB"):
+        with localcontext() as context:
+            context.prec = 60
+            left, right = _rub_equity(a.result), _rub_equity(b.result)
+            if left is not None and right is not None:
+                difference = format((left - right).normalize(), "f") if left != right else "0"
+    return Comparison(left=a, right=b, pnl_difference_rub=difference)
 
 
 def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remote: bool) -> None:
@@ -990,7 +1037,11 @@ def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remot
     @server.tool(name="backtest.compare", annotations=READ)
     def compare(left: JobId, right: JobId, dataset: str | None = None) -> Comparison:
         """
-        Subtract right net PnL from left net PnL for two comparable cash trials.
+        Subtract right from left for cash trials or comparable RUB native runs.
+
+        Native runs use terminal equity on identical inputs. Missing or invalid
+        valuations return null.
+
         """
         owner = research_principal(remote=remote)
         history = queue.revision(dataset)

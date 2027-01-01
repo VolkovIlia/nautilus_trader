@@ -75,6 +75,7 @@ from nautilus_mcp.snapshots import sandbox_data
 from nautilus_mcp.subscriptions import register_subscriptions
 from nautilus_trader import __version__
 from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.core import NAUTILUS_VERSION
 
 
 MATRIX = tomllib.loads(Path(__file__).with_name("acceptance.toml").read_text(encoding="utf-8"))
@@ -292,6 +293,7 @@ def _register_sandbox(
     catalog: Catalog,
     sandbox: SandboxReads,
     production: ProductionReads | None = None,
+    jobs: Path | None = None,
 ) -> Callable[[], list[str]]:
     access = (
         register_accounts(server, sandbox.accounts, production)
@@ -310,7 +312,7 @@ def _register_sandbox(
         register_market(server, catalog, sandbox.market, lock, trade_cache)
         register_accrual(server, catalog, sandbox.market, lock)
         if stream is not None:
-            register_subscriptions(server, catalog, sandbox.market, lock, stream)
+            register_subscriptions(server, catalog, sandbox.market, lock, stream, jobs=jobs)
 
     def visible() -> list[str]:
         enabled = []
@@ -361,6 +363,9 @@ def _register_publications(
             raise ValueError("Expected distinct staging and native research catalogs")
         jobs = queue.path
         operations.append("catalog.publish")
+
+    if queue and queue.native_image and sources.stream_token_file and sources.market:
+        operations.extend(MATRIX["mcp"]["recording"])
     register_publications(server, staging or parquet, catalog, sources.market, delay, jobs=jobs)
     if delay is not None:
         operations.extend(MATRIX["mcp"]["repair"])
@@ -399,14 +404,16 @@ def _production_reads(production: ProductionReads | None, enabled: list[str]) ->
             enabled.append("accounts.limits")
 
 
-def _register_sources(
+def _register_sources(  # noqa: PLR0913 - Optional recording store.
     server: FastMCP,
     catalog: Catalog,
     sources: SandboxReads,
     production: ProductionReads | None,
     recovery: RecoveryAccess | None,
+    *,
+    jobs: Path | None,
 ) -> Callable[[], list[str]]:
-    sandbox = _register_sandbox(server, catalog, sources, production)
+    sandbox = _register_sandbox(server, catalog, sources, production, jobs)
     authorized = (
         register_archives(server, sources.archives)
         if isinstance(sources, ServerSources) and sources.archives is not None
@@ -592,7 +599,18 @@ def register(
     )
     publications = _register_publications(server, catalog, parquet, sandbox, queue)
     production = _register_production(server, sandbox)
-    visible = _register_sources(server, catalog, sandbox, production, recovery)
+    recording = (
+        queue.path
+        if (
+            queue
+            and isinstance(sandbox, ServerSources)
+            and sandbox.catalog_write
+            and queue.native_image
+            and sandbox.stream_token_file
+        )
+        else None
+    )
+    visible = _register_sources(server, catalog, sandbox, production, recovery, jobs=recording)
     reports = (
         register_reports(server, sandbox.broker_reports)
         if isinstance(sandbox, ServerSources) and sandbox.broker_reports is not None
@@ -641,7 +659,8 @@ def register(
         """
         Return the installed Nautilus version and exact reference snapshot digest.
         """
-        return {"nautilus": __version__, "catalog_sha256": catalog.quality.sha256}
+        version = NAUTILUS_VERSION if __version__ == "unknown" else __version__
+        return {"nautilus": version, "catalog_sha256": catalog.quality.sha256}
 
     @server.tool(name="system.capabilities", annotations=READ)
     def capabilities() -> dict[str, list[str]]:

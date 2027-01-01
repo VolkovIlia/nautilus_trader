@@ -104,6 +104,35 @@ def _asset_class(catalog: "Catalog", symbol: str, position: str) -> AssetClass:
     return AssetClass.EQUITY
 
 
+_GOLD_RUB = "\u0417\u043e\u043b\u043e\u0442\u043e \u0432 \u0440\u0443\u0431\u043b\u044f\u0445"
+
+
+def _gold_underlying(catalog: "Catalog", row: "Reference", card: MoexFuturesDescription) -> str:
+    # T-Bank may omit the spot position UID for the auto-rolled gram contract.
+    candidates = catalog.lookup["native_id"].get("GLDRUB_TOM-CETS.MOEX", ())
+    spec = row.specification
+
+    if (
+        len(candidates) != 1
+        or candidates[0].family != "Currencies"
+        or not candidates[0].exact_native_grid
+        or not candidates[0].specification
+        or candidates[0].specification.currency != "rub"
+        or not spec
+        or spec.basic_asset != _GOLD_RUB
+        or (
+            spec.basic_asset_position_uid
+            and spec.basic_asset_position_uid != candidates[0].specification.position_uid
+        )
+        or card.asset_code != "GLDRUBTOM"
+        or Decimal(str(card.contract_lot)) != 1
+        or card.quotation != "\u0412 RUB \u0437\u0430 1 \u0433\u0440\u0430\u043c\u043c"
+        or Decimal(row.broker_tick or "0") != Decimal("0.1")
+    ):
+        raise ValueError("Cannot reconcile RFUD gold gram terms with GLDRUB_TOM")
+    return candidates[0].ticker
+
+
 def derivative_definition(
     catalog: "Catalog",
     row: "Reference",
@@ -118,7 +147,6 @@ def derivative_definition(
         not spec
         or str(card.instrument_id) != row.native_id
         or not spec.basic_asset
-        or not spec.basic_asset_position_uid
         or not spec.expiration_date
         or not spec.basic_asset_size
         or spec.currency != "rub"
@@ -133,14 +161,22 @@ def derivative_definition(
     expiry = date.fromisoformat(spec.expiration_date[:10])
     if abs((expiry - delivery).days) > 1:
         raise ValueError("Exchange code belongs to a different expiry")
-    asset = _asset_class(catalog, spec.basic_asset, spec.basic_asset_position_uid)
+
+    if isinstance(card, MoexFuturesDescription) and row.native_id == "GLDRUBF-SPBFUT.MOEX":
+        underlying = _gold_underlying(catalog, row, card)
+        asset = AssetClass.COMMODITY
+    else:
+        if not spec.basic_asset_position_uid:
+            raise ValueError("Missing broker underlying position UID")
+        underlying = spec.basic_asset
+        asset = _asset_class(catalog, underlying, spec.basic_asset_position_uid)
     tick = Price.from_str(format(Decimal(row.broker_tick).normalize(), "f"))
 
     common = {
         "instrument_id": card.instrument_id,
         "raw_symbol": Symbol(row.ticker),
         "asset_class": asset,
-        "underlying": spec.basic_asset,
+        "underlying": underlying,
         "activation_ns": _moscow(card.first_trade_date),
         "price_precision": tick.precision,
         "price_increment": tick,
@@ -161,7 +197,10 @@ def derivative_definition(
         else f"1 \u0435\u0434\u0438\u043d\u0438\u0446\u0443 {spec.basic_asset[:-4]}"
     )
 
-    if card.quotation == "\u0412 RUB \u0437\u0430 \u043b\u043e\u0442":
+    if (
+        asset == AssetClass.COMMODITY
+        or card.quotation == "\u0412 RUB \u0437\u0430 \u043b\u043e\u0442"
+    ):
         multiplier = Quantity.from_int(1)
     elif card.quotation == f"\u0412 RUB \u0437\u0430 {unit}":
         multiplier = Quantity.from_str(str(card.contract_lot))

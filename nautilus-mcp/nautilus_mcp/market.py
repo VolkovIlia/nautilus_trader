@@ -502,7 +502,8 @@ class TradingStatus(BaseModel):
 
     uid: str
     instrument_id: str
-    observed_at_ns: str
+    status_available: bool = True
+    observed_at_ns: str | None
     source_status: str
     action: str
     is_trading: bool | None
@@ -1209,34 +1210,91 @@ class _MarketReader:
         """
         Read fresh sandbox trading flags for 1 to 8 UIDs.
 
-        Account eligibility is separate.
+        Account eligibility is separate. A missing option status grants no permissions.
+        Check status_available before interpreting the flags.
 
         """
-        async with self._selection(uids) as (provider, ids):
-            statuses = await self.client.batched_trading_statuses(provider, ids)
-            now = time.time_ns()
-            result = []
+        rows = [_resolve(self.catalog, uid) for uid in uids]
+        if any(row.board == "SPBOPT" for row in rows):
+            ids, statuses = await self._option_status_snapshot(rows)
+        else:
+            async with self._selection(uids) as (provider, ids):
+                statuses = await self.client.batched_trading_statuses(provider, ids)
 
-            for uid, key, status in zip(uids, ids, statuses, strict=True):
-                if status.instrument_id != key:
-                    raise ValueError("Unexpected trading status instrument")
-                observed = status.observed_at_ns
-                _fresh(observed, observed, now, max_age_seconds)
-                event = status.to_instrument_status()
+        now = time.time_ns()
+        result = []
+
+        for uid, key, status in zip(uids, ids, statuses, strict=True):
+            if status is None:
                 result.append(
                     TradingStatus(
                         uid=uid,
                         instrument_id=str(key),
-                        observed_at_ns=str(observed),
-                        source_status=status.source_status,
-                        action=event.action.name,
-                        is_trading=event.is_trading,
-                        api_trading=status.api_trading,
-                        limit_orders=status.limit_orders,
-                        market_orders=status.market_orders,
+                        status_available=False,
+                        observed_at_ns=None,
+                        source_status="OMITTED_BY_BROKER",
+                        action="UNKNOWN",
+                        is_trading=None,
+                        api_trading=False,
+                        limit_orders=False,
+                        market_orders=False,
                     ),
                 )
-            return result
+                continue
+
+            if status.instrument_id != key:
+                raise ValueError("Unexpected trading status instrument")
+            observed = status.observed_at_ns
+            _fresh(observed, observed, now, max_age_seconds)
+            event = status.to_instrument_status()
+            result.append(
+                TradingStatus(
+                    uid=uid,
+                    instrument_id=str(key),
+                    observed_at_ns=str(observed),
+                    source_status=status.source_status,
+                    action=event.action.name,
+                    is_trading=event.is_trading,
+                    api_trading=status.api_trading,
+                    limit_orders=status.limit_orders,
+                    market_orders=status.market_orders,
+                ),
+            )
+        return result
+
+    async def _option_status_snapshot(
+        self,
+        rows: list["Reference"],
+    ) -> tuple[list[InstrumentId], list]:
+        # The sandbox can omit option definitions from GetInstrumentBy even
+        # when the UID is present in the operator's typed option catalog.
+        if len({row.uid for row in rows}) != len(rows):
+            raise ValueError("Duplicate market listing")
+
+        if any(not row.exact_native_grid or not row.broker_lot or row.is_index for row in rows):
+            raise ValueError("Invalid native grid")
+
+        if self.lock.locked():
+            raise ValueError("Market data request in progress")
+        mappings = [
+            (
+                RussianBarMapping(
+                    BarType.from_str(f"{row.native_id}-1-MINUTE-LAST-EXTERNAL"),
+                    9,
+                    0,
+                    str(row.broker_lot),
+                ),
+                row.uid,
+            )
+            for row in rows
+        ]
+        ids = [InstrumentId.from_str(str(row.native_id)) for row in rows]
+        async with self.lock:
+            try:
+                async with asyncio.timeout(30):
+                    return ids, await self.client.trading_status_snapshot(mappings)
+            except (OSError, ValueError, RuntimeError, TypeError):
+                raise ValueError("Trading status snapshot unavailable or inconsistent") from None
 
     async def session_close(self, uid: Uid) -> Close:
         """

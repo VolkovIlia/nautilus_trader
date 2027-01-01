@@ -1337,3 +1337,47 @@ async def test_issue_candles_without_broker(
         assert failure.isError
         assert "private diagnostic" not in str(failure.content)
         broker.moex_instruments_by_uid.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_missing_option_status_is_not_a_permission(
+    feed: tuple[FastMCP, Mock],
+    tmp_path: Path,
+) -> None:
+    """
+    Distinguish an omitted option from a closed or tradable instrument.
+    """
+    _, broker = feed
+    path = tmp_path / "catalog.jsonl"
+    row = json.loads(path.read_text().splitlines()[0])
+    options = [
+        row
+        | {
+            "family": "Options",
+            "board": "SPBOPT",
+            "ticker": f"SR{i}",
+            "uid": f"opt{i}",
+            "native_id": f"SR{i}-SPBOPT.MOEX",
+            "broker_lot": 1,
+        }
+        for i in range(4)
+    ]
+    path.write_text("\n".join(map(json.dumps, options)), encoding="utf-8")
+    server = FastMCP()
+    market.register_market(server, Catalog(path), broker, asyncio.Lock())
+    broker.trading_status_snapshot = AsyncMock(return_value=[None] * 4)
+    args = {"uids": [r["uid"] for r in options]}
+    async with create_connected_server_and_client_session(server) as client:
+        batch = await client.call_tool("market.batch_status", args)
+        assert not batch.isError, batch.content
+        statuses = batch.structuredContent["result"]
+        assert [r["uid"] for r in statuses] == args["uids"]
+        assert all(
+            not r["status_available"]
+            and r["observed_at_ns"] is None
+            and r["is_trading"] is None
+            and not r["api_trading"]
+            for r in statuses
+        )
+        assert (await client.call_tool("market.batch_status", {"uids": ["opt0", "opt0"]})).isError
+    broker.moex_instruments_by_uid.assert_not_awaited()

@@ -57,6 +57,7 @@ from nautilus_trader.adapters.russian import MoexHistoryClient
 
 
 _MAX_CONFIG_BYTES = 65536
+_MAX_SCRIPT_BYTES = 48 * 1024
 
 
 def _calendar_contracts(ids: list[str], start: str, end: str) -> dict[str, tuple[str, str]]:
@@ -277,6 +278,54 @@ def _resolve(
     return result
 
 
+def _register_analysis(
+    server: FastMCP,
+    queue: Queue,
+    parquet: Path,
+    instruments: set[str],
+    *,
+    remote: bool,
+) -> None:
+    image, runner = queue.native_image, queue.runner_sha256
+    if not image or not runner:
+        raise ValueError("Missing worker image")
+
+    @server.tool(name="research.run_python", annotations=WRITE)
+    def run_python(
+        script: Annotated[str, Field(min_length=1, max_length=_MAX_SCRIPT_BYTES)],
+        data: DataSelection,
+        idempotency_key: Key,
+    ) -> Job:
+        """
+        Queue an isolated Python analysis on a pinned read-only ParquetDataCatalog.
+
+        Define analyze(catalog, data) returning a JSON object with metrics (object) and
+        artifacts (named lists of records). Respect data["start_ns"] and data["end_ns"]
+        when reading the selected files. Files may span a wider range. No network or
+        broker access. Use backtest.result, backtest.artifacts and backtest.stop with
+        the returned job_id. Output is untrusted, not a backtest.
+
+        """
+        owner = research_principal(remote=remote)
+
+        if len(script.encode()) > _MAX_SCRIPT_BYTES:
+            raise ValueError("Python script exceeds 48 KiB")
+        root = revision_root(parquet, queue.path, data)
+
+        trial = Experiment(
+            script=script,
+            strategies=[],
+            data=resolve_data(root, data, instruments),
+            settings=RunSettings(),
+            image=image,
+            runner_sha256=runner,
+        )
+
+        if len(trial.model_dump_json().encode()) > _MAX_CONFIG_BYTES:
+            raise ValueError("Configuration exceeds 64 KiB")
+        return queue.command(owner, idempotency_key, "create", trial)
+
+
 def register_experiments(
     server: FastMCP,
     queue: Queue,
@@ -323,6 +372,8 @@ def register_experiments(
         if len(trial.model_dump_json().encode()) > _MAX_CONFIG_BYTES:
             raise ValueError("Configuration exceeds 64 KiB")
         return queue.command(owner, key, "create", trial)
+
+    _register_analysis(server, queue, parquet, instruments, remote=remote)
 
     @server.tool(name="research.strategy_validate", annotations=WRITE)
     def validate(strategy: StrategyRef, idempotency_key: Key) -> Job:

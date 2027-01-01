@@ -1,0 +1,379 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Record authorized T-Bank sandbox depth in one native data-only LiveNode.
+"""
+
+import asyncio
+import hashlib
+import json
+import shutil
+import threading
+import time
+from collections.abc import Awaitable
+from collections.abc import Callable
+from pathlib import Path
+from typing import Annotated
+from typing import Self
+
+from mcp.server.fastmcp import FastMCP
+from pydantic import Field
+from pydantic import JsonValue
+from pydantic import SecretStr
+
+from nautilus_mcp.catalog_write import principal
+from nautilus_mcp.history import READ
+from nautilus_mcp.history import depth_row
+from nautilus_mcp.jobs import WRITE
+from nautilus_mcp.jobs import JobId
+from nautilus_mcp.jobs import Key
+from nautilus_mcp.market import Selection
+from nautilus_mcp.research_data import DataSelection
+from nautilus_mcp.research_data import SeriesSpec
+from nautilus_mcp.research_data import _publish_snapshot
+from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.common import DataActor
+from nautilus_trader.live import LiveNode
+from nautilus_trader.model import BookType
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderBookDepth
+from nautilus_trader.model import QuoteTick
+from nautilus_trader.persistence import ParquetDataCatalog
+
+
+_FLUSH_COUNT = 2048
+_FLUSH_SECONDS = 30
+_SAVE_SECONDS = 2
+SelectionReader = Callable[[list[str]], Awaitable[tuple[str, list[InstrumentId]]]]
+NodeFactory = Callable[[TBankInstrumentProvider, SecretStr, list], LiveNode]
+
+
+def _save(root: Path, state: dict) -> None:
+    temp = root / "status.tmp"
+    temp.write_bytes(json.dumps(state, allow_nan=False).encode())
+    temp.replace(root / "status.json")
+
+
+class _DepthRecorder(DataActor):
+    def __new__(cls, *_args: object, **_kwargs: object) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, keys: list[InstrumentId], root: Path, state: dict) -> None:
+        super().__init__()
+        self.keys = keys
+        self.root = root
+        self.progress = state
+        (root / "capture").mkdir(mode=0o700)
+        self.catalog = ParquetDataCatalog(str(root / "capture"))
+        self.pending: dict[InstrumentId, list[OrderBookDepth]] = {key: [] for key in keys}
+        self.started = False
+        self.failed = False
+        self.count = 0
+        self.flushed = 0
+        self.last_flush = time.monotonic()
+        self.saved = 0.0
+
+    def on_start(self) -> None:
+        self.failed = True
+        definitions = [self.cache.instrument(key) for key in self.keys]
+        if any(item is None for item in definitions):
+            return
+        self.catalog.write_instruments(definitions)
+        self.subscribe_book_depth(self.keys, BookType.L2_MBP, depth=10, client_id=TBANK_CLIENT_ID)
+        self.progress["started_ns"] = str(time.time_ns())
+        self.started = True
+        self.failed = False
+
+    def on_stop(self) -> None:
+        if self.started:
+            self.unsubscribe_book_depth(self.keys, client_id=TBANK_CLIENT_ID)
+
+    def on_book_depth(self, depth: OrderBookDepth) -> None:
+        if self.failed or self.count >= self.progress["limit"]:
+            return
+        self.failed = True
+        key = depth.instrument_id
+        now = time.time_ns()
+        if key not in self.pending or not 0 < depth.ts_event <= depth.ts_init <= now:
+            return
+        series = self.progress["series"][str(key)]
+        last = int(series["last_ns"])
+        if last and depth.ts_init <= last:
+            return
+
+        if last:
+            series["max_gap_ns"] = str(max(int(series["max_gap_ns"]), depth.ts_init - last))
+        series["last_ns"] = str(depth.ts_init)
+        series["depth"] += 1
+        series["latest"] = depth_row(depth).model_dump()
+        self.pending[key].append(depth)
+        self.count += 1
+        self.failed = False
+
+    def checkpoint(self, now: float) -> None:
+        if self.count - self.flushed >= _FLUSH_COUNT or (
+            self.count > self.flushed and now - self.last_flush >= _FLUSH_SECONDS
+        ):
+            if shutil.disk_usage(self.root).free < 2 * 1024**3:
+                raise RuntimeError("Low disk space")
+            self.flush()
+            self.flushed = self.count
+            self.last_flush = now
+
+        if now - self.saved >= _SAVE_SECONDS:
+            _save(self.root, self.progress)
+            self.saved = now
+
+    def flush(self) -> None:
+        for key, rows in self.pending.items():
+            if not rows:
+                continue
+            self.catalog.write_order_book_depths(rows)
+            quotes = []
+
+            for row in rows:
+                bids, asks = row.bids, row.asks
+                if not bids or not asks or bids[0].side is None or asks[0].side is None:
+                    continue
+                bid, ask = bids[0], asks[0]
+
+                if (
+                    bid.price < ask.price
+                    and bid.size.as_decimal() > 0
+                    and ask.size.as_decimal() > 0
+                ):
+                    quotes.append(
+                        QuoteTick(
+                            key,
+                            bid.price,
+                            ask.price,
+                            bid.size,
+                            ask.size,
+                            row.ts_event,
+                            row.ts_init,
+                        ),
+                    )
+
+            if quotes:
+                self.catalog.write_quotes(quotes)
+                self.progress["series"][str(key)]["quotes"] += len(quotes)
+            rows.clear()
+
+    def publish(self, jobs: Path) -> None:
+        self.flush()
+        series = self.progress["series"]
+        if not all(row["depth"] for row in series.values()):
+            self.progress["status"] = "incomplete" if self.count else "empty"
+            return
+        specs = [
+            SeriesSpec(kind=kind, instrument_id=key)
+            for key, row in series.items()
+            for kind in ("depth", "quotes")
+            if row[kind]
+        ]
+        data = _publish_snapshot(
+            self.root / "capture",
+            jobs,
+            DataSelection(series=specs),
+            set(series),
+            model_static=False,
+        )
+        self.progress["data"] = data.model_dump(exclude={"warnings", "sha256"})
+        self.progress["status"] = "published"
+
+
+async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event) -> None:
+    node.add_actor(actor)
+    handle = node.handle()
+    task = asyncio.create_task(node.run_async())
+    startup = time.monotonic() + 20
+    deadline = None
+    try:
+        while not task.done():
+            now = time.monotonic()
+            if actor.failed or (not actor.started and now >= startup):
+                raise RuntimeError("Recording unavailable")
+
+            if stop.is_set() or actor.count >= actor.progress["limit"]:
+                break
+
+            if actor.started:
+                if deadline is None:
+                    deadline = now + actor.progress["duration_seconds"]
+                    actor.progress["status"] = "running"
+
+                if now >= deadline:
+                    break
+
+                actor.checkpoint(now)
+            await asyncio.wait([task], timeout=0.1)
+        else:
+            raise RuntimeError("Live node exited unexpectedly")
+    finally:
+        handle.stop()
+        await task
+
+    if actor.failed:
+        raise RuntimeError("Invalid depth")
+
+
+class _Recording:
+    def __init__(
+        self,
+        jobs: Path,
+        reader: SelectionReader,
+        token: SecretStr,
+        factory: NodeFactory,
+        *,
+        remote: bool,
+    ) -> None:
+        self.jobs = jobs
+        self.reader = reader
+        self.token = token
+        self.factory = factory
+        self.remote = remote
+        self.guard = asyncio.Lock()
+        self.worker: threading.Thread | None = None
+        self.active: Path | None = None
+        self.stop = threading.Event()
+
+    def directory(self, record_id: str) -> Path:
+        owner = principal(remote=self.remote)
+        if not owner:
+            raise ValueError("Catalog write permission required")
+        return (
+            self.jobs.parent / "recordings" / hashlib.sha256(owner.encode()).hexdigest() / record_id
+        )
+
+    def run(self, root: Path, state: dict, snapshot: str) -> None:
+        try:
+            provider = TBankInstrumentProvider.from_snapshot_json(snapshot)
+            actor = _DepthRecorder([provider.id_by_uid(uid) for uid in state["uids"]], root, state)
+            node = self.factory(provider, self.token, [])
+            try:
+                asyncio.run(_observe(node, actor, self.stop))
+            finally:
+                node.dispose()
+            actor.publish(self.jobs)
+
+            if state["status"] == "published":
+                shutil.rmtree(root / "capture")
+        except Exception:  # noqa: BLE001 - Do not expose credentials or vendor exceptions
+            state["status"] = "failed"
+        finally:
+            state["ended_ns"] = str(time.time_ns())
+            _save(root, state)
+
+    def read(self, root: Path) -> dict[str, JsonValue]:
+        if not (root / "status.json").is_file():
+            raise ValueError("Unknown recording")
+        state = json.loads((root / "status.json").read_bytes())
+        if state["status"] in {"starting", "running"} and (
+            root != self.active or not self.worker or not self.worker.is_alive()
+        ):
+            state["status"] = "interrupted"
+        latest = [int(row["last_ns"]) for row in state["series"].values()]
+        state["receipt_skew_ns"] = str(max(latest) - min(latest)) if all(latest) else None
+        return state
+
+    async def record_start(
+        self,
+        uids: Selection,
+        idempotency_key: Key,
+        duration_seconds: Annotated[int, Field(ge=1, le=86400, strict=True)] = 3600,
+        limit: Annotated[int, Field(ge=1, le=250000, strict=True)] = 100000,
+    ) -> dict[str, JsonValue]:
+        """
+        Record L2 and derived two-sided quotes for 1-8 sandbox UIDs in one LiveNode.
+
+        Limit counts depth updates across all instruments. Poll market.record_status. A
+        published data selection is usable with research.run_python. Silence does not
+        establish a healthy feed. Recording ends on server restart.
+
+        """
+        record_id = hashlib.sha256(idempotency_key.encode()).hexdigest()[:32]
+        root = self.directory(record_id)
+        args = {"uids": uids, "duration_seconds": duration_seconds, "limit": limit}
+        async with self.guard:
+            if root.exists():
+                prior = self.read(root)
+                if any(prior[k] != v for k, v in args.items()):
+                    raise ValueError("Idempotency key conflict")
+                return prior
+
+            if self.worker and self.worker.is_alive():
+                raise ValueError("Recording in progress")
+
+            if shutil.disk_usage(self.jobs.parent).free < 2 * 1024**3:
+                raise ValueError("Insufficient recording space")
+            snapshot, keys = await self.reader(uids)
+
+            if len(set(keys)) != len(uids):
+                raise ValueError("Duplicate recording instrument")
+            state = dict(
+                **args,
+                record_id=record_id,
+                status="starting",
+                series={
+                    str(key): {"depth": 0, "quotes": 0, "last_ns": "0", "max_gap_ns": "0"}
+                    for key in keys
+                },
+            )
+            root.mkdir(mode=0o700, parents=True)
+            _save(root, state)
+            self.active = root
+            self.stop.clear()
+
+            self.worker = threading.Thread(
+                target=self.run,
+                args=(root, state, snapshot),
+                daemon=True,
+            )
+
+            self.worker.start()
+            return self.read(root)
+
+    async def record_status(self, record_id: JobId) -> dict[str, JsonValue]:
+        """
+        Read current depth, receipt skew, gaps and the published revision.
+        """
+        return self.read(self.directory(record_id))
+
+    async def record_stop(self, record_id: JobId) -> dict[str, JsonValue]:
+        """
+        Request a stop and poll status until publication or an explicit failure.
+        """
+        async with self.guard:
+            root = self.directory(record_id)
+            if root == self.active:
+                self.stop.set()
+            return self.read(root)
+
+
+def register_recording(
+    server: FastMCP,
+    jobs: Path,
+    reader: SelectionReader,
+    token: SecretStr,
+    factory: NodeFactory,
+) -> None:
+    """
+    Register one data-only recorder for authorized writers.
+    """
+    service = _Recording(jobs, reader, token, factory, remote=server.settings.auth is not None)
+    server.tool(name="market.record_start", annotations=WRITE)(service.record_start)
+    server.tool(name="market.record_status", annotations=READ)(service.record_status)
+    server.tool(name="market.record_stop", annotations=WRITE)(service.record_stop)

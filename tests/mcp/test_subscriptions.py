@@ -27,6 +27,7 @@ from unittest.mock import Mock
 import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import recording
 from nautilus_mcp import subscriptions
 from nautilus_mcp.server import Catalog
 from nautilus_mcp.subscriptions import _Collector
@@ -41,13 +42,17 @@ from nautilus_trader.common import LoggerConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
+from nautilus_trader.model import BookOrder
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderBookDepth
+from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TradeTick
+from nautilus_trader.persistence import ParquetDataCatalog
 
 
 KEY = InstrumentId.from_str("SBER-TQBR.MOEX")
@@ -356,3 +361,97 @@ def test_explicit_tbank_routing(
         target = actor.bar_type if channel == "bars" else actor.instrument
         start.assert_called_once_with(target, client_id=TBANK_CLIENT_ID)
         stop.assert_called_once_with(target, client_id=TBANK_CLIENT_ID)
+
+
+def _depth(key: InstrumentId, ns: int) -> OrderBookDepth:
+    return OrderBookDepth(
+        key,
+        [BookOrder(OrderSide.BUY, BID, SIZE, 0)],
+        [BookOrder(OrderSide.SELL, ASK, SIZE, 0)],
+        [1],
+        [2],
+        0,
+        1,
+        ns - 1,
+        ns,
+    )
+
+
+def test_record_depth_publication(tmp_path: Path, share_definition: dict) -> None:
+    """
+    Recover exact two-sided quotes from recorded native depth across flushes.
+    """
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    key = shares[0].id
+
+    state = {
+        "series": {str(key): {"depth": 0, "quotes": 0, "last_ns": "0", "max_gap_ns": "0"}},
+        "limit": 10,
+    }
+
+    actor = recording._DepthRecorder([key], tmp_path, state)
+    actor.catalog.write_instruments(shares)
+    now = time.time_ns()
+    actor.on_book_depth(_depth(key, now - 100))
+    actor.flush()
+    actor.on_book_depth(_depth(key, now))
+    actor.publish(tmp_path / "jobs.db")
+    assert state["status"] == "published"
+    assert state["series"][str(key)]["max_gap_ns"] == "100"
+    root = tmp_path / "catalog-revisions" / state["data"]["catalog_revision"]
+    catalog = ParquetDataCatalog(str(root))
+    assert len(catalog.query_order_book_depths([str(key)])) == 2
+    assert [(q.ts_init, q.bid_price, q.ask_price) for q in catalog.query_quotes([str(key)])] == [
+        (now - 100, BID, ASK),
+        (now, BID, ASK),
+    ]
+    actor.on_book_depth(_depth(key, now))
+    assert actor.failed
+
+
+@pytest.mark.asyncio
+async def test_record_stop_empty_stream(
+    feed: Feed,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Stopping at startup never publishes empty data or duplicates a stream.
+    """
+    _, client, lock = feed
+    server = FastMCP()
+    monkeypatch.setattr(subscriptions, "_data_node", lambda *_: Mock())
+
+    async def wait_for_stop(node, actor, stop):
+        while not stop.is_set():
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(recording, "_observe", wait_for_stop)
+    register_subscriptions(
+        server,
+        Catalog(tmp_path / "catalog.jsonl"),
+        client,
+        lock,
+        tmp_path / "credentials",
+        jobs=tmp_path / "jobs.db",
+    )
+    async with create_connected_server_and_client_session(server) as session:
+        args = {"uids": ["share"], "idempotency_key": "one"}
+        first = await session.call_tool("market.record_start", args)
+        assert not first.isError, first.content
+        pin = {"record_id": first.structuredContent["record_id"]}
+        assert (await session.call_tool("market.record_start", args)).structuredContent[
+            "record_id"
+        ] == pin["record_id"]
+        assert (await session.call_tool("market.record_start", args | {"limit": 99})).isError
+        assert (
+            await session.call_tool("market.record_start", args | {"idempotency_key": "two"})
+        ).isError
+        await session.call_tool("market.record_stop", pin)
+        for _ in range(100):
+            out = (await session.call_tool("market.record_status", pin)).structuredContent
+            if out["status"] == "empty":
+                break
+            await asyncio.sleep(0.01)
+        assert out["status"] == "empty"
+        assert "data" not in out

@@ -307,3 +307,102 @@ def test_invalid_worker_reply(reply: bytes) -> None:
     """
     with pytest.raises(ValueError, match=r"validation error|JSON compliant"):
         research_worker._decode(reply)
+
+
+@pytest.mark.asyncio
+async def test_script_is_pinned_and_only_runs_in_child(
+    queue: Queue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Prepare only selected files, keep analysis distinct from simulated execution.
+    """
+    source = "raise RuntimeError('must never import on host')"
+    args = {"script": source, "data": DATA, "idempotency_key": "analysis"}
+
+    def isolated(root: Path, *_args: object) -> research_worker._Reply:
+        assert (root / "analysis.py").read_text() == source
+        assert list((root / "catalog").rglob("*.parquet"))
+        assert not list((root / "project").iterdir())
+        return research_worker._decode(
+            b'{"metrics":{"execution_valid":true},"artifacts":{"table":[{"n":3}]}}',
+        )
+
+    monkeypatch.setattr(research_worker, "_run", isolated)
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        job = await _call(client, "research.run_python", args)
+        assert job["status"] == "queued"
+        assert await _call(client, "research.run_python", args) == job
+        assert (
+            await client.call_tool("research.run_python", args | {"script": "different"})
+        ).isError
+        assert queue.claim() is None
+        assert research_worker.work_once(queue, queue.path.parent)
+        pin = {"job_id": job["job_id"]}
+        result = await _call(client, "backtest.result", pin)
+        assert result["status"] == "completed"
+        assert result["result"]["metrics"] == {"mode": "analysis", "execution_valid": None}
+        assert (await _call(client, "backtest.artifacts", pin | {"artifact": "table"}))["rows"] == [
+            {"n": 3},
+        ]
+        assert (
+            await client.call_tool(
+                "backtest.compare",
+                {"left": job["job_id"], "right": job["job_id"]},
+            )
+        ).isError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        (
+            {"closing_equity_nanos": "100000000000000000000000000001"},
+            {"closing_equity_nanos": "100000000000000000000000000000"},
+            "0.000000001",
+        ),
+        ({"final_equity": {"RUB": "980.10"}}, {"final_equity": {"RUB": "980.10"}}, "0"),
+        ({"final_equity": {"RUB": "90.56"}}, {"final_equity": {"RUB": "99.11"}}, "-8.55"),
+        ({"final_equity": None}, {"final_equity": {"RUB": "99.11"}}, None),
+        ({"final_equity": {"RUB": "NaN"}}, {"final_equity": {"RUB": "1"}}, None),
+    ],
+)
+async def test_compare_native_equity(
+    queue: Queue,
+    left: dict,
+    right: dict,
+    expected: str | None,
+) -> None:
+    """
+    Compare terminal equity without converting mixed accounts or rounding nanos.
+    """
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        strategy = await _strategy(client)
+        ids = {}
+
+        for side, metrics in (("left", left), ("right", right)):
+            args = {
+                "strategies": [strategy],
+                "data": DATA,
+                "settings": {"mode": "engine"},
+                "idempotency_key": side,
+            }
+
+            created = await _call(client, "backtest.create_v2", args)
+            ids[side] = created["job_id"]
+            await _call(
+                client,
+                "backtest.run",
+                {"job_id": ids[side], "idempotency_key": "run-" + side},
+            )
+            claim = queue.claim(native=True)
+            assert claim
+            job, lease = claim
+            assert queue.finish_native(
+                job.job_id,
+                lease,
+                NativeResult(metrics={"execution_valid": True, **metrics}),
+                {},
+            )
+        assert (await _call(client, "backtest.compare", ids))["pnl_difference_rub"] == expected
