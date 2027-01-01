@@ -31,10 +31,10 @@ from pydantic import Field
 
 from nautilus_mcp.history import READ
 from nautilus_mcp.jobs import MAX_TRIALS
-from nautilus_mcp.jobs import Job
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import Signal
+from nautilus_mcp.jobs import WeeklyJob as Job
 from nautilus_mcp.jobs import research_principal
 from nautilus_trader.analysis import CAGR
 from nautilus_trader.analysis import CalmarRatio
@@ -287,4 +287,4 @@ def register_pnl(server: FastMCP, queue: Queue) -> None:
 
         """
         owner = research_principal(remote=remote)
-        return weekly_cash_results(queue.revision(dataset).batch(owner, job_ids))
+        return weekly_cash_results(queue.revision(dataset).weekly_batch(owner, job_ids))

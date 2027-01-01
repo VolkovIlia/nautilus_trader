@@ -54,6 +54,7 @@ from nautilus_mcp.concurrent_orders import register_concurrent_orders
 from nautilus_mcp.discovery import INSTRUCTIONS
 from nautilus_mcp.discovery import register_discovery
 from nautilus_mcp.exercise import register_exercise
+from nautilus_mcp.experiments import register_experiments
 from nautilus_mcp.history import register_history
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import register_jobs
@@ -479,6 +480,22 @@ def _register_workflows(
             and catalog.ids[r.native_id] == 1
         }
         register_jobs(server, queue, instruments, remote=server.settings.auth is not None)
+        if queue.native_image:
+            if parquet is None:
+                raise ValueError("Native research requires Parquet")
+            native_ids = {
+                row.native_id
+                for row in catalog.rows
+                if row.native_id and catalog.ids[row.native_id] == 1
+            }
+            register_experiments(
+                server,
+                queue,
+                parquet,
+                native_ids,
+                remote=server.settings.auth is not None,
+            )
+            research.extend(MATRIX["mcp"]["native_research"])
         register_research(server, queue, instruments)
         register_pnl(server, queue)
         research.extend(MATRIX["mcp"]["research"])
@@ -772,6 +789,7 @@ def main() -> None:
     parser.add_argument("--recovery", type=Path)
     parser.add_argument("--broker-reports", type=Path)
     parser.add_argument("--production-accounts", type=Path)
+    parser.add_argument("--native-image")
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
     parser.add_argument("--settlements", type=Path)
@@ -780,6 +798,9 @@ def main() -> None:
     parser.add_argument("--sandbox-accounts", type=Path)
     parser.add_argument("--sandbox-admin", type=Path)
     args = parser.parse_args()
+    if args.native_image and not args.jobs:
+        parser.error("--native-image needs a research queue")
+
     if bool(args.jobs) != bool(args.dataset):
         parser.error("--jobs and --dataset must be supplied together")
     worker = args.weekly_worker
@@ -805,6 +826,7 @@ def main() -> None:
         Queue(
             args.jobs,
             args.dataset,
+            native_image=args.native_image,
             reference_catalog=args.reference_catalog,
             job_archives=archives,
         )

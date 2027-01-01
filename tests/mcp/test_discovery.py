@@ -459,7 +459,7 @@ async def test_all_configured_tools_match_workflow(
         server,
         Catalog(settings.catalog),
         data,
-        queue=Queue(tmp_path / "local.db", "weekly"),
+        queue=Queue(tmp_path / "local.db", "weekly", native_image="sha256:" + "1" * 64),
         sandbox=ServerSources(
             market=TBankHistoryClient("sandbox", "test-only", 12),
             accounts=account_config,

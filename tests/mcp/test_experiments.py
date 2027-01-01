@@ -1,0 +1,309 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Exercise registered research projects and the shared worker queue through MCP.
+"""
+
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from mcp import ClientSession
+from mcp.server.auth.provider import AccessToken
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import jobs
+from nautilus_mcp import research_worker
+from nautilus_mcp.experiments import register_experiments
+from nautilus_mcp.jobs import NativeResult
+from nautilus_mcp.jobs import Queue
+from nautilus_mcp.jobs import register_jobs
+from test_research_data import HOUR
+from test_research_data import KEY
+from test_research_data import _write
+from test_sources import FILES
+from test_sources import PROJECT
+
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.persistence import ParquetDataCatalog
+
+
+IMAGE = "sha256:" + "1" * 64
+DATA = {"series": [HOUR.model_dump()]}
+
+
+@pytest.fixture
+def queue(tmp_path: Path, share_definition: dict) -> Queue:
+    """
+    Prepare an operator-pinned worker image and one native market series.
+    """
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    source = ParquetDataCatalog(str(tmp_path))
+    source.write_instruments(shares)
+    _write(source, HOUR, 10, 20, 30)
+    return Queue(tmp_path / "jobs.db", "v1", native_image=IMAGE)
+
+
+def _server(queue: Queue, *, remote: bool = False) -> FastMCP:
+    server = FastMCP()
+    register_jobs(server, queue, {KEY}, remote=remote)
+    register_experiments(server, queue, queue.path.parent, {KEY}, remote=remote)
+    return server
+
+
+async def _call(client: ClientSession, name: str, args: dict) -> dict:
+    response = await client.call_tool(name, args)
+    assert not response.isError, response.content
+    assert response.structuredContent is not None
+    return response.structuredContent
+
+
+async def _strategy(client: ClientSession) -> dict:
+    source = await _call(client, "research.strategy_register", PROJECT)
+    return {"strategy_id": source["strategy_id"], "version": 1, "config": {}}
+
+
+@pytest.mark.asyncio
+async def test_validation_cancellation(queue: Queue) -> None:
+    """
+    Queue validation without importing the project and fence cancelled workers.
+    """
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        strategy = await _strategy(client)
+        args = {"strategy": strategy, "idempotency_key": "validate"}
+        job = await _call(client, "research.strategy_validate", args)
+        assert job["status"] == "queued"
+        assert await _call(client, "research.strategy_validate", args) == job
+        assert queue.claim() is None
+
+        claim = queue.claim(native=True)
+        assert claim is not None
+        claimed, lease = claim
+        assert claimed.job_id == job["job_id"]
+        assert queue.heartbeat(claimed.job_id, lease) == "stdio"
+        assert queue.heartbeat(claimed.job_id, "stale") is None
+        command = {"job_id": claimed.job_id, "idempotency_key": "cancel"}
+        stopped = await _call(client, "backtest.stop", command)
+        assert stopped["status"] == "cancelled"
+        assert queue.heartbeat(claimed.job_id, lease) is None
+        assert not queue.finish_native(claimed.job_id, lease, NativeResult(metrics={}), {})
+        assert queue.claim(native=True) is None
+
+
+@pytest.mark.asyncio
+async def test_native_job_artifacts(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Publish native reports under one lease and isolate each owner.
+    """
+    token = AccessToken(
+        token="test",
+        client_id="app",
+        subject="alice",
+        scopes=["read", "research"],
+        claims={"iss": "issuer"},
+    )
+
+    monkeypatch.setattr(jobs, "get_access_token", lambda: token)
+    async with create_connected_server_and_client_session(_server(queue, remote=True)) as client:
+        strategy = await _strategy(client)
+
+        args = {
+            "strategies": [strategy],
+            "data": DATA,
+            "settings": {"mode": "engine"},
+            "idempotency_key": "create",
+        }
+
+        created = await _call(client, "backtest.create_v2", args)
+        assert created["status"] == "created"
+        assert created["trial"]["image"] == IMAGE
+        assert created["trial"]["data"] == await _call(
+            client,
+            "research.preflight_v2",
+            {"data": DATA},
+        )
+        assert await _call(client, "backtest.create_v2", args) == created
+        assert (await client.call_tool("backtest.create_v2", args | {"settings": {}})).isError
+
+        pin = {"job_id": created["job_id"]}
+        command = pin | {"idempotency_key": "run"}
+        assert (await _call(client, "backtest.run", command))["status"] == "queued"
+        assert queue.claim() is None
+        claim = queue.claim(native=True)
+        assert claim is not None
+        job, lease = claim
+        assert job.job_id == created["job_id"]
+        assert queue.claim(native=True) is None
+        assert queue.heartbeat(job.job_id, lease)
+        artifacts = {"fills": [{"foo": 1}, {"foo": 2}]}
+        result = NativeResult(metrics={})
+        assert queue.finish_native(job.job_id, lease, result, artifacts)
+        assert not queue.finish_native(job.job_id, lease, result, {})
+        assert (await _call(client, "backtest.result", pin))["status"] == "completed"
+
+        request = pin | {"artifact": "fills", "limit": 1}
+        first = await _call(client, "backtest.artifacts", request)
+        second = await _call(client, "backtest.artifacts", request | {"offset": 1})
+        assert first["rows"] == [{"foo": 1}]
+        assert second["rows"] == [{"foo": 2}]
+        assert first["total"] == second["total"] == 2
+        content = json.dumps(artifacts["fills"], separators=(",", ":")).encode()
+        assert first["sha256"] == second["sha256"] == hashlib.sha256(content).hexdigest()
+        assert first["untrusted"] is True
+
+        for changes in ({"offset": -1}, {"limit": 1001}, {"artifact": "missing"}):
+            assert (await client.call_tool("backtest.artifacts", request | changes)).isError
+
+        repeated = await _call(client, "backtest.repeat", pin | {"idempotency_key": "repeat"})
+        assert repeated["status"] == "queued"
+        assert repeated["job_id"] != job.job_id
+        assert repeated["trial"] == created["trial"]
+        batch = await _call(
+            client,
+            "backtest.batch_result",
+            {"job_ids": [repeated["job_id"], job.job_id]},
+        )
+        assert [row["status"] for row in batch["result"]] == ["queued", "completed"]
+        queued = await _call(client, "backtest.list", {"status": "queued"})
+        assert queued["result"] == [repeated]
+
+        token.subject = "bob"
+        assert (await client.call_tool("backtest.artifacts", request)).isError
+        assert (await client.call_tool("backtest.result", pin)).isError
+        assert (await client.call_tool("backtest.create_v2", args)).isError
+
+
+@pytest.mark.asyncio
+async def test_native_preflight(queue: Queue) -> None:
+    """
+    Reject invalid versions, permissions and settings before claim.
+    """
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        resolved = await _call(client, "research.preflight_v2", {"data": DATA})
+        invalid = {"data": DATA, "settings": {"book_type": "L2_MBP"}}
+        assert (await client.call_tool("research.preflight_v2", invalid)).isError
+        assert resolved["start_ns"] == "10"
+        assert resolved["end_ns"] == "30"
+        strategy = await _strategy(client)
+
+        args = {
+            "strategies": [strategy],
+            "data": DATA,
+            "settings": {},
+            "idempotency_key": "invalid",
+        }
+
+        other = {"series": [HOUR.model_dump() | {"instrument_id": "OTHER.MOEX"}]}
+        assert (await client.call_tool("research.preflight_v2", {"data": other})).isError
+        for changes in (
+            {"data": other},
+            {"strategies": [strategy | {"version": 2}]},
+            {"settings": {"bogus": 1}},
+        ):
+            assert (await client.call_tool("backtest.create_v2", args | changes)).isError
+        assert queue.claim(native=True) is None
+
+
+@pytest.mark.asyncio
+async def test_expired_worker(queue: Queue) -> None:
+    """
+    Reclaim expired work and reject stale heartbeats and results.
+    """
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        args = {"strategy": await _strategy(client), "idempotency_key": "validate"}
+        validation = await _call(client, "research.strategy_validate", args)
+        other_image = Queue(queue.path, queue.dataset, native_image="sha256:" + "2" * 64)
+        assert other_image.claim(native=True) is None
+        claim = queue.claim(native=True)
+        assert claim is not None
+        job, lease = claim
+        assert job.job_id == validation["job_id"]
+        with closing(sqlite3.connect(queue.path)) as db, db:
+            db.execute("UPDATE jobs SET expires=0 WHERE id=?", (job.job_id,))
+
+        assert queue.heartbeat(job.job_id, lease) is None
+        assert queue.claim() is None
+        restart = Queue(queue.path, queue.dataset, native_image=IMAGE)
+        retry = restart.claim(native=True)
+        assert retry is not None
+        resumed, next_lease = retry
+        assert resumed.job_id == job.job_id
+        assert next_lease != lease
+        assert not queue.finish_native(job.job_id, lease, NativeResult(metrics={}), {})
+        failure = NativeResult(metrics={}, error="ImportError")
+        assert restart.finish_native(job.job_id, next_lease, failure, {})
+        failed = await _call(client, "backtest.result", {"job_id": job.job_id})
+        assert failed["status"] == "failed"
+        assert failed["result"]["error"] == "ImportError"
+        assert failed["result"]["untrusted"] is True
+
+
+@pytest.mark.asyncio
+async def test_worker_stages_only_approved_files(
+    queue: Queue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Stage registered modules as bytes and handle container startup failure.
+    """
+    seen = []
+
+    def unavailable(root: Path, *_args: object) -> None:
+        seen.append(root)
+        assert sorted(path.name for path in root.iterdir()) == [
+            "nautilus_mcp",
+            "project",
+            "request.json",
+        ]
+
+        for filename, source in FILES.items():
+            assert (root / "project" / filename).read_text() == source
+        assert json.loads((root / "request.json").read_bytes())["data"] is None
+        raise RuntimeError("Container unavailable")
+
+    monkeypatch.setattr(research_worker, "_run", unavailable)
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        ref = await _strategy(client)
+        job = await _call(
+            client,
+            "research.strategy_validate",
+            {"strategy": ref, "idempotency_key": "check"},
+        )
+        assert research_worker.work_once(queue, queue.path.parent)
+        result = await _call(client, "backtest.result", {"job_id": job["job_id"]})
+        assert result["status"] == "failed"
+        assert result["result"]["error"] == "Container unavailable"
+        assert len(seen) == 1
+        assert not seen[0].exists()
+        assert not research_worker.work_once(queue, queue.path.parent)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        b"not-json",
+        b'{"metrics":{},"artifacts":{"orders":[1]}}',
+        b'{"metrics":{"cash":NaN},"artifacts":{}}',
+    ],
+)
+def test_invalid_worker_reply(reply: bytes) -> None:
+    """
+    Reject malformed or non-finite user output before publishing a result.
+    """
+    with pytest.raises(ValueError, match=r"validation error|JSON compliant"):
+        research_worker._decode(reply)

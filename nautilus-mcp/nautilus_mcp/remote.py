@@ -74,6 +74,7 @@ class Settings(BaseModel):
     paper_operators: set[str] = set()
     jobs: Path | None = None
     job_archives: dict[str, Path] = {}
+    native_image: str | None = None
     dataset: str | None = None
 
 
@@ -209,6 +210,7 @@ def build_server(settings: Settings) -> FastMCP:
     if (
         settings.jobs
         or settings.job_archives
+        or settings.native_image
         or settings.dataset
         or settings.researchers
         or settings.reference_catalog
@@ -224,6 +226,7 @@ def build_server(settings: Settings) -> FastMCP:
         queue = Queue(
             settings.jobs,
             settings.dataset,
+            native_image=settings.native_image,
             reference_catalog=settings.reference_catalog,
             job_archives=settings.job_archives,
         )

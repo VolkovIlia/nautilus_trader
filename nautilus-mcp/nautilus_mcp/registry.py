@@ -29,6 +29,7 @@ from pydantic import BaseModel
 
 from nautilus_mcp.jobs import Job
 from nautilus_mcp.jobs import JobId
+from nautilus_mcp.jobs import Outcome
 from nautilus_mcp.jobs import Signal
 from nautilus_mcp.jobs import Trial
 from nautilus_mcp.paper_limits import MAX_AGE_NS
@@ -177,12 +178,15 @@ def configure(
     Accept one finished historical trial for the registered signal.
     """
     entry = Registration.model_validate_json(_read(db, owner, registration, "registration"))
+
+    if not isinstance(job.trial, Trial):
+        raise TypeError("Expected weekly cash trial")
     _, end = job.trial.window()
 
     if (
         job.dataset != entry.dataset
         or job.status != "completed"
-        or job.result is None
+        or not isinstance(job.result, Outcome)
         or job.result.denied_orders
         or job.result.iterations <= 0
         or end >= datetime.now(ZoneInfo("Europe/Moscow")).date().isoformat()

@@ -36,12 +36,12 @@ from nautilus_mcp.history import READ
 from nautilus_mcp.jobs import MAX_HYPOTHESES
 from nautilus_mcp.jobs import MAX_TRIALS
 from nautilus_mcp.jobs import WRITE
-from nautilus_mcp.jobs import Job
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Key
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import Tickets
 from nautilus_mcp.jobs import Trial
+from nautilus_mcp.jobs import WeeklyJob as Job
 from nautilus_mcp.jobs import research_principal
 from nautilus_mcp.pnl import weekly_cash_results
 
@@ -268,7 +268,7 @@ def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> N
 
     def completed(job_ids: list[str], dataset: str | None) -> list[Job]:
         owner = research_principal(remote=remote)
-        jobs = queue.revision(dataset).batch(owner, job_ids)
+        jobs = queue.revision(dataset).weekly_batch(owner, job_ids)
         if len({job.trial.instrument_id for job in jobs}) != 1:
             raise ValueError("Trials must cover one instrument")
 
@@ -300,7 +300,7 @@ def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> N
 
         """
         owner = research_principal(remote=remote)
-        jobs = queue.revision(dataset).batch(owner, job_ids)
+        jobs = queue.revision(dataset).weekly_batch(owner, job_ids)
         return await asyncio.to_thread(_bootstrap, jobs, seed, simulations)
 
     @server.tool(name="optimization.stability", annotations=READ)
@@ -374,7 +374,7 @@ def _register_grid(server: FastMCP, queue: Queue, instruments: set[str]) -> None
 
         """
         owner = research_principal(remote=remote)
-        jobs = queue.revision(dataset).batch(owner, job_ids)
+        jobs = queue.revision(dataset).weekly_batch(owner, job_ids)
         dates = sorted({job.trial.monday for job in jobs})
         _weeks(evaluation_start, 1)
 

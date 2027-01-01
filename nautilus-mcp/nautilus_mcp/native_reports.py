@@ -1,0 +1,226 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Collect native reports before their engine is disposed.
+"""
+
+import math
+from datetime import datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING
+
+from nautilus_trader.analysis import CAGR
+from nautilus_trader.analysis import CalmarRatio
+from nautilus_trader.analysis import MaxDrawdown
+from nautilus_trader.backtest import BacktestEngine
+from nautilus_trader.backtest import BacktestNode
+from nautilus_trader.backtest import BacktestResult
+from nautilus_trader.common import Cache
+from nautilus_trader.model import PortfolioSnapshot
+from nautilus_trader.model import Venue
+from nautilus_trader.portfolio import Portfolio
+
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+def _json(value: object) -> object:
+    if isinstance(value, dict):
+        return {str(k): _json(v) for k, v in value.items()}
+
+    if isinstance(value, (tuple, list)):
+        return [_json(item) for item in value]
+
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+
+    if isinstance(value, int) and abs(value) >= 2**53:
+        return str(value)
+
+    if value is None or isinstance(value, (str, int)):
+        return value
+    return value.isoformat() if isinstance(value, datetime) else str(value)
+
+
+def _records(report: "pd.DataFrame") -> list[dict]:
+    if report.empty:
+        return []
+    frame = report.reset_index()
+    return frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+
+
+def _amounts(values: dict) -> dict[str, str]:
+    return {str(currency): str(amount.as_decimal()) for currency, amount in values.items()}
+
+
+def _curves(snapshots: list[PortfolioSnapshot], warnings: list[str]) -> dict[str, list[dict]]:
+    equity = []
+    drawdowns = []
+    margins = []
+    peaks: dict[str, Decimal] = {}
+
+    if not snapshots or not snapshots[0].is_registration:
+        warnings.append("Incomplete native snapshot history. Full-period drawdown unavailable.")
+
+    for snapshot in snapshots:
+        stamp = {"ts_event": str(snapshot.ts_event), "account_id": str(snapshot.account_id)}
+        margins.extend({**stamp, **margin.to_dict()} for margin in snapshot.margins)
+        stale = snapshot.is_stale or bool(snapshot.unpriced_instruments)
+        for money in snapshot.total_equity:
+            currency = str(money.currency)
+            value = money.as_decimal()
+            row = {**stamp, "currency": currency}
+            equity.append({**row, "equity": None if stale else str(value), "is_stale": stale})
+            if stale:
+                continue
+            peak = peaks[currency] = max(peaks.get(currency, value), value)
+            drawdowns.append(
+                {
+                    **row,
+                    "drawdown": str(peak - value),
+                    "drawdown_pct": str((peak - value) * 100 / peak) if peak > 0 else None,
+                },
+            )
+
+    if any(row["is_stale"] for row in equity):
+        warnings.append("Drawdown excludes stale or unpriced equity snapshots.")
+    return {"equity_curve": equity, "drawdown_curve": drawdowns, "margin": margins}
+
+
+def _reports(
+    runner: BacktestEngine | BacktestNode,
+    run_id: str | None,
+    venue: Venue,
+) -> tuple[Portfolio, Cache, dict[str, list[dict]]]:
+    if isinstance(runner, BacktestNode):
+        if run_id is None:
+            raise ValueError("BacktestNode reports require a run ID")
+        portfolio = runner.get_engine_portfolio(run_id)
+        cache = runner.get_engine_cache(run_id)
+
+        reports = {
+            "orders": runner.generate_orders_report(run_id),
+            "order_fills": runner.generate_order_fills_report(run_id),
+            "fills": runner.generate_fills_report(run_id),
+            "positions": runner.generate_positions_report(run_id),
+            "account": runner.generate_account_report(run_id, venue=venue),
+        }
+    else:
+        portfolio = runner.portfolio
+        cache = runner.cache
+
+        reports = {
+            "orders": runner.generate_orders_report(),
+            "order_fills": runner.generate_order_fills_report(),
+            "fills": runner.generate_fills_report(),
+            "positions": runner.generate_positions_report(),
+            "account": runner.generate_account_report(venue=venue),
+        }
+    return portfolio, cache, {name: _records(frame) for name, frame in reports.items()}
+
+
+def collect(
+    runner: BacktestEngine | BacktestNode,
+    result: BacktestResult,
+    context: dict,
+    data: dict,
+    run_id: str | None = None,
+) -> dict:
+    """
+    Return per-currency account values and individual execution events.
+    """
+    settings = context["settings"]
+    venue = Venue(settings["venue"])
+    warnings = list(data["warnings"])
+    if not any(settings[k] for k in ("maker_rate", "fixed_commission", "per_contract_commission")):
+        warnings.append("Default zero-fee model. Set maker_rate and taker_rate for commissions.")
+
+    if any(item["kind"] == "funding" for item in data["series"]):
+        warnings.append("Funding updates are informational. No MOEX settlement module configured.")
+    portfolio, cache, reports = _reports(runner, run_id, venue)
+    account = portfolio.account(venue)
+    if account is None or result.iterations == 0:
+        raise RuntimeError("Backtest produced no account or no events")
+
+    artifacts = {
+        **reports,
+        "run_config": [context],
+        "data_manifest": [data],
+        "order_events": [],
+        **_curves(portfolio.snapshots(account.id), warnings),
+    }
+
+    for row in artifacts["account"]:
+        if "index" in row:
+            row["ts_event"] = row.pop("index")
+    artifacts["commissions"] = [
+        {
+            key: fill.get(key)
+            for key in (
+                "client_order_id",
+                "instrument_id",
+                "strategy_id",
+                "trade_id",
+                "ts_event",
+                "commission",
+            )
+        }
+        for fill in artifacts["fills"]
+    ]
+    commissions: dict[str, Decimal] = {}
+
+    for order in cache.orders():
+        artifacts["order_events"].extend(event.to_dict() for event in order.events())
+        for currency, amount in order.commissions().items():
+            code = str(currency)
+            commissions[code] = commissions.get(code, Decimal(0)) + amount.as_decimal()
+    artifacts["order_events"].sort(key=lambda event: event["ts_init"])
+    missing_prices = [str(x) for x in portfolio.missing_price_instruments(venue)]
+
+    returns = result.returns_series
+    stats: dict[str, float | None] = dict(result.stats_returns)
+    for statistic in (CAGR(), CalmarRatio(), MaxDrawdown()):
+        stats[statistic.name] = statistic.calculate_from_returns(returns) if returns else None
+    artifacts["returns"] = [
+        {"ts_event": str(timestamp), "return": value}
+        for timestamp, value in sorted(returns.items())
+    ]
+
+    metrics = {
+        "mode": settings["mode"],
+        "iterations": result.iterations,
+        "total_orders": result.total_orders,
+        "total_positions": result.total_positions,
+        "open_positions": len(cache.positions_open()),
+        "closed_positions": sum(row["ts_closed"] is not None for row in artifacts["positions"]),
+        "total_fills": len(artifacts["fills"]),
+        "rejected_orders": sum(row["status"] == "REJECTED" for row in artifacts["orders"]),
+        "starting_balances": settings["starting_balances"],
+        "final_balances": _amounts(account.balances_total()),
+        "final_equity": None if missing_prices else _amounts(portfolio.equity(venue)),
+        "missing_price_instruments": missing_prices,
+        "realized_pnl": _amounts(portfolio.realized_pnls(venue)),
+        "unrealized_pnl": None if missing_prices else _amounts(portfolio.unrealized_pnls(venue)),
+        "commissions": commissions,
+        "stats_returns": stats,
+        "stats_pnls": result.stats_pnls,
+        "stats_general": result.stats_general,
+        "warnings": warnings,
+    }
+
+    if any(value is None or not math.isfinite(value) for value in stats.values()):
+        warnings.append("Undefined native return statistics are null for the observed sample.")
+    return {"metrics": _json(metrics), "artifacts": _json(artifacts)}

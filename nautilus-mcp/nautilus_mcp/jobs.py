@@ -36,9 +36,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import JsonValue
 from pydantic import model_validator
 
 from nautilus_mcp.history import READ
+from nautilus_mcp.native_run import RunSettings
+from nautilus_mcp.research_data import ResolvedData
 from nautilus_trader.trading import IndicatorRules
 
 
@@ -163,18 +166,69 @@ class Outcome(BaseModel):
 JobStatus = Literal["created", "queued", "running", "cancelled", "completed", "failed"]
 
 
-class Job(BaseModel):
+class StrategyRef(BaseModel, extra="forbid"):
+    """
+    Identify an immutable Python strategy and its constructor parameters.
+    """
+
+    strategy_id: JobId
+    version: int = Field(strict=True, ge=1)
+    config: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+RUNNER_FILES = ("native_child.py", "native_run.py", "native_reports.py")
+
+
+def runner_digest(directory: Path) -> str:
+    """
+    Identify the trusted Python files mounted alongside the image.
+    """
+    digest = hashlib.sha256()
+    for name in RUNNER_FILES:
+        digest.update(hashlib.sha256((directory / name).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+class Experiment(BaseModel, extra="forbid"):
+    """
+    Pin inputs for a native run or an isolated constructor check.
+    """
+
+    kind: Literal["python"] = "python"
+    strategies: list[StrategyRef] = Field(min_length=1, max_length=8)
+    data: ResolvedData | None
+    settings: RunSettings
+    image: str
+    runner_sha256: str
+
+
+class NativeResult(BaseModel, extra="forbid", allow_inf_nan=False):
+    """
+    Treat all uploaded code output as untrusted research data.
+    """
+
+    metrics: dict[str, JsonValue]
+    error: str | None = None
+    artifact_names: list[str] = Field(default_factory=list)
+    untrusted: Literal[True] = True
+
+
+class _Record[Spec, Result](BaseModel):
     """
     Describe the stored trial, current status and any completed result.
     """
 
     job_id: JobId
     dataset: str
-    trial: Trial
+    trial: Spec
     created_ns: str
     status: JobStatus
-    result: Outcome | None
+    result: Result | None
     input_sha256: str | None = None
+
+
+Job = _Record[Trial | Experiment, Outcome | NativeResult]
+WeeklyJob = _Record[Trial, Outcome]
 
 
 class Comparison(BaseModel):
@@ -182,7 +236,7 @@ class Comparison(BaseModel):
     Compare completed returns on the same instrument and week.
     """
 
-    pnl_difference_rub: str
+    pnl_difference_rub: str | None
     left: Job
     right: Job
 
@@ -251,12 +305,13 @@ class JobHistory:
             anchor = self._get(db, principal, before) if before is not None else None
             rows = db.execute(
                 """SELECT id FROM jobs
-                   WHERE principal=? AND dataset=? AND (? IS NULL OR status=?)
+                   WHERE principal=? AND dataset=? AND (? IS NULL OR status IN (?, 'native_' || ?))
                    AND (created,id) < (?,?)
                    ORDER BY created DESC,id DESC LIMIT ?""",
                 (
                     principal,
                     self.dataset,
+                    status,
                     status,
                     status,
                     int(anchor.created_ns) if anchor else 2**63 - 1,
@@ -277,7 +332,16 @@ class JobHistory:
             db.execute("BEGIN")
             return [self._get(db, principal, job_id) for job_id in job_ids]
 
-    def hypothesis(self, principal: str, key: str) -> tuple[str, list[Job]]:
+    def weekly_batch(self, principal: str, job_ids: list[str]) -> list[WeeklyJob]:
+        """
+        Restrict weekly analytics to cash trials.
+        """
+        jobs = self.batch(principal, job_ids)
+        if any(isinstance(job.trial, Experiment) for job in jobs):
+            raise ValueError("Expected weekly cash trials")
+        return [WeeklyJob.model_validate(job, from_attributes=True) for job in jobs]
+
+    def hypothesis(self, principal: str, key: str) -> tuple[str, list[WeeklyJob]]:
         """
         Read this principal's original threshold and paired trials.
         """
@@ -298,7 +362,7 @@ class JobHistory:
         principal: str,
         raw: str,
         response: str,
-    ) -> tuple[str, list[Job]]:
+    ) -> tuple[str, list[WeeklyJob]]:
         payload = json.loads(raw)
         if payload[:2] != [self.dataset, "hypothesis"]:
             raise ValueError("Unknown hypothesis")
@@ -308,14 +372,14 @@ class JobHistory:
         jobs = [self._get(db, principal, job_id) for job_id in ids]
         if [job.trial.model_dump_json() for job in jobs] != payload[2]:
             raise ValueError("Stored trials do not match the hypothesis")
-        return payload[3], jobs
+        return payload[3], [WeeklyJob.model_validate(job, from_attributes=True) for job in jobs]
 
     def hypotheses(
         self,
         principal: str,
         after: str | None,
         limit: int,
-    ) -> list[tuple[str, str, list[Job]]]:
+    ) -> list[tuple[str, str, list[WeeklyJob]]]:
         """
         Page immutable hypothesis keys and associated jobs from one SQLite snapshot.
         """
@@ -347,13 +411,17 @@ class JobHistory:
         if row is None:
             raise ValueError("Unknown job")
 
+        native = json.loads(row[0]).get("kind") == "python"
+
         return Job(
             job_id=job_id,
             dataset=self.dataset,
-            trial=Trial.model_validate_json(row[0]),
+            trial=(Experiment if native else Trial).model_validate_json(row[0]),
             created_ns=str(row[1]),
-            status=row[2],
-            result=Outcome.model_validate_json(row[3]) if row[3] else None,
+            status=row[2].removeprefix("native_"),
+            result=(NativeResult if native else Outcome).model_validate_json(row[3])
+            if row[3]
+            else None,
             input_sha256=row[4],
         )
 
@@ -368,6 +436,7 @@ class Queue(JobHistory):
         path: Path,
         dataset: str,
         *,
+        native_image: str | None = None,
         reference_catalog: Path | None = None,
         job_archives: dict[str, Path] | None = None,
     ) -> None:
@@ -376,6 +445,11 @@ class Queue(JobHistory):
         """
         if not dataset.strip():
             raise ValueError("Missing dataset revision")
+
+        if native_image is not None and not re.fullmatch("sha256:[a-f0-9]{64}", native_image):
+            raise ValueError("Expected immutable worker image ID")
+        self.native_image = native_image
+        self.runner_sha256 = runner_digest(Path(__file__).parent) if native_image else None
         super().__init__(path, dataset)
         self.archives: dict[str, JobHistory] = {}
 
@@ -410,6 +484,10 @@ class Queue(JobHistory):
             );
             CREATE INDEX IF NOT EXISTS jobs_by_owner
                 ON jobs(principal, dataset, created DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS job_artifacts (
+                job_id TEXT NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY(job_id,name)
+            );
             CREATE TABLE IF NOT EXISTS job_inputs (
                 job_id TEXT PRIMARY KEY, dataset TEXT NOT NULL, instrument_id TEXT NOT NULL,
                 digest TEXT NOT NULL
@@ -466,11 +544,34 @@ class Queue(JobHistory):
             raise ValueError("Unknown research revision")
         return self.archives[dataset]
 
-    def command(self, principal: str, key: str, action: str, value: str | Trial) -> Job:
+    def _queued(self, job: Job) -> str:
+        if isinstance(job.trial, Trial):
+            return "queued"
+
+        if job.trial.image != self.native_image or job.trial.runner_sha256 != self.runner_sha256:
+            raise ValueError("Unavailable worker image")
+        return "native_queued"
+
+    def _initial_status(self, value: Trial | Experiment) -> str:
+        if isinstance(value, Trial):
+            value.window()
+        elif value.image != self.native_image or value.runner_sha256 != self.runner_sha256:
+            raise ValueError("Unavailable worker image")
+        elif value.data is None:
+            return "native_queued"
+        return "created"
+
+    def command(
+        self,
+        principal: str,
+        key: str,
+        action: str,
+        value: str | Trial | Experiment,
+    ) -> Job:
         """
         Commit a transition and the original idempotent reply atomically.
         """
-        argument = value.model_dump_json() if isinstance(value, Trial) else value
+        argument = value.model_dump_json() if isinstance(value, (Trial, Experiment)) else value
         payload = json.dumps([self.dataset, action, argument])
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -484,29 +585,32 @@ class Queue(JobHistory):
                     raise ValueError("Idempotency key conflict")
                 return Job.model_validate_json(prior[1])
 
-            if isinstance(value, Trial) and action == "create":
-                value.window()
+            if isinstance(value, (Trial, Experiment)) and action == "create":
+                status = self._initial_status(value)
                 job_id = uuid.uuid4().hex
                 db.execute(
                     "INSERT INTO jobs(id,principal,dataset,trial,created,status) "
-                    "VALUES(?,?,?,?,?,'created')",
-                    (job_id, principal, self.dataset, argument, time.time_ns()),
+                    "VALUES(?,?,?,?,?,?)",
+                    (job_id, principal, self.dataset, argument, time.time_ns(), status),
                 )
             elif isinstance(value, str) and action == "repeat":
                 source = self._get(db, principal, value)
                 if source.status != "completed" or source.result is None:
                     raise ValueError("Expected a completed source job")
-                source.trial.window()
+                status = self._queued(source)
+                if isinstance(source.trial, Trial):
+                    source.trial.window()
                 job_id = uuid.uuid4().hex
                 db.execute(
                     "INSERT INTO jobs(id,principal,dataset,trial,created,status) "
-                    "VALUES(?,?,?,?,?,'queued')",
+                    "VALUES(?,?,?,?,?,?)",
                     (
                         job_id,
                         principal,
                         self.dataset,
                         source.trial.model_dump_json(),
                         time.time_ns(),
+                        status,
                     ),
                 )
             elif isinstance(value, str) and action in {"run", "stop"}:
@@ -517,7 +621,7 @@ class Queue(JobHistory):
                     raise ValueError("Invalid job transition")
                 db.execute(
                     "UPDATE jobs SET status=?,lease=NULL,expires=NULL WHERE id=?",
-                    ("queued" if action == "run" else "cancelled", job_id),
+                    (self._queued(job) if action == "run" else "cancelled", job_id),
                 )
             else:
                 raise ValueError("Unknown command")
@@ -584,34 +688,105 @@ class Queue(JobHistory):
             ).fetchone()
         return str(row[0]) if row else ""
 
-    def claim(self) -> tuple[Job, str] | None:
+    def claim(self, *, native: bool = False) -> tuple[Job, str] | None:
         """
         Reclaim abandoned work after a five minute lease.
         """
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())
-            db.execute(
-                """INSERT INTO worker_polls VALUES(?,?)
-                ON CONFLICT(dataset) DO UPDATE SET polled_ns=excluded.polled_ns
-                WHERE excluded.polled_ns - worker_polls.polled_ns >= 10000000000
-                   OR excluded.polled_ns < worker_polls.polled_ns""",
-                (self.dataset, time.time_ns()),
-            )
+            prefix = "native_" if native else ""
+            if native and not self.native_image:
+                raise ValueError("Missing worker image")
+
+            if not native:
+                db.execute(
+                    """INSERT INTO worker_polls VALUES(?,?)
+                    ON CONFLICT(dataset) DO UPDATE SET polled_ns=excluded.polled_ns
+                    WHERE excluded.polled_ns - worker_polls.polled_ns >= 10000000000
+                       OR excluded.polled_ns < worker_polls.polled_ns""",
+                    (self.dataset, time.time_ns()),
+                )
             row = db.execute(
                 """SELECT principal,id FROM jobs WHERE dataset=? AND
-                (status='queued' OR (status='running' AND expires<=?)) ORDER BY created LIMIT 1""",
-                (self.dataset, now),
+                (status=? OR (status=? AND expires<=?))
+                AND (?=0 OR (json_extract(trial,'$.image')=?
+                AND json_extract(trial,'$.runner_sha256')=?)) ORDER BY created LIMIT 1""",
+                (
+                    self.dataset,
+                    prefix + "queued",
+                    prefix + "running",
+                    now,
+                    native,
+                    self.native_image,
+                    self.runner_sha256,
+                ),
             ).fetchone()
 
             if not row:
                 return None
             lease = uuid.uuid4().hex
             db.execute(
-                "UPDATE jobs SET status='running',lease=?,expires=? WHERE id=?",
-                (lease, now + 300, row[1]),
+                "UPDATE jobs SET status=?,lease=?,expires=? WHERE id=?",
+                (prefix + "running", lease, now + 300, row[1]),
             )
             return self._get(db, *row), lease
+
+    def artifact(self, owner: str, job_id: str, artifact: str) -> str:
+        """
+        Read a report for one principal in this dataset.
+        """
+        with closing(self._connect()) as db:
+            row = db.execute(
+                """SELECT payload FROM job_artifacts JOIN jobs ON jobs.id=job_id
+                WHERE job_id=? AND name=? AND principal=? AND dataset=?""",
+                (job_id, artifact, owner, self.dataset),
+            ).fetchone()
+
+        if not row:
+            raise ValueError("Unknown job artifact")
+        return row[0]
+
+    def heartbeat(self, job_id: str, lease: str) -> str | None:
+        """
+        Extend only a live Python lease and return its owner.
+        """
+        with closing(sqlite3.connect(self.path)) as db, db:
+            row = db.execute(
+                """UPDATE jobs SET expires=unixepoch()+300 WHERE id=? AND dataset=?
+                AND status='native_running'
+                AND lease=? AND expires>unixepoch()
+                RETURNING principal""",
+                (job_id, self.dataset, lease),
+            ).fetchone()
+            return row[0] if row else None
+
+    def finish_native(self, job_id: str, lease: str, result: NativeResult, artifacts: dict) -> bool:
+        """
+        Publish the summary and artifacts atomically under a live lease.
+        """
+        rows = [
+            (job_id, name, json.dumps(values, allow_nan=False, separators=(",", ":")))
+            for name, values in artifacts.items()
+        ]
+        result = result.model_copy(update={"artifact_names": sorted(artifacts)})
+        with closing(sqlite3.connect(self.path)) as db, db:
+            changed = db.execute(
+                """UPDATE jobs SET status=?,result=?,lease=NULL,expires=NULL
+                WHERE id=? AND dataset=? AND status='native_running'
+                AND lease=? AND expires>unixepoch()""",
+                (
+                    "failed" if result.error is not None else "completed",
+                    result.model_dump_json(),
+                    job_id,
+                    self.dataset,
+                    lease,
+                ),
+            ).rowcount
+
+            if changed:
+                db.executemany("INSERT INTO job_artifacts VALUES(?,?,?)", rows)
+            return changed == 1
 
     def active(self, job_id: str, lease: str) -> bool:
         """
@@ -737,9 +912,23 @@ def _register_history(
 
         """
         owner = research_principal(remote=remote)
-        if queue.get(owner, job_id).trial.instrument_id not in instruments:
+        trial = queue.get(owner, job_id).trial
+        if isinstance(trial, Trial) and trial.instrument_id not in instruments:
             raise ValueError("Unsupported cash instrument")
         return queue.command(owner, idempotency_key, "repeat", job_id)
+
+
+def _compare_native(a: Job, b: Job) -> Comparison:
+    if (
+        not isinstance(a.trial, Experiment)
+        or not isinstance(b.trial, Experiment)
+        or a.status != "completed"
+        or b.status != "completed"
+        or a.trial.data is None
+        or a.trial.model_dump(exclude={"strategies"}) != b.trial.model_dump(exclude={"strategies"})
+    ):
+        raise ValueError("Expected completed native runs with identical inputs and settings")
+    return Comparison(left=a, right=b, pnl_difference_rub=None)
 
 
 def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remote: bool) -> None:
@@ -800,10 +989,12 @@ def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remot
         owner = research_principal(remote=remote)
         history = queue.revision(dataset)
         a, b = history.get(owner, left), history.get(owner, right)
+        if isinstance(a.trial, Experiment) or isinstance(b.trial, Experiment):
+            return _compare_native(a, b)
 
         if (
-            a.result is None
-            or b.result is None
+            not isinstance(a.result, Outcome)
+            or not isinstance(b.result, Outcome)
             or a.trial.instrument_id != b.trial.instrument_id
             or a.trial.monday != b.trial.monday
         ):

@@ -24,9 +24,9 @@ from statistics import NormalDist
 
 from pydantic import BaseModel
 
-from nautilus_mcp.jobs import Job
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Trial
+from nautilus_mcp.jobs import WeeklyJob as Job
 from nautilus_mcp.pnl import weekly_cash_results
 
 

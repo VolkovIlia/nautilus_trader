@@ -134,6 +134,11 @@ catalog = [
   "quality"
 ]
 research = [
+  "strategy_register",
+  "strategy_list",
+  "strategy_get",
+  "strategy_validate",
+  "preflight_v2",
   "evaluate",
   "data",
   "hypothesis",
@@ -146,6 +151,8 @@ research = [
   "features"
 ]
 backtest = [
+  "create_v2",
+  "artifacts",
   "batch_result",
   "list",
   "repeat",
@@ -401,6 +408,15 @@ future = ["derivatives.variation_margin", "derivatives.delivery"]
 option = ["derivatives.expiry", "derivatives.delivery"]
 
 [mcp]
+native_research = [
+  "research.strategy_register",
+  "research.strategy_list",
+  "research.strategy_get",
+  "research.strategy_validate",
+  "research.preflight_v2",
+  "backtest.create_v2",
+  "backtest.artifacts",
+]
 sandbox_admin = ["sandbox.create", "sandbox.fund", "sandbox.close"]
 imports = ["catalog.import"]
 repair = ["market.gap_repair"]

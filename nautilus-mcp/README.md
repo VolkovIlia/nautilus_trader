@@ -503,6 +503,119 @@ Access still requires an unambiguous supported reference listing. For
 expired or missing listings use `market.order_log` with the pinned ID.
 The builder creates a separate directory and never updates a running server.
 
+## Isolated Python research
+
+This opt-in workflow runs uploaded Python in disposable Linux containers. Use
+a dedicated research host, a private SQLite directory, an immutable Parquet
+catalog and a local Docker daemon. Keep broker credentials, account files,
+production mounts and the Docker socket out of the image. Only the worker
+needs access to Docker. Restrict access to trusted researchers. Containers
+share the host kernel and uploaded code can fabricate its own reports. Set
+disk quotas for the queue and snapshots. Do not use this as a public code
+execution service.
+
+Build from a private wheelhouse containing the matching native Python wheel
+from this fork and its complete pinned dependencies, including Pydantic,
+pandas and PyArrow. Use one compatible wheel per package. The image ID and
+the digest of the mounted runner files must match on the server and worker.
+Restart both processes together after upgrading the runner. Keep the prior
+worker release for outstanding jobs.
+
+```bash
+docker build -f nautilus-mcp/Research.Dockerfile -t nautilus-research "$WHEELHOUSE"
+IMAGE=$(docker image inspect --format '{{.Id}}' nautilus-research)
+python/.venv/bin/python -m nautilus_mcp.research_worker \
+  --jobs "$DB" --dataset "$REVISION" --parquet "$CATALOG" --native-image "$IMAGE"
+```
+
+Start the server separately. For HTTPS set `native_image` to the same image
+ID alongside `jobs`, `dataset`, `parquet` and `researchers`. Both read and
+research scopes are required. If the weekly queue uses a reference catalog,
+supply the same `--reference-catalog` to the worker. Weekly reference
+comparisons apply only to weekly trials.
+
+```bash
+python/.venv/bin/python -m nautilus_mcp.server "$GRID" --parquet "$CATALOG" \
+  --jobs "$DB" --dataset "$REVISION" --native-image "$IMAGE"
+```
+
+1. Call `research.strategy_register` with `name`, `files`, `strategy_path`,
+   `config_path` and a fresh `idempotency_key`. Use flat filenames such as
+   `pair.py` and entrypoints such as `pair:Pair` and `pair:PairConfig`.
+   Each version can contain 32 modules and 512 KiB of UTF-8 source in one
+   request. Use `research.strategy_list` and `research.strategy_get` for
+   versions and source. Registration stores bytes without importing them.
+2. Submit `research.strategy_validate` with one `strategy` reference and an
+   idempotency key. Read `backtest.result` with the returned job ID. A
+   completed check covers import and construction for this configuration.
+   Registration metadata stays immutable. Exceptions include a bounded
+   traceback when the Python process can report one.
+3. Pass the `data` and `settings` objects below to `research.preflight_v2`.
+   Check the resolved inclusive receipt times, manifest hash and warnings.
+   Replace the example ID, instrument names and rates with registered and
+   verified values before submitting the full request to `backtest.create_v2`.
+
+```json
+{
+  "strategies": [
+    {
+      "strategy_id": "0123456789abcdef0123456789abcdef",
+      "version": 1,
+      "config": {"order_id_tag": "001"}
+    }
+  ],
+  "data": {
+    "series": [
+      {"kind": "bars", "instrument_id": "SBER-TQBR.MOEX", "interval": "1-HOUR"},
+      {"kind": "bars", "instrument_id": "GAZP-TQBR.MOEX", "interval": "1-HOUR"}
+    ],
+    "start_ns": "earliest",
+    "end_ns": "latest"
+  },
+  "settings": {
+    "mode": "node",
+    "starting_balances": ["1000000 RUB"],
+    "maker_rate": "0.001",
+    "taker_rate": "0.001",
+    "liquidity_consumption": true
+  },
+  "idempotency_key": "pair-test-001"
+}
+```
+
+4. Use `backtest.run` with the created job ID and a new key. Poll
+   `backtest.result` or `backtest.batch_result`. Use `backtest.stop` to
+   cancel. Read `result.artifact_names` and request `backtest.artifacts`
+   with `job_id`, `artifact`, `offset` and `limit` (up to 1,000 JSON rows).
+   The checksum covers the full compact Python JSON array with ASCII escapes.
+   Repeat completed runs with `backtest.repeat`. Compare native runs on
+   identical data, settings and runtime using `backtest.compare`. Inspect
+   metrics by currency in each result. The weekly RUB difference is null.
+   Python jobs cannot be used for paper registration or live orders.
+
+Up to eight strategy configurations share a MOEX venue, account and Python
+module namespace per job. Use distinct modules and order ID tags. The
+`node` mode supports chunked loading and book deltas. The direct `engine`
+mode loads events into memory. Both use native matching, fee, latency and
+portfolio models. Set fees explicitly. The default is zero. Bar execution
+cannot establish simultaneous fills on both legs. L2 needs depth or deltas,
+and L3 needs deltas. Check the source for actual order-level detail.
+
+The snapshot includes whole files overlapping the requested range. Code
+can access these files directly, including future rows. Coverage checks
+cannot exclude every gap, duplicate or look-ahead bias. Static equity
+definitions can be retrospective. The generic venue does not schedule
+dated MOEX clearing, variation margin, corporate actions or cash funding.
+Funding updates alone are informational. Do not infer futures arbitrage
+profitability from these generic runs.
+
+Run additional worker processes for concurrency. Each job has a renewable
+five-minute lease. The default timeout is 900 seconds, adjustable with
+`--timeout`. Each container has two CPUs, 2 GiB of RAM, a 128 MiB temporary
+filesystem and no network. Input files are limited to 2 GiB and the JSON
+reply to 16 MiB. Oversized replies fail the job. Keep configurations within
+64 KiB. No automatic retention policy is applied to the private database.
+
 ## Weekly cash research
 
 Use an immutable native RUB equity catalog from the weekly workflow. Assign
