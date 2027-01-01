@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -376,10 +376,6 @@ impl BaseAccount {
     /// Purges all account state events which are outside the lookback window.
     ///
     /// Guaranteed to retain at least the latest event.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the purging implementation is changed and all events are purged.
     pub fn base_purge_account_events(&mut self, ts_now: UnixNanos, lookback_secs: u64) {
         let Ok(lookback_ns) = DurationNanos::try_from_secs(lookback_secs) else {
             log::warn!(
@@ -389,7 +385,6 @@ impl BaseAccount {
         };
 
         let purge_cutoff = ts_now.checked_sub(lookback_ns);
-
         let mut retained_events = Vec::new();
         // Explicit corrections are validated against the original account
         // history, not just their resulting snapshot. Until a verifiable
@@ -597,7 +592,7 @@ impl BaseAccount {
     }
 }
 
-fn calculate_notional(
+pub(crate) fn calculate_notional(
     instrument: &InstrumentAny,
     quantity: Quantity,
     price: Price,

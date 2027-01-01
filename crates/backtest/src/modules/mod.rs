@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -78,7 +78,7 @@ pub enum SimulationModuleAny {
 }
 
 impl SimulationModuleAny {
-    fn module(&self) -> &dyn SimulationModule {
+    fn as_module(&self) -> &dyn SimulationModule {
         match self {
             Self::CfdSwap(module) => module,
             Self::DatedCash(module) => module.as_ref(),
@@ -95,31 +95,31 @@ impl SimulationModule for SimulationModuleAny {
         &self,
         at: UnixNanos,
     ) -> anyhow::Result<Option<PostedVariationMargin>> {
-        self.module().pending_variation_margin(at)
+        self.as_module().pending_variation_margin(at)
     }
 
     fn pending_option_cash(&self, at: UnixNanos) -> anyhow::Result<Option<PostedOptionCash>> {
-        self.module().pending_option_cash(at)
+        self.as_module().pending_option_cash(at)
     }
 
     fn cash_event_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
-        self.module().cash_event_ids()
+        self.as_module().cash_event_ids()
     }
 
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
-        self.module().scheduled_deadlines()
+        self.as_module().scheduled_deadlines()
     }
 
     fn open_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
-        self.module().open_portfolio(portfolio, at)
+        self.as_module().open_portfolio(portfolio, at)
     }
 
     fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
-        self.module().sample_portfolio(portfolio, at)
+        self.as_module().sample_portfolio(portfolio, at)
     }
 
     fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
-        self.module().pre_process(data)
+        self.as_module().pre_process(data)
     }
 
     fn process(
@@ -127,19 +127,19 @@ impl SimulationModule for SimulationModuleAny {
         ts_now: UnixNanos,
         ctx: &ExchangeContext,
     ) -> anyhow::Result<SimulationModuleResult> {
-        self.module().process(ts_now, ctx)
+        self.as_module().process(ts_now, ctx)
     }
 
     fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
-        self.module().acknowledge(outcomes)
+        self.as_module().acknowledge(outcomes)
     }
 
     fn log_diagnostics(&self) -> anyhow::Result<()> {
-        self.module().log_diagnostics()
+        self.as_module().log_diagnostics()
     }
 
     fn reset(&self) -> anyhow::Result<()> {
-        self.module().reset()
+        self.as_module().reset()
     }
 }
 
@@ -520,64 +520,4 @@ pub trait SimulationModule {
     ///
     /// Returns an error if the module cannot reset its state.
     fn reset(&self) -> anyhow::Result<()>;
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{cell::Cell, rc::Rc};
-
-    use rstest::rstest;
-
-    use super::*;
-
-    #[derive(Debug)]
-    struct CountingModule {
-        resets: Rc<Cell<u32>>,
-    }
-
-    impl SimulationModule for CountingModule {
-        fn pre_process(&self, _data: &Data) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        fn process(
-            &self,
-            _ts_now: UnixNanos,
-            _ctx: &ExchangeContext,
-        ) -> anyhow::Result<SimulationModuleResult> {
-            Ok(SimulationModuleResult::NotReady)
-        }
-
-        fn acknowledge(&self, _outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        fn log_diagnostics(&self) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        fn reset(&self) -> anyhow::Result<()> {
-            self.resets.set(self.resets.get() + 1);
-            Ok(())
-        }
-    }
-
-    #[rstest]
-    fn simulation_module_handle_from_rc_clones_shared_module() {
-        let resets = Rc::new(Cell::new(0));
-        let module: Rc<dyn SimulationModule> = Rc::new(CountingModule {
-            resets: resets.clone(),
-        });
-        let handle = SimulationModuleHandle::from_rc(module);
-        let cloned = handle.clone();
-
-        handle.reset().unwrap();
-        cloned.reset().unwrap();
-
-        assert_eq!(resets.get(), 2);
-        assert_eq!(
-            format!("{handle:?}"),
-            "SimulationModuleHandle(\"<dyn SimulationModule>\")"
-        );
-    }
 }

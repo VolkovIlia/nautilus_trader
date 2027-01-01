@@ -11445,12 +11445,42 @@ fn with_list_age(base: Box<dyn ClientConfig>, age: Option<u64>) -> PyResult<Box<
     }
 }
 
+/// Registers MOEX catalog types before the adapter module is imported.
+///
+/// # Errors
+/// Returns an error if a custom data extractor cannot be registered.
+pub fn register_custom_data() -> PyResult<()> {
+    register_moex_settlements();
+    ensure_rust_extractor_registered::<MoexContractSnapshot>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<MoexFuturesDescription>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<MoexOptionDescription>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<MoexIndicativeRate>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<MoexFuturesSettlement>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<MoexOptionSettlement>().map_err(to_pyruntime_err)?;
+
+    for name in [
+        MoexContractSnapshot::type_name_static(),
+        MoexFuturesDescription::type_name_static(),
+        MoexOptionDescription::type_name_static(),
+        MoexIndicativeRate::type_name_static(),
+        MoexFuturesSettlement::type_name_static(),
+        MoexOptionSettlement::type_name_static(),
+    ] {
+        if let Some(extractor) = get_rust_extractor(name) {
+            ensure_py_extractor_registered(name, extractor).map_err(to_pyruntime_err)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Registers market history bindings and MOEX ISS and T-Bank factories for `LiveNode`.
 ///
 /// # Errors
 /// Returns an error if Python module or factory registration fails.
 #[pymodule]
 pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    register_custom_data()?;
     register_pyo3_constants!(
         "nautilus_trader.adapters.russian",
         m,
@@ -11474,27 +11504,6 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MoexIndicativeRate>()?;
     m.add_class::<MoexFuturesSettlement>()?;
     m.add_class::<MoexOptionSettlement>()?;
-    register_moex_settlements();
-    ensure_rust_extractor_registered::<MoexContractSnapshot>().map_err(to_pyruntime_err)?;
-    ensure_rust_extractor_registered::<MoexFuturesDescription>().map_err(to_pyruntime_err)?;
-    ensure_rust_extractor_registered::<MoexOptionDescription>().map_err(to_pyruntime_err)?;
-    ensure_rust_extractor_registered::<MoexIndicativeRate>().map_err(to_pyruntime_err)?;
-    ensure_rust_extractor_registered::<MoexFuturesSettlement>().map_err(to_pyruntime_err)?;
-    ensure_rust_extractor_registered::<MoexOptionSettlement>().map_err(to_pyruntime_err)?;
-
-    for name in [
-        MoexContractSnapshot::type_name_static(),
-        MoexFuturesDescription::type_name_static(),
-        MoexOptionDescription::type_name_static(),
-        MoexIndicativeRate::type_name_static(),
-        MoexFuturesSettlement::type_name_static(),
-        MoexOptionSettlement::type_name_static(),
-    ] {
-        if let Some(extractor) = get_rust_extractor(name) {
-            ensure_py_extractor_registered(name, extractor).map_err(to_pyruntime_err)?;
-        }
-    }
-
     m.add_class::<PyMoexFuturesHistory>()?;
     m.add_class::<PyMoexIndicativeHistory>()?;
     m.add_class::<PyMoexOptionHistory>()?;

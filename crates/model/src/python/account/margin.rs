@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -34,6 +34,35 @@ use crate::{
     python::{account::resolve_balance_currency, instruments::pyobject_to_instrument_any},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
+
+// Custom margin models can downcast the instrument, so pass the concrete type
+macro_rules! with_concrete_instrument {
+    ($any:expr, |$instrument:ident| $body:expr) => {
+        match $any {
+            InstrumentAny::Bond(_) => {
+                return Err(to_pyvalue_err("Bond margin requires dated financial terms"))
+            }
+            InstrumentAny::Betting($instrument) => $body,
+            InstrumentAny::BinaryOption($instrument) => $body,
+            InstrumentAny::Cfd($instrument) => $body,
+            InstrumentAny::Commodity($instrument) => $body,
+            InstrumentAny::CryptoFuture($instrument) => $body,
+            InstrumentAny::CryptoFuturesSpread($instrument) => $body,
+            InstrumentAny::CryptoOption($instrument) => $body,
+            InstrumentAny::CryptoOptionSpread($instrument) => $body,
+            InstrumentAny::CryptoPerpetual($instrument) => $body,
+            InstrumentAny::CurrencyPair($instrument) => $body,
+            InstrumentAny::Equity($instrument) => $body,
+            InstrumentAny::FuturesContract($instrument) => $body,
+            InstrumentAny::FuturesSpread($instrument) => $body,
+            InstrumentAny::IndexInstrument($instrument) => $body,
+            InstrumentAny::OptionContract($instrument) => $body,
+            InstrumentAny::OptionSpread($instrument) => $body,
+            InstrumentAny::PerpetualContract($instrument) => $body,
+            InstrumentAny::TokenizedAsset($instrument) => $body,
+        }
+    };
+}
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
@@ -245,16 +274,7 @@ impl MarginAccount {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "{}(id={}, type={}, base={})",
-            stringify!(MarginAccount),
-            self.id,
-            self.account_type,
-            self.base_currency.map_or_else(
-                || "None".to_string(),
-                |base_currency| format!("{}", base_currency.code)
-            ),
-        )
+        self.to_string()
     }
 
     /// Sets the default leverage for the account.
@@ -409,80 +429,24 @@ impl MarginAccount {
         py: Python,
     ) -> PyResult<Money> {
         let instrument_type = pyobject_to_instrument_any(py, instrument)?;
-        if let Some(side) = order_side {
-            if matches!(instrument_type, InstrumentAny::Bond(_)) {
-                return Err(to_pyvalue_err("Bond margin requires dated financial terms"));
-            }
-            return self
-                .calculate_initial_margin_for_side(
-                    &instrument_type,
+        with_concrete_instrument!(instrument_type, |instrument| {
+            match order_side {
+                Some(side) => self.calculate_initial_margin_for_side(
+                    &instrument,
                     quantity,
                     price,
                     side,
                     use_quote_for_inverse,
-                )
-                .map_err(to_pyvalue_err);
-        }
-
-        match instrument_type {
-            InstrumentAny::Bond(_) => {
-                Err(to_pyvalue_err("Bond margin requires dated financial terms"))
+                ),
+                None => self.calculate_initial_margin(
+                    &instrument,
+                    quantity,
+                    price,
+                    use_quote_for_inverse,
+                ),
             }
-            InstrumentAny::Betting(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::BinaryOption(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::Cfd(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::Commodity(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoFuture(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoFuturesSpread(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoOption(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoOptionSpread(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoPerpetual(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CurrencyPair(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::Equity(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::FuturesContract(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::FuturesSpread(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::IndexInstrument(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::OptionContract(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::OptionSpread(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::PerpetualContract(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::TokenizedAsset(inst) => self
-                .calculate_initial_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-        }
+        })
+        .map_err(to_pyvalue_err)
     }
 
     /// Calculates the maintenance margin amount for the specified instrument and quantity.
@@ -503,65 +467,10 @@ impl MarginAccount {
         py: Python,
     ) -> PyResult<Money> {
         let instrument_type = pyobject_to_instrument_any(py, instrument)?;
-        match instrument_type {
-            InstrumentAny::Bond(_) => {
-                Err(to_pyvalue_err("Bond margin requires dated financial terms"))
-            }
-            InstrumentAny::Betting(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::BinaryOption(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::Cfd(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::Commodity(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoFuture(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoFuturesSpread(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoOption(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoOptionSpread(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CryptoPerpetual(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::CurrencyPair(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::Equity(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::FuturesContract(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::FuturesSpread(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::IndexInstrument(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::OptionContract(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::OptionSpread(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::PerpetualContract(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-            InstrumentAny::TokenizedAsset(inst) => self
-                .calculate_maintenance_margin(&inst, quantity, price, use_quote_for_inverse)
-                .map_err(to_pyvalue_err),
-        }
+        with_concrete_instrument!(instrument_type, |instrument| {
+            self.calculate_maintenance_margin(&instrument, quantity, price, use_quote_for_inverse)
+        })
+        .map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "to_dict")]

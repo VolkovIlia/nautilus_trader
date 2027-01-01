@@ -975,15 +975,15 @@ pub(crate) mod tests {
                 .restore_trading_profile(&opening, &limits, &old_bytes, &old_digest)
                 .is_err()
         );
-        let mut foreign = config.clone();
+        #[cfg(feature = "python")]
+        crate::python::check_trading_archive(config.clone(), &limits, &row);
+        let mut foreign = config;
         foreign.reconciliation.broker_account = "other".into();
         assert!(
             foreign
                 .with_restored_cash_risk(&later, &opening, &limits, &bytes, &digest)
                 .is_err()
         );
-        #[cfg(feature = "python")]
-        crate::python::check_trading_archive(config, &limits, &row);
         assert!(directory.path().read_dir().unwrap().next().is_none());
     }
 
