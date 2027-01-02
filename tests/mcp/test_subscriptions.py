@@ -1779,8 +1779,13 @@ class Probe(Strategy):
         assert info["nautilus.futures_margin_per_lot.v1"]["buy"] == "1000.00"
         self.subscribe_quotes(key)
         self.buy = []
+        self.requested = []
+
+    def on_data_response(self, response):
+        self.requested.append(response.data.info["nautilus.futures_margin_per_lot.v1"]["buy"])
 
     def on_quote(self, quote):
+        self.request_instrument(quote.instrument_id)
         current = self.cache.instrument(quote.instrument_id)
         self.buy.append(current.info["nautilus.futures_margin_per_lot.v1"]["buy"])
         order = self.order_factory.market(quote.instrument_id, OrderSide.BUY, Quantity.from_int(1))
@@ -1788,6 +1793,7 @@ class Probe(Strategy):
 
     def on_stop(self):
         assert self.buy == ["1000.00", "1000.00", "1450.00"], self.buy
+        assert self.requested == self.buy, self.requested
 """)
     monkeypatch.syspath_prepend(str(tmp_path))
     result = execute(

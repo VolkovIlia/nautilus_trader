@@ -19,13 +19,16 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use indexmap::IndexMap;
 use jiff::Timestamp;
-use nautilus_common::messages::data::{
-    BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse, DataRequestFailed,
-    DataResponse, DataResponseEnvelope, FundingRatesResponse, InstrumentResponse,
-    InstrumentsResponse, QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth,
-    RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument, RequestInstruments,
-    RequestQuotes, RequestTrades, SubscribeBars, SubscribeCommand, SubscribeCustomData,
-    SubscribeQuotes, SubscribeTrades, TradesResponse,
+use nautilus_common::{
+    enums::Environment,
+    messages::data::{
+        BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse, DataRequestFailed,
+        DataResponse, DataResponseEnvelope, FundingRatesResponse, InstrumentResponse,
+        InstrumentsResponse, QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth,
+        RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument,
+        RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeCommand,
+        SubscribeCustomData, SubscribeQuotes, SubscribeTrades, TradesResponse,
+    },
 };
 use nautilus_core::{
     Params, UUID4, UnixNanos,
@@ -62,6 +65,12 @@ const CATALOG_CLIENT_ID: &str = "CATALOG";
 pub(crate) type CatalogMap = AHashMap<Ustr, DataCatalog>;
 
 impl DataEngine {
+    /// Bind catalog instrument lookups to simulation time in backtests.
+    #[doc(hidden)]
+    pub fn set_catalog_environment(&mut self, environment: Environment) {
+        self.backtest_catalog_reads.bound_instruments = environment == Environment::Backtest;
+    }
+
     /// Registers the `catalog` with the engine with an optional specific `name`.
     ///
     /// # Panics
@@ -1100,6 +1109,21 @@ impl DataEngine {
         }
     }
 
+    // Catalogs may include revisions received after the replay clock. Bound the
+    // query before selecting the latest definition, or a future revision can
+    // displace the valid one. Live discovery retains its open-ended semantics.
+    fn instrument_catalog_end(
+        &self,
+        requested: Option<Timestamp>,
+        bounded: UnixNanos,
+    ) -> Option<UnixNanos> {
+        if self.backtest_catalog_reads.bound_instruments {
+            Some(bounded)
+        } else {
+            requested.map(datetime_to_unix_nanos_or_zero)
+        }
+    }
+
     fn dispatch_instrument_catalog_request(&mut self, req: RequestCommand) -> anyhow::Result<()> {
         match req {
             RequestCommand::Instrument(cmd) => self.dispatch_instrument_request(cmd),
@@ -1138,7 +1162,7 @@ impl DataEngine {
         let start_ns = datetime_to_unix_nanos_or_zero(start_dt);
         let end_ns = datetime_to_unix_nanos_or_zero(end_dt);
         let start = Some(start_ns);
-        let end = cmd.end.map(datetime_to_unix_nanos_or_zero);
+        let end = self.instrument_catalog_end(cmd.end, end_ns);
 
         for catalog in self.catalogs.values_mut() {
             let data = latest_instruments(
@@ -1188,6 +1212,7 @@ impl DataEngine {
             bound_request_dates(command.start, command.end, now.to_datetime_utc(), true);
         let start_ns = datetime_to_unix_nanos_or_zero(start);
         let end_ns = datetime_to_unix_nanos_or_zero(end);
+        let catalog_end = self.instrument_catalog_end(command.end, end_ns);
         let mut missing = Vec::new();
         let mut plan = Vec::new();
 
@@ -1197,10 +1222,7 @@ impl DataEngine {
             for catalog in self.catalogs.values_mut() {
                 let query = CatalogInstrumentQuery::new()
                     .with_instrument_ids(Some(vec![id.to_string()]))
-                    .with_range(
-                        Some(start_ns),
-                        command.end.map(datetime_to_unix_nanos_or_zero),
-                    );
+                    .with_range(Some(start_ns), catalog_end);
                 instrument = latest_instruments(catalog.instruments(&query)?)
                     .into_iter()
                     .find(|value| value.id() == *id);
@@ -1263,9 +1285,10 @@ impl DataEngine {
         let used_client_id = self
             .get_client(cmd.client_id.as_ref(), cmd.venue.as_ref())
             .map(|client| client.client_id());
-        let (start_dt, _) = bound_request_dates(cmd.start, cmd.end, now_ns.to_datetime_utc(), true);
+        let (start_dt, end_dt) =
+            bound_request_dates(cmd.start, cmd.end, now_ns.to_datetime_utc(), true);
         let start = Some(datetime_to_unix_nanos_or_zero(start_dt));
-        let end = cmd.end.map(datetime_to_unix_nanos_or_zero);
+        let end = self.instrument_catalog_end(cmd.end, datetime_to_unix_nanos_or_zero(end_dt));
         let mut data = Vec::new();
 
         for catalog in self.catalogs.values_mut() {
@@ -1399,6 +1422,7 @@ fn response_instrument_batches<T: Copy>(
 
 #[derive(Debug, Default)]
 pub(super) struct BacktestCatalogReads {
+    bound_instruments: bool,
     active: bool,
     time_range_continuations: Option<VecDeque<(UUID4, bool)>>,
     pending: VecDeque<BacktestCatalogLeg>,

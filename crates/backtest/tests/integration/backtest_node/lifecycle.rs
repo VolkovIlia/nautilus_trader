@@ -539,6 +539,84 @@ fn test_run_streaming(crypto_perpetual_ethusdt: CryptoPerpetual, #[case] chunk_s
     assert_eq!(results[0].iterations, 20);
 }
 
+#[derive(Debug)]
+struct InstrumentHistoryStrategy {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    receipts: Rc<RefCell<Vec<UnixNanos>>>,
+}
+
+nautilus_strategy!(InstrumentHistoryStrategy);
+
+impl DataActor for InstrumentHistoryStrategy {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.request_instrument(self.instrument_id, None, None, None, None)?;
+        Ok(())
+    }
+
+    fn on_data_response(&mut self, reply: &DataResponseEnvelope) -> anyhow::Result<()> {
+        if let Some(DataResponse::Instrument(response)) = reply.response() {
+            self.receipts.borrow_mut().push(response.data.ts_init());
+        }
+        Ok(())
+    }
+}
+
+#[rstest]
+#[case::oneshot(None)]
+#[case::streaming(Some(1))]
+fn test_backtest_instrument_catalog_on_start(
+    #[case] chunk_size: Option<usize>,
+    mut crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let current = UnixNanos::from(1_000_000_000);
+    crypto_perpetual_ethusdt.ts_init = current;
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+    let (_temp_dir, path) = create_catalog_with_quotes(&instrument, 5, 1_000_000_000);
+    let config = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(vec![data_config(&path, instrument.id())])
+        .maybe_chunk_size(chunk_size)
+        .start(UnixNanos::from(2_500_000_000))
+        .raise_exception(true)
+        .build()
+        .unwrap();
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    node.build().unwrap();
+    let engine = node.get_engine_mut(&config_id).unwrap();
+
+    // A separate history catalog can cover dates well past the end of replay.
+    let history = TempDir::new().unwrap();
+    let catalog = ParquetDataCatalog::builder()
+        .uri(history.path())
+        .build()
+        .unwrap();
+    crypto_perpetual_ethusdt.ts_init = UnixNanos::from(100_000_000_000);
+    catalog
+        .write_instruments(vec![
+            instrument.clone(),
+            InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt),
+        ])
+        .unwrap();
+    engine
+        .kernel()
+        .data_engine
+        .borrow_mut()
+        .register_catalog(Box::new(catalog), None);
+    let receipts = Rc::new(RefCell::new(Vec::new()));
+    engine
+        .add_strategy(InstrumentHistoryStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            instrument_id: instrument.id(),
+            receipts: Rc::clone(&receipts),
+        })
+        .unwrap();
+
+    node.run().unwrap();
+    assert_eq!(receipts.borrow().as_slice(), &[current]);
+}
+
 #[rstest]
 #[case::queued_streaming(Some(1), false, false)]
 #[case::direct_streaming(Some(1), true, false)]

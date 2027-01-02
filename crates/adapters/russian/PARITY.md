@@ -1941,6 +1941,16 @@ The node rejects missing opening definitions and conflicting
 versions with identical availability times. Without a complete instrument
 stream, conflicting definitions still fail registration.
 
+To serve strategy requests, also register the catalog in
+`BacktestEngineConfig.catalogs` with read-only access. In a backtest,
+`request_instrument` (one or several IDs) and `request_instruments`
+(venue) limit catalog definitions to the simulation clock, inclusive.
+An earlier explicit end time narrows the query further. For example, a
+margin revision received at 10:30 cannot displace the 10:00 definition
+in a request made at 10:15. Direct queries on `ParquetDataCatalog`
+operate independently of the engine clock. Supply an explicit receipt
+time bound when reading it from strategy code.
+
 The connected provider requests margins and a book independently. Only
 when both sides are explicitly empty can a dated broker close supply the
 reference price for a data definition. Inspect `margin_price_source`,

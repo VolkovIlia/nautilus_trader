@@ -739,7 +739,11 @@ market events in its private copy to the inclusive `ts_init` bounds. Recorded
 margin histories retain the latest version at or before the start and each
 revision through the end. Direct reads can still see later rows within the
 window, static specifications and the full clearing calendar. Use event
-callbacks for point-in-time strategy decisions. A quote panel can be summarized with this script.
+callbacks for point-in-time strategy decisions. Outside mixed clearing runs,
+both engine modes register this read-only copy for native history requests.
+A strategy can call `request_instrument` to retrieve the latest specification
+available at the simulation clock. Mixed clearing runs use their scheduled
+definitions. A quote panel can be summarized with this script.
 
 ```python
 def analyze(catalog, data):

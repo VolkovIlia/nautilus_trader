@@ -503,6 +503,13 @@ def _schedule(catalog: Path, data: dict, cfg: RunSettings, context: dict) -> dic
     }
 
 
+def _history_catalogs(catalog: Path | None, data: dict | None) -> list[DataCatalogConfig]:
+    # Mixed clearing schedules supply their own point-in-time definitions.
+    if catalog is None or data is None or data.get("moex_calendar"):
+        return []
+    return [DataCatalogConfig(path=str(catalog), read_only=True)]
+
+
 def execute(projects: list[dict], catalog: Path | None, data: dict | None, settings: dict) -> dict:
     """
     Validate projects or run them in one shared portfolio in the isolated worker.
@@ -517,6 +524,7 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
         strategies = _prepare(projects, cfg, stack, errors)
 
         engine_cfg = BacktestEngineConfig(
+            catalogs=_history_catalogs(catalog, data),
             bypass_logging=True,
             shutdown_on_error=True,
             portfolio=PortfolioConfig(

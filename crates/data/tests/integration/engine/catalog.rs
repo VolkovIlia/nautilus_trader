@@ -2109,6 +2109,86 @@ fn test_request_instruments_no_client_no_catalog_emits_empty(
 
 #[cfg(feature = "streaming")]
 #[rstest]
+#[case::single(1)]
+#[case::list(2)]
+#[case::venue(0)]
+fn test_backtest_instrument_catalog_respects_clock(
+    #[case] count: usize,
+    #[values(None, Some(1_500_u64), Some(5_000_u64))] end: Option<u64>,
+    mut audusd_sim: CurrencyPair,
+    mut gbpusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    use nautilus_common::enums::Environment;
+
+    let _ = stub_msgbus;
+    let clock = data_engine_clock_at(2_000);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut engine = DataEngine::new(clock, Rc::clone(&cache), None);
+    engine.set_catalog_environment(Environment::Backtest);
+    let ids = [audusd_sim.id, gbpusd_sim.id];
+    let mut records = Vec::new();
+
+    for timestamp in [1_000, 2_000, 2_001] {
+        audusd_sim.ts_init = UnixNanos::from(timestamp);
+        gbpusd_sim.ts_init = UnixNanos::from(timestamp);
+        records.push(InstrumentAny::CurrencyPair(audusd_sim.clone()));
+        records.push(InstrumentAny::CurrencyPair(gbpusd_sim.clone()));
+    }
+    let _directory =
+        register_instrument_catalog_with_instruments(&mut engine, "backtest-clock", records);
+    let root = UUID4::new();
+    let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&root, handler);
+    let until = end.map(|ns| UnixNanos::from(ns).to_datetime_utc());
+    let request = if count == 0 {
+        RequestCommand::Instruments(RequestInstruments::new(
+            None,
+            until,
+            Some(client_id),
+            Some(venue),
+            root,
+            UnixNanos::from(2_000),
+            None,
+        ))
+    } else {
+        RequestCommand::Instrument(RequestInstrument::new(
+            ids[..count].to_vec(),
+            None,
+            until,
+            Some(client_id),
+            root,
+            UnixNanos::from(2_000),
+            None,
+        ))
+    };
+    engine.execute_request(request).unwrap();
+    let received = saver.get_messages();
+    assert_eq!(received.len(), 1);
+    let rows = match received[0].response().unwrap() {
+        DataResponse::Instrument(row) => std::slice::from_ref(&row.data),
+        DataResponse::Instruments(rows) => rows.data.as_slice(),
+        _ => panic!("Expected instrument definitions"),
+    };
+    let expected = UnixNanos::from(if end == Some(1_500) { 1_000 } else { 2_000 });
+    assert_eq!(rows.len(), if count == 1 { 1 } else { 2 });
+
+    for row in rows {
+        assert_eq!(row.ts_init(), expected);
+        assert_eq!(
+            cache
+                .borrow()
+                .instrument(&row.id())
+                .map(Instrument::ts_init),
+            end.is_none().then_some(expected),
+        );
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
 fn test_request_instrument_catalog_uses_latest_record(
     mut audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,

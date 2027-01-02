@@ -1574,6 +1574,61 @@ def _margin_run(
     return config, instrument_id
 
 
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_instrument_request_respects_margin_receipt_time(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Query the same catalog before and after the broker's margin update.
+    """
+    base, key = _margin_run(
+        tmp_path,
+        150,
+        chunk_size,
+        balance="60 RUB",
+        quotes=[(200, "100.01"), (600, "100.01")],
+        definitions_first=True,
+    )
+
+    config = BacktestRunConfig(
+        venues=base.venues,
+        data=base.data,
+        engine=BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            catalogs=[DataCatalogConfig(path=str(tmp_path), read_only=True)],
+        ),
+        start=base.start,
+        end=base.end,
+        chunk_size=chunk_size,
+        raise_exception=True,
+    )
+
+    observed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(key)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            self.request_instrument(quote.instrument_id)
+
+        def on_data_response(self, response):
+            contract = response.data
+            margin = contract.info["nautilus.futures_margin_per_lot.v1"]["buy"]
+            observed.append((self.clock.timestamp_ns(), contract.ts_init, Decimal(margin)))
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        node.add_strategy(config.id, Reader(StrategyConfig()))
+        assert len(node.run()) == 1
+        assert observed == [(200, 101, Decimal("10.001")), (600, 500, Decimal("25.001"))]
+    finally:
+        node.dispose()
+
+
 class _FuturesPositionProbe(Strategy):
     instrument_id: InstrumentId
     entry_type: OrderType
