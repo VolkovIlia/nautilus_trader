@@ -916,6 +916,10 @@ For interim variation, set `variation_only_for` on the clearing session to
 the Moscow date (`YYYY-MM-DD`). Omit the perpetual payment from these marks.
 A final clearing for that date must follow. Only final fixings appear in
 `perpetual_fixings`. The interim ledger records zero funding and dividends.
+In native schedules, set `variation_only=true` on the interim perpetual
+settlement. It resets the variation basis and preserves the prior daily
+quantity for dividend attribution, including after a full exit. An explicit
+daily fixing with zero payments still updates that quantity.
 
 Operators can use `research_data.publish_calendar` to isolate a panel in a
 content-addressed revision. Pass the returned `catalog_revision` together
@@ -2272,7 +2276,11 @@ orders without uploading code.
 After upgrading the sandbox image, operators can keep a worker for an old
 image and list its immutable ID in `replay_images` in the remote TOML. This
 only permits starting or repeating stored research jobs with a matching
-runner digest. New jobs always use `native_image`. Remove the retained ID
+runner digest. When the runner changes too, pin the exact pair as
+`sha256:<image hex>@<runner hex>`. The original controller must serve that
+pair. Old runs retain their original calculation rules. For corrected
+dividend attribution on intraday calendars, create a new job.
+New jobs always use `native_image`. Remove the retained ID
 when the corresponding worker is decommissioned.
 
 ## Directed paper orders

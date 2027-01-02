@@ -503,7 +503,8 @@ async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.asyncio
-async def test_backtest_replay_uses_original_worker(queue: Queue) -> None:
+@pytest.mark.parametrize("upgrade", [False, True])
+async def test_backtest_replay_uses_original_worker(queue: Queue, *, upgrade: bool) -> None:
     """
     Retain the old immutable image for an existing job without routing new work to it.
     """
@@ -524,12 +525,33 @@ async def test_backtest_replay_uses_original_worker(queue: Queue) -> None:
     with pytest.raises(ValueError, match="Unavailable worker"):
         current.command("stdio", "run", "run", created["job_id"])
 
-    migrated = Queue(
+    with pytest.raises(ValueError, match="immutable worker"):
+        Queue(
+            queue.path,
+            queue.dataset,
+            native_image=new_image,
+            replay_images=frozenset({IMAGE + "@bad"}),
+        )
+
+    wrong = Queue(
         queue.path,
         queue.dataset,
         native_image=new_image,
-        replay_images=frozenset({IMAGE}),
+        replay_images=frozenset({f"{IMAGE}@{'0' * 64}"}),
     )
+
+    with pytest.raises(ValueError, match="Unavailable worker"):
+        wrong.command("stdio", "wrong", "run", created["job_id"])
+
+    pin = f"{IMAGE}@{queue.runner_sha256}" if upgrade else IMAGE
+    digest = "1" * 64 if upgrade else queue.runner_sha256
+    with patch("nautilus_mcp.jobs.runner_digest", return_value=digest):
+        migrated = Queue(
+            queue.path,
+            queue.dataset,
+            native_image=new_image,
+            replay_images=frozenset({pin}),
+        )
 
     migrated.command("stdio", "run", "run", created["job_id"])
     assert migrated.claim(native=True) is None

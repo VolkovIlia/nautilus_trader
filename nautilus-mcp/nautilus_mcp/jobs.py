@@ -522,7 +522,10 @@ class Queue(JobHistory):
 
         if replay_images and (
             not native_image
-            or any(not re.fullmatch("sha256:[a-f0-9]{64}", image) for image in replay_images)
+            or any(
+                not re.fullmatch("sha256:[a-f0-9]{64}(?:@[a-f0-9]{64})?", image)
+                for image in replay_images
+            )
         ):
             raise ValueError("Replays require a primary image and immutable worker image IDs")
         self.replay_images = replay_images
@@ -631,9 +634,14 @@ class Queue(JobHistory):
 
         # Only stored jobs may target an older explicitly retained image.
         # New submissions and worker claims still require exact primary image matches.
-        if (
-            job.trial.image != self.native_image and job.trial.image not in self.replay_images
-        ) or job.trial.runner_sha256 != self.runner_sha256:
+        image = job.trial.image
+        runner = job.trial.runner_sha256
+        if f"{image}@{runner}" in self.replay_images:
+            return "native_queued"
+
+        if runner != self.runner_sha256 or (
+            image != self.native_image and image not in self.replay_images
+        ):
             raise ValueError("Unavailable worker image")
         return "native_queued"
 

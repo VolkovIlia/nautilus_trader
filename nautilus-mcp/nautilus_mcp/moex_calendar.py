@@ -140,6 +140,7 @@ def _variation_only(mark: dict, at: int) -> dict:
         "at": at,
         "available_at": mark["available_at"],
         "source_sha256": mark["source_sha256"],
+        "variation_only": True,
         "funding_kopecks": 0,
         "dividend_kopecks": 0,
     }

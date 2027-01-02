@@ -592,7 +592,11 @@ impl FinancialPosition {
         };
         let adjustment = self.money(sub(dividend, funding)?);
         next.add_realized(adjustment)?;
-        next.perpetual_snapshot = Some((at, self.quantity));
+        // An interim price reset is not a daily fixing, even when both cash
+        // amounts are zero. Keep the prior entitlement through a partial or full exit.
+        if !row.variation_only {
+            next.perpetual_snapshot = Some((at, self.quantity));
+        }
         next.last_at = at;
         effects.consideration = effects.consideration.checked_add(adjustment)?;
         Ok((next, effects, amounts))

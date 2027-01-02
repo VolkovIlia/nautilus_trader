@@ -46,7 +46,7 @@ pub struct FuturesClearingMark {
 
 /// Final, sourced daily RUB adjustments per native contract, in kopecks.
 /// A positive funding amount debits a long held at this boundary. A positive
-/// dividend credits a long carried from the previous boundary, even if closed.
+/// dividend credits a long carried from the previous daily fixing, even if closed.
 /// Supply explicit zeroes for days without payments. The source must cover
 /// contract identity, lot conversion and the applicable rounding convention.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -58,6 +58,9 @@ pub struct PerpetualSettlement {
     pub source_sha256: String,
     pub funding_kopecks: i64,
     pub dividend_kopecks: i64,
+    /// Revalue the contract without replacing the daily dividend entitlement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub variation_only: bool,
 }
 
 impl PerpetualSettlement {
@@ -66,7 +69,9 @@ impl PerpetualSettlement {
             self.instrument.venue.as_str() == "MOEX"
                 && !self.available_at.is_zero()
                 && self.available_at <= self.at
-                && valid_digest(&self.source_sha256),
+                && valid_digest(&self.source_sha256)
+                && (!self.variation_only
+                    || (self.funding_kopecks == 0 && self.dividend_kopecks == 0)),
             "invalid perpetual settlement evidence"
         );
         Ok(())
@@ -589,8 +594,54 @@ mod tests {
             source_sha256: "c".repeat(64),
             funding_kopecks: funding,
             dividend_kopecks: dividend,
+            variation_only: false,
         });
         day
+    }
+
+    #[rstest::rstest]
+    fn intraday_variation_preserves_daily_entitlement_after_exit() {
+        let (scope, instrument, book) = fixture();
+        let currency = money(0).currency;
+        let mut interim = daily(instrument, 5, 0, 0);
+        let row = interim.marks[0].perpetual.as_mut().unwrap();
+        row.variation_only = true;
+        row.funding_kopecks = 1;
+        assert!(row.validate().is_err());
+        row.funding_kopecks = 0;
+        row.dividend_kopecks = -1;
+        assert!(row.validate().is_err());
+        row.dividend_kopecks = 0;
+        let mut schedule = FuturesClearingSchedule::new(
+            scope.clone(),
+            currency,
+            vec![
+                daily(instrument, 3, 0, 0),
+                interim,
+                daily(instrument, 6, 100, 320),
+            ],
+        )
+        .unwrap();
+        let mut projection =
+            FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(1000)])
+                .unwrap();
+        projection
+            .apply(&book, fill(&scope, instrument, 1, 2, "long", 2, 100))
+            .unwrap();
+        schedule
+            .advance(&mut projection, &book, 3_u64.into())
+            .unwrap();
+        projection
+            .apply(&book, fill(&scope, instrument, 3, 4, "long", -2, 100))
+            .unwrap();
+        let mark = schedule
+            .advance(&mut projection, &book, 5_u64.into())
+            .unwrap();
+        assert_eq!(mark.cash_after, money(1000));
+        let final_mark = schedule
+            .advance(&mut projection, &book, 6_u64.into())
+            .unwrap();
+        assert_eq!(final_mark.cash_after.amount_nanos, 1_006_400_000_000);
     }
 
     #[rstest::rstest]

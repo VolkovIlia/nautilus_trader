@@ -788,6 +788,19 @@ def test_intraday_variation(tmp_path: Path, mode: str) -> None:
     assert any(int(row["variation_nanos"]) for row in postings[:2])
 
 
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_intraday_dividend(tmp_path: Path, mode: str) -> None:
+    """
+    Pay the carried lot only once, regardless of earlier intraday variation.
+    """
+    cal = _intraday(tmp_path)
+    for row in cal["clearing"][1:]:
+        row["marks"][0]["perpetual"]["fixing"]["dividend_rub"] = "7.86"
+    report = _run(tmp_path, cal, mode)
+    assert report["metrics"]["dividend_credit_nanos"] == "7860000000"
+    assert report["metrics"]["funding_debit_nanos"] == "6000000000"
+
+
 @pytest.mark.parametrize("case", ["payment", "date", "orphan"])
 def test_wrong_intraday(tmp_path: Path, case: str) -> None:
     """

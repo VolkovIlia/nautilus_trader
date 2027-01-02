@@ -145,6 +145,7 @@ impl PerpetualSpecification {
             source_sha256: digest(&source),
             funding_kopecks: self.kopecks(fixing.funding_rub, true)?,
             dividend_kopecks: self.kopecks(fixing.dividend_rub, false)?,
+            variation_only: false,
         })
     }
 }
