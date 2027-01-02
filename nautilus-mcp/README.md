@@ -743,7 +743,11 @@ are separate from both the exchange order book and verified paper payments.
 
 After five seconds without depth on a listing, the recorder requests a
 ten-level REST snapshot at most once per five seconds per listing, with
-one request in flight across the panel. It discards responses overtaken
+at least half a second between request starts across the panel. A slow
+response does not block other listings. Each listing has at most one
+outstanding request. Check `fallback.series` for `last_request_ns` (UTC),
+`last_duration_ns` (elapsed time) and outcome counts, including requests
+cancelled on shutdown. The recorder discards responses overtaken
 by a stream update, non-advancing exchange times and images older than
 60 seconds. REST is sampled liquidity of unverified venue origin. It never
 updates the strategy cache, authorizes a trade or restores stream continuity.

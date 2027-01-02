@@ -1209,3 +1209,67 @@ async def test_record_list_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(recording, "principal", lambda **_: None)
     with pytest.raises(ValueError, match="permission"):
         await service.record_list()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 5])
+async def test_slow_snapshot_does_not_block_panel(
+    tmp_path: Path,
+    provider: TBankInstrumentProvider,
+    limit: int,
+) -> None:
+    """
+    Keep a second listing live while the first is stalled, then fence late responses.
+    """
+    other = InstrumentId.from_str("AFLT-TQBR.MOEX")
+    keys = [KEY, other]
+    state = {"series": {str(k): recording._empty_series() for k in keys}, "limit": limit}
+    actor = recording._DepthRecorder(keys, tmp_path, state)
+    actor.last_stream = dict.fromkeys(keys, time.monotonic() - 10)
+    client = Mock(spec=TBankHistoryClient)
+    second = asyncio.Event()
+    release = asyncio.Event()
+    starts = {}
+
+    async def request(
+        _provider: object,
+        key: InstrumentId,
+        *args: object,
+        **kwargs: object,
+    ) -> OrderBookDepth:
+        assert key not in starts
+        starts[key] = time.monotonic()
+        if key == KEY:
+            await release.wait()
+        else:
+            second.set()
+        return _depth(key, time.time_ns())
+
+    client.order_book_depth = AsyncMock(side_effect=request)
+    actor.fallback = recording._Fallback(actor, provider, client)
+    stop = threading.Event()
+    task = asyncio.create_task(actor.fallback.poll(actor, stop))
+    try:
+        async with asyncio.timeout(3):
+            await second.wait()
+            assert starts[other] - starts[KEY] >= 0.45
+            assert actor.fallback.capture.count == 1
+            if limit > 1:
+                actor.on_book_depth(_depth(KEY, time.time_ns()))
+                release.set()
+                await asyncio.sleep(0)
+            stop.set()
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    rows = state["fallback"]["series"]
+    first = rows[str(KEY)]
+    assert first["outcomes"] == ({"cancelled": 1} if limit == 1 else {"preempted": 1})
+    assert "last_error" not in first
+    assert int(first["last_duration_ns"]) > 0
+    assert int(first["last_request_ns"]) < int(rows[str(other)]["last_request_ns"])
+    assert rows[str(other)]["outcomes"] == {"recorded": 1}
+    assert actor.fallback.capture.count == 1
+    assert actor.count == int(limit > 1)

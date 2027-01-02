@@ -472,31 +472,63 @@ class _Fallback:
 
         actor.progress["fallback"] = state
         self.capture = _Capture(actor.keys, root, state)
-        self.due: dict[InstrumentId, float] = {}
-        self.index = 0
 
     async def poll(self, actor: "_DepthRecorder", stop: threading.Event) -> None:
-        while not stop.is_set() and not actor.at_limit():
-            key = actor.keys[self.index]
-            self.index = (self.index + 1) % len(actor.keys)
-            now = time.monotonic()
-            if now >= self.due.get(key, 0) and actor.quiet(key, now):
-                self.due[key] = now + _QUIET_SECONDS
-                await self.sample(actor, key)
-            await asyncio.sleep(0.5)
+        # Keep the panel's launch rate independent of individual response times.
+        # The bounded selection permits at most one outstanding call per listing.
+        pending: dict[InstrumentId, asyncio.Task] = {}
+        due: dict[InstrumentId, float] = {}
+        index = 0
+
+        async with asyncio.TaskGroup() as group:
+            while not stop.is_set() and not actor.at_limit():
+                now = time.monotonic()
+
+                for _ in actor.keys:
+                    key = actor.keys[index]
+                    index = (index + 1) % len(actor.keys)
+
+                    if key in pending and not pending[key].done():
+                        continue
+
+                    if now >= due.get(key, 0) and actor.quiet(key, now):
+                        pending[key] = group.create_task(self.sample(actor, key))
+                        # Start spacing after the child has reached the broker await.
+                        await asyncio.sleep(0)
+                        due[key] = time.monotonic() + _QUIET_SECONDS
+                        break
+                await asyncio.sleep(0.5)
+
+            for task in pending.values():
+                task.cancel()
 
     async def sample(self, actor: "_DepthRecorder", key: InstrumentId) -> None:
         row = self.capture.progress["series"][str(key)]
+        if actor.at_limit() or not actor.quiet(key, time.monotonic()):
+            return
         row["requests"] = row.get("requests", 0) + 1
+        row["last_request_ns"] = str(time.time_ns())
         self.capture.progress["status"] = "sampling"
-        outcome = await self._request(actor, key, row)
+        started = time.monotonic_ns()
+        try:
+            outcome = await self._request(actor, key, row)
+        except asyncio.CancelledError:
+            self._outcome(row, "cancelled")
+            raise
+        finally:
+            row["last_duration_ns"] = str(time.monotonic_ns() - started)
+        self._outcome(row, outcome)
+
+    @staticmethod
+    def _outcome(row: dict, outcome: str) -> None:
         row["last_outcome"] = outcome
         outcomes = row.setdefault("outcomes", {})
         outcomes[outcome] = outcomes.get(outcome, 0) + 1
-        if outcome not in {"preempted", "unchanged_or_older", "recorded"}:
+        if outcome not in {"preempted", "unchanged_or_older", "recorded", "cancelled"}:
             row["last_error"] = outcome
 
     async def _request(self, actor: "_DepthRecorder", key: InstrumentId, row: dict) -> str:
+        before = actor.last_stream.get(key)
         try:
             async with asyncio.timeout(4):
                 depth = await self.client.order_book_depth(
@@ -515,7 +547,7 @@ class _Fallback:
                 return "no_timestamped_book"
             return "snapshot_unavailable"
 
-        if not actor.quiet(key, time.monotonic()) or actor.at_limit():
+        if actor.last_stream.get(key) != before or actor.at_limit():
             return "preempted"
         return self._store(key, row, depth)
 
@@ -1436,10 +1468,11 @@ class _Recording:
         reports scheduled RFUD verification. replay_data includes initial statuses when
         observed before depth on every leg. paper_feeds counts attached workers and
         successful quote writes. series covers exchange streams only. fallback.series
-        reports separate REST depth, last_outcome and counts by outcome. last_error
-        retains the last failure even after recovery. For resumed recordings,
-        receipt_gaps_ns compares the first new receipt with the prior published endpoint
-        per stream. Missing endpoints yield null. Check data_source before replay.
+        reports separate REST depth, last_request_ns, last_duration_ns, last_outcome and
+        counts by outcome. last_error retains the last failure even after recovery. For
+        resumed recordings, receipt_gaps_ns compares the first new receipt with the
+        prior published endpoint per stream. Missing endpoints yield null. Check
+        data_source before replay.
 
         """
         return self.read(self.directory(record_id))
