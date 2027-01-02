@@ -977,6 +977,10 @@ portfolio models. Set fees explicitly. The default is zero. Bar execution
 cannot establish simultaneous fills on both legs. L2 needs depth or deltas,
 and L3 needs deltas. Check the source for actual order-level detail.
 
+On the generic venue both modes start the strategy clock at the resolved
+`start_ns`, even between quotes. Earlier quotes stay outside the replay.
+A dated MOEX calendar supplies its own run bounds through final settlement.
+
 The snapshot includes whole files overlapping the requested range. Code
 can access these files directly, including future rows. Coverage checks
 cannot exclude every gap, duplicate or look-ahead bias. Static equity

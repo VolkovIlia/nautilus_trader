@@ -550,6 +550,7 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
 
         if data.get("moex_calendar"):
             schedule = _schedule(catalog, data, cfg, context)
+        bounds = schedule or {"start": int(data["start_ns"]), "end": int(data["end_ns"])}
         options = {} if schedule else _venue_options(cfg)
 
         quotes = ParquetDataCatalog(str(catalog)) if "quote_interval_secs" in context else None
@@ -567,9 +568,6 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
                 ]
             )
 
-            if any(item.data_type == NautilusDataType.Instrument for item in series):
-                schedule.update(start=int(data["start_ns"]), end=int(data["end_ns"]))
-
             run = BacktestRunConfig(
                 venues=venues,
                 data=series,
@@ -577,7 +575,7 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
                 chunk_size=cfg.chunk_size,
                 dispose_on_completion=False,
                 raise_exception=True,
-                **schedule,
+                **bounds,
             )
 
             node = BacktestNode([run])
@@ -624,6 +622,6 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
             )
             _load(engine, catalog, series)
         _register(engine, cfg, strategies)
-        engine.run(start=schedule.get("start"), end=schedule.get("end"))
+        engine.run(start=bounds["start"], end=bounds["end"])
         _raise_callback(errors)
         return attach_execution_quotes(collect(engine, engine.get_result(), context, data), quotes)

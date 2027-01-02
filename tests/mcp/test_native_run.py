@@ -153,6 +153,25 @@ def data(tmp_path: Path) -> dict:
     }
 
 
+@pytest.mark.parametrize(("mode", "chunk"), [("node", None), ("node", 2), ("engine", None)])
+def test_start_between_quotes(
+    project: dict,
+    data: dict,
+    tmp_path: Path,
+    mode: str,
+    chunk: int | None,
+) -> None:
+    """
+    Start the simulation clock at the requested bound and skip the preceding quotes.
+    """
+    data["start_ns"] = str(int(data["start_ns"]) + 1)
+    result = execute([project], tmp_path, data, {"mode": mode, "chunk_size": chunk})
+
+    assert result["metrics"]["iterations"] == 2
+    assert result["artifacts"]["equity_curve"][0]["ts_event"] == data["start_ns"]
+    assert {row["ts_init"] for row in result["artifacts"]["order_events"]} == {data["end_ns"]}
+
+
 @pytest.mark.parametrize("mode", ["node", "engine"])
 def test_pair_portfolio(project: dict, data: dict, tmp_path: Path, mode: str) -> None:
     """
