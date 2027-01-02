@@ -1657,6 +1657,7 @@ def test_margin_observation_integrity(tmp_path: Path) -> None:
     """
     from nautilus_mcp.paper_limits import MARGIN_KEY
     from nautilus_mcp.recorded_margin import margin_at
+    from nautilus_mcp.recorded_margin import publish_margins
     from nautilus_mcp.recorded_margin import record_margin
     from test_paper_session import GOLD
     from test_paper_session import _definition
@@ -1673,6 +1674,11 @@ def test_margin_observation_integrity(tmp_path: Path) -> None:
             state,
             FuturesContract.from_dict(_definition(GOLD, stamp, stamp, "12")),
         )
+    output = tmp_path / "snapshot"
+    ParquetDataCatalog(str(output)).write_instruments([first])
+    receipt = state["margin_observations"][str(GOLD)]
+    with pytest.raises(ValueError, match="history differs"):
+        publish_margins(tmp_path, output, {str(GOLD): dict(receipt, history_sha256="0" * 64)})
     catalog = ParquetDataCatalog(str(tmp_path / "margin"))
     row = catalog.instruments()[0].to_dict()
     row["info"][MARGIN_KEY]["buy"] = "1"
@@ -1686,3 +1692,92 @@ def test_margin_observation_integrity(tmp_path: Path) -> None:
     (linked / "margin").symlink_to(tmp_path / "margin", target_is_directory=True)
     with pytest.raises(ValueError, match="directory"):
         margin_at(linked, [str(GOLD)], time.time_ns())
+
+
+@pytest.mark.parametrize(("mode", "chunk"), [("node", None), ("node", 2), ("engine", None)])
+def test_recording_margin_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    chunk: int | None,
+) -> None:
+    """
+    Replay broker receipts through the native cache and reject increases in a gap.
+    """
+    from nautilus_mcp import recorded_margin
+    from nautilus_mcp.native_run import execute
+    from test_paper_session import GOLD
+    from test_paper_session import _definition
+
+    from nautilus_trader.model import FuturesContract
+    from nautilus_trader.model import InstrumentStatus
+    from nautilus_trader.model import MarketStatusAction
+
+    stamp = time.time_ns() - 300_000_000_000
+    clock = Mock()
+    monkeypatch.setattr(recorded_margin, "time", clock)
+    state = {"series": {str(GOLD): recording._empty_series()}, "limit": 20}
+    actor = recording._DepthRecorder([GOLD], tmp_path, state)
+    initial = FuturesContract.from_dict(_definition(GOLD, stamp, stamp))
+    actor.catalog.write_instruments([initial])
+    clock.time_ns.return_value = stamp + 10
+    recorded_margin.record_margin(tmp_path, state, initial)
+    start = stamp + 20
+    actor.on_instrument_status(
+        InstrumentStatus(GOLD, MarketStatusAction.TRADING, start, start, is_trading=True),
+    )
+    actor.on_book_depth(_snapshot(GOLD, stamp + 30, 1, one_sided=False))
+    change = stamp + 130_000_000_000
+    actor.on_book_depth(_snapshot(GOLD, change + 10, 2, one_sided=False))
+    clock.time_ns.return_value = change + 20
+    update = FuturesContract.from_dict(_definition(GOLD, stamp, change, "1450.00"))
+    recorded_margin.record_margin(tmp_path, state, update)
+    actor.on_book_depth(_snapshot(GOLD, change + 30, 3, one_sided=False))
+    actor.publish(tmp_path / "jobs.db")
+    replay = DataSelection.model_validate(state["replay_data"])
+    root = tmp_path / "catalog-revisions" / replay.catalog_revision
+    resolved = resolve_data(root, replay, {str(GOLD)})
+    assert any("margin coverage gap" in note for note in resolved.warnings)
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    snapshot_data(root, resolved, worker)
+    (tmp_path / "margin_replay.py").write_text("""
+from nautilus_trader.trading import Strategy, StrategyConfig
+from nautilus_trader.model import InstrumentId, OrderSide, Quantity
+
+class Config(StrategyConfig):
+    pass
+
+class Probe(Strategy):
+    def on_start(self):
+        key = InstrumentId.from_str("GLDRUBF-SPBFUT.MOEX")
+        info = self.cache.instrument(key).info
+        assert info["nautilus.futures_margin_per_lot.v1"]["buy"] == "1000.00"
+        self.subscribe_quotes(key)
+        self.buy = []
+
+    def on_quote(self, quote):
+        current = self.cache.instrument(quote.instrument_id)
+        self.buy.append(current.info["nautilus.futures_margin_per_lot.v1"]["buy"])
+        order = self.order_factory.market(quote.instrument_id, OrderSide.BUY, Quantity.from_int(1))
+        self.submit_order(order)
+
+    def on_stop(self):
+        assert self.buy == ["1000.00", "1000.00", "1450.00"], self.buy
+""")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    result = execute(
+        [
+            {
+                "strategy_path": "margin_replay:Probe",
+                "config_path": "margin_replay:Config",
+                "config": {"order_id_tag": "001"},
+            },
+        ],
+        worker,
+        resolved.model_dump(),
+        {"mode": mode, "account_type": "MARGIN", "book_type": "L2_MBP", "chunk_size": chunk},
+    )
+    assert result["metrics"]["total_fills"] == 2, result["artifacts"]["order_events"]
+    assert result["metrics"]["denied_orders"] == 1
+    assert "outside its admission window" in str(result["metrics"]["denial_reasons"])

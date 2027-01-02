@@ -298,6 +298,20 @@ def configure_series(path: Path, data: dict, cfg: RunSettings) -> list[BacktestD
 
         if cfg.book_type == "L2_MBP" and not inputs.intersection({"depth", "deltas"}):
             raise ValueError(f"L2 requires book data for {symbol}")
+
+    if not data.get("moex_calendar"):
+        source = ParquetDataCatalog(str(path))
+        series.extend(
+            BacktestDataConfig(
+                data_type=NautilusDataType.Instrument,
+                catalog=catalog,
+                instrument_id=InstrumentId.from_str(symbol),
+                start_time=int(data["start_ns"]),
+                end_time=int(data["end_ns"]),
+            )
+            for symbol in sorted(kinds)
+            if symbol.endswith("-SPBFUT.MOEX") and len(source.instruments([symbol])) > 1
+        )
     return series
 
 
@@ -409,14 +423,31 @@ def _register(
 def _load(engine: BacktestEngine, catalog: Path, series: list[BacktestDataConfig]) -> None:
     source = ParquetDataCatalog(str(catalog))
     ids = sorted({str(item.instrument_id) for item in series})
-    instruments = source.instruments(ids)
-    if sorted(str(instrument.id) for instrument in instruments) != ids:
-        raise ValueError("Expected one catalog definition per instrument")
+    revisions = {
+        str(item.instrument_id): item
+        for item in series
+        if item.data_type == NautilusDataType.Instrument
+    }
 
-    for instrument in instruments:
-        engine.add_instrument(instrument)
+    for key in ids:
+        records = sorted(source.instruments([key]), key=lambda item: item.ts_init)
+        if key in revisions:
+            stream = revisions[key]
+            start, end = stream.start_time, stream.end_time
+            if start is None or end is None:
+                raise ValueError("Expected bounded instrument replay")
+            seed = next(item for item in reversed(records) if item.ts_init <= start)
+            engine.add_instrument(seed)
+            updates = [item for item in records if start < item.ts_init <= end]
+            if updates:
+                engine.add_data(updates, sort=False)
+        else:
+            (instrument,) = records
+            engine.add_instrument(instrument)
 
     for item in series:
+        if item.data_type == NautilusDataType.Instrument:
+            continue
         events = source.query(
             item.data_type,
             item.bar_types or [str(item.instrument_id)],
@@ -504,13 +535,11 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
             raise ValueError("Missing catalog")
         series = configure_series(catalog, data, cfg)
         context = {"settings": cfg.model_dump(), "strategies": projects}
-        schedule = {}
-        options = {}
+        schedule: dict[str, Any] = {}
 
         if data.get("moex_calendar"):
             schedule = _schedule(catalog, data, cfg, context)
-        else:
-            options = _venue_options(cfg)
+        options = {} if schedule else _venue_options(cfg)
 
         quotes = ParquetDataCatalog(str(catalog)) if "quote_interval_secs" in context else None
 
@@ -526,6 +555,9 @@ def execute(projects: list[dict], catalog: Path | None, data: dict | None, setti
                     ),
                 ]
             )
+
+            if any(item.data_type == NautilusDataType.Instrument for item in series):
+                schedule.update(start=int(data["start_ns"]), end=int(data["end_ns"]))
 
             run = BacktestRunConfig(
                 venues=venues,

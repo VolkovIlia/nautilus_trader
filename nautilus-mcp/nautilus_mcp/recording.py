@@ -59,6 +59,7 @@ from nautilus_mcp.moex_calendar import _payment
 from nautilus_mcp.paper_clearing import confirmed_panel
 from nautilus_mcp.paper_limits import best_quote
 from nautilus_mcp.recorded_margin import margin_at
+from nautilus_mcp.recorded_margin import publish_margins
 from nautilus_mcp.recorded_margin import record_margin
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import SeriesSpec
@@ -252,6 +253,12 @@ def _publish_checkpoint(root: Path, jobs: Path) -> dict:
             shutil.copyfile(source / relative, dest)
             if _hash(dest) != digest:
                 raise ValueError("Recording checksum mismatch")
+        observations = state.get("margin_observations", {})
+        if observations and all("history_sha256" in row for row in observations.values()):
+            parent = root.parent if state.get("source") == "tbank_rest" else root
+            for old, new in publish_margins(parent, copy, observations):
+                del files[old]
+                files[new] = _hash(copy / new)
         _publish_capture(copy, jobs, state, files)
     return state
 
@@ -478,6 +485,7 @@ class _Fallback:
             "series": {str(key): _empty_series() for key in actor.keys},
         }
 
+        state["margin_observations"] = actor.progress.setdefault("margin_observations", {})
         actor.progress["fallback"] = state
         self.capture = _Capture(actor.keys, root, state)
 

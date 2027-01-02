@@ -42,6 +42,8 @@ from nautilus_mcp.moex_calendar import load_calendar
 from nautilus_mcp.moex_status import SCHEDULE
 from nautilus_mcp.moex_status import StatusPanel
 from nautilus_mcp.moex_status import write_statuses
+from nautilus_mcp.recorded_margin import MARGIN_RECEIPT
+from nautilus_mcp.recorded_margin import check_versions
 from nautilus_trader.model import Equity
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import NautilusDataType
@@ -140,10 +142,15 @@ def _definition(
     end: int,
     warnings: list[str],
 ) -> tuple[Path, tuple[str, str]]:
-    definitions = source.instruments([identifier])
-    if len(definitions) != 1 or str(definitions[0].id) != identifier:
+    definitions = sorted(source.instruments([identifier]), key=lambda item: item.ts_init)
+    if not definitions or str(definitions[0].id) != identifier:
         raise ValueError(f"Expected one instrument definition for {identifier}")
     definition = definitions[0]
+    if len(definitions) > 1 or (
+        isinstance(definition, FuturesContract) and (definition.info or {}).get(MARGIN_RECEIPT)
+    ):
+        check_versions(definitions, start, end, warnings)
+
     if isinstance(definition, (FuturesContract, OptionContract)) and (definition.info or {}).get(
         "moex_static_card",
     ):

@@ -786,7 +786,14 @@ in `unavailable`. The recorder stores the native futures definitions in a
 separate Parquet catalog under the owner's recording directory. The SHA-256
 covers the definition and capture time. These observations establish neither
 production account requirements nor portfolio offsets or maintenance margin.
-They do not change existing backtest scenarios.
+New recording checkpoints pin the ordered history of margin receipts.
+Publication verifies that history and writes versioned native futures contracts
+into the revision. Both BacktestNode and BacktestEngine seed the latest
+definition available at the start and replay changes at recorder capture time.
+The admission deadline still runs from the original broker receipt. The risk
+engine can deny increases during a gap while allowing reductions. Use a MARGIN
+account and `replay_data` to include initial trading permissions. Previously
+published revisions and historical MOEX clearing calendars remain unchanged.
 
 For paper sessions, `paper_feeds` reports attached workers, active links,
 successful depth and quote writes, the last quote write time and any delivery error.
