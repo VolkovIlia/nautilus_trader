@@ -70,6 +70,17 @@ def _amounts(values: dict) -> dict[str, str]:
     return {str(currency): str(amount.as_decimal()) for currency, amount in values.items()}
 
 
+def _max_locked_balances(rows: list[dict]) -> dict[str, str]:
+    # Account reports include intraperiod locks absent from periodic snapshots.
+    peaks: dict[str, Decimal] = {}
+
+    for row in rows:
+        code = row["currency"]
+        locked = Decimal(row["locked"])
+        peaks[code] = max(peaks.get(code, locked), locked)
+    return {code: str(amount) for code, amount in peaks.items()}
+
+
 def _curves(snapshots: list[PortfolioSnapshot], warnings: list[str]) -> dict[str, list[dict]]:
     equity = []
     drawdowns = []
@@ -311,6 +322,7 @@ def collect(
         "execution_valid": not (denials or rejected),
         "starting_balances": settings["starting_balances"],
         "final_balances": _amounts(account.balances_total()),
+        "max_locked_balances": _max_locked_balances(artifacts["account"]),
         "final_equity": None if missing_prices else _amounts(portfolio.equity(venue)),
         "missing_price_instruments": missing_prices,
         "realized_pnl": _amounts(portfolio.realized_pnls(venue)),

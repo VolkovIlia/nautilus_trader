@@ -67,7 +67,7 @@ use nautilus_model::{
         AccountType, AggressorSide, BookType, InstrumentClass, InstrumentCloseType, OmsType,
         OrderStatus, PriceType,
     },
-    events::{OrderEventAny, OrderUpdated},
+    events::{AccountState, OrderEventAny, OrderUpdated},
     financial::{PostedOptionCash, PostedVariationMargin},
     identifiers::{AccountId, InstrumentId, Venue},
     instruments::{FuturesContract, Instrument, InstrumentAny},
@@ -730,7 +730,7 @@ impl SimulatedExchange {
                 );
             }
 
-            let updated_account =
+            let margin_state =
                 revised_futures_reservation(&self.cache, &self.clock, previous, instrument)?;
             self.cache.borrow_mut().add_instrument(instrument.clone())?;
             self.initial_instruments
@@ -738,10 +738,18 @@ impl SimulatedExchange {
                 .or_insert_with(|| engine.instrument.clone());
             engine.update_instrument(instrument.clone())?;
 
-            if let Some(account) = updated_account {
-                self.cache.borrow_mut().update_account_owned(account)?;
-            }
             self.instruments.insert(instrument_id, instrument.clone());
+
+            if let Some(state) = margin_state {
+                // Commit the receipt before dispatch. Portfolio recognizes the event ID
+                // and publishes it without applying the same reservation twice.
+                self.cache.borrow_mut().update_account_state(&state)?;
+                msgbus::send_account_state(
+                    MessagingSwitchboard::portfolio_update_account(),
+                    &state,
+                );
+            }
+
             let ts_now = self.clock.borrow().timestamp_ns();
 
             if instrument
@@ -2320,7 +2328,7 @@ fn revised_futures_reservation(
     clock: &Rc<RefCell<dyn Clock>>,
     previous: &InstrumentAny,
     instrument: &InstrumentAny,
-) -> anyhow::Result<Option<AccountAny>> {
+) -> anyhow::Result<Option<AccountState>> {
     if !matches!(instrument, InstrumentAny::FuturesContract(_))
         || ![previous, instrument].iter().any(|contract| {
             contract
@@ -2345,7 +2353,11 @@ fn revised_futures_reservation(
         .account_for_venue(&id.venue)
         .ok_or_else(|| anyhow::anyhow!("No margin account for open orders on {id}"))?;
 
-    if !matches!(&*account, AccountAny::Margin(_)) || !account.calculated_account_state() {
+    let AccountAny::Margin(current) = &*account else {
+        return Ok(None);
+    };
+
+    if !account.calculated_account_state() {
         return Ok(None);
     }
 
@@ -2363,10 +2375,13 @@ fn revised_futures_reservation(
     );
     let orders = orders.iter().map(|order| &**order).collect::<Vec<_>>();
     let manager = AccountsManager::new(clock.clone(), cache.clone());
-    let (updated, _) = manager
+    let (updated, state) = manager
         .update_orders(&account, instrument, &orders, clock.borrow().timestamp_ns())
         .ok_or_else(|| anyhow::anyhow!("Cannot recalculate initial margin for {id}"))?;
-    Ok(Some(updated))
+    let AccountAny::Margin(updated) = updated else {
+        anyhow::bail!("Expected recalculated margin account for {id}");
+    };
+    Ok((updated.margins.get(&id) != current.margins.get(&id)).then_some(state))
 }
 
 #[cfg(test)]

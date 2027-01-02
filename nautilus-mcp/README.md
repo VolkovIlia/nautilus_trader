@@ -792,8 +792,12 @@ into the revision. Both BacktestNode and BacktestEngine seed the latest
 definition available at the start and replay changes at recorder capture time.
 The admission deadline still runs from the original broker receipt. The risk
 engine can deny increases during a gap while allowing reductions. Use a MARGIN
-account and `replay_data` to include initial trading permissions. Previously
-published revisions and historical MOEX clearing calendars remain unchanged.
+account and `replay_data` to include initial trading permissions.
+Inspect `max_locked_balances` for the peak locked balance per currency across
+native account events. Each changed reservation appears in the `account`
+artifact at receipt time even between portfolio snapshots. Equal reservations
+produce no extra account event. Currency peaks can occur at different times.
+Previously published revisions and historical MOEX clearing calendars remain unchanged.
 
 For paper sessions, `paper_feeds` reports attached workers, active links,
 successful depth and quote writes, the last quote write time and any delivery error.

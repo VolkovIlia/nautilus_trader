@@ -1782,3 +1782,116 @@ class Probe(Strategy):
     assert result["metrics"]["total_fills"] == 2, result["artifacts"]["order_events"]
     assert result["metrics"]["denied_orders"] == 1
     assert "outside its admission window" in str(result["metrics"]["denial_reasons"])
+
+
+@pytest.mark.parametrize(("mode", "chunk"), [("node", None), ("node", 2), ("engine", None)])
+def test_pair_margin_account_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    chunk: int | None,
+) -> None:
+    """
+    Publish one account event for a changed reservation and allow stale reductions.
+    """
+    from nautilus_mcp import recorded_margin
+    from nautilus_mcp.native_run import execute
+    from test_paper_session import GOLD
+    from test_paper_session import SHARE
+    from test_paper_session import _definition
+
+    from nautilus_trader.model import FuturesContract
+    from nautilus_trader.model import InstrumentStatus
+    from nautilus_trader.model import MarketStatusAction
+
+    stamp = time.time_ns() - 300_000_000_000
+    clock = Mock()
+    monkeypatch.setattr(recorded_margin, "time", clock)
+    keys = [GOLD, SHARE]
+    state = {"series": {str(k): recording._empty_series() for k in keys}, "limit": 50}
+    actor = recording._DepthRecorder(keys, tmp_path, state)
+    seeds = [FuturesContract.from_dict(_definition(k, stamp, stamp)) for k in keys]
+    actor.catalog.write_instruments(seeds)
+    start = stamp + 20
+    clock.time_ns.return_value = stamp + 10
+
+    for seed in seeds:
+        recorded_margin.record_margin(tmp_path, state, seed)
+        actor.on_instrument_status(
+            InstrumentStatus(seed.id, MarketStatusAction.TRADING, start, start, is_trading=True),
+        )
+
+    change = stamp + 100_000_000_000
+    for receipt in (change, change + 100):
+        clock.time_ns.return_value = receipt + 10
+        revised = FuturesContract.from_dict(_definition(GOLD, stamp, receipt, "1450.00"))
+        recorded_margin.record_margin(tmp_path, state, revised)
+    close = stamp + 130_000_000_000
+    for n, at in enumerate([stamp + 30, change + 30, close, close + 100]):
+        for i, key in enumerate(keys):
+            actor.on_book_depth(_snapshot(key, at + i, n + 1, one_sided=False))
+    actor.publish(tmp_path / "jobs.db")
+    replay = DataSelection.model_validate(state["replay_data"])
+    root = tmp_path / "catalog-revisions" / replay.catalog_revision
+    resolved = resolve_data(root, replay, set(map(str, keys)))
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    snapshot_data(root, resolved, worker)
+    (tmp_path / "pair_probe.py").write_text("""
+from nautilus_trader.trading import Strategy, StrategyConfig
+from nautilus_trader.model import Venue, OrderSide, InstrumentId, Quantity
+
+class Config(StrategyConfig):
+    pass
+
+class Probe(Strategy):
+    def on_start(self):
+        symbols = ("GLDRUBF-SPBFUT.MOEX", "SBERF-SPBFUT.MOEX")
+        self.keys = [InstrumentId.from_str(k) for k in symbols]
+        self.counts = dict.fromkeys(self.keys, 0)
+        self.subscribe_quotes(self.keys)
+
+    def on_quote(self, quote):
+        key = quote.instrument_id
+        n = self.counts[key]
+        self.counts[key] += 1
+        if n == 1:
+            account = self.cache.account_for_venue(Venue("MOEX"))
+            assert str(account.balance_locked()) == "3950.00 RUB"
+        if n in (0, 2):
+            buy = (key == self.keys[0]) == (n == 0)
+            side = OrderSide.BUY if buy else OrderSide.SELL
+            self.submit_order(self.order_factory.market(key, side, Quantity.from_int(1)))
+""")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    result = execute(
+        [
+            {
+                "strategy_path": "pair_probe:Probe",
+                "config_path": "pair_probe:Config",
+                "config": {"order_id_tag": "001"},
+            },
+        ],
+        worker,
+        resolved.model_dump(),
+        {"mode": mode, "account_type": "MARGIN", "book_type": "L2_MBP", "chunk_size": chunk},
+    )
+    metrics = result["metrics"]
+    assert metrics["total_fills"] == 4
+    assert metrics["execution_valid"]
+    assert metrics["open_positions"] == 0
+    assert metrics["max_locked_balances"] == {"RUB": "3950.00"}
+    rows = result["artifacts"]["account"]
+    assert [row["locked"] for row in rows] == [
+        "0.00",
+        "1000.00",
+        "3500.00",
+        "3950.00",
+        "2500.00",
+        "0.00",
+    ]
+    assert rows[3]["free"] == "996050.00"
+    assert {m["instrument_id"]: m["initial"] for m in rows[3]["margins"]} == {
+        str(GOLD): "1450.00",
+        str(SHARE): "2500.00",
+    }

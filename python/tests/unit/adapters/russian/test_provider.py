@@ -1692,6 +1692,13 @@ def test_futures_margin_survives_emulator_fill_and_reprices_before_risk(
         assert probe.balances[500] == (Decimal("50.002"), Decimal("9.998"))
         assert probe.balances[600] == probe.balances[500]
         assert probe.balances[700] == (Decimal(0), Decimal(58))
+        account = probe.cache.account_for_venue(instrument_id.venue)
+        (revision,) = (event for event in account.events if event.ts_event == 500)
+        assert revision.ts_init == 500
+        assert revision.balances[0].locked.as_decimal() == Decimal("50.002")
+        assert revision.balances[0].free.as_decimal() == Decimal("9.998")
+        assert revision.margins[0].instrument_id == instrument_id
+        assert revision.margins[0].initial.as_decimal() == Decimal("50.002")
         orders = sorted(probe.cache.orders(), key=lambda order: order.ts_init)
         assert [order.status for order in orders] == [
             OrderStatus.FILLED,
