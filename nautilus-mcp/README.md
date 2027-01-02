@@ -859,7 +859,9 @@ Funding updates alone are informational. Do not infer futures arbitrage
 profitability from these generic runs.
 
 Run additional worker processes for concurrency. Each job has a renewable
-five-minute lease. Send SIGTERM or SIGINT to the Python controller to
+five-minute lease. If SQLite is busy while acquiring work, the transaction
+rolls back and the worker retries on its next poll. Other database errors
+remain visible. Send SIGTERM or SIGINT to the Python controller to
 stop it. It stops claiming work, removes the running child and releases
 the current lease. Interrupted offline work restarts under the same ID
 and image. A live paper window fails explicitly and requires a new job.

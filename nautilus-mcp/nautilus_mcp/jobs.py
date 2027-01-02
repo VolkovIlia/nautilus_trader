@@ -791,6 +791,19 @@ class Queue(JobHistory):
 
     def claim(self, *, native: bool = False) -> tuple[Job, str] | None:
         """
+        Poll once, deferring a busy queue to the next worker poll.
+        """
+        try:
+            return self._claim(native=native)
+        except sqlite3.OperationalError as e:
+            # The transaction context has already rolled back, including a
+            # failed COMMIT when a concurrent reader still holds a shared lock.
+            if getattr(e, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                raise
+            return None
+
+    def _claim(self, *, native: bool) -> tuple[Job, str] | None:
+        """
         Reclaim abandoned work after a five minute lease.
         """
         with closing(sqlite3.connect(self.path)) as db, db:

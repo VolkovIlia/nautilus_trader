@@ -22,6 +22,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -717,3 +718,45 @@ async def test_backtest_replay_uses_original_worker(queue: Queue, *, upgrade: bo
             },
         )
         assert new["trial"]["image"] == new_image
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock", ["writer", "reader"])
+async def test_busy_claim(queue: Queue, lock: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Retry lock contention at BEGIN and COMMIT without stranding a job or a poll.
+    """
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        ref = await _strategy(client)
+        pending = await _call(
+            client,
+            "research.strategy_validate",
+            {
+                "strategy": ref,
+                "idempotency_key": "contention",
+            },
+        )
+    with closing(sqlite3.connect(queue.path)) as blocker, monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", partial(sqlite3.connect, timeout=0))
+        blocker.execute("BEGIN IMMEDIATE" if lock == "writer" else "BEGIN")
+        blocker.execute("SELECT id FROM jobs").fetchall()
+        assert queue.claim(native=True) is None
+        assert queue.claim() is None
+        blocker.rollback()
+    assert not queue.last_poll_ns()
+    assert queue.get("stdio", pending["job_id"]).status == "queued"
+    assert queue.claim() is None
+    assert int(queue.last_poll_ns()) > 0
+    claimed, lease = queue.claim(native=True)
+    assert claimed.job_id == pending["job_id"]
+    assert queue.finish_native(claimed.job_id, lease, NativeResult(metrics={}), {})
+
+
+def test_claim_database_error(queue: Queue) -> None:
+    """
+    Keep a broken schema visible instead of reporting an empty queue.
+    """
+    with closing(sqlite3.connect(queue.path)) as db:
+        db.execute("ALTER TABLE jobs RENAME TO missing_jobs")
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        queue.claim(native=True)
