@@ -21,6 +21,7 @@ import heapq
 import json
 import re
 from collections.abc import Callable
+from collections.abc import Sequence
 from itertools import islice
 from itertools import pairwise
 from itertools import repeat
@@ -644,16 +645,16 @@ class EventReader:
         Return up to 100 observations from one channel.
         """
         rows = self.read(query, instrument_id, window, max_window_ns=max_window_ns)
-        return rows[offset : offset + PAGE_SIZE]
+        return list(rows[offset : offset + PAGE_SIZE])
 
     def read[T: _Event](
         self,
-        query: Callable[..., list[T]],
+        query: Callable[..., Sequence[T]],
         instrument_id: str,
         window: tuple[str, str],
         *,
         max_window_ns: int = MAX_WINDOW_NS,
-    ) -> list[T]:
+    ) -> Sequence[T]:
         """
         Validate all observations before paginating or merging streams.
         """
