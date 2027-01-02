@@ -242,7 +242,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "monitoring.logs": "Read a bounded set of recent events for this alias.",
     },
     "execution": {
-        "paper.run_python": "Run a registered Python strategy on live recorded TQBR quotes.",
+        "paper.run_python": "Run a Python strategy on live TQBR or SPBFUT quotes.",
         "node.list": "List prepared paper deployments and heartbeat freshness.",
         "node.status": "Verify the paper deployment ID and current state.",
         "node.start": "Start the prepared paper node and its fixed strategy together.",

@@ -222,8 +222,11 @@ class PaperSession(BaseModel, extra="forbid", frozen=True):
         if state["status"] != "running" or state["source"] != "tbank_exchange_stream":
             raise ValueError("Expected an active exchange recording")
 
-        if not state["series"] or not all(k.endswith("-TQBR.MOEX") for k in state["series"]):
-            raise ValueError("Python forward tests require a TQBR equity panel")
+        if not state["series"] or not any(
+            all(k.endswith(suffix) for k in state["series"])
+            for suffix in ("-TQBR.MOEX", "-SPBFUT.MOEX")
+        ):
+            raise ValueError("Expected either TQBR shares or SPBFUT futures on one account")
         end = int(state["started_ns"]) + state["duration_seconds"] * 10**9
         if time.time_ns() + (self.seconds + 10) * 10**9 > end:
             raise ValueError("Insufficient recording time remaining")
@@ -497,12 +500,13 @@ class Queue(JobHistory):
     Coordinate independent servers and worker processes via a private SQLite file.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - Operator image pins and catalog bindings.
         self,
         path: Path,
         dataset: str,
         *,
         native_image: str | None = None,
+        replay_images: frozenset[str] = frozenset(),
         reference_catalog: Path | None = None,
         job_archives: dict[str, Path] | None = None,
     ) -> None:
@@ -514,6 +518,13 @@ class Queue(JobHistory):
 
         if native_image is not None and not re.fullmatch("sha256:[a-f0-9]{64}", native_image):
             raise ValueError("Expected immutable worker image ID")
+
+        if replay_images and (
+            not native_image
+            or any(not re.fullmatch("sha256:[a-f0-9]{64}", image) for image in replay_images)
+        ):
+            raise ValueError("Replays require a primary image and immutable worker image IDs")
+        self.replay_images = replay_images
         self.native_image = native_image
         self.runner_sha256 = runner_digest(Path(__file__).parent) if native_image else None
         self.paper_sha256 = (
@@ -617,7 +628,11 @@ class Queue(JobHistory):
         if isinstance(job.trial, Trial):
             return "queued"
 
-        if job.trial.image != self.native_image or job.trial.runner_sha256 != self.runner_sha256:
+        # Only stored jobs may target an older explicitly retained image.
+        # New submissions and worker claims still require exact primary image matches.
+        if (
+            job.trial.image != self.native_image and job.trial.image not in self.replay_images
+        ) or job.trial.runner_sha256 != self.runner_sha256:
             raise ValueError("Unavailable worker image")
         return "native_queued"
 

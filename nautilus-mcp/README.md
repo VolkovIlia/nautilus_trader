@@ -2208,13 +2208,15 @@ the reported T-Bank margin account event.
 
 Use the same Strategy and StrategyConfig as in backtest.create_v2. The worker
 imports the registered project inside a disposable networkless container.
-It starts a sandbox LiveNode with a simulated MOEX cash account. No account
+It starts a sandbox LiveNode with one simulated MOEX account for the entire
+panel. TQBR shares use CASH. SPBFUT futures use MARGIN with broker collateral
+per exchange lot. Do not mix the two boards in one recording for this tool. No account
 credentials, broker execution client or paper control database enter the
 container. A session requires paper, strategy, research and catalog write access.
 
 1. Register the project with `research.strategy_register`. Subscribe to
    quotes in `on_start`. The client name is MOEX.
-2. Start `market.record_start` with TQBR share UIDs. Allow time for queueing,
+2. Start `market.record_start` with TQBR share or SPBFUT contract UIDs. Allow time for queueing,
    container startup and the observation window. Wait for running status.
 3. Call `paper.run_python` with the recording ID and the immutable version.
 
@@ -2243,8 +2245,26 @@ Treat results as untrusted. Cancel via `backtest.stop`. A new observation
 window requires a new job. No positions carry over between sessions.
 The L1 model consumes displayed liquidity, charges 0.05% per fill and uses
 a five-second market price age limit. Order submissions and modifications
-each have a limit of six per minute. Futures use the separate prepared
-DirectedFuture node described below.
+each have a limit of six per minute. For futures, `margin` in the summary and the
+`margin` artifact expose the current per-side requirements, contract
+multipliers, admission deadlines, free cash and initial and maintenance
+reserves. The artifact records changes observed by the worker loop.
+The native account revalues held lots and working orders on definition
+updates. A new position requires a confirmed trading session and broker
+collateral received within 120 seconds or an earlier provider deadline.
+An expired collateral quote cannot fund an increase in exposure. The
+restriction on expired collateral still permits position reductions.
+
+These short paper sessions do not model clearing, funding, liquidation
+or rollover. Use the dated historical simulations for those operations.
+The prepared DirectedFuture node below is available for operator-directed
+orders without uploading code.
+
+After upgrading the sandbox image, operators can keep a worker for an old
+image and list its immutable ID in `replay_images` in the remote TOML. This
+only permits starting or repeating stored research jobs with a matching
+runner digest. New jobs always use `native_image`. Remove the retained ID
+when the corresponding worker is decommissioned.
 
 ## Directed paper orders
 

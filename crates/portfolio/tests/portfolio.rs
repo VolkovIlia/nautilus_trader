@@ -18053,3 +18053,68 @@ fn test_moex_realized_pnl_waits_for_receipts(
     assert_eq!(portfolio.realized_pnl(&id), None);
     assert!(portfolio.try_analyzer().is_err());
 }
+
+#[rstest]
+#[case(true, "3.00 USD")]
+#[case(false, "0.00 USD")]
+fn test_reprice_fixed_futures_on_definition(#[case] calculated: bool, #[case] expected: &str) {
+    use nautilus_model::accounts::margin_model::FUTURES_MARGIN_PER_LOT;
+
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow().set_time(15.into());
+    let _portfolio = Portfolio::new(clock, Rc::clone(&cache), None);
+    let mut account = AccountAny::from(get_margin_account(Some("GLBX-001")));
+    account.set_calculate_account_state(calculated);
+    let account_id = account.id();
+    cache.borrow_mut().add_account(account).unwrap();
+    let future = futures_contract_es(Some(1.into()), Some(100.into()));
+    let id = future.id();
+    let definition = |time: u64, buy: &str| {
+        let mut item = future.clone();
+        let spec = format!(
+            r#"{{"instrument":"{id}","currency":"USD","lot_size":"1","buy":"{buy}","sell":"4.00"}}"#
+        );
+        item.info = Some(Params::new(
+            [(FUTURES_MARGIN_PER_LOT.to_string(), spec.parse().unwrap())]
+                .into_iter()
+                .collect(),
+        ));
+        item.ts_init = time.into();
+        item.ts_event = time.into();
+        InstrumentAny::FuturesContract(item)
+    };
+    let initial = definition(2, "1.00");
+    cache.borrow_mut().add_instrument(initial.clone()).unwrap();
+    let fill = OrderFilledSpec::builder()
+        .instrument_id(id)
+        .account_id(account_id)
+        .order_side(OrderSide::Buy)
+        .last_qty(Quantity::from(1))
+        .last_px(Price::from("100.00"))
+        .currency(Currency::USD())
+        .ts_event(3.into())
+        .ts_init(3.into())
+        .position_id(PositionId::new("OPEN"))
+        .build();
+    let position = Position::new(&initial, fill);
+    cache
+        .borrow_mut()
+        .add_position_without_order(&position, OmsType::Hedging)
+        .unwrap();
+    let topic = switchboard::get_instrument_topic(id);
+    let updated = definition(10, "3.00");
+    cache.borrow_mut().add_instrument(updated.clone()).unwrap();
+    msgbus::publish_instrument(topic, &updated);
+    let count = cache.borrow().account(&account_id).unwrap().events().len();
+    msgbus::publish_instrument(topic, &updated);
+    msgbus::publish_instrument(topic, &initial);
+    let cache = cache.borrow();
+    let account = cache.account(&account_id).unwrap();
+    assert_eq!(account.events().len(), count);
+    assert_eq!(
+        account.balance_locked(Some(Currency::USD())),
+        Some(Money::from(expected))
+    );
+}

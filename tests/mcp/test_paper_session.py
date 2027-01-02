@@ -1,0 +1,214 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Exercise broker collateral through the isolated forward-session protocol.
+"""
+
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from nautilus_mcp.paper_limits import MARGIN_KEY
+from nautilus_mcp.paper_session import _future
+from nautilus_mcp.paper_session import _listings
+from nautilus_mcp.paper_session import execute_paper
+
+from nautilus_trader.model import AssetClass
+from nautilus_trader.model import Currency
+from nautilus_trader.model import FuturesContract
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import InstrumentStatus
+from nautilus_trader.model import MarketStatusAction
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import Symbol
+
+
+GOLD = InstrumentId.from_str("GLDRUBF-SPBFUT.MOEX")
+SHARE = InstrumentId.from_str("SBERF-SPBFUT.MOEX")
+SOURCE = """
+from nautilus_trader.trading import Strategy, StrategyConfig
+from nautilus_trader.model import InstrumentId, OrderSide, Quantity
+
+class SpreadConfig(StrategyConfig):
+    pass
+
+class Spread(Strategy):
+    def on_start(self):
+        for symbol in ("GLDRUBF","SBERF"):
+            key = InstrumentId.from_str(symbol + "-SPBFUT.MOEX")
+            self.subscribe_quotes(key)
+            self.subscribe_instrument(key)
+
+    def on_quote(self, tick):
+        gold = str(tick.instrument_id).startswith("GLDRUBF-")
+        opening = tick.bid_price.as_decimal() == 99
+        side = OrderSide.BUY if opening == gold else OrderSide.SELL
+        self.submit_order(self.order_factory.market(tick.instrument_id, side, Quantity.from_int(1)))
+"""
+
+
+def _definition(key: InstrumentId, start: int, received: int, buy: str = "1000.00") -> dict:
+    spec = {
+        "instrument": str(key),
+        "currency": "RUB",
+        "lot_size": "1",
+        "buy": buy,
+        "sell": "2500.00",
+    }
+
+    return FuturesContract(
+        key,
+        Symbol(str(key.symbol)),
+        AssetClass.COMMODITY,
+        "GLD" if key == GOLD else "SBER",
+        start - 600_000_000_000,
+        start + 600_000_000_000,
+        Currency.from_str("RUB"),
+        2,
+        Price.from_str("0.01"),
+        Quantity.from_int(1 if key == GOLD else 100),
+        Quantity.from_int(1),
+        received,
+        received,
+        info={MARGIN_KEY: spec},
+    ).to_dict()
+
+
+def test_futures_panel_validation() -> None:
+    """
+    Reject invalid panels and retain earlier provider deadlines.
+    """
+    start = time.time_ns()
+    row = _definition(GOLD, start, start)
+    key = "nautilus.futures_margin_valid_through_ns.v1"
+    assert _future(row).info[key] == start + 120_000_000_000
+    row["info"][key] = start + 100
+    assert _future(row).info[key] == start + 100
+    with pytest.raises(ValueError, match="Duplicate"):
+        _listings([row, row])
+    with pytest.raises(ValueError, match="either TQBR"):
+        _listings([row, {"type": "Equity"}])
+    with pytest.raises(ValueError, match="per-lot margin"):
+        _future(row | {"info": {}})
+    with pytest.raises(ValueError, match="per-lot margin"):
+        _future(row | {"expiration_ns": start})
+
+
+@pytest.mark.parametrize("scenario", ["refresh", "stale", "missing_status", "insufficient"])
+def test_forward_futures_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """
+    Reserve both sides on one native account, revalue a held leg, then release it.
+    """
+    (tmp_path / "forward_spread.py").write_text(SOURCE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = tmp_path / "feed"
+    keys = [GOLD, SHARE]
+    start = time.time_ns()
+    received = start - 121_000_000_000 if scenario == "stale" else start
+    listings = [_definition(k, start, received) for k in keys]
+
+    project = {
+        "strategy_path": "forward_spread:Spread",
+        "config_path": "forward_spread:SpreadConfig",
+        "config": {},
+    }
+
+    session = {"cash_rub": "10500" if scenario == "insufficient" else "300000", "seconds": 4}
+    if scenario == "insufficient":
+        listings[1]["info"][MARGIN_KEY]["sell"] = "10000.00"
+    with path.open("w") as stream, ThreadPoolExecutor(max_workers=1) as pool:
+
+        def emit(frame: dict) -> None:
+            stream.write(json.dumps(frame) + "\n")
+            stream.flush()
+
+        emit({"listings": listings})
+
+        def send() -> None:
+            time.sleep(1)
+
+            if scenario != "missing_status":
+                for key in keys:
+                    now = time.time_ns()
+
+                    status = InstrumentStatus(
+                        key,
+                        MarketStatusAction.TRADING,
+                        now,
+                        now,
+                        is_trading=True,
+                        trading_event=InstrumentStatus.order_entry_event(limit=True, market=True),
+                    )
+
+                    emit({"status": status.to_dict()})
+
+            for price in [99, 105] if scenario == "refresh" else [99]:
+                for key in keys:
+                    time.sleep(0.2)
+                    now = time.time_ns()
+                    size = Quantity.from_int(50)
+
+                    tick = QuoteTick(
+                        key,
+                        Price.from_str(f"{price}.00"),
+                        Price.from_str(f"{price + 1}.00"),
+                        size,
+                        size,
+                        now,
+                        now,
+                    )
+
+                    emit({"quote": tick.to_dict()})
+
+                if price == 99 and scenario == "refresh":
+                    time.sleep(0.35)
+                    emit({"future": _definition(GOLD, start, time.time_ns(), "1200.00")})
+                    emit({"future": listings[0]})
+                    time.sleep(0.35)
+
+        sender = pool.submit(send)
+        result = execute_paper(path, [project], session)
+        sender.result()
+
+    _check_forward(result, scenario, keys)
+
+
+def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> None:
+    metrics = result["metrics"]
+    assert metrics["account_type"] == "MARGIN"
+    assert metrics["quotes"] == {str(k): 2 if scenario == "refresh" else 1 for k in keys}
+    if scenario == "refresh":
+        assert metrics["execution_valid"]
+        assert metrics["fills"] == 4
+        amounts = [row["initial_rub"] for row in result["artifacts"]["margin"]]
+        assert "3500.00" in amounts
+        assert "3700.00" in amounts
+        assert amounts[-1] == "0.00"
+        assert metrics["margin"]["contracts"][str(GOLD)]["buy_rub"] == "1200.00"
+        assert metrics["margin"]["contracts"][str(SHARE)]["multiplier"] == "100"
+    else:
+        assert not metrics["execution_valid"]
+        assert metrics["fills"] == (1 if scenario == "insufficient" else 0)
+        assert metrics["denied_orders"] == (1 if scenario == "insufficient" else 2)
+        if scenario == "stale":
+            assert all("admission window" in reason for reason in metrics["denial_reasons"])

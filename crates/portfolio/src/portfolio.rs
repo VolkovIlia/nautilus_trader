@@ -43,7 +43,7 @@ use nautilus_common::{
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, WeakCell, correctness::CorrectnessResult};
 use nautilus_model::{
-    accounts::{Account, AccountAny},
+    accounts::{Account, AccountAny, margin_model::FUTURES_MARGIN_PER_LOT},
     data::{Bar, InstrumentClose, MarkPriceUpdate, QuoteTick},
     enums::{
         CurrencyType, InstrumentClass, InstrumentCloseType, OmsType, OptionPremiumStyle, OrderSide,
@@ -1480,6 +1480,24 @@ impl Portfolio {
             })
         };
 
+        let refresh_futures_handler = {
+            let cache = Rc::clone(cache);
+            let clock = Rc::clone(clock);
+            let inner = WeakCell::clone(&inner_weak);
+            TypedHandler::from(move |instrument: &InstrumentAny| {
+                if let InstrumentAny::FuturesContract(future) = instrument
+                    && future
+                        .info
+                        .as_ref()
+                        .is_some_and(|info| info.contains_key(FUTURES_MARGIN_PER_LOT))
+                    && let Some(inner_rc) = inner.upgrade()
+                {
+                    let inner_rc: Rc<RefCell<PortfolioState>> = inner_rc.into();
+                    refresh_futures_margin(&cache, &clock, &inner_rc, config, instrument);
+                }
+            })
+        };
+
         let update_quote_handler = {
             let cache = Rc::clone(cache);
             let clock = Rc::clone(clock);
@@ -1560,6 +1578,11 @@ impl Portfolio {
             update_order_endpoint_handler,
         );
 
+        msgbus::subscribe_instruments(
+            "data.instrument.*".into(),
+            refresh_futures_handler,
+            Some(10),
+        );
         msgbus::subscribe_quotes("data.quotes.*".into(), update_quote_handler, Some(10));
 
         if config.bar_updates {
@@ -6667,6 +6690,74 @@ fn wallet_reservation_orders<'a>(
         .filter_map(|client_order_id| cache.order(&client_order_id))
         .filter(|order| wallet_order_reserves_balance(order))
         .collect()
+}
+
+// A new per-lot requirement changes both working-order and net-position
+// collateral even if no order or position event accompanies the definition.
+fn refresh_futures_margin(
+    cache: &Rc<RefCell<Cache>>,
+    clock: &Rc<RefCell<dyn Clock>>,
+    inner: &Rc<RefCell<PortfolioState>>,
+    config: PortfolioConfig,
+    instrument: &InstrumentAny,
+) {
+    let id = instrument.id();
+    let now = clock.borrow().timestamp_ns();
+    let account_ids: IndexSet<_> = {
+        let cache = cache.borrow();
+
+        if instrument.ts_init() > now
+            || cache.instrument(&id).is_none_or(|current| {
+                current.ts_init() != instrument.ts_init() || current.info() != instrument.info()
+            })
+        {
+            return;
+        }
+        let mut ids = IndexSet::new();
+
+        for order in cache.orders_open(None, Some(&id), None, None, None) {
+            if let Some(account_id) = order.account_id() {
+                ids.insert(account_id);
+            }
+        }
+
+        for position in cache.positions_open(None, Some(&id), None, None, None) {
+            ids.insert(position.account_id);
+        }
+        ids
+    };
+
+    for account_id in account_ids {
+        let state = {
+            let cache = cache.borrow();
+            let Some(account) = cache.account(&account_id) else {
+                continue;
+            };
+            let AccountAny::Margin(margin) = &*account else {
+                continue;
+            };
+
+            if !AccountsManager::reserves_futures_position(margin, instrument) {
+                continue;
+            }
+            let orders = cache.orders_open(None, Some(&id), None, Some(&account_id), None);
+            let orders: Vec<_> = orders.iter().map(|order| &**order).collect();
+            let Some((AccountAny::Margin(updated), state)) = inner
+                .borrow()
+                .accounts
+                .update_orders(&account, instrument, &orders, now)
+            else {
+                log::error!("Cannot refresh futures collateral for {id} on {account_id}");
+                continue;
+            };
+
+            if updated.margins.get(&id) == margin.margins.get(&id) {
+                continue;
+            }
+            state
+        };
+        update_account(clock, cache, inner, config, &state);
+    }
 }
 
 fn update_instrument_id(

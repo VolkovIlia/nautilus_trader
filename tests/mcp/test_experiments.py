@@ -487,3 +487,59 @@ async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
                 {"job_id": job["job_id"], "idempotency_key": "repeat-live"},
             )
         ).isError
+
+
+@pytest.mark.asyncio
+async def test_backtest_replay_uses_original_worker(queue: Queue) -> None:
+    """
+    Retain the old immutable image for an existing job without routing new work to it.
+    """
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        ref = await _strategy(client)
+        created = await _call(
+            client,
+            "backtest.create_v2",
+            {
+                "strategies": [ref],
+                "settings": {},
+                "data": DATA,
+                "idempotency_key": "old",
+            },
+        )
+    new_image = "sha256:" + "2" * 64
+    current = Queue(queue.path, queue.dataset, native_image=new_image)
+    with pytest.raises(ValueError, match="Unavailable worker"):
+        current.command("stdio", "run", "run", created["job_id"])
+
+    migrated = Queue(
+        queue.path,
+        queue.dataset,
+        native_image=new_image,
+        replay_images=frozenset({IMAGE}),
+    )
+
+    migrated.command("stdio", "run", "run", created["job_id"])
+    assert migrated.claim(native=True) is None
+    original, lease = queue.claim(native=True)
+    assert queue.finish_native(original.job_id, lease, NativeResult(metrics={}), {})
+    with pytest.raises(ValueError, match="Unavailable worker"):
+        current.command("stdio", "repeat", "repeat", original.job_id)
+    repeated = migrated.command("stdio", "repeat", "repeat", original.job_id)
+    assert repeated.trial.image == IMAGE
+    with pytest.raises(ValueError, match="Unavailable worker"):
+        migrated.command("stdio", "create", "create", original.trial)
+    assert migrated.claim(native=True) is None
+    claimed, _lease = queue.claim(native=True)
+    assert claimed.job_id == repeated.job_id
+    async with create_connected_server_and_client_session(_server(migrated)) as client:
+        new = await _call(
+            client,
+            "backtest.create_v2",
+            {
+                "strategies": [ref],
+                "settings": {},
+                "data": DATA,
+                "idempotency_key": "new",
+            },
+        )
+        assert new["trial"]["image"] == new_image

@@ -25,6 +25,8 @@ from nautilus_mcp.entries import BuyLimit
 from nautilus_mcp.entries import DirectedCash
 from nautilus_mcp.entries import EntryWindow
 from nautilus_mcp.entries import FuturesCollateral
+from nautilus_mcp.paper_limits import MARGIN_AGE_NS
+from nautilus_mcp.paper_limits import MARGIN_KEY
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import MarketStatusAction
@@ -32,10 +34,6 @@ from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
-
-
-_MARGIN_KEY = "nautilus.futures_margin_per_lot.v1"
-_MARGIN_AGE_NS = 120_000_000_000
 
 
 def valid_contract(item: object) -> bool:
@@ -49,7 +47,7 @@ def valid_contract(item: object) -> bool:
         and item.multiplier.as_decimal() == 1
         and item.size_increment.as_decimal() == 1
         and item.price_increment.as_decimal() > 0
-        and bool((item.info or {}).get(_MARGIN_KEY))
+        and bool((item.info or {}).get(MARGIN_KEY))
     )
 
 
@@ -148,7 +146,7 @@ class DirectedFuture(DirectedCash):
             or quote is None
             or not isinstance(item, FuturesContract)
             or not item.activation_ns <= now < item.expiration_ns
-            or not 0 <= now - item.ts_init <= _MARGIN_AGE_NS
+            or not 0 <= now - item.ts_init <= MARGIN_AGE_NS
             or not 0 <= now - quote.ts_event <= MAX_AGE_NS
             or not quote.ts_event <= quote.ts_init <= now
             or session is None

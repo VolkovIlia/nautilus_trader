@@ -76,6 +76,7 @@ class Settings(BaseModel):
     jobs: Path | None = None
     job_archives: dict[str, Path] = {}
     native_image: str | None = None
+    replay_images: frozenset[str] = frozenset()
     dataset: str | None = None
 
 
@@ -212,6 +213,7 @@ def build_server(settings: Settings) -> FastMCP:
         settings.jobs
         or settings.job_archives
         or settings.native_image
+        or settings.replay_images
         or settings.dataset
         or settings.researchers
         or settings.reference_catalog
@@ -228,6 +230,7 @@ def build_server(settings: Settings) -> FastMCP:
             settings.jobs,
             settings.dataset,
             native_image=settings.native_image,
+            replay_images=settings.replay_images,
             reference_catalog=settings.reference_catalog,
             job_archives=settings.job_archives,
         )

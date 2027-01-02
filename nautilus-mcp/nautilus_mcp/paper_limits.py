@@ -22,6 +22,8 @@ from typing import Annotated
 from pydantic import Field
 
 
+MARGIN_AGE_NS = 120_000_000_000
+MARGIN_KEY = "nautilus.futures_margin_per_lot.v1"
 PAPER_FEE = Decimal("0.0005")
 MAX_AGE_NS = 5_000_000_000
 

@@ -55,6 +55,7 @@ from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.common import DataActor
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import BookType
+from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import OrderBookDepth
@@ -473,6 +474,7 @@ class _PaperFeeds:
         self.active: set[Path] = set()
         self.checked = 0.0
         self.subscribed = False
+        self.futures: list[InstrumentId] = []
 
     def send(self, frame: dict, only: Path | None = None) -> None:
         if not self.active:
@@ -514,6 +516,9 @@ class _PaperFeeds:
 
             if not self.subscribed:
                 actor.subscribe_instrument_status(actor.keys, client_id=TBANK_CLIENT_ID)
+                self.futures = [key for key in actor.keys if str(key).endswith("-SPBFUT.MOEX")]
+                if self.futures:
+                    actor.subscribe_instrument(self.futures, client_id=TBANK_CLIENT_ID)
                 self.subscribed = True
             self.active.add(path)
             self.send({"listings": [actor.cache.instrument(k).to_dict() for k in actor.keys]}, path)
@@ -534,6 +539,13 @@ class _DepthRecorder(_Capture, DataActor):
         self.fallback: _Fallback | None = None
         self.last_stream: dict[InstrumentId, float] = {}
         self.feeds = _PaperFeeds(root)
+
+    def on_instrument(self, instrument: object) -> None:
+        """
+        Forward refreshed broker collateral only to live futures sessions.
+        """
+        if isinstance(instrument, FuturesContract) and instrument.id in self.feeds.futures:
+            self.feeds.send({"future": instrument.to_dict()})
 
     def on_instrument_status(self, status: InstrumentStatus) -> None:
         if self.feeds.active and status.instrument_id in self.pending:
@@ -592,6 +604,9 @@ class _DepthRecorder(_Capture, DataActor):
     def on_stop(self) -> None:
         if self.started:
             self.feeds.send({"end": True})
+            if self.feeds.futures:
+                self.unsubscribe_instrument(self.feeds.futures, client_id=TBANK_CLIENT_ID)
+
             if self.feeds.subscribed:
                 self.unsubscribe_instrument_status(self.keys, client_id=TBANK_CLIENT_ID)
             self.unsubscribe_book_depth(self.keys, client_id=TBANK_CLIENT_ID)

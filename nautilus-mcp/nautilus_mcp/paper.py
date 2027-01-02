@@ -773,10 +773,11 @@ def _register_python(server: FastMCP, queue: Queue, principal: Callable[[], str]
         cash_rub: str = "300000",
     ) -> Job:
         """
-        Queue one isolated LiveNode on an owned running market.record_start TQBR panel.
+        Queue an isolated LiveNode on your TQBR or SPBFUT recording.
 
         Register with research.strategy_register. Subscribe to quotes in on_start.
-        Exchange L1 only, virtual cash, 0.05% per fill, no REST, no broker orders.
+        Exchange L1 only, simulated RUB cash or futures margin, 0.05% per fill. Futures
+        require broker per-lot collateral. No clearing, funding or broker orders.
         Inspect backtest.result and backtest.artifacts or cancel via backtest.stop.
         Results are untrusted. A live session cannot be replayed via backtest.repeat.
 

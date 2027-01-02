@@ -767,3 +767,34 @@ def test_direct_exchange_feed(tmp_path: Path, share_definition: dict) -> None:
     assert not link.exists()
     assert len(feed.read_bytes().splitlines()) == 4
     assert len(other.read_bytes().splitlines()) == 3
+
+
+def test_forward_future_definitions(tmp_path: Path) -> None:
+    """
+    Subscribe once and relay a broker refresh without publishing it as a quote.
+    """
+    from test_paper_session import GOLD
+    from test_paper_session import _definition
+
+    from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+    from nautilus_trader.model import FuturesContract
+
+    initial = time.time_ns()
+    first = FuturesContract.from_dict(_definition(GOLD, initial, initial))
+    state = {"series": {str(GOLD): recording._empty_series()}, "limit": 5}
+    actor = recording._DepthRecorder([GOLD], tmp_path, state)
+    client = Mock(keys=[GOLD])
+    client.cache.instrument.return_value = first
+    client.cache.instrument_status.return_value = None
+    feed = tmp_path / "feed"
+    feed.touch()
+    (tmp_path / "paper-contract.ndjson").hardlink_to(feed)
+    actor.feeds.update(10, client)
+    actor.feeds.update(12, client)
+    client.subscribe_instrument.assert_called_once_with([GOLD], client_id=TBANK_CLIENT_ID)
+    updated = FuturesContract.from_dict(_definition(GOLD, initial, time.time_ns(), "1450.00"))
+    actor.on_instrument(updated)
+    rows = [json.loads(line) for line in feed.read_bytes().splitlines()]
+    assert rows[0]["listings"] == [first.to_dict()]
+    assert rows[-1] == {"future": updated.to_dict()}
+    assert state["series"][str(GOLD)]["depth"] == 0

@@ -28,6 +28,8 @@ from typing import BinaryIO
 
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import _prepare
+from nautilus_mcp.paper_limits import MARGIN_AGE_NS
+from nautilus_mcp.paper_limits import MARGIN_KEY
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import PAPER_FEE
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
@@ -44,24 +46,81 @@ from nautilus_trader.model import AccountType
 from nautilus_trader.model import BookType
 from nautilus_trader.model import Currency
 from nautilus_trader.model import Equity
+from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentStatus
+from nautilus_trader.model import MarginAccount
+from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import OrderSide
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import Venue
 
 
 if TYPE_CHECKING:
+    from nautilus_trader.common import Cache
     from nautilus_trader.common import Clock
     from nautilus_trader.live import ClientCache
+    from nautilus_trader.live import SubscribeInstrument
     from nautilus_trader.live import SubscribeInstrumentStatus
     from nautilus_trader.live import SubscribeQuotes
+    from nautilus_trader.live import UnsubscribeInstrument
     from nautilus_trader.live import UnsubscribeInstrumentStatus
     from nautilus_trader.live import UnsubscribeQuotes
 
 _HEARTBEAT_TIMEOUT = 5
 _FRAME_LIMIT = 1048576
+
+
+_RUB = Currency.from_str("RUB")
+_VENUE = Venue("MOEX")
+_MARGIN_DEADLINE = "nautilus.futures_margin_valid_through_ns.v1"
+
+
+def _future(row: dict) -> FuturesContract:
+    # Preserve stricter broker deadlines. The native RiskEngine rejects new
+    # exposure after this instant without blocking position reductions.
+    info = dict(row.get("info") or {})
+    deadline = min(row["ts_init"] + MARGIN_AGE_NS, row["expiration_ns"] - 1)
+
+    if _MARGIN_DEADLINE in info:
+        bound = info[_MARGIN_DEADLINE]
+        if type(bound) is not int or bound < 0:
+            raise ValueError("Invalid collateral deadline")
+        deadline = min(deadline, bound)
+    info[_MARGIN_DEADLINE] = deadline
+    item = FuturesContract.from_dict(row | {"info": info})
+    now = time.time_ns()
+
+    if (
+        item.currency != _RUB
+        or not str(item.id).endswith("-SPBFUT.MOEX")
+        or not item.activation_ns <= now < item.expiration_ns
+        or not 0 < item.ts_event <= item.ts_init <= now
+        or not info.get(MARGIN_KEY)
+    ):
+        raise ValueError("Expected active RUB SPBFUT futures with per-lot margin")
+    return item
+
+
+def _listings(rows: list[dict]) -> list:
+    kinds = {row["type"] for row in rows}
+    if kinds == {"FuturesContract"}:
+        items = [_future(row) for row in rows]
+    elif kinds == {"Equity"}:
+        items = [Equity.from_dict(row) for row in rows]
+
+        if any(
+            not str(item.id).endswith("-TQBR.MOEX") or item.quote_currency != _RUB for item in items
+        ):
+            raise ValueError("Expected RUB shares on TQBR")
+    else:
+        raise ValueError("Expected either TQBR shares or SPBFUT futures on one account")
+
+    if len({item.id for item in items}) != len(items):
+        raise ValueError("Duplicate paper instrument")
+    return items
 
 
 class _Config(DataClientConfig):
@@ -82,6 +141,8 @@ class _Client(MarketDataClient):
             if "beat" in frame:
                 if 0 <= time.time_ns() - frame["beat"] <= MAX_AGE_NS:
                     last = time.monotonic()
+            elif "future" in frame:
+                self.refresh(_future(frame["future"]))
             elif "status" in frame:
                 self._handle_data(InstrumentStatus.from_dict(frame["status"]))
             elif "quote" in frame:
@@ -96,9 +157,49 @@ class _Client(MarketDataClient):
                 raise ValueError("Recording ended before the paper session")
         return last
 
+    def refresh(self, item: FuturesContract) -> None:
+        """
+        Publish only newer definitions for the subscribed contract.
+        """
+        old = self.futures.get(item.id)
+        if old is None:
+            raise ValueError("Unexpected futures update")
+
+        if item.ts_init <= old.ts_init:
+            return
+
+        if (item.multiplier, item.price_increment, item.lot_size, item.expiration_ns) != (
+            old.multiplier,
+            old.price_increment,
+            old.lot_size,
+            old.expiration_ns,
+        ):
+            raise ValueError("Contract terms changed during paper session")
+        self._handle_instrument(item)
+        self.futures[item.id] = item
+
+    async def _subscribe_instrument(self, command: SubscribeInstrument) -> None:
+        # Definitions are already subscribed on behalf of the entire account.
+        pass
+
+    async def _unsubscribe_instrument(self, command: UnsubscribeInstrument) -> None:
+        pass
+
     async def _connect(self) -> None:
         for listing in self.config.listings:
             self._handle_instrument(listing)
+            # Mark the initial gap at the earliest valid lifecycle instant.
+            # This also permits recovery from the recorder's cached exchange status.
+            start = listing.activation_ns if isinstance(listing, FuturesContract) else 0
+            self._handle_data(
+                InstrumentStatus(
+                    listing.id,
+                    MarketStatusAction.NONE,
+                    start,
+                    start,
+                    reason="STATUS_UNAVAILABLE",
+                ),
+            )
 
     async def _disconnect(self) -> None:
         pass
@@ -126,6 +227,7 @@ class _Factory(DataClientFactory):
         Bind the feed to the running node's data engine.
         """
         client = _Client(name=name, config=config, cache=cache, clock=clock, venue=Venue("MOEX"))
+        client.futures = {x.id: x for x in config.listings if isinstance(x, FuturesContract)}
         client.keys = set()
         client.counts = {}
         client.skipped = 0
@@ -140,7 +242,9 @@ def _node(listings: list, cash: str) -> LiveNode:
         starting_balances=[Money.from_str(f"{cash} RUB")],
         base_currency=Currency.from_str("RUB"),
         oms_type=OmsType.NETTING,
-        account_type=AccountType.CASH,
+        account_type=AccountType.MARGIN
+        if isinstance(listings[0], FuturesContract)
+        else AccountType.CASH,
         book_type=BookType.L1_MBP,
         fee_model=MakerTakerFeeModel(maker_rate=PAPER_FEE, taker_rate=PAPER_FEE),
         support_gtd_orders=True,
@@ -179,13 +283,50 @@ def _read(feed: BinaryIO) -> dict | None:
     return json.loads(line)
 
 
+def _margin(cache: Cache, client: _Client) -> dict:
+    account = cache.account_for_venue(_VENUE)
+    if not isinstance(account, MarginAccount):
+        raise TypeError("Missing virtual futures account")
+    contracts = {}
+
+    for key in client.futures:
+        item = cache.instrument(key)
+        required = {}
+
+        for side in (OrderSide.BUY, OrderSide.SELL):
+            amount = account.calculate_initial_margin(
+                item,
+                item.lot_size,
+                item.price_increment,
+                order_side=side,
+            )
+            required[side.name.lower() + "_rub"] = format(amount.as_decimal(), "f")
+
+        contracts[str(key)] = {
+            **required,
+            "multiplier": str(item.multiplier),
+            "received_ns": str(item.ts_init),
+            "valid_through_ns": str(item.info[_MARGIN_DEADLINE]),
+        }
+
+    return {
+        "free_rub": format(account.balance_free(_RUB).as_decimal(), "f"),
+        "initial_rub": format(account.total_initial_margin(_RUB).as_decimal(), "f"),
+        "maintenance_rub": format(account.total_maintenance_margin(_RUB).as_decimal(), "f"),
+        "contracts": contracts,
+    }
+
+
 async def _pump(node: LiveNode, feed: BinaryIO, seconds: int, errors: list) -> dict:
     handle = node.handle()
+    cache = node.cache
     task = asyncio.create_task(node.run_async())
     began = time.monotonic()
     deadline = began + seconds
     last = began
     client = None
+    margins = []
+    previous = None
     try:
         while not task.done() and time.monotonic() < deadline:
             if errors:
@@ -195,6 +336,11 @@ async def _pump(node: LiveNode, feed: BinaryIO, seconds: int, errors: list) -> d
                 raise ValueError("Exchange recorder heartbeat lost")
             client = _Factory.client
             if client and client.is_connected:
+                if client.futures and cache.account_for_venue(_VENUE) is not None:
+                    current = _margin(cache, client)
+                    if current != previous:
+                        margins.append({"ts_init": str(time.time_ns()), **current})
+                        previous = current
                 last = client.consume(feed, last)
             await asyncio.wait([task], timeout=0.01)
     finally:
@@ -206,28 +352,42 @@ async def _pump(node: LiveNode, feed: BinaryIO, seconds: int, errors: list) -> d
 
     if client is None:
         raise ValueError("No paper feed")
+    return _report(cache, client, margins, previous)
+
+
+def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict | None) -> dict:
     counts = client.counts
     skipped = client.skipped
-    events = [event.to_dict() for order in node.cache.orders() for event in order.events()]
+    events = [event.to_dict() for order in cache.orders() for event in order.events()]
     events.sort(key=lambda e: e["ts_init"])
     fills = [e for e in events if e["type"] == "OrderFilled"]
     denied = [e for e in events if e["type"] == "OrderDenied"]
     rejected = [e for e in events if e["type"] == "OrderRejected"]
 
+    artifacts = {"order_events": events, "fills": fills}
+
+    if client.futures:
+        current = _margin(cache, client)
+        if current != previous:
+            margins.append({"ts_init": str(time.time_ns()), **current})
+        artifacts["margin"] = margins
+
     return {
         "metrics": {
+            "account_type": "MARGIN" if client.futures else "CASH",
+            "margin": margins[-1] if margins else None,
             "mode": "paper",
             "source": "tbank_exchange_stream",
             "quotes": counts,
             "skipped_quotes": skipped,
-            "orders": len(node.cache.orders()),
+            "orders": len(cache.orders()),
             "fills": len(fills),
             "denied_orders": len(denied),
             "rejected_orders": len(rejected),
             "denial_reasons": [e["reason"] for e in denied],
             "execution_valid": bool(counts) and not denied and not rejected,
         },
-        "artifacts": {"order_events": events, "fills": fills},
+        "artifacts": artifacts,
     }
 
 
@@ -241,7 +401,7 @@ def execute_paper(path: Path, projects: list[dict], session: dict) -> dict:
             if time.monotonic() > deadline:
                 raise ValueError("Recording unavailable")
             time.sleep(0.05)
-        listings = [Equity.from_dict(item) for item in header["listings"]]
+        listings = _listings(header["listings"])
         errors = []
         strategies = _prepare(projects, RunSettings(), stack, errors)
         _Factory.client = None
