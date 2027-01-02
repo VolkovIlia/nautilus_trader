@@ -678,6 +678,37 @@ python/.venv/bin/python -m nautilus_mcp.server "$GRID" --parquet "$CATALOG" \
 
 ### Analysis without a strategy
 
+For custom hourly RFUD calculations, pass `data.iss_hourly` directly to
+`research.run_python`. This replaces repeated raw candle calls. Supply up
+to six distinct SECIDs with independent UTC close windows in
+`(start_ns, end_ns]`, at most 366 days each. Both endpoints must align
+to whole minutes, be one or more whole hours apart and stay within the
+issue lifetime. The server validates trading dates and retrieves all pages
+before queueing one analysis. A failed window rejects the entire panel.
+Use a fresh key for a new observation. Reuse the same key to retry the
+same submission. Fetch the result once with `backtest.result` and
+`wait_seconds=15`. For longer work use a single batch status check.
+
+```json
+{
+  "data": {
+    "iss_hourly": [
+      {"secid":"MXZ6","start_ns":"1765843200000000000","end_ns":"1797379200000000000"},
+      {"secid":"CRH7","start_ns":"1767225600000000000","end_ns":"1798675200000000000"}
+    ]
+  },
+  "idempotency_key":"hourly-counts-01",
+  "script":"def analyze(catalog, data):\n    from collections import Counter\n    counts = Counter(str(b.bar_type.instrument_id) for b in catalog.query_bars())\n    return {'metrics': dict(counts), 'artifacts': {}}"
+}
+```
+
+The server pins original ISS archives and verifies them before replay.
+The child receives a read-only catalog containing only the selected bars.
+Each bar uses a modeled zero delay at close. Align actual close times
+across legs and check missing hours. The inputs have no executable quote,
+instrument terms, verified publication time or clearing model. This mode
+supports analysis only. A repeat uses the same archived evidence.
+
 Use `research.run_python` with `data` in the same format as
 `research.preflight_v2`, a fresh `idempotency_key` and a UTF-8 `script` of
 at most 48 KiB. It queues immediately. Define a module-level function
@@ -1340,7 +1371,8 @@ This read does not verify broker eligibility or authorize orders.
 For an RFUD or ROPD contract scan, call `derivatives.iss_summary` once with
 one board, one interval and up to 12 windows. Each window supplies its own
 `secid`, `start_ns` and `end_ns` (UTC close times in `(start_ns, end_ns]`,
-up to 744 intervals or 31 days of hourly data). The response contains OHLCV,
+up to 366 days for hourly data or 744 intervals at finer resolutions).
+The response contains OHLCV,
 coverage and a status per window in input order. A gap can be a market break.
 After 20 seconds, unfinished windows report `timeout`. Retry only those windows.
 Use `research.run_python` for custom analysis of published catalog data and

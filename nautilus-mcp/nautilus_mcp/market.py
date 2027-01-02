@@ -45,6 +45,7 @@ from nautilus_mcp.history import PERIOD_NS
 from nautilus_mcp.history import Candle
 from nautilus_mcp.history import Depth
 from nautilus_mcp.history import Interval
+from nautilus_mcp.history import IssueWindow
 from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import Observation
 from nautilus_mcp.history import Quote
@@ -82,6 +83,7 @@ MaxAge = Annotated[int, Field(strict=True, ge=1, le=60)]
 SECOND = 1_000_000_000
 MAX_CANDLES = 240
 MAX_SUMMARY_CANDLES = 31 * 24
+MAX_HOURLY_SPAN = 366 * DAY_NS
 MAX_HISTORY_NS = 10 * DAY_NS
 # Allow one more 12-hour partition when the first boundary is off the UTC grid.
 MAX_HISTORY_REQUESTS = MAX_HISTORY_NS // (DAY_NS // 2) + 1
@@ -225,6 +227,15 @@ class ShareHistory(BaseModel):
     received_ns: str
     source_sha256: str
     rows: list[ShareSession]
+
+
+def _clearing_kind(value: str) -> Literal["tc", "mc"]:
+    if value == "tc":
+        return "tc"
+
+    if value == "mc":
+        return "mc"
+    raise ValueError("Invalid ISS clearing kind")
 
 
 class IndicativeFixing(BaseModel):
@@ -473,16 +484,6 @@ def _candle_window(
     return start, end, period
 
 
-class IssueWindow(BaseModel, extra="forbid", frozen=True):
-    """
-    Request completed candles within one exchange issue.
-    """
-
-    secid: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
-    start_ns: Nanos
-    end_ns: Nanos
-
-
 class BarSummary(BaseModel):
     """
     Aggregate observed candles only, in exchange price and contract units.
@@ -534,6 +535,23 @@ def _summarize(page: ExchangeBars) -> BarSummary:
     return result
 
 
+async def _issue_history(
+    client: MoexHistoryClient,
+    listing: ExchangeListing,
+    kind: BarType,
+    window: tuple[int, int],
+    interval: Interval,
+) -> MoexCandleHistory:
+    market = "forts" if listing.board == "RFUD" else "options"
+    return await client.history(
+        MoexSecurity("futures", market, listing.board, listing.secid),
+        RussianBarMapping(kind, 9, 0, "1"),
+        datetime.fromtimestamp(window[0] // SECOND, UTC),
+        datetime.fromtimestamp(window[1] // SECOND, UTC),
+        max_pages=24 if interval == "1-HOUR" and window[1] - window[0] > 31 * DAY_NS else 8,
+    )
+
+
 async def _issue_bars(
     client: MoexHistoryClient,
     listing: ExchangeListing,
@@ -541,14 +559,7 @@ async def _issue_bars(
     window: tuple[int, int],
     interval: Interval,
 ) -> ExchangeBars:
-    market = "forts" if listing.board == "RFUD" else "options"
-    history = await client.history(
-        MoexSecurity("futures", market, listing.board, listing.secid),
-        RussianBarMapping(kind, 9, 0, "1"),
-        datetime.fromtimestamp(window[0] // SECOND, UTC),
-        datetime.fromtimestamp(window[1] // SECOND, UTC),
-        max_pages=8,
-    )
+    history = await _issue_history(client, listing, kind, window, interval)
     return _exchange_bars(history, listing, kind, window, interval)
 
 
@@ -905,7 +916,7 @@ class _MarketReader:
                 IndicativeFixing(
                     trade_date=row.trade_date,
                     trade_time=row.trade_time,
-                    clearing=row.clearing,
+                    clearing=_clearing_kind(row.clearing),
                     rate=row.rate,
                     received_ns=str(row.ts_init),
                     source_sha256=row.source_sha256,
@@ -996,10 +1007,10 @@ class _MarketReader:
         """
         Compare up to 12 MOEX issue windows in one call without returning candle rows.
 
-        Prefer this for contract scans, hourly coverage and OHLCV. Each (start_ns,
-        end_ns] covers up to 744 intervals (31 days hourly) within that listing. Results
-        follow input order. Missing intervals may include market breaks. Volumes count
-        contracts. Prices use exchange units. Retry only failed windows.
+        Send one window per issue. Each (start_ns, end_ns] covers up to 366 days hourly
+        or 744 intraday intervals within that listing. Pagination is automatic. Retry
+        only failed windows. For custom hourly statistics, use research.run_python with
+        data.iss_hourly directly. Never loop through individual candle pages.
 
         """
         if len(set(windows)) != len(windows):
@@ -1010,7 +1021,9 @@ class _MarketReader:
                 item.start_ns,
                 item.end_ns,
                 interval,
-                MAX_SUMMARY_CANDLES * PERIOD_NS[interval],
+                MAX_HOURLY_SPAN
+                if interval == "1-HOUR"
+                else MAX_SUMMARY_CANDLES * PERIOD_NS[interval],
             )
 
         if self._summary_lock.locked():
@@ -1018,7 +1031,7 @@ class _MarketReader:
 
         async with self._summary_lock:
             client = MoexHistoryClient(timeout_secs=8)
-            slots = asyncio.Semaphore(2)
+            slots = asyncio.Semaphore(4)
             results = [BarSummary(secid=item.secid, status="timeout") for item in windows]
 
             async def collect(index: int, item: IssueWindow) -> None:
@@ -1042,7 +1055,11 @@ class _MarketReader:
         end_ns: Nanos,
     ) -> ExchangeBars:
         """
-        Pull up to 240 raw MOEX candles. For scans use derivatives.iss_summary instead.
+        Inspect a single short sample of up to 240 raw candles.
+
+        For multi-window or long hourly analysis use research.run_python with
+        data.iss_hourly or derivatives.iss_summary (366 days per issue, 12 windows).
+        Avoid iterating this tool to assemble a dataset.
 
         Use UTC closes in (start, end] within the visible contract dates. Prices use
         exchange units and volume counts contracts. No historical tick grid is inferred.

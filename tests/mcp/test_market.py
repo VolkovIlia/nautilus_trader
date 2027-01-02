@@ -1330,8 +1330,16 @@ async def test_issue_candles_without_broker(
         }
 
         method_batch = "derivatives.iss_summary"
-        for invalid in [[window, window], [window | {"start_ns": str(end - 745 * hour)}]]:
+        for invalid in [
+            [window, window],
+            [window | {"start_ns": str(end - (366 * 24 + 1) * hour)}],
+        ]:
             assert (await session.call_tool(method_batch, batch | {"windows": invalid})).isError
+        intraday = batch | {
+            "interval": "1-MINUTE",
+            "windows": [window | {"start_ns": str(end - 745 * 60 * 10**9)}],
+        }
+        assert (await session.call_tool(method_batch, intraday)).isError
         client.history.assert_awaited_once()
         first = Bar(kind, BID, ASK, BID, BID, SIZE, end - hour, NOW)
         history.replay.return_value = [first, bar]

@@ -30,8 +30,10 @@ from pydantic import model_validator
 
 from nautilus_mcp.history import DATA_TYPES
 from nautilus_mcp.history import Interval
+from nautilus_mcp.history import IssueWindow
 from nautilus_mcp.history import Kind
 from nautilus_mcp.history import Nanos
+from nautilus_mcp.history import Revision
 from nautilus_mcp.history import _check_instrument
 from nautilus_mcp.moex_archive import Page
 from nautilus_mcp.moex_archive import read_archive
@@ -104,6 +106,15 @@ class DataSelection(BaseModel, extra="forbid", frozen=True):
         return self
 
 
+class HourlyArchive(IssueWindow):
+    """
+    Pin an original RFUD candle archive for analysis without instrument modeling.
+    """
+
+    archive_sha256: Revision
+    bars: int = Field(ge=1, le=366 * 24)
+
+
 class ResolvedData(DataSelection):
     """
     Bind an explicit time range and ordered series to the exact selected files.
@@ -113,6 +124,13 @@ class ResolvedData(DataSelection):
     end_ns: Nanos = Field(...)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     warnings: list[str]
+
+    iss_hourly: list[HourlyArchive] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=6,
+        exclude_if=lambda value: value is None,
+    )
 
 
 def _definition(

@@ -278,6 +278,9 @@ class Experiment(BaseModel, extra="forbid"):
             raise ValueError("Paper sessions require live data only")
 
         if self.script is None:
+            if self.data and self.data.iss_hourly:
+                raise ValueError("ISS analysis archives require an analysis script")
+
             if not self.strategies:
                 raise ValueError("Missing strategies")
         elif self.strategies or self.data is None or not self.script.strip():
@@ -721,6 +724,23 @@ class Queue(JobHistory):
         elif value.data is None or value.script is not None:
             return "native_queued"
         return "created"
+
+    def prior_analysis(self, principal: str, key: str) -> Job | None:
+        """
+        Read the original create response before fetching a new timestamped archive.
+        """
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT payload,response FROM commands WHERE principal=? AND key=?",
+                (principal, key),
+            ).fetchone()
+
+        if row is None:
+            return None
+
+        if json.loads(row[0])[:2] != [self.dataset, "create"]:
+            raise ValueError("Idempotency key conflict")
+        return Job.model_validate_json(row[1])
 
     def command(
         self,

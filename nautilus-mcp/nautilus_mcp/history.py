@@ -110,6 +110,16 @@ class Series(BaseModel):
     coverage: Coverage | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class IssueWindow(BaseModel, extra="forbid", frozen=True):
+    """
+    Request completed candles within one exchange issue.
+    """
+
+    secid: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+    start_ns: Nanos
+    end_ns: Nanos
+
+
 class Candle(BaseModel):
     """
     Preserve native precision and both timestamps on JSON transports.

@@ -26,6 +26,8 @@ from contextlib import closing
 from functools import partial
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -33,6 +35,7 @@ from mcp import ClientSession
 from mcp.server.auth.provider import AccessToken
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
+from nautilus_mcp import iss_analysis
 from nautilus_mcp import jobs
 from nautilus_mcp import research_worker
 from nautilus_mcp.experiments import register_experiments
@@ -772,3 +775,49 @@ def test_claim_database_error(queue: Queue) -> None:
         db.execute("ALTER TABLE jobs RENAME TO missing_jobs")
     with pytest.raises(sqlite3.OperationalError, match="no such table"):
         queue.claim(native=True)
+
+
+@pytest.mark.asyncio
+async def test_hourly_analysis(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Pin one panel, never rerun downloads on retry and reject corrupt worker inputs.
+    """
+    start = 1_767_225_600_000_000_000
+    windows = [
+        {"secid": secid, "start_ns": str(start), "end_ns": str(start + 180 * 86400 * 10**9)}
+        for secid in ("MXZ6", "CRH7")
+    ]
+
+    args = {
+        "script": "raise RuntimeError('child only')",
+        "data": {"iss_hourly": windows},
+        "idempotency_key": "hourly",
+    }
+
+    method = "research.run_python"
+    card = Mock(instrument_id="MXZ6-SPBFUT.MOEX")
+    describe = AsyncMock(return_value=(card, Mock()))
+    history = Mock()
+    history.replay.return_value = [Mock()]
+    history.to_archive.return_value = ("2" * 64, b"tampered")
+    fetch = AsyncMock(return_value=history)
+    monkeypatch.setattr(iss_analysis, "_describe", describe)
+    monkeypatch.setattr(iss_analysis, "_issue_history", fetch)
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        for bad in [[], windows * 4, [windows[0]] * 2, [windows[0] | {"start_ns": "1"}]]:
+            assert (await client.call_tool(method, args | {"data": {"iss_hourly": bad}})).isError
+        fetch.assert_not_awaited()
+        job = await _call(client, method, args)
+        assert job["status"] == "queued"
+        assert [x["secid"] for x in job["trial"]["data"]["iss_hourly"]] == ["MXZ6", "CRH7"]
+        assert await _call(client, method, args) == job
+        assert (await client.call_tool(method, args | {"script": "changed"})).isError
+        assert fetch.await_count == 2
+        monkeypatch.setattr(research_worker, "_run", lambda *_: pytest.fail("unsafe execution"))
+        assert research_worker.work_once(queue, queue.path.parent)
+        result = await _call(client, "backtest.result", {"job_id": job["job_id"]})
+        assert result["status"] == "failed"
+        assert result["result"]["error"]
+        fetch.side_effect = ValueError("unavailable")
+        assert (await client.call_tool(method, args | {"idempotency_key": "other"})).isError
+        assert queue.claim(native=True) is None

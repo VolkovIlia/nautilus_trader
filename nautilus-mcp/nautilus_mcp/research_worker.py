@@ -36,6 +36,7 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import JsonValue
 
+from nautilus_mcp.iss_analysis import snapshot_hourly
 from nautilus_mcp.jobs import PAPER_RUNNER_FILES
 from nautilus_mcp.jobs import RUNNER_FILES
 from nautilus_mcp.jobs import Experiment
@@ -57,6 +58,17 @@ class _Reply(BaseModel, extra="forbid", allow_inf_nan=False):
     metrics: dict[str, JsonValue]
     artifacts: dict[str, list[dict[str, JsonValue]]]
     error: str | None = Field(default=None, max_length=16384)
+
+
+def _snapshot_inputs(destination: Path, queue: Queue, trial: Experiment, parquet: Path) -> None:
+    data = trial.data
+    if data is None:
+        return
+    destination.mkdir()
+    if data.iss_hourly:
+        snapshot_hourly(queue.path, data, destination)
+    else:
+        snapshot_data(revision_root(parquet, queue.path, data), data, destination)
 
 
 def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: Path) -> None:
@@ -91,9 +103,7 @@ def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: P
     if trial.script is not None:
         (root / "analysis.py").write_bytes(trial.script.encode())
 
-    if trial.data:
-        (root / "catalog").mkdir()
-        snapshot_data(revision_root(parquet, queue.path, trial.data), trial.data, root / "catalog")
+    _snapshot_inputs(root / "catalog", queue, trial, parquet)
 
     params = {
         "projects": projects,

@@ -23,12 +23,15 @@ from datetime import date
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
+from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 from pydantic import JsonValue
 
 from nautilus_mcp.history import READ
+from nautilus_mcp.iss_analysis import HourlyPanel
+from nautilus_mcp.iss_analysis import fetch_hourly
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import Experiment
 from nautilus_mcp.jobs import Job
@@ -60,14 +63,18 @@ _MAX_CONFIG_BYTES = 65536
 _MAX_SCRIPT_BYTES = 48 * 1024
 
 
-def _calendar_contracts(ids: list[str], start: str, end: str) -> dict[str, tuple[str, str]]:
+def _calendar_contracts(
+    ids: list[str],
+    start: str,
+    end: str,
+) -> dict[str, tuple[str, Literal["RFUD", "ROPD"]]]:
     first, last = date.fromisoformat(start), date.fromisoformat(end)
     if not 0 <= (last - first).days < MAX_DERIVATIVE_DAYS or last >= datetime.now(tz=MOSCOW).date():
         raise ValueError("Expected 1 to 31 completed Moscow dates")
 
     if len(set(ids)) != len(ids):
         raise ValueError("Duplicate contract in settlement calendar")
-    contracts = {}
+    contracts: dict[str, tuple[str, Literal["RFUD", "ROPD"]]] = {}
 
     for key in ids:
         ticker, _, board = key.rpartition("-")
@@ -278,6 +285,19 @@ def _resolve(
     return result
 
 
+def _same_analysis(prior: Job, panel: HourlyPanel, script: str) -> Job:
+    trial = prior.trial
+    if isinstance(trial, Experiment) and trial.script == script and trial.data:
+        windows = [
+            row.model_dump(include={"secid", "start_ns", "end_ns"})
+            for row in trial.data.iss_hourly or []
+        ]
+
+        if windows == panel.model_dump()["iss_hourly"]:
+            return prior
+    raise ValueError("Idempotency key conflict")
+
+
 def _register_analysis(
     server: FastMCP,
     queue: Queue,
@@ -290,14 +310,23 @@ def _register_analysis(
     if not image or not runner:
         raise ValueError("Missing worker image")
 
+    hourly_lock = asyncio.Lock()
+
     @server.tool(name="research.run_python", annotations=WRITE)
-    def run_python(
+    async def run_python(
         script: Annotated[str, Field(min_length=1, max_length=_MAX_SCRIPT_BYTES)],
-        data: DataSelection,
+        data: DataSelection | HourlyPanel,
         idempotency_key: Key,
     ) -> Job:
         """
         Queue an isolated Python analysis on a pinned read-only ParquetDataCatalog.
+
+        For RFUD hourly analysis pass data={"iss_hourly":[{"secid":"MXZ6",
+        "start_ns":"...","end_ns":"..."}]} directly. One call loads up to six
+        contracts with independent UTC close windows (start_ns,end_ns] up to
+        366 days. No preliminary candle requests. Use catalog.query_bars()
+        and group by bar.bar_type.instrument_id. ts_init modeled at ts_event.
+        For existing catalog data pass a normal series selection.
 
         Define analyze(catalog, data) returning a JSON object with metrics (object) and
         artifacts (named lists of records). Respect data["start_ns"] and data["end_ns"]
@@ -310,12 +339,26 @@ def _register_analysis(
 
         if len(script.encode()) > _MAX_SCRIPT_BYTES:
             raise ValueError("Python script exceeds 48 KiB")
-        root = revision_root(parquet, queue.path, data)
+
+        if isinstance(data, HourlyPanel):
+            if hourly_lock.locked():
+                raise ValueError("Hourly panel download in progress")
+            async with hourly_lock:
+                prior = queue.prior_analysis(owner, idempotency_key)
+                if prior:
+                    return _same_analysis(prior, data, script)
+                try:
+                    resolved = await fetch_hourly(queue.path, data)
+                except TimeoutError:
+                    raise ValueError("RFUD timeout. Reduce the number of contracts") from None
+        else:
+            root = revision_root(parquet, queue.path, data)
+            resolved = resolve_data(root, data, instruments)
 
         trial = Experiment(
             script=script,
             strategies=[],
-            data=resolve_data(root, data, instruments),
+            data=resolved,
             settings=RunSettings(),
             image=image,
             runner_sha256=runner,
