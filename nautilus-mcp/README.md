@@ -823,6 +823,16 @@ The depth limit counts both sources. Their receipt skew is separate.
 Receipts retain their individual timestamps. Gaps do not establish packet
 loss. Use `market.record_stop` to request early publication and keep polling.
 
+Check `coverage` in `market.record_list` or `market.record_status` before
+fetching individual selections. `missing_depth` lists instruments with no
+book receipts. `no_common_depth` means every leg has receipts but no usable
+common interval. `rest` reports the same checks separately and includes
+`last_outcomes` for missing books when available. `depth_available` identifies
+a published `depth_data` selection, which contains only overlapping L2 books.
+Use `fallback.depth_data` for the separate REST sample. Older recordings may
+lack these selections. Neither selection includes trading permissions.
+`replay_available` indicates whether `replay_data` includes initial statuses.
+
 Each entry of `streams` is a complete individual series selection for
 `research.run_python`, even when the panel is incomplete. A published
 `data` selection covers the common depth and derived quote interval.

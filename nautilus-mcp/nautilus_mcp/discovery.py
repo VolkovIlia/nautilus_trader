@@ -115,7 +115,7 @@ _STEPS: dict[Topic, dict[str, str]] = {
         "corporate_actions.redemption": "Verify final scheduled principal and payment date.",
         "corporate_actions.amortization": "Check nominal intervals. Verify payments separately.",
         "market.batch_status": "Verify the board, listing UID, order permissions and timestamp.",
-        "market.record_list": "Find your active, interrupted and published recordings.",
+        "market.record_list": "Check 25 recordings, missing books and REST outcomes.",
         "market.record_resume": "Start a new segment and inspect receipt_gaps_ns.",
         "market.record_start": "Record L2 and trades for up to eight sandbox instruments.",
         "market.record_status": "Check streams or query sandbox margin via margin_at_ns.",

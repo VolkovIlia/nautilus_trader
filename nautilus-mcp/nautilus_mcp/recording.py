@@ -162,17 +162,23 @@ def _publish_capture(source: Path, jobs: Path, state: dict, files: dict[Path, st
     state["status"] = "incomplete"
 
     if all(row["depth"] for row in series.values()):
-        data = _panel(source, revision, depth)
-        if data:
-            state["data"] = data
-            state["status"] = "published"
-            if len(trades) == len(series):
-                state["joint_data"] = _panel(source, revision, depth + trades)
+        books = [item for item in depth if item.kind == "depth"]
+        panel = _panel(source, revision, books)
+        if panel:
+            state["depth_data"] = panel
+            data = panel if books == depth else _panel(source, revision, depth)
+            if data:
+                state["data"] = data
+                state["status"] = "published"
+                if len(trades) == len(series):
+                    state["joint_data"] = _panel(source, revision, depth + trades)
 
-        if len(statuses) == len(series) and all(
-            int(row["first_status_ns"]) < int(row["first_depth_ns"]) for row in series.values()
-        ):
-            _add_depth_replay(source, revision, state, statuses, depth)
+            if len(statuses) == len(series) and all(
+                int(row["first_status_ns"]) < int(row["first_depth_ns"]) for row in series.values()
+            ):
+                _add_depth_replay(source, revision, state, statuses, depth)
+        else:
+            state["depth_data"] = None
 
     _install_revision(source, jobs, revision, files)
 
@@ -186,17 +192,13 @@ def _add_depth_replay(
 ) -> None:
     # Derived quotes can disappear when one side empties. Retain all depth
     # receipts through the common book end, even if quote windows are disjoint.
-    depth = [item for item in books if item.kind == "depth"]
-    if "data" not in state and _panel(source, revision, depth) is None:
-        return
     series = state["series"]
+    end = int(state["depth_data"]["end_ns"])
     receipts = {
         (item["instrument_id"], item["kind"]): stream
         for stream in state["streams"]
         for item in stream["series"]
     }
-    end = min(int(receipts[key, "depth"]["end_ns"]) for key in series)
-
     included = [
         item for item in books if int(receipts[item.instrument_id, item.kind]["start_ns"]) <= end
     ]
@@ -442,7 +444,7 @@ class _Capture:
 
         if self.flushed:
             published = _publish_checkpoint(self.root, jobs)
-            for name in ("data", "streams", "status", "joint_data", "replay_data"):
+            for name in ("data", "depth_data", "streams", "status", "joint_data", "replay_data"):
                 if name in published:
                     self.progress[name] = published[name]
         else:
@@ -1324,6 +1326,36 @@ def _recorded_ids(state: dict[str, JsonValue]) -> list[str]:
     return list(series)
 
 
+def _book_coverage(state: dict) -> dict:
+    # Only summarize durable selections. Receipt counters also include pending writes.
+    missing = [key for key, row in state["series"].items() if not row.get("depth")]
+    if missing:
+        return {"missing_depth": missing}
+
+    if state.get("depth_data"):
+        return {"depth_available": True}
+
+    if "depth_data" in state:
+        return {"no_common_depth": True}
+    return {}
+
+
+def _coverage(state: dict) -> dict:
+    result = _book_coverage(state)
+    result["replay_available"] = bool(state.get("replay_data"))
+    if rest := state.get("fallback"):
+        result["rest"] = _book_coverage(rest)
+        outcomes = {
+            key: row["last_outcome"]
+            for key, row in rest["series"].items()
+            if "last_outcome" in row and not row.get("depth")
+        }
+
+        if outcomes:
+            result["rest"]["last_outcomes"] = outcomes
+    return result
+
+
 def _last_receipts(state: dict) -> dict:
     # Only published streams are durable. A crashed recorder may have reported
     # more receipts in status.json than survived the last checkpoint.
@@ -1446,6 +1478,7 @@ class _Recording:
             fallback = state["fallback"]
             stamps = [int(row["last_ns"]) for row in fallback["series"].values()]
             fallback["receipt_skew_ns"] = str(max(stamps) - min(stamps)) if all(stamps) else None
+        state["coverage"] = _coverage(state)
         latest = [int(row["last_ns"]) for row in state["series"].values()]
         state["receipt_skew_ns"] = str(max(latest) - min(latest)) if all(latest) else None
         trades = [int(row.get("last_trade_ns", 0)) for row in state["series"].values()]
@@ -1459,7 +1492,7 @@ class _Recording:
         offset: Annotated[int, Field(ge=0)] = 0,
     ) -> dict[str, JsonValue]:
         """
-        List 25 of your recordings by most recent status update, newest first.
+        List 25 recordings with depth coverage and latest REST misses, newest first.
 
         Use record_status for streams and record_resume for a separate segment.
 
@@ -1499,6 +1532,7 @@ class _Recording:
                             "status",
                             "started_ns",
                             "ended_ns",
+                            "coverage",
                             "checkpoint_available",
                             "recovered",
                             "previous_record_id",
@@ -1522,7 +1556,7 @@ class _Recording:
 
         After five seconds without depth, poll REST into a separate revision. Stop when
         combined depth or trades reach limit or after 250,000 status receipts. Poll
-        market.record_status for independent streams, depth data and joint_data when
+        market.record_status for independent streams, depth_data and joint_data when
         both feeds overlap on all instruments. Use with research.run_python. Silence
         does not establish a healthy feed. Recording ends on server restart.
 
@@ -1632,6 +1666,10 @@ class _Recording:
         last_error retains the last failure even after recovery. For resumed recordings,
         receipt_gaps_ns compares the first new receipt with the prior published endpoint
         per stream. Missing endpoints yield null. Check data_source before replay.
+
+        coverage separates missing depth from no common depth receipts. depth_data
+        selects overlapping exchange books without derived quotes or statuses.
+        fallback.depth_data selects REST only. Only replay_data includes statuses.
 
         margin_observations reports the latest T-Bank sandbox initial margin per lot.
         For a compact historical lookup supply margin_at_ns (UTC nanoseconds as a

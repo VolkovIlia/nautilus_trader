@@ -641,6 +641,7 @@ def test_sparse_pair_publishes_separate_streams(tmp_path: Path, share_definition
     assert state["status"] == "incomplete"
     assert "data" not in state
     assert len(state["streams"]) == 4
+    assert recording._coverage(state)["no_common_depth"] is True
     for stream in state["streams"]:
         root = tmp_path / "catalog-revisions" / stream["catalog_revision"]
         resolve_data(root, DataSelection.model_validate(stream), set(map(str, keys)))
@@ -756,6 +757,11 @@ async def test_record_rest_isolation(
         "recorded": 2,
     }
     assert state["fallback"]["source"] == "tbank_rest"
+    assert recording._coverage(state)["rest"]["depth_available"] is True
+    assert ("depth_data" in state) is stream_returns
+    if stream_returns:
+        revision = state["depth_data"]["catalog_revision"]
+        assert revision != state["fallback"]["depth_data"]["catalog_revision"]
     assert state["fallback"]["checkpoint_depth"] == 2
     assert state["status"] == "published"
     assert state["stream_status"] == ("published" if stream_returns else "empty")
@@ -1207,7 +1213,22 @@ async def test_record_list_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     for number in range(26):
         root = service.directory(f"{number:032x}")
         root.mkdir(parents=True)
+
         recording._save(root, {"status": "empty", "series": {str(KEY): recording._empty_series()}})
+    stale = service.directory(f"{0:032x}")
+    recording._save(
+        stale,
+        {
+            "status": "incomplete",
+            "series": {str(KEY): dict(recording._empty_series(), status=1)},
+            "fallback": {
+                "status": "empty",
+                "series": {
+                    str(KEY): dict(recording._empty_series(), last_outcome="stale_snapshot"),
+                },
+            },
+        },
+    )
     (root / "status.json").write_text("{")
     first = await service.record_list()
     second = await service.record_list(first["next_offset"])
@@ -1217,6 +1238,15 @@ async def test_record_list_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     all_rows = first["records"] + second["records"]
     assert len({row["record_id"] for row in all_rows}) == 26
     assert sum(row["status"] == "unreadable" for row in all_rows) == 1
+    (incomplete,) = (row for row in all_rows if row["status"] == "incomplete")
+    assert incomplete["coverage"] == {
+        "missing_depth": [str(KEY)],
+        "replay_available": False,
+        "rest": {
+            "missing_depth": [str(KEY)],
+            "last_outcomes": {str(KEY): "stale_snapshot"},
+        },
+    }
     monkeypatch.setattr(recording, "principal", lambda **_: "second")
     assert not (await service.record_list())["records"]
     with pytest.raises(ValueError, match="Unknown recording"):
@@ -1519,12 +1549,19 @@ def test_one_sided_pair(
         actor.on_book_depth(_snapshot(keys[1], start + 30, 3, one_sided=False))
     actor.publish(tmp_path / "jobs.db")
     assert "data" not in state
+    depth = DataSelection.model_validate(state["depth_data"])
+    assert {item.kind for item in depth.series} == {"depth"}
+    assert depth.start_ns == str(start + 10)
+    assert depth.end_ns == str(start + 20)
+    assert recording._coverage(state) == {"depth_available": True, "replay_available": True}
     replay = DataSelection.model_validate(state["replay_data"])
     assert replay.end_ns == str(start + 20)
     assert [item.instrument_id for item in replay.series if item.kind == "quotes"] == [
         str(key) for key in (keys[:1] if late_quote else keys)
     ]
     root = tmp_path / "catalog-revisions" / replay.catalog_revision
+    books = resolve_data(root, depth, set(map(str, keys)))
+    assert books.catalog_revision == replay.catalog_revision
     resolved = resolve_data(root, replay, set(map(str, keys)))
     worker = tmp_path / "worker"
     worker.mkdir()
