@@ -24,9 +24,12 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
+from typing import BinaryIO
 
 from pydantic import BaseModel
 from pydantic import Field
@@ -36,8 +39,10 @@ from nautilus_mcp.jobs import PAPER_RUNNER_FILES
 from nautilus_mcp.jobs import RUNNER_FILES
 from nautilus_mcp.jobs import Experiment
 from nautilus_mcp.jobs import NativeResult
+from nautilus_mcp.jobs import PaperSession
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import runner_digest
+from nautilus_mcp.paper_limits import PAPER_READY
 from nautilus_mcp.research_data import revision_root
 from nautilus_mcp.research_data import snapshot_data
 from nautilus_mcp.research_data import verify_published_bars
@@ -133,7 +138,28 @@ def _docker() -> str:
     return docker
 
 
-def _run(root: Path, queue: Queue, job_id: str, lease: str, timeout: int) -> _Reply:
+def _read_reply(stream: BinaryIO, attach: Callable[[], None] | None) -> bytes:
+    if attach is not None:
+        marker = PAPER_READY.encode("ascii")
+        prefix = stream.read(len(marker))
+        if prefix != marker:
+            # A failed import can return an ordinary error before readiness.
+            payload = prefix + stream.read(_MAX_REPLY + 1 - len(prefix))
+            if not _decode(payload).error:
+                raise ValueError("Missing paper readiness signal")
+            return payload
+        attach()
+    return stream.read(_MAX_REPLY + 1)
+
+
+def _run(
+    root: Path,
+    queue: Queue,
+    heartbeat: Callable[[], str | None],
+    timeout: int,
+    *,
+    attach: Callable[[], None] | None = None,
+) -> _Reply:
     name = "nautilus-" + uuid.uuid4().hex
 
     if not queue.native_image or "," in str(root):
@@ -186,13 +212,13 @@ def _run(root: Path, queue: Queue, job_id: str, lease: str, timeout: int) -> _Re
         try:
             if process.stdout is None:
                 raise RuntimeError("Missing container output")
-            output = pool.submit(process.stdout.read, _MAX_REPLY + 1)
+            output = pool.submit(_read_reply, process.stdout, attach)
 
             while True:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Research time limit exceeded")
 
-                if not queue.heartbeat(job_id, lease):
+                if not heartbeat():
                     raise RuntimeError("Lease lost")
 
                 if output.done() and len(output.result()) > _MAX_REPLY:
@@ -229,6 +255,43 @@ def _job_timeout(trial: Experiment, limit: int | None) -> int:
     return max(900, session.seconds + 120) if session else 900
 
 
+def _run_paper(
+    root: Path,
+    queue: Queue,
+    heartbeat: Callable[[], str | None],
+    timeout: int,
+    session: PaperSession,
+) -> _Reply:
+    feed = root / "feed"
+    feed.touch(exist_ok=False)
+    feed.chmod(0o644)
+    started = time.monotonic_ns()
+    attached = None
+
+    with ExitStack() as cleanup:
+
+        def attach() -> None:
+            nonlocal attached
+            owner = heartbeat()
+            if owner is None:
+                raise RuntimeError("Lease lost")
+            directory = session.directory(queue.path, owner)
+            link = directory / f"paper-{uuid.uuid4().hex}.ndjson"
+            os.link(feed, link)
+            cleanup.callback(link.unlink, missing_ok=True)
+            attached = time.monotonic_ns()
+
+        reply = _run(root, queue, heartbeat, timeout, attach=attach)
+
+    if not reply.error:
+        if attached is None:
+            raise RuntimeError("Paper session did not attach")
+        reply.metrics["worker_startup_ms"] = (attached - started) // 1_000_000
+        reply.metrics["mode"] = "paper"
+        reply.metrics["record_id"] = session.record_id
+    return reply
+
+
 def work_once(queue: Queue, parquet: Path, timeout: int | None = None) -> bool:
     """
     Process at most one Python job, discarding output after loss of ownership.
@@ -237,7 +300,8 @@ def work_once(queue: Queue, parquet: Path, timeout: int | None = None) -> bool:
     if not claimed:
         return False
     job, lease = claimed
-    owner = queue.heartbeat(job.job_id, lease)
+    heartbeat = partial(queue.heartbeat, job.job_id, lease)
+    owner = heartbeat()
     if owner is None:
         return True
 
@@ -245,27 +309,20 @@ def work_once(queue: Queue, parquet: Path, timeout: int | None = None) -> bool:
         raise ValueError("Invalid experiment image")
     try:
         timeout = _job_timeout(job.trial, timeout)
-        with tempfile.TemporaryDirectory(dir=queue.path.parent) as temp, ExitStack() as cleanup:
+        with tempfile.TemporaryDirectory(dir=queue.path.parent) as temp:
             root = Path(temp).resolve() / "input"
             _prepare(root, queue, owner, job.trial, parquet)
-            if not queue.heartbeat(job.job_id, lease):
+
+            if not heartbeat():
                 return True
 
             if session := job.trial.paper:
-                directory = session.directory(queue.path, owner)
-                feed = root / "feed"
-                feed.touch(exist_ok=False)
-                feed.chmod(0o644)
-                link = directory / f"paper-{uuid.uuid4().hex}.ndjson"
-                os.link(feed, link)
-                cleanup.callback(link.unlink, missing_ok=True)
-
-            reply = _run(root, queue, job.job_id, lease, timeout)
+                session.directory(queue.path, owner)
+                reply = _run_paper(root, queue, heartbeat, timeout, session)
+            else:
+                reply = _run(root, queue, heartbeat, timeout)
             data = job.trial.data
-            if job.trial.paper and not reply.error:
-                reply.metrics["mode"] = "paper"
-                reply.metrics["record_id"] = job.trial.paper.record_id
-            elif job.trial.script is not None and not reply.error:
+            if job.trial.paper is None and job.trial.script is not None and not reply.error:
                 reply.metrics["mode"] = "analysis"
                 reply.metrics["execution_valid"] = None
             elif data and data.catalog_revision and not data.moex_calendar and not reply.error:

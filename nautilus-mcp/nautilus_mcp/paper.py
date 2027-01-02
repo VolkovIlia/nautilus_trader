@@ -776,7 +776,7 @@ def _register_python(server: FastMCP, queue: Queue, principal: Callable[[], str]
         """
         Queue an isolated LiveNode on your TQBR or SPBFUT recording.
 
-        Leave at least ten extra seconds on the recording at worker claim. Recording
+        Allow for startup plus ten extra seconds after the worker is ready. Recording
         limits and operator timeouts apply. Use backtest.stop to cancel. Register with
         research.strategy_register. Subscribe to quotes in on_start. Exchange L1 only,
         simulated RUB cash or futures margin, 0.05% per fill. Futures require broker

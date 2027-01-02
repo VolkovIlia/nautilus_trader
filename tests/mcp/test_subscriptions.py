@@ -817,6 +817,20 @@ def test_direct_exchange_feed(tmp_path: Path, share_definition: dict) -> None:
     assert not link.exists()
     assert len(feed.read_bytes().splitlines()) == 4
     assert len(other.read_bytes().splitlines()) == 3
+    actor.diagnostics()
+    reads = state["paper_feeds"]
+    assert reads["attached"] == 2
+    assert reads["active"] == 1
+    assert reads["quote_writes"] == 2
+    assert int(reads["last_quote_write_ns"]) >= first
+    assert reads["last_error"] is None
+    with other.open("r+b") as output:
+        output.truncate(128 * 1024**2 - 1)
+    actor.feeds.send({"beat": time.time_ns()})
+    actor.diagnostics()
+    assert state["paper_feeds"]["last_error"] == "feed_limit"
+    assert state["paper_feeds"]["active"] == 0
+    assert other.stat().st_size == 128 * 1024**2 - 1
 
 
 def test_forward_future_definitions(tmp_path: Path) -> None:

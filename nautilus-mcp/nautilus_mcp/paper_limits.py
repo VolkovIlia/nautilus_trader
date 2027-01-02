@@ -22,6 +22,9 @@ from typing import Annotated
 from pydantic import Field
 
 
+# A single fixed line on the existing bounded response pipe. No path or command
+# is taken from the child. The worker owns both endpoints of the input link.
+PAPER_READY = "NAUTILUS-PAPER-READY-1\n"
 MARGIN_AGE_NS = 120_000_000_000
 MARGIN_KEY = "nautilus.futures_margin_per_lot.v1"
 PAPER_FEE = Decimal("0.0005")

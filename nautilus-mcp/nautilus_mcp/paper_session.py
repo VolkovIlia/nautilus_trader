@@ -61,6 +61,8 @@ from nautilus_trader.model import Venue
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from nautilus_trader.common import Cache
     from nautilus_trader.common import Clock
     from nautilus_trader.live import ClientCache
@@ -136,6 +138,9 @@ class _Coverage:
     first: int = 0
     last: int = 0
     receipt: int = 0
+    source_stale: int = 0
+    queue_stale: int = 0
+    max_delivery: int | None = None
     gap: int = 0
     stale: int = 0
     reordered: int = 0
@@ -145,8 +150,17 @@ class _Coverage:
         Keep exchange time monotone while allowing successive equal-time updates.
         """
         stamp = quote.ts_event
-        if not 0 < stamp <= quote.ts_init <= now or now - stamp > MAX_AGE_NS:
+        if not 0 < stamp <= quote.ts_init <= now:
             self.stale += 1
+            return False
+        self.max_delivery = max(self.max_delivery or 0, now - quote.ts_init)
+        if now - stamp > MAX_AGE_NS:
+            self.stale += 1
+
+            if quote.ts_init - stamp > MAX_AGE_NS:
+                self.source_stale += 1
+            else:
+                self.queue_stale += 1
             return False
 
         if stamp < self.last or quote.ts_init <= self.receipt:
@@ -170,6 +184,9 @@ class _Coverage:
             "last_event_ns": str(self.last) if self.last else None,
             "max_gap_ns": str(self.gap) if self.first else None,
             "invalid_or_stale": self.stale,
+            "stale_at_receipt": self.source_stale,
+            "stale_in_transit": self.queue_stale,
+            "max_delivery_ns": str(self.max_delivery) if self.max_delivery is not None else None,
             "out_of_order": self.reordered,
         }
 
@@ -586,19 +603,28 @@ def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict |
     }
 
 
-def execute_paper(path: Path, projects: list[dict], session: dict) -> dict:
+def execute_paper(
+    path: Path,
+    projects: list[dict],
+    session: dict,
+    *,
+    ready: Callable[[], None] | None = None,
+) -> dict:
     """
     Consume a bounded one-way feed inside the networkless research container.
     """
     with path.open("rb") as feed, ExitStack() as stack:
+        errors = []
+        strategies = _prepare(projects, RunSettings(), stack, errors)
+
+        if ready is not None:
+            ready()
         deadline = time.monotonic() + 8
         while (header := _read(feed)) is None:
             if time.monotonic() > deadline:
                 raise ValueError("Recording unavailable")
             time.sleep(0.05)
         listings = _listings(header["listings"])
-        errors = []
-        strategies = _prepare(projects, RunSettings(), stack, errors)
         _Factory.client = None
         node = _node(listings, session["cash_rub"])
         try:
@@ -610,8 +636,13 @@ def execute_paper(path: Path, projects: list[dict], session: dict) -> dict:
             _Factory.client = None
 
 
-def analyze(_catalog: object, data: dict) -> dict:
+def analyze(_catalog: object, data: dict, *, ready: Callable[[], None]) -> dict:
     """
     Run the pinned forward session through the native child's analysis protocol.
     """
-    return execute_paper(Path(__file__).with_name("feed"), data["projects"], data["paper"])
+    return execute_paper(
+        Path(__file__).with_name("feed"),
+        data["projects"],
+        data["paper"],
+        ready=ready,
+    )

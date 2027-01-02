@@ -34,7 +34,7 @@ def _add_project(root: Path) -> None:
 
 def main() -> None:
     """
-    Reserve stdout for one bounded JSON reply to the parent.
+    Reserve stdout for the paper readiness line and one bounded JSON reply.
     """
     output = os.fdopen(os.dup(1), "w", encoding="utf-8")
     os.dup2(2, 1)
@@ -50,7 +50,17 @@ def main() -> None:
             from nautilus_trader.persistence import ParquetDataCatalog  # noqa: PLC0415 - Container only
 
             analyze = runpy.run_path(str(script))["analyze"]
-            result = analyze(ParquetDataCatalog(str(root / "catalog")), params["data"])
+            catalog = ParquetDataCatalog(str(root / "catalog"))
+            if (root / "feed").is_file():
+                from nautilus_mcp.paper_limits import PAPER_READY  # noqa: PLC0415 - Paper only
+
+                def ready() -> None:
+                    output.write(PAPER_READY)
+                    output.flush()
+
+                result = analyze(catalog, params["data"], ready=ready)
+            else:
+                result = analyze(catalog, params["data"])
         else:
             result = execute(catalog=root / "catalog" if params["data"] else None, **params)
         reply = json.dumps(result, allow_nan=False)

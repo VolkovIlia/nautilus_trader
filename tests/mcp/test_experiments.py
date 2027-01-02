@@ -20,7 +20,9 @@ import hashlib
 import json
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -411,6 +413,24 @@ async def test_compare_native_equity(
         assert (await _call(client, "backtest.compare", ids))["pnl_difference_rub"] == expected
 
 
+def test_worker_rejects_missing_readiness() -> None:
+    """
+    Preserve startup errors and never attach on bare success or a partial marker.
+    """
+
+    def unexpected() -> None:
+        pytest.fail("Attached before readiness")
+
+    raw = b'{"metrics":{}, "artifacts":{}}'
+    assert research_worker._read_reply(BytesIO(raw), None) == raw
+    with pytest.raises(ValueError, match="Missing paper readiness"):
+        research_worker._read_reply(BytesIO(raw), unexpected)
+    with pytest.raises(ValueError, match="validation error"):
+        research_worker._read_reply(BytesIO(research_worker.PAPER_READY.encode()[:-1]), unexpected)
+    error = b'{"metrics":{}, "artifacts":{}, "error":"failed to import strategy"}'
+    assert research_worker._read_reply(BytesIO(error), unexpected) == error
+
+
 @pytest.mark.asyncio
 async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
     """
@@ -451,12 +471,16 @@ async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
         assert job["status"] == "queued"
         assert queue.claim() is None
 
-        def run(root: Path, *_args: object) -> research_worker._Reply:
+        def run(root: Path, *_args: object, attach: Callable[[], None]) -> research_worker._Reply:
             assert queue.paper_sha256 != queue.runner_sha256
             assert (root / "analysis.py").read_bytes() == Path(research_worker.__file__).with_name(
                 "paper_session.py",
             ).read_bytes()
             assert not (root / "status.json").exists()
+            assert not list(directory.glob("paper-*.ndjson"))
+            payload = b'{"metrics":{}, "artifacts":{}}'
+            output = BytesIO(research_worker.PAPER_READY.encode() + payload)
+            assert research_worker._read_reply(output, attach) == payload
             assert (root / "feed").samefile(next(directory.glob("paper-*.ndjson")))
             assert (
                 json.loads((root / "request.json").read_bytes())["data"]["paper"]["record_id"]
@@ -468,6 +492,7 @@ async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
         assert research_worker.work_once(queue, queue.path.parent)
         assert not list(directory.glob("paper-*.ndjson"))
         assert queue.get("stdio", job["job_id"]).result.metrics["mode"] == "paper"
+        assert queue.get("stdio", job["job_id"]).result.metrics["worker_startup_ms"] >= 0
         abandoned = await _call(client, "paper.run_python", args | {"idempotency_key": "lost"})
         claimed, lease = queue.claim(native=True)
         assert claimed.job_id == abandoned["job_id"]
@@ -491,6 +516,18 @@ async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
         capped = await _call(client, "paper.run_python", long_args | {"idempotency_key": "cap"})
         assert research_worker.work_once(queue, queue.path.parent, timeout=900)
         assert "time budget" in queue.get("stdio", capped["job_id"]).result.error
+        assert not list(directory.glob("paper-*.ndjson"))
+        late = await _call(client, "paper.run_python", args | {"idempotency_key": "late"})
+
+        def delayed(*_args: object, attach: Callable[[], None]) -> None:
+            state["started_ns"] = str(time.time_ns() - 86399 * 10**9)
+            (directory / "status.json").write_text(json.dumps(state))
+            attach()
+            pytest.fail("Expired recording attached")
+
+        monkeypatch.setattr(research_worker, "_run", delayed)
+        assert research_worker.work_once(queue, queue.path.parent)
+        assert "Insufficient recording time" in queue.get("stdio", late["job_id"]).result.error
         assert not list(directory.glob("paper-*.ndjson"))
         (directory / "status.json").unlink()
         assert await _call(client, "paper.run_python", args) == job

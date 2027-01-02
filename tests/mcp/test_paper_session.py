@@ -572,6 +572,7 @@ def test_quote_coverage() -> None:
         return coverage.accept(tick, 10_000_000_000)
 
     assert not accept(1, 2)
+    assert not accept(1, 9_000_000_000)
     assert accept(6_000_000_000, 6_000_000_001)
     assert accept(6_000_000_000, 6_000_000_002)
     assert not accept(6_000_000_000, 6_000_000_002)
@@ -581,7 +582,10 @@ def test_quote_coverage() -> None:
         "first_event_ns": "6000000000",
         "last_event_ns": "8000000000",
         "max_gap_ns": "2000000000",
-        "invalid_or_stale": 1,
+        "invalid_or_stale": 2,
+        "stale_at_receipt": 1,
+        "stale_in_transit": 1,
+        "max_delivery_ns": "9999999998",
         "out_of_order": 2,
     }
 

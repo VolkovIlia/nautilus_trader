@@ -692,6 +692,12 @@ count. The latest status describes the last observed session. A ping does
 not establish fresh liquidity. Dealer trading can coexist with a paused
 exchange stream. Check `pause_status` for the broker status delaying a retry.
 
+For paper sessions, `paper_feeds` reports attached workers, active links,
+successful quote writes, the last write time and any delivery error.
+One quote delivered to two workers counts as two writes. Compare these
+counts with the worker's `quote_coverage` to distinguish a quiet market
+from a delayed consumer. A successful write does not confirm a fill.
+
 For SPBFUT, `rfud_observations` shows the latest same-day ISS response for
 each contract, including its receipt time and capture digest. The recorder
 checks once at startup and again five minutes after each sweep. Each
@@ -2244,7 +2250,10 @@ container. A session requires paper, strategy, research and catalog write access
 ```
 
 The observation window is 10 to 86,390 seconds. The recording must have at least
-ten additional seconds remaining when the worker claims the job. The worker
+ten additional seconds remaining both at claim and when the isolated child
+has loaded its dependencies and prepared the strategy. Only then does the
+worker recheck the lease and attach the recorder. `worker_startup_ms` measures
+container launch through attachment, excluding queue latency. The worker
 and server must share the same private jobs filesystem with hard links.
 The child receives a read-only file containing instrument definitions,
 exchange trading statuses, heartbeats and best quotes derived from exchange
@@ -2254,7 +2263,11 @@ requested via a quote subscription received no fresh quotes, even if another
 leg filled. `missing_quotes` lists those instruments. `quote_coverage` reports
 the first and last exchange event, largest interval between accepted events
 and counts of stale or invalid and out-of-order observations per instrument.
-These counts cover the full session, including subscriptions later removed.
+`stale_at_receipt` counts quotes already too old at recorder receipt.
+`stale_in_transit` counts quotes that crossed the freshness limit before the
+worker could process them. `max_delivery_ns` measures the largest observed
+delay from receipt to processing. These counts cover the full session,
+including subscriptions later removed.
 They do not guarantee simultaneous liquidity or a complete order book.
 Check `requested_seconds`, `elapsed_ms` and `window_complete` for early shutdown.
 A long session occupies a worker slot. Size the recording for queue and startup

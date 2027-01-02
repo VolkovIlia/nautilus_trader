@@ -669,6 +669,10 @@ class _PaperFeeds:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.active: dict[Path, int] = {}
+        self.attached = 0
+        self.deliveries = 0
+        self.last_quote: int | None = None
+        self.last_error: str | None = None
         self.directory: Path | None = None
         self.captures: dict[tuple[InstrumentId, str], str] = {}
         self.retry: dict[InstrumentId, float] = {}
@@ -679,6 +683,38 @@ class _PaperFeeds:
         self.subscribed = False
         self.futures: list[InstrumentId] = []
 
+    def report(self) -> dict:
+        """
+        Count successful recorder writes independently of child consumption.
+        """
+        return {
+            "attached": self.attached,
+            "active": len(self.active),
+            "quote_writes": self.deliveries,
+            "last_quote_write_ns": str(self.last_quote) if self.last_quote else None,
+            "last_error": self.last_error,
+        }
+
+    def _write(self, path: Path, payload: bytes) -> bool:
+        # Never recreate a link removed by a completed or cancelled worker.
+        try:
+            with path.open("r+b", buffering=0) as stream:
+                if os.fstat(stream.fileno()).st_nlink != _FEED_LINKS:
+                    return False
+
+                if stream.seek(0, 2) + len(payload) > 128 * 1024**2:
+                    self.last_error = "feed_limit"
+                    return False
+
+                if stream.write(payload) == len(payload):
+                    return True
+                self.last_error = "short_write"
+        except FileNotFoundError:
+            return False
+        except OSError:
+            self.last_error = "write_failed"
+        return False
+
     def send(self, frame: dict, only: Path | None = None) -> None:
         if not self.active:
             return
@@ -687,21 +723,14 @@ class _PaperFeeds:
         for path in self.active.copy():
             if only and path != only:
                 continue
-            try:
-                # Open existing files only. A concurrent cancellation must never
-                # recreate the link or interfere with recording.
-                with path.open("r+b", buffering=0) as stream:
-                    if (
-                        os.fstat(stream.fileno()).st_nlink != _FEED_LINKS
-                        or stream.seek(0, 2) >= 128 * 1024**2
-                    ):
-                        self.active.pop(path)
-                        continue
 
-                    if stream.write(payload) != len(payload):
-                        self.active.pop(path)
-            except OSError:
+            if not self._write(path, payload):
                 self.active.pop(path)
+            elif "quote" in frame:
+                self.deliveries += 1
+                self.last_quote = time.time_ns()
+            elif "listings" in frame:
+                self.attached += 1
 
     async def funding(self, state: dict) -> None:
         """
@@ -907,6 +936,7 @@ class _DepthRecorder(_Capture, DataActor):
         return super().at_limit() or self.count + rest >= self.progress["limit"]
 
     def diagnostics(self) -> None:
+        self.progress["paper_feeds"] = self.feeds.report()
         if self.stream_config is not None:
             self.progress["book_streams"] = json.loads(self.stream_config.book_stream_status_json())
 
@@ -943,6 +973,7 @@ class _DepthRecorder(_Capture, DataActor):
     def on_stop(self) -> None:
         if self.started:
             self.feeds.send({"end": True})
+            self.feeds.active.clear()
             if self.feeds.futures:
                 self.unsubscribe_instrument(self.feeds.futures, client_id=TBANK_CLIENT_ID)
 
@@ -1079,6 +1110,9 @@ class _Recording:
             root != self.active or not self.worker or not self.worker.is_alive()
         ):
             state["status"] = "interrupted"
+
+        if state["status"] not in {"starting", "running"} and "paper_feeds" in state:
+            state["paper_feeds"]["active"] = 0
         state["checkpoint_available"] = state["status"] in {
             "interrupted",
             "failed",
@@ -1158,10 +1192,10 @@ class _Recording:
         book_streams counts gRPC messages before validation. acknowledgements counts
         verified subscriptions. pause_status explains a pending resubscription.
         rfud_observations are provisional ISS values, never payments. paper_funding
-        reports scheduled RFUD verification. series covers exchange streams only.
-        fallback.series reports separate REST depth, last_outcome and counts by outcome.
-        last_error retains the last failure even after recovery. Check data_source
-        before replay.
+        reports scheduled RFUD verification. paper_feeds counts attached workers and
+        successful quote writes. series covers exchange streams only. fallback.series
+        reports separate REST depth, last_outcome and counts by outcome. last_error
+        retains the last failure even after recovery. Check data_source before replay.
 
         """
         return self.read(self.directory(record_id))
