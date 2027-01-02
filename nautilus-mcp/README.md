@@ -1467,6 +1467,7 @@ common request cutoff. Expired contracts can cover different periods. Check
 up to 366 days for hourly data or 744 intervals at finer resolutions).
 The response contains OHLCV,
 coverage and a status per window in input order. A gap can be a market break.
+Up to six requests for contract histories run concurrently within one scan.
 After 20 seconds, unfinished windows report `timeout`. Retry only those windows.
 Use `research.run_python` for custom analysis of published catalog data and
 request raw rows only for specific details.

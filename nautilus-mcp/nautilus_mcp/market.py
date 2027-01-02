@@ -84,6 +84,7 @@ SECOND = 1_000_000_000
 MAX_CANDLES = 240
 MAX_SUMMARY_CANDLES = 31 * 24
 MAX_HOURLY_SPAN = 366 * DAY_NS
+ISS_WINDOW_CONCURRENCY = 6
 MAX_HISTORY_NS = 10 * DAY_NS
 # Allow one more 12-hour partition when the first boundary is off the UTC grid.
 MAX_HISTORY_REQUESTS = MAX_HISTORY_NS // (DAY_NS // 2) + 1
@@ -1065,7 +1066,7 @@ class _MarketReader:
 
         async with self._summary_lock:
             client = MoexHistoryClient(timeout_secs=8)
-            slots = asyncio.Semaphore(4)
+            slots = asyncio.Semaphore(ISS_WINDOW_CONCURRENCY)
             results = [
                 BarSummary(secid=item if isinstance(item, str) else item.secid, status="timeout")
                 for item in windows

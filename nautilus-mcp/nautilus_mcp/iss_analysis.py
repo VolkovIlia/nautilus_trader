@@ -30,6 +30,7 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from nautilus_mcp.history import IssueWindow
+from nautilus_mcp.market import ISS_WINDOW_CONCURRENCY
 from nautilus_mcp.market import MAX_HOURLY_SPAN
 from nautilus_mcp.market import SECOND
 from nautilus_mcp.market import SummaryRequest
@@ -122,7 +123,7 @@ async def fetch_hourly(jobs: Path, panel: HourlyPanel) -> ResolvedData:
     if shutil.disk_usage(jobs.parent).free < 2 * 1024**3:
         raise ValueError("Insufficient research space")
     client = MoexHistoryClient(timeout_secs=8)
-    slots = asyncio.Semaphore(4)
+    slots = asyncio.Semaphore(ISS_WINDOW_CONCURRENCY)
     async with asyncio.timeout(25):
         results = await asyncio.gather(
             *(_fetch(client, slots, item, cutoff) for item in windows),

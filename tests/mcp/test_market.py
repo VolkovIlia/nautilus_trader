@@ -352,6 +352,63 @@ async def test_market_batch_order(feed: tuple[FastMCP, Mock]) -> None:
 
 
 @pytest.mark.asyncio
+async def test_iss_summary_concurrency(
+    feed: tuple[FastMCP, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Start a full six-contract panel together and bound larger scans.
+    """
+    server, _ = feed
+    windows = ["MXZ6", "GDH7", "SiU6", "CRU6", "CNYRUBF", "CRH7", "SRZ6"]
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    active = 0
+    peak = 0
+    cutoffs = set()
+
+    async def collect(
+        _client: object,
+        _board: str,
+        _interval: str,
+        item: str,
+        cutoff: int,
+    ) -> market.BarSummary:
+        nonlocal active, peak
+        cutoffs.add(cutoff)
+        active += 1
+        peak = max(peak, active)
+        if active == 6:
+            ready.set()
+        try:
+            await release.wait()
+            return market.BarSummary(secid=item, status="empty", bars=0)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(market, "_issue_summary", collect)
+    args = {"board": "RFUD", "interval": "1-HOUR", "windows": windows}
+    async with (
+        asyncio.timeout(5),
+        create_connected_server_and_client_session(server) as client,
+        asyncio.TaskGroup() as group,
+    ):
+        pending = group.create_task(client.call_tool("derivatives.iss_summary", args))
+        await ready.wait()
+        try:
+            blocked = await client.call_tool("derivatives.iss_summary", args)
+        finally:
+            release.set()
+
+    assert blocked.isError
+    assert peak == 6
+    assert len(cutoffs) == 1
+    result = pending.result().structuredContent
+    assert result is not None
+    assert [row["secid"] for row in result["results"]] == windows
+
+
+@pytest.mark.asyncio
 async def test_concurrent_market_reads(feed: tuple[FastMCP, Mock]) -> None:
     """
     Reject a second read without opening another broker request.
@@ -1426,6 +1483,7 @@ async def test_missing_option_status_is_not_a_permission(
     async with create_connected_server_and_client_session(server) as client:
         batch = await client.call_tool("market.batch_status", args)
         assert not batch.isError, batch.content
+        assert batch.structuredContent is not None
         statuses = batch.structuredContent["result"]
         assert [r["uid"] for r in statuses] == args["uids"]
         assert all(
