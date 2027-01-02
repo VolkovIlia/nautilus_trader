@@ -1639,3 +1639,78 @@ checkpoint with `sandbox_class_live.py replay "$CYCLE" --label "$LABEL"`.
 Review elapsed time, sample gaps, reconnects and audit failures before accepting
 a run. A failed check stops observation. Preserve the journal and snapshots,
 investigate the discrepancy and start a fresh continuous window after recovery.
+
+## Confirmed clearing exports
+
+Use Rust `nautilus_russian::moex::read_futures_clearing` or Python
+`MoexHistoryClient.read_futures_clearing(archive, expected, bindings_json, as_of_ns)`
+to import a trusted, normalized
+[FORTS_CLR_REPL](https://docshub.moex.com/docs/protocols/derivatives/plaza2/plaza2_gate_specification/forts_public_overview/forts_clr_repl)
+projection. Rust returns a validated `FuturesClearingSession`. Python returns
+the same session as JSON. The caller authenticates the gateway and provides
+the independently pinned SHA-256 of the exact UTF-8 bytes. The decoder does
+not connect to CGate. Exclude intermediate replicas, cancelled rows and
+unrelated contracts at the exporter. Export a completed, consistent snapshot
+only after receiving the matching `clearing_data_ready` event.
+
+The following synthetic example uses integer Unix nanoseconds for the
+gateway receipt and the exchange event time. Normalize the gateway's local
+times with the exchange timezone, preserve the original trade and clearing
+dates separately and use decimal strings for all three financial fields.
+
+```json
+{
+  "stream": "FORTS_CLR_REPL",
+  "received_ns": 1750060000000000000,
+  "sys_events": {
+    "event_type": 3,
+    "message": "clearing_data_ready",
+    "sess_id": 321,
+    "event_id": 789,
+    "server_time_ns": 1750059999999999999
+  },
+  "fut_sess_settl": [
+    {
+      "sess_id": 321,
+      "date_clr": "2025-06-16",
+      "isin": "SBRF-9.25",
+      "isin_id": 102,
+      "settl_price": "31020",
+      "swap_rate": "0",
+      "index_div": "0"
+    }
+  ]
+}
+```
+
+Pass a separate contract inventory derived from authenticated reference
+data. The example uses a dated linear contract.
+
+```json
+{
+  "sess_id": 321,
+  "trade_date": "2025-06-16",
+  "date_clr": "2025-06-16",
+  "instruments": [
+    {
+      "isin": "SBRF-9.25",
+      "isin_id": 102,
+      "secid": "SRU5",
+      "terms_id": "dated",
+      "formula": "PriceDifferenceCurrentPointValue",
+      "contract": "dated"
+    }
+  ]
+}
+```
+
+For a perpetual contract replace `"dated"` in the `contract` field with
+`{"perpetual": <PerpetualSpecification>}`. The dated specification must
+declare the underlying units per contract, midpoint rule, availability and
+source digest. Use only contracts whose exported adjustments are RUB per
+underlying unit. Preserve explicit zeroes. A missing adjustment cannot be
+interpreted as zero. Each row must match both gateway identifiers, the
+session and the clearing date. The returned session uses the original
+receipt time for availability and posting. Never substitute this time for
+the economic position cutoff. The caller must establish the correct
+position entitlement before applying the session.

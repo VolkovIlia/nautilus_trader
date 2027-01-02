@@ -47,7 +47,7 @@ pub struct PerpetualFixing {
     pub source_sha256: String,
 }
 
-fn exact<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
+pub(super) fn exact<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
     let text = String::deserialize(deserializer)?;
     Decimal::from_str_exact(&text).map_err(serde::de::Error::custom)
 }
@@ -64,7 +64,7 @@ fn evidence(at: UnixNanos, sha: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn moscow(at: UnixNanos) -> anyhow::Result<Date> {
+pub(super) fn moscow(at: UnixNanos) -> anyhow::Result<Date> {
     Ok(Timestamp::from_nanosecond(i128::from(at.as_u64()))?
         .to_zoned(TimeZone::get("Europe/Moscow")?)
         .date())

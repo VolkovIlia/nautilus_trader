@@ -54,6 +54,7 @@ from nautilus_mcp.moex_archive import MAX_ARCHIVE
 from nautilus_mcp.moex_archive import read_archive
 from nautilus_mcp.moex_archive import verify_perpetual_archive
 from nautilus_mcp.moex_calendar import _payment
+from nautilus_mcp.paper_clearing import confirmed_panel
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import SeriesSpec
 from nautilus_mcp.research_data import _validate_files
@@ -764,8 +765,12 @@ def _variation_panels(directory: Path) -> list[dict]:
     previous = 0
     identities = set()
 
-    for panel in panels:
-        if set(panel) != {"session", "terms"} or not isinstance(panel["terms"], list):
+    for index in range(len(panels)):
+        panel = panels[index]
+        if "forts_clr_repl" in panel:
+            panel = confirmed_panel(directory, panel)
+            panels[index] = panel
+        elif set(panel) != {"session", "terms"} or not isinstance(panel["terms"], list):
             raise ValueError("Invalid clearing envelope")
         session = panel["session"]
         at = session["at"]
@@ -897,26 +902,32 @@ class _PaperFeeds:
                     raise ValueError("Conflicting clearing evidence")
                 continue
 
-            if not start <= at <= now:
+            cutoff = int(panel.get("confirmation", {}).get("cutoff_ns", at))
+            if start > cutoff or at > now:
                 continue
             marks = [m["instrument"] for m in session["marks"]]
             if sorted(marks) != sorted(map(str, self.futures)):
                 raise ValueError("Mismatched clearing panel")
 
-            if at <= latest or any(row["funding"]["at"] > at for row in self.posted.values()):
+            if cutoff <= latest or any(
+                row["funding"]["at"] > cutoff for row in self.posted.values()
+            ):
                 raise ValueError("Out-of-order paper settlement")
             pending.append(panel)
+            latest = at
 
         for panel in pending:
             session = panel["session"]
-            if not self._forward_at(session["at"], {"clearing": panel}):
+            cutoff = int(panel.get("confirmation", {}).get("cutoff_ns", session["at"]))
+            if not self._forward_at(cutoff, {"clearing": panel}):
                 continue
             self.cleared[session["id"]] = panel
 
             state["paper_clearing"] = {
                 "forwarded_panels": len(self.cleared),
                 "last_session_id": session["id"],
-                "last_cutoff_ns": str(session["at"]),
+                "last_cutoff_ns": str(cutoff),
+                "last_posting_ns": str(session["at"]),
             }
 
     async def _check(self, key: InstrumentId, state: dict) -> None:

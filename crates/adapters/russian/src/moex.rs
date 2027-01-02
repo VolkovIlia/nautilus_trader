@@ -10,6 +10,7 @@ mod equity_expiry;
 mod full_orders;
 mod indicative;
 mod perpetual;
+mod plaza;
 mod settlements;
 mod shares;
 
@@ -29,6 +30,7 @@ use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};
 use nautilus_network::http::{HttpClient, HttpClientError, HttpResponse};
 pub use perpetual::{FundingMidpoint, PerpetualFixing, PerpetualSpecification};
+pub use plaza::read_futures_clearing;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;

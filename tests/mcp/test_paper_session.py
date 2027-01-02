@@ -337,6 +337,8 @@ def test_partial_liquidation(
         "refresh",
         "funding",
         "intraday",
+        "plaza",
+        "plaza_late",
         "liquidation",
         "stale",
         "missing_status",
@@ -395,7 +397,9 @@ def test_forward_futures_account(
 
                     emit({"status": status.to_dict()})
 
-            for price in [99, 105] if scenario in {"refresh", "funding", "intraday"} else [99]:
+            for price in (
+                [99, 105] if scenario in {"refresh", "funding", "intraday", "plaza"} else [99]
+            ):
                 for key in keys:
                     if scenario == "silent_leg" and key == SHARE:
                         continue
@@ -418,6 +422,13 @@ def test_forward_futures_account(
                 _after_quotes(scenario, price, start, listings, emit)
 
         sender = pool.submit(send)
+
+        if scenario == "plaza_late":
+            with pytest.raises(ValueError, match="Position changed after clearing cutoff"):
+                execute_paper(path, [project], session)
+            sender.result()
+            gc.collect()
+            return
         result = execute_paper(path, [project], session)
         sender.result()
 
@@ -431,11 +442,25 @@ def _after_quotes(
     listings: list,
     emit: Callable[[dict], None],
 ) -> None:
+    if scenario == "plaza_late":
+        time.sleep(0.35)
+        panel = _variation(time.time_ns())
+
+        panel["confirmation"] = {
+            "cutoff_ns": str(start),
+            "server_time_ns": str(start + 1),
+            "event_id": "17",
+            "archive_sha256": "d" * 64,
+            "payments": [],
+        }
+
+        emit({"clearing": panel})
+
     if scenario == "liquidation":
         time.sleep(0.35)
         emit({"future": _definition(GOLD, start, time.time_ns(), "300000.00")})
 
-    if price == 99 and scenario in {"refresh", "funding", "intraday"}:
+    if price == 99 and scenario in {"refresh", "funding", "intraday", "plaza"}:
         time.sleep(0.35)
         emit({"future": _definition(GOLD, start, time.time_ns(), "1200.00")})
         emit({"future": listings[0]})
@@ -444,7 +469,7 @@ def _after_quotes(
 
 
 def _emit_fixings(scenario: str, emit: Callable[[dict], None]) -> None:
-    if scenario in {"funding", "intraday"}:
+    if scenario in {"funding", "intraday", "plaza"}:
         if scenario == "intraday":
             first = _variation(time.time_ns())
             first["session"]["id"] = "intraday"
@@ -454,6 +479,8 @@ def _emit_fixings(scenario: str, emit: Callable[[dict], None]) -> None:
             emit({"clearing": first})
             time.sleep(0.1)
         at = time.time_ns()
+
+        payments = []
 
         for k, amount, evidence in [(GOLD, 300, "a"), (SHARE, 500, "b")]:
             fixing = {
@@ -465,10 +492,22 @@ def _emit_fixings(scenario: str, emit: Callable[[dict], None]) -> None:
                 "dividend_kopecks": 0,
             }
 
-            emit({"funding": fixing, "rfud_sha256": "c" * 64})
-            emit({"funding": fixing, "rfud_sha256": "c" * 64})
+            payment = {"funding": fixing, "rfud_sha256": "c" * 64}
+            if scenario == "plaza":
+                payments.append({**payment, "units_per_contract": 1 if k == GOLD else 100})
+            else:
+                emit(payment)
+                emit(payment)
 
         panel = _variation(at)
+        if scenario == "plaza":
+            panel["confirmation"] = {
+                "cutoff_ns": str(at - 2),
+                "server_time_ns": str(at - 1),
+                "event_id": "17",
+                "archive_sha256": "d" * 64,
+                "payments": payments,
+            }
         emit({"clearing": panel})
         emit({"clearing": panel})
 
@@ -539,19 +578,21 @@ def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> Non
         return
     assert metrics["missing_quotes"] == []
     assert metrics["quotes"] == {
-        str(k): 2 if scenario in {"refresh", "funding", "intraday"} else 1 for k in keys
+        str(k): 2 if scenario in {"refresh", "funding", "intraday", "plaza"} else 1 for k in keys
     }
 
     assert not metrics["liquidations"]
-    if scenario in {"refresh", "funding", "intraday"}:
+    if scenario in {"refresh", "funding", "intraday", "plaza"}:
         assert metrics["execution_valid"]
         assert metrics["fills"] == 4
 
-        if scenario in {"funding", "intraday"}:
+        if scenario in {"funding", "intraday", "plaza"}:
             postings = result["artifacts"]["funding"]
             assert [Decimal(row["cash_change_rub"]) for row in postings] == [-3, 5]
             assert Decimal(metrics["funding_cash_rub"]) == 2
             variations = result["artifacts"]["variation_margin"]
+            if scenario == "plaza":
+                assert [v["event_id"] for v in variations] == ["17", "17"]
             expected = [1, -200, 1, -100] if scenario == "intraday" else [2, -300]
             assert [Decimal(row["cash_change_rub"]) for row in variations] == expected
             assert Decimal(metrics["variation_cash_rub"]) == -298

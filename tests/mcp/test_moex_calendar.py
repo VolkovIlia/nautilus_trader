@@ -1194,3 +1194,107 @@ async def test_recorded_rfud_at_cutoff(
         source.write_text(json.dumps({"at": at, "mark": mark}))
         await feeds.funding(state)
         assert json.loads(feed.read_text().splitlines()[-1]) == {"funding_error": str(key)}
+
+
+@pytest.mark.parametrize("case", ["match", "changed", "late", "overlap", "incomplete", "corrupt"])
+def test_plaza_paper_panel(tmp_path: Path, case: str) -> None:
+    """
+    Bind an independently recorded observation to a complete exchange clearing event.
+    """
+    from nautilus_mcp.recording import _PaperFeeds
+    from nautilus_mcp.recording import _variation_panels
+
+    cal = _rfud_fixture(tmp_path, "match")
+    mark = cal["clearing"][0]["marks"][0]
+    day = cal["rfud"][0]["start"]
+    at = cal["clearing"][0]["at"] - 12 * 3600 * 10**9
+    spec = mark["perpetual"]["specification"]
+    spec["available_at"] = at - 50
+    rate = "4" if case == "changed" else "3"
+
+    row = {
+        "sess_id": 121,
+        "isin_id": 1,
+        "isin": "SBERF",
+        "date_clr": day,
+        "settl_price": "102.00",
+        "swap_rate": rate,
+        "index_div": "0",
+    }
+
+    event = {
+        "sess_id": 121,
+        "event_id": 17,
+        "event_type": 3,
+        "message": "clearing_data_ready",
+        "server_time_ns": at - 1,
+    }
+
+    archive = json.dumps(
+        {
+            "stream": "FORTS_CLR_REPL",
+            "received_ns": at,
+            "sys_events": event,
+            "fut_sess_settl": [row] if case != "incomplete" else [],
+        },
+    ).encode()
+    digest = hashlib.sha256(archive).hexdigest()
+    (tmp_path / f"{digest}.clr").write_bytes(b"bad" if case == "corrupt" else archive)
+    received = at + 1 if case == "late" else at - 2
+    rfud, raw = _observation_bytes(tmp_path, cal["rfud"][0], received, "match")
+    (tmp_path / f"{rfud}.issobs").write_bytes(raw)
+    if case == "overlap":
+        (tmp_path / "SBERF.json").write_text("{}")
+
+    bindings = {
+        "sess_id": 121,
+        "trade_date": day,
+        "date_clr": day,
+        "instruments": [
+            {
+                "isin_id": 1,
+                "isin": "SBERF",
+                "secid": "SBERF",
+                "contract": {"perpetual": spec},
+                "formula": mark["formula"],
+                "terms_id": "perp",
+            },
+        ],
+    }
+
+    panel = {
+        "terms": [],
+        "forts_clr_repl": {
+            "cutoff_ns": at - 10,
+            "archive_sha256": digest,
+            "bindings": bindings,
+            "rfud": {"SBERF": rfud},
+        },
+    }
+
+    (tmp_path / "clearing.json").write_text(json.dumps(panel))
+
+    if case != "match":
+        with pytest.raises(ValueError, match=r"RFUD|Competing|inventory|checksum"):
+            _variation_panels(tmp_path)
+        return
+    (result,) = _variation_panels(tmp_path)
+    assert result["session"]["at"] == at
+    assert "perpetual" not in result["session"]["marks"][0]
+    assert result["confirmation"]["event_id"] == "17"
+    (payment,) = result["confirmation"]["payments"]
+    assert payment["funding"]["funding_kopecks"] == 300
+    assert payment["rfud_sha256"] == rfud
+    feeds = _PaperFeeds(tmp_path)
+    feeds.futures = [ids[0]]
+    eligible, late = tmp_path / "eligible", tmp_path / "late"
+    for path in (eligible, late):
+        path.touch()
+        path.with_suffix(".reader").hardlink_to(path)
+    feeds.active = {eligible: at - 10, late: at - 9}
+    progress = {}
+    feeds._clear([result], progress)
+    assert progress["paper_clearing"]["last_cutoff_ns"] == str(at - 10)
+    assert progress["paper_clearing"]["last_posting_ns"] == str(at)
+    assert json.loads(eligible.read_bytes())["clearing"] == result
+    assert not late.read_bytes()

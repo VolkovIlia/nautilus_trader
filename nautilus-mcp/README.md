@@ -2406,6 +2406,35 @@ resets the basis for future fills. Inspect `variation_margin` and
 no panel was posted. The operator authenticates prices and source digests.
 REST quotes and provisional RFUD values cannot authorize cash changes.
 
+### Confirmed Plaza II panels
+
+For a trusted gateway export, write the
+[normalized clearing projection](../crates/adapters/russian/README.md#confirmed-clearing-exports)
+as `<sha256>.clr` under `moex/paper/`. Use the same `clearing.json` path and
+the same ordered panels mechanism described above. For each confirmed panel
+provide `terms` and replace `session` with `forts_clr_repl`, an object with
+the following fields.
+
+| Field            | Meaning                                                                                         |
+| ---------------- | ----------------------------------------------------------------------------------------------- |
+| `archive_sha256` | Digest of the authenticated snapshot.                                                           |
+| `bindings`       | Independent dated inventory and session IDs from the adapter guide.                             |
+| `cutoff_ns`      | Actual position cutoff, no later than the exchange readiness event.                             |
+| `rfud`           | Map each perpetual SECID to an independent `.issobs` digest. Use `{}` for dated contracts only. |
+
+Keep both archives and the manifest outside writable strategy directories.
+Each archive and the manifest are limited to 64 KiB each. An operator or
+trusted exporter must atomically publish the manifest after the files.
+A matching snapshot automatically supplies prices and funding to the
+virtual wallet. Supply no parallel `<SECID>.json` for the same payment.
+The worker checks the RFUD price and swap, the contract multiplier and the
+absence of fills after the cutoff. Nonzero dividend carry remains unsupported.
+Only workers attached at the economic cutoff can receive the panel.
+The variation artifact includes the cutoff, event ID, exchange event time,
+archive digest and actual receipt time (`at_ns`). Cash is never backdated.
+Missing gateway access or a missing manifest cannot establish a completed
+clearing. No CGate connection or live brokerage privilege is enabled by MCP.
+
 The paper worker calls the native sandbox `process_futures_liquidations_json`
 between futures updates. The simulation compares RUB balance plus unrealized
 PnL at executable bids and asks to the sum of the current broker initial

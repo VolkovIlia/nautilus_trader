@@ -479,6 +479,10 @@ class MoexHistoryClient:
         self, secid: str, date: str
     ) -> typing.Awaitable[tuple[str, bytes]]: ...
     @staticmethod
+    def read_futures_clearing(
+        archive: bytes, expected: str, bindings_json: str, as_of_ns: int
+    ) -> str: ...
+    @staticmethod
     def read_futures_observation(
         archive: bytes, expected: str, secid: str, date: str
     ) -> tuple[int, str | None, str | None]: ...

@@ -34,6 +34,7 @@ from nautilus_mcp.paper_limits import MARGIN_AGE_NS
 from nautilus_mcp.paper_limits import MARGIN_KEY
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import PAPER_FEE
+from nautilus_trader.adapters.sandbox import ConfiguredSandboxExecutionClientFactory
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
 from nautilus_trader.common import Environment
@@ -49,6 +50,7 @@ from nautilus_trader.model import BookType
 from nautilus_trader.model import Currency
 from nautilus_trader.model import Equity
 from nautilus_trader.model import FuturesContract
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import MarginAccount
 from nautilus_trader.model import MarketStatusAction
@@ -192,6 +194,24 @@ class _Coverage:
 
 
 class _Client(MarketDataClient):
+    futures: dict[InstrumentId, FuturesContract]
+    keys: set[InstrumentId]
+    counts: dict[str, int]
+    postings: list[dict]
+    variations: list[dict]
+    liquidations: list[dict]
+    margin_check: dict | None
+    coverage: dict[InstrumentId, _Coverage]
+    skipped: int
+
+    def _wallet(self) -> ConfiguredSandboxExecutionClientFactory:
+        if not isinstance(self.config, _Config) or not isinstance(
+            self.config.funding,
+            ConfiguredSandboxExecutionClientFactory,
+        ):
+            raise TypeError("Missing futures settlement wallet")
+        return self.config.funding
+
     def consume(self, feed: BinaryIO, last: float) -> float:
         """
         Forward statuses and fresh subscribed L1 events in recording order.
@@ -221,7 +241,7 @@ class _Client(MarketDataClient):
         """
         Advance the native collateral stop until resting orders and positions are gone.
         """
-        check = json.loads(self.config.funding.process_futures_liquidations_json(MAX_AGE_NS))
+        check = json.loads(self._wallet().process_futures_liquidations_json(MAX_AGE_NS))
         self.margin_check = check
         if check["trigger_ns"] is None:
             return False
@@ -253,6 +273,30 @@ class _Client(MarketDataClient):
         self._handle_data(quote)
         self.counts[str(key)] = self.counts.get(str(key), 0) + 1
 
+    def _confirmed_payments(self, proof: dict, received: int) -> dict:
+        cutoff = int(proof["cutoff_ns"])
+        if not 0 < cutoff <= int(proof["server_time_ns"]) <= received <= time.time_ns():
+            raise ValueError("Invalid clearing receipt")
+
+        for order in self.cache.orders():
+            for event in order.events():
+                row = event.to_dict()
+                if row["type"] == "OrderFilled" and max(row["ts_event"], row["ts_init"]) > cutoff:
+                    raise ValueError("Position changed after clearing cutoff")
+
+        for payment in proof["payments"]:
+            row = payment["funding"]
+            key = InstrumentId.from_str(row["instrument"])
+            contract = self.futures[key]
+
+            if (
+                row["at"] != received
+                or contract.multiplier.as_decimal() != payment["units_per_contract"]
+            ):
+                raise ValueError("Incompatible clearing payment")
+            self.settle(payment)
+        return {key: value for key, value in proof.items() if key != "payments"}
+
     def clear(self, panel: dict) -> None:
         """
         Settle one verified variation panel before reading the next quote.
@@ -261,7 +305,11 @@ class _Client(MarketDataClient):
         keys = {str(key) for key in self.futures}
         if not keys or keys != {mark["instrument"] for mark in session["marks"]}:
             raise ValueError("Incomplete paper clearing panel")
-        changes = self.config.funding.apply_futures_clearing_json(
+        evidence = {}
+
+        if "confirmation" in panel:
+            evidence = self._confirmed_payments(panel["confirmation"], session["at"])
+        changes = self._wallet().apply_futures_clearing_json(
             json.dumps(session),
             json.dumps(panel["terms"]),
         )
@@ -272,6 +320,7 @@ class _Client(MarketDataClient):
                 self.variations.append(
                     {
                         "instrument_id": key,
+                        **evidence,
                         "session_id": session["id"],
                         "at_ns": str(session["at"]),
                         "terms_id": mark["terms_id"],
@@ -290,7 +339,7 @@ class _Client(MarketDataClient):
 
         if not any(str(k) == row["instrument"] for k in self.futures):
             raise ValueError("Funding outside the paper panel")
-        change = self.config.funding.apply_perpetual_funding_json(json.dumps(row))
+        change = self._wallet().apply_perpetual_funding_json(json.dumps(row))
         if change is not None:
             self.postings.append(
                 {
@@ -332,6 +381,9 @@ class _Client(MarketDataClient):
         pass
 
     async def _connect(self) -> None:
+        if not isinstance(self.config, _Config):
+            raise TypeError("Missing paper configuration")
+
         for listing in self.config.listings:
             self._handle_instrument(listing)
             # Mark the initial gap at the earliest valid lifecycle instant.
@@ -370,10 +422,12 @@ class _Factory(DataClientFactory):
     client = None
 
     @staticmethod
-    def create(*, name: str, config: _Config, cache: ClientCache, clock: Clock) -> _Client:
+    def create(*, name: str, config: DataClientConfig, cache: ClientCache, clock: Clock) -> _Client:
         """
         Bind the feed to the running node's data engine.
         """
+        if not isinstance(config, _Config):
+            raise TypeError("Missing paper configuration")
         client = _Client(name=name, config=config, cache=cache, clock=clock, venue=Venue("MOEX"))
         client.futures = {x.id: x for x in config.listings if isinstance(x, FuturesContract)}
         client.keys = set()
@@ -448,6 +502,8 @@ def _margin(cache: Cache, client: _Client) -> dict:
 
     for key in client.futures:
         item = cache.instrument(key)
+        if not isinstance(item, FuturesContract):
+            raise TypeError("Missing futures contract")
         required = {}
 
         for side in (OrderSide.BUY, OrderSide.SELL):
@@ -576,6 +632,7 @@ def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict |
             "liquidations": int(bool(client.liquidations)),
             "liquidation_fills": sum(fill["client_order_id"] in exit_orders for fill in fills),
             "liquidation_pending": bool(client.liquidations)
+            and client.margin_check is not None
             and bool(
                 client.margin_check["pending_orders"] or client.margin_check["open_positions"],
             ),

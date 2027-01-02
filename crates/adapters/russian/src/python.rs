@@ -646,6 +646,20 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Verify a normalized `FORTS_CLR_REPL` export against independent dated instrument bindings.
+    #[staticmethod]
+    fn read_futures_clearing(
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        expected: &str,
+        bindings_json: &str,
+        as_of_ns: u64,
+    ) -> PyResult<String> {
+        let session =
+            crate::moex::read_futures_clearing(archive, expected, bindings_json, as_of_ns.into())
+                .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&session).map_err(to_pyvalue_err)
+    }
+
     /// Return the original receipt ns, settlement price and RUB swap. Neither value implies finality.
     #[staticmethod]
     fn read_futures_observation(
