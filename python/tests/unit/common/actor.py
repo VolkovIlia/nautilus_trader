@@ -20,19 +20,25 @@ automatically and should not define __init__.
 
 """
 
+from collections.abc import Callable
 from typing import ClassVar
 from typing import Never
 
+from nautilus_trader.common import ComponentState
+from nautilus_trader.common import ComponentStateChanged
 from nautilus_trader.common import DataActor
 from nautilus_trader.common import DataActorConfig
 from nautilus_trader.common import ImportableActorConfig
 from nautilus_trader.core import UUID4
+from nautilus_trader.model import ActorId
 from nautilus_trader.model import ClientOrderId
+from nautilus_trader.model import ComponentId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import MarketOrder
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
+from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import Venue
 from nautilus_trader.trading import Controller
@@ -369,6 +375,352 @@ class StrategyLifecycleController(Controller):
 
         self.remove_strategy(strategy_id)
         type(self).steps.append("removed")
+
+
+class ResumableControllerActor(DataActor):
+    """
+    Tracks hook counts and preserves instance state across stop/degrade and resume.
+    """
+
+    instances: ClassVar[dict[str, "ResumableControllerActor"]] = {}
+    counts: ClassVar[dict[str, dict[str, int]]] = {}
+    resumed_tokens: ClassVar[dict[str, str]] = {}
+    fail_ids: ClassVar[set[str]] = set()
+    stop_in_resume_ids: ClassVar[set[str]] = set()
+
+    @classmethod
+    def reset(cls) -> None:
+        """
+        Reset.
+        """
+        cls.instances = {}
+        cls.counts = {}
+        cls.resumed_tokens = {}
+        cls.fail_ids = set()
+        cls.stop_in_resume_ids = set()
+
+    def _bump(self, hook: str) -> None:
+        key = str(self.actor_id)
+        bucket = type(self).counts.setdefault(
+            key,
+            {"start": 0, "stop": 0, "degrade": 0, "resume": 0},
+        )
+        bucket[hook] += 1
+
+    def on_start(self) -> None:
+        """
+        On start.
+        """
+        key = str(self.actor_id)
+        type(self).instances[key] = self
+        self._state_token = f"token:{key}"
+        self._bump("start")
+
+    def on_stop(self) -> None:
+        """
+        On stop.
+        """
+        self._bump("stop")
+
+    def on_degrade(self) -> None:
+        """
+        On degrade.
+        """
+        self._bump("degrade")
+
+    def on_resume(self) -> None:
+        """
+        On resume.
+        """
+        key = str(self.actor_id)
+        self._bump("resume")
+        type(self).resumed_tokens[key] = self._state_token
+        if key in type(self).stop_in_resume_ids:
+            self.stop()
+
+        if key in type(self).fail_ids:
+            msg = "simulated python actor on_resume failure"
+            raise RuntimeError(msg)
+
+
+class ActorResumeController(Controller):
+    """
+    Exercises Python Controller resume_actor and resume_actor_from_id paths.
+    """
+
+    errors: ClassVar[dict[str, str]] = {}
+
+    @classmethod
+    def reset(cls) -> None:
+        """
+        Reset.
+        """
+        cls.errors = {}
+
+    def _capture_error(self, label: str, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+        except RuntimeError as e:
+            type(self).errors[label] = str(e)
+
+    def _make_config(self, actor_id: str) -> ImportableActorConfig:
+        return ImportableActorConfig(
+            actor_path="tests.unit.common.actor:ResumableControllerActor",
+            config_path="tests.unit.common.actor:TestControllerConfig",
+            config={"actor_id": actor_id},
+        )
+
+    def on_start(self) -> None:
+        """
+        On start.
+        """
+        stopped_name = "ResumeActorStopped-001"
+        degraded_name = "ResumeActorDegraded-002"
+        failing_name = "ResumeActorFailing-003"
+        reentrant_name = "ResumeActorReentrantStop-004"
+
+        ComponentStateObserverActor.reset(
+            [stopped_name, degraded_name, failing_name, reentrant_name],
+        )
+        self.create_actor_from_config(
+            ImportableActorConfig(
+                actor_path="tests.unit.common.actor:ComponentStateObserverActor",
+                config_path="tests.unit.common.actor:TestControllerConfig",
+                config={"actor_id": "ResumeActorStateObserver-001"},
+            ),
+            start=True,
+        )
+
+        unknown_id = ActorId("UnknownActor-999")
+        self._capture_error("unknown", lambda: self.resume_actor(unknown_id))
+
+        stopped_id = self.create_actor_from_config(
+            self._make_config(stopped_name),
+            start=False,
+        )
+        self._capture_error("ready", lambda: self.resume_actor(stopped_id))
+        self.start_actor(stopped_id)
+        self._capture_error("running", lambda: self.resume_actor(stopped_id))
+        self.stop_actor(stopped_id)
+        self.resume_actor(stopped_id)
+        self._capture_error("repeated", lambda: self.resume_actor_from_id(stopped_id))
+        self.remove_actor(stopped_id)
+        self._capture_error("removed", lambda: self.resume_actor(stopped_id))
+
+        degraded_id = self.create_actor_from_config(
+            self._make_config(degraded_name),
+            start=True,
+        )
+        ResumableControllerActor.instances[degraded_name].degrade()
+        self.resume_actor_from_id(degraded_id)
+
+        ResumableControllerActor.fail_ids.add(failing_name)
+        failing_id = self.create_actor_from_config(
+            self._make_config(failing_name),
+            start=True,
+        )
+        self.stop_actor(failing_id)
+        self._capture_error("hook_failure", lambda: self.resume_actor(failing_id))
+
+        ResumableControllerActor.stop_in_resume_ids.add(reentrant_name)
+        reentrant_id = self.create_actor_from_config(
+            self._make_config(reentrant_name),
+            start=True,
+        )
+        self.stop_actor(reentrant_id)
+        self._capture_error(
+            "reentrant_stop",
+            lambda: self.resume_actor_from_id(reentrant_id),
+        )
+
+
+class ResumableControllerStrategy(Strategy):
+    """
+    Tracks hook counts and preserves instance state across stop/degrade and resume.
+    """
+
+    instances: ClassVar[dict[str, "ResumableControllerStrategy"]] = {}
+    counts: ClassVar[dict[str, dict[str, int]]] = {}
+    resumed_tokens: ClassVar[dict[str, str]] = {}
+    fail_ids: ClassVar[set[str]] = set()
+    stop_in_resume_ids: ClassVar[set[str]] = set()
+
+    @classmethod
+    def reset(cls) -> None:
+        """
+        Reset.
+        """
+        cls.instances = {}
+        cls.counts = {}
+        cls.resumed_tokens = {}
+        cls.fail_ids = set()
+        cls.stop_in_resume_ids = set()
+
+    def _bump(self, hook: str) -> None:
+        key = str(self.strategy_id)
+        bucket = type(self).counts.setdefault(
+            key,
+            {"start": 0, "stop": 0, "degrade": 0, "resume": 0},
+        )
+        bucket[hook] += 1
+
+    def on_start(self) -> None:
+        """
+        On start.
+        """
+        key = str(self.strategy_id)
+        type(self).instances[key] = self
+        self._state_token = f"token:{key}"
+        self._bump("start")
+
+    def on_stop(self) -> None:
+        """
+        On stop.
+        """
+        self._bump("stop")
+
+    def on_degrade(self) -> None:
+        """
+        On degrade.
+        """
+        self._bump("degrade")
+
+    def on_resume(self) -> None:
+        """
+        On resume.
+        """
+        key = str(self.strategy_id)
+        self._bump("resume")
+        type(self).resumed_tokens[key] = self._state_token
+        if key in type(self).stop_in_resume_ids:
+            self.stop()
+
+        if key in type(self).fail_ids:
+            msg = "simulated python on_resume failure"
+            raise RuntimeError(msg)
+
+
+class ComponentStateObserverActor(DataActor):
+    """
+    Observer actor recording ComponentStateChanged events for targets.
+    """
+
+    targets: ClassVar[list[str]] = []
+    events: ClassVar[dict[str, list[ComponentState]]] = {}
+
+    @classmethod
+    def reset(cls, targets: list[str]) -> None:
+        """
+        Reset.
+        """
+        cls.targets = list(targets)
+        cls.events = {target: [] for target in targets}
+
+    def on_start(self) -> None:
+        """
+        On start.
+        """
+        for target in type(self).targets:
+            self.subscribe_component_state(ComponentId(target))
+
+    def on_component_state(self, event: ComponentStateChanged) -> None:
+        """
+        On component state.
+        """
+        key = str(event.component_id)
+        if key in type(self).events:
+            type(self).events[key].append(event.state)
+
+
+class StrategyResumeController(Controller):
+    """
+    Exercises Python Controller resume_strategy and resume_strategy_from_id paths.
+    """
+
+    errors: ClassVar[dict[str, str]] = {}
+
+    @classmethod
+    def reset(cls) -> None:
+        """
+        Reset.
+        """
+        cls.errors = {}
+
+    def _capture_error(self, label: str, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+        except RuntimeError as e:
+            type(self).errors[label] = str(e)
+
+    def _make_config(self, strategy_id: str) -> ImportableStrategyConfig:
+        return ImportableStrategyConfig(
+            strategy_path="tests.unit.common.actor:ResumableControllerStrategy",
+            config_path="tests.unit.common.actor:TestStrategyConfig",
+            config={"strategy_id": strategy_id},
+        )
+
+    def on_start(self) -> None:
+        """
+        On start.
+        """
+        stopped_name = "ResumeStopped-001"
+        degraded_name = "ResumeDegraded-002"
+        failing_name = "ResumeFailing-003"
+        reentrant_name = "ResumeReentrantStop-004"
+
+        ComponentStateObserverActor.reset(
+            [stopped_name, degraded_name, failing_name, reentrant_name],
+        )
+        self.create_actor_from_config(
+            ImportableActorConfig(
+                actor_path="tests.unit.common.actor:ComponentStateObserverActor",
+                config_path="tests.unit.common.actor:TestControllerConfig",
+                config={"actor_id": "ResumeStateObserver-001"},
+            ),
+            start=True,
+        )
+
+        unknown_id = StrategyId("UnknownStrategy-999")
+        self._capture_error("unknown", lambda: self.resume_strategy(unknown_id))
+
+        stopped_id = self.create_strategy_from_config(
+            self._make_config(stopped_name),
+            start=False,
+        )
+        self._capture_error("ready", lambda: self.resume_strategy(stopped_id))
+        self.start_strategy(stopped_id)
+        self._capture_error("running", lambda: self.resume_strategy(stopped_id))
+        self.stop_strategy(stopped_id)
+        self.resume_strategy(stopped_id)
+        self._capture_error("repeated", lambda: self.resume_strategy_from_id(stopped_id))
+        self.remove_strategy(stopped_id)
+        self._capture_error("removed", lambda: self.resume_strategy(stopped_id))
+
+        degraded_id = self.create_strategy_from_config(
+            self._make_config(degraded_name),
+            start=True,
+        )
+        ResumableControllerStrategy.instances[degraded_name].degrade()
+        self.resume_strategy_from_id(degraded_id)
+
+        ResumableControllerStrategy.fail_ids.add(failing_name)
+        failing_id = self.create_strategy_from_config(
+            self._make_config(failing_name),
+            start=True,
+        )
+        self.stop_strategy(failing_id)
+        self._capture_error("hook_failure", lambda: self.resume_strategy(failing_id))
+
+        ResumableControllerStrategy.stop_in_resume_ids.add(reentrant_name)
+        reentrant_id = self.create_strategy_from_config(
+            self._make_config(reentrant_name),
+            start=True,
+        )
+        self.stop_strategy(reentrant_id)
+        self._capture_error(
+            "reentrant_stop",
+            lambda: self.resume_strategy_from_id(reentrant_id),
+        )
 
 
 class NonStartingStrategyCreatingController(StrategyCreatingController):

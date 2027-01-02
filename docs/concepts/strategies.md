@@ -100,6 +100,23 @@ Lifecycle state changes trigger these handlers. Recommendations:
 - Use the `on_start` method to initialize your strategy (for example, fetch instruments, subscribe to data).
 - Use the `on_stop` method for cleanup tasks (for example, cancel open orders, close open positions,
   unsubscribe from data).
+- Use the `on_resume` method to restore activity when a `STOPPED` or `DEGRADED` strategy resumes.
+
+**Resuming a strategy**:
+
+- **Entry points**: Call `Controller.resume_strategy` or `Controller.resume_strategy_from_id` in
+  Python, or `Controller::resume_strategy`, `Trader::resume_strategy`, or `ResumeStrategy` via
+  `Controller::send` or `Controller::execute` in Rust. `Controller::send` reports command delivery
+  to the controller endpoint while the handler logs execution failures; direct calls and
+  `Controller::execute` return the lifecycle error (raising `RuntimeError` in Python).
+- **Lifecycle behavior**: Resuming reuses the registered strategy instance, enters `RESUMING`,
+  calls `on_resume` once without repeating `on_start`, and reaches `RUNNING` only if `on_resume`
+  succeeds. If `on_resume` fails without another transition, the strategy stays in `RESUMING` and
+  cannot resume again until stopped first (a managed stop from `RESUMING` does not start a market
+  exit).
+- **Scope**: Component resume transitions a `STOPPED` or `DEGRADED` strategy back to `RUNNING`.
+  Gating or re-enabling new entries on a strategy that remains `RUNNING` is separate
+  strategy-level logic.
 
 The trader starts [execution algorithms](execution/algorithms.md#lifecycle) before `on_start`.
 During normal shutdown, it keeps them running through `on_stop`, even if a [managed market exit](#market-exit)

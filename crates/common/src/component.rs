@@ -891,6 +891,18 @@ pub fn stop_component(id: &Ustr) -> anyhow::Result<()> {
     run_registered_lifecycle(id, Lifecycle::Stop)
 }
 
+/// Runs the resume lifecycle operation on a component in the thread-local registry.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The component is not found.
+/// - The component is already borrowed.
+/// - Resuming fails.
+pub fn resume_component(id: &Ustr) -> anyhow::Result<()> {
+    run_registered_lifecycle(id, Lifecycle::Resume)
+}
+
 /// Safely calls `reset()` on a component in the global registry.
 ///
 /// # Errors
@@ -1719,8 +1731,16 @@ mod tests {
 
         let queued_delivery = queued.then(QueuedCallbackScope::enter);
         let state = component_state(&id).map_err(|e| e.to_string());
-        let results = registry_entry_points()
-            .map(|(_, entry_point)| entry_point(&id).map_err(|e| e.to_string()));
+
+        let results = registry_entry_points().map(|(name, entry_point)| {
+            let result = entry_point(&id).map_err(|e| e.to_string());
+            if name == "resume" && result.is_ok() {
+                stop_component(&id).unwrap();
+            }
+
+            result
+        });
+
         drop(queued_delivery);
         drop(held);
 
@@ -1739,13 +1759,20 @@ mod tests {
             );
             assert_eq!(
                 results,
-                ["start", "stop", "reset", "dispose", "release_subscriptions"]
-                    .map(|operation| Err(write_conflict(operation)))
+                [
+                    "start",
+                    "stop",
+                    "resume",
+                    "reset",
+                    "dispose",
+                    "release_subscriptions"
+                ]
+                .map(|operation| Err(write_conflict(operation)))
             );
             assert_eq!(final_state, ComponentState::Ready);
         } else {
             assert_eq!(state, Ok(ComponentState::Ready));
-            assert_eq!(results, [Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]);
+            assert_eq!(results, [Ok(()), Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]);
             assert_eq!(final_state, ComponentState::Disposed);
         }
 
@@ -1755,10 +1782,11 @@ mod tests {
     type RegistryEntryPoint = (&'static str, fn(&Ustr) -> anyhow::Result<()>);
 
     /// Lifecycle entry points that resolve a component from the global registry.
-    fn registry_entry_points() -> [RegistryEntryPoint; 5] {
+    fn registry_entry_points() -> [RegistryEntryPoint; 6] {
         [
             ("start", start_component),
             ("stop", stop_component),
+            ("resume", resume_component),
             ("reset", reset_component),
             ("dispose", dispose_component),
             ("release", release_component_subscriptions),
@@ -1774,6 +1802,12 @@ mod tests {
         assert_eq!(component_state(&id).unwrap(), ComponentState::Ready);
 
         start_component(&id).unwrap();
+        assert_eq!(component_state(&id).unwrap(), ComponentState::Running);
+
+        stop_component(&id).unwrap();
+        assert_eq!(component_state(&id).unwrap(), ComponentState::Stopped);
+
+        resume_component(&id).unwrap();
         assert_eq!(component_state(&id).unwrap(), ComponentState::Running);
 
         stop_component(&id).unwrap();
@@ -2050,12 +2084,16 @@ mod tests {
 
         start_component(&id).unwrap();
         stop_component(&id).unwrap();
+        resume_component(&id).unwrap();
+        stop_component(&id).unwrap();
         reset_component(&id).unwrap();
 
         assert_eq!(
             *trace.borrow(),
             [
                 "Start state=Starting borrowed=true",
+                "Stop state=Stopping borrowed=true",
+                "Resume state=Resuming borrowed=true",
                 "Stop state=Stopping borrowed=true",
                 "Reset state=Resetting borrowed=true",
             ]
@@ -2102,6 +2140,8 @@ mod tests {
         let results = [
             start_component(&id),
             stop_component(&id),
+            resume_component(&id),
+            stop_component(&id),
             reset_component(&id),
             release_component_subscriptions(&id),
             dispose_component(&id),
@@ -2115,6 +2155,12 @@ mod tests {
             [
                 format!("Starting access={step}"),
                 "Start state=Starting borrowed=true access=free".to_string(),
+                format!("Running access={step}"),
+                format!("Stopping access={step}"),
+                "Stop state=Stopping borrowed=true access=free".to_string(),
+                format!("Stopped access={step}"),
+                format!("Resuming access={step}"),
+                "Resume state=Resuming borrowed=true access=free".to_string(),
                 format!("Running access={step}"),
                 format!("Stopping access={step}"),
                 "Stop state=Stopping borrowed=true access=free".to_string(),

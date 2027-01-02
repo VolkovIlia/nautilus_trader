@@ -16,6 +16,6 @@
 pub mod controller;
 
 pub use controller::{
-    ControllerCommand, CreateActor, CreateStrategy, RemoveActor, RemoveStrategy, StartActor,
-    StartStrategy, StopActor, StopStrategy,
+    ControllerCommand, CreateActor, CreateStrategy, RemoveActor, RemoveStrategy, ResumeActor,
+    ResumeStrategy, StartActor, StartStrategy, StopActor, StopStrategy,
 };

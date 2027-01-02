@@ -187,6 +187,56 @@ impl StopStrategy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type")]
+pub struct ResumeActor {
+    pub actor_id: ActorId,
+    pub command_id: UUID4,
+    pub ts_init: UnixNanos,
+}
+
+impl ResumeActor {
+    /// Creates a new [`ResumeActor`] instance.
+    #[must_use]
+    pub const fn new(actor_id: ActorId, command_id: UUID4, ts_init: UnixNanos) -> Self {
+        Self {
+            actor_id,
+            command_id,
+            ts_init,
+        }
+    }
+
+    #[must_use]
+    pub fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub struct ResumeStrategy {
+    pub strategy_id: StrategyId,
+    pub command_id: UUID4,
+    pub ts_init: UnixNanos,
+}
+
+impl ResumeStrategy {
+    /// Creates a new [`ResumeStrategy`] instance.
+    #[must_use]
+    pub const fn new(strategy_id: StrategyId, command_id: UUID4, ts_init: UnixNanos) -> Self {
+        Self {
+            strategy_id,
+            command_id,
+            ts_init,
+        }
+    }
+
+    #[must_use]
+    pub fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type")]
 pub struct RemoveActor {
     pub actor_id: ActorId,
     pub command_id: UUID4,
@@ -241,10 +291,12 @@ pub enum ControllerCommand {
     CreateActor(CreateActor),
     StartActor(StartActor),
     StopActor(StopActor),
+    ResumeActor(ResumeActor),
     RemoveActor(RemoveActor),
     CreateStrategy(CreateStrategy),
     StartStrategy(StartStrategy),
     StopStrategy(StopStrategy),
+    ResumeStrategy(ResumeStrategy),
     ExitMarket(StrategyId),
     RemoveStrategy(RemoveStrategy),
 }
@@ -282,6 +334,18 @@ impl From<StopActor> for ControllerCommand {
 impl From<StopStrategy> for ControllerCommand {
     fn from(command: StopStrategy) -> Self {
         Self::StopStrategy(command)
+    }
+}
+
+impl From<ResumeActor> for ControllerCommand {
+    fn from(command: ResumeActor) -> Self {
+        Self::ResumeActor(command)
+    }
+}
+
+impl From<ResumeStrategy> for ControllerCommand {
+    fn from(command: ResumeStrategy) -> Self {
+        Self::ResumeStrategy(command)
     }
 }
 
@@ -525,6 +589,72 @@ mod tests {
             ControllerCommand::from(command),
             ControllerCommand::StopStrategy(_)
         ));
+    }
+
+    #[rstest]
+    fn test_resume_actor_command_fields() {
+        let command_id = UUID4::new();
+
+        let command = ResumeActor::new(ActorId::from("Actor-001"), command_id, UnixNanos::new(15));
+
+        assert_eq!(command.actor_id, ActorId::from("Actor-001"));
+        assert_eq!(command.command_id, command_id);
+        assert_eq!(command.ts_init, UnixNanos::new(15));
+        assert!(command.as_any().is::<ResumeActor>());
+        assert!(matches!(
+            ControllerCommand::from(command),
+            ControllerCommand::ResumeActor(_)
+        ));
+    }
+
+    #[rstest]
+    fn test_resume_actor_command_serde_round_trip() {
+        let actor_id = ActorId::from("Actor-001");
+        let command_id = UUID4::new();
+        let command = ResumeActor::new(actor_id, command_id, UnixNanos::new(16));
+
+        let value = serde_json::to_value(command).unwrap();
+        assert_eq!(value["type"], "ResumeActor");
+        let round_trip: ResumeActor = serde_json::from_value(value).unwrap();
+
+        assert_eq!(round_trip.actor_id, actor_id);
+        assert_eq!(round_trip.command_id, command_id);
+        assert_eq!(round_trip.ts_init, UnixNanos::new(16));
+    }
+
+    #[rstest]
+    fn test_resume_strategy_command_fields() {
+        let command_id = UUID4::new();
+
+        let command = ResumeStrategy::new(
+            StrategyId::from("Strategy-001"),
+            command_id,
+            UnixNanos::new(13),
+        );
+
+        assert_eq!(command.strategy_id, StrategyId::from("Strategy-001"));
+        assert_eq!(command.command_id, command_id);
+        assert_eq!(command.ts_init, UnixNanos::new(13));
+        assert!(command.as_any().is::<ResumeStrategy>());
+        assert!(matches!(
+            ControllerCommand::from(command),
+            ControllerCommand::ResumeStrategy(_)
+        ));
+    }
+
+    #[rstest]
+    fn test_resume_strategy_command_serde_round_trip() {
+        let strategy_id = StrategyId::from("Strategy-001");
+        let command_id = UUID4::new();
+        let command = ResumeStrategy::new(strategy_id, command_id, UnixNanos::new(14));
+
+        let value = serde_json::to_value(command).unwrap();
+        assert_eq!(value["type"], "ResumeStrategy");
+        let round_trip: ResumeStrategy = serde_json::from_value(value).unwrap();
+
+        assert_eq!(round_trip.strategy_id, strategy_id);
+        assert_eq!(round_trip.command_id, command_id);
+        assert_eq!(round_trip.ts_init, UnixNanos::new(14));
     }
 
     #[rstest]

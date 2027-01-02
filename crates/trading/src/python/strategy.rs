@@ -1112,8 +1112,12 @@ impl PyStrategy {
             .read(|strategy| (strategy.component_id().inner(), strategy.state()))
             .map_err(to_pyruntime_err)?;
 
-        // A detached on_start already holds the registry borrow
-        if state != ComponentState::Starting
+        // Only bypass the registry borrow when an enclosing detached on_start/on_resume holds it
+        let held_by_enclosing_hook =
+            matches!(state, ComponentState::Starting | ComponentState::Resuming)
+                && with_component_registry(|registry| registry.is_borrowed(&id));
+
+        if !held_by_enclosing_hook
             && nautilus_common::component::get_component(&id)
                 .is_some_and(|registered| Rc::ptr_eq(&registered, component))
         {
