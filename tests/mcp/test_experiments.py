@@ -665,6 +665,58 @@ async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.asyncio
+async def test_repeat_preserves_archived_trial(queue: Queue) -> None:
+    """
+    Preserve archived JSON before catalog revisions were added to data selections.
+    """
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        ref = await _strategy(client)
+        created = await _call(
+            client,
+            "backtest.create_v2",
+            {"strategies": [ref], "settings": {}, "data": DATA, "idempotency_key": "old"},
+        )
+
+    source_id = created["job_id"]
+    queue.command("stdio", "run", "run", source_id)
+    claim = queue.claim(native=True)
+    assert claim
+    job, lease = claim
+    assert queue.finish_native(job.job_id, lease, NativeResult(metrics={}), {})
+
+    original = created["trial"]
+    del original["data"]["catalog_revision"]
+    del original["strategies"][0]["source_sha256"]
+    archived = json.dumps(original, sort_keys=True)
+
+    with closing(sqlite3.connect(queue.path)) as db, db:
+        db.execute("UPDATE jobs SET trial=? WHERE id=?", (archived, source_id))
+
+    pin = f"{IMAGE}@{queue.runner_sha256}"
+
+    current = Queue(
+        queue.path,
+        queue.dataset,
+        native_image="sha256:" + "2" * 64,
+        replay_images=frozenset({pin}),
+    )
+
+    repeated = current.command("stdio", "copy", "repeat", source_id)
+    assert repeated.job_id != source_id
+    assert current.command("stdio", "copy", "repeat", source_id) == repeated
+    assert current.claim(native=True) is None
+    with closing(sqlite3.connect(queue.path)) as db:
+        rows = db.execute(
+            "SELECT trial FROM jobs WHERE id IN (?,?)",
+            (source_id, repeated.job_id),
+        ).fetchall()
+        assert rows == [(archived,), (archived,)]
+    replay = queue.claim(native=True)
+    assert replay
+    assert replay[0].job_id == repeated.job_id
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("upgrade", [False, True])
 async def test_backtest_replay_uses_original_worker(queue: Queue, *, upgrade: bool) -> None:
     """

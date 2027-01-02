@@ -2612,7 +2612,9 @@ image and list its immutable ID in `replay_images` in the remote TOML. This
 only permits starting or repeating stored research jobs with a matching
 runner digest. When the runner changes too, pin the exact pair as
 `sha256:<image hex>@<runner hex>`. The original controller must serve that
-pair. Old runs retain their original calculation rules. For corrected
+pair. `backtest.repeat` copies the stored trial JSON unchanged, including
+omitted fields. The current API can display defaults that did not exist in
+the original worker. Old runs retain their original calculation rules. For corrected
 dividend attribution on intraday calendars, create a new job.
 New jobs always use `native_image`. Remove the retained ID
 when the corresponding worker is decommissioned.

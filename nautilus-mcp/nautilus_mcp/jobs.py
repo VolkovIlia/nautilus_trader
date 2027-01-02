@@ -828,17 +828,13 @@ class Queue(JobHistory):
                 if isinstance(source.trial, Trial):
                     source.trial.window()
                 job_id = uuid.uuid4().hex
+                # Preserve the original wire format. Serializing the current model
+                # can inject defaults unknown to the pinned research worker.
                 db.execute(
-                    "INSERT INTO jobs(id,principal,dataset,trial,created,status) "
-                    "VALUES(?,?,?,?,?,?)",
-                    (
-                        job_id,
-                        principal,
-                        self.dataset,
-                        source.trial.model_dump_json(),
-                        time.time_ns(),
-                        status,
-                    ),
+                    """INSERT INTO jobs(id,principal,dataset,trial,created,status)
+                    SELECT ?,principal,dataset,trial,?,? FROM jobs
+                    WHERE id=? AND principal=? AND dataset=?""",
+                    (job_id, time.time_ns(), status, value, principal, self.dataset),
                 )
             elif isinstance(value, str) and action in {"run", "stop"}:
                 job_id = value
