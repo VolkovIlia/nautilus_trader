@@ -1091,3 +1091,121 @@ def test_status_snapshot_replay(tmp_path: Path, share_definition: dict, mode: st
     (root / "recording.json").write_text("{}")
     with pytest.raises(ValueError, match="pinned revision"):
         resolve_data(root, replay, {str(KEY)})
+
+
+@pytest.mark.asyncio
+async def test_resume_recording(
+    tmp_path: Path,
+    share_definition: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Recover only the verified prefix and start a fresh segment with distinct boundaries.
+    """
+    provider, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    reader = AsyncMock(return_value=(provider.snapshot_json(), [KEY]))
+
+    service = recording._Recording(
+        tmp_path / "jobs.db",
+        reader,
+        SecretStr("test"),
+        Mock(),
+        remote=False,
+    )
+
+    previous = "c" * 32
+    root = service.directory(previous)
+    root.mkdir(parents=True)
+
+    state = {
+        "status": "running",
+        "record_id": previous,
+        "uids": ["share"],
+        "series": {str(KEY): recording._empty_series()},
+        "duration_seconds": 60,
+        "limit": 10,
+    }
+
+    actor = recording._DepthRecorder([KEY], root, state)
+    actor.catalog.write_instruments(shares)
+    now = time.time_ns()
+    actor.on_book_depth(_depth(KEY, now - 1000))
+    actor.flush()
+    actor.on_book_depth(_depth(KEY, now - 100))
+    recording._save(root, state)
+    assert (await service.record_list())["records"][0]["status"] == "interrupted"
+
+    def run(folder: Path, progress: dict, _snapshot: str) -> None:
+        capture = recording._DepthRecorder([KEY], folder, progress)
+        capture.catalog.write_instruments(shares)
+        capture.on_book_depth(_depth(KEY, now))
+        capture.publish(service.jobs)
+        recording._save(folder, progress)
+
+    monkeypatch.setattr(service, "run", run)
+    new = await service.record_resume(previous, "next", 30)
+    await asyncio.to_thread(service.worker.join, 5)
+    assert not service.worker.is_alive()
+    old = await service.record_status(previous)
+    assert old["recovered"]
+    assert old["series"][str(KEY)]["depth"] == 1
+    current = await service.record_status(new["record_id"])
+    assert current["duration_seconds"] == 30
+    assert current["previous_record_id"] == previous
+    assert not current["continuity_confirmed"]
+    assert current["receipt_gaps_ns"][str(KEY)] == {
+        "depth": "1000",
+        "quotes": "1000",
+        "rest_quotes": None,
+        "status": None,
+        "trades": None,
+        "rest_depth": None,
+    }
+    assert current["data"]["catalog_revision"] != old["data"]["catalog_revision"]
+    assert await service.record_resume(previous, "next", 30) == current
+    with pytest.raises(ValueError, match="conflict"):
+        await service.record_resume(previous, "next", 31)
+    with pytest.raises(ValueError, match="conflict"):
+        await service.record_start(["share"], "next", 30, 10)
+    reader.assert_awaited_once_with(["share"])
+    reader.return_value = (provider.snapshot_json(), [InstrumentId.from_str("OTHER.MOEX")])
+    with pytest.raises(ValueError, match="mapping changed"):
+        await service.record_resume(previous, "changed")
+    assert len((await service.record_list())["records"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_record_list_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Isolate recording discovery and continuation by authenticated caller.
+    """
+    service = recording._Recording(
+        tmp_path / "jobs.db",
+        Mock(),
+        SecretStr("test"),
+        Mock(),
+        remote=True,
+    )
+
+    monkeypatch.setattr(recording, "principal", lambda **_: "first")
+
+    for number in range(26):
+        root = service.directory(f"{number:032x}")
+        root.mkdir(parents=True)
+        recording._save(root, {"status": "empty", "series": {str(KEY): recording._empty_series()}})
+    (root / "status.json").write_text("{")
+    first = await service.record_list()
+    second = await service.record_list(first["next_offset"])
+    assert len(first["records"]) == 25
+    assert len(second["records"]) == 1
+    assert second["next_offset"] is None
+    all_rows = first["records"] + second["records"]
+    assert len({row["record_id"] for row in all_rows}) == 26
+    assert sum(row["status"] == "unreadable" for row in all_rows) == 1
+    monkeypatch.setattr(recording, "principal", lambda **_: "second")
+    assert not (await service.record_list())["records"]
+    with pytest.raises(ValueError, match="Unknown recording"):
+        await service.record_resume("0" * 32, "private")
+    monkeypatch.setattr(recording, "principal", lambda **_: None)
+    with pytest.raises(ValueError, match="permission"):
+        await service.record_list()

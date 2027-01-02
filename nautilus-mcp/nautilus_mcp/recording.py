@@ -38,6 +38,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 from pydantic import JsonValue
 from pydantic import SecretStr
+from pydantic import TypeAdapter
 
 from nautilus_mcp.catalog_write import principal
 from nautilus_mcp.history import DATA_TYPES
@@ -77,6 +78,9 @@ from nautilus_trader.persistence import ParquetDataCatalog
 _STATUS_LIMIT = 250_000
 _FLUSH_COUNT = 2048
 _FLUSH_SECONDS = 30
+_LIST_PAGE = 25
+_Duration = Annotated[int, Field(ge=1, le=86400, strict=True)]
+_Limit = Annotated[int, Field(ge=1, le=250000, strict=True)]
 _SAVE_SECONDS = 2
 SelectionReader = Callable[[list[str]], Awaitable[tuple[str, list[InstrumentId]]]]
 NodeFactory = Callable[
@@ -270,7 +274,12 @@ def _best_quote(row: OrderBookDepth) -> QuoteTick | None:
     if not bids or not asks or bids[0].side is None or asks[0].side is None:
         return None
     bid, ask = bids[0], asks[0]
-    if bid.price < ask.price and bid.size.as_decimal() > 0 and ask.size.as_decimal() > 0:
+
+    if (
+        bid.price.as_decimal() < ask.price.as_decimal()
+        and bid.size.as_decimal() > 0
+        and ask.size.as_decimal() > 0
+    ):
         return QuoteTick(
             row.instrument_id,
             bid.price,
@@ -323,6 +332,7 @@ class _Capture:
             series["max_trade_gap_ns"] = str(
                 max(int(series.get("max_trade_gap_ns", 0)), trade.ts_init - last),
             )
+        series.setdefault("first_trade_ns", str(trade.ts_init))
         series["last_trade_ns"] = str(trade.ts_init)
         series["latest_trade"] = trade_row(trade).model_dump()
         series["trades"] = series.get("trades", 0) + 1
@@ -383,7 +393,9 @@ class _Capture:
 
             if quotes:
                 changed.append(Path(self.catalog.write_quotes(quotes)))
-                self.progress["series"][str(key)]["quotes"] += len(quotes)
+                series = self.progress["series"][str(key)]
+                series.setdefault("first_quote_ns", str(quotes[0].ts_init))
+                series["quotes"] += len(quotes)
             rows.clear()
 
         changed.extend(self._flush_statuses())
@@ -904,6 +916,17 @@ class _PaperFeeds:
             if since <= frame["funding"]["at"]:
                 self.send(frame, path)
 
+    @staticmethod
+    def _listings(actor: "_DepthRecorder") -> list[dict]:
+        listings = []
+
+        for key in actor.keys:
+            instrument = actor.cache.instrument(key)
+            if instrument is None:
+                raise RuntimeError(f"Missing paper instrument {key}")
+            listings.append(instrument.to_dict())
+        return listings
+
     def update(self, now: float, actor: "_DepthRecorder") -> None:
         if now - self.checked < 1:
             return
@@ -923,11 +946,9 @@ class _PaperFeeds:
                 if self.futures:
                     actor.subscribe_instrument(self.futures, client_id=TBANK_CLIENT_ID)
                 self.subscribed = True
+            listings = self._listings(actor)
             self.active[path] = time.time_ns()
-            self.send(
-                {"listings": [actor.cache.instrument(k).to_dict() for k in actor.keys]},
-                path,
-            )
+            self.send({"listings": listings}, path)
 
             for key in actor.keys:
                 status = actor.cache.instrument_status(key)
@@ -1111,6 +1132,47 @@ async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event)
         raise RuntimeError("Invalid market observation")
 
 
+def _recorded_ids(state: dict[str, JsonValue]) -> list[str]:
+    series = state["series"]
+    if not isinstance(series, dict) or not series:
+        raise ValueError("Invalid recorded series")
+    return list(series)
+
+
+def _last_receipts(state: dict) -> dict:
+    # Only published streams are durable. A crashed recorder may have reported
+    # more receipts in status.json than survived the last checkpoint.
+    result = {key: {} for key in state["series"]}
+    for group, prefix in ((state, ""), (state.get("fallback", {}), "rest_")):
+        for stream in group.get("streams", []):
+            (item,) = stream["series"]
+            result[item["instrument_id"]][prefix + item["kind"]] = stream["end_ns"]
+    return result
+
+
+def _receipt_gaps(state: dict) -> dict:
+    gaps = {}
+
+    for key, row in state["series"].items():
+        previous = state["previous_last_ns"][key]
+        rest = state.get("fallback", {}).get("series", {}).get(key, {})
+
+        stamps = {
+            "depth": row.get("first_depth_ns"),
+            "trades": row.get("first_trade_ns"),
+            "status": row.get("first_status_ns"),
+            "quotes": row.get("first_quote_ns"),
+            "rest_quotes": rest.get("first_quote_ns"),
+            "rest_depth": rest.get("first_depth_ns"),
+        }
+
+        gaps[key] = {
+            kind: str(int(first) - int(previous[kind])) if first and kind in previous else None
+            for kind, first in stamps.items()
+        }
+    return gaps
+
+
 class _Recording:
     def __init__(
         self,
@@ -1131,13 +1193,21 @@ class _Recording:
         self.active: Path | None = None
         self.stop = threading.Event()
 
-    def directory(self, record_id: str) -> Path:
+    def _owner_root(self) -> Path:
         owner = principal(remote=self.remote)
         if not owner:
             raise ValueError("Catalog write permission required")
-        return (
-            self.jobs.parent / "recordings" / hashlib.sha256(owner.encode()).hexdigest() / record_id
-        )
+        recordings = self.jobs.parent / "recordings"
+        directory = recordings / hashlib.sha256(owner.encode()).hexdigest()
+        if recordings.is_symlink() or directory.is_symlink():
+            raise ValueError("Invalid recordings directory")
+        return directory
+
+    def directory(self, record_id: str) -> Path:
+        root = self._owner_root() / record_id
+        if not re.fullmatch("[0-9a-f]{32}", record_id) or root.is_symlink():
+            raise ValueError("Invalid recording directory")
+        return root
 
     def run(self, root: Path, state: dict, snapshot: str) -> None:
         try:
@@ -1172,7 +1242,7 @@ class _Recording:
             _save(root, state)
 
     def read(self, root: Path) -> dict[str, JsonValue]:
-        if not (root / "status.json").is_file():
+        if (root / "status.json").is_symlink() or not (root / "status.json").is_file():
             raise ValueError("Unknown recording")
         state = json.loads((root / "status.json").read_bytes())
         if state["status"] in {"starting", "running"} and (
@@ -1195,14 +1265,72 @@ class _Recording:
         state["receipt_skew_ns"] = str(max(latest) - min(latest)) if all(latest) else None
         trades = [int(row.get("last_trade_ns", 0)) for row in state["series"].values()]
         state["trade_receipt_skew_ns"] = str(max(trades) - min(trades)) if all(trades) else None
+        if "previous_record_id" in state:
+            state["receipt_gaps_ns"] = _receipt_gaps(state)
         return state
+
+    async def record_list(
+        self,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> dict[str, JsonValue]:
+        """
+        List 25 of your recordings by most recent status update, newest first.
+
+        Use record_status for streams and record_resume for a separate segment.
+
+        """
+        directory = self._owner_root()
+        return await asyncio.to_thread(self._list, directory, offset)
+
+    def _list(self, directory: Path, offset: int) -> dict[str, JsonValue]:
+        available = []
+
+        for root in directory.glob("*"):
+            if root.is_symlink() or not re.fullmatch("[0-9a-f]{32}", root.name):
+                continue
+            status = root / "status.json"
+            if status.is_file() and not status.is_symlink():
+                available.append((status.stat().st_mtime_ns, root))
+        available.sort(reverse=True)
+        end = offset + _LIST_PAGE
+        rows: list[JsonValue] = []
+
+        for updated, root in available[offset:end]:
+            try:
+                state = self.read(root)
+                instruments = _recorded_ids(state)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                rows.append({"record_id": root.name, "status": "unreadable"})
+                continue
+
+            rows.append(
+                {
+                    "record_id": root.name,
+                    "updated_ns": str(updated),
+                    "instrument_ids": [str(key) for key in instruments],
+                    **{
+                        field: state.get(field)
+                        for field in (
+                            "status",
+                            "started_ns",
+                            "ended_ns",
+                            "checkpoint_available",
+                            "recovered",
+                            "previous_record_id",
+                            "data_source",
+                            "last_error",
+                        )
+                    },
+                },
+            )
+        return {"records": rows, "next_offset": end if end < len(available) else None}
 
     async def record_start(
         self,
         uids: Selection,
         idempotency_key: Key,
-        duration_seconds: Annotated[int, Field(ge=1, le=86400, strict=True)] = 3600,
-        limit: Annotated[int, Field(ge=1, le=250000, strict=True)] = 100000,
+        duration_seconds: _Duration = 3600,
+        limit: _Limit = 100000,
     ) -> dict[str, JsonValue]:
         """
         Record L2, two-sided quotes, trades and statuses for 1-8 sandbox UIDs.
@@ -1214,45 +1342,89 @@ class _Recording:
         does not establish a healthy feed. Recording ends on server restart.
 
         """
-        record_id = hashlib.sha256(idempotency_key.encode()).hexdigest()[:32]
-        root = self.directory(record_id)
         args = {"uids": uids, "duration_seconds": duration_seconds, "limit": limit}
         async with self.guard:
-            if root.exists():
-                prior = self.read(root)
-                if any(prior[k] != v for k, v in args.items()):
-                    raise ValueError("Idempotency key conflict")
-                return prior
+            return await self._start(idempotency_key, args)
 
-            if self.worker and self.worker.is_alive():
+    async def record_resume(
+        self,
+        record_id: JobId,
+        idempotency_key: Key,
+        duration_seconds: _Duration | None = None,
+    ) -> dict[str, JsonValue]:
+        """
+        Resume an owned inactive recording as a new, discontinuous segment.
+
+        Recover verified checkpoints first. Reuse the same listings and limit. Duration
+        defaults to the original duration. Paper jobs do not resume.
+
+        """
+        async with self.guard:
+            root = self.directory(record_id)
+            prior = self.read(root)
+            if prior["status"] in {"starting", "running"}:
                 raise ValueError("Recording in progress")
 
-            if shutil.disk_usage(self.jobs.parent).free < 2 * 1024**3:
-                raise ValueError("Insufficient recording space")
-            snapshot, keys = await self.reader(uids)
+            args = {
+                "uids": TypeAdapter(Selection).validate_python(prior["uids"]),
+                "duration_seconds": duration_seconds
+                if duration_seconds is not None
+                else TypeAdapter(_Duration).validate_python(
+                    prior["duration_seconds"],
+                ),
+                "limit": TypeAdapter(_Limit).validate_python(prior["limit"]),
+                "previous_record_id": record_id,
+            }
 
-            if len(set(keys)) != len(uids):
-                raise ValueError("Duplicate recording instrument")
-            state = dict(
-                **args,
-                record_id=record_id,
-                status="starting",
-                source="tbank_exchange_stream",
-                series={str(key): _empty_series() for key in keys},
-            )
-            root.mkdir(mode=0o700, parents=True)
-            _save(root, state)
-            self.active = root
-            self.stop.clear()
+            return await self._start(idempotency_key, args, prior)
 
-            self.worker = threading.Thread(
-                target=self.run,
-                args=(root, state, snapshot),
-                daemon=True,
-            )
+    async def _start(
+        self,
+        idempotency_key: str,
+        args: dict,
+        prior: dict | None = None,
+    ) -> dict[str, JsonValue]:
+        record_id = hashlib.sha256(idempotency_key.encode()).hexdigest()[:32]
+        root = self.directory(record_id)
+        if root.exists():
+            existing = self.read(root)
+            if any(existing.get(k) != args.get(k) for k in (*args, "previous_record_id")):
+                raise ValueError("Idempotency key conflict")
+            return existing
 
-            self.worker.start()
-            return self.read(root)
+        if self.worker and self.worker.is_alive():
+            raise ValueError("Recording in progress")
+
+        if shutil.disk_usage(self.jobs.parent).free < 2 * 1024**3:
+            raise ValueError("Insufficient recording space")
+
+        if prior:
+            prior = await self._seal(self.directory(args["previous_record_id"]), prior)
+
+        snapshot, keys = await self.reader(args["uids"])
+        if len(set(keys)) != len(args["uids"]):
+            raise ValueError("Duplicate recording instrument")
+
+        if prior and list(map(str, keys)) != _recorded_ids(prior):
+            raise ValueError("Recording instrument mapping changed")
+        state = dict(
+            **args,
+            record_id=record_id,
+            status="starting",
+            source="tbank_exchange_stream",
+            series={str(key): _empty_series() for key in keys},
+        )
+
+        if prior:
+            state["continuity_confirmed"] = False
+            state["previous_last_ns"] = _last_receipts(prior)
+        root.mkdir(mode=0o700, parents=True)
+        _save(root, state)
+        self.active = root
+        self.stop.clear()
+        self.worker = threading.Thread(target=self.run, args=(root, state, snapshot), daemon=True)
+        self.worker.start()
+        return self.read(root)
 
     async def record_status(self, record_id: JobId) -> dict[str, JsonValue]:
         """
@@ -1265,7 +1437,9 @@ class _Recording:
         observed before depth on every leg. paper_feeds counts attached workers and
         successful quote writes. series covers exchange streams only. fallback.series
         reports separate REST depth, last_outcome and counts by outcome. last_error
-        retains the last failure even after recovery. Check data_source before replay.
+        retains the last failure even after recovery. For resumed recordings,
+        receipt_gaps_ns compares the first new receipt with the prior published endpoint
+        per stream. Missing endpoints yield null. Check data_source before replay.
 
         """
         return self.read(self.directory(record_id))
@@ -1282,17 +1456,24 @@ class _Recording:
             state = self.read(root)
             if root == self.active and self.worker and self.worker.is_alive():
                 self.stop.set()
-            elif state["checkpoint_available"]:
-                try:
-                    task = asyncio.create_task(asyncio.to_thread(_recover, root, self.jobs))
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        await task
-                        raise
-                except (OSError, ValueError, RuntimeError, KeyError, TypeError):
-                    raise ValueError("Cannot verify or publish recording checkpoint") from None
-            return self.read(root)
+                return self.read(root)
+            return await self._seal(root, state)
+
+    async def _seal(self, root: Path, state: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if not state["checkpoint_available"]:
+            if state["status"] == "interrupted":
+                _save(root, state)
+            return state
+        try:
+            task = asyncio.create_task(asyncio.to_thread(_recover, root, self.jobs))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            raise ValueError("Cannot verify or publish recording checkpoint") from None
+        return self.read(root)
 
 
 def register_recording(
@@ -1306,6 +1487,8 @@ def register_recording(
     Register one data-only recorder for authorized writers.
     """
     service = _Recording(jobs, reader, token, factory, remote=server.settings.auth is not None)
+    server.tool(name="market.record_list", annotations=READ)(service.record_list)
+    server.tool(name="market.record_resume", annotations=WRITE)(service.record_resume)
     server.tool(name="market.record_start", annotations=WRITE)(service.record_start)
     server.tool(name="market.record_status", annotations=READ)(service.record_status)
     server.tool(name="market.record_stop", annotations=WRITE)(service.record_stop)

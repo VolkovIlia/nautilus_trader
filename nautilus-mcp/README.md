@@ -782,8 +782,16 @@ For interrupted or failed recordings with `checkpoint_available=true`,
 call `market.record_stop` to verify the last saved Parquet files against
 their SHA-256 digests and publish only that prefix. Check `recovered`,
 `checkpoint_depth`, `checkpoint_trades` and the resulting time window. Updates since the last
-flush (normally every 30 seconds or 2,048 updates) are excluded. Use a
-fresh key to start another. A recording after hours can be empty even when
+flush (normally every 30 seconds or 2,048 updates) are excluded. Use
+`market.record_list` to locate recordings for the current caller.
+To continue collecting the same instruments, call `market.record_resume`
+with the old record ID and a fresh idempotency key. This verifies any
+pending checkpoint and starts a separate segment. Retry with the same
+key to retrieve that segment. Compare `previous_record_id` and
+`receipt_gaps_ns` per instrument and stream. A missing endpoint yields
+null. These intervals measure receipt times and cannot prove continuous
+coverage. Paper strategies require a fresh heartbeat and a new launch.
+ A recording after hours can be empty even when
 the node started successfully. None of these calls submit orders.
 
 ### Strategy runs

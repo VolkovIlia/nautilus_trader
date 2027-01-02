@@ -18,6 +18,7 @@ Persist principal-scoped research commands and fence late worker results.
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -42,6 +43,7 @@ from pydantic import model_validator
 
 from nautilus_mcp.history import READ
 from nautilus_mcp.native_run import RunSettings
+from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import PaperSeconds
 from nautilus_mcp.research_data import ResolvedData
 from nautilus_trader.trading import IndicatorRules
@@ -216,12 +218,22 @@ class PaperSession(BaseModel, extra="forbid", frozen=True):
             jobs.parent / "recordings" / hashlib.sha256(owner.encode()).hexdigest() / self.record_id
         )
         try:
-            state = json.loads((root / "status.json").read_bytes())
+            path = root / "status.json"
+            if any(folder.is_symlink() for folder in (path, root, root.parent, root.parent.parent)):
+                raise ValueError("Invalid recording directory")
+            with path.open("rb") as stream:
+                state = json.load(stream)
+                updated_ns = os.fstat(stream.fileno()).st_mtime_ns
         except OSError:
             raise ValueError("Unknown recording") from None
 
         if state["status"] != "running" or state["source"] != "tbank_exchange_stream":
             raise ValueError("Expected an active exchange recording")
+
+        # A dead recorder can leave its last atomic snapshot marked running.
+        # Check the same file descriptor at enqueue, claim and feed attachment.
+        if not 0 <= time.time_ns() - updated_ns <= MAX_AGE_NS:
+            raise ValueError("Stale recording heartbeat")
 
         if not state["series"] or not any(
             all(k.endswith(suffix) for k in state["series"])

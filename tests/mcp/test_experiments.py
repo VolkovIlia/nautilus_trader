@@ -18,6 +18,7 @@ Exercise registered research projects and the shared worker queue through MCP.
 
 import hashlib
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Callable
@@ -570,6 +571,11 @@ async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
             {"seconds": False},
         ):
             assert (await client.call_tool("paper.run_python", args | changes)).isError
+        old = time.time_ns() - 10 * 10**9
+        os.utime(directory / "status.json", ns=(old, old))
+        assert (await client.call_tool("paper.run_python", args)).isError
+        (directory / "status.json").write_text(json.dumps(state))
+
         job = await _call(client, "paper.run_python", args)
         assert job["status"] == "queued"
         assert queue.claim() is None
