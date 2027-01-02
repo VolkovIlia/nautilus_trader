@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 from nautilus_mcp.paper_limits import MARGIN_KEY
+from nautilus_mcp.paper_session import _Coverage
 from nautilus_mcp.paper_session import _future
 from nautilus_mcp.paper_session import _listings
 from nautilus_mcp.paper_session import execute_paper
@@ -110,7 +111,10 @@ def test_futures_panel_validation() -> None:
         _future(row | {"expiration_ns": start})
 
 
-@pytest.mark.parametrize("scenario", ["refresh", "stale", "missing_status", "insufficient"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["refresh", "stale", "missing_status", "insufficient", "silent_leg"],
+)
 def test_forward_futures_account(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -164,6 +168,8 @@ def test_forward_futures_account(
 
             for price in [99, 105] if scenario == "refresh" else [99]:
                 for key in keys:
+                    if scenario == "silent_leg" and key == SHARE:
+                        continue
                     time.sleep(0.2)
                     now = time.time_ns()
                     size = Quantity.from_int(50)
@@ -196,6 +202,18 @@ def test_forward_futures_account(
 def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> None:
     metrics = result["metrics"]
     assert metrics["account_type"] == "MARGIN"
+    assert metrics["window_complete"]
+    assert metrics["requested_seconds"] == 4
+    assert metrics["elapsed_ms"] >= 4000
+    if scenario == "silent_leg":
+        assert metrics["fills"] == 1
+        assert metrics["denied_orders"] == metrics["rejected_orders"] == 0
+        assert not metrics["execution_valid"]
+        assert metrics["missing_quotes"] == [str(SHARE)]
+        assert metrics["quote_coverage"][str(SHARE)]["last_event_ns"] is None
+        assert metrics["quote_coverage"][str(GOLD)]["first_event_ns"]
+        return
+    assert metrics["missing_quotes"] == []
     assert metrics["quotes"] == {str(k): 2 if scenario == "refresh" else 1 for k in keys}
     if scenario == "refresh":
         assert metrics["execution_valid"]
@@ -212,3 +230,31 @@ def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> Non
         assert metrics["denied_orders"] == (1 if scenario == "insufficient" else 2)
         if scenario == "stale":
             assert all("admission window" in reason for reason in metrics["denial_reasons"])
+
+
+def test_quote_coverage() -> None:
+    """
+    Reject late and replayed events while allowing ties in exchange time.
+    """
+    coverage = _Coverage()
+    size = Quantity.from_int(1)
+    bid = Price.from_str("99.00")
+    ask = Price.from_str("100.00")
+
+    def accept(stamp: int, received: int) -> bool:
+        tick = QuoteTick(GOLD, bid, ask, size, size, stamp, received)
+        return coverage.accept(tick, 10_000_000_000)
+
+    assert not accept(1, 2)
+    assert accept(6_000_000_000, 6_000_000_001)
+    assert accept(6_000_000_000, 6_000_000_002)
+    assert not accept(6_000_000_000, 6_000_000_002)
+    assert not accept(5_999_999_999, 6_000_000_003)
+    assert accept(8_000_000_000, 8_000_000_001)
+    assert coverage.report() == {
+        "first_event_ns": "6000000000",
+        "last_event_ns": "8000000000",
+        "max_gap_ns": "2000000000",
+        "invalid_or_stale": 1,
+        "out_of_order": 2,
+    }

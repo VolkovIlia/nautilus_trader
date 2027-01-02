@@ -68,6 +68,7 @@ from nautilus_mcp.paper_bonds import BondClose
 from nautilus_mcp.paper_bonds import Expiry
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import ExitUnits
+from nautilus_mcp.paper_limits import PaperSeconds
 from nautilus_mcp.sources import load_source
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
@@ -769,17 +770,20 @@ def _register_python(server: FastMCP, queue: Queue, principal: Callable[[], str]
         strategy: StrategyRef,
         record_id: JobId,
         idempotency_key: Key,
-        seconds: Annotated[int, Field(strict=True, ge=10, le=600)] = 60,
+        seconds: PaperSeconds = 60,
         cash_rub: str = "300000",
     ) -> Job:
         """
         Queue an isolated LiveNode on your TQBR or SPBFUT recording.
 
-        Register with research.strategy_register. Subscribe to quotes in on_start.
-        Exchange L1 only, simulated RUB cash or futures margin, 0.05% per fill. Futures
-        require broker per-lot collateral. No clearing, funding or broker orders.
-        Inspect backtest.result and backtest.artifacts or cancel via backtest.stop.
-        Results are untrusted. A live session cannot be replayed via backtest.repeat.
+        Leave at least ten extra seconds on the recording at worker claim. Recording
+        limits and operator timeouts apply. Use backtest.stop to cancel. Register with
+        research.strategy_register. Subscribe to quotes in on_start. Exchange L1 only,
+        simulated RUB cash or futures margin, 0.05% per fill. Futures require broker
+        per-lot collateral. No clearing, funding or broker orders. Inspect
+        quote_coverage and missing_quotes in backtest.result. Each requested symbol
+        needs fresh quotes. Results are untrusted. A live session cannot be replayed via
+        backtest.repeat.
 
         """
         principal()

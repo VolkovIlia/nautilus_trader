@@ -218,7 +218,18 @@ def _run(root: Path, queue: Queue, job_id: str, lease: str, timeout: int) -> _Re
                 )
 
 
-def work_once(queue: Queue, parquet: Path, timeout: int = 900) -> bool:
+def _job_timeout(trial: Experiment, limit: int | None) -> int:
+    session = trial.paper
+    if limit is not None:
+        if session and limit <= session.seconds:
+            raise ValueError("Paper window exceeds worker time budget")
+        return limit
+
+    # Only a validated observation window can extend the default batch budget.
+    return max(900, session.seconds + 120) if session else 900
+
+
+def work_once(queue: Queue, parquet: Path, timeout: int | None = None) -> bool:
     """
     Process at most one Python job, discarding output after loss of ownership.
     """
@@ -233,6 +244,7 @@ def work_once(queue: Queue, parquet: Path, timeout: int = 900) -> bool:
     if not isinstance(job.trial, Experiment) or job.trial.image != queue.native_image:
         raise ValueError("Invalid experiment image")
     try:
+        timeout = _job_timeout(job.trial, timeout)
         with tempfile.TemporaryDirectory(dir=queue.path.parent) as temp, ExitStack() as cleanup:
             root = Path(temp).resolve() / "input"
             _prepare(root, queue, owner, job.trial, parquet)
@@ -247,6 +259,7 @@ def work_once(queue: Queue, parquet: Path, timeout: int = 900) -> bool:
                 link = directory / f"paper-{uuid.uuid4().hex}.ndjson"
                 os.link(feed, link)
                 cleanup.callback(link.unlink, missing_ok=True)
+
             reply = _run(root, queue, job.job_id, lease, timeout)
             data = job.trial.data
             if job.trial.paper and not reply.error:
@@ -275,10 +288,10 @@ def main() -> None:
     parser.add_argument("--parquet", type=Path, required=True)
     parser.add_argument("--reference-catalog", type=Path)
     parser.add_argument("--native-image", required=True)
-    parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--timeout", type=int, help="Override the job time limit in seconds")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    if args.timeout < 1:
+    if args.timeout is not None and args.timeout < 1:
         parser.error("Expected positive timeout")
 
     queue = Queue(

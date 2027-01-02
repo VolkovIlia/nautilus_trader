@@ -22,6 +22,7 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from mcp import ClientSession
@@ -479,6 +480,18 @@ async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
         assert expired.status == "failed"
         assert expired.result.error == "Paper session lease expired"
         assert queue.heartbeat(claimed.job_id, lease) is None
+        state["duration_seconds"] = 86400
+        (directory / "status.json").write_text(json.dumps(state))
+        long_args = args | {"seconds": 3600, "idempotency_key": "hour"}
+        long_job = await _call(client, "paper.run_python", long_args)
+        with patch.object(research_worker, "_run", wraps=run) as worker:
+            assert research_worker.work_once(queue, queue.path.parent)
+            assert worker.call_args.args[-1] == 3720
+        assert queue.get("stdio", long_job["job_id"]).status == "completed"
+        capped = await _call(client, "paper.run_python", long_args | {"idempotency_key": "cap"})
+        assert research_worker.work_once(queue, queue.path.parent, timeout=900)
+        assert "time budget" in queue.get("stdio", capped["job_id"]).result.error
+        assert not list(directory.glob("paper-*.ndjson"))
         (directory / "status.json").unlink()
         assert await _call(client, "paper.run_python", args) == job
         assert (

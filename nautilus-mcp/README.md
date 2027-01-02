@@ -801,8 +801,9 @@ Funding updates alone are informational. Do not infer futures arbitrage
 profitability from these generic runs.
 
 Run additional worker processes for concurrency. Each job has a renewable
-five-minute lease. The default timeout is 900 seconds, adjustable with
-`--timeout`. Each container has two CPUs, 2 GiB of RAM, a 128 MiB temporary
+five-minute lease. The default timeout is 900 seconds. Live Python sessions
+receive at least their requested duration plus 120 seconds. An explicit
+`--timeout` overrides both defaults and remains a hard cap. Each container has two CPUs, 2 GiB of RAM, a 128 MiB temporary
 filesystem and no network. Input files are limited to 2 GiB and the JSON
 reply to 16 MiB. Oversized replies fail the job. Keep configurations within
 64 KiB. No automatic retention policy is applied to the private database.
@@ -2230,15 +2231,23 @@ container. A session requires paper, strategy, research and catalog write access
 }
 ```
 
-The observation window is 10 to 600 seconds. The recording must have at least
+The observation window is 10 to 86,390 seconds. The recording must have at least
 ten additional seconds remaining when the worker claims the job. The worker
 and server must share the same private jobs filesystem with hard links.
 The child receives a read-only file containing instrument definitions,
 exchange trading statuses, heartbeats and best quotes derived from exchange
 depth. REST snapshots never drive fills. A lost heartbeat or stopped recorder
-fails the session. A quiet stream with zero delivered quotes reports
-`execution_valid=false`. A recorder heartbeat alone says nothing about market
-activity. The strategy is free to request shutdown before the deadline.
+fails the session. A session reports `execution_valid=false` if any instrument
+requested via a quote subscription received no fresh quotes, even if another
+leg filled. `missing_quotes` lists those instruments. `quote_coverage` reports
+the first and last exchange event, largest interval between accepted events
+and counts of stale or invalid and out-of-order observations per instrument.
+These counts cover the full session, including subscriptions later removed.
+They do not guarantee simultaneous liquidity or a complete order book.
+Check `requested_seconds`, `elapsed_ms` and `window_complete` for early shutdown.
+A long session occupies a worker slot. Size the recording for queue and startup
+delays. The recording event limit and the 128 MiB feed limit still apply.
+Longer observations do not add clearing or funding to simulated balances.
 
 Inspect `backtest.result` and the `order_events` and `fills` artifacts.
 Treat results as untrusted. Cancel via `backtest.stop`. A new observation

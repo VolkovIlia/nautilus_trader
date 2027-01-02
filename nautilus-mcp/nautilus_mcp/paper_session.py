@@ -22,6 +22,7 @@ import asyncio
 import json
 import time
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import BinaryIO
@@ -128,6 +129,49 @@ class _Config(DataClientConfig):
         self.listings = listings
 
 
+@dataclass
+class _Coverage:
+    first: int = 0
+    last: int = 0
+    receipt: int = 0
+    gap: int = 0
+    stale: int = 0
+    reordered: int = 0
+
+    def accept(self, quote: QuoteTick, now: int) -> bool:
+        """
+        Keep exchange time monotone while allowing successive equal-time updates.
+        """
+        stamp = quote.ts_event
+        if not 0 < stamp <= quote.ts_init <= now or now - stamp > MAX_AGE_NS:
+            self.stale += 1
+            return False
+
+        if stamp < self.last or quote.ts_init <= self.receipt:
+            self.reordered += 1
+            return False
+
+        if self.last:
+            self.gap = max(self.gap, stamp - self.last)
+        else:
+            self.first = stamp
+        self.last = stamp
+        self.receipt = quote.ts_init
+        return True
+
+    def report(self) -> dict:
+        """
+        Preserve nanosecond precision for JSON consumers.
+        """
+        return {
+            "first_event_ns": str(self.first) if self.first else None,
+            "last_event_ns": str(self.last) if self.last else None,
+            "max_gap_ns": str(self.gap) if self.first else None,
+            "invalid_or_stale": self.stale,
+            "out_of_order": self.reordered,
+        }
+
+
 class _Client(MarketDataClient):
     def consume(self, feed: BinaryIO, last: float) -> float:
         """
@@ -148,7 +192,7 @@ class _Client(MarketDataClient):
             elif "quote" in frame:
                 quote = QuoteTick.from_dict(frame["quote"])
                 key = quote.instrument_id
-                if key not in self.keys or not 0 <= time.time_ns() - quote.ts_event <= MAX_AGE_NS:
+                if key not in self.keys or not self.coverage[key].accept(quote, time.time_ns()):
                     self.skipped += 1
                     continue
                 self._handle_data(quote)
@@ -205,7 +249,9 @@ class _Client(MarketDataClient):
         pass
 
     async def _subscribe_quotes(self, command: SubscribeQuotes) -> None:
-        self.keys.update(command.instrument_ids)
+        for key in command.instrument_ids:
+            self.keys.add(key)
+            self.coverage.setdefault(key, _Coverage())
 
     async def _unsubscribe_quotes(self, command: UnsubscribeQuotes) -> None:
         self.keys.difference_update(command.instrument_ids)
@@ -230,6 +276,7 @@ class _Factory(DataClientFactory):
         client.futures = {x.id: x for x in config.listings if isinstance(x, FuturesContract)}
         client.keys = set()
         client.counts = {}
+        client.coverage = {}
         client.skipped = 0
         _Factory.client = client
         return client
@@ -344,6 +391,7 @@ async def _pump(node: LiveNode, feed: BinaryIO, seconds: int, errors: list) -> d
                 last = client.consume(feed, last)
             await asyncio.wait([task], timeout=0.01)
     finally:
+        finished = time.monotonic()
         handle.stop()
         await task
 
@@ -352,12 +400,17 @@ async def _pump(node: LiveNode, feed: BinaryIO, seconds: int, errors: list) -> d
 
     if client is None:
         raise ValueError("No paper feed")
-    return _report(cache, client, margins, previous)
+    result = _report(cache, client, margins, previous)
+    result["metrics"]["requested_seconds"] = seconds
+    result["metrics"]["window_complete"] = finished >= deadline
+    result["metrics"]["elapsed_ms"] = int((finished - began) * 1000)
+    return result
 
 
 def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict | None) -> dict:
     counts = client.counts
-    skipped = client.skipped
+    coverage = {str(k): row.report() for k, row in client.coverage.items()}
+    missing = sorted(coverage.keys() - counts.keys())
     events = [event.to_dict() for order in cache.orders() for event in order.events()]
     events.sort(key=lambda e: e["ts_init"])
     fills = [e for e in events if e["type"] == "OrderFilled"]
@@ -379,13 +432,15 @@ def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict |
             "mode": "paper",
             "source": "tbank_exchange_stream",
             "quotes": counts,
-            "skipped_quotes": skipped,
+            "skipped_quotes": client.skipped,
+            "quote_coverage": coverage,
+            "missing_quotes": missing,
             "orders": len(cache.orders()),
             "fills": len(fills),
             "denied_orders": len(denied),
             "rejected_orders": len(rejected),
             "denial_reasons": [e["reason"] for e in denied],
-            "execution_valid": bool(counts) and not denied and not rejected,
+            "execution_valid": bool(counts) and not missing and not denied and not rejected,
         },
         "artifacts": artifacts,
     }

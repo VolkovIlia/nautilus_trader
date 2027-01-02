@@ -28,6 +28,8 @@ PAPER_FEE = Decimal("0.0005")
 MAX_AGE_NS = 5_000_000_000
 
 
+# A recording can last a day. Reserve the existing ten-second startup buffer.
+PaperSeconds = Annotated[int, Field(strict=True, ge=10, le=86_390)]
 ExitUnits = Annotated[int, Field(strict=True, ge=1, le=100_000_000)]
 
 

@@ -42,6 +42,7 @@ from pydantic import model_validator
 
 from nautilus_mcp.history import READ
 from nautilus_mcp.native_run import RunSettings
+from nautilus_mcp.paper_limits import PaperSeconds
 from nautilus_mcp.research_data import ResolvedData
 from nautilus_trader.trading import IndicatorRules
 
@@ -204,7 +205,7 @@ class PaperSession(BaseModel, extra="forbid", frozen=True):
     """
 
     record_id: JobId
-    seconds: int = Field(strict=True, ge=10, le=600)
+    seconds: PaperSeconds
     cash_rub: str = Field(pattern=r"^[1-9][0-9]{0,8}$")
 
     def directory(self, jobs: Path, owner: str) -> Path:
