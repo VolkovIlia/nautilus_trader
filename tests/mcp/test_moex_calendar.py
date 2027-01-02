@@ -1301,15 +1301,18 @@ def test_plaza_paper_panel(tmp_path: Path, case: str) -> None:
 
 
 @pytest.mark.parametrize("mode", ["node", "engine"])
+@pytest.mark.parametrize("interim", [True, False])
 def test_exit_before_daily_fixing(
     tmp_path: Path,
     mode: str,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    interim: bool,
 ) -> None:
     """
     Intraday variation alone creates no dividend entitlement.
     """
-    cal = _intraday(tmp_path)
+    cal = _intraday(tmp_path) if interim else _calendar(tmp_path)
     config = _config()
     config["boundaries"] = [str(T + n * D) for n in (10, 18)]
     config["chain"] = [str(ids[1])]
@@ -1321,5 +1324,9 @@ def test_exit_before_daily_fixing(
     assert metrics["open_positions"] == 0
     assert metrics["funding_debit_nanos"] == "0"
     assert metrics["dividend_credit_nanos"] == "0"
-    assert any(int(row["variation_nanos"]) for row in report["artifacts"]["clearing_postings"])
+    variation = any(int(row["variation_nanos"]) for row in report["artifacts"]["clearing_postings"])
+    assert variation is interim
+    assert metrics["max_sampled_collateral_nanos"] == ("330000000000" if interim else "0")
+    # Both legs (150 + 180 RUB), the closing buy reserve (150) and its fee (1).
+    assert metrics["max_committed_collateral_nanos"] == "481000000000"
     assert metrics["pending_perpetual_carry"] is False

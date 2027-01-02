@@ -4613,13 +4613,16 @@ def test_mixed_share_order_lot_and_recovery(lot: int, quantity: int) -> None:
     finally:
         engine.dispose()
 
+    peak = expected["accounts"][0]["max_committed_collateral_nanos"]
     if lot != 10 or quantity != 10:
+        assert peak == "0"
         assert original.accepted == original.expired == []
         assert len(original.denied) == 1
         reason = "lot size" if lot != 10 else "invalid dated cash order economics"
         assert reason in original.denied[0]
         return
 
+    assert peak == "100000000000"
     assert original.accepted == original.expired == [equity.id]
     assert original.denied == []
     _, (changed,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE | {"lot": 1}]), 100)

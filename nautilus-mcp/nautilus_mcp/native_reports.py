@@ -389,6 +389,7 @@ def _scheduled(
         closing_cash_nanos=final["cash_nanos"],
         closing_equity_nanos=final["equity_nanos"],
         max_sampled_collateral_nanos=str(max(int(s["required_collateral_nanos"]) for s in samples)),
+        max_committed_collateral_nanos=report.get("max_committed_collateral_nanos"),
     )
     positions = portfolio.dated_positions(StrategyId(context["calendar"]["strategy_id"]))
     artifacts["positions"] = [

@@ -1084,8 +1084,12 @@ Read `moex_samples`, `margin_calls`, `clearing_postings`, `perpetual_fixings`
 and `fills` with `backtest.artifacts`. The per-contract fixings are input
 evidence. The postings are actual cash effects from the native journal.
 Positive funding debits reduce cash. Liquidation fills appear separately
-in the margin calls. Use `moex_performance` for the shared ledger. Peak
-sampled collateral may miss intraday highs between observations.
+in the margin calls. Use `moex_performance` for the shared ledger. Compare
+`max_sampled_collateral_nanos` at portfolio observations with
+`max_committed_collateral_nanos` across those observations and acknowledged
+wallet changes, including temporary order reserves. The latter excludes
+rejected changes and intermediate calculations within an atomic update.
+It is null for older engines or runs restored without peak history.
 The portfolio reports open dated positions, with lifetime position counts
 unavailable. Check `pending_perpetual_carry` even after closing the spread.
 Only daily fixings update dividend entitlement. Intraday variation alone

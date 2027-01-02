@@ -1202,6 +1202,9 @@ pub struct MixedRunReport {
     pub account: AccountId,
     pub revision: u64,
     pub samples: Vec<MixedAccountSnapshot>,
+    /// Peak required base-currency collateral at acknowledged wallet updates and
+    /// portfolio observations. Unknown after recovery from a legacy checkpoint.
+    pub max_committed_collateral_nanos: Option<i128>,
     pub clearing_postings: Vec<ClearingPosting>,
     pub failed: bool,
     pub cash_default_nanos: Option<i128>,
@@ -1264,6 +1267,7 @@ impl MixedRunReport {
 
 #[derive(Clone, Debug)]
 struct Ledger {
+    max_committed_collateral_nanos: Option<i128>,
     sessions: super::replay_sessions::ReplaySessions,
     projection: FinancialProjection,
     orders: FuturesOrderReservations,
@@ -1289,6 +1293,14 @@ struct Ledger {
     margin_policy: Option<MixedMarginPolicy>,
     margin_calls: Vec<MixedMarginCall>,
     fx_margin_clock: Option<UnixNanos>,
+}
+
+impl Ledger {
+    fn observe_collateral(&mut self, required: i128) {
+        if let Some(peak) = &mut self.max_committed_collateral_nanos {
+            *peak = (*peak).max(required);
+        }
+    }
 }
 
 // The original intent retains the submitted quantity. Only the financial
@@ -1351,6 +1363,8 @@ fn validate_remaining_reservation(
 #[serde(deny_unknown_fields)]
 struct MixedCoreCheckpoint {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_committed_collateral_nanos: Option<i128>,
     #[serde(
         default,
         skip_serializing_if = "super::replay_sessions::ReplaySessions::is_empty"
@@ -2422,6 +2436,7 @@ impl DatedMixedModule {
             amount_nanos: 0,
         }));
         let initial = Ledger {
+            max_committed_collateral_nanos: Some(0),
             sessions: super::replay_sessions::ReplaySessions::default(),
             projection: FinancialProjection::new(
                 scope.clone(),
@@ -2639,6 +2654,7 @@ impl DatedMixedModule {
                 .orders
                 .capture_recovery_package(&ledger.projection, &self.book, at)?;
         let checkpoint = MixedCoreCheckpoint {
+            max_committed_collateral_nanos: ledger.max_committed_collateral_nanos,
             version: if ledger.sessions.is_empty() { 3 } else { 4 },
             sessions: ledger.sessions.clone(),
             at,
@@ -3022,7 +3038,18 @@ impl DatedMixedModule {
             .filter(|lock| lock.amount_nanos != 0)
             .map(native)
             .collect::<anyhow::Result<Vec<_>>>()?;
+        if let Some(peak) = checkpoint.max_committed_collateral_nanos {
+            anyhow::ensure!(
+                peak >= collateral.required.amount_nanos
+                    && checkpoint
+                        .samples
+                        .iter()
+                        .all(|sample| { peak >= sample.collateral.required.amount_nanos }),
+                "mixed collateral peak below observed requirement"
+            );
+        }
         let ledger = Ledger {
+            max_committed_collateral_nanos: checkpoint.max_committed_collateral_nanos,
             sessions: checkpoint.sessions,
             projection,
             orders,
@@ -3658,6 +3685,7 @@ impl DatedMixedModule {
         let collateral = next
             .orders
             .collateral(&next.projection, &self.book, next_at)?;
+        next.observe_collateral(collateral.required.amount_nanos);
         let (initial, maintenance) = collateral.native_cash_locks()?;
         let initial = native(initial)?;
         let maintenance = native(maintenance)?;
@@ -4025,6 +4053,7 @@ impl DatedMixedModule {
         Ok((
             head,
             MixedRunReport {
+                max_committed_collateral_nanos: ledger.max_committed_collateral_nanos,
                 account: self.account,
                 revision: ledger.projection.revision(),
                 clearing_postings: ledger.projection.clearing_postings().to_vec(),
@@ -5172,6 +5201,8 @@ impl DatedMixedModule {
         let cash = self.cash(next)?;
         anyhow::ensure!(cash.amount_nanos >= 0, "negative mixed native wallet");
         let collateral = next.orders.collateral(&next.projection, &self.book, at)?;
+        // Pending ledger changes become visible only after wallet acknowledgement.
+        next.observe_collateral(collateral.required.amount_nanos);
         let (initial_lock, maintenance_lock) = collateral.native_cash_locks()?;
         let initial = native(initial_lock)?;
         let maintenance = native(maintenance_lock)?;
@@ -7968,6 +7999,7 @@ impl SimulationModule for DatedMixedModule {
     fn mixed_run_report(&self) -> Option<MixedRunReport> {
         let state = self.state.borrow();
         Some(MixedRunReport {
+            max_committed_collateral_nanos: state.committed.max_committed_collateral_nanos,
             account: self.account,
             revision: state.committed.projection.revision(),
             samples: state.samples.clone(),
@@ -8109,6 +8141,9 @@ impl SimulationModule for DatedMixedModule {
             state.failed = true;
             return Err(e.context("mixed opening checkpoint failed"));
         }
+        state
+            .committed
+            .observe_collateral(sample.collateral.required.amount_nanos);
         state.samples.push(sample);
         state.opened = true;
         #[cfg(unix)]
@@ -8144,6 +8179,9 @@ impl SimulationModule for DatedMixedModule {
             self.max_mark_age_ns,
             self.valuation_inventory(),
         )?;
+        state
+            .committed
+            .observe_collateral(value.collateral.required.amount_nanos);
         state.committed.sampled_orders = None;
         state.samples.push(value);
         state.next_sample += 1;
@@ -12964,9 +13002,27 @@ mod tests {
             ],
         })
         .unwrap();
-        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let mut reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
         assert_eq!(reserved.projection.revision(), 0);
-        let partial = module.stage(&reserved, 3_u64.into()).unwrap();
+        module
+            .wallet_update(&module.initial, &mut reserved, 2_u64.into())
+            .unwrap();
+        assert_eq!(
+            reserved.max_committed_collateral_nanos,
+            Some(money(202).amount_nanos)
+        );
+        assert_eq!(
+            module
+                .state
+                .borrow()
+                .committed
+                .max_committed_collateral_nanos,
+            Some(0)
+        );
+        let mut partial = module.stage(&reserved, 3_u64.into()).unwrap();
+        module
+            .wallet_update(&reserved, &mut partial, 3_u64.into())
+            .unwrap();
         assert_eq!(
             partial.projection.balance(currency),
             Some(money(209).amount_nanos)
@@ -13090,6 +13146,10 @@ mod tests {
             let (done, report) = module.resume_latest_core(directory.path(), 3, 10).unwrap();
             assert_eq!(done, final_head);
             assert!(report.complete);
+            assert_eq!(
+                report.max_committed_collateral_nanos,
+                Some(money(202).amount_nanos)
+            );
             assert_eq!(report.revision, 2);
             assert!(module.resume_latest_core(directory.path(), 3, 0).is_err());
             assert!(
@@ -13126,6 +13186,22 @@ mod tests {
         );
         let mut malformed: MixedCoreCheckpoint = serde_json::from_slice(&bytes).unwrap();
         assert!(malformed.auto_match.contains_key(&instrument));
+        let mut legacy: MixedCoreCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        legacy.max_committed_collateral_nanos = None;
+        let old_bytes = serde_json::to_vec(&legacy).unwrap();
+        let old_digest = blake3::hash(&old_bytes).to_hex().to_string();
+        let (old, ..) = module
+            .decode_core_checkpoint(&old_bytes, &old_digest, 1, at)
+            .unwrap();
+        assert_eq!(old.max_committed_collateral_nanos, None);
+        legacy.max_committed_collateral_nanos = Some(0);
+        let invalid = serde_json::to_vec(&legacy).unwrap();
+        let invalid_digest = blake3::hash(&invalid).to_hex().to_string();
+        assert!(
+            module
+                .verify_core_checkpoint(&invalid, &invalid_digest, 1, at)
+                .is_err()
+        );
         let mut bad_report: MixedCoreCheckpoint = serde_json::from_slice(&bytes).unwrap();
         bad_report.published = bad_report.notifications.len() + 1;
         let bad_report = serde_json::to_vec(&bad_report).unwrap();

@@ -112,6 +112,7 @@ pub(crate) fn mixed_reports_json(
             "account": report.account.to_string(), "revision": report.revision.to_string(),
             "complete": report.complete, "failed": report.failed,
             "cash_default_nanos": report.cash_default_nanos.map(|v| v.to_string()),
+            "max_committed_collateral_nanos": report.max_committed_collateral_nanos.map(|v| v.to_string()),
             "margin_calls": report.margin_calls.iter().map(|call| json!({
                 "at_ns": call.at.as_u64().to_string(),
                 "before_cash_nanos": call.before_cash_nanos.to_string(),

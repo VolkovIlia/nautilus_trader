@@ -162,6 +162,7 @@ def test_mixed_cash_flows_change_equity_without_creating_drawdown() -> None:
         engine.run(start=day, end=3 * day)
         report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
         assert report["complete"]
+        assert report["max_committed_collateral_nanos"] == "0"
         assert report["samples"][1]["equity_nanos"] == "499999999999"
         assert report["samples"][1]["net_transfers_nanos"] == "-500000000001"
         assert report["samples"][2]["net_transfers_nanos"] == "0"

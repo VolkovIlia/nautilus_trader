@@ -3359,6 +3359,15 @@ strings in nanounits. The signed `net_nanos` already includes
 A zero quantity can still have a dividend credit for a previously closed
 cycle. Never apply the reported amounts to the wallet again.
 
+The same report exposes `max_committed_collateral_nanos` in Rust and
+Python. It records the largest required collateral in base currency across
+acknowledged wallet changes and portfolio samples, including order reserves
+that disappear before the next sample. A rejected change or a temporary
+state inside one atomic operation cannot increase it. This is a cash
+requirement, which can include non-futures obligations in a mixed account.
+A legacy checkpoint without this history yields `None` in Rust and `null`
+in JSON even after additional observations.
+
 See the [Python calendar spread example](../../../examples/live/russian/calendar_spread.py)
 and [research workflow](../../../nautilus-mcp/README.md#moex-futures-spreads)
 for a fill-dependent roll using individual contract books on one account.
