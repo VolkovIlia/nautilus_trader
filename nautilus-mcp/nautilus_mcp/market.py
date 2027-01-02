@@ -484,6 +484,30 @@ def _candle_window(
     return start, end, period
 
 
+SummaryRequest = IssueWindow | Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+
+
+def _summary_span(interval: Interval) -> int:
+    return MAX_HOURLY_SPAN if interval == "1-HOUR" else MAX_SUMMARY_CANDLES * PERIOD_NS[interval]
+
+
+def _listing_window(
+    card: MoexFuturesDescription | MoexOptionDescription,
+    interval: Interval,
+    cutoff: int,
+) -> tuple[int, int]:
+    if isinstance(card, MoexOptionDescription):
+        first, last = card.listed_from, card.listed_till
+    else:
+        first, last = card.first_trade_date, card.last_trade_date
+    left = datetime.fromisoformat(first).replace(tzinfo=MOSCOW)
+    right = datetime.fromisoformat(last).replace(tzinfo=MOSCOW) + timedelta(days=1)
+    period = PERIOD_NS[interval]
+    end = min(int(right.timestamp()) * SECOND, cutoff - cutoff % period)
+    start = max(int(left.timestamp()) * SECOND, end - _summary_span(interval))
+    return start, end
+
+
 class BarSummary(BaseModel):
     """
     Aggregate observed candles only, in exchange price and contract units.
@@ -491,6 +515,8 @@ class BarSummary(BaseModel):
 
     secid: str
     status: Literal["ok", "empty", "outside_listing", "unavailable", "timeout"]
+    window_start_ns: str | None = None
+    window_end_ns: str | None = None
     bars: int | None = None
     first_ns: str | None = None
     last_ns: str | None = None
@@ -567,20 +593,29 @@ async def _issue_summary(
     client: MoexHistoryClient,
     board: Literal["RFUD", "ROPD"],
     interval: Interval,
-    request: IssueWindow,
+    request: SummaryRequest,
+    cutoff: int,
 ) -> BarSummary:
-    start, end = int(request.start_ns), int(request.end_ns)
+    secid = request if isinstance(request, str) else request.secid
     try:
-        card, listing = await _describe(client, board, request.secid)
+        card, listing = await _describe(client, board, secid)
+        if isinstance(request, str):
+            start, end = _listing_window(card, interval, cutoff)
+        else:
+            start, end = int(request.start_ns), int(request.end_ns)
         try:
             card.check_bar_window(start, end, time.time_ns())
         except ValueError:
-            return BarSummary(secid=request.secid, status="outside_listing")
+            return BarSummary(secid=secid, status="outside_listing")
         kind = BarType.from_str(f"{card.instrument_id}-{interval}-LAST-EXTERNAL")
         page = await _issue_bars(client, listing, kind, (start, end), interval)
-        return _summarize(page)
+        result = _summarize(page)
+        result.window_start_ns = str(start)
+        result.window_end_ns = str(end)
     except (OSError, ValueError, RuntimeError, TypeError, OverflowError):
-        return BarSummary(secid=request.secid, status="unavailable")
+        return BarSummary(secid=secid, status="unavailable")
+    else:
+        return result
 
 
 class HistoricalBars(BaseModel):
@@ -1002,29 +1037,28 @@ class _MarketReader:
         self,
         board: Literal["RFUD", "ROPD"],
         interval: Literal["1-MINUTE", "10-MINUTE", "1-HOUR"],
-        windows: Annotated[list[IssueWindow], Field(min_length=1, max_length=12)],
+        windows: Annotated[list[SummaryRequest], Field(min_length=1, max_length=12)],
     ) -> IssueSummaries:
         """
         Compare up to 12 MOEX issue windows in one call without returning candle rows.
 
-        Send one window per issue. Each (start_ns, end_ns] covers up to 366 days hourly
-        or 744 intraday intervals within that listing. Pagination is automatic. Retry
-        only failed windows. For custom hourly statistics, use research.run_python with
-        data.iss_hourly directly. Never loop through individual candle pages.
+        Prefer windows=["MXZ6", "GDH7", "SiU6"] for a scan. The server resolves each
+        listing and takes its latest completed intervals at a common cutoff. No lookup
+        calls needed. For exact dates send objects with secid, start_ns and end_ns. Each
+        (start_ns, end_ns] covers up to 366 days hourly or 744 intraday intervals within
+        that listing. Pagination is automatic. Retry only failed windows. For custom
+        hourly statistics, use research.run_python with data.iss_hourly directly. Never
+        loop through individual candle pages.
 
         """
         if len(set(windows)) != len(windows):
             raise ValueError("Duplicate issue window")
 
+        cutoff = time.time_ns()
+
         for item in windows:
-            _candle_window(
-                item.start_ns,
-                item.end_ns,
-                interval,
-                MAX_HOURLY_SPAN
-                if interval == "1-HOUR"
-                else MAX_SUMMARY_CANDLES * PERIOD_NS[interval],
-            )
+            if isinstance(item, IssueWindow):
+                _candle_window(item.start_ns, item.end_ns, interval, _summary_span(interval))
 
         if self._summary_lock.locked():
             raise ValueError("MOEX summary in progress")
@@ -1032,11 +1066,14 @@ class _MarketReader:
         async with self._summary_lock:
             client = MoexHistoryClient(timeout_secs=8)
             slots = asyncio.Semaphore(4)
-            results = [BarSummary(secid=item.secid, status="timeout") for item in windows]
+            results = [
+                BarSummary(secid=item if isinstance(item, str) else item.secid, status="timeout")
+                for item in windows
+            ]
 
-            async def collect(index: int, item: IssueWindow) -> None:
+            async def collect(index: int, item: SummaryRequest) -> None:
                 async with slots:
-                    results[index] = await _issue_summary(client, board, interval, item)
+                    results[index] = await _issue_summary(client, board, interval, item, cutoff)
 
             try:
                 async with asyncio.timeout(20), asyncio.TaskGroup() as group:

@@ -29,6 +29,7 @@ from nautilus_trader.model import QuoteTick
 # is taken from the child. The worker owns both endpoints of the input link.
 PAPER_READY = "NAUTILUS-PAPER-READY-1\n"
 MARGIN_AGE_NS = 120_000_000_000
+MARGIN_DEADLINE = "nautilus.futures_margin_valid_through_ns.v1"
 MARGIN_KEY = "nautilus.futures_margin_per_lot.v1"
 PAPER_FEE = Decimal("0.0005")
 MAX_AGE_NS = 5_000_000_000
@@ -37,6 +38,21 @@ MAX_AGE_NS = 5_000_000_000
 # A recording can last a day. Reserve the existing ten-second startup buffer.
 PaperSeconds = Annotated[int, Field(strict=True, ge=10, le=86_390)]
 ExitUnits = Annotated[int, Field(strict=True, ge=1, le=100_000_000)]
+
+
+def margin_deadline(row: dict) -> int:
+    """
+    Limit per-lot observations by receipt age, expiry and any stricter provider bound.
+    """
+    info = row.get("info") or {}
+    deadline = min(row["ts_init"] + MARGIN_AGE_NS, row["expiration_ns"] - 1)
+
+    if MARGIN_DEADLINE in info:
+        bound = info[MARGIN_DEADLINE]
+        if type(bound) is not int or bound < 0:
+            raise ValueError("Invalid collateral deadline")
+        deadline = min(deadline, bound)
+    return deadline
 
 
 def matches_exit_lot(units: int | None, lot: str | None, available: Decimal) -> bool:

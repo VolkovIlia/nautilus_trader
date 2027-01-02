@@ -43,6 +43,7 @@ from pydantic import TypeAdapter
 from nautilus_mcp.catalog_write import principal
 from nautilus_mcp.history import DATA_TYPES
 from nautilus_mcp.history import READ
+from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import depth_row
 from nautilus_mcp.history import trade_row
 from nautilus_mcp.jobs import WRITE
@@ -57,6 +58,8 @@ from nautilus_mcp.moex_archive import verify_perpetual_archive
 from nautilus_mcp.moex_calendar import _payment
 from nautilus_mcp.paper_clearing import confirmed_panel
 from nautilus_mcp.paper_limits import best_quote
+from nautilus_mcp.recorded_margin import margin_at
+from nautilus_mcp.recorded_margin import record_margin
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import SeriesSpec
 from nautilus_mcp.research_data import _validate_files
@@ -1102,6 +1105,12 @@ class _PaperFeeds:
             return
         self.checked = now
 
+        if not self.subscribed:
+            self.futures = [key for key in actor.keys if str(key).endswith("-SPBFUT.MOEX")]
+            if self.futures:
+                actor.subscribe_instrument(self.futures, client_id=TBANK_CLIENT_ID)
+            self.subscribed = True
+
         for path in self.root.glob("paper-*.ndjson"):
             if path in self.active:
                 continue
@@ -1111,11 +1120,6 @@ class _PaperFeeds:
             except OSError:
                 continue
 
-            if not self.subscribed:
-                self.futures = [key for key in actor.keys if str(key).endswith("-SPBFUT.MOEX")]
-                if self.futures:
-                    actor.subscribe_instrument(self.futures, client_id=TBANK_CLIENT_ID)
-                self.subscribed = True
             listings = self._listings(actor)
             self.active[path] = time.time_ns()
             self.send({"listings": listings, "book_type": "L2_MBP"}, path)
@@ -1140,10 +1144,16 @@ class _DepthRecorder(_Capture, DataActor):
 
     def on_instrument(self, instrument: object) -> None:
         """
-        Forward refreshed broker collateral only to live futures sessions.
+        Record refreshed broker collateral and forward it to attached sessions.
         """
+        if self.failed or self.at_limit():
+            return
+
         if isinstance(instrument, FuturesContract) and instrument.id in self.feeds.futures:
+            self.failed = True
+            record_margin(self.root, self.progress, instrument)
             self.feeds.send({"future": instrument.to_dict()})
+            self.failed = False
 
     def on_instrument_status(self, status: InstrumentStatus) -> None:
         if self.failed or self.at_limit():
@@ -1221,6 +1231,10 @@ class _DepthRecorder(_Capture, DataActor):
         definitions = [self.cache.instrument(key) for key in self.keys]
         if any(item is None for item in definitions):
             return
+
+        for item in definitions:
+            if isinstance(item, FuturesContract):
+                record_margin(self.root, self.progress, item)
         self.catalog.write_instruments(definitions)
         if self.fallback:
             self.fallback.capture.catalog.write_instruments(definitions)
@@ -1601,6 +1615,7 @@ class _Recording:
         self,
         record_id: JobId,
         wait_seconds: WaitSeconds = 0,
+        margin_at_ns: Nanos | None = None,
     ) -> dict[str, JsonValue]:
         """
         Read broker acknowledgements, raw book frames, errors and capture counts.
@@ -1618,8 +1633,19 @@ class _Recording:
         receipt_gaps_ns compares the first new receipt with the prior published endpoint
         per stream. Missing endpoints yield null. Check data_source before replay.
 
+        margin_observations reports the latest T-Bank sandbox initial margin per lot.
+        For a compact historical lookup supply margin_at_ns (UTC nanoseconds as a
+        string). Only observations already captured and still valid are returned.
+        Unavailable legs have no usable observation. No portfolio offsets.
+
         """
         root = self.directory(record_id)
+
+        if margin_at_ns is not None:
+            if wait_seconds:
+                raise ValueError("Historical margin cannot wait for future observations")
+            keys = _recorded_ids(self.read(root))
+            return await asyncio.to_thread(margin_at, root, keys, int(margin_at_ns))
         worker = self.worker
         deadline = time.monotonic() + wait_seconds
         while worker and self.active == root and worker.is_alive():

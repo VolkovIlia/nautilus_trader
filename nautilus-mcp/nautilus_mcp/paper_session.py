@@ -31,11 +31,12 @@ from typing import BinaryIO
 
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import _prepare
-from nautilus_mcp.paper_limits import MARGIN_AGE_NS
+from nautilus_mcp.paper_limits import MARGIN_DEADLINE
 from nautilus_mcp.paper_limits import MARGIN_KEY
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import PAPER_FEE
 from nautilus_mcp.paper_limits import best_quote
+from nautilus_mcp.paper_limits import margin_deadline
 from nautilus_trader.adapters.sandbox import ConfiguredSandboxExecutionClientFactory
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
@@ -88,21 +89,14 @@ _FRAME_LIMIT = 1048576
 
 _RUB = Currency.from_str("RUB")
 _VENUE = Venue("MOEX")
-_MARGIN_DEADLINE = "nautilus.futures_margin_valid_through_ns.v1"
 
 
 def _future(row: dict) -> FuturesContract:
     # Preserve stricter broker deadlines. The native RiskEngine rejects new
     # exposure after this instant without blocking position reductions.
     info = dict(row.get("info") or {})
-    deadline = min(row["ts_init"] + MARGIN_AGE_NS, row["expiration_ns"] - 1)
-
-    if _MARGIN_DEADLINE in info:
-        bound = info[_MARGIN_DEADLINE]
-        if type(bound) is not int or bound < 0:
-            raise ValueError("Invalid collateral deadline")
-        deadline = min(deadline, bound)
-    info[_MARGIN_DEADLINE] = deadline
+    deadline = margin_deadline(row)
+    info[MARGIN_DEADLINE] = deadline
     item = FuturesContract.from_dict(row | {"info": info})
     now = time.time_ns()
 
@@ -603,7 +597,7 @@ def _margin(cache: Cache, client: _Client) -> dict:
             **required,
             "multiplier": str(item.multiplier),
             "received_ns": str(item.ts_init),
-            "valid_through_ns": str(item.info[_MARGIN_DEADLINE]),
+            "valid_through_ns": str(item.info[MARGIN_DEADLINE]),
         }
 
     return {

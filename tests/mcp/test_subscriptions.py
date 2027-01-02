@@ -1532,3 +1532,120 @@ def test_one_sided_pair(
     catalog = ParquetDataCatalog(str(worker))
     assert len(catalog.query_order_book_depths(list(map(str, keys)), start, start + 20)) == 4
     assert len(catalog.query_quotes(list(map(str, keys)))) == (1 if late_quote else 2)
+
+
+@pytest.mark.asyncio
+async def test_margin_history_without_paper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Query both broker sides only after capture and while valid.
+    """
+    from nautilus_mcp import recorded_margin
+    from nautilus_mcp.paper_limits import MARGIN_DEADLINE
+    from test_paper_session import GOLD
+    from test_paper_session import _definition
+
+    from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+    from nautilus_trader.model import FuturesContract
+
+    service = recording._Recording(
+        tmp_path / "jobs.db",
+        Mock(),
+        SecretStr("test"),
+        Mock(),
+        remote=True,
+    )
+
+    monkeypatch.setattr(recording, "principal", lambda **_: "first")
+    record_id = "1" * 32
+    root = service.directory(record_id)
+    root.mkdir(parents=True)
+    state = {"status": "empty", "limit": 5, "series": {str(GOLD): recording._empty_series()}}
+    actor = recording._DepthRecorder([GOLD], root, state)
+    client = Mock(keys=[GOLD])
+    actor.feeds.update(10, client)
+    client.subscribe_instrument.assert_called_once_with([GOLD], client_id=TBANK_CLIENT_ID)
+    assert not actor.feeds.active
+    stamp = time.time_ns() - 300_000_000_000
+    clock = Mock()
+    monkeypatch.setattr(recorded_margin, "time", clock)
+    clock.time_ns.return_value = stamp + 10
+    first = FuturesContract.from_dict(_definition(GOLD, stamp, stamp))
+    actor.on_instrument(first)
+    actor.on_instrument(first)
+    second = _definition(GOLD, stamp, stamp + 100, "1450.00")
+    second["info"][MARGIN_DEADLINE] = stamp + 200
+    clock.time_ns.return_value = stamp + 110
+    actor.on_instrument(FuturesContract.from_dict(second))
+    recording._save(root, state)
+    clock.time_ns.return_value = time.time_ns()
+    server = FastMCP()
+    method = "market.record_status"
+    server.tool(name=method)(service.record_status)
+    async with create_connected_server_and_client_session(server) as session:
+        args = {"record_id": record_id}
+        current = (await session.call_tool(method, args)).structuredContent
+        latest = current["margin_observations"][str(GOLD)]
+        assert latest["count"] == 2
+        assert latest["buy_rub"] == "1450.00"
+
+        for offset, buy in [
+            (9, None),
+            (10, "1000.00"),
+            (109, "1000.00"),
+            (110, "1450.00"),
+            (200, "1450.00"),
+            (201, None),
+        ]:
+            query = args | {"margin_at_ns": str(stamp + offset)}
+            row = (await session.call_tool(method, query)).structuredContent
+            assert row["unavailable"] == ([] if buy else [str(GOLD)])
+            if not buy:
+                assert row["contracts"] == {}
+                continue
+            receipt = row["contracts"][str(GOLD)]
+            assert receipt["buy_rub"] == buy
+            assert receipt["sell_rub"] == "2500.00"
+            assert int(receipt["captured_ns"]) <= stamp + offset
+        assert (await session.call_tool(method, query | {"wait_seconds": 1})).isError
+        monkeypatch.setattr(recording, "principal", lambda **_: "second")
+        assert (await session.call_tool(method, query)).isError
+
+
+def test_margin_observation_integrity(tmp_path: Path) -> None:
+    """
+    Reject conflicting timestamps, modified rates and unsafe archive paths.
+    """
+    from nautilus_mcp.paper_limits import MARGIN_KEY
+    from nautilus_mcp.recorded_margin import margin_at
+    from nautilus_mcp.recorded_margin import record_margin
+    from test_paper_session import GOLD
+    from test_paper_session import _definition
+
+    from nautilus_trader.model import FuturesContract
+
+    stamp = time.time_ns()
+    first = FuturesContract.from_dict(_definition(GOLD, stamp, stamp))
+    state = {}
+    record_margin(tmp_path, state, first)
+    with pytest.raises(ValueError, match="Conflicting"):
+        record_margin(
+            tmp_path,
+            state,
+            FuturesContract.from_dict(_definition(GOLD, stamp, stamp, "12")),
+        )
+    catalog = ParquetDataCatalog(str(tmp_path / "margin"))
+    row = catalog.instruments()[0].to_dict()
+    row["info"][MARGIN_KEY]["buy"] = "1"
+    damaged = tmp_path / "damaged"
+    (damaged / "margin").mkdir(parents=True)
+    ParquetDataCatalog(str(damaged / "margin")).write_instruments([FuturesContract.from_dict(row)])
+    with pytest.raises(ValueError, match="receipt"):
+        margin_at(damaged, [str(GOLD)], time.time_ns())
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / "margin").symlink_to(tmp_path / "margin", target_is_directory=True)
+    with pytest.raises(ValueError, match="directory"):
+        margin_at(linked, [str(GOLD)], time.time_ns())

@@ -774,6 +774,20 @@ count. The latest status describes the last observed session. A ping does
 not establish fresh liquidity. Dealer trading can coexist with a paused
 exchange stream. Check `pause_status` for the broker status delaying a retry.
 
+For SPBFUT, recording subscribes to native T-Bank sandbox contract updates
+even without a paper strategy. `margin_observations` shows the latest initial
+margin in RUB per lot for buys and sells, the receipt count and the deadline.
+The latest observation may have expired. Request `market.record_status` with
+`record_id` and `margin_at_ns` (UTC nanoseconds as a string, without waiting)
+for a compact historical lookup. Only versions captured by that instant qualify.
+The deadline is inclusive and capped at 120 seconds after receipt, before
+expiry and within any stricter provider bound. Missing and stale legs appear
+in `unavailable`. The recorder stores the native futures definitions in a
+separate Parquet catalog under the owner's recording directory. The SHA-256
+covers the definition and capture time. These observations establish neither
+production account requirements nor portfolio offsets or maintenance margin.
+They do not change existing backtest scenarios.
+
 For paper sessions, `paper_feeds` reports attached workers, active links,
 successful depth and quote writes, the last quote write time and any delivery error.
 One quote delivered to two workers counts as two writes. Compare these
@@ -1391,7 +1405,11 @@ digests separately and use the later receipt time for the combined result.
 This read does not verify broker eligibility or authorize orders.
 
 For an RFUD or ROPD contract scan, call `derivatives.iss_summary` once with
-one board, one interval and up to 12 windows. Each window supplies its own
+one board, one interval and up to 12 windows. For example, pass
+`board="RFUD"`, `interval="1-HOUR"` and `windows=["MXZ6","GDH7","SiU6"]`.
+Each code selects the latest completed intervals in the visible listing at a
+common request cutoff. Expired contracts can cover different periods. Check
+`window_start_ns` and `window_end_ns` before comparing. For exact dates supply
 `secid`, `start_ns` and `end_ns` (UTC close times in `(start_ns, end_ns]`,
 up to 366 days for hourly data or 744 intervals at finer resolutions).
 The response contains OHLCV,

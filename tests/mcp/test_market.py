@@ -1357,6 +1357,20 @@ async def test_issue_candles_without_broker(
         assert "rows" not in good
         assert bad["status"] == "unavailable"
         assert bad["secid"] == "OTHER"
+        automatic = await session.call_tool(method_batch, batch | {"windows": [secid, "OTHER"]})
+        assert automatic.structuredContent is not None
+        resolved, missing = automatic.structuredContent["results"]
+        assert resolved["bars"] == 2
+        assert resolved["window_start_ns"] == str(1_796_072_400 * 10**9)
+        assert resolved["window_end_ns"] == str(
+            (1_798_578_000 if board == "ROPD" else 1_799_874_000) * 10**9,
+        )
+        assert missing["status"] == "unavailable"
+
+        for invalid_codes in [[secid, secid], ["bad code"], ["RFUD/OTHER"]]:
+            assert (
+                await session.call_tool(method_batch, batch | {"windows": invalid_codes})
+            ).isError
         history.replay.return_value = []
         empty_batch = await session.call_tool(method_batch, batch)
         assert empty_batch.structuredContent is not None
