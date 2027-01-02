@@ -30,6 +30,7 @@ from nautilus_mcp.research_data import resolve_data
 from nautilus_mcp.research_data import revision_root
 from nautilus_mcp.research_data import snapshot_data
 from nautilus_mcp.research_data import verify_published_bars
+from nautilus_mcp.research_window import snapshot_window
 
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.model import Bar
@@ -230,3 +231,20 @@ def test_reject_inconsistent_bar_precision(catalog: Path) -> None:
     ParquetDataCatalog(str(catalog)).write_bars([bar])
     with pytest.raises(ValueError, match="Bar precision"):
         resolve_data(catalog, DataSelection(series=[series]), {KEY})
+
+
+def test_worker_window(catalog: Path, tmp_path: Path) -> None:
+    """
+    Hide receipts on both sides of the common window without modifying pinned files.
+    """
+    data = resolve_data(catalog, PANEL, {KEY})
+    output = tmp_path / "bounded"
+    output.mkdir()
+    snapshot_window(catalog, data, output)
+    rows = ParquetDataCatalog(str(output)).query_bars()
+
+    for spec in PANEL.series:
+        assert sorted(
+            (b.ts_event, b.ts_init) for b in rows if str(b.bar_type) == spec.identifier
+        ) == [(24, 25), (29, 30)]
+    assert resolve_data(catalog, PANEL, {KEY}) == data

@@ -984,3 +984,64 @@ async def test_hourly_tickers(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> 
         changed = args | {"data": {"iss_hourly": ["GDH7", window]}}
         assert (await client.call_tool(method, changed)).isError
         assert fetch.await_count == describe.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_script_window(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Even an unfiltered query in the child sees only the requested receipt.
+    """
+
+    def isolated(root: Path, *_args: object) -> research_worker._Reply:
+        rows = ParquetDataCatalog(str(root / "catalog")).query_bars()
+        assert [(row.ts_event, row.ts_init) for row in rows] == [(19, 20)]
+        return research_worker._decode(b'{"metrics":{},"artifacts":{}}')
+
+    monkeypatch.setattr(research_worker, "_run", isolated)
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        args = {
+            "script": "raise RuntimeError('child only')",
+            "data": DATA | {"start_ns": "20", "end_ns": "20"},
+            "idempotency_key": "bounded",
+        }
+
+        job = await _call(client, "research.run_python", args)
+        assert research_worker.work_once(queue, queue.path.parent)
+        result = await _call(client, "backtest.result", {"job_id": job["job_id"]})
+        assert result["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_analysis_reuses_legacy_window(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Upgrade a previous job's warning without changing the selected inputs.
+    """
+    from nautilus_mcp import research_data
+
+    args = {
+        "script": "raise RuntimeError('child only')",
+        "data": DATA | {"end_ns": "20"},
+        "idempotency_key": "old-window",
+    }
+
+    method = "research.run_python"
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        with monkeypatch.context() as legacy:
+            legacy.setattr(research_data, "WINDOW_WARNING", research_data.LEGACY_WINDOW_WARNING)
+            original = await _call(client, method, args)
+
+        reused = await _call(
+            client,
+            method,
+            args
+            | {
+                "data": {"from_job_id": original["job_id"]},
+                "idempotency_key": "new-window",
+            },
+        )
+        old = original["trial"]["data"]
+        new = reused["trial"]["data"]
+        assert old["sha256"] == new["sha256"]
+        assert research_data.LEGACY_WINDOW_WARNING in old["warnings"]
+        assert research_data.WINDOW_WARNING in new["warnings"]
+        assert research_data.LEGACY_WINDOW_WARNING not in new["warnings"]

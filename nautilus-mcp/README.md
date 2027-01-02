@@ -734,8 +734,12 @@ at most 48 KiB. It queues immediately. Define a module-level function
 `analyze(catalog, data)`. The first argument is the native read-only
 `ParquetDataCatalog`. The second contains the selected series, resolved
 receipt-time bounds in nanoseconds and the input digest. File selection
-pins whole overlapping files. Apply both bounds in queries to avoid using
-other periods. A quote panel can be summarized with this script.
+pins whole overlapping files. After verifying the digest, the worker trims
+market events in its private copy to the inclusive `ts_init` bounds. Recorded
+margin histories retain the latest version at or before the start and each
+revision through the end. Direct reads can still see later rows within the
+window, static specifications and the full clearing calendar. Use event
+callbacks for point-in-time strategy decisions. A quote panel can be summarized with this script.
 
 ```python
 def analyze(catalog, data):

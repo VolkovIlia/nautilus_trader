@@ -53,6 +53,14 @@ from nautilus_trader.persistence import ParquetDataCatalog
 
 
 _MAX_SNAPSHOT_BYTES = 2 * 1024**3
+LEGACY_WINDOW_WARNING = (
+    "The engine filters ts_init. Strategy code can read whole overlapping files."
+)
+WINDOW_WARNING = (
+    "Market rows are bounded by ts_init. Direct catalog reads can see the full selected "
+    "period before engine replay. Calendar files and static terms may include later information."
+)
+
 _TYPES = {**DATA_TYPES, "deltas": NautilusDataType.OrderBookDelta}
 
 
@@ -261,7 +269,7 @@ def _bounds(
     warnings = [
         "Generic venue only. No dated MOEX clearing, cash funding or corporate actions.",
         "File coverage does not guarantee complete or duplicate-free events.",
-        "The engine filters ts_init. Strategy code can read whole overlapping files.",
+        WINDOW_WARNING,
     ]
 
     if selection.moex_calendar:

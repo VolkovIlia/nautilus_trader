@@ -181,7 +181,7 @@ class StrategyRef(BaseModel, extra="forbid"):
     config: dict[str, JsonValue] = Field(default_factory=dict)
 
 
-RUNNER_FILES = (
+_COMMON_RUNNER_FILES = (
     "moex_archive.py",
     "moex_calendar.py",
     "native_child.py",
@@ -189,7 +189,8 @@ RUNNER_FILES = (
     "native_reports.py",
 )
 
-PAPER_RUNNER_FILES = (*RUNNER_FILES, "paper_session.py", "paper_limits.py")
+RUNNER_FILES = (*_COMMON_RUNNER_FILES, "research_window.py")
+PAPER_RUNNER_FILES = (*_COMMON_RUNNER_FILES, "paper_session.py", "paper_limits.py")
 
 
 def runner_digest(directory: Path, files: tuple[str, ...] = RUNNER_FILES) -> str:

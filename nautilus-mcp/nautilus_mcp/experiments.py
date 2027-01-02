@@ -54,6 +54,8 @@ from nautilus_mcp.moex_risk import fetch_risk_tiers
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import configure_series
 from nautilus_mcp.native_run import moex_inputs
+from nautilus_mcp.research_data import LEGACY_WINDOW_WARNING
+from nautilus_mcp.research_data import WINDOW_WARNING
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import ResolvedData
 from nautilus_mcp.research_data import resolve_data
@@ -330,6 +332,13 @@ def _analysis_data(
             row.instrument_id not in instruments for row in trial.data.series
         ):
             raise ValueError("Source job contains unavailable instruments")
+
+        if LEGACY_WINDOW_WARNING in trial.data.warnings:
+            warnings = [
+                WINDOW_WARNING if note == LEGACY_WINDOW_WARNING else note
+                for note in trial.data.warnings
+            ]
+            return trial.data.model_copy(update={"warnings": warnings})
         return trial.data
     root = revision_root(parquet, queue.path, request)
     return resolve_data(root, request, instruments)
@@ -439,7 +448,7 @@ def _register_analysis(
 
         Define analyze(catalog, data) returning a JSON object with metrics (object) and
         artifacts (named lists of records). Respect data["start_ns"] and data["end_ns"]
-        when reading the selected files. Files may span a wider range. No network or
+        when reading the selected files. All selected rows are visible. No network or
         broker access. Prefer wait_seconds=15 to receive the outcome
         directly, with trial.data_sha256 instead of code. The wait budget includes
         input preparation. Zero returns the original full receipt. Only if still

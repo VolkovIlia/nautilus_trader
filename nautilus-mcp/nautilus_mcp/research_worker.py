@@ -46,8 +46,8 @@ from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import runner_digest
 from nautilus_mcp.paper_limits import PAPER_READY
 from nautilus_mcp.research_data import revision_root
-from nautilus_mcp.research_data import snapshot_data
 from nautilus_mcp.research_data import verify_published_bars
+from nautilus_mcp.research_window import snapshot_window
 from nautilus_mcp.sources import load_source
 
 
@@ -68,7 +68,7 @@ def _snapshot_inputs(destination: Path, queue: Queue, trial: Experiment, parquet
     if data.iss_hourly:
         snapshot_hourly(queue.path, data, destination)
     else:
-        snapshot_data(revision_root(parquet, queue.path, data), data, destination)
+        snapshot_window(revision_root(parquet, queue.path, data), data, destination)
 
 
 def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: Path) -> None:

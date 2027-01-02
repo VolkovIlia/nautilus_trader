@@ -33,6 +33,7 @@ from nautilus_mcp.native_run import execute
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import resolve_data
 from nautilus_mcp.research_data import snapshot_data
+from nautilus_mcp.research_window import snapshot_window
 from nautilus_mcp.server import Catalog
 from nautilus_mcp.subscriptions import _Collector
 from nautilus_mcp.subscriptions import _Request
@@ -1742,6 +1743,28 @@ def test_recording_margin_replay(
     worker = tmp_path / "worker"
     worker.mkdir()
     snapshot_data(root, resolved, worker)
+    early = replay.model_copy(update={"end_ns": str(change + 10)})
+    limited = tmp_path / "early"
+    limited.mkdir()
+    snapshot_window(root, resolve_data(root, early, {str(GOLD)}), limited)
+    cut = ParquetDataCatalog(str(limited))
+    assert [row.ts_init for row in cut.instruments()] == [stamp + 10]
+    assert [row.ts_init for row in cut.query_order_book_depths()] == [stamp + 30, change + 10]
+
+    late = DataSelection(
+        series=[item for item in replay.series if item.kind == "depth"],
+        start_ns=str(change + 30),
+        end_ns=str(change + 30),
+        catalog_revision=replay.catalog_revision,
+    )
+
+    final = tmp_path / "late"
+    final.mkdir()
+    snapshot_window(root, resolve_data(root, late, {str(GOLD)}), final)
+    tail = ParquetDataCatalog(str(final))
+    assert [row.ts_init for row in tail.instruments()] == [change + 20]
+    assert [row.ts_init for row in tail.query_order_book_depths()] == [change + 30]
+    assert resolve_data(root, replay, {str(GOLD)}) == resolved
     (tmp_path / "margin_replay.py").write_text("""
 from nautilus_trader.trading import Strategy, StrategyConfig
 from nautilus_trader.model import InstrumentId, OrderSide, Quantity
