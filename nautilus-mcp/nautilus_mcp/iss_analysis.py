@@ -32,9 +32,11 @@ from pydantic import Field
 from nautilus_mcp.history import IssueWindow
 from nautilus_mcp.market import MAX_HOURLY_SPAN
 from nautilus_mcp.market import SECOND
+from nautilus_mcp.market import SummaryRequest
 from nautilus_mcp.market import _candle_window
 from nautilus_mcp.market import _describe
 from nautilus_mcp.market import _issue_history
+from nautilus_mcp.market import _listing_window
 from nautilus_mcp.moex_archive import read_archive
 from nautilus_mcp.research_data import HourlyArchive
 from nautilus_mcp.research_data import ResolvedData
@@ -55,7 +57,7 @@ class HourlyPanel(BaseModel, extra="forbid"):
     Request one independent hourly window per RFUD contract in a single analysis.
     """
 
-    iss_hourly: list[IssueWindow] = Field(min_length=1, max_length=6)
+    iss_hourly: list[SummaryRequest] = Field(min_length=1, max_length=6)
 
 
 def _selection(pins: list[HourlyArchive]) -> ResolvedData:
@@ -80,11 +82,17 @@ def _selection(pins: list[HourlyArchive]) -> ResolvedData:
 async def _fetch(
     client: MoexHistoryClient,
     slots: asyncio.Semaphore,
-    item: IssueWindow,
+    item: SummaryRequest,
+    cutoff: int,
 ) -> tuple[HourlyArchive, bytes]:
     async with slots:
+        secid = item if isinstance(item, str) else item.secid
+        card, listing = await _describe(client, "RFUD", secid)
+        if isinstance(item, str):
+            start, end = _listing_window(card, "1-HOUR", cutoff)
+            item = IssueWindow(secid=secid, start_ns=str(start), end_ns=str(end))
+            _candle_window(item.start_ns, item.end_ns, "1-HOUR", MAX_HOURLY_SPAN)
         window = (int(item.start_ns), int(item.end_ns))
-        card, listing = await _describe(client, "RFUD", item.secid)
         card.check_bar_window(*window, time.time_ns())
         kind = BarType.from_str(f"{card.instrument_id}-1-HOUR-LAST-EXTERNAL")
         history = await _issue_history(client, listing, kind, window, "1-HOUR")
@@ -102,11 +110,14 @@ async def fetch_hourly(jobs: Path, panel: HourlyPanel) -> ResolvedData:
     Validate the whole request and persist only complete, bounded sets of archives.
     """
     windows = panel.iss_hourly
-    if len({item.secid for item in windows}) != len(windows):
+    cutoff = time.time_ns()
+    secids = [item if isinstance(item, str) else item.secid for item in windows]
+    if len(set(secids)) != len(windows):
         raise ValueError("Duplicate RFUD issue")
 
     for item in windows:
-        _candle_window(item.start_ns, item.end_ns, "1-HOUR", MAX_HOURLY_SPAN)
+        if isinstance(item, IssueWindow):
+            _candle_window(item.start_ns, item.end_ns, "1-HOUR", MAX_HOURLY_SPAN)
 
     if shutil.disk_usage(jobs.parent).free < 2 * 1024**3:
         raise ValueError("Insufficient research space")
@@ -114,15 +125,15 @@ async def fetch_hourly(jobs: Path, panel: HourlyPanel) -> ResolvedData:
     slots = asyncio.Semaphore(4)
     async with asyncio.timeout(25):
         results = await asyncio.gather(
-            *(_fetch(client, slots, item) for item in windows),
+            *(_fetch(client, slots, item, cutoff) for item in windows),
             return_exceptions=True,
         )
     complete = []
     failed = []
 
-    for item, result in zip(windows, results, strict=True):
+    for secid, result in zip(secids, results, strict=True):
         if isinstance(result, BaseException):
-            failed.append(item.secid)
+            failed.append(secid)
         else:
             complete.append(result)
 

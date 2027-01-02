@@ -941,3 +941,46 @@ async def test_analysis_inline_outcome(queue: Queue, monkeypatch: pytest.MonkeyP
         assert direct["result"] == done["result"]
         assert args["script"] not in json.dumps(direct)
         assert queue.claim(native=True) is None
+
+
+@pytest.mark.asyncio
+async def test_hourly_tickers(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Resolve a mixed panel once and keep the original close on retry.
+    """
+    card = Mock(
+        instrument_id="MXZ6-SPBFUT.MOEX",
+        first_trade_date="2025-12-01",
+        last_trade_date="2026-01-03",
+    )
+
+    describe = AsyncMock(return_value=(card, Mock()))
+    history = Mock()
+    history.replay.return_value = [Mock()]
+    history.to_archive.return_value = ("2" * 64, b"archive")
+    fetch = AsyncMock(return_value=history)
+    monkeypatch.setattr(iss_analysis, "_describe", describe)
+    monkeypatch.setattr(iss_analysis, "_issue_history", fetch)
+    window = {"secid": "CRH7", "start_ns": "1767225600000000000", "end_ns": "1767229200000000000"}
+
+    args = {
+        "script": "raise RuntimeError('child only')",
+        "data": {"iss_hourly": ["MXZ6", window]},
+        "idempotency_key": "mixed-hourly",
+    }
+
+    method = "research.run_python"
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        for bad in [["CRH7", window], ["bad ticker"]]:
+            assert (await client.call_tool(method, args | {"data": {"iss_hourly": bad}})).isError
+        describe.assert_not_awaited()
+        job = await _call(client, method, args)
+        first, second = job["trial"]["data"]["iss_hourly"]
+        assert first["secid"] == "MXZ6"
+        assert first["end_ns"] == "1767474000000000000"
+        assert second.items() >= window.items()
+        card.last_trade_date = "2026-01-04"
+        assert await _call(client, method, args) == job
+        changed = args | {"data": {"iss_hourly": ["GDH7", window]}}
+        assert (await client.call_tool(method, changed)).isError
+        assert fetch.await_count == describe.await_count == 2

@@ -680,7 +680,10 @@ python/.venv/bin/python -m nautilus_mcp.server "$GRID" --parquet "$CATALOG" \
 
 For custom hourly RFUD calculations, pass `data.iss_hourly` directly to
 `research.run_python`. This replaces repeated raw candle calls. Supply up
-to six distinct SECIDs with independent UTC close windows in
+to six distinct SECIDs as strings, e.g. `{"iss_hourly":["MXZ6","GDH7","SiU6"]}`.
+The server takes the last 366 days or less within each listing at a common
+completed-hour cutoff. Retrying a key reuses the pinned observation even
+after the next close. Any ticker can instead specify a UTC close window in
 `(start_ns, end_ns]`, at most 366 days each. Both endpoints must align
 to whole minutes, be one or more whole hours apart and stay within the
 issue lifetime. The server validates trading dates and retrieves all pages

@@ -292,12 +292,14 @@ def _resolve(
 def _same_analysis(prior: Job, panel: HourlyPanel, script: str) -> Job:
     trial = prior.trial
     if isinstance(trial, Experiment) and trial.script == script and trial.data:
-        windows = [
-            row.model_dump(include={"secid", "start_ns", "end_ns"})
-            for row in trial.data.iss_hourly or []
-        ]
-
-        if windows == panel.model_dump()["iss_hourly"]:
+        pins = trial.data.iss_hourly or []
+        # A ticker retries its pinned observation even after the next hourly close.
+        if len(pins) == len(panel.iss_hourly) and all(
+            pin.secid == request
+            if isinstance(request, str)
+            else pin.model_dump(include={"secid", "start_ns", "end_ns"}) == request.model_dump()
+            for pin, request in zip(pins, panel.iss_hourly, strict=True)
+        ):
             return prior
     raise ValueError("Idempotency key conflict")
 
@@ -424,8 +426,10 @@ def _register_analysis(
         """
         Queue an isolated Python analysis on a pinned read-only ParquetDataCatalog.
 
-        For RFUD hourly analysis pass data={"iss_hourly":[{"secid":"MXZ6",
-        "start_ns":"...","end_ns":"..."}]} directly. One call loads up to six
+        For RFUD hourly calculations send data={"iss_hourly":["MXZ6","GDH7","SiU6"]}
+        and wait_seconds=15 once. Listing dates and pagination are automatic.
+        For exact dates replace any ticker with an object containing secid,
+        start_ns and end_ns as strings. One call loads up to six
         contracts with independent UTC close windows (start_ns,end_ns] up to
         366 days. No preliminary candle requests. Use catalog.query_bars()
         and group by bar.bar_type.instrument_id. ts_init modeled at ts_event.
