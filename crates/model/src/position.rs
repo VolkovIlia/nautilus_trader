@@ -1411,6 +1411,59 @@ impl Position {
         self.multiplier.precision <= FIXED_PRECISION && self.multiplier.raw == FIXED_SCALAR_RAW
     }
 
+    /// Project the cash variation on an open linear future without changing its quantity.
+    /// The reference carries the price for deterministic replay, including zero cash changes.
+    ///
+    /// # Errors
+    /// Returns an error if the position, mark, timestamps or exact settlement amount are invalid.
+    pub fn variation_margin_adjustment(
+        &self,
+        mark: Price,
+        event_id: UUID4,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) -> CorrectnessResult<PositionAdjusted> {
+        check_predicate_true(
+            self.instrument_class == InstrumentClass::Future
+                && !self.is_inverse
+                && self.is_open()
+                && mark.precision <= self.price_precision
+                && mark.is_positive()
+                && self.ts_last <= ts_event
+                && ts_event <= ts_init,
+            "invalid linear futures variation",
+        )?;
+        let change =
+            Money::from_decimal_exact(self.unrealized_decimal(mark)?, self.settlement_currency)?;
+        Ok(PositionAdjusted::new(
+            self.trader_id,
+            self.strategy_id,
+            self.instrument_id,
+            self.id,
+            self.account_id,
+            PositionAdjustmentType::VariationMargin,
+            None,
+            Some(change),
+            Some(ustr::Ustr::from(&format!("variation_margin:v1:{mark}"))),
+            event_id,
+            ts_event,
+            ts_init,
+        ))
+    }
+
+    fn variation_basis(&self, event: PositionAdjusted) -> CorrectnessResult<Decimal> {
+        let mark = event
+            .reason
+            .as_ref()
+            .and_then(|reason| reason.as_str().strip_prefix("variation_margin:v1:"))
+            .and_then(|text| text.parse::<Price>().ok())
+            .ok_or_else(|| invalid("missing variation margin reference price"))?;
+        let expected =
+            self.variation_margin_adjustment(mark, event.event_id, event.ts_event, event.ts_init)?;
+        check_predicate_true(event == expected, "inconsistent variation margin event")?;
+        price(mark)
+    }
+
     /// Applies a position adjustment event.
     ///
     /// This method handles adjustments to position quantity or realized PnL that occur
@@ -1509,6 +1562,7 @@ impl Position {
             || expected.peak_qty != self.peak_qty
             || expected.side != self.side
             || expected.cost_open != self.cost_open
+            || expected.avg_px_open != self.avg_px_open
             || expected.realized_pnl_remainder != self.realized_pnl_remainder
             || expected.realized_pnl != self.realized_pnl
             || expected.ts_last != self.ts_last
@@ -1529,6 +1583,7 @@ impl Position {
         self.side = prior.side;
         self.realized_pnl = prior.realized_pnl;
         self.cost_open = prior.cost_open;
+        self.avg_px_open = prior.avg_px_open;
         self.realized_pnl_remainder = prior.realized_pnl_remainder;
         self.ts_last = prior.ts_last;
 
@@ -1547,7 +1602,15 @@ impl Position {
         )?;
         let quantity = quantity(signed_qty.abs(), self.size_precision)?;
 
-        let cost_open = if adjustment.quantity_change.is_some() {
+        let variation = adjustment.adjustment_type == PositionAdjustmentType::VariationMargin;
+        let avg_px_open = if variation {
+            self.variation_basis(adjustment)?
+        } else {
+            self.avg_px_open
+        };
+        let cost_open = if variation {
+            mul(avg_px_open, signed_qty.abs())?
+        } else if adjustment.quantity_change.is_some() {
             if self.signed_qty.is_zero() {
                 mul_rounded(self.avg_px_open, signed_qty.abs())?
             } else {
@@ -1574,6 +1637,7 @@ impl Position {
         self.signed_qty = signed_qty;
         self.quantity = quantity;
         self.peak_qty = self.peak_qty.max(quantity);
+        self.avg_px_open = avg_px_open;
         self.cost_open = cost_open;
         self.realized_pnl = realized_pnl;
         self.realized_pnl_remainder = remainder;
@@ -11335,6 +11399,42 @@ mod tests {
 
         assert!(!position.history_visible_at(&instrument, 6.into()));
         assert!(position.history_visible_at(&instrument, 7.into()));
+    }
+
+    #[rstest]
+    fn test_variation_margin_resets_basis_and_reverts_atomically() {
+        let mut position = btcusdt_position();
+        let mark = Price::from("50002.0");
+        let at = position.ts_last;
+        let id = UUID4::new();
+        assert!(
+            position
+                .variation_margin_adjustment(mark, id, at, at)
+                .is_err()
+        );
+        position.instrument_class = InstrumentClass::Future;
+        let before = serde_json::to_value(&position).unwrap();
+        let prior = position.clone_without_events();
+        let event = position
+            .variation_margin_adjustment(mark, id, at, at)
+            .unwrap();
+        let mut bad = event;
+        bad.pnl_change = None;
+        assert!(position.apply_adjustment(bad).is_err());
+        assert_eq!(serde_json::to_value(&position).unwrap(), before);
+        let wire = serde_json::to_string(&event).unwrap();
+        position
+            .apply_adjustment(serde_json::from_str(&wire).unwrap())
+            .unwrap();
+        assert_eq!(position.quantity, prior.quantity);
+        assert_eq!(position.unrealized_decimal(mark).unwrap(), Decimal::ZERO);
+        assert_eq!(
+            position.unrealized_decimal(Price::from("50003.0")).unwrap(),
+            Decimal::ONE
+        );
+        assert_eq!(event.pnl_change.unwrap().as_decimal(), Decimal::TWO);
+        position.revert_last_adjustment(&prior).unwrap();
+        assert_eq!(serde_json::to_value(&position).unwrap(), before);
     }
 
     #[rstest]

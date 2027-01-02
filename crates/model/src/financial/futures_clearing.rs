@@ -142,6 +142,47 @@ fn valid_digest(value: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+impl FuturesClearingSession {
+    /// Validate one session independently of the enclosing backtest schedule.
+    ///
+    /// # Errors
+    /// Returns an error if marks are missing, ambiguous or unavailable at the boundary.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.id.is_empty()
+                && self.id.len() <= 256
+                && self.id.trim() == self.id
+                && !self.id.chars().any(char::is_control),
+            "duplicate or invalid clearing identity"
+        );
+        anyhow::ensure!(!self.at.is_zero(), "duplicate or invalid clearing clock");
+        anyhow::ensure!(
+            !self.marks.is_empty() && self.marks.len() <= 4096,
+            "invalid clearing mark inventory"
+        );
+        let mut instruments = HashSet::new();
+
+        for mark in &self.marks {
+            if let Some(row) = &mark.perpetual {
+                row.validate()?;
+                anyhow::ensure!(
+                    row.at == self.at && row.instrument == mark.instrument,
+                    "perpetual settlement does not match clearing mark"
+                );
+            }
+            anyhow::ensure!(
+                instruments.insert(mark.instrument)
+                    && !mark.terms_id.is_empty()
+                    && valid_digest(&mark.source_sha256)
+                    && !mark.available_at.is_zero()
+                    && mark.available_at <= self.at,
+                "invalid or duplicate clearing mark"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl FuturesClearingSchedule {
     /// Build a deterministic, bounded schedule of explicit clearing sessions.
     /// # Errors
@@ -166,44 +207,21 @@ impl FuturesClearingSchedule {
         let mut prior = None;
 
         for session in &sessions {
+            session.validate()?;
             anyhow::ensure!(
-                !session.id.is_empty()
-                    && session.id.len() <= 256
-                    && session.id.trim() == session.id
-                    && !session.id.chars().any(char::is_control)
-                    && ids.insert(session.id.as_str()),
+                ids.insert(session.id.as_str()),
                 "duplicate or invalid clearing identity"
             );
             anyhow::ensure!(
-                !session.at.is_zero() && prior.is_none_or(|at| at < session.at),
+                prior.is_none_or(|at| at < session.at),
                 "duplicate or invalid clearing clock"
             );
-            anyhow::ensure!(
-                !session.marks.is_empty() && session.marks.len() <= 4096,
-                "invalid clearing mark inventory"
-            );
-            let mut instruments = HashSet::new();
 
             for mark in &session.marks {
-                if let Some(row) = &mark.perpetual {
-                    row.validate()?;
-                    anyhow::ensure!(
-                        row.at == session.at && row.instrument == mark.instrument,
-                        "perpetual settlement does not match clearing mark"
-                    );
-                }
                 let perpetual = mark.perpetual.is_some();
                 anyhow::ensure!(
                     *perpetuals.entry(mark.instrument).or_insert(perpetual) == perpetual,
                     "inconsistent perpetual settlement coverage"
-                );
-                anyhow::ensure!(
-                    instruments.insert(mark.instrument)
-                        && !mark.terms_id.is_empty()
-                        && valid_digest(&mark.source_sha256)
-                        && !mark.available_at.is_zero()
-                        && mark.available_at <= session.at,
-                    "invalid or duplicate clearing mark"
                 );
             }
             prior = Some(session.at);

@@ -6380,7 +6380,7 @@ impl Cache {
         Ok(())
     }
 
-    /// Commit a calculated sandbox funding event without exposing a half-applied balance.
+    /// Commit sandbox funding and futures variation without exposing a half-applied balance.
     ///
     /// # Errors
     /// Returns an error if the cache is persistent, ownership or amounts differ,
@@ -6388,7 +6388,7 @@ impl Cache {
     pub fn apply_sandbox_funding(
         &mut self,
         event: &AccountState,
-        adjustment: Option<PositionAdjusted>,
+        adjustments: impl IntoIterator<Item = PositionAdjusted>,
     ) -> anyhow::Result<()> {
         use nautilus_model::enums::PositionAdjustmentType;
 
@@ -6426,12 +6426,23 @@ impl Cache {
             "funding cannot change margin requirements"
         );
 
-        if let Some(change) = adjustment {
-            let mut position = self
-                .positions
-                .get(&change.position_id)
-                .ok_or_else(|| anyhow::anyhow!("unknown funding position"))?
-                .try_borrow_mut()?;
+        let mut total = prior.total;
+        let mut staged = AHashMap::new();
+        let mut seen = AHashSet::new();
+
+        for change in adjustments {
+            let (_, position) = match staged.entry(change.position_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let guard = self
+                        .positions
+                        .get(&change.position_id)
+                        .ok_or_else(|| anyhow::anyhow!("unknown settlement position"))?
+                        .try_borrow_mut()?;
+                    let copy = guard.clone();
+                    entry.insert((guard, copy))
+                }
+            };
             anyhow::ensure!(
                 position.is_open()
                     && position.account_id == event.account_id
@@ -6441,17 +6452,29 @@ impl Cache {
                     && position.trader_id == change.trader_id
                     && position.ts_last <= change.ts_event
                     && change.ts_event == event.ts_event
-                    && change.adjustment_type == PositionAdjustmentType::Funding
+                    && matches!(
+                        change.adjustment_type,
+                        PositionAdjustmentType::Funding | PositionAdjustmentType::VariationMargin
+                    )
+                    && seen.insert((change.position_id, change.adjustment_type))
                     && change.quantity_change.is_none()
                     && change
                         .pnl_change
-                        .is_some_and(|pnl| pnl.currency == balance.currency
-                            && prior.total.checked_add(pnl) == Some(balance.total)),
-                "inconsistent sandbox funding posting"
+                        .is_some_and(|pnl| pnl.currency == balance.currency),
+                "inconsistent sandbox settlement posting"
             );
+            let pnl = change
+                .pnl_change
+                .ok_or_else(|| anyhow::anyhow!("missing settlement amount"))?;
+            total = total
+                .checked_add(pnl)
+                .ok_or_else(|| anyhow::anyhow!("settlement overflow"))?;
             position.apply_adjustment(change)?;
-        } else {
-            anyhow::ensure!(prior.total == balance.total, "funding requires a position");
+        }
+        anyhow::ensure!(total == balance.total, "inconsistent sandbox balance");
+
+        for (mut guard, position) in staged.into_values() {
+            *guard = position;
         }
         *account = next;
         Ok(())

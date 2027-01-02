@@ -437,6 +437,14 @@ class _Fallback:
         row = self.capture.progress["series"][str(key)]
         row["requests"] = row.get("requests", 0) + 1
         self.capture.progress["status"] = "sampling"
+        outcome = await self._request(actor, key, row)
+        row["last_outcome"] = outcome
+        outcomes = row.setdefault("outcomes", {})
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        if outcome not in {"preempted", "unchanged_or_older", "recorded"}:
+            row["last_error"] = outcome
+
+    async def _request(self, actor: "_DepthRecorder", key: InstrumentId, row: dict) -> str:
         try:
             async with asyncio.timeout(4):
                 depth = await self.client.order_book_depth(
@@ -446,19 +454,20 @@ class _Fallback:
                     max_book_age_ns=_MAX_AGE_NS,
                 )
         except TimeoutError:
-            row["last_error"] = "snapshot_timeout"
-            return
+            return "snapshot_timeout"
         except (OSError, ValueError, RuntimeError) as e:
             if str(e).startswith("stale T-Bank order book"):
-                row["last_error"] = "stale_snapshot"
-            elif str(e) == "T-Bank order book unavailable: empty book without exchange timestamp":
-                row["last_error"] = "no_timestamped_book"
-            else:
-                row["last_error"] = "snapshot_unavailable"
-            return
+                return "stale_snapshot"
+
+            if str(e) == "T-Bank order book unavailable: empty book without exchange timestamp":
+                return "no_timestamped_book"
+            return "snapshot_unavailable"
 
         if not actor.quiet(key, time.monotonic()) or actor.at_limit():
-            return
+            return "preempted"
+        return self._store(key, row, depth)
+
+    def _store(self, key: InstrumentId, row: dict, depth: OrderBookDepth) -> str:
         now = time.time_ns()
 
         if (
@@ -466,16 +475,16 @@ class _Fallback:
             or not 0 < depth.ts_event <= depth.ts_init <= now
             or now - depth.ts_event > _MAX_AGE_NS
         ):
-            row["last_error"] = "invalid_or_stale_snapshot"
-            return
+            return "invalid_or_stale_snapshot"
 
         if depth.ts_event <= int(row.get("last_event_ns", 0)) or depth.ts_init <= int(
             row["last_ns"],
         ):
             row["unchanged_or_older"] = row.get("unchanged_or_older", 0) + 1
-            return
+            return "unchanged_or_older"
         self.capture.on_book_depth(depth)
         row["last_event_ns"] = str(depth.ts_event)
+        return "recorded"
 
 
 def _save_observation(directory: Path, digest: str, raw: bytes) -> None:
@@ -638,6 +647,19 @@ def _live_fixing(
     }
 
 
+def _variation_panel(directory: Path) -> dict | None:
+    path = directory / "clearing.json"
+    if not path.exists():
+        return None
+
+    if directory.is_symlink():
+        raise ValueError("Invalid clearing directory")
+    panel = json.loads(read_archive(path, 64 * 1024))
+    if set(panel) != {"session", "terms"} or not isinstance(panel["terms"], list):
+        raise ValueError("Invalid clearing envelope")
+    return panel
+
+
 _FEED_LINKS = 2
 
 
@@ -651,6 +673,7 @@ class _PaperFeeds:
         self.captures: dict[tuple[InstrumentId, str], str] = {}
         self.retry: dict[InstrumentId, float] = {}
         self.scheduled: dict[InstrumentId, _Observation] = {}
+        self.cleared: dict[str, dict] = {}
         self.posted: dict[tuple[InstrumentId, str], dict] = {}
         self.checked = 0.0
         self.subscribed = False
@@ -686,6 +709,38 @@ class _PaperFeeds:
         """
         if self.active and self.directory:
             await asyncio.gather(*(self._check(key, state) for key in self.futures))
+
+            if self.active and self.futures:
+                try:
+                    panel = await asyncio.to_thread(_variation_panel, self.directory)
+                    if panel:
+                        self._clear(panel)
+                except (OSError, LookupError, ValueError, TypeError, RuntimeError, ArithmeticError):
+                    state["last_error"] = "invalid_paper_clearing"
+                    self.send({"clearing_error": True})
+
+    def _clear(self, panel: dict) -> None:
+        session = panel["session"]
+        at = session["at"]
+        identity = session["id"]
+        if type(at) is not int or not isinstance(identity, str):
+            raise ValueError("Invalid clearing identity or time")
+
+        if not self.active or at < min(self.active.values()) or at > time.time_ns():
+            return
+
+        if {m["instrument"] for m in session["marks"]} != {str(k) for k in self.futures}:
+            raise ValueError("Mismatched clearing panel")
+
+        if identity in self.cleared:
+            if self.cleared[identity] != panel:
+                raise ValueError("Conflicting clearing evidence")
+            return
+        self.cleared[identity] = panel
+
+        for path, since in self.active.copy().items():
+            if since <= at:
+                self.send({"clearing": panel}, path)
 
     async def _check(self, key: InstrumentId, state: dict) -> None:
         if not self.active or not self.directory:
@@ -1104,7 +1159,9 @@ class _Recording:
         verified subscriptions. pause_status explains a pending resubscription.
         rfud_observations are provisional ISS values, never payments. paper_funding
         reports scheduled RFUD verification. series covers exchange streams only.
-        fallback holds separate REST observations. Check data_source before replay.
+        fallback.series reports separate REST depth, last_outcome and counts by outcome.
+        last_error retains the last failure even after recovery. Check data_source
+        before replay.
 
         """
         return self.read(self.directory(record_id))

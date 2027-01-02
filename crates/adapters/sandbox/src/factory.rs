@@ -15,7 +15,7 @@
 
 //! Factory for creating sandbox execution clients.
 
-use std::{any::Any, cell::RefCell, rc::Rc};
+use std::{any::Any, cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use nautilus_common::{
     cache::Cache,
@@ -27,8 +27,8 @@ use nautilus_common::{
 };
 use nautilus_execution::{client::core::ExecutionClientCore, models::fee::FeeModelHandle};
 use nautilus_model::{
-    financial::PerpetualSettlement,
-    identifiers::{ClientId, TraderId},
+    financial::{FuturesClearingSession, PerpetualSettlement, TermsBook},
+    identifiers::{ClientId, InstrumentId, TraderId},
     types::Money,
 };
 
@@ -148,6 +148,22 @@ pub struct ConfiguredSandboxExecutionClientFactory {
 }
 
 impl ConfiguredSandboxExecutionClientFactory {
+    /// Apply a complete linear SPBFUT variation panel to one virtual RUB account.
+    /// Returns signed changes by contract, or None for an identical replay.
+    ///
+    /// # Errors
+    /// Returns an error if the panel is late, conflicting, incomplete or unsupported.
+    pub fn apply_futures_clearing(
+        &self,
+        session: &FuturesClearingSession,
+        terms: &TermsBook,
+    ) -> anyhow::Result<Option<BTreeMap<InstrumentId, Money>>> {
+        self.funding
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing settlement session"))?
+            .clear(session, terms)
+    }
+
     /// Post a sourced daily payment once. Returns the signed cash change or
     /// `None` if the identical fixing has already been applied.
     ///

@@ -15,11 +15,13 @@
 
 //! Per-contract cash funding on a calculated virtual margin account.
 
-use std::{cell::OnceCell, rc::Weak};
+use std::{cell::OnceCell, collections::BTreeMap, rc::Weak};
 
 use anyhow::Context;
 use nautilus_model::{
-    enums::PositionAdjustmentType, events::PositionAdjusted, financial::PerpetualSettlement,
+    enums::PositionAdjustmentType,
+    events::{AccountState, PositionAdjusted},
+    financial::{FuturesClearingSession, PerpetualSettlement, QuantityUnit, QuoteConvention},
 };
 
 use super::*;
@@ -125,41 +127,192 @@ impl FundingSession {
                 });
                 (cash, adjustment)
             };
-            let AccountAny::Margin(margin) = &account else {
-                anyhow::bail!("funding requires virtual margin");
-            };
-            let total = account
-                .balance(Some(currency))
-                .context("missing RUB balance")?
-                .total
-                .checked_add(amount)
-                .context("funding balance overflow")?;
-            let balance = margin.balance_locking_margins(total);
-            let margins = margin
-                .margins
-                .values()
-                .chain(margin.account_margins.values())
-                .copied()
-                .collect();
             let info = Params::new([(RECEIPT.to_string(), serde_json::to_value(row)?)].into());
-            let event = runtime.factory.generate_account_state(
-                vec![balance],
-                margins,
-                false,
-                row.at,
-                now,
-                Some(info),
-            );
+            let event = settlement_event(&runtime, &account, amount, row.at, now, info)?;
             cache.apply_sandbox_funding(&event, adjustment)?;
             (event, adjustment, amount)
         };
-        // Release all cache borrows before account or strategy callbacks.
-        msgbus::send_account_state(MessagingSwitchboard::portfolio_update_account(), &event);
-        if let Some(change) = adjustment {
-            let topic = msgbus::switchboard::get_event_position_topic(change.strategy_id);
-            msgbus::publish_position_event(topic, &PositionEvent::PositionAdjusted(change));
-        }
+        publish(&event, adjustment);
         Ok(Some(amount))
+    }
+
+    pub(crate) fn clear(
+        &self,
+        session: &FuturesClearingSession,
+        terms: &TermsBook,
+    ) -> anyhow::Result<Option<BTreeMap<InstrumentId, Money>>> {
+        session.validate()?;
+        let runtime = self
+            .0
+            .get()
+            .and_then(Weak::upgrade)
+            .context("unbound clearing session")?;
+        let account_id = {
+            let core = runtime.core.try_borrow()?;
+            anyhow::ensure!(
+                core.session_established() && core.is_started(),
+                "inactive clearing session"
+            );
+            core.account_id
+        };
+        let now = runtime.clock.try_borrow()?.timestamp_ns();
+        anyhow::ensure!(session.at <= now, "premature clearing");
+        let mut cache = runtime.cache.try_borrow_mut()?;
+        let account = cache
+            .account_owned(&account_id)
+            .context("missing clearing account")?;
+        let Some(info) = clearing_receipt(&account, session, terms)? else {
+            return Ok(None);
+        };
+        let mut amounts = BTreeMap::new();
+        let mut changes = Vec::new();
+        let mut total = Money::zero(Currency::RUB());
+        {
+            let positions = cache.positions_refs(None, None, None, Some(&account_id), None);
+
+            for mark in &session.marks {
+                let key = mark.instrument;
+                let Some(InstrumentAny::FuturesContract(contract)) = cache.instrument(&key) else {
+                    anyhow::bail!("missing clearing contract")
+                };
+                let money = terms.resolve(key, session.at, session.at)?.money;
+                let QuoteConvention::Points { tick_value } = money.quotation else {
+                    anyhow::bail!("expected point quotes")
+                };
+                anyhow::ensure!(
+                    key.venue.as_str() == "MOEX"
+                        && key.symbol.as_str().ends_with("-SPBFUT")
+                        && contract.currency == Currency::RUB()
+                        && money.currency == contract.currency
+                        && contract.activation_ns <= session.at
+                        && session.at < contract.expiration_ns
+                        && money.price_increment == contract.price_increment.as_decimal()
+                        && money.quantity_increment == contract.size_increment.as_decimal()
+                        && money
+                            .price_increment
+                            .checked_mul(contract.multiplier.as_decimal())
+                            == Some(tick_value)
+                        && mark.price > Decimal::ZERO,
+                    "incompatible linear futures terms"
+                );
+                money.consideration(mark.price, Decimal::ONE, QuantityUnit::Native)?;
+                let price = Price::from_decimal_dp(mark.price, contract.price_precision)?;
+                anyhow::ensure!(price.as_decimal() == mark.price, "inexact settlement price");
+                amounts.insert(key, Money::zero(contract.currency));
+
+                for position in positions
+                    .iter()
+                    .filter(|p| p.instrument_id == key && p.is_open())
+                {
+                    anyhow::ensure!(
+                        position.multiplier == contract.multiplier,
+                        "changed contract multiplier"
+                    );
+                    let change = position.variation_margin_adjustment(
+                        price,
+                        UUID4::new(),
+                        session.at,
+                        now,
+                    )?;
+                    let amount = change.pnl_change.context("missing variation")?;
+                    total = total.checked_add(amount).context("variation overflow")?;
+                    amounts.insert(key, amount);
+                    changes.push(change);
+                }
+            }
+            let mut seen = AHashSet::new();
+
+            for position in positions {
+                anyhow::ensure!(
+                    position.ts_last <= session.at
+                        && (!position.is_open()
+                            || (amounts.contains_key(&position.instrument_id)
+                                && seen.insert(position.instrument_id))),
+                    "late, incomplete or ambiguous clearing panel"
+                );
+            }
+        }
+        let event = settlement_event(&runtime, &account, total, session.at, now, info)?;
+        cache.apply_sandbox_funding(&event, changes.iter().copied())?;
+        drop(cache);
+        publish(&event, changes);
+        Ok(Some(amounts))
+    }
+}
+
+fn clearing_receipt(
+    account: &AccountAny,
+    session: &FuturesClearingSession,
+    terms: &TermsBook,
+) -> anyhow::Result<Option<Params>> {
+    const KEY: &str = "nautilus.sandbox.futures_variation.v1";
+    let mut resolved = Vec::new();
+
+    for mark in &session.marks {
+        let version = terms.resolve(mark.instrument, session.at, session.at)?;
+        anyhow::ensure!(
+            version.id == mark.terms_id && mark.perpetual.is_none(),
+            "expected variation-only marks and matching terms"
+        );
+        resolved.push(version);
+    }
+    let value = serde_json::to_value((session, resolved))?;
+    let mut latest = UnixNanos::default();
+
+    for event in account.events_ref().iter().rev() {
+        let Some(prior) = event.info.as_ref().and_then(|i| i.get(KEY)) else {
+            continue;
+        };
+
+        if *prior == value {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            prior[0]["id"].as_str() != Some(session.id.as_str()),
+            "conflicting clearing identity"
+        );
+        latest = latest.max(event.ts_event);
+    }
+    anyhow::ensure!(latest < session.at, "conflicting or out-of-order clearing");
+    Ok(Some(Params::new([(KEY.to_string(), value)].into())))
+}
+
+fn settlement_event(
+    runtime: &BondSession,
+    account: &AccountAny,
+    amount: Money,
+    at: UnixNanos,
+    now: UnixNanos,
+    info: Params,
+) -> anyhow::Result<AccountState> {
+    let AccountAny::Margin(margin) = &account else {
+        anyhow::bail!("funding requires virtual margin");
+    };
+    let total = account
+        .balance(Some(Currency::RUB()))
+        .context("missing RUB balance")?
+        .total
+        .checked_add(amount)
+        .context("funding balance overflow")?;
+    let balance = margin.balance_locking_margins(total);
+    let margins = margin
+        .margins
+        .values()
+        .chain(margin.account_margins.values())
+        .copied()
+        .collect();
+
+    Ok(runtime
+        .factory
+        .generate_account_state(vec![balance], margins, false, at, now, Some(info)))
+}
+
+fn publish(event: &AccountState, changes: impl IntoIterator<Item = PositionAdjusted>) {
+    // Release all cache borrows before account or strategy callbacks.
+    msgbus::send_account_state(MessagingSwitchboard::portfolio_update_account(), event);
+    for change in changes {
+        let topic = msgbus::switchboard::get_event_position_topic(change.strategy_id);
+        msgbus::publish_position_event(topic, &PositionEvent::PositionAdjusted(change));
     }
 }
 

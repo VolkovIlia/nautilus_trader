@@ -187,10 +187,7 @@ class _Client(MarketDataClient):
             if "beat" in frame:
                 if 0 <= time.time_ns() - frame["beat"] <= MAX_AGE_NS:
                     last = time.monotonic()
-            elif "funding_error" in frame:
-                raise ValueError("Invalid paper funding evidence")
-            elif "funding" in frame:
-                self.settle(frame)
+            elif self._settlement(frame):
                 break
             elif "future" in frame:
                 self.refresh(_future(frame["future"]))
@@ -202,6 +199,21 @@ class _Client(MarketDataClient):
                 raise ValueError("Recording ended before the paper session")
         return last
 
+    def _settlement(self, frame: dict) -> bool:
+        if "clearing_error" in frame:
+            raise ValueError("Invalid paper clearing evidence")
+
+        if "funding_error" in frame:
+            raise ValueError("Invalid paper funding evidence")
+
+        if "clearing" in frame:
+            self.clear(frame["clearing"])
+        elif "funding" in frame:
+            self.settle(frame)
+        else:
+            return False
+        return True
+
     def _accept_quote(self, quote: QuoteTick) -> None:
         key = quote.instrument_id
         if key not in self.keys or not self.coverage[key].accept(quote, time.time_ns()):
@@ -209,6 +221,34 @@ class _Client(MarketDataClient):
             return
         self._handle_data(quote)
         self.counts[str(key)] = self.counts.get(str(key), 0) + 1
+
+    def clear(self, panel: dict) -> None:
+        """
+        Settle one verified variation panel before reading the next quote.
+        """
+        session = panel["session"]
+        keys = {str(key) for key in self.futures}
+        if not keys or keys != {mark["instrument"] for mark in session["marks"]}:
+            raise ValueError("Incomplete paper clearing panel")
+        changes = self.config.funding.apply_futures_clearing_json(
+            json.dumps(session),
+            json.dumps(panel["terms"]),
+        )
+
+        if changes is not None:
+            for mark in session["marks"]:
+                key = mark["instrument"]
+                self.variations.append(
+                    {
+                        "instrument_id": key,
+                        "session_id": session["id"],
+                        "at_ns": str(session["at"]),
+                        "terms_id": mark["terms_id"],
+                        "price": mark["price"],
+                        "source_sha256": mark["source_sha256"],
+                        "cash_change_rub": format(changes[key].as_decimal(), "f"),
+                    },
+                )
 
     def settle(self, frame: dict) -> None:
         """
@@ -308,6 +348,7 @@ class _Factory(DataClientFactory):
         client.keys = set()
         client.counts = {}
         client.postings = []
+        client.variations = []
         client.coverage = {}
         client.skipped = 0
         _Factory.client = client
@@ -469,12 +510,15 @@ def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict |
             margins.append({"ts_init": str(time.time_ns()), **current})
         artifacts["margin"] = margins
         artifacts["funding"] = client.postings
+        artifacts["variation_margin"] = client.variations
+    variation = sum((Decimal(row["cash_change_rub"]) for row in client.variations), Decimal(0))
     funding = sum((Decimal(row["cash_change_rub"]) for row in client.postings), Decimal(0))
 
     return {
         "metrics": {
             "account_type": "MARGIN" if client.futures else "CASH",
             "margin": margins[-1] if margins else None,
+            "variation_cash_rub": format(variation, "f") if client.variations else None,
             "funding_cash_rub": format(funding, "f") if client.postings else None,
             "mode": "paper",
             "source": "tbank_exchange_stream",

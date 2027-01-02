@@ -16,7 +16,7 @@
 //! Python bindings for sandbox factories.
 
 use nautilus_common::python::PySandboxBondRoutes;
-use nautilus_model::types::Money;
+use nautilus_model::{financial::TermsBook, types::Money};
 use pyo3::prelude::*;
 
 use crate::factory::{ConfiguredSandboxExecutionClientFactory, SandboxExecutionClientFactory};
@@ -54,6 +54,27 @@ impl SandboxExecutionClientFactory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl ConfiguredSandboxExecutionClientFactory {
+    /// Post variation on a complete linear futures panel, or return None on replay.
+    #[pyo3(name = "apply_futures_clearing_json")]
+    fn py_apply_futures_clearing_json(
+        &self,
+        session_json: &str,
+        terms_json: &str,
+    ) -> PyResult<Option<std::collections::BTreeMap<String, Money>>> {
+        use nautilus_core::python::to_pyvalue_err;
+        let session = serde_json::from_str(session_json).map_err(to_pyvalue_err)?;
+        let terms = TermsBook::new(serde_json::from_str(terms_json).map_err(to_pyvalue_err)?)
+            .map_err(to_pyvalue_err)?;
+        Ok(self
+            .apply_futures_clearing(&session, &terms)
+            .map_err(to_pyvalue_err)?
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(key, value)| (key.to_string(), value))
+                    .collect()
+            }))
+    }
+
     /// Apply a daily MOEX settlement and return the cash change, or None on replay.
     #[pyo3(name = "apply_perpetual_funding_json")]
     fn py_apply_perpetual_funding_json(&self, settlement_json: &str) -> PyResult<Option<Money>> {

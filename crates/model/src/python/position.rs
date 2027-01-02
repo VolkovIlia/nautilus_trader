@@ -13,10 +13,13 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_core::python::{
-    IntoPyObjectNautilusExt, correctness_error_to_pyvalue_err,
-    serialization::{from_dict_pyo3, to_dict_pyo3},
-    to_pyvalue_err,
+use nautilus_core::{
+    UUID4,
+    python::{
+        IntoPyObjectNautilusExt, correctness_error_to_pyvalue_err,
+        serialization::{from_dict_pyo3, to_dict_pyo3},
+        to_pyvalue_err,
+    },
 };
 use pyo3::{
     basic::CompareOp,
@@ -456,6 +459,23 @@ impl Position {
     #[pyo3(name = "apply")]
     fn py_apply(&mut self, fill: &OrderFilled) -> PyResult<()> {
         self.try_apply(fill)
+            .map_err(correctness_error_to_pyvalue_err)
+    }
+
+    /// Project the cash variation on an open linear future without changing its quantity.
+    /// The reference carries the price for deterministic replay, including zero cash changes.
+    ///
+    /// # Errors
+    /// Returns an error if the position, mark, timestamps or exact settlement amount are invalid.
+    #[pyo3(name = "variation_margin_adjustment")]
+    fn py_variation_margin_adjustment(
+        &self,
+        mark: Price,
+        event_id: UUID4,
+        ts_event: u64,
+        ts_init: u64,
+    ) -> PyResult<PositionAdjusted> {
+        self.variation_margin_adjustment(mark, event_id, ts_event.into(), ts_init.into())
             .map_err(correctness_error_to_pyvalue_err)
     }
 

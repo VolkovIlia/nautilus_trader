@@ -16,6 +16,7 @@
 Exercise broker collateral through the isolated forward-session protocol.
 """
 
+import gc
 import json
 import time
 from collections.abc import Callable
@@ -137,6 +138,49 @@ def test_preloaded_funding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert not result["metrics"]["execution_valid"]
 
 
+@pytest.mark.parametrize("failure", ["partial", "tick", "conflict", "late_terms"])
+def test_invalid_clearing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """
+    Fail the native session instead of silently consuming an invalid clearing.
+    """
+    (tmp_path / "forward_spread.py").write_text(SOURCE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    start = time.time_ns()
+    frames = [{"listings": [_definition(k, start, start) for k in (GOLD, SHARE)]}]
+    panel = _variation(start)
+    if failure == "partial":
+        panel["session"]["marks"].pop()
+        reason = "Incomplete paper"
+    elif failure == "tick":
+        panel["terms"][1]["money"]["quotation"]["Points"]["tick_value"] = "0.01"
+        reason = "incompatible linear"
+    elif failure == "conflict":
+        frames.append({"clearing": _variation(start)})
+        panel["session"]["marks"][0]["price"] = "103.00"
+        reason = "conflicting clearing"
+    else:
+        panel["terms"][1]["available_at"] = start + 1
+        reason = "terms"
+    frames.append({"clearing": panel})
+    path = tmp_path / "feed"
+    path.write_text("".join(json.dumps(frame) + "\n" for frame in frames))
+
+    project = {
+        "strategy_path": "forward_spread:Spread",
+        "config_path": "forward_spread:SpreadConfig",
+        "config": {},
+    }
+
+    with pytest.raises(ValueError, match=reason):
+        execute_paper(path, [project], {"cash_rub": "300000", "seconds": 2})
+    # Release the exception traceback holding the process-wide LiveNode.
+    gc.collect()
+
+
 @pytest.mark.parametrize(
     "scenario",
     ["refresh", "funding", "stale", "missing_status", "insufficient", "silent_leg"],
@@ -243,6 +287,47 @@ def _emit_fixings(scenario: str, emit: Callable[[dict], None]) -> None:
             emit({"funding": fixing, "rfud_sha256": "c" * 64})
             emit({"funding": fixing, "rfud_sha256": "c" * 64})
 
+        panel = _variation(at)
+        emit({"clearing": panel})
+        emit({"clearing": panel})
+
+
+def _variation(at: int) -> dict:
+    marks = []
+    terms = []
+
+    for key, tick in [(GOLD, "0.01"), (SHARE, "1")]:
+        ref = {"instrument": str(key), "source_sha256": "d" * 64, "available_at": at}
+        marks.append(
+            {
+                **ref,
+                "terms_id": str(key),
+                "price": "102.00",
+                "formula": "PriceDifferenceCurrentPointValue",
+            },
+        )
+        terms.append(
+            {
+                **ref,
+                "id": str(key),
+                "effective_from": at,
+                "money": {
+                    "currency": "RUB",
+                    "lot_size": "1",
+                    "quantity_increment": "1",
+                    "price_increment": "0.01",
+                    "quotation": {"Points": {"tick_value": tick}},
+                    "margin": {
+                        "initial_buy": "1000",
+                        "initial_sell": "2500",
+                        "maintenance_buy": "1000",
+                        "maintenance_sell": "2500",
+                    },
+                },
+            },
+        )
+    return {"session": {"id": "evening", "at": at, "marks": marks}, "terms": terms}
+
 
 def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> None:
     metrics = result["metrics"]
@@ -271,6 +356,13 @@ def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> Non
             postings = result["artifacts"]["funding"]
             assert [Decimal(row["cash_change_rub"]) for row in postings] == [-3, 5]
             assert Decimal(metrics["funding_cash_rub"]) == 2
+            variations = result["artifacts"]["variation_margin"]
+            assert [Decimal(row["cash_change_rub"]) for row in variations] == [2, -300]
+            assert Decimal(metrics["variation_cash_rub"]) == -298
+            assert any(
+                Decimal(row["free_rub"]) == Decimal("295999.00")
+                for row in result["artifacts"]["margin"]
+            )
             assert Decimal(metrics["margin"]["free_rub"]) == Decimal("299296.65")
         else:
             assert metrics["funding_cash_rub"] is None

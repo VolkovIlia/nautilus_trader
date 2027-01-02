@@ -780,8 +780,8 @@ def _register_python(server: FastMCP, queue: Queue, principal: Callable[[], str]
         limits and operator timeouts apply. Use backtest.stop to cancel. Register with
         research.strategy_register. Subscribe to quotes in on_start. Exchange L1 only,
         simulated RUB cash or futures margin, 0.05% per fill. Futures require broker
-        per-lot collateral. Verified daily funding only where supplied. No variation
-        margin or broker orders. Inspect quote_coverage and missing_quotes in
+        per-lot collateral. Daily funding and linear variation require separate verified
+        evidence. No broker orders. Inspect quote_coverage and missing_quotes in
         backtest.result. Each requested symbol needs fresh quotes. Results are
         untrusted. A live session cannot be replayed via backtest.repeat.
 

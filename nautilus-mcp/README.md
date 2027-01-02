@@ -2305,7 +2305,21 @@ collateral received within 120 seconds or an earlier provider deadline.
 An expired collateral quote cannot fund an increase in exposure. The
 restriction on expired collateral still permits position reductions.
 
-These paper sessions do not model variation margin, dividend carry, liquidation
+For fixed point value SPBFUT contracts the operator can publish one verified
+variation panel at a time by atomically replacing `moex/paper/clearing.json`
+beside the jobs database. Supply `session` (a native `FuturesClearingSession`
+with no perpetual payments) and `terms` (the corresponding `DatedTerms` array).
+Include every contract in the recording and use integer nanosecond clocks.
+Keep the panel available through delivery. The feed polls the current file
+and does not backfill missed boundaries. Only sessions attached by the
+cutoff receive the panel. The wallet rejects changed positions after
+the cutoff, incompatible multipliers and conflicting replays. The mark
+resets the basis for future fills. Inspect `variation_margin` and
+`variation_cash_rub` separately from daily funding. A null total means
+no panel was posted. The operator authenticates prices and source digests.
+REST quotes and provisional RFUD values cannot authorize cash changes.
+
+These paper sessions do not model dividend carry, liquidation
 or rollover. Use the dated historical simulations for those operations.
 The prepared DirectedFuture node below is available for operator-directed
 orders without uploading code.

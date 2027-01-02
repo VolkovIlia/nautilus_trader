@@ -732,6 +732,13 @@ async def test_record_rest_isolation(
     assert recovered["data_source"] == ("tbank_exchange_stream" if stream_returns else "tbank_rest")
     actor.publish(jobs)
     assert row["requests"] == 5
+    assert row["last_outcome"] == "recorded"
+    assert row["outcomes"] == {
+        "snapshot_unavailable": 1,
+        "invalid_or_stale_snapshot": 1,
+        "unchanged_or_older": 1,
+        "recorded": 2,
+    }
     assert state["fallback"]["source"] == "tbank_rest"
     assert state["fallback"]["checkpoint_depth"] == 2
     assert state["status"] == "published"
@@ -876,3 +883,34 @@ async def test_bad_funding_does_not_block_rest(tmp_path: Path) -> None:
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_clearing_panel_at_recording_boundary(tmp_path: Path) -> None:
+    """
+    Forward once to eligible workers and fail closed on conflicting evidence.
+    """
+    feeds = recording._PaperFeeds(tmp_path)
+    feeds.futures = [KEY]
+    feeds.directory = tmp_path
+    at = time.time_ns()
+    early = tmp_path / "early"
+    late = tmp_path / "late"
+    for path in (early, late):
+        path.touch()
+        path.with_suffix(".link").hardlink_to(path)
+    feeds.active = {early: at, late: at + 1}
+    mark = {"instrument": str(KEY), "price": "102.00"}
+    panel = {"session": {"id": "first", "at": at, "marks": [mark]}, "terms": []}
+    source = tmp_path / "clearing.json"
+    source.write_text(json.dumps(panel))
+    state = {}
+    await feeds.funding(state)
+    await feeds.funding(state)
+    assert json.loads(early.read_text()) == {"clearing": panel}
+    assert not late.read_bytes()
+    mark["price"] = "103.00"
+    source.write_text(json.dumps(panel))
+    await feeds.funding(state)
+    assert state["last_error"] == "invalid_paper_clearing"
+    assert json.loads(early.read_text().splitlines()[-1]) == {"clearing_error": True}
