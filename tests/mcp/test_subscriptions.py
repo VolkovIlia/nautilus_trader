@@ -1652,6 +1652,53 @@ async def test_margin_history_without_paper(
         assert (await session.call_tool(method, query)).isError
 
 
+@pytest.mark.parametrize("provider_seconds", [None, 60, 120, 300])
+def test_published_margin_integrity(tmp_path: Path, provider_seconds: int | None) -> None:
+    """
+    Recover the original receipt after capture time and admission bound changes.
+    """
+    from nautilus_mcp.paper_limits import MARGIN_DEADLINE
+    from nautilus_mcp.paper_limits import MARGIN_KEY
+    from nautilus_mcp.recorded_margin import MARGIN_RECEIPT
+    from nautilus_mcp.recorded_margin import check_versions
+    from nautilus_mcp.recorded_margin import publish_margins
+    from nautilus_mcp.recorded_margin import record_margin
+    from test_paper_session import GOLD
+    from test_paper_session import _definition
+
+    from nautilus_trader.model import FuturesContract
+
+    stamp = time.time_ns() - 10**9
+    row = _definition(GOLD, stamp, stamp)
+    if provider_seconds is not None:
+        row["info"][MARGIN_DEADLINE] = stamp + provider_seconds * 10**9
+    contract = FuturesContract.from_dict(row)
+    state = {}
+    record_margin(tmp_path, state, contract)
+    output = tmp_path / "snapshot"
+    output.mkdir()
+    catalog = ParquetDataCatalog(str(output))
+    catalog.write_instruments([contract])
+    publish_margins(tmp_path, output, state["margin_observations"])
+    (published,) = catalog.instruments()
+    check_versions([published], published.ts_init, published.ts_init, [])
+    assert published.info[MARGIN_DEADLINE] == stamp + min(provider_seconds or 120, 120) * 10**9
+    for side in ("buy", "sell"):
+        damaged = published.to_dict()
+        damaged["info"][MARGIN_KEY][side] = "1.00"
+        damaged["info"][MARGIN_RECEIPT][side + "_rub"] = "1.00"
+        with pytest.raises(ValueError, match="receipt"):
+            check_versions([FuturesContract.from_dict(damaged)], stamp, stamp, [])
+
+    for field in ("received_ns", "valid_through_ns", "buy_rub", "sha256"):
+        damaged = published.to_dict()
+        damaged["info"][MARGIN_RECEIPT][field] = "1"
+        if field == "valid_through_ns":
+            damaged["info"][MARGIN_DEADLINE] = 1
+        with pytest.raises(ValueError, match="receipt"):
+            check_versions([FuturesContract.from_dict(damaged)], stamp, stamp, [])
+
+
 def test_margin_observation_integrity(tmp_path: Path) -> None:
     """
     Reject conflicting timestamps, modified rates and unsafe archive paths.
@@ -1763,8 +1810,28 @@ def test_recording_margin_replay(
     snapshot_window(root, resolve_data(root, late, {str(GOLD)}), final)
     tail = ParquetDataCatalog(str(final))
     assert [row.ts_init for row in tail.instruments()] == [change + 20]
+    stale = cut.instruments()[0].to_dict()
+    receipt = stale["info"][recorded_margin.MARGIN_RECEIPT]
+    stale["ts_init"] = change + 40
+    receipt["captured_ns"] = str(stale["ts_init"])
+    receipt["sha256"] = recorded_margin._digest(initial.to_dict(), stale["ts_init"])
+    with pytest.raises(ValueError, match="Nonmonotonic"):
+        recorded_margin.check_versions(
+            [tail.instruments()[0], FuturesContract.from_dict(stale)],
+            change,
+            change + 50,
+            [],
+        )
     assert [row.ts_init for row in tail.query_order_book_depths()] == [change + 30]
     assert resolve_data(root, replay, {str(GOLD)}) == resolved
+
+    clipped = tmp_path / "clipped"
+    clipped.mkdir()
+    with monkeypatch.context() as context:
+        context.setattr(ParquetDataCatalog, "write_instruments", lambda *_: [])
+        with pytest.raises(ValueError, match="Margin history changed"):
+            snapshot_window(root, resolve_data(root, late, {str(GOLD)}), clipped)
+
     (tmp_path / "margin_replay.py").write_text("""
 from nautilus_trader.trading import Strategy, StrategyConfig
 from nautilus_trader.model import InstrumentId, OrderSide, Quantity

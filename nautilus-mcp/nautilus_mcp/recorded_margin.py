@@ -145,7 +145,11 @@ def _versions(directory: Path, key: str, last: dict) -> list[FuturesContract]:
             raise ValueError("Ambiguous margin publication time")
         chain = _extend(chain, observation["sha256"])
         row["ts_init"] = captured
-        row["info"][MARGIN_DEADLINE] = int(observation["valid_through_ns"])
+        deadline = int(observation["valid_through_ns"])
+        provider = row["info"].get(MARGIN_DEADLINE)
+        if provider is not None and provider != deadline:
+            observation["provider_deadline_ns"] = str(provider)
+        row["info"][MARGIN_DEADLINE] = deadline
         row["info"][MARGIN_RECEIPT] = observation
         versions.append(FuturesContract.from_dict(row))
 
@@ -178,6 +182,36 @@ def publish_margins(root: Path, output: Path, observations: dict) -> list[tuple[
     return result
 
 
+def _check_published_receipt(item: FuturesContract) -> None:
+    # Undo the two publication edits before verifying the original observation.
+    row = item.to_dict()
+    info = row["info"]
+    receipt = info.pop(MARGIN_RECEIPT)
+
+    row["ts_init"] = int(receipt["received_ns"])
+    deadline = info[MARGIN_DEADLINE]
+    if type(deadline) is not int or deadline != int(receipt["valid_through_ns"]):
+        raise ValueError("Invalid published deadline")
+
+    provider = None
+
+    if "provider_deadline_ns" in receipt:
+        provider = int(receipt["provider_deadline_ns"])
+        if provider <= deadline:
+            raise ValueError("Invalid provider deadline")
+        info[MARGIN_DEADLINE] = provider
+    elif _digest(row, item.ts_init) != receipt["sha256"]:
+        # The recorder also adds a deadline to contracts published without one.
+        del info[MARGIN_DEADLINE]
+    original = FuturesContract.from_dict(row)
+    expected = _observation(original, row, item.ts_init)
+    if provider is not None:
+        expected["provider_deadline_ns"] = str(provider)
+
+    if receipt != expected:
+        raise ValueError("Mismatched observation")
+
+
 def check_versions(definitions: list, start: int, end: int, warnings: list[str]) -> None:
     """
     Reject unrelated versions and report intervals without admission evidence.
@@ -186,29 +220,33 @@ def check_versions(definitions: list, start: int, end: int, warnings: list[str])
     through = start - 1
     gap = False
     previous = 0
+    previous_receipt = 0
 
     for item in definitions:
         if not isinstance(item, FuturesContract) or not (item.info or {}).get(MARGIN_RECEIPT):
             raise ValueError(f"Expected one instrument definition for {seed.id}")
-        receipt = item.info[MARGIN_RECEIPT]
+        try:
+            _check_published_receipt(item)
+        except (KeyError, TypeError, ValueError, OverflowError) as e:
+            raise ValueError("Invalid published margin receipt") from e
 
-        if (
-            item.ts_init <= previous
-            or int(receipt["captured_ns"]) != item.ts_init
-            or item.info[MARGIN_DEADLINE] != int(receipt["valid_through_ns"])
-            or any(
-                getattr(item, field) != getattr(seed, field)
-                for field in (
-                    "id",
-                    "currency",
-                    "multiplier",
-                    "price_increment",
-                    "lot_size",
-                    "activation_ns",
-                    "expiration_ns",
-                    "size_precision",
-                    "price_precision",
-                )
+        received = int(item.info[MARGIN_RECEIPT]["received_ns"])
+        if received <= previous_receipt:
+            raise ValueError("Nonmonotonic broker margin receipts")
+        previous_receipt = received
+
+        if item.ts_init <= previous or any(
+            getattr(item, field) != getattr(seed, field)
+            for field in (
+                "id",
+                "currency",
+                "multiplier",
+                "price_increment",
+                "lot_size",
+                "activation_ns",
+                "expiration_ns",
+                "size_precision",
+                "price_precision",
             )
         ):
             raise ValueError("Inconsistent recorded margin versions")

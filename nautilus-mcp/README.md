@@ -799,7 +799,11 @@ covers the definition and capture time. These observations establish neither
 production account requirements nor portfolio offsets or maintenance margin.
 New recording checkpoints pin the ordered history of margin receipts.
 Publication verifies that history and writes versioned native futures contracts
-into the revision. Both BacktestNode and BacktestEngine seed the latest
+into the revision. Preflight reconstructs the original contract and checks each
+receipt digest, both directional amounts and the admission deadline. When the
+recorder shortens a provider deadline, it preserves the original bound for
+verification. Republish from the recording if an older revision lost that bound.
+Both BacktestNode and BacktestEngine seed the latest
 definition available at the start and replay changes at recorder capture time.
 The admission deadline still runs from the original broker receipt. The risk
 engine can deny increases during a gap while allowing reductions. Use a MARGIN

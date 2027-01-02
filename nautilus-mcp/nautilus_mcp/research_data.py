@@ -155,7 +155,7 @@ def _definition(
         raise ValueError(f"Expected one instrument definition for {identifier}")
     definition = definitions[0]
     if len(definitions) > 1 or (
-        isinstance(definition, FuturesContract) and (definition.info or {}).get(MARGIN_RECEIPT)
+        isinstance(definition, FuturesContract) and MARGIN_RECEIPT in (definition.info or {})
     ):
         check_versions(definitions, start, end, warnings)
 

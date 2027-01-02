@@ -61,3 +61,6 @@ def snapshot_window(root: Path, data: ResolvedData, destination: Path) -> None:
         (path,) = source.query_files(kind_id, [identifier])
         (destination / path).unlink()
         source.write_instruments(visible)
+        retained_versions = sorted(source.instruments([identifier]), key=lambda item: item.ts_init)
+        if [item.to_dict() for item in retained_versions] != [item.to_dict() for item in visible]:
+            raise ValueError(f"Margin history changed while clipping {identifier}")
