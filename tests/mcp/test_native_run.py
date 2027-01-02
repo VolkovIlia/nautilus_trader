@@ -23,6 +23,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from nautilus_mcp import native_reports
 from nautilus_mcp.native_run import RunSettings
 from nautilus_mcp.native_run import execute
 from nautilus_mcp.paper_session import execute_paper
@@ -67,6 +68,9 @@ class Pair(Strategy):
             self.subscribe_quotes(InstrumentId.from_str(symbol + "-TQBR.MOEX"))
 
     def on_quote(self, tick):
+        if self.config.order_id_tag == "998":
+            self.shutdown_system("end replay")
+            return
         if self.config.order_id_tag == "999":
             raise ValueError("callback failed")
         side = OrderSide.BUY if tick.bid_price == Price.from_str("99.00") else OrderSide.SELL
@@ -162,6 +166,10 @@ def test_pair_portfolio(project: dict, data: dict, tmp_path: Path, mode: str) ->
     )
     json.dumps(result, allow_nan=False)
     metrics = result["metrics"]
+    assert metrics["execution_valid"]
+    assert metrics["skipped_precision_mismatch"] == 0
+    assert metrics["shutdown_reason"] is None
+    assert not metrics["unresolved_settlements"]
     assert metrics["total_orders"] == metrics["total_fills"] == 4
     assert Decimal(metrics["final_balances"]["RUB"]) == Decimal("1000005.90")
     assert Decimal(metrics["commissions"]["RUB"]) == Decimal("4.10")
@@ -175,6 +183,79 @@ def test_pair_portfolio(project: dict, data: dict, tmp_path: Path, mode: str) ->
     fills = artifacts["fills"]
     assert len({fill["account_id"] for fill in fills}) == 1
     assert {fill["instrument_id"] for fill in fills} == {"SBER-TQBR.MOEX", "GAZP-TQBR.MOEX"}
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_precision_mismatch(project: dict, data: dict, tmp_path: Path, mode: str) -> None:
+    """
+    Reject a clean execution verdict when native matching skipped a quote.
+    """
+    catalog = ParquetDataCatalog(str(tmp_path))
+    key = InstrumentId.from_str("AFLT-TQBR.MOEX")
+    catalog.write_instruments(
+        [
+            Equity(
+                key,
+                Symbol("AFLT"),
+                Currency.from_str("RUB"),
+                2,
+                Price.from_str("0.01"),
+                1,
+                1,
+                lot_size=Quantity.from_str("1"),
+            ),
+        ],
+    )
+    ts = int(data["start_ns"]) + 1
+    size = Quantity.from_str("1")
+    catalog.write_quotes(
+        [
+            QuoteTick(key, Price.from_str("99.000"), Price.from_str("100.000"), size, size, ts, ts),
+        ],
+    )
+    data["series"].append({"kind": "quotes", "instrument_id": str(key), "interval": None})
+    metrics = execute([project], tmp_path, data, {"mode": mode})["metrics"]
+    assert metrics["iterations"] == 5
+    assert metrics["total_fills"] == 4
+    assert metrics["denied_orders"] == metrics["rejected_orders"] == 0
+    assert not metrics["execution_valid"]
+    assert metrics["skipped_precision_mismatch"] == 1
+    assert any("precision" in warning for warning in metrics["warnings"])
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_shutdown_verdict(project: dict, data: dict, tmp_path: Path, mode: str) -> None:
+    """
+    Distinguish a strategy-requested stop from a full run with no trades.
+    """
+    project["config"]["order_id_tag"] = "998"
+    metrics = execute([project], tmp_path, data, {"mode": mode})["metrics"]
+    assert metrics["iterations"] < 4
+    assert metrics["shutdown_reason"] == "end replay"
+    assert not metrics["execution_valid"]
+    assert metrics["denied_orders"] == metrics["rejected_orders"] == 0
+
+
+def test_unresolved_settlement_diagnostics() -> None:
+    """
+    Preserve individual pending and failed instrument settlements.
+    """
+    warnings = []
+
+    summary = {
+        "settlement.unresolved.SRZ6-SPBFUT.MOEX": "pending",
+        "settlement.unresolved.SRM6-SPBFUT.MOEX": "failed",
+        "shutdown.reason": "x" * 2048,
+        "positions.total": "2",
+    }
+
+    diagnostics = native_reports._execution_diagnostics(summary, warnings)
+    assert diagnostics["unresolved_settlements"] == {
+        "SRZ6-SPBFUT.MOEX": "pending",
+        "SRM6-SPBFUT.MOEX": "failed",
+    }
+    assert diagnostics["shutdown_reason"] == "x" * 1024
+    assert len(warnings) == 2
 
 
 def test_callback_error(project: dict, data: dict, tmp_path: Path) -> None:

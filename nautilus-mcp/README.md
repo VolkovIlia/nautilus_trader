@@ -225,8 +225,13 @@ Use `catalog.series(kind="status", catalog_revision=...)` to inspect these
 inputs. Keep all returned series in the specified order. Preflight warns
 about absent statuses and definitions received after the start. A completed
 job can still contain denied or rejected orders. Check `denied_orders`,
-`denial_reasons`, `rejected_orders` and `execution_valid`. The latter means
-no order was denied or rejected. Check fills and remaining exposure separately.
+`denial_reasons`, `rejected_orders` and `execution_valid`. New native runs also
+invalidate execution when matching skips events for precision mismatches,
+the kernel reports a shutdown or a settlement is unresolved. Inspect
+`skipped_precision_mismatch`, `shutdown_reason` (first 1,024 characters)
+and `unresolved_settlements`. A deliberate early stop also prevents a
+full-period PnL comparison. Archived runners can lack these checks.
+Check fills and remaining exposure separately.
 
 For a published clearing scenario choose the entire `series` list, revision
 and calendar digest returned by `research.moex_calendars`. A `bar_envelope`

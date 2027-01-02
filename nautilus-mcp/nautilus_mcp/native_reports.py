@@ -239,6 +239,31 @@ def _execution_quotes(
     return sorted(rows, key=lambda row: int(row["ts_event"]))
 
 
+def _execution_diagnostics(summary: dict[str, str], warnings: list[str]) -> dict:
+    skipped = int(summary.get("execution.skipped_precision_mismatch", "0"))
+    shutdown = summary.get("shutdown.reason")
+    unresolved = {
+        key.removeprefix("settlement.unresolved."): reason
+        for key, reason in summary.items()
+        if key.startswith("settlement.unresolved.")
+    }
+
+    if skipped:
+        warnings.append(f"Matching skipped {skipped} market events due to precision mismatches.")
+
+    if shutdown is not None:
+        warnings.append("Native shutdown requested. Check the replay horizon before using results.")
+
+    if unresolved:
+        warnings.append("Unresolved settlement. Inspect unresolved_settlements before valuation.")
+
+    return {
+        "skipped_precision_mismatch": skipped,
+        "shutdown_reason": shutdown[:1024] if shutdown is not None else None,
+        "unresolved_settlements": unresolved,
+    }
+
+
 def collect(
     runner: BacktestEngine | BacktestNode,
     result: BacktestResult,
@@ -308,7 +333,10 @@ def collect(
             "Execution invalid. Inspect denied and rejected orders before using results.",
         )
 
+    diagnostics = _execution_diagnostics(result.summary, warnings)
+
     metrics = {
+        **diagnostics,
         "mode": settings["mode"],
         "iterations": result.iterations,
         "total_orders": result.total_orders,
@@ -319,7 +347,13 @@ def collect(
         "rejected_orders": rejected,
         "denied_orders": len(denials),
         "denial_reasons": [row.get("reason") for row in denials],
-        "execution_valid": not (denials or rejected),
+        "execution_valid": not (
+            denials
+            or rejected
+            or diagnostics["skipped_precision_mismatch"]
+            or diagnostics["shutdown_reason"] is not None
+            or diagnostics["unresolved_settlements"]
+        ),
         "starting_balances": settings["starting_balances"],
         "final_balances": _amounts(account.balances_total()),
         "max_locked_balances": _max_locked_balances(artifacts["account"]),
