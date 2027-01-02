@@ -16,6 +16,7 @@
 Exercise native clearing on a deterministic three-contract L3 book.
 """
 
+import gc
 import hashlib
 import json
 from copy import deepcopy
@@ -538,6 +539,10 @@ def test_roll_requires_confirmed_close(tmp_path: Path) -> None:
             data.model_dump(),
             {"account_type": "MARGIN", "book_type": "L3_MBO"},
         )
+
+    # The failed callback retains a traceback through the strategy. Release its
+    # thread-bound node here before the RFUD tests start executor threads.
+    gc.collect()
 
 
 def _rfud_fixture(tmp_path: Path, case: str) -> dict:
