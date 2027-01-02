@@ -38,7 +38,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::{
     common::{
-        Credential, build_publisher_venue_map, get_date_time_range, load_publishers,
+        Credential, build_publisher_venue_map_checked, get_date_time_range, load_publishers,
         ohlcv_schema_from_aggregation,
     },
     decode::{
@@ -190,7 +190,7 @@ impl DatabentoHistoricalClient {
             .map_err(|e| anyhow::anyhow!("Failed to build client: {e}"))?;
 
         let publishers = load_publishers(publishers_filepath)?;
-        let publisher_venue_map = build_publisher_venue_map(&publishers);
+        let publisher_venue_map = build_publisher_venue_map_checked(&publishers)?;
 
         Ok(Self {
             clock,

@@ -182,6 +182,10 @@ impl StaticLatencyModel {
     /// * `insert_latency_nanos` - Additional latency for order insertion
     /// * `update_latency_nanos` - Additional latency for order updates
     /// * `delete_latency_nanos` - Additional latency for order cancellation
+    ///
+    /// # Panics
+    ///
+    /// Panics if adding `base_latency_nanos` to any operation latency overflows `u64`.
     #[must_use]
     pub fn new(
         base_latency_nanos: DurationNanos,
@@ -189,12 +193,50 @@ impl StaticLatencyModel {
         update_latency_nanos: DurationNanos,
         delete_latency_nanos: DurationNanos,
     ) -> Self {
-        Self {
+        Self::try_new(
             base_latency_nanos,
-            insert_latency_nanos: base_latency_nanos + insert_latency_nanos,
-            update_latency_nanos: base_latency_nanos + update_latency_nanos,
-            delete_latency_nanos: base_latency_nanos + delete_latency_nanos,
-        }
+            insert_latency_nanos,
+            update_latency_nanos,
+            delete_latency_nanos,
+        )
+        .expect("DurationNanos overflow in StaticLatencyModel::new")
+    }
+
+    /// Creates a new [`StaticLatencyModel`] instance with overflow checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if adding `base_latency_nanos` to any operation latency overflows `u64`.
+    pub fn try_new(
+        base_latency_nanos: DurationNanos,
+        insert_latency_nanos: DurationNanos,
+        update_latency_nanos: DurationNanos,
+        delete_latency_nanos: DurationNanos,
+    ) -> anyhow::Result<Self> {
+        let insert_latency_nanos = base_latency_nanos
+            .checked_add(insert_latency_nanos)
+            .ok_or_else(|| {
+                anyhow::anyhow!("insert_latency_nanos overflows DurationNanos when added to base")
+            })?;
+
+        let update_latency_nanos = base_latency_nanos
+            .checked_add(update_latency_nanos)
+            .ok_or_else(|| {
+                anyhow::anyhow!("update_latency_nanos overflows DurationNanos when added to base")
+            })?;
+
+        let delete_latency_nanos = base_latency_nanos
+            .checked_add(delete_latency_nanos)
+            .ok_or_else(|| {
+                anyhow::anyhow!("delete_latency_nanos overflows DurationNanos when added to base")
+            })?;
+
+        Ok(Self {
+            base_latency_nanos,
+            insert_latency_nanos,
+            update_latency_nanos,
+            delete_latency_nanos,
+        })
     }
 }
 
@@ -231,5 +273,52 @@ impl LatencyModel for StaticLatencyModel {
 impl Display for StaticLatencyModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "LatencyModel()")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn test_static_latency_model_try_new_valid_and_overflow() {
+        let model = StaticLatencyModel::try_new(
+            DurationNanos::new(10),
+            DurationNanos::new(20),
+            DurationNanos::new(30),
+            DurationNanos::new(40),
+        )
+        .unwrap();
+        assert_eq!(model.get_base_latency(), DurationNanos::new(10));
+
+        assert!(
+            StaticLatencyModel::try_new(
+                DurationNanos::new(u64::MAX),
+                DurationNanos::new(1),
+                DurationNanos::ZERO,
+                DurationNanos::ZERO,
+            )
+            .is_err()
+        );
+        assert!(
+            StaticLatencyModel::try_new(
+                DurationNanos::new(u64::MAX),
+                DurationNanos::ZERO,
+                DurationNanos::new(1),
+                DurationNanos::ZERO,
+            )
+            .is_err()
+        );
+        assert!(
+            StaticLatencyModel::try_new(
+                DurationNanos::new(u64::MAX),
+                DurationNanos::ZERO,
+                DurationNanos::ZERO,
+                DurationNanos::new(1),
+            )
+            .is_err()
+        );
     }
 }

@@ -39,9 +39,19 @@ pub(crate) fn pprint_book(
     num_levels: usize,
     group_size: Option<Decimal>,
 ) -> String {
+    pprint_book_checked(order_book, num_levels, group_size)
+        .expect("Decimal overflow when formatting order book")
+}
+
+/// Return a [`String`] representation of the order book with overflow checks.
+pub(crate) fn pprint_book_checked(
+    order_book: &OrderBook,
+    num_levels: usize,
+    group_size: Option<Decimal>,
+) -> anyhow::Result<String> {
     let data: Vec<BookLevelDisplay> = if let Some(group_size) = group_size {
-        let bid_quantities = order_book.group_bids(group_size, Some(num_levels));
-        let ask_quantities = order_book.group_asks(group_size, Some(num_levels));
+        let bid_quantities = order_book.group_bids_checked(group_size, Some(num_levels))?;
+        let ask_quantities = order_book.group_asks_checked(group_size, Some(num_levels))?;
 
         grouped_levels(
             &bid_quantities,
@@ -71,7 +81,7 @@ pub(crate) fn pprint_book(
         order_book.ts_last,
     );
 
-    format!("{header}\n{table}")
+    Ok(format!("{header}\n{table}"))
 }
 
 /// Return a [`String`] representation of the own order book in a human-readable table format.
@@ -81,12 +91,32 @@ pub(crate) fn pprint_own_book(
     num_levels: usize,
     group_size: Option<Decimal>,
 ) -> String {
+    pprint_own_book_checked(own_order_book, num_levels, group_size)
+        .expect("Decimal overflow when formatting own order book")
+}
+
+/// Return a [`String`] representation of the own order book with overflow checks.
+pub(crate) fn pprint_own_book_checked(
+    own_order_book: &OwnOrderBook,
+    num_levels: usize,
+    group_size: Option<Decimal>,
+) -> anyhow::Result<String> {
     let data: Vec<BookLevelDisplay> = if let Some(group_size) = group_size {
         // Rendering is membership-neutral, so acceptance-time filtering stays disabled.
-        let bid_quantities =
-            own_order_book.bid_quantity(None, Some(num_levels), Some(group_size), None, None);
-        let ask_quantities =
-            own_order_book.ask_quantity(None, Some(num_levels), Some(group_size), None, None);
+        let bid_quantities = own_order_book.bid_quantity_checked(
+            None,
+            Some(num_levels),
+            Some(group_size),
+            None,
+            None,
+        )?;
+        let ask_quantities = own_order_book.ask_quantity_checked(
+            None,
+            Some(num_levels),
+            Some(group_size),
+            None,
+            None,
+        )?;
 
         grouped_levels(
             &bid_quantities,
@@ -115,7 +145,7 @@ pub(crate) fn pprint_own_book(
         own_order_book.ts_last,
     );
 
-    format!("{header}\n{table}")
+    Ok(format!("{header}\n{table}"))
 }
 
 fn ungrouped_level(price: BookPrice, sizes: impl Iterator<Item = Quantity>) -> BookLevelDisplay {
@@ -147,7 +177,7 @@ fn grouped_levels(
     for (price, quantity) in ask_quantities.iter().rev() {
         data.push(BookLevelDisplay {
             bids: String::new(),
-            price: format!("{price:.precision$}"),
+            price: format_grouped_price(*price, precision),
             asks: quantity.to_string(),
         });
     }
@@ -155,12 +185,44 @@ fn grouped_levels(
     for (price, quantity) in bid_quantities {
         data.push(BookLevelDisplay {
             bids: quantity.to_string(),
-            price: format!("{price:.precision$}"),
+            price: format_grouped_price(*price, precision),
             asks: String::new(),
         });
     }
 
     data
+}
+
+// Formats `price` with `precision` fractional digits without `rust_decimal`'s
+// 32-byte `{price:.precision$}` Display buffer, which panics on high-scale group sizes
+// at multi-digit prices (e.g. `50000` with scale 28).
+fn format_grouped_price(price: Decimal, precision: usize) -> String {
+    let rounded = if precision < price.scale() as usize {
+        price.round_dp(precision as u32)
+    } else {
+        price
+    };
+
+    let mut formatted = rounded.to_string();
+    if precision == 0 {
+        if let Some((int_part, _)) = formatted.split_once('.') {
+            formatted.truncate(int_part.len());
+        }
+
+        return formatted;
+    }
+
+    if let Some(dot_idx) = formatted.find('.') {
+        let frac_len = formatted.len() - dot_idx - 1;
+        if frac_len < precision {
+            formatted.extend(std::iter::repeat_n('0', precision - frac_len));
+        }
+    } else {
+        formatted.push('.');
+        formatted.extend(std::iter::repeat_n('0', precision));
+    }
+
+    formatted
 }
 
 fn render_book_levels(data: Vec<BookLevelDisplay>) -> String {

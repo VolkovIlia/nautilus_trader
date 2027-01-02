@@ -22,6 +22,8 @@ from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from nautilus_trader.adapters.interactive_brokers import InteractiveBrokersInstrumentProvider
 from nautilus_trader.adapters.interactive_brokers import InteractiveBrokersInstrumentProviderConfig
 from nautilus_trader.model import InstrumentId
@@ -161,3 +163,13 @@ def test_instrument_id_to_ib_contract_details_exposes_trading_hours(tmp_path: Pa
     assert details is not None
     assert details["timeZoneId"] == "America/New_York"
     assert details["tradingHours"] == "20260922:0930-20260922:1600;20260923:0930-20260923:1600"
+
+
+def test_determine_venue_empty_exchange_raises_value_error() -> None:
+    """
+    Test determine_venue raises ValueError on empty venue resolution.
+    """
+    provider = InteractiveBrokersInstrumentProvider(InteractiveBrokersInstrumentProviderConfig())
+
+    with pytest.raises(ValueError, match=r"invalid string|empty"):
+        provider.determine_venue({"secType": "STK", "symbol": "AAPL"})

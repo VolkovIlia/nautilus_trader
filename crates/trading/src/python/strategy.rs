@@ -1629,12 +1629,20 @@ impl PyStrategy {
     }
 
     #[pyo3(name = "publish_data")]
-    fn py_publish_data(&self, data_type: &DataType, data: &CustomData) -> PyResult<()> {
-        self.ensure_registered_for_data()?;
+    fn py_publish_data(
+        slf: &Bound<'_, Self>,
+        data_type: &DataType,
+        data: &CustomData,
+    ) -> PyResult<()> {
+        {
+            let this = slf.try_borrow()?;
+            this.ensure_registered_for_data()?;
+        }
+
         validate_custom_topic(data_type).map_err(to_pyvalue_err)?;
 
-        // The publication runs with access released, so a synchronous subscriber can use this
-        // component
+        // Both the PyO3 receiver borrow and inner access are released so synchronous subscribers
+        // can invoke mutable methods on this component.
         publish_custom_data(data_type, data);
         Ok(())
     }
@@ -1646,20 +1654,31 @@ impl PyStrategy {
         reason = "PyO3 accepts an owned PyAny handle for Python signal values"
     )]
     fn py_publish_signal(
-        &self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         name: &str,
         value: Py<PyAny>,
         ts_event: u64,
     ) -> PyResult<()> {
-        self.ensure_registered_for_data()?;
+        {
+            let this = slf.try_borrow()?;
+            this.ensure_registered_for_data()?;
+        }
+
         let value_str: String = value.bind(py).str()?.extract()?;
         let ts_event = UnixNanos::from(ts_event);
-        let data = self.inner()?.core().signal_data(name, value_str, ts_event);
+
+        let data = {
+            let this = slf.try_borrow()?;
+            this.ensure_registered_for_data()?;
+            let inner = this.inner()?;
+            inner.core().signal_data(name, value_str, ts_event)
+        };
+
         validate_custom_topic(&data.data_type).map_err(to_pyvalue_err)?;
 
-        // The publication runs with access released, so a synchronous subscriber can use this
-        // component
+        // Both the PyO3 receiver borrow and inner access are released so synchronous subscribers
+        // can invoke mutable methods on this component.
         publish_custom_data(&data.data_type, &data);
         Ok(())
     }
@@ -6112,19 +6131,24 @@ class IndicatorEventStrategy:
         Python::attach(|py| {
             let (_, rust_strategy) = create_registered_tracking_strategy(py);
             let data = sample_data();
-            let rust_strategy = Rc::new(rust_strategy);
-            let probe = Rc::clone(&rust_strategy);
+            let bound_strategy = Bound::new(py, rust_strategy).unwrap();
+            let probe = bound_strategy.clone().unbind();
 
             // A synchronous subscriber runs inside the publication
             let access = Rc::new(RefCell::new(Vec::new()));
             let seen = access.clone();
 
             let access_handler = ShareableMessageHandler::from_typed(move |_: &CustomData| {
-                let access = if probe.inner().is_ok() {
-                    "free"
-                } else {
-                    "busy"
-                };
+                let access = Python::attach(|py| {
+                    if probe
+                        .try_borrow_mut(py)
+                        .is_ok_and(|strategy| strategy.inner().is_ok())
+                    {
+                        "free"
+                    } else {
+                        "busy"
+                    }
+                });
 
                 seen.borrow_mut().push(access);
             });
@@ -6150,10 +6174,15 @@ class IndicatorEventStrategy:
             msgbus::subscribe_any(signal_pattern, signal_handler, None);
 
             let queued_delivery = queued.then(QueuedCallbackScope::enter);
-            let published = rust_strategy.py_publish_data(&data.data_type, &data);
+            let published = PyStrategy::py_publish_data(&bound_strategy, &data.data_type, &data);
             let value: Py<PyAny> = 2.0_f64.into_py_any_unwrap(py);
-            let signalled =
-                rust_strategy.py_publish_signal(py, "risk", value, 1_700_000_000_000_000_000);
+            let signalled = PyStrategy::py_publish_signal(
+                &bound_strategy,
+                py,
+                "risk",
+                value,
+                1_700_000_000_000_000_000,
+            );
             drop(queued_delivery);
 
             published.unwrap();

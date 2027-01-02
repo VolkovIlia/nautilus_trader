@@ -71,19 +71,17 @@ fn data_api_trade_sort_key(t: &DataApiTrade) -> (i64, &str, &str, &'static str, 
 // asset) sequence is appended to disambiguate fills that would otherwise
 // collide on the last 36 chars of the transaction hash.
 pub(crate) fn build_polymarket_trade_id(transaction_hash: &str, asset: &str, seq: u32) -> String {
-    let hash_suffix = if transaction_hash.len() > 24 {
-        &transaction_hash[transaction_hash.len() - 24..]
-    } else {
-        transaction_hash
-    };
-
-    let asset_suffix = if asset.len() > 4 {
-        &asset[asset.len() - 4..]
-    } else {
-        asset
-    };
+    let hash_suffix = tail_chars(transaction_hash, 24);
+    let asset_suffix = tail_chars(asset, 4);
 
     format!("{hash_suffix}-{asset_suffix}-{seq:06}")
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().rev().nth(max_chars.saturating_sub(1)) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
 }
 
 fn validate_trade_page_scope(
@@ -495,11 +493,9 @@ fn parse_trades(
             .and_modify(|n| *n += 1)
             .or_insert(0);
 
-        let trade_id = TradeId::new(build_polymarket_trade_id(
-            &t.transaction_hash,
-            &t.asset,
-            seq,
-        ));
+        let trade_id_str = build_polymarket_trade_id(&t.transaction_hash, &t.asset, seq);
+        let trade_id = TradeId::new_checked(&trade_id_str)
+            .with_context(|| format!("failed to construct trade ID from '{trade_id_str}'"))?;
 
         trades.push(TradeTick::new(
             instrument_id,
@@ -1140,5 +1136,22 @@ mod tests {
             "failed to convert Data API trade size -1.5 with precision 2"
         );
         assert_eq!(error.chain().count(), 2);
+    }
+
+    #[rstest]
+    fn test_build_polymarket_trade_id_multibyte_utf8() {
+        // 13 chars / 25 bytes crosses the 24-byte mark inside a 2-byte UTF-8 character
+        let short_tx = format!("{}a", "é".repeat(12));
+        let token_id = "🔥".repeat(16);
+        assert_eq!(
+            build_polymarket_trade_id(&short_tx, &token_id, 7),
+            format!("{short_tx}-{}-000007", "🔥".repeat(4))
+        );
+
+        let long_tx = format!("{}a", "é".repeat(25));
+        assert_eq!(
+            build_polymarket_trade_id(&long_tx, &token_id, 7),
+            format!("{}a-{}-000007", "é".repeat(23), "🔥".repeat(4))
+        );
     }
 }

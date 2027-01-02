@@ -65,7 +65,7 @@ use super::{
     types::{DatabentoImbalance, DatabentoStatistics, SubscriptionAckEvent},
 };
 use crate::{
-    common::{Credential, build_publisher_venue_map, load_publishers},
+    common::{Credential, build_publisher_venue_map_checked, load_publishers},
     decode::{
         QueuePriorityTracker, decode_instrument_def_msg, decode_record,
         skip_glbx_outright_without_multiplier, split_update,
@@ -147,7 +147,7 @@ impl DatabentoLiveClient {
         reconnect_timeout_mins: Option<i64>,
     ) -> anyhow::Result<Self> {
         let publishers = load_publishers(publishers_filepath)?;
-        let publisher_venue_map = build_publisher_venue_map(&publishers);
+        let publisher_venue_map = build_publisher_venue_map_checked(&publishers)?;
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
 

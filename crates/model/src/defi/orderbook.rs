@@ -37,25 +37,61 @@ const DEPTH_SCALE_FACTORS: [u128; 3] = [1, 10, 100];
 ///
 /// # Panics
 ///
-/// Panics if the calculated average price cannot be parsed as an `f64`.
+/// Panics if:
+/// - `qty` is undefined.
+/// - Scaling target quantities, prices, or level sizes, or accumulating `I256` values overflows.
+/// - The calculated average price cannot be represented as a finite `f64`.
 #[must_use]
 pub fn get_avg_px_for_quantity(qty: Quantity, levels: &BTreeMap<BookPrice, BookLevel>) -> f64 {
+    get_avg_px_for_quantity_checked(qty, levels)
+        .expect("Failed to calculate average price for quantity")
+}
+
+/// Calculates the estimated average price for a specified quantity from a set of
+/// order book levels.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - `qty` is undefined.
+/// - Scaling target quantities, prices, or level sizes, or accumulating `I256` values overflows.
+/// - The calculated average price cannot be represented as a finite `f64`.
+pub fn get_avg_px_for_quantity_checked(
+    qty: Quantity,
+    levels: &BTreeMap<BookPrice, BookLevel>,
+) -> anyhow::Result<f64> {
+    if qty.is_undefined() {
+        anyhow::bail!("Cannot calculate average price for undefined quantity");
+    }
+
     let precision = WEI_PRECISION;
-    let target_size_raw = scaled_quantity_raw(qty, precision);
+    let target_size_raw = scaled_quantity_raw_checked(qty, precision)
+        .ok_or_else(|| anyhow::anyhow!("Overflow when scaling target order book quantity"))?;
     let mut cumulative_size_raw: QuantityRaw = 0;
     let mut cumulative_value = I256::ZERO;
 
     for (book_price, level) in levels {
-        let size_this_level =
-            scaled_level_size_raw(level, precision).min(target_size_raw - cumulative_size_raw);
+        let level_size_raw = scaled_level_size_raw_checked(level, precision)
+            .ok_or_else(|| anyhow::anyhow!("Overflow when summing scaled order book level size"))?;
+        let size_this_level = level_size_raw.min(target_size_raw - cumulative_size_raw);
         cumulative_size_raw += size_this_level;
-        let price_raw = book_price.value.raw
-            * DEPTH_SCALE_FACTORS
-                [usize::from(precision - book_price.value.precision.max(FIXED_PRECISION))]
-                as i128;
-        cumulative_value += I256::try_from(price_raw)
-            .expect("Normalized raw price must fit in I256")
-            * I256::from_raw(U256::from(size_this_level));
+        let scale = DEPTH_SCALE_FACTORS
+            [usize::from(precision - book_price.value.precision.max(FIXED_PRECISION))]
+            as i128;
+        let price_raw = book_price
+            .value
+            .raw
+            .checked_mul(scale)
+            .ok_or_else(|| anyhow::anyhow!("Overflow when scaling order book price"))?;
+        let price_i256 = I256::try_from(price_raw)
+            .map_err(|e| anyhow::anyhow!("Normalized raw price exceeds I256: {e}"))?;
+        let size_i256 = I256::from_raw(U256::from(size_this_level));
+        let level_value = price_i256
+            .checked_mul(size_i256)
+            .ok_or_else(|| anyhow::anyhow!("Overflow when multiplying order book level value"))?;
+        cumulative_value = cumulative_value
+            .checked_add(level_value)
+            .ok_or_else(|| anyhow::anyhow!("Overflow when summing order book value"))?;
 
         if cumulative_size_raw >= target_size_raw {
             break;
@@ -63,9 +99,14 @@ pub fn get_avg_px_for_quantity(qty: Quantity, levels: &BTreeMap<BookPrice, BookL
     }
 
     if cumulative_size_raw == 0 {
-        0.0
+        Ok(0.0)
     } else {
-        depth_average_as_f64(cumulative_value, cumulative_size_raw, precision)
+        let avg = depth_average_as_f64(cumulative_value, cumulative_size_raw, precision);
+        if !avg.is_finite() {
+            anyhow::bail!("Average price is not finite, was {avg}");
+        }
+
+        Ok(avg)
     }
 }
 
@@ -198,12 +239,18 @@ fn depth_precision(levels: &BTreeMap<BookPrice, BookLevel>) -> u8 {
 }
 
 fn scaled_quantity_raw(qty: Quantity, precision: u8) -> QuantityRaw {
+    scaled_quantity_raw_checked(qty, precision)
+        .expect("Overflow occurred when scaling order book quantity")
+}
+
+fn scaled_quantity_raw_checked(qty: Quantity, precision: u8) -> Option<QuantityRaw> {
     let precision_diff = precision - qty.precision.max(FIXED_PRECISION);
     if precision_diff == 0 {
-        return qty.raw();
+        return Some(qty.raw());
     }
 
-    qty.raw() * DEPTH_SCALE_FACTORS[usize::from(precision_diff)]
+    qty.raw()
+        .checked_mul(DEPTH_SCALE_FACTORS[usize::from(precision_diff)])
 }
 
 fn scaled_level_size_raw(level: &BookLevel, precision: u8) -> QuantityRaw {
@@ -216,7 +263,8 @@ pub(crate) fn scaled_level_size_raw_checked(
     precision: u8,
 ) -> Option<QuantityRaw> {
     level.iter().try_fold(0_u128, |total, order| {
-        total.checked_add(scaled_quantity_raw(order.size, precision))
+        let scaled = scaled_quantity_raw_checked(order.size, precision)?;
+        total.checked_add(scaled)
     })
 }
 

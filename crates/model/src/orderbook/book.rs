@@ -28,8 +28,12 @@ use nautilus_core::{
 use rust_decimal::Decimal;
 
 use super::{
-    BookViewError, aggregation::pre_process_order, analysis, display::pprint_book,
-    level::BookLevel, own::OwnOrderBook,
+    BookViewError,
+    aggregation::pre_process_order,
+    analysis,
+    display::{pprint_book, pprint_book_checked},
+    level::BookLevel,
+    own::OwnOrderBook,
 };
 use crate::{
     data::{
@@ -807,23 +811,59 @@ impl OrderBook {
     }
 
     /// Groups bid quantities by price into buckets, limited by depth.
+    ///
+    /// # Panics
+    ///
+    /// Panics if grouping price or size arithmetic overflows `Decimal`.
     #[must_use]
     pub fn group_bids(
         &self,
         group_size: Decimal,
         depth: Option<usize>,
     ) -> IndexMap<Decimal, Decimal> {
-        group_levels(self.bids(None), group_size, depth, true)
+        self.group_bids_checked(group_size, depth)
+            .expect("Decimal overflow when grouping bid levels")
+    }
+
+    /// Groups bid quantities by price into buckets, limited by depth, with overflow checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if grouping price or size arithmetic overflows `Decimal`.
+    pub fn group_bids_checked(
+        &self,
+        group_size: Decimal,
+        depth: Option<usize>,
+    ) -> anyhow::Result<IndexMap<Decimal, Decimal>> {
+        group_levels_checked(self.bids(None), group_size, depth, true)
     }
 
     /// Groups ask quantities by price into buckets, limited by depth.
+    ///
+    /// # Panics
+    ///
+    /// Panics if grouping price or size arithmetic overflows `Decimal`.
     #[must_use]
     pub fn group_asks(
         &self,
         group_size: Decimal,
         depth: Option<usize>,
     ) -> IndexMap<Decimal, Decimal> {
-        group_levels(self.asks(None), group_size, depth, false)
+        self.group_asks_checked(group_size, depth)
+            .expect("Decimal overflow when grouping ask levels")
+    }
+
+    /// Groups ask quantities by price into buckets, limited by depth, with overflow checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if grouping price or size arithmetic overflows `Decimal`.
+    pub fn group_asks_checked(
+        &self,
+        group_size: Decimal,
+        depth: Option<usize>,
+    ) -> anyhow::Result<IndexMap<Decimal, Decimal>> {
+        group_levels_checked(self.asks(None), group_size, depth, false)
     }
 
     /// Maps bid prices to total public size per level, excluding own orders up to a depth limit.
@@ -1006,17 +1046,49 @@ impl OrderBook {
         accepted_buffer_ns: Option<u64>,
         now: Option<u64>,
     ) -> IndexMap<Decimal, Decimal> {
-        let mut public_map = group_levels(self.bids(None), group_size, depth, true);
+        self.group_bids_filtered_checked(
+            group_size,
+            depth,
+            own_book,
+            status,
+            accepted_buffer_ns,
+            now,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Groups bid quantities into price buckets, subtracting matching own orders when `own_book`
+    /// is supplied (filtered by `status` and acceptance time).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `own_book` is `Some`, `accepted_buffer_ns` is positive, and `now` is `None`.
+    /// - Grouping price or size arithmetic overflows `Decimal`.
+    pub fn group_bids_filtered_checked(
+        &self,
+        group_size: Decimal,
+        depth: Option<usize>,
+        own_book: Option<&OwnOrderBook>,
+        status: Option<&AHashSet<OrderStatus>>,
+        accepted_buffer_ns: Option<u64>,
+        now: Option<u64>,
+    ) -> anyhow::Result<IndexMap<Decimal, Decimal>> {
+        let mut public_map = group_levels_checked(self.bids(None), group_size, depth, true)?;
 
         if let Some(own_book) = own_book {
             // Leave own buckets untruncated so better-priced ones cannot evict those within depth
-            filter_quantities(
-                &mut public_map,
-                own_book.bid_quantity(status, None, Some(group_size), accepted_buffer_ns, now),
-            );
+            let own_map = own_book.bid_quantity_checked(
+                status,
+                None,
+                Some(group_size),
+                accepted_buffer_ns,
+                now,
+            )?;
+            filter_quantities(&mut public_map, own_map);
         }
 
-        public_map
+        Ok(public_map)
     }
 
     /// Groups ask quantities into price buckets, truncating to a maximum depth, excluding own orders.
@@ -1039,17 +1111,49 @@ impl OrderBook {
         accepted_buffer_ns: Option<u64>,
         now: Option<u64>,
     ) -> IndexMap<Decimal, Decimal> {
-        let mut public_map = group_levels(self.asks(None), group_size, depth, false);
+        self.group_asks_filtered_checked(
+            group_size,
+            depth,
+            own_book,
+            status,
+            accepted_buffer_ns,
+            now,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Groups ask quantities into price buckets, subtracting matching own orders when `own_book`
+    /// is supplied (filtered by `status` and acceptance time).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `own_book` is `Some`, `accepted_buffer_ns` is positive, and `now` is `None`.
+    /// - Grouping price or size arithmetic overflows `Decimal`.
+    pub fn group_asks_filtered_checked(
+        &self,
+        group_size: Decimal,
+        depth: Option<usize>,
+        own_book: Option<&OwnOrderBook>,
+        status: Option<&AHashSet<OrderStatus>>,
+        accepted_buffer_ns: Option<u64>,
+        now: Option<u64>,
+    ) -> anyhow::Result<IndexMap<Decimal, Decimal>> {
+        let mut public_map = group_levels_checked(self.asks(None), group_size, depth, false)?;
 
         if let Some(own_book) = own_book {
             // Leave own buckets untruncated so better-priced ones cannot evict those within depth
-            filter_quantities(
-                &mut public_map,
-                own_book.ask_quantity(status, None, Some(group_size), accepted_buffer_ns, now),
-            );
+            let own_map = own_book.ask_quantity_checked(
+                status,
+                None,
+                Some(group_size),
+                accepted_buffer_ns,
+                now,
+            )?;
+            filter_quantities(&mut public_map, own_map);
         }
 
-        public_map
+        Ok(public_map)
     }
 
     /// Returns true if the book has any bid orders.
@@ -1160,6 +1264,22 @@ impl OrderBook {
     #[must_use]
     pub fn get_avg_px_for_quantity(&self, qty: Quantity, order_side: OrderSide) -> f64 {
         analysis::get_avg_px_for_quantity(qty, &self.opposite_ladder(order_side).levels)
+    }
+
+    /// Calculates the average price to fill the specified quantity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `qty` is undefined.
+    /// - Intermediate arithmetic overflows.
+    /// - The calculated average price cannot be represented as a finite `f64`.
+    pub fn get_avg_px_for_quantity_checked(
+        &self,
+        qty: Quantity,
+        order_side: OrderSide,
+    ) -> anyhow::Result<f64> {
+        analysis::get_avg_px_for_quantity_checked(qty, &self.opposite_ladder(order_side).levels)
     }
 
     /// Calculates the worst (last-touched) price to fill the specified quantity.
@@ -1328,6 +1448,19 @@ impl OrderBook {
     #[must_use]
     pub fn pprint(&self, num_levels: usize, group_size: Option<Decimal>) -> String {
         pprint_book(self, num_levels, group_size)
+    }
+
+    /// Returns a formatted string representation of the order book.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `group_size` causes grouping arithmetic to overflow `Decimal`.
+    pub fn pprint_checked(
+        &self,
+        num_levels: usize,
+        group_size: Option<Decimal>,
+    ) -> anyhow::Result<String> {
+        pprint_book_checked(self, num_levels, group_size)
     }
 
     fn increment(&mut self, sequence: u64, ts_event: UnixNanos, flags: u8) {
@@ -1557,31 +1690,59 @@ fn filter_quantities(
     }
 }
 
-fn group_levels<'a>(
+pub(crate) fn group_price_checked(
+    price: Decimal,
+    group_size: Decimal,
+    is_bid: bool,
+) -> anyhow::Result<Decimal> {
+    let quotient = price.checked_div(group_size).ok_or_else(|| {
+        anyhow::anyhow!("Decimal overflow when grouping price {price} by {group_size}")
+    })?;
+
+    let rounded = if is_bid {
+        quotient.floor()
+    } else {
+        quotient.ceil()
+    };
+
+    rounded.checked_mul(group_size).ok_or_else(|| {
+        anyhow::anyhow!("Decimal overflow when scaling grouped price {price} by {group_size}")
+    })
+}
+
+fn group_levels_checked<'a>(
     levels_iter: impl Iterator<Item = &'a BookLevel>,
     group_size: Decimal,
     depth: Option<usize>,
     is_bid: bool,
-) -> IndexMap<Decimal, Decimal> {
+) -> anyhow::Result<IndexMap<Decimal, Decimal>> {
     if group_size <= Decimal::ZERO {
         log::warn!("Invalid group_size: {group_size}, must be positive; returning empty map");
-        return IndexMap::new();
+        return Ok(IndexMap::new());
     }
 
-    let mut levels = IndexMap::new();
+    let mut levels: IndexMap<Decimal, Decimal> = IndexMap::new();
     let depth = depth.unwrap_or(usize::MAX);
 
     for level in levels_iter {
         let price = level.price.value.as_decimal();
-        let grouped_price = if is_bid {
-            (price / group_size).floor() * group_size
-        } else {
-            (price / group_size).ceil() * group_size
-        };
+        let grouped_price = group_price_checked(price, group_size, is_bid)?;
 
-        let size = level.size_decimal();
+        let size = level
+            .orders
+            .values()
+            .try_fold(Decimal::ZERO, |acc, order| {
+                acc.checked_add(order.size.as_decimal()).ok_or_else(|| {
+                    anyhow::anyhow!("Decimal overflow when summing order book level sizes")
+                })
+            })?;
+
         match levels.entry(grouped_price) {
-            Entry::Occupied(mut entry) => *entry.get_mut() += size,
+            Entry::Occupied(mut entry) => {
+                *entry.get_mut() = entry.get().checked_add(size).ok_or_else(|| {
+                    anyhow::anyhow!("Decimal overflow when summing grouped level sizes")
+                })?;
+            }
             Entry::Vacant(entry) => {
                 if entry.index() == depth {
                     break;
@@ -1592,5 +1753,5 @@ fn group_levels<'a>(
         }
     }
 
-    levels
+    Ok(levels)
 }

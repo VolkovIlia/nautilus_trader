@@ -288,27 +288,23 @@ def test_publish_nested_preserves_identity_and_completion_counts(bus: object) ->
     assert bus.pub_count == 2
 
 
-def test_publish_rejects_borrowed_bus_before_delivery(bus: object) -> None:
+def test_send_allows_reentrant_publish_from_endpoint_handler(bus: object) -> None:
     """
-    Test a conflicting facade borrow rejects publication before delivery.
+    Test send releases the facade borrow so endpoint handlers can publish reentrantly.
     """
     received = []
-    rejected = []
+    payload = object()
 
     def handler(msg: object) -> None:
-        try:
-            bus.publish("topic", msg, external_pub=False)
-        except RuntimeError as e:
-            rejected.append(str(e))
+        bus.publish("topic", msg, external_pub=False)
 
     bus.register("endpoint", handler)
     bus.subscribe("topic", received.append)
-    bus.send("endpoint", object())
+    bus.send("endpoint", payload)
 
-    assert rejected == ["Already borrowed"]
-    assert received == []
+    assert received == [payload]
     assert bus.sent_count == 1
-    assert bus.pub_count == 0
+    assert bus.pub_count == 1
 
 
 def test_publish_serializer_can_mutate_bus_and_publish(trader_id: TraderId) -> None:
@@ -977,3 +973,56 @@ def test_dispose_clears_correlation_index(bus: object) -> None:
     bus.request("ep", FakeRequest())
     bus.dispose()
     assert bus.req_count == 1
+
+
+def test_send_request_response_reentrant_callbacks(bus: MessageBus) -> None:
+    """
+    Test send, request, and response release the PyO3 borrow before invoking callbacks.
+    """
+    events: list[tuple[str, object]] = []
+
+    class FakeRequest:
+        def __init__(self, correlation_id: UUID4, callback: object) -> None:
+            self.id = correlation_id
+            self.callback = callback
+
+    class FakeResponse:
+        def __init__(self, correlation_id: UUID4, payload: str) -> None:
+            self.correlation_id = correlation_id
+            self.payload = payload
+
+    def on_notify(msg: object) -> None:
+        events.append(("notify", msg))
+
+    def on_request(req: FakeRequest) -> None:
+        events.append(("request", req.id))
+        bus.send("notify", "from_request")
+        bus.response(FakeResponse(req.id, "ok"))
+
+    def on_response(resp: FakeResponse) -> None:
+        events.append(("response", resp.payload))
+        bus.send("notify", "from_response")
+
+    def on_outer(msg: object) -> None:
+        events.append(("outer", msg))
+        bus.request("req", FakeRequest(UUID4(), on_response))
+
+    bus.register("notify", on_notify)
+    bus.register("req", on_request)
+    bus.register("outer", on_outer)
+
+    bus.send("outer", "start")
+
+    assert [event[0] for event in events] == [
+        "outer",
+        "request",
+        "notify",
+        "response",
+        "notify",
+    ]
+    assert events[2] == ("notify", "from_request")
+    assert events[3] == ("response", "ok")
+    assert events[4] == ("notify", "from_response")
+    assert bus.sent_count == 3
+    assert bus.req_count == 1
+    assert bus.res_count == 1

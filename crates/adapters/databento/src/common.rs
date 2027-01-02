@@ -56,13 +56,31 @@ pub fn load_publishers(filepath: impl AsRef<Path>) -> anyhow::Result<Vec<Databen
 }
 
 /// Builds the publisher-to-venue map used by Databento decoders.
+///
+/// # Panics
+///
+/// Panics if any publisher entry contains an invalid venue string.
 #[must_use]
 pub fn build_publisher_venue_map(
     publishers: &[DatabentoPublisher],
 ) -> IndexMap<PublisherId, Venue> {
+    build_publisher_venue_map_checked(publishers).expect("Invalid venue in Databento publishers")
+}
+
+/// Builds the publisher-to-venue map used by Databento decoders, validating each venue.
+///
+/// # Errors
+///
+/// Returns an error if any publisher entry contains an invalid venue string.
+pub fn build_publisher_venue_map_checked(
+    publishers: &[DatabentoPublisher],
+) -> anyhow::Result<IndexMap<PublisherId, Venue>> {
     publishers
         .iter()
-        .map(|p| (p.publisher_id, Venue::from(p.venue.as_str())))
+        .map(|p| {
+            let venue = Venue::new_checked(p.venue.as_str())?;
+            Ok((p.publisher_id, venue))
+        })
         .collect()
 }
 
@@ -183,5 +201,18 @@ mod tests {
         let debug_str = format!("{credential:?}");
         assert!(debug_str.contains(REDACTED));
         assert!(!debug_str.contains("test_api_key"));
+    }
+
+    #[rstest]
+    fn test_build_publisher_venue_map_checked_maps_valid_publishers() {
+        let publishers = vec![DatabentoPublisher {
+            publisher_id: 1,
+            dataset: dbn::Dataset::GlbxMdp3,
+            venue: dbn::Venue::Glbx,
+            description: "CME Globex".to_string(),
+        }];
+
+        let map = build_publisher_venue_map_checked(&publishers).unwrap();
+        assert_eq!(map.get(&1), Some(&Venue::from("GLBX")));
     }
 }

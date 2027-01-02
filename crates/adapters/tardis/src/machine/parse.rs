@@ -38,9 +38,7 @@ use super::{
     types::TardisInstrumentMiniInfo,
 };
 use crate::{
-    common::parse::{
-        derive_trade_id, normalize_amount, parse_aggressor_side, parse_bar_spec, parse_book_action,
-    },
+    common::parse::{derive_trade_id, normalize_amount, parse_aggressor_side, parse_bar_spec},
     config::BookSnapshotOutput,
 };
 
@@ -477,7 +475,14 @@ pub fn parse_book_level(
     let amount = normalize_amount(level.amount, size_precision);
     let price = Price::from_decimal_dp(level.price, price_precision)?;
     let size = Quantity::from_decimal_dp(amount, size_precision)?;
-    let action = parse_book_action(is_snapshot, size.as_f64());
+    let action = if size.is_zero() {
+        BookAction::Delete
+    } else if is_snapshot {
+        BookAction::Add
+    } else {
+        BookAction::Update
+    };
+
     let order_id = 0; // Not applicable for L2 data
     let order = BookOrder::new(side, price, size, order_id);
     let flags = if is_snapshot {
@@ -718,7 +723,10 @@ fn parse_non_zero_quantity(amount: Decimal, precision: u8) -> anyhow::Result<Qua
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::enums::AggressorSide;
+    use nautilus_model::{
+        enums::AggressorSide,
+        types::fixed::{FIXED_PRECISION, check_fixed_precision},
+    };
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
@@ -1746,5 +1754,52 @@ mod tests {
         let error = parse_non_zero_quantity(amount, 2).unwrap_err();
 
         assert_eq!(error.to_string(), expected);
+    }
+
+    #[rstest]
+    fn test_parse_book_level_handles_max_precision_without_float_conversion() {
+        let precision = if check_fixed_precision(18).is_ok() {
+            18
+        } else {
+            FIXED_PRECISION
+        };
+
+        let instrument_id = InstrumentId::from("BTC-USDT.BINANCE");
+
+        let non_zero_level = BookLevel {
+            price: dec!(100.5),
+            amount: dec!(1.25),
+        };
+
+        let zero_level = BookLevel {
+            price: dec!(100.5),
+            amount: dec!(0),
+        };
+
+        let delta = parse_book_level(
+            instrument_id,
+            precision,
+            precision,
+            OrderSide::Buy,
+            &non_zero_level,
+            false,
+            UnixNanos::from(1),
+            UnixNanos::from(2),
+        )
+        .unwrap();
+        assert_eq!(delta.action, BookAction::Update);
+
+        let delete_delta = parse_book_level(
+            instrument_id,
+            precision,
+            precision,
+            OrderSide::Buy,
+            &zero_level,
+            false,
+            UnixNanos::from(1),
+            UnixNanos::from(2),
+        )
+        .unwrap();
+        assert_eq!(delete_delta.action, BookAction::Delete);
     }
 }

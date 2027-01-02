@@ -38,6 +38,7 @@ use crate::{
         create_csv_reader, infer_precision, load::OptionsChainPrecision, matches_underlying_filter,
         normalize_underlying_filters, parse_options_chain_record,
         parse_options_chain_record_as_quote, record::TardisOptionsChainRecord,
+        validate_csv_precisions,
     },
 };
 
@@ -76,6 +77,7 @@ pub struct TardisOptionsChainCSVConverterConfig {
 pub fn convert_options_chain_csv(
     config: &TardisOptionsChainCSVConverterConfig,
 ) -> anyhow::Result<()> {
+    validate_csv_precisions(config.price_precision, config.size_precision)?;
     let underlyings = normalize_underlying_filters(config.underlyings.clone());
     let catalog = ParquetDataCatalog::builder()
         .uri(&config.catalog_path)

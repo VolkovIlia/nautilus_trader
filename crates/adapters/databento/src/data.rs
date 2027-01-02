@@ -66,8 +66,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     common::{
-        ALL_SYMBOLS, Credential, DATABENTO_VENUE, build_publisher_venue_map, load_publishers,
-        ohlcv_schema_from_aggregation,
+        ALL_SYMBOLS, Credential, DATABENTO_VENUE, build_publisher_venue_map_checked,
+        load_publishers, ohlcv_schema_from_aggregation,
     },
     historical::{DatabentoHistoricalClient, RangeQueryParams},
     live::{DatabentoFeedHandler, DatabentoMessage, HandlerCommand},
@@ -235,15 +235,14 @@ impl DatabentoDataClient {
         let mut loader = DatabentoDataLoader::new(Some(config.publishers_filepath.clone()))?
             .with_futures_year_digits(config.futures_year_digits)
             .with_share_class_space(config.share_class_space);
+
         for (venue, dataset) in &config.venue_dataset_map {
-            loader.set_dataset_for_venue(
-                Dataset::from(dataset.as_str()),
-                Venue::from(venue.as_str()),
-            );
+            let venue = Venue::new_checked(venue.as_str())?;
+            loader.set_dataset_for_venue(Dataset::from(dataset.as_str()), venue);
         }
 
         let publishers = load_publishers(&config.publishers_filepath)?;
-        let publisher_venue_map = build_publisher_venue_map(&publishers);
+        let publisher_venue_map = build_publisher_venue_map_checked(&publishers)?;
 
         let data_sender = get_data_event_sender();
 

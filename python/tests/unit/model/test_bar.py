@@ -339,6 +339,19 @@ def test_bar_spec_timedelta(step: object, aggregation: object, expected: object)
     assert spec.timedelta == expected
 
 
+def test_bar_spec_non_time_aggregation_interval_raises_value_error() -> None:
+    """
+    Test non-time bar specifications raise ValueError for timedelta and interval_ns.
+    """
+    spec = BarSpecification(1, BarAggregation.TICK, PriceType.LAST)
+
+    with pytest.raises(ValueError, match="Timedelta not supported"):
+        _ = spec.timedelta
+
+    with pytest.raises(ValueError, match="Aggregation not time based"):
+        spec.get_interval_ns()
+
+
 def test_bar_type_equality(audusd_id: InstrumentId, one_min_bid: object) -> None:
     """
     Test bar type equality.

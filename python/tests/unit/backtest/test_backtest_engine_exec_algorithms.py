@@ -18,6 +18,8 @@ Test backtest engine exec algorithms behavior.
 
 import inspect
 import re
+from datetime import UTC
+from datetime import datetime
 from typing import Self
 
 import pytest
@@ -1219,6 +1221,44 @@ def test_add_exec_algorithms_from_configs_registers_multiple_algorithms() -> Non
             "10",
             {"display_qty": Quantity.from_str("11")},
             "`display_qty` may not exceed `quantity`",
+        ),
+        (
+            "spawn_limit",
+            "10",
+            {
+                "price": Price.from_str("1.25"),
+                "time_in_force": TimeInForce.GTD,
+                "expire_time": datetime(1969, 12, 31, tzinfo=UTC),
+            },
+            "DateTime timestamp cannot be negative: -86400000000000",
+        ),
+        (
+            "spawn_limit",
+            "10",
+            {
+                "price": Price.from_str("1.25"),
+                "time_in_force": TimeInForce.GTD,
+                "expire_time": datetime(3000, 1, 1, tzinfo=UTC),
+            },
+            "DateTime timestamp out of range for UnixNanos: 32503680000000000000",
+        ),
+        (
+            "spawn_market_to_limit",
+            "10",
+            {
+                "time_in_force": TimeInForce.GTD,
+                "expire_time": datetime(1969, 12, 31, tzinfo=UTC),
+            },
+            "DateTime timestamp cannot be negative: -86400000000000",
+        ),
+        (
+            "spawn_market_to_limit",
+            "10",
+            {
+                "time_in_force": TimeInForce.GTD,
+                "expire_time": datetime(3000, 1, 1, tzinfo=UTC),
+            },
+            "DateTime timestamp out of range for UnixNanos: 32503680000000000000",
         ),
     ],
 )

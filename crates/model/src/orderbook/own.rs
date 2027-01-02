@@ -29,7 +29,10 @@ use indexmap::IndexMap;
 use nautilus_core::{DurationNanos, UnixNanos};
 use rust_decimal::Decimal;
 
-use super::{BookViewError, OwnBookError, display::pprint_own_book};
+use super::{
+    BookViewError, OwnBookError,
+    display::{pprint_own_book, pprint_own_book_checked},
+};
 use crate::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     identifiers::{ClientOrderId, InstrumentId, TraderId, VenueOrderId},
@@ -413,19 +416,42 @@ impl OwnOrderBook {
         accepted_buffer_ns: Option<u64>,
         ts_now: Option<u64>,
     ) -> IndexMap<Decimal, Decimal> {
-        let quantities = self
-            .bids_as_map(status, accepted_buffer_ns, ts_now)
-            .into_iter()
-            .map(|(price, orders)| (price, sum_order_sizes(orders.iter())))
-            .filter(|(_, quantity)| *quantity > Decimal::ZERO)
-            .collect::<IndexMap<Decimal, Decimal>>();
+        self.bid_quantity_checked(status, depth, group_size, accepted_buffer_ns, ts_now)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Aggregates own bid quantities per price level, omitting zero-quantity levels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `accepted_buffer_ns` is positive and `ts_now` is `None`.
+    /// - Summing own order sizes or grouping arithmetic overflows `Decimal`.
+    pub fn bid_quantity_checked(
+        &self,
+        status: Option<&AHashSet<OrderStatus>>,
+        depth: Option<usize>,
+        group_size: Option<Decimal>,
+        accepted_buffer_ns: Option<u64>,
+        ts_now: Option<u64>,
+    ) -> anyhow::Result<IndexMap<Decimal, Decimal>> {
+        validate_accepted_buffer(accepted_buffer_ns, ts_now).map_err(anyhow::Error::msg)?;
+
+        let mut quantities = IndexMap::new();
+
+        for (price, orders) in self.bids_as_map(status, accepted_buffer_ns, ts_now) {
+            let quantity = sum_order_sizes_checked(orders.iter())?;
+            if quantity > Decimal::ZERO {
+                quantities.insert(price, quantity);
+            }
+        }
 
         if let Some(group_size) = group_size {
-            group_quantities(quantities, group_size, depth, true)
+            group_quantities_checked(quantities, group_size, depth, true)
         } else if let Some(depth) = depth {
-            quantities.into_iter().take(depth).collect()
+            Ok(quantities.into_iter().take(depth).collect())
         } else {
-            quantities
+            Ok(quantities)
         }
     }
 
@@ -450,22 +476,42 @@ impl OwnOrderBook {
         accepted_buffer_ns: Option<u64>,
         ts_now: Option<u64>,
     ) -> IndexMap<Decimal, Decimal> {
-        let quantities = self
-            .asks_as_map(status, accepted_buffer_ns, ts_now)
-            .into_iter()
-            .map(|(price, orders)| {
-                let quantity = sum_order_sizes(orders.iter());
-                (price, quantity)
-            })
-            .filter(|(_, quantity)| *quantity > Decimal::ZERO)
-            .collect::<IndexMap<Decimal, Decimal>>();
+        self.ask_quantity_checked(status, depth, group_size, accepted_buffer_ns, ts_now)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Aggregates own ask quantities per price level, omitting zero-quantity levels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `accepted_buffer_ns` is positive and `ts_now` is `None`.
+    /// - Summing own order sizes or grouping arithmetic overflows `Decimal`.
+    pub fn ask_quantity_checked(
+        &self,
+        status: Option<&AHashSet<OrderStatus>>,
+        depth: Option<usize>,
+        group_size: Option<Decimal>,
+        accepted_buffer_ns: Option<u64>,
+        ts_now: Option<u64>,
+    ) -> anyhow::Result<IndexMap<Decimal, Decimal>> {
+        validate_accepted_buffer(accepted_buffer_ns, ts_now).map_err(anyhow::Error::msg)?;
+
+        let mut quantities = IndexMap::new();
+
+        for (price, orders) in self.asks_as_map(status, accepted_buffer_ns, ts_now) {
+            let quantity = sum_order_sizes_checked(orders.iter())?;
+            if quantity > Decimal::ZERO {
+                quantities.insert(price, quantity);
+            }
+        }
 
         if let Some(group_size) = group_size {
-            group_quantities(quantities, group_size, depth, false)
+            group_quantities_checked(quantities, group_size, depth, false)
         } else if let Some(depth) = depth {
-            quantities.into_iter().take(depth).collect()
+            Ok(quantities.into_iter().take(depth).collect())
         } else {
-            quantities
+            Ok(quantities)
         }
     }
 
@@ -506,6 +552,19 @@ impl OwnOrderBook {
     #[must_use]
     pub fn pprint(&self, num_levels: usize, group_size: Option<Decimal>) -> String {
         pprint_own_book(self, num_levels, group_size)
+    }
+
+    /// Returns a formatted string representation of the order book.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `group_size` causes grouping arithmetic to overflow `Decimal`.
+    pub fn pprint_checked(
+        &self,
+        num_levels: usize,
+        group_size: Option<Decimal>,
+    ) -> anyhow::Result<String> {
+        pprint_own_book_checked(self, num_levels, group_size)
     }
 
     pub fn audit_open_orders(&mut self, open_order_ids: &AHashSet<ClientOrderId>) {
@@ -613,57 +672,61 @@ fn filter_orders<'a>(
         .collect::<IndexMap<Decimal, Vec<OwnBookOrder>>>()
 }
 
-fn group_quantities(
+fn group_quantities_checked(
     quantities: IndexMap<Decimal, Decimal>,
     group_size: Decimal,
     depth: Option<usize>,
     is_bid: bool,
-) -> IndexMap<Decimal, Decimal> {
+) -> anyhow::Result<IndexMap<Decimal, Decimal>> {
     if group_size <= Decimal::ZERO {
         log::warn!("Invalid group_size: {group_size}, must be positive; returning empty map");
-        return IndexMap::new();
+        return Ok(IndexMap::new());
     }
 
-    let mut grouped = IndexMap::new();
+    let mut grouped: IndexMap<Decimal, Decimal> = IndexMap::new();
     let depth = depth.unwrap_or(usize::MAX);
 
     for (price, size) in quantities {
-        let grouped_price = if is_bid {
-            (price / group_size).floor() * group_size
-        } else {
-            (price / group_size).ceil() * group_size
-        };
-
-        grouped
-            .entry(grouped_price)
-            .and_modify(|total| *total += size)
-            .or_insert(size);
+        let grouped_price = super::book::group_price_checked(price, group_size, is_bid)?;
+        match grouped.entry(grouped_price) {
+            indexmap::map::Entry::Occupied(mut entry) => {
+                *entry.get_mut() = entry.get().checked_add(size).ok_or_else(|| {
+                    anyhow::anyhow!("Decimal overflow when summing grouped own order sizes")
+                })?;
+            }
+            indexmap::map::Entry::Vacant(entry) => {
+                entry.insert(size);
+            }
+        }
 
         if grouped.len() > depth {
-            if is_bid {
-                // For bids, remove the lowest price level
-                if let Some((lowest_price, _)) = grouped.iter().min_by_key(|(price, _)| *price) {
-                    let lowest_price = *lowest_price;
-                    grouped.shift_remove(&lowest_price);
-                }
-            } else {
-                // For asks, remove the highest price level
-                if let Some((highest_price, _)) = grouped.iter().max_by_key(|(price, _)| *price) {
-                    let highest_price = *highest_price;
-                    grouped.shift_remove(&highest_price);
-                }
-            }
+            evict_worst_grouped_level(&mut grouped, is_bid);
         }
     }
 
-    grouped
+    Ok(grouped)
 }
 
-fn sum_order_sizes<'a, I>(orders: I) -> Decimal
+fn evict_worst_grouped_level(grouped: &mut IndexMap<Decimal, Decimal>, is_bid: bool) {
+    let worst = if is_bid {
+        grouped.keys().min().copied()
+    } else {
+        grouped.keys().max().copied()
+    };
+
+    if let Some(price) = worst {
+        grouped.shift_remove(&price);
+    }
+}
+
+fn sum_order_sizes_checked<'a, I>(mut orders: I) -> anyhow::Result<Decimal>
 where
     I: Iterator<Item = &'a OwnBookOrder>,
 {
-    orders.map(|order| order.size.as_decimal()).sum()
+    orders.try_fold(Decimal::ZERO, |acc, order| {
+        acc.checked_add(order.size.as_decimal())
+            .ok_or_else(|| anyhow::anyhow!("Decimal overflow when summing own order sizes"))
+    })
 }
 
 /// Represents a ladder of price levels for one side of an order book.

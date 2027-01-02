@@ -57,6 +57,7 @@ use nautilus_common::{
 };
 use nautilus_core::{
     UnixNanos,
+    datetime::try_datetime_to_unix_nanos,
     python::{to_pyruntime_err, to_pyvalue_err, upgrade_py_weakref},
 };
 use nautilus_model::{
@@ -969,12 +970,20 @@ impl PyExecutionAlgorithm {
     }
 
     #[pyo3(name = "publish_data")]
-    fn py_publish_data(&self, data_type: &DataType, data: &CustomData) -> PyResult<()> {
-        self.ensure_registered_for_data()?;
+    fn py_publish_data(
+        slf: &Bound<'_, Self>,
+        data_type: &DataType,
+        data: &CustomData,
+    ) -> PyResult<()> {
+        {
+            let this = slf.try_borrow()?;
+            this.ensure_registered_for_data()?;
+        }
+
         validate_custom_topic(data_type).map_err(to_pyvalue_err)?;
 
-        // The publication runs with access released, so a synchronous subscriber can use this
-        // component
+        // Both the PyO3 receiver borrow and inner access are released so synchronous subscribers
+        // can invoke mutable methods on this component.
         publish_custom_data(data_type, data);
         Ok(())
     }
@@ -986,20 +995,31 @@ impl PyExecutionAlgorithm {
         reason = "PyO3 accepts an owned PyAny handle for Python signal values"
     )]
     fn py_publish_signal(
-        &self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         name: &str,
         value: Py<PyAny>,
         ts_event: u64,
     ) -> PyResult<()> {
-        self.ensure_registered_for_data()?;
+        {
+            let this = slf.try_borrow()?;
+            this.ensure_registered_for_data()?;
+        }
+
         let value_str: String = value.bind(py).str()?.extract()?;
         let ts_event = UnixNanos::from(ts_event);
-        let data = self.inner()?.core().signal_data(name, value_str, ts_event);
+
+        let data = {
+            let this = slf.try_borrow()?;
+            this.ensure_registered_for_data()?;
+            let inner = this.inner()?;
+            inner.core().signal_data(name, value_str, ts_event)
+        };
+
         validate_custom_topic(&data.data_type).map_err(to_pyvalue_err)?;
 
-        // The publication runs with access released, so a synchronous subscriber can use this
-        // component
+        // Both the PyO3 receiver borrow and inner access are released so synchronous subscribers
+        // can invoke mutable methods on this component.
         publish_custom_data(&data.data_type, &data);
         Ok(())
     }
@@ -1217,6 +1237,10 @@ impl PyExecutionAlgorithm {
         tags: Option<Vec<String>>,
         reduce_primary: bool,
     ) -> PyResult<LimitOrder> {
+        let expire_time = expire_time
+            .map(try_datetime_to_unix_nanos)
+            .transpose()
+            .map_err(to_pyvalue_err)?;
         let mut primary = self.primary_order_for_spawn(py, primary, quantity, reduce_primary)?;
         ExecutionAlgorithm::spawn_limit(
             &mut *self.inner_mut()?,
@@ -1224,7 +1248,7 @@ impl PyExecutionAlgorithm {
             quantity,
             price,
             time_in_force,
-            expire_time.map(UnixNanos::from),
+            expire_time,
             post_only,
             reduce_only,
             display_qty,
@@ -1261,13 +1285,17 @@ impl PyExecutionAlgorithm {
         tags: Option<Vec<String>>,
         reduce_primary: bool,
     ) -> PyResult<MarketToLimitOrder> {
+        let expire_time = expire_time
+            .map(try_datetime_to_unix_nanos)
+            .transpose()
+            .map_err(to_pyvalue_err)?;
         let mut primary = self.primary_order_for_spawn(py, primary, quantity, reduce_primary)?;
         ExecutionAlgorithm::spawn_market_to_limit(
             &mut *self.inner_mut()?,
             &mut primary,
             quantity,
             time_in_force,
-            expire_time.map(UnixNanos::from),
+            expire_time,
             reduce_only,
             display_qty,
             emulation_trigger,
@@ -3454,7 +3482,7 @@ class HookTracker:
         Python::attach(|py| {
             *get_message_bus().borrow_mut() = MessageBus::default();
             let (registered, id) = create_registered_wrapper(py);
-            let clone = Bound::new(py, registered.clone()).unwrap();
+            let clone = Bound::new(py, registered).unwrap();
             let entry = ActorEntry::<PyExecutionAlgorithmInner>::find(&id).unwrap();
             let data = stub_custom_data(1, 42, None, None);
 
@@ -3475,7 +3503,7 @@ class HookTracker:
             msgbus::subscribe_any("data.*".into(), handler, None);
 
             let queued_delivery = QueuedCallbackScope::enter();
-            let published = registered.py_publish_data(&data.data_type, &data);
+            let published = PyExecutionAlgorithm::py_publish_data(&clone, &data.data_type, &data);
             let signalled = clone.call_method1("publish_signal", ("alpha", 1));
             drop(queued_delivery);
 

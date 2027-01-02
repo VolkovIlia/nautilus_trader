@@ -114,14 +114,7 @@ impl BarSpecification {
     #[getter]
     #[pyo3(name = "timedelta")]
     fn py_timedelta(&self) -> PyResult<jiff::SignedDuration> {
-        if !self.is_time_aggregated() {
-            return Err(to_pyvalue_err(format!(
-                "Timedelta not supported for aggregation type: {:?}",
-                self.aggregation
-            )));
-        }
-
-        Ok(self.timedelta())
+        self.try_timedelta().map_err(to_pyvalue_err)
     }
 
     /// Return a value indicating whether the aggregation method is time-driven:
@@ -169,7 +162,7 @@ impl BarSpecification {
             )));
         }
 
-        let td = self.timedelta();
+        let td = self.try_timedelta().map_err(to_pyvalue_err)?;
         u64::try_from(td.as_nanos())
             .map_err(|_| to_pyvalue_err(format!("Interval overflows nanoseconds, was {td:?}")))
     }

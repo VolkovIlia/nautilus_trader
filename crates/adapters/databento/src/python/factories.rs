@@ -18,8 +18,11 @@
 use std::path::PathBuf;
 
 use indexmap::IndexMap;
-use nautilus_core::{python::to_pyruntime_err, time::get_atomic_clock_realtime};
-use nautilus_model::identifiers::ClientId;
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    time::get_atomic_clock_realtime,
+};
+use nautilus_model::identifiers::{ClientId, Venue};
 use pyo3::prelude::*;
 
 use super::parse_futures_year_digits;
@@ -59,6 +62,10 @@ impl DatabentoDataClientConfig {
         );
 
         if let Some(venue_dataset_map) = venue_dataset_map {
+            for venue in venue_dataset_map.keys() {
+                Venue::new_checked(venue.as_str()).map_err(to_pyvalue_err)?;
+            }
+
             config.venue_dataset_map = venue_dataset_map;
         }
 

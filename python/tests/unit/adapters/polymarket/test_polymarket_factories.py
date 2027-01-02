@@ -34,6 +34,7 @@ from nautilus_trader.adapters.polymarket import PolymarketExecutionClientFactory
 from nautilus_trader.adapters.polymarket import PolymarketInstrumentProviderConfig
 from nautilus_trader.adapters.polymarket import PolymarketPositionClient
 from nautilus_trader.adapters.polymarket import PolymarketSignatureType
+from nautilus_trader.adapters.polymarket import polymarket_trade_id
 from nautilus_trader.common import Environment
 from nautilus_trader.core import NAUTILUS_USER_AGENT
 from nautilus_trader.live import LiveNode
@@ -386,3 +387,11 @@ def test_polymarket_exec_config_rejects_invalid_account_id() -> None:
     """
     with pytest.raises(ValueError, match="did not contain '-'"):
         PolymarketExecutionClientConfig(account_id="invalid")
+
+
+def test_polymarket_trade_id_handles_multibyte_utf8() -> None:
+    """
+    Test polymarket_trade_id slices multibyte UTF-8 strings on char boundaries.
+    """
+    assert polymarket_trade_id("é" * 12 + "a", "🔥" * 16, 7) == f"{'é' * 12}a-{'🔥' * 4}-000007"
+    assert polymarket_trade_id("é" * 25 + "a", "🔥" * 16, 7) == f"{'é' * 23}a-{'🔥' * 4}-000007"

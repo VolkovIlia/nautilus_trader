@@ -52,7 +52,7 @@ use crate::{
         Price, Quantity,
         fixed::FIXED_PRECISION,
         price::ERROR_PRICE,
-        quantity::{QUANTITY_RAW_MAX, QuantityRaw},
+        quantity::{QUANTITY_RAW_MAX, QUANTITY_UNDEF, QuantityRaw},
     },
 };
 
@@ -11717,4 +11717,202 @@ fn test_book_integrity_locked_market_is_valid() {
     book.add(ask, 0, 2, 2.into());
 
     assert_eq!(book_check_integrity(&book), Ok(()));
+}
+
+#[rstest]
+fn test_book_checked_grouping_pprint_and_avg_px_overflow_return_err() {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    let bid = BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(10), 1);
+
+    let ask = BookOrder::new(
+        OrderSide::Sell,
+        Price::from("101.00"),
+        Quantity::from(10),
+        2,
+    );
+
+    book.add(bid, 0, 1, 1.into());
+    book.add(ask, 0, 2, 2.into());
+
+    let tiny_group = Decimal::new(1, 28);
+    assert!(book.group_bids_checked(tiny_group, None).is_err());
+    assert!(book.group_asks_checked(tiny_group, None).is_err());
+    assert!(
+        book.group_bids_filtered_checked(tiny_group, None, None, None, None, None)
+            .is_err()
+    );
+    assert!(
+        book.group_asks_filtered_checked(tiny_group, None, None, None, None, None)
+            .is_err()
+    );
+    assert!(book.pprint_checked(3, Some(tiny_group)).is_err());
+    assert!(book.group_bids_checked(dec!(0), None).unwrap().is_empty());
+
+    assert!(
+        book.get_avg_px_for_quantity_checked(Quantity::from_raw(QUANTITY_UNDEF, 0), OrderSide::Buy)
+            .is_err()
+    );
+
+    // High-scale group_size (scale 28) at prices >= 1,000 must format without panicking
+    let mut high_price_book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    high_price_book.add(
+        BookOrder::new(
+            OrderSide::Buy,
+            Price::from("50000.00"),
+            Quantity::from(2),
+            1,
+        ),
+        0,
+        1,
+        1.into(),
+    );
+    high_price_book.add(
+        BookOrder::new(
+            OrderSide::Sell,
+            Price::from("50001.00"),
+            Quantity::from(3),
+            2,
+        ),
+        0,
+        2,
+        2.into(),
+    );
+
+    let one_third = Decimal::ONE / Decimal::from(3);
+    let rendered = high_price_book.pprint_checked(3, Some(one_third)).unwrap();
+    assert!(rendered.contains("bid_levels: 1"));
+    assert!(rendered.contains("ask_levels: 1"));
+}
+
+#[rstest]
+fn test_own_book_checked_grouping_and_pprint_overflow_return_err() {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OwnOrderBook::new(instrument_id);
+
+    let bid = OwnBookOrder::new(
+        TraderId::from("TRADER-001"),
+        ClientOrderId::from("O-1"),
+        None,
+        OrderSide::Buy,
+        Price::from("100.00"),
+        Quantity::from(10),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Accepted,
+        0.into(),
+        0.into(),
+        0.into(),
+        0.into(),
+    );
+
+    let ask = OwnBookOrder::new(
+        TraderId::from("TRADER-001"),
+        ClientOrderId::from("O-2"),
+        None,
+        OrderSide::Sell,
+        Price::from("101.00"),
+        Quantity::from(10),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Accepted,
+        0.into(),
+        0.into(),
+        0.into(),
+        0.into(),
+    );
+
+    book.add(bid);
+    book.add(ask);
+    book.add(OwnBookOrder::new(
+        TraderId::from("TRADER-001"),
+        ClientOrderId::from("O-3"),
+        None,
+        OrderSide::Buy,
+        Price::from("98.00"),
+        Quantity::from(5),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Accepted,
+        0.into(),
+        0.into(),
+        0.into(),
+        0.into(),
+    ));
+    book.add(OwnBookOrder::new(
+        TraderId::from("TRADER-001"),
+        ClientOrderId::from("O-4"),
+        None,
+        OrderSide::Sell,
+        Price::from("103.00"),
+        Quantity::from(5),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Accepted,
+        0.into(),
+        0.into(),
+        0.into(),
+        0.into(),
+    ));
+
+    let grouped_bids = book
+        .bid_quantity_checked(None, Some(1), Some(dec!(1)), None, None)
+        .unwrap();
+    assert_eq!(grouped_bids.len(), 1);
+    assert_eq!(grouped_bids.get(&dec!(100)), Some(&dec!(10)));
+
+    let grouped_asks = book
+        .ask_quantity_checked(None, Some(1), Some(dec!(1)), None, None)
+        .unwrap();
+    assert_eq!(grouped_asks.len(), 1);
+    assert_eq!(grouped_asks.get(&dec!(101)), Some(&dec!(10)));
+
+    let tiny_group = Decimal::new(1, 28);
+    assert!(
+        book.bid_quantity_checked(None, None, Some(tiny_group), None, None)
+            .is_err()
+    );
+    assert!(
+        book.ask_quantity_checked(None, None, Some(tiny_group), None, None)
+            .is_err()
+    );
+    assert!(book.pprint_checked(3, Some(tiny_group)).is_err());
+
+    // High-scale group_size (scale 28) at prices >= 1,000 must format without panicking
+    let mut high_price_book = OwnOrderBook::new(instrument_id);
+    high_price_book.add(OwnBookOrder::new(
+        TraderId::from("TRADER-001"),
+        ClientOrderId::from("O-5"),
+        None,
+        OrderSide::Buy,
+        Price::from("50000.00"),
+        Quantity::from(2),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Accepted,
+        0.into(),
+        0.into(),
+        0.into(),
+        0.into(),
+    ));
+    high_price_book.add(OwnBookOrder::new(
+        TraderId::from("TRADER-001"),
+        ClientOrderId::from("O-6"),
+        None,
+        OrderSide::Sell,
+        Price::from("50001.00"),
+        Quantity::from(3),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Accepted,
+        0.into(),
+        0.into(),
+        0.into(),
+        0.into(),
+    ));
+
+    let one_third = Decimal::ONE / Decimal::from(3);
+    let rendered = high_price_book.pprint_checked(3, Some(one_third)).unwrap();
+    assert!(rendered.contains("bid_levels: 1"));
+    assert!(rendered.contains("ask_levels: 1"));
 }

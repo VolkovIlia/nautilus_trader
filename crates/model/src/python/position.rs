@@ -539,13 +539,12 @@ impl Position {
 ///
 /// Zero-quantity legs are skipped. Sort is stable on `ts_opened`; the caller
 /// orders ties (e.g. by `position_id`).
-#[must_use]
 #[pyfunction]
 #[pyo3(name = "fold_net_position")]
 #[allow(
     clippy::needless_pass_by_value,
     reason = "PyO3 cannot extract Python list into &[T]; Vec<T> ownership is required"
 )]
-pub fn py_fold_net_position(legs: Vec<(Decimal, Decimal, u64)>) -> (Decimal, Decimal) {
-    position::fold_net_position(&legs)
+pub fn py_fold_net_position(legs: Vec<(Decimal, Decimal, u64)>) -> PyResult<(Decimal, Decimal)> {
+    position::fold_net_position_checked(&legs).map_err(to_pyvalue_err)
 }

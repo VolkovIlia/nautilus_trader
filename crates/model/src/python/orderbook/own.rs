@@ -338,13 +338,14 @@ impl OwnOrderBook {
     ) -> PyResult<IndexMap<Decimal, Decimal>> {
         validate_accepted_buffer(accepted_buffer_ns, ts_now).map_err(to_pyvalue_err)?;
         let status_set: Option<AHashSet<OrderStatus>> = status.map(|s| s.into_iter().collect());
-        Ok(self.bid_quantity(
+        self.bid_quantity_checked(
             status_set.as_ref(),
             depth,
             group_size,
             accepted_buffer_ns,
             ts_now,
-        ))
+        )
+        .map_err(to_pyvalue_err)
     }
 
     /// Aggregates own ask quantities per price level, omitting zero-quantity levels.
@@ -367,13 +368,14 @@ impl OwnOrderBook {
     ) -> PyResult<IndexMap<Decimal, Decimal>> {
         validate_accepted_buffer(accepted_buffer_ns, ts_now).map_err(to_pyvalue_err)?;
         let status_set: Option<AHashSet<OrderStatus>> = status.map(|s| s.into_iter().collect());
-        Ok(self.ask_quantity(
+        self.ask_quantity_checked(
             status_set.as_ref(),
             depth,
             group_size,
             accepted_buffer_ns,
             ts_now,
-        ))
+        )
+        .map_err(to_pyvalue_err)
     }
 
     /// Returns a new own book containing this books orders plus parity-transformed opposite orders.
@@ -398,7 +400,8 @@ impl OwnOrderBook {
     /// Return a formatted string representation of the order book.
     #[pyo3(name = "pprint")]
     #[pyo3(signature = (num_levels=3, group_size=None))]
-    fn py_pprint(&self, num_levels: usize, group_size: Option<Decimal>) -> String {
-        self.pprint(num_levels, group_size)
+    fn py_pprint(&self, num_levels: usize, group_size: Option<Decimal>) -> PyResult<String> {
+        self.pprint_checked(num_levels, group_size)
+            .map_err(to_pyvalue_err)
     }
 }

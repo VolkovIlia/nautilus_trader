@@ -417,25 +417,29 @@ fn try_duration_days(days: i64) -> anyhow::Result<SignedDuration> {
         .ok_or_else(|| anyhow::anyhow!("days exceed signed duration range"))
 }
 
-fn try_time_interval(step: usize, aggregation: BarAggregation) -> anyhow::Result<SignedDuration> {
+fn try_time_duration(step: usize, aggregation: BarAggregation) -> anyhow::Result<SignedDuration> {
     let step_i64 = i64::try_from(step)
         .map_err(|_| invalid_interval_step(step, aggregation, "step exceeds i64 range"))?;
 
-    let duration = match aggregation {
-        BarAggregation::Millisecond => SignedDuration::from_millis(step_i64),
-        BarAggregation::Second => SignedDuration::from_secs(step_i64),
+    match aggregation {
+        BarAggregation::Millisecond => Ok(SignedDuration::from_millis(step_i64)),
+        BarAggregation::Second => Ok(SignedDuration::from_secs(step_i64)),
         BarAggregation::Minute => SignedDuration::try_from_mins(step_i64).ok_or_else(|| {
             invalid_interval_step(step, aggregation, "step exceeds signed duration range")
-        })?,
+        }),
         BarAggregation::Hour => SignedDuration::try_from_hours(step_i64).ok_or_else(|| {
             invalid_interval_step(step, aggregation, "step exceeds signed duration range")
-        })?,
-        BarAggregation::Day => try_scaled_days(step, aggregation, step_i64, 1)?,
-        BarAggregation::Week => try_scaled_days(step, aggregation, step_i64, 7)?,
-        BarAggregation::Month => try_scaled_days(step, aggregation, step_i64, 30)?,
-        BarAggregation::Year => try_scaled_days(step, aggregation, step_i64, 365)?,
+        }),
+        BarAggregation::Day => try_scaled_days(step, aggregation, step_i64, 1),
+        BarAggregation::Week => try_scaled_days(step, aggregation, step_i64, 7),
+        BarAggregation::Month => try_scaled_days(step, aggregation, step_i64, 30),
+        BarAggregation::Year => try_scaled_days(step, aggregation, step_i64, 365),
         _ => anyhow::bail!("Timedelta not supported for aggregation type: {aggregation:?}"),
-    };
+    }
+}
+
+fn try_time_interval(step: usize, aggregation: BarAggregation) -> anyhow::Result<SignedDuration> {
+    let duration = try_time_duration(step, aggregation)?;
 
     u64::try_from(duration.as_nanos())
         .map_err(|_| invalid_interval_step(step, aggregation, "interval overflows nanoseconds"))?;
@@ -602,6 +606,22 @@ impl BarSpecification {
     #[must_use]
     pub fn new(step: usize, aggregation: BarAggregation, price_type: PriceType) -> Self {
         Self::new_checked(step, aggregation, price_type).expect(FAILED)
+    }
+
+    /// Returns the [`SignedDuration`] interval for this bar specification.
+    ///
+    /// # Notes
+    ///
+    /// For [`BarAggregation::Month`] and [`BarAggregation::Year`], proxy values are used
+    /// (30 days for months, 365 days for years) to estimate their respective durations,
+    /// since months and years have variable lengths.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the aggregation method is not time-based, or if `step` is too
+    /// large for the interval arithmetic.
+    pub fn try_timedelta(&self) -> anyhow::Result<SignedDuration> {
+        try_time_duration(self.step.get(), self.aggregation)
     }
 
     /// Returns the [`SignedDuration`] interval for this bar specification.
@@ -3040,5 +3060,25 @@ mod property_tests {
     #[should_panic(expected = "Timedelta not supported for aggregation type: Tick")]
     fn test_timedelta_unsupported_aggregation_panics() {
         let _ = BarSpecification::new(1, BarAggregation::Tick, PriceType::Last).timedelta();
+    }
+
+    #[rstest]
+    fn test_try_timedelta_returns_err_on_overflow_and_unsupported() {
+        let valid = BarSpecification::new(5, BarAggregation::Minute, PriceType::Last);
+        assert_eq!(
+            valid.try_timedelta().unwrap(),
+            SignedDuration::from_secs(300)
+        );
+
+        let unsupported = BarSpecification::new(1, BarAggregation::Tick, PriceType::Last);
+        assert!(unsupported.try_timedelta().is_err());
+
+        let overflowing = BarSpecification {
+            step: NonZero::new(usize::MAX).unwrap(),
+            aggregation: BarAggregation::Day,
+            price_type: PriceType::Last,
+        };
+
+        assert!(overflowing.try_timedelta().is_err());
     }
 }

@@ -380,8 +380,13 @@ impl MarginAccount {
 
     /// Updates the initial margin for the specified instrument.
     #[pyo3(name = "update_initial_margin")]
-    fn py_update_initial_margin(&mut self, instrument_id: InstrumentId, initial_margin: Money) {
-        self.update_initial_margin(instrument_id, initial_margin);
+    fn py_update_initial_margin(
+        &mut self,
+        instrument_id: InstrumentId,
+        initial_margin: Money,
+    ) -> PyResult<()> {
+        self.update_initial_margin_checked(instrument_id, initial_margin)
+            .map_err(to_pyvalue_err)
     }
 
     /// Returns the initial margin amount for the specified instrument.
@@ -396,8 +401,9 @@ impl MarginAccount {
         &mut self,
         instrument_id: InstrumentId,
         maintenance_margin: Money,
-    ) {
-        self.update_maintenance_margin(instrument_id, maintenance_margin);
+    ) -> PyResult<()> {
+        self.update_maintenance_margin_checked(instrument_id, maintenance_margin)
+            .map_err(to_pyvalue_err)
     }
 
     /// Returns the maintenance margin amount for the specified instrument.

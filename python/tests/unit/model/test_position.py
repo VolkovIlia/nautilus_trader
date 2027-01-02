@@ -50,6 +50,7 @@ from nautilus_trader.model import Symbol
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import VenueOrderId
+from nautilus_trader.model import fold_net_position
 
 
 USD = Currency.from_str("USD")
@@ -863,3 +864,20 @@ def test_position_dict_round_trip_preserves_incremental_accounting() -> None:
     assert restored.to_dict() == original.to_dict()
     assert restored.realized_pnl.as_decimal() == Decimal(1)
     assert restored.signed_qty == Decimal(0)
+
+
+def test_fold_net_position_overflow_raises_value_error() -> None:
+    """
+    Test fold_net_position raises ValueError on Decimal overflow instead of panicking.
+    """
+    with pytest.raises(ValueError, match="overflow"):
+        fold_net_position(
+            [
+                (Decimal("1e28"), Decimal("1e28"), 1),
+                (Decimal("1e28"), Decimal("1e28"), 2),
+            ],
+        )
+
+    max_dec = Decimal(79228162514264337593543950335)
+    with pytest.raises(ValueError, match="overflow"):
+        fold_net_position([(max_dec, Decimal(1), 1), (max_dec, Decimal(1), 2)])

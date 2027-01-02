@@ -1598,3 +1598,67 @@ def test_book_order_and_order_book_reject_unspecified_side(audusd_id: Instrument
 
     with pytest.raises(ValueError, match=r"NoOrderSide|NO_ORDER_SIDE|order side"):
         book.simulate_fills(order)
+
+
+def test_order_book_grouping_pprint_and_avg_px_overflow_raise_value_error(
+    audusd_id: InstrumentId,
+) -> None:
+    """
+    Test order book grouping, pprint, and average price overflow raise ValueError.
+    """
+    book = OrderBook(instrument_id=audusd_id, book_type=BookType.L2_MBP)
+    book.add(
+        BookOrder(OrderSide.BUY, Price.from_str("100.00"), Quantity.from_int(10), 1),
+        flags=0,
+        sequence=1,
+        ts_event=1,
+    )
+    book.add(
+        BookOrder(OrderSide.SELL, Price.from_str("101.00"), Quantity.from_int(10), 2),
+        flags=0,
+        sequence=2,
+        ts_event=2,
+    )
+
+    tiny_group = Decimal("1e-28")
+    with pytest.raises(ValueError, match="overflow"):
+        book.group_bids(tiny_group)
+
+    with pytest.raises(ValueError, match="overflow"):
+        book.group_asks(tiny_group)
+
+    with pytest.raises(ValueError, match="overflow"):
+        book.group_bids_filtered(tiny_group)
+
+    with pytest.raises(ValueError, match="overflow"):
+        book.group_asks_filtered(tiny_group)
+
+    with pytest.raises(ValueError, match="overflow"):
+        book.pprint(3, tiny_group)
+
+    assert book.group_bids(Decimal(0)) == {}
+
+    with pytest.raises(ValueError, match=r"undefined|overflow"):
+        book.get_avg_px_for_quantity(
+            Quantity.from_raw(2**128 - 1, 0),
+            OrderSide.BUY,
+        )
+
+    high_price_book = OrderBook(instrument_id=audusd_id, book_type=BookType.L2_MBP)
+    high_price_book.add(
+        BookOrder(OrderSide.BUY, Price.from_str("50000.00"), Quantity.from_int(2), 1),
+        flags=0,
+        sequence=1,
+        ts_event=1,
+    )
+    high_price_book.add(
+        BookOrder(OrderSide.SELL, Price.from_str("50001.00"), Quantity.from_int(3), 2),
+        flags=0,
+        sequence=2,
+        ts_event=2,
+    )
+
+    for group_size in (Decimal(1) / Decimal(3), Decimal("0.1000000000000000055511151231")):
+        rendered = high_price_book.pprint(3, group_size)
+        assert "bid_levels: 1" in rendered
+        assert "ask_levels: 1" in rendered

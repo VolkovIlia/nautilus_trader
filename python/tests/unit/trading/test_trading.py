@@ -2357,6 +2357,19 @@ def test_fx_local_from_utc_returns_string(session: object) -> None:
     assert "2024" in result
 
 
+def test_fx_session_overflow_raises_value_error() -> None:
+    """
+    Test forex session boundary overflow raises ValueError instead of panicking.
+    """
+    near_max = dt.datetime(9999, 12, 30, 21, 0, tzinfo=dt.UTC)
+
+    with pytest.raises(ValueError, match=r"overflow|range"):
+        fx_next_start(ForexSession.LONDON, near_max)
+
+    with pytest.raises(ValueError, match=r"overflow|range"):
+        fx_next_end(ForexSession.LONDON, near_max)
+
+
 HOOK_METHODS = [
     "on_start",
     "on_stop",

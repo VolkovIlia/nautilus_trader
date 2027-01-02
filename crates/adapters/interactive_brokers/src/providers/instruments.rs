@@ -450,6 +450,10 @@ impl InteractiveBrokersInstrumentProvider {
     /// This is equivalent to Python's `determine_venue_from_contract` method.
     /// It uses the config's symbol-to-venue mapping and exchange-to-venue conversion settings.
     ///
+    /// # Panics
+    ///
+    /// Panics if the resolved venue string is invalid (e.g. empty or non-ASCII).
+    ///
     /// # Returns
     ///
     /// The determined venue.
@@ -458,7 +462,23 @@ impl InteractiveBrokersInstrumentProvider {
         contract: &Contract,
         contract_details: Option<&ibapi::contracts::ContractDetails>,
     ) -> Venue {
-        Venue::from(self.venue_name(contract, contract_details))
+        self.determine_venue_checked(contract, contract_details)
+            .expect("Invalid venue resolved from IB contract")
+    }
+
+    /// Determines and validates the venue for the given contract using provider configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resolved venue string is not a valid [`Venue`]
+    /// (for example, empty, whitespace-only, or non-ASCII).
+    pub fn determine_venue_checked(
+        &self,
+        contract: &Contract,
+        contract_details: Option<&ibapi::contracts::ContractDetails>,
+    ) -> anyhow::Result<Venue> {
+        let venue_name = self.venue_name(contract, contract_details);
+        Ok(Venue::new_checked(venue_name)?)
     }
 
     fn venue_name(
@@ -649,7 +669,7 @@ impl InteractiveBrokersInstrumentProvider {
             return self.resolve_spread_instrument_id_for_contract(contract);
         }
 
-        let venue = self.determine_venue(contract, None);
+        let venue = self.determine_venue_checked(contract, None)?;
 
         self.symbology.instrument_id(contract, Some(venue))
     }
@@ -3196,7 +3216,8 @@ impl InteractiveBrokersInstrumentProvider {
                 *cached_id.value()
             } else {
                 // Load the leg instrument
-                let leg_venue = self.determine_venue(&leg_details.contract, Some(leg_details));
+                let leg_venue =
+                    self.determine_venue_checked(&leg_details.contract, Some(leg_details))?;
                 let leg_instrument_id = self
                     .symbology
                     .instrument_id(&leg_details.contract, Some(leg_venue))
@@ -5902,5 +5923,23 @@ mod tests {
         let error = InteractiveBrokersInstrumentProvider::new(config).unwrap_err();
 
         assert_eq!(error, ConfigError::duplicate("load_contracts", None));
+    }
+
+    #[rstest]
+    fn test_determine_venue_checked_rejects_empty_venue() {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+
+        let contract = Contract {
+            security_type: SecurityType::Stock,
+            symbol: ibapi::contracts::Symbol::from("AAPL"),
+            exchange: Exchange::from(""),
+            primary_exchange: Exchange::from(""),
+            ..Default::default()
+        };
+
+        assert!(provider.determine_venue_checked(&contract, None).is_err());
     }
 }

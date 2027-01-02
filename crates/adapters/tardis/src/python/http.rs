@@ -15,14 +15,14 @@
 
 use nautilus_core::{
     DurationNanos, UnixNanos,
-    python::{enums::parse_enum, to_pyruntime_err},
+    python::{enums::parse_enum, to_pyruntime_err, to_pyvalue_err},
 };
 use nautilus_model::python::instruments::instrument_any_to_pyobject;
 use pyo3::{IntoPyObjectExt, prelude::*};
 
 use crate::{
     common::enums::TardisExchange,
-    http::{TardisHttpClient, query::InstrumentFilterBuilder},
+    http::{TardisHttpClient, error::Error, query::InstrumentFilterBuilder},
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -117,7 +117,10 @@ impl TardisHttpClient {
                     ts_init.map(UnixNanos::from),
                 )
                 .await
-                .map_err(to_pyruntime_err)?;
+                .map_err(|e| match e {
+                    Error::InvalidInput(_) => to_pyvalue_err(e),
+                    _ => to_pyruntime_err(e),
+                })?;
 
             Python::attach(|py| {
                 let mut py_instruments = Vec::new();
