@@ -163,27 +163,51 @@ def _publish_capture(source: Path, jobs: Path, state: dict, files: dict[Path, st
         if data:
             state["data"] = data
             state["status"] = "published"
-
-            if len(statuses) == len(series) and all(
-                int(row["first_status_ns"]) < int(row["first_depth_ns"]) for row in series.values()
-            ):
-                # Keep the initial status for each leg, including sparse status
-                # channels with no further changes during the recording.
-                replay = DataSelection(
-                    series=[*statuses, *depth],
-                    catalog_revision=revision,
-                    start_ns=str(min(int(row["first_status_ns"]) for row in series.values())),
-                    end_ns=data["end_ns"],
-                )
-
-                state["replay_data"] = resolve_data(source, replay, set(series)).model_dump(
-                    exclude={"warnings", "sha256"},
-                )
-
             if len(trades) == len(series):
                 state["joint_data"] = _panel(source, revision, depth + trades)
 
+        if len(statuses) == len(series) and all(
+            int(row["first_status_ns"]) < int(row["first_depth_ns"]) for row in series.values()
+        ):
+            _add_depth_replay(source, revision, state, statuses, depth)
+
     _install_revision(source, jobs, revision, files)
+
+
+def _add_depth_replay(
+    source: Path,
+    revision: str,
+    state: dict,
+    statuses: list[SeriesSpec],
+    books: list[SeriesSpec],
+) -> None:
+    # Derived quotes can disappear when one side empties. Retain all depth
+    # receipts through the common book end, even if quote windows are disjoint.
+    depth = [item for item in books if item.kind == "depth"]
+    if "data" not in state and _panel(source, revision, depth) is None:
+        return
+    series = state["series"]
+    receipts = {
+        (item["instrument_id"], item["kind"]): stream
+        for stream in state["streams"]
+        for item in stream["series"]
+    }
+    end = min(int(receipts[key, "depth"]["end_ns"]) for key in series)
+
+    included = [
+        item for item in books if int(receipts[item.instrument_id, item.kind]["start_ns"]) <= end
+    ]
+
+    replay = DataSelection(
+        series=[*statuses, *included],
+        catalog_revision=revision,
+        start_ns=str(min(int(row["first_status_ns"]) for row in series.values())),
+        end_ns=str(end),
+    )
+
+    state["replay_data"] = resolve_data(source, replay, set(series)).model_dump(
+        exclude={"warnings", "sha256"},
+    )
 
 
 def _install_revision(source: Path, jobs: Path, revision: str, files: dict[Path, str]) -> None:

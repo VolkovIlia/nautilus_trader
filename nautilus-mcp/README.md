@@ -772,7 +772,12 @@ Use `replay_data` in `research.preflight_v2` and `backtest.create_v2` for L2
 replay with the initial statuses and subsequent changes at receipt time.
 This selection is available only if every listing has a status strictly
 before its first exchange depth and a common depth panel exists. It begins
-at the earliest initial status and ends with the common panel. A late or
+at the earliest initial status and ends at the earliest final depth receipt
+across the legs. A one-sided book remains visible to depth subscribers
+after the last two-sided quote. No quote is synthesized for a missing side.
+Disjoint quote windows can leave `data` incomplete while `replay_data`
+still covers a common depth window. Check the latest depth on each leg
+before assuming a cached quote is executable. A late or
 missing status leaves individual streams available. REST never contributes
 to this selection. Status receipts do not certify uninterrupted coverage.
 Check actual receipt times before pairing observations. Neither a shared

@@ -47,6 +47,7 @@ from nautilus_trader.live import LiveNode
 from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BookOrder
+from nautilus_trader.model import BookType
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import MarketStatusAction
@@ -1377,3 +1378,157 @@ async def test_intraday_detached_reader(tmp_path: Path) -> None:
     assert not feeds.cleared
     assert not feeds.active
     assert "paper_clearing" not in state
+
+
+class ObserveDepth(Strategy):
+    """
+    Observe the loss of executable asks after the final two-sided quote.
+    """
+
+    def on_start(self) -> None:
+        """
+        Subscribe to native depth and derived two-sided ticks.
+        """
+        self.sizes = []
+        self.quotes = 0
+        self.subscribe_book_depth(KEY, BookType.L2_MBP, depth=10)
+        self.subscribe_quotes(KEY)
+
+    def on_book_depth(self, depth: OrderBookDepth) -> None:
+        """
+        Record executable asks in receipt order.
+        """
+        self.sizes.append(sum(int(order.size) for order in depth.asks))
+        if self.sizes[-1] == 0:
+            self.submit_order(self.order_factory.market(KEY, OrderSide.BUY, SIZE))
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        """
+        Count only genuine two-sided ticks.
+        """
+        assert quote.instrument_id == KEY
+        assert quote.ask_size == SIZE
+        self.quotes += 1
+
+    def on_stop(self) -> None:
+        """
+        Ensure the missing side did not produce another tick.
+        """
+        assert self.sizes == [10, 0]
+        assert self.quotes == 1
+
+
+def _snapshot(key: InstrumentId, ns: int, sequence: int, *, one_sided: bool) -> OrderBookDepth:
+    return OrderBookDepth(
+        key,
+        [BookOrder(OrderSide.BUY, Price.from_str("99.00"), SIZE, 0)],
+        [] if one_sided else [BookOrder(OrderSide.SELL, Price.from_str("99.01"), SIZE, 0)],
+        [1],
+        [] if one_sided else [1],
+        0,
+        sequence,
+        ns - 1,
+        ns,
+    )
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_one_sided_tail(tmp_path: Path, share_definition: dict, mode: str) -> None:
+    """
+    Keep a final bid-only update in native L2 replay across separate Parquet files.
+    """
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    state = {"series": {str(KEY): recording._empty_series()}, "limit": 10}
+    actor = recording._DepthRecorder([KEY], tmp_path, state)
+    actor.catalog.write_instruments(shares)
+    start = time.time_ns() - 1000
+    actor.on_instrument_status(
+        InstrumentStatus(KEY, MarketStatusAction.TRADING, start, start, is_trading=True),
+    )
+    actor.on_book_depth(_snapshot(KEY, start + 10, 1, one_sided=False))
+    actor.flush()
+    actor.on_book_depth(_snapshot(KEY, start + 20, 2, one_sided=True))
+    actor.publish(tmp_path / "jobs.db")
+    assert state["data"]["end_ns"] == str(start + 10)
+    replay = DataSelection.model_validate(state["replay_data"])
+    assert replay.end_ns == str(start + 20)
+    root = tmp_path / "catalog-revisions" / replay.catalog_revision
+    resolved = resolve_data(root, replay, {str(KEY)})
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    snapshot_data(root, resolved, worker)
+
+    project = {
+        "strategy_path": f"{__name__}:ObserveDepth",
+        "config_path": f"{__name__}:ObserveConfig",
+        "config": {},
+    }
+
+    result = execute(
+        [project],
+        worker,
+        resolved.model_dump(),
+        {"mode": mode, "book_type": "L2_MBP"},
+    )
+    assert result["metrics"]["iterations"] == 4
+    assert len(result["artifacts"]["orders"]) == 1
+    assert not result["artifacts"]["fills"]
+
+    assert result["metrics"]["denied_orders"] == 0
+    assert result["metrics"]["rejected_orders"] == 1
+    assert result["artifacts"]["order_events"][-1]["reason"] == f"No market for {KEY}"
+    with pytest.raises(ValueError, match="No common coverage"):
+        resolve_data(root, replay.model_copy(update={"end_ns": str(start + 21)}), {str(KEY)})
+
+
+@pytest.mark.parametrize("late_quote", [False, True])
+def test_one_sided_pair(
+    tmp_path: Path,
+    share_definition: dict,
+    *,
+    late_quote: bool,
+) -> None:
+    """
+    Replay overlapping depth despite disjoint quotes and exclude future quotes.
+    """
+    other = {
+        **share_definition,
+        "ticker": "AFLT",
+        "uid": "aflt",
+        "positionUid": "aflt-pos",
+        "isin": "RU0009062285",
+    }
+
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition, other]), 1)
+    keys = [share.id for share in shares]
+    state = {"series": {str(k): recording._empty_series() for k in keys}, "limit": 10}
+    actor = recording._DepthRecorder(keys, tmp_path, state)
+    actor.catalog.write_instruments(shares)
+    start = time.time_ns() - 1000
+
+    for key in keys:
+        actor.on_instrument_status(
+            InstrumentStatus(key, MarketStatusAction.TRADING, start, start, is_trading=True),
+        )
+
+    for i, key in enumerate(keys):
+        actor.on_book_depth(_snapshot(key, start + 10, 1, one_sided=i == 1))
+        actor.on_book_depth(_snapshot(key, start + 20, 2, one_sided=i == 0 or late_quote))
+
+    if late_quote:
+        actor.on_book_depth(_snapshot(keys[1], start + 30, 3, one_sided=False))
+    actor.publish(tmp_path / "jobs.db")
+    assert "data" not in state
+    replay = DataSelection.model_validate(state["replay_data"])
+    assert replay.end_ns == str(start + 20)
+    assert [item.instrument_id for item in replay.series if item.kind == "quotes"] == [
+        str(key) for key in (keys[:1] if late_quote else keys)
+    ]
+    root = tmp_path / "catalog-revisions" / replay.catalog_revision
+    resolved = resolve_data(root, replay, set(map(str, keys)))
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    snapshot_data(root, resolved, worker)
+    catalog = ParquetDataCatalog(str(worker))
+    assert len(catalog.query_order_book_depths(list(map(str, keys)), start, start + 20)) == 4
+    assert len(catalog.query_quotes(list(map(str, keys)))) == (1 if late_quote else 2)

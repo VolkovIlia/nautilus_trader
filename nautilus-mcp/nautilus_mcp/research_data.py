@@ -162,6 +162,47 @@ def _definition(
     return Path(paths[0]), (str(definition.price_precision), str(definition.size_precision))
 
 
+def _replay_bounds(
+    root: Path,
+    selection: DataSelection,
+    coverage: list[list[tuple[int, int]]],
+) -> tuple[int, int] | None:
+    # The first status for each leg stays in effect until changed.
+    kinds = {row.kind for row in selection.series}
+    if kinds not in ({"status", "depth"}, {"status", "depth", "quotes"}):
+        return None
+
+    spans = dict(zip(selection.series, coverage, strict=True))
+    initial = {
+        row.instrument_id: min(lo for lo, _ in intervals)
+        for row, intervals in spans.items()
+        if row.kind == "status"
+    }
+    books = {row: intervals for row, intervals in spans.items() if row.kind != "status"}
+    first = min(initial.values())
+
+    if (
+        set(initial) != {row.instrument_id for row in books}
+        or int(selection.start_ns) != first
+        or any(
+            initial[row.instrument_id] >= min(lo for lo, _ in intervals)
+            for row, intervals in books.items()
+        )
+    ):
+        return None
+
+    # Only a pinned recording derives quotes from these same books. Other
+    # catalogs may contain independent quote feeds with shorter coverage.
+    depth = {row: intervals for row, intervals in books.items() if row.kind == "depth"}
+    if (
+        selection.catalog_revision
+        and (root / "recording.json").is_file()
+        and {row.instrument_id for row in depth} == set(initial)
+    ):
+        books = depth
+    return first, min(max(hi for _, hi in intervals) for intervals in books.values())
+
+
 def _bounds(
     root: Path,
     source: ParquetDataCatalog,
@@ -179,34 +220,10 @@ def _bounds(
 
     first = max(min(lo for lo, _ in spans) for spans in coverage)
     last = min(max(hi for _, hi in spans) for spans in coverage)
-
-    # Explicit L2 replay can start with one initial status per listing.
-    # A status stays in effect until changed. Its last receipt does not
-    # shorten the book interval. Keep default intersection semantics otherwise.
-    if (
-        not selection.moex_calendar
-        and selection.start_ns != "earliest"
-        and {row.kind for row in selection.series}
-        in ({"status", "depth"}, {"status", "depth", "quotes"})
-    ):
-        spans_by_series = dict(zip(selection.series, coverage, strict=True))
-        initial = {
-            row.instrument_id: min(lo for lo, _ in spans)
-            for row, spans in spans_by_series.items()
-            if row.kind == "status"
-        }
-        books = {row: spans for row, spans in spans_by_series.items() if row.kind != "status"}
-
-        if (
-            set(initial) == {row.instrument_id for row in books}
-            and int(selection.start_ns) == min(initial.values())
-            and all(
-                initial[row.instrument_id] < min(lo for lo, _ in spans)
-                for row, spans in books.items()
-            )
-        ):
-            first = min(initial.values())
-            last = min(max(hi for _, hi in spans) for spans in books.values())
+    if not selection.moex_calendar and selection.start_ns != "earliest":
+        bounds = _replay_bounds(root, selection, coverage)
+        if bounds:
+            first, last = bounds
 
     if selection.moex_calendar:
         first = min(lo for spans in coverage for lo, _ in spans)
