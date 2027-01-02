@@ -105,6 +105,7 @@ async def test_validation_cancellation(queue: Queue) -> None:
         command = {"job_id": claimed.job_id, "idempotency_key": "cancel"}
         stopped = await _call(client, "backtest.stop", command)
         assert stopped["status"] == "cancelled"
+        assert not queue.interrupt_native(claimed.job_id, lease)
         assert queue.heartbeat(claimed.job_id, lease) is None
         assert not queue.finish_native(claimed.job_id, lease, NativeResult(metrics={}), {})
         assert queue.claim(native=True) is None
@@ -242,6 +243,7 @@ async def test_expired_worker(queue: Queue) -> None:
             db.execute("UPDATE jobs SET expires=0 WHERE id=?", (job.job_id,))
 
         assert queue.heartbeat(job.job_id, lease) is None
+        assert not queue.interrupt_native(job.job_id, lease)
         assert queue.claim() is None
         restart = Queue(queue.path, queue.dataset, native_image=IMAGE)
         retry = restart.claim(native=True)
@@ -256,6 +258,106 @@ async def test_expired_worker(queue: Queue) -> None:
         assert failed["status"] == "failed"
         assert failed["result"]["error"] == "ImportError"
         assert failed["result"]["untrusted"] is True
+
+
+@pytest.mark.asyncio
+async def test_interrupted_worker(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Return interrupted validation to its pinned worker and fence stale deliveries.
+    """
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        ref = await _strategy(client)
+        args = {"strategy": ref, "idempotency_key": "interrupt"}
+        pending = await _call(client, "research.strategy_validate", args)
+
+    job_id = pending["job_id"]
+    stopping = False
+    staged = []
+
+    def interrupted(root: Path, _queue: Queue, heartbeat: Callable, _timeout: int) -> None:
+        nonlocal stopping
+        staged.append(root)
+        assert heartbeat() == "stdio"
+        stopping = True
+        heartbeat()
+        pytest.fail("Interrupted worker kept running")
+
+    monkeypatch.setattr(research_worker, "_run", interrupted)
+    assert research_worker.work_once(queue, queue.path.parent, stopping=lambda: stopping)
+    assert not staged[0].exists()
+    assert not research_worker.work_once(queue, queue.path.parent, stopping=lambda: stopping)
+    returned = queue.get("stdio", job_id)
+    assert returned.status == "queued"
+    assert returned.result is None
+    other = Queue(queue.path, queue.dataset, native_image="sha256:" + "2" * 64)
+    assert other.claim(native=True) is None
+    job, lease = queue.claim(native=True)
+    assert job.job_id == job_id
+    assert not queue.interrupt_native(job_id, "stale")
+    assert not Queue(queue.path, "another", native_image=IMAGE).interrupt_native(job_id, lease)
+    assert queue.interrupt_native(job_id, lease)
+    assert not queue.finish_native(job_id, lease, NativeResult(metrics={}), {})
+    resumed, fresh = queue.claim(native=True)
+    assert resumed.job_id == job_id
+    assert fresh != lease
+    assert not queue.interrupt_native(job_id, lease)
+    assert queue.finish_native(job_id, fresh, NativeResult(metrics={"ok": True}), {})
+    assert not queue.interrupt_native(job_id, fresh)
+    assert queue.get("stdio", job_id).status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_interrupt_live_feed(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    End a paper session without silently shifting its observation window.
+    """
+    server = _server(queue)
+    register_paper(server, queue.path.parent / "control", queue=queue)
+    record_id = "d" * 32
+    root = queue.path.parent / "recordings" / hashlib.sha256(b"stdio").hexdigest() / record_id
+    root.mkdir(parents=True)
+
+    state = {
+        "status": "running",
+        "source": "tbank_exchange_stream",
+        "series": {"SBER-TQBR.MOEX": {}},
+        "duration_seconds": 200,
+        "started_ns": str(time.time_ns()),
+    }
+
+    (root / "status.json").write_text(json.dumps(state))
+    async with create_connected_server_and_client_session(server) as client:
+        args = {
+            "strategy": await _strategy(client),
+            "record_id": record_id,
+            "idempotency_key": "interrupt",
+        }
+
+        pending = await _call(client, "paper.run_python", args)
+    stopping = False
+
+    def stop_live(
+        _root: Path,
+        _queue: Queue,
+        heartbeat: Callable,
+        _timeout: int,
+        *,
+        attach: Callable,
+    ) -> None:
+        nonlocal stopping
+        attach()
+        assert len(list(root.glob("paper-*.ndjson"))) == 1
+        stopping = True
+        heartbeat()
+        pytest.fail("Paper session kept running")
+
+    monkeypatch.setattr(research_worker, "_run", stop_live)
+    assert research_worker.work_once(queue, queue.path.parent, stopping=lambda: stopping)
+    assert not list(root.glob("paper-*.ndjson"))
+    failed = queue.get("stdio", pending["job_id"])
+    assert failed.status == "failed"
+    assert failed.result.error == "Paper session interrupted by worker shutdown"
+    assert queue.claim(native=True) is None
 
 
 @pytest.mark.asyncio

@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -27,9 +28,9 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from functools import partial
 from pathlib import Path
-from typing import BinaryIO
+from types import FrameType
+from typing import IO
 
 from pydantic import BaseModel
 from pydantic import Field
@@ -138,7 +139,7 @@ def _docker() -> str:
     return docker
 
 
-def _read_reply(stream: BinaryIO, attach: Callable[[], None] | None) -> bytes:
+def _read_reply(stream: IO[bytes], attach: Callable[[], None] | None) -> bytes:
     if attach is not None:
         marker = PAPER_READY.encode("ascii")
         prefix = stream.read(len(marker))
@@ -235,10 +236,12 @@ def _run(
         finally:
             if process.poll() is None:
                 process.kill()
+                # Do not release an interrupted lease for immediate retry if
+                # Docker could not confirm removal of the previous child.
                 subprocess.run(  # noqa: S603 - Remove only our generated name
                     [docker, "rm", "-f", name],
                     timeout=15,
-                    check=False,
+                    check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -292,43 +295,77 @@ def _run_paper(
     return reply
 
 
-def work_once(queue: Queue, parquet: Path, timeout: int | None = None) -> bool:
+class _WorkerShutdownError(Exception):
+    """
+    Unwind the child process and feed before releasing a job.
+    """
+
+
+def _execute(
+    queue: Queue,
+    trial: Experiment,
+    parquet: Path,
+    timeout: int | None,
+    heartbeat: Callable[[], str | None],
+) -> _Reply | None:
+    owner = heartbeat()
+    if owner is None:
+        return None
+
+    timeout = _job_timeout(trial, timeout)
+    with tempfile.TemporaryDirectory(dir=queue.path.parent) as temp:
+        root = Path(temp).resolve() / "input"
+        _prepare(root, queue, owner, trial, parquet)
+
+        if not heartbeat():
+            return None
+
+        if session := trial.paper:
+            session.directory(queue.path, owner)
+            reply = _run_paper(root, queue, heartbeat, timeout, session)
+        else:
+            reply = _run(root, queue, heartbeat, timeout)
+        data = trial.data
+        if trial.paper is None and trial.script is not None and not reply.error:
+            reply.metrics["mode"] = "analysis"
+            reply.metrics["execution_valid"] = None
+        elif data and data.catalog_revision and not data.moex_calendar and not reply.error:
+            verify_published_bars(root / "catalog", data, reply.metrics.get("iterations"))
+    return reply
+
+
+def work_once(
+    queue: Queue,
+    parquet: Path,
+    timeout: int | None = None,
+    *,
+    stopping: Callable[[], bool] | None = None,
+) -> bool:
     """
     Process at most one Python job, discarding output after loss of ownership.
     """
+    if stopping and stopping():
+        return False
     claimed = queue.claim(native=True)
     if not claimed:
         return False
     job, lease = claimed
-    heartbeat = partial(queue.heartbeat, job.job_id, lease)
-    owner = heartbeat()
-    if owner is None:
-        return True
+
+    def heartbeat() -> str | None:
+        if stopping and stopping():
+            raise _WorkerShutdownError
+        return queue.heartbeat(job.job_id, lease)
 
     if not isinstance(job.trial, Experiment) or job.trial.image != queue.native_image:
         raise ValueError("Invalid experiment image")
     try:
-        timeout = _job_timeout(job.trial, timeout)
-        with tempfile.TemporaryDirectory(dir=queue.path.parent) as temp:
-            root = Path(temp).resolve() / "input"
-            _prepare(root, queue, owner, job.trial, parquet)
-
-            if not heartbeat():
-                return True
-
-            if session := job.trial.paper:
-                session.directory(queue.path, owner)
-                reply = _run_paper(root, queue, heartbeat, timeout, session)
-            else:
-                reply = _run(root, queue, heartbeat, timeout)
-            data = job.trial.data
-            if job.trial.paper is None and job.trial.script is not None and not reply.error:
-                reply.metrics["mode"] = "analysis"
-                reply.metrics["execution_valid"] = None
-            elif data and data.catalog_revision and not data.moex_calendar and not reply.error:
-                verify_published_bars(root / "catalog", data, reply.metrics.get("iterations"))
+        reply = _execute(queue, job.trial, parquet, timeout, heartbeat)
+        if reply is None:
+            return True
         result = NativeResult(metrics=reply.metrics, error=reply.error)
         queue.finish_native(job.job_id, lease, result, reply.artifacts)
+    except _WorkerShutdownError:
+        queue.interrupt_native(job.job_id, lease)
     except Exception as e:  # noqa: BLE001 - Fence individual job failures
         error = str(e) if type(e) in (ValueError, RuntimeError, TimeoutError) else type(e).__name__
         queue.finish_native(job.job_id, lease, NativeResult(metrics={}, error=error[:4096]), {})
@@ -351,6 +388,17 @@ def main() -> None:
     if args.timeout is not None and args.timeout < 1:
         parser.error("Expected positive timeout")
 
+    # PID 1 in the controller must handle Docker's stop signal explicitly.
+    # Do not perform I/O or interrupt a database transaction from the handler.
+    stopping = False
+
+    def stop(_signum: int, _frame: FrameType | None) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
     queue = Queue(
         args.jobs,
         args.dataset,
@@ -358,9 +406,9 @@ def main() -> None:
         reference_catalog=args.reference_catalog,
     )
 
-    while True:
-        worked = work_once(queue, args.parquet, args.timeout)
-        if args.once:
+    while not stopping:
+        worked = work_once(queue, args.parquet, args.timeout, stopping=lambda: stopping)
+        if args.once or stopping:
             return
 
         if not worked:

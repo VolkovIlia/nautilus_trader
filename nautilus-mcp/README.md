@@ -859,7 +859,15 @@ Funding updates alone are informational. Do not infer futures arbitrage
 profitability from these generic runs.
 
 Run additional worker processes for concurrency. Each job has a renewable
-five-minute lease. The default timeout is 900 seconds. Live Python sessions
+five-minute lease. Send SIGTERM or SIGINT to the Python controller to
+stop it. It stops claiming work, removes the running child and releases
+the current lease. Interrupted offline work restarts under the same ID
+and image. A live paper window fails explicitly and requires a new job.
+A completed result committed before shutdown remains final. Allow at
+least 30 seconds for shutdown and more when staging large files. After
+a hard kill, recovery waits for lease expiry.
+
+The default timeout is 900 seconds. Live Python sessions
 receive at least their requested duration plus 120 seconds. An explicit
 `--timeout` overrides both defaults and remains a hard cap. Each container has two CPUs, 2 GiB of RAM, a 128 MiB temporary
 filesystem and no network. Input files are limited to 2 GiB and the JSON

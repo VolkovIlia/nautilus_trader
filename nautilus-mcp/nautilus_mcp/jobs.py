@@ -881,6 +881,23 @@ class Queue(JobHistory):
             ).fetchone()
             return row[0] if row else None
 
+    def interrupt_native(self, job_id: str, lease: str) -> bool:
+        """
+        Return interrupted offline work or fail a non-repeatable observation window.
+        """
+        failure = NativeResult(metrics={}, error="Paper session interrupted by worker shutdown")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            changed = db.execute(
+                """UPDATE jobs SET lease=NULL,expires=NULL,
+                status=CASE WHEN json_type(trial,'$.paper')='object'
+                    THEN 'failed' ELSE 'native_queued' END,
+                result=CASE WHEN json_type(trial,'$.paper')='object' THEN ? ELSE NULL END
+                WHERE id=? AND dataset=? AND status='native_running'
+                AND lease=? AND expires>unixepoch()""",
+                (failure.model_dump_json(), job_id, self.dataset, lease),
+            ).rowcount
+            return changed == 1
+
     def finish_native(self, job_id: str, lease: str, result: NativeResult, artifacts: dict) -> bool:
         """
         Publish the summary and artifacts atomically under a live lease.
