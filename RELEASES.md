@@ -165,6 +165,7 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Added a script to update Rust and Python versions and their lockfiles
 - Replaced Taplo with Tombi v1.12.2 for TOML formatting
 - Replaced `ArrayDeque` with `VecDeque` in indicators and removed the `arraydeque` dependency
 - Optimized memory use when encoding small batches of records from JSON to Arrow
