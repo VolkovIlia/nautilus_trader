@@ -1675,6 +1675,7 @@ def test_margin_observation_integrity(tmp_path: Path) -> None:
             FuturesContract.from_dict(_definition(GOLD, stamp, stamp, "12")),
         )
     output = tmp_path / "snapshot"
+    output.mkdir()
     ParquetDataCatalog(str(output)).write_instruments([first])
     receipt = state["margin_observations"][str(GOLD)]
     with pytest.raises(ValueError, match="history differs"):
