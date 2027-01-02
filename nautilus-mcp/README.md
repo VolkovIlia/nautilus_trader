@@ -2355,12 +2355,16 @@ The native sandbox applies the signed cash change once to the virtual RUB
 balance and position. Inspect the `funding` artifact for receipts and
 `funding_cash_rub` for their sum. A null sum means no verified receipt.
 An operator can omit `archive` for a current Moscow day. In that case the
-recorder retrieves a provisional RFUD observation directly from ISS once the
-supplied mark and fixing are available. Supply the record **before** the
-cutoff and allow time for retrieval. The recorder retries at most once every
-ten seconds per contract, stores matching evidence as `<sha256>.issobs` and
-rechecks the digest and values before forwarding. Inspect `paper_funding`
-in `market.record_status` and `rfud_received_ns` in the funding artifact.
+recorder checks its latest saved RFUD observation for that contract and day.
+The receipt must fall between availability of both the mark and fixing and the
+cutoff, inclusive. A newer eligible observation supersedes a matching older
+one even when the new price or swap is missing. Supply the record **before**
+the cutoff to allow a direct ISS lookup if the recorder has no matching
+receipt. The recorder retries at most once every ten seconds per contract,
+stores matching evidence as `<sha256>.issobs` and rechecks the digest, values
+and confirmed mark at posting. Inspect `paper_funding` in `market.record_status`
+for the receipt source (`recorder` or `direct`) and `rfud_received_ns` in the
+funding artifact.
 A missing or mismatched observation at the cutoff fails the paper trial.
 Current-day observations cannot be used as completed historical archives.
 
@@ -2384,14 +2388,18 @@ collateral received within 120 seconds or an earlier provider deadline.
 An expired collateral quote cannot fund an increase in exposure. The
 restriction on expired collateral still permits position reductions.
 
-For fixed point value SPBFUT contracts the operator can publish one verified
-variation panel at a time by atomically replacing `moex/paper/clearing.json`
+For fixed point value SPBFUT contracts the operator can publish verified
+variation panels by atomically replacing `moex/paper/clearing.json`
 beside the jobs database. Supply `session` (a native `FuturesClearingSession`
 with no perpetual payments) and `terms` (the corresponding `DatedTerms` array).
 Include every contract in the recording and use integer nanosecond clocks.
-Keep the panel available through delivery. The feed polls the current file
-and does not backfill missed boundaries. Only sessions attached by the
-cutoff receive the panel. The wallet rejects changed positions after
+For multiple intraday clearings use `{"panels": [ ... ]}` with one complete
+panel per cutoff, strictly increasing timestamps and distinct session IDs.
+Keep the file under 64 KiB. Append confirmed panels and retain them through
+delivery. The recorder forwards due panels once in order to sessions
+attached by each cutoff. An older panel cannot follow a later funding or
+variation posting. Check `paper_clearing` in `market.record_status` for
+forwarding progress and the worker artifacts for actual account changes. The wallet rejects changed positions after
 the cutoff, incompatible multipliers and conflicting replays. The mark
 resets the basis for future fills. Inspect `variation_margin` and
 `variation_cash_rub` separately from daily funding. A null total means

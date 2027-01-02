@@ -637,6 +637,8 @@ class _Observation:
     symbol: str
     day: str
     at: int
+    available_at: int
+    mark_sha256: str
     price: Decimal
     swap: Decimal
     row: dict
@@ -653,6 +655,8 @@ class _Observation:
             symbol,
             fixing["trade_date"],
             at,
+            max(mark["available_at"], row["available_at"]),
+            hashlib.sha256(json.dumps(mark, sort_keys=True, allow_nan=False).encode()).hexdigest(),
             Decimal(mark["price"]),
             Decimal(fixing["funding_rub"]),
             row,
@@ -666,8 +670,8 @@ class _Observation:
             self.day,
         )
 
-        if received > self.at:
-            raise ValueError("Late RFUD observation")
+        if not self.available_at <= received <= self.at:
+            raise ValueError("RFUD observation outside fixing window")
 
         if price is None or swap is None:
             raise _MissingObservationError("RFUD price or swap unavailable")
@@ -676,14 +680,23 @@ class _Observation:
             raise ValueError("RFUD observation differs from the final fixing")
         return received
 
-    def save(self, directory: Path, digest: str, raw: bytes) -> None:
-        self.verify(digest, raw)
+    def save(self, directory: Path, digest: str, raw: bytes) -> int:
+        received = self.verify(digest, raw)
+        _save_observation(directory, digest, raw)
+        return received
+
+    def reuse(self, source: Path, directory: Path, digest: str, received: int) -> None:
+        if source.is_symlink() or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("Invalid recorded RFUD observation")
+        raw = read_archive(source / f"{digest}.issobs", 64 * 1024)
+        if self.verify(digest, raw) != received:
+            raise ValueError("RFUD receipt timestamp mismatch")
         _save_observation(directory, digest, raw)
 
     def frame(self, directory: Path, digest: str) -> dict:
         raw = read_archive(directory / f"{digest}.issobs", MAX_ARCHIVE)
         received = self.verify(digest, raw)
-        row = dict(self.row, available_at=max(received, self.row["available_at"]))
+        row = dict(self.row, available_at=received)
         return {"funding": row, "rfud_sha256": digest, "rfud_received_ns": str(received)}
 
 
@@ -709,7 +722,12 @@ def _live_fixing(
     if at < start or (now < at and "archive" in data):
         return None
     mark = data["mark"]
-    if mark["instrument"] != str(key) or not 0 < mark["available_at"] <= at:
+
+    if (
+        mark["instrument"] != str(key)
+        or type(mark["available_at"]) is not int
+        or not 0 < mark["available_at"] <= at
+    ):
         raise ValueError("Inconsistent paper fixing")
     row = _payment(mark["perpetual"], at, str(key))
     if row["dividend_kopecks"]:
@@ -731,17 +749,36 @@ def _live_fixing(
     }
 
 
-def _variation_panel(directory: Path) -> dict | None:
+def _variation_panels(directory: Path) -> list[dict]:
     path = directory / "clearing.json"
     if not path.exists():
-        return None
+        return []
 
     if directory.is_symlink():
         raise ValueError("Invalid clearing directory")
-    panel = json.loads(read_archive(path, 64 * 1024))
-    if set(panel) != {"session", "terms"} or not isinstance(panel["terms"], list):
-        raise ValueError("Invalid clearing envelope")
-    return panel
+    data = json.loads(read_archive(path, 64 * 1024))
+    panels = data["panels"] if isinstance(data, dict) and set(data) == {"panels"} else [data]
+    if not isinstance(panels, list) or not panels:
+        raise ValueError("Invalid clearing schedule")
+
+    previous = 0
+    identities = set()
+
+    for panel in panels:
+        if set(panel) != {"session", "terms"} or not isinstance(panel["terms"], list):
+            raise ValueError("Invalid clearing envelope")
+        session = panel["session"]
+        at = session["at"]
+        identity = session["id"]
+
+        if type(at) is not int or at <= previous:
+            raise ValueError("Invalid clearing order")
+
+        if not isinstance(identity, str) or not identity or identity in identities:
+            raise ValueError("Invalid clearing identity")
+        identities.add(identity)
+        previous = at
+    return panels
 
 
 _FEED_LINKS = 2
@@ -758,7 +795,8 @@ class _PaperFeeds:
         self.last_quote: int | None = None
         self.last_error: str | None = None
         self.directory: Path | None = None
-        self.captures: dict[tuple[InstrumentId, str], str] = {}
+        self.captures: dict[tuple[InstrumentId, str], tuple[int, str]] = {}
+        self.confirmed: dict[tuple[InstrumentId, str], _Observation] = {}
         self.retry: dict[InstrumentId, float] = {}
         self.scheduled: dict[InstrumentId, _Observation] = {}
         self.cleared: dict[str, dict] = {}
@@ -816,6 +854,16 @@ class _PaperFeeds:
             elif "listings" in frame:
                 self.attached += 1
 
+    def _forward_at(self, at: int, frame: dict) -> int:
+        delivered = 0
+
+        for path, since in self.active.copy().items():
+            if since <= at:
+                self.send(frame, path)
+                if path in self.active:
+                    delivered += 1
+        return delivered
+
     async def funding(self, state: dict) -> None:
         """
         Forward only verified operator fixings to sessions open at the cutoff.
@@ -825,35 +873,51 @@ class _PaperFeeds:
 
             if self.active and self.futures:
                 try:
-                    panel = await asyncio.to_thread(_variation_panel, self.directory)
-                    if panel:
-                        self._clear(panel)
+                    panels = await asyncio.to_thread(_variation_panels, self.directory)
+                    if panels and self.active:
+                        self._clear(panels, state)
                 except (OSError, LookupError, ValueError, TypeError, RuntimeError, ArithmeticError):
                     state["last_error"] = "invalid_paper_clearing"
                     self.send({"clearing_error": True})
 
-    def _clear(self, panel: dict) -> None:
-        session = panel["session"]
-        at = session["at"]
-        identity = session["id"]
-        if type(at) is not int or not isinstance(identity, str):
-            raise ValueError("Invalid clearing identity or time")
+    def _clear(self, panels: list[dict], state: dict) -> None:
+        now = time.time_ns()
+        start = min(self.active.values())
+        latest = max((row["session"]["at"] for row in self.cleared.values()), default=0)
+        pending = []
 
-        if not self.active or at < min(self.active.values()) or at > time.time_ns():
-            return
+        # Validate all due identities before forwarding any part of the batch.
+        for panel in panels:
+            session = panel["session"]
+            identity = session["id"]
+            at = session["at"]
 
-        if {m["instrument"] for m in session["marks"]} != {str(k) for k in self.futures}:
-            raise ValueError("Mismatched clearing panel")
+            if identity in self.cleared:
+                if self.cleared[identity] != panel:
+                    raise ValueError("Conflicting clearing evidence")
+                continue
 
-        if identity in self.cleared:
-            if self.cleared[identity] != panel:
-                raise ValueError("Conflicting clearing evidence")
-            return
-        self.cleared[identity] = panel
+            if not start <= at <= now:
+                continue
+            marks = [m["instrument"] for m in session["marks"]]
+            if sorted(marks) != sorted(map(str, self.futures)):
+                raise ValueError("Mismatched clearing panel")
 
-        for path, since in self.active.copy().items():
-            if since <= at:
-                self.send({"clearing": panel}, path)
+            if at <= latest or any(row["funding"]["at"] > at for row in self.posted.values()):
+                raise ValueError("Out-of-order paper settlement")
+            pending.append(panel)
+
+        for panel in pending:
+            session = panel["session"]
+            if not self._forward_at(session["at"], {"clearing": panel}):
+                continue
+            self.cleared[session["id"]] = panel
+
+            state["paper_clearing"] = {
+                "forwarded_panels": len(self.cleared),
+                "last_session_id": session["id"],
+                "last_cutoff_ns": str(session["at"]),
+            }
 
     async def _check(self, key: InstrumentId, state: dict) -> None:
         if not self.active or not self.directory:
@@ -898,44 +962,98 @@ class _PaperFeeds:
         state: dict,
     ) -> None:
         pair = key, request.day
-        if pair not in self.posted:
-            self.scheduled[key] = request
-        progress = state.setdefault("paper_funding", {}).setdefault(str(key), {})
-        if pair not in self.captures and time.time_ns() < request.at:
-            if time.monotonic() < self.retry.get(key, 0):
-                return
-            self.retry[key] = time.monotonic() + 10
-            progress["attempts"] = progress.get("attempts", 0) + 1
-            try:
-                client = MoexHistoryClient(timeout_secs=4)
-                digest, raw = await client.futures_observation_archive(request.symbol, request.day)
-                await asyncio.to_thread(request.save, directory, digest, raw)
-            except _MissingObservationError:
-                progress["status"] = "missing_price_or_swap"
-                return
-            except (OSError, RuntimeError, ValueError):
-                progress["status"] = "awaiting_matching_rfud"
-                return
-            self.captures[pair] = digest
-            progress.update(status="verified", rfud_sha256=digest)
-            # Re-read the operator record after the network round trip.
+        if pair in self.posted:
+            if self.confirmed.get(pair) != request:
+                raise ValueError("Conflicting daily funding")
             return
 
+        self.scheduled[key] = request
+        progress = state.setdefault("paper_funding", {}).setdefault(str(key), {})
+        observations = state.get("rfud_observations", {}).get(str(key), {})
+        latest = observations.get("latest")
+        if latest and latest["trade_date"] == request.day:
+            await self._reuse(directory, key, request, latest, progress)
+
         if time.time_ns() < request.at:
+            if pair not in self.captures:
+                await self._fetch(directory, key, request, progress)
             return
 
         if pair not in self.captures:
             progress["status"] = "missing_at_cutoff"
             raise ValueError("Missing RFUD confirmation at cutoff")
-
-        if pair in self.posted:
-            if self.posted[pair]["funding"]["source_sha256"] != request.row["source_sha256"]:
-                raise ValueError("Conflicting daily funding")
-            return
-        frame = await asyncio.to_thread(request.frame, directory, self.captures[pair])
+        _, digest = self.captures[pair]
+        frame = await asyncio.to_thread(request.frame, directory, digest)
+        verified = await asyncio.to_thread(_live_fixing, directory, key, request.at, time.time_ns())
+        current = state.get("rfud_observations", {}).get(str(key), {}).get("latest")
+        if verified != request or current != latest:
+            raise ValueError("RFUD evidence changed during settlement")
         self._post(key, request.day, frame)
         self.scheduled.pop(key, None)
-        progress["status"] = "forwarded"
+
+        if pair in self.posted:
+            self.confirmed[pair] = request
+            progress["status"] = "forwarded"
+        else:
+            progress["status"] = "no_active_reader"
+
+    async def _reuse(
+        self,
+        directory: Path,
+        key: InstrumentId,
+        request: _Observation,
+        latest: dict,
+        progress: dict,
+    ) -> None:
+        pair = key, request.day
+        received = int(latest["received_ns"])
+        digest = latest["archive_sha256"]
+
+        if not request.available_at <= received <= min(time.time_ns(), request.at):
+            return
+        previous = self.captures.get(pair)
+        if previous:
+            if received < previous[0] or previous == (received, digest):
+                return
+
+            if received == previous[0]:
+                raise ValueError("Conflicting RFUD receipts")
+
+        # A newer observation supersedes the earlier one even if its values
+        # are missing or conflict with the operator's confirmed fixing.
+        self.captures.pop(pair, None)
+        try:
+            await asyncio.to_thread(request.reuse, self.root / "rfud", directory, digest, received)
+        except (OSError, RuntimeError, ValueError):
+            progress.pop("rfud_sha256", None)
+            progress["status"] = "awaiting_matching_rfud"
+            return
+        self.captures[pair] = received, digest
+        progress.update(status="verified", source="recorder", rfud_sha256=digest)
+
+    async def _fetch(
+        self,
+        directory: Path,
+        key: InstrumentId,
+        request: _Observation,
+        progress: dict,
+    ) -> None:
+        if time.monotonic() < self.retry.get(key, 0):
+            return
+        self.retry[key] = time.monotonic() + 10
+        progress["attempts"] = progress.get("attempts", 0) + 1
+        try:
+            client = MoexHistoryClient(timeout_secs=4)
+            digest, raw = await client.futures_observation_archive(request.symbol, request.day)
+            received = await asyncio.to_thread(request.save, directory, digest, raw)
+        except _MissingObservationError:
+            progress["status"] = "missing_price_or_swap"
+            return
+        except (OSError, RuntimeError, ValueError):
+            progress["status"] = "awaiting_matching_rfud"
+            return
+        self.captures[key, request.day] = received, digest
+        progress.update(status="verified", source="direct", rfud_sha256=digest)
 
     def _post(self, key: InstrumentId, day: str, frame: dict) -> None:
         previous = self.posted.get((key, day))
@@ -943,10 +1061,12 @@ class _PaperFeeds:
             if previous != frame:
                 raise ValueError("Conflicting daily funding")
             return
-        self.posted[key, day] = frame
-        for path, since in self.active.copy().items():
-            if since <= frame["funding"]["at"]:
-                self.send(frame, path)
+
+        if any(row["session"]["at"] > frame["funding"]["at"] for row in self.cleared.values()):
+            raise ValueError("Out-of-order paper funding")
+
+        if self._forward_at(frame["funding"]["at"], frame):
+            self.posted[key, day] = frame
 
     @staticmethod
     def _listings(actor: "_DepthRecorder") -> list[dict]:
@@ -1465,14 +1585,14 @@ class _Recording:
         book_streams counts gRPC messages before validation. acknowledgements counts
         verified subscriptions. pause_status explains a pending resubscription.
         rfud_observations are provisional ISS values, never payments. paper_funding
-        reports scheduled RFUD verification. replay_data includes initial statuses when
-        observed before depth on every leg. paper_feeds counts attached workers and
-        successful quote writes. series covers exchange streams only. fallback.series
-        reports separate REST depth, last_request_ns, last_duration_ns, last_outcome and
-        counts by outcome. last_error retains the last failure even after recovery. For
-        resumed recordings, receipt_gaps_ns compares the first new receipt with the
-        prior published endpoint per stream. Missing endpoints yield null. Check
-        data_source before replay.
+        reports scheduled RFUD verification. paper_clearing reports forwarded panels.
+        replay_data includes initial statuses when observed before depth on every leg.
+        paper_feeds counts attached workers and successful quote writes. series covers
+        exchange streams only. fallback.series reports separate REST depth,
+        last_request_ns, last_duration_ns, last_outcome and counts by outcome.
+        last_error retains the last failure even after recovery. For resumed recordings,
+        receipt_gaps_ns compares the first new receipt with the prior published endpoint
+        per stream. Missing endpoints yield null. Check data_source before replay.
 
         """
         return self.read(self.directory(record_id))

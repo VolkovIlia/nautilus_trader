@@ -1092,3 +1092,105 @@ def test_paginated_risk() -> None:
         risk_tiers(pages[::-1], day, {"CNY"}, category="H")
     actual = risk_tiers(pages, day, {"SBERF"}, category="H")
     assert actual["SBERF"]["source_sha256"] == hashlib.sha256(pages[1]).hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "match",
+        "revised",
+        "missing",
+        "different",
+        "corrupt",
+        "early",
+        "late",
+        "unconfirmed",
+        "changed",
+    ],
+)
+async def test_recorded_rfud_at_cutoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """
+    Reconcile the most recent eligible recorder receipt against independent final terms.
+    """
+    from unittest.mock import Mock
+
+    from nautilus_mcp import recording
+
+    cal = _rfud_fixture(tmp_path, "match")
+    session = cal["clearing"][0]
+    at = session["at"] - 12 * 3600 * 10**9
+    mark = session["marks"][0]
+    mark["available_at"] = at - 5
+    mark["perpetual"]["fixing"]["available_at"] = at - 5
+    source = tmp_path / "SBERF.json"
+    if case != "unconfirmed":
+        source.write_text(json.dumps({"at": at, "mark": mark}))
+
+    key = ids[0]
+    feeds = recording._PaperFeeds(tmp_path)
+    feeds.futures = [key]
+    feeds.directory = tmp_path
+    feed = tmp_path / "feed"
+    feed.touch()
+    (tmp_path / "reader").hardlink_to(feed)
+    feeds.active[feed] = at - 10
+    page = cal["rfud"][0]
+    clock = Mock()
+    clock.time_ns.return_value = at
+    monkeypatch.setattr(recording, "time", clock)
+    client = Mock(side_effect=AssertionError("Unexpected network request"))
+    client.read_futures_observation = recording.MoexHistoryClient.read_futures_observation
+    monkeypatch.setattr(recording, "MoexHistoryClient", client)
+    observations = {}
+    state = {"rfud_observations": {str(key): observations}}
+
+    def record(received: int, mode: str) -> str:
+        digest, raw = _observation_bytes(tmp_path, page, received, mode)
+        recording._save_observation(tmp_path / "rfud", digest, b"bad" if mode == "corrupt" else raw)
+
+        observations["latest"] = {
+            "received_ns": str(received),
+            "trade_date": page["start"],
+            "archive_sha256": digest,
+        }
+
+        return digest
+
+    if case in {"revised", "missing", "different", "corrupt"}:
+        clock.time_ns.return_value = at - 2
+        record(at - 3, "match")
+        await feeds.funding(state)
+        assert not feed.read_bytes()
+        assert state["paper_funding"][str(key)]["status"] == "verified"
+
+    received = {"early": at - 6, "late": at + 1}.get(case, at - 1)
+    digest = record(received, case)
+    clock.time_ns.return_value = at + 1
+    await feeds.funding(state)
+
+    if case == "unconfirmed":
+        assert not feed.read_bytes()
+        return
+
+    if case not in {"match", "revised", "changed"}:
+        assert json.loads(feed.read_bytes()) == {"funding_error": str(key)}
+        assert state["paper_funding"][str(key)]["status"] == "missing_at_cutoff"
+        return
+
+    await feeds.funding(state)
+    frame = json.loads(feed.read_bytes())
+    assert frame["rfud_sha256"] == digest
+    assert frame["rfud_received_ns"] == str(received)
+    assert frame["funding"]["funding_kopecks"] == 300
+    assert state["paper_funding"][str(key)]["source"] == "recorder"
+
+    if case == "changed":
+        mark["price"] = "103"
+        source.write_text(json.dumps({"at": at, "mark": mark}))
+        await feeds.funding(state)
+        assert json.loads(feed.read_text().splitlines()[-1]) == {"funding_error": str(key)}

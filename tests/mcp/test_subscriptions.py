@@ -1273,3 +1273,93 @@ async def test_slow_snapshot_does_not_block_panel(
     assert rows[str(other)]["outcomes"] == {"recorded": 1}
     assert actor.fallback.capture.count == 1
     assert actor.count == int(limit > 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["match", "duplicate", "reverse", "legs", "late", "earlier_funding"],
+)
+async def test_intraday_paper_panels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """
+    Forward each due session once in order and never expose future marks to a reader.
+    """
+    at = time.time_ns()
+    clock = Mock()
+    clock.time_ns.return_value = at
+    monkeypatch.setattr(recording, "time", clock)
+    feeds = recording._PaperFeeds(tmp_path)
+    feeds.futures = [KEY]
+    feeds.directory = tmp_path
+    early, late = tmp_path / "early", tmp_path / "late"
+    for path in (early, late):
+        path.touch()
+        path.with_suffix(".reader").hardlink_to(path)
+    feeds.active[early] = at - 5
+
+    def panel(identity: str, offset: int) -> dict:
+        marks = [{"instrument": str(KEY), "price": str(102 + offset)}]
+        return {"session": {"id": identity, "at": at + offset, "marks": marks}, "terms": []}
+
+    first, second = panel("intraday", 0), panel("evening", 2)
+    panels = [first, second]
+    source = tmp_path / "clearing.json"
+
+    if case == "duplicate":
+        second["session"]["id"] = first["session"]["id"]
+    elif case == "reverse":
+        panels.reverse()
+    elif case == "legs":
+        second["session"]["marks"] *= 2
+        clock.time_ns.return_value = at + 2
+    source.write_text(json.dumps({"panels": panels}))
+    state = {}
+    await feeds.funding(state)
+
+    if case in {"duplicate", "reverse", "legs"}:
+        assert json.loads(early.read_bytes()) == {"clearing_error": True}
+        assert not feeds.cleared
+        return
+
+    assert json.loads(early.read_bytes()) == {"clearing": first}
+    assert state["paper_clearing"]["forwarded_panels"] == 1
+    feeds.active[late] = at + 1
+    clock.time_ns.return_value = at + 2
+    await feeds.funding(state)
+    await feeds.funding(state)
+    assert [json.loads(row)["clearing"] for row in early.read_text().splitlines()] == panels
+    assert json.loads(late.read_bytes()) == {"clearing": second}
+    assert state["paper_clearing"]["forwarded_panels"] == 2
+
+    if case == "late":
+        source.write_text(json.dumps(panel("retroactive", 1)))
+        await feeds.funding(state)
+        assert state["last_error"] == "invalid_paper_clearing"
+        assert json.loads(late.read_text().splitlines()[-1]) == {"clearing_error": True}
+
+    if case == "earlier_funding":
+        with pytest.raises(ValueError, match="Out-of-order"):
+            feeds._post(KEY, "day", {"funding": {"at": at + 1}})
+
+
+@pytest.mark.asyncio
+async def test_intraday_detached_reader(tmp_path: Path) -> None:
+    """
+    Never report delivery to a worker that removed its input link.
+    """
+    feeds = recording._PaperFeeds(tmp_path)
+    feeds.futures = [KEY]
+    feeds.directory = tmp_path
+    at = time.time_ns()
+    feeds.active[tmp_path / "detached"] = at
+    session = {"id": "test", "at": at, "marks": [{"instrument": str(KEY)}]}
+    (tmp_path / "clearing.json").write_text(json.dumps({"session": session, "terms": []}))
+    state = {}
+    await feeds.funding(state)
+    assert not feeds.cleared
+    assert not feeds.active
+    assert "paper_clearing" not in state

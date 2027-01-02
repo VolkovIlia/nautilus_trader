@@ -333,7 +333,16 @@ def test_partial_liquidation(
 
 @pytest.mark.parametrize(
     "scenario",
-    ["refresh", "funding", "liquidation", "stale", "missing_status", "insufficient", "silent_leg"],
+    [
+        "refresh",
+        "funding",
+        "intraday",
+        "liquidation",
+        "stale",
+        "missing_status",
+        "insufficient",
+        "silent_leg",
+    ],
 )
 def test_forward_futures_account(
     tmp_path: Path,
@@ -386,7 +395,7 @@ def test_forward_futures_account(
 
                     emit({"status": status.to_dict()})
 
-            for price in [99, 105] if scenario in {"refresh", "funding"} else [99]:
+            for price in [99, 105] if scenario in {"refresh", "funding", "intraday"} else [99]:
                 for key in keys:
                     if scenario == "silent_leg" and key == SHARE:
                         continue
@@ -426,7 +435,7 @@ def _after_quotes(
         time.sleep(0.35)
         emit({"future": _definition(GOLD, start, time.time_ns(), "300000.00")})
 
-    if price == 99 and scenario in {"refresh", "funding"}:
+    if price == 99 and scenario in {"refresh", "funding", "intraday"}:
         time.sleep(0.35)
         emit({"future": _definition(GOLD, start, time.time_ns(), "1200.00")})
         emit({"future": listings[0]})
@@ -435,7 +444,15 @@ def _after_quotes(
 
 
 def _emit_fixings(scenario: str, emit: Callable[[dict], None]) -> None:
-    if scenario == "funding":
+    if scenario in {"funding", "intraday"}:
+        if scenario == "intraday":
+            first = _variation(time.time_ns())
+            first["session"]["id"] = "intraday"
+            for mark in first["session"]["marks"]:
+                mark["price"] = "101.00"
+            emit({"clearing": first})
+            emit({"clearing": first})
+            time.sleep(0.1)
         at = time.time_ns()
 
         for k, amount, evidence in [(GOLD, 300, "a"), (SHARE, 500, "b")]:
@@ -522,20 +539,21 @@ def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> Non
         return
     assert metrics["missing_quotes"] == []
     assert metrics["quotes"] == {
-        str(k): 2 if scenario in {"refresh", "funding"} else 1 for k in keys
+        str(k): 2 if scenario in {"refresh", "funding", "intraday"} else 1 for k in keys
     }
 
     assert not metrics["liquidations"]
-    if scenario in {"refresh", "funding"}:
+    if scenario in {"refresh", "funding", "intraday"}:
         assert metrics["execution_valid"]
         assert metrics["fills"] == 4
 
-        if scenario == "funding":
+        if scenario in {"funding", "intraday"}:
             postings = result["artifacts"]["funding"]
             assert [Decimal(row["cash_change_rub"]) for row in postings] == [-3, 5]
             assert Decimal(metrics["funding_cash_rub"]) == 2
             variations = result["artifacts"]["variation_margin"]
-            assert [Decimal(row["cash_change_rub"]) for row in variations] == [2, -300]
+            expected = [1, -200, 1, -100] if scenario == "intraday" else [2, -300]
+            assert [Decimal(row["cash_change_rub"]) for row in variations] == expected
             assert Decimal(metrics["variation_cash_rub"]) == -298
             assert any(
                 Decimal(row["free_rub"]) == Decimal("295999.00")
