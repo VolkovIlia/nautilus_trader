@@ -2617,6 +2617,42 @@ dividend attribution on intraday calendars, create a new job.
 New jobs always use `native_image`. Remove the retained ID
 when the corresponding worker is decommissioned.
 
+### On-demand archived research workers
+
+Keep the primary controller running. On a dedicated Docker research host,
+one lightweight dispatcher can wake retained controllers for older jobs.
+This saves memory at the cost of a cold start. Keep one dispatcher per queue.
+For each allowed image and runner pair, use `docker create` with the original
+controller image, mounts and isolation, restart policy `no`, entrypoint
+`python` and the following arguments in order.
+
+```text
+-IB -m nautilus_mcp.research_worker --jobs /data/jobs.sqlite --dataset revision --parquet /market --native-image sha256:<image hex> --once
+```
+
+Record the full immutable container ID in a private, read-only operator file.
+Verify the runner digest in the retained image against the job before adding it.
+Keep this file outside the writable catalog, job directory and strategy inputs.
+
+```json
+{
+  "jobs": "/data/jobs.sqlite",
+  "dataset": "revision",
+  "controllers": {"sha256:<image hex>@<runner hex>": "<64 hex container ID>"}
+}
+```
+
+Run `python -IB -m nautilus_mcp.replay_worker /config/replays.json` with
+read-only queue access and the Docker CLI on that host. Docker access is
+privileged. Never mount its socket into the strategy container or MCP server.
+The dispatcher observes queued jobs and expired offline leases. It starts at
+most one retained controller at a time. Only the original controller claims
+jobs and writes results. No paper session is resumed. This does not grant
+access to additional runtimes through `replay_images`.
+Before retiring a continuously running controller, verify an isolated replay
+and drain pending work. For rollback, stop the dispatcher, let any one-shot
+controller finish and restart the original retained controllers.
+
 ## Directed paper orders
 
 The operator can start a dedicated `DirectedCash` strategy on one native
