@@ -414,8 +414,16 @@ async def _pump(node: LiveNode, feed: BinaryIO, seconds: int, errors: list) -> d
             if time.monotonic() - last > _HEARTBEAT_TIMEOUT:
                 raise ValueError("Exchange recorder heartbeat lost")
             client = _Factory.client
-            if client and client.is_connected:
-                if client.futures and cache.account_for_venue(_VENUE) is not None:
+
+            # The data client can connect before the virtual execution client.
+            # Leave queued frames untouched until both the wallet and node are ready.
+            if (
+                client
+                and client.is_connected
+                and handle.is_running
+                and cache.account_for_venue(_VENUE) is not None
+            ):
+                if client.futures:
                     current = _margin(cache, client)
                     if current != previous:
                         margins.append({"ts_init": str(time.time_ns()), **current})

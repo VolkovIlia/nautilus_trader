@@ -113,6 +113,30 @@ def test_futures_panel_validation() -> None:
         _future(row | {"expiration_ns": start})
 
 
+def test_preloaded_funding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A fixing buffered before the worker starts must see an active, empty account.
+    """
+    (tmp_path / "forward_spread.py").write_text(SOURCE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = tmp_path / "feed"
+    start = time.time_ns()
+    frames = [{"listings": [_definition(k, start, start) for k in (GOLD, SHARE)]}]
+    _emit_fixings("funding", frames.append)
+    path.write_text("".join(json.dumps(frame) + "\n" for frame in frames))
+
+    project = {
+        "strategy_path": "forward_spread:Spread",
+        "config_path": "forward_spread:SpreadConfig",
+        "config": {},
+    }
+
+    result = execute_paper(path, [project], {"cash_rub": "300000", "seconds": 2})
+    assert len(result["artifacts"]["funding"]) == 2
+    assert Decimal(result["metrics"]["funding_cash_rub"]) == 0
+    assert not result["metrics"]["execution_valid"]
+
+
 @pytest.mark.parametrize(
     "scenario",
     ["refresh", "funding", "stale", "missing_status", "insufficient", "silent_leg"],
