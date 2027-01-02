@@ -21,7 +21,8 @@ use nautilus_model::python::common::EnumIterator;
 use pyo3::{PyTypeInfo, prelude::*, types::PyType};
 
 use crate::sessions::{
-    ForexSession, fx_local_from_utc, fx_next_end, fx_next_start, fx_prev_end, fx_prev_start,
+    ForexSession, fx_local_from_utc, fx_next_end_checked, fx_next_start_checked,
+    fx_prev_end_checked, fx_prev_start_checked,
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -98,7 +99,7 @@ pub fn py_fx_local_from_utc(session: ForexSession, time_now: Timestamp) -> PyRes
 #[pyfunction]
 #[pyo3(name = "fx_next_start")]
 pub fn py_fx_next_start(session: ForexSession, time_now: Timestamp) -> PyResult<Timestamp> {
-    Ok(fx_next_start(session, time_now))
+    fx_next_start_checked(session, time_now).map_err(to_pyvalue_err)
 }
 
 /// Returns the next session end time in UTC.
@@ -106,7 +107,7 @@ pub fn py_fx_next_start(session: ForexSession, time_now: Timestamp) -> PyResult<
 #[pyfunction]
 #[pyo3(name = "fx_next_end")]
 pub fn py_fx_next_end(session: ForexSession, time_now: Timestamp) -> PyResult<Timestamp> {
-    Ok(fx_next_end(session, time_now))
+    fx_next_end_checked(session, time_now).map_err(to_pyvalue_err)
 }
 
 /// Returns the previous session start time in UTC.
@@ -114,7 +115,7 @@ pub fn py_fx_next_end(session: ForexSession, time_now: Timestamp) -> PyResult<Ti
 #[pyfunction]
 #[pyo3(name = "fx_prev_start")]
 pub fn py_fx_prev_start(session: ForexSession, time_now: Timestamp) -> PyResult<Timestamp> {
-    Ok(fx_prev_start(session, time_now))
+    fx_prev_start_checked(session, time_now).map_err(to_pyvalue_err)
 }
 
 /// Returns the previous session end time in UTC.
@@ -122,5 +123,5 @@ pub fn py_fx_prev_start(session: ForexSession, time_now: Timestamp) -> PyResult<
 #[pyfunction]
 #[pyo3(name = "fx_prev_end")]
 pub fn py_fx_prev_end(session: ForexSession, time_now: Timestamp) -> PyResult<Timestamp> {
-    Ok(fx_prev_end(session, time_now))
+    fx_prev_end_checked(session, time_now).map_err(to_pyvalue_err)
 }

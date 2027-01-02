@@ -15,6 +15,7 @@ Released on TBD (UTC).
 - Added `Strategy::submit_order_with` and `submit_order_list_with` builders for order submission options
 - Added risk `initial_trading_state` and `LiveNodeHandle.set_trading_state` (#5556), thanks for reporting @raphaelnz
 - Added `ComponentStateChanged` lifecycle events and subscriptions for actors, strategies, execution algorithms, `Controller`, and `Trader`
+- Added `ResumeActor` and `ResumeStrategy` commands, with `resume_actor` and `resume_strategy` on `Controller` (with Python bindings) and `Trader`
 - Added optional `max_quote_age_ns` for aggregated spread leg quotes (#6004), thanks @faysou
 - Added an option to disable reduce-only for `ExecTester` bracket exits (#6080), thanks @faysou
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
@@ -89,6 +90,10 @@ Released on TBD (UTC).
 - Fixed Python `Cache` `reset`, `dispose`, and eviction panicking if a finalizer re-enters
 - Fixed Python `RedisCacheConfig` and `RedisMessageBusConfig` accepting a username without a password
 - Fixed Python custom data and signal calls panicking on wildcard topics instead of raising `ValueError`
+- Fixed Python `OrderBook`, `OwnOrderBook`, and `fold_net_position` panicking on decimal overflow or invalid inputs
+- Fixed Python `MarginAccount` margin updates panicking or corrupting balances on negative or mismatched inputs
+- Fixed Python `StaticLatencyModel`, `ExecutionAlgorithm` expiry, `BarSpecification`, and FX session range panics
+- Fixed Python `MessageBus` dispatch and actor, strategy, and algorithm publish failing on re-entrant callbacks
 - Fixed recurring calendar time bar schedules drifting off the calendar grid (#6002), thanks @faysou
 - Fixed continuous futures to keep the old contract at the roll timestamp (#6032), thanks @faysou
 - Fixed reconciliation replacing valid fills after position flips (#6003), thanks @yutianjiang39
@@ -131,6 +136,7 @@ Released on TBD (UTC).
 - Fixed Coinbase restarting order book recovery after a fresh snapshot restored the book
 - Fixed Databento CME order modifies that lose queue priority (#6016), thanks @ahmetsbilgin
 - Fixed Databento `set_price_precision` and OHLCV decoding panicking on invalid symbols or mixed-precision bars
+- Fixed Databento config and publisher loading panicking on invalid venue strings
 - Fixed dYdX Python encoder, HTTP, and order submitter panicking on invalid identifiers, prices, or quantities
 - Fixed Hyperliquid order books resetting after accepting a snapshot on reconnect
 - Fixed Hyperliquid losing book subscriptions when unsubscribe and resubscribe overlap
@@ -139,6 +145,7 @@ Released on TBD (UTC).
 - Fixed Hyperliquid weekly and monthly bar requests looking back only 1,000 minutes by default
 - Fixed Hyperliquid HTTP client panicking on invalid account, instrument, or order IDs
 - Fixed Interactive Brokers sending a display size when `display_qty` is not below the order quantity
+- Fixed Interactive Brokers Python `determine_venue` on empty venues and `request_bars` on zero-step bar specs
 - Fixed Kalshi `connect` tearing down a recovering data session (#6021), thanks @wangschien
 - Fixed Kalshi recovery failing after a post-only cross cancel (#6036), thanks @wangschien
 - Fixed Kalshi `trade` subscribe rejections pausing healthy books (#6047), thanks @wangschien
@@ -161,10 +168,14 @@ Released on TBD (UTC).
 - Fixed Polymarket ignoring tick size corrections in book snapshots (#6054), thanks @imbolc
 - Fixed Polymarket position wait panicking on large timeouts (#6061), thanks @imbolc
 - Fixed Polymarket `PolymarketExecutionClientConfig` panicking on invalid account IDs
+- Fixed Polymarket `polymarket_trade_id` panicking on multibyte UTF-8 strings
 - Fixed Sandbox `SandboxExecutionClientConfig` panicking on invalid derived account IDs
+- Fixed Tardis CSV loaders and Python `TardisInstrumentMiniInfo` panicking on out-of-range precisions
+- Fixed Tardis instrument availability panicking when `available_offset` overflows `UnixNanos`
 
 ### Internal Improvements
 
+- Added a script to update Rust and Python versions and their lockfiles
 - Replaced Taplo with Tombi v1.12.2 for TOML formatting
 - Replaced `ArrayDeque` with `VecDeque` in indicators and removed the `arraydeque` dependency
 - Optimized memory use when encoding small batches of records from JSON to Arrow
@@ -184,6 +195,7 @@ Released on TBD (UTC).
 - Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled
 - Optimized L2 `OrderBook` refreshes from depth snapshots with up to 10 levels per side
 - Optimized L2 `OrderBook` size updates at existing price levels
+- Optimized `OrderBook` order ID hashing for deltas and for L1 and L2 depth snapshots
 - Optimized raw value validation in `Quantity::from_raw_checked`
 - Optimized order fill voids and fill price restatements
 - Optimized `SimulatedExchange` liquidation checks to avoid cloning cached account and positions

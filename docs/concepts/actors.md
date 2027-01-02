@@ -102,6 +102,18 @@ Override these methods to hook into lifecycle events:
 | `on_fault()`   | Actor is entering the faulted state after it encounters a fault.                                                       |
 | `on_dispose()` | Actor is being disposed and must release its remaining resources.                                                      |
 
+**Resuming an actor**:
+
+- **Entry points**: Call `Controller.resume_actor` or `Controller.resume_actor_from_id` in
+  Python, or `Controller::resume_actor`, `Trader::resume_actor`, or `ResumeActor` via
+  `Controller::send` or `Controller::execute` in Rust. `Controller::send` reports command delivery
+  to the controller endpoint while the handler logs execution failures; direct calls and
+  `Controller::execute` return the lifecycle error (raising `RuntimeError` in Python).
+- **Lifecycle behavior**: Resuming reuses the registered actor instance, enters `RESUMING`,
+  calls `on_resume` once without repeating `on_start`, and reaches `RUNNING` only if `on_resume`
+  succeeds. If `on_resume` fails without another transition, the actor stays in `RESUMING` and
+  cannot resume again until stopped first.
+
 ## Timers and alerts
 
 Actors have access to a clock for scheduling:

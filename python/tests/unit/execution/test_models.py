@@ -608,3 +608,19 @@ def test_static_latency_model_with_params() -> None:
         "update_latency_nanos: DurationNanos(2500000), "
         "delete_latency_nanos: DurationNanos(1500000) }"
     )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"base_latency_nanos": 2**64 - 1, "insert_latency_nanos": 1},
+        {"base_latency_nanos": 2**64 - 1, "update_latency_nanos": 1},
+        {"base_latency_nanos": 2**64 - 1, "cancel_latency_nanos": 1},
+    ],
+)
+def test_static_latency_model_overflow_raises_value_error(kwargs: dict[str, int]) -> None:
+    """
+    Test static latency model rejects DurationNanos addition overflow with ValueError.
+    """
+    with pytest.raises(ValueError, match="overflow"):
+        StaticLatencyModel(**kwargs)

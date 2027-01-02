@@ -1023,6 +1023,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash scripts/ci/test-publish-wheels.bash)
 	$(call run_script_test,bash scripts/ci/test-release-github-assets.bash)
 	$(call run_script_test,python3 -B scripts/ci/test_recover_release.py)
+	$(call run_script_test,python3 -B scripts/ci/test_release_version.py)
 	$(call run_script_test,bash scripts/ci/test-release-verification-retry.bash)
 	$(call run_script_test,bash scripts/ci/test-select-attestation-bundle.bash)
 	$(call run_script_test,bash scripts/ci/test-tool-version-scripts.bash)

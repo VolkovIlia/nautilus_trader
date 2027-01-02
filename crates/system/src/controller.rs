@@ -85,7 +85,9 @@ impl Controller {
         let busy = match &command {
             ControllerCommand::StartActor(_)
             | ControllerCommand::StopActor(_)
+            | ControllerCommand::ResumeActor(_)
             | ControllerCommand::StartStrategy(_)
+            | ControllerCommand::ResumeStrategy(_)
             | ControllerCommand::ExitMarket(_) => self.trader.try_borrow().is_err(),
             _ => self.trader.try_borrow_mut().is_err(),
         };
@@ -98,12 +100,16 @@ impl Controller {
                 .map(|_| ()),
             ControllerCommand::StartActor(command) => self.start_actor(&command.actor_id),
             ControllerCommand::StopActor(command) => self.stop_actor(&command.actor_id),
+            ControllerCommand::ResumeActor(command) => self.resume_actor(&command.actor_id),
             ControllerCommand::RemoveActor(command) => self.remove_actor(&command.actor_id),
             ControllerCommand::CreateStrategy(command) => self
                 .create_strategy_from_config(&command.strategy_config, command.start)
                 .map(|_| ()),
             ControllerCommand::StartStrategy(command) => self.start_strategy(&command.strategy_id),
             ControllerCommand::StopStrategy(command) => self.stop_strategy(&command.strategy_id),
+            ControllerCommand::ResumeStrategy(command) => {
+                self.resume_strategy(&command.strategy_id)
+            }
             ControllerCommand::ExitMarket(strategy_id) => self.exit_market(&strategy_id),
             ControllerCommand::RemoveStrategy(command) => {
                 self.remove_strategy(&command.strategy_id)
@@ -283,6 +289,19 @@ impl Controller {
         Trader::stop_actor_with_callbacks(&self.trader, *actor_id)
     }
 
+    /// Resumes the registered stopped or degraded actor with the given identifier.
+    ///
+    /// Enters `Resuming`, invokes `on_resume` once without repeating `on_start`, and transitions
+    /// to `Running` only if `on_resume` succeeds (leaving the actor in `Resuming` if `on_resume`
+    /// fails without transitioning to another state).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor is not registered or cannot be resumed.
+    pub fn resume_actor(&self, actor_id: &ActorId) -> anyhow::Result<()> {
+        Trader::resume_actor_with_callbacks(&self.trader, *actor_id)
+    }
+
     /// Removes the registered actor with the given identifier.
     ///
     /// # Errors
@@ -312,6 +331,20 @@ impl Controller {
     /// Returns an error if the strategy is not registered or cannot be stopped.
     pub fn stop_strategy(&self, strategy_id: &StrategyId) -> anyhow::Result<()> {
         Trader::stop_strategy_with_callbacks(&self.trader, *strategy_id)
+    }
+
+    /// Resumes the registered stopped or degraded strategy with the given identifier.
+    ///
+    /// Enters `Resuming`, invokes `on_resume` once without repeating `on_start`, and transitions
+    /// to `Running` only if `on_resume` succeeds (leaving the strategy in `Resuming` if
+    /// `on_resume` fails without transitioning to another state). This controls component
+    /// lifecycle state rather than allowing new entries on a running strategy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is not registered or cannot be resumed.
+    pub fn resume_strategy(&self, strategy_id: &StrategyId) -> anyhow::Result<()> {
+        Trader::resume_strategy_with_callbacks(&self.trader, *strategy_id)
     }
 
     /// Sends an exit-market command to the registered strategy.
@@ -523,7 +556,7 @@ mod tests {
     use nautilus_common::python::actor::{PyDataActor, PyDataActorInner};
     use nautilus_common::{
         actor::{
-            QueuedCallbackScope, data_actor::ImportableActorConfig,
+            Actor, QueuedCallbackScope, data_actor::ImportableActorConfig,
             registry::try_get_actor_unchecked,
         },
         cache::Cache,
@@ -538,7 +571,7 @@ mod tests {
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
         enums::OrderSide,
-        identifiers::{ClientOrderId, InstrumentId, OrderListId, TraderId},
+        identifiers::{ClientOrderId, ComponentId, InstrumentId, OrderListId, TraderId},
         orders::Order,
         stubs::TestDefault,
         types::Quantity,
@@ -562,8 +595,8 @@ mod tests {
     use crate::{
         clock_factory::ClockFactory,
         messages::{
-            CreateActor, CreateStrategy, RemoveActor, RemoveStrategy, StartActor, StartStrategy,
-            StopActor, StopStrategy,
+            CreateActor, CreateStrategy, RemoveActor, RemoveStrategy, ResumeActor, ResumeStrategy,
+            StartActor, StartStrategy, StopActor, StopStrategy,
         },
     };
 
@@ -573,6 +606,10 @@ mod tests {
 
     fn stop_actor_command(actor_id: ActorId) -> ControllerCommand {
         StopActor::new(actor_id, UUID4::new(), UnixNanos::default()).into()
+    }
+
+    fn resume_actor_command(actor_id: ActorId) -> ControllerCommand {
+        ResumeActor::new(actor_id, UUID4::new(), UnixNanos::default()).into()
     }
 
     fn remove_actor_command(actor_id: ActorId) -> ControllerCommand {
@@ -585,6 +622,10 @@ mod tests {
 
     fn stop_strategy_command(strategy_id: StrategyId) -> ControllerCommand {
         StopStrategy::new(strategy_id, UUID4::new(), UnixNanos::default()).into()
+    }
+
+    fn resume_strategy_command(strategy_id: StrategyId) -> ControllerCommand {
+        ResumeStrategy::new(strategy_id, UUID4::new(), UnixNanos::default()).into()
     }
 
     fn remove_strategy_command(strategy_id: StrategyId) -> ControllerCommand {
@@ -2020,6 +2061,1112 @@ class OrderingStrategy(CommandStrategy):
             component_state(&auto_actor_id.inner()).unwrap(),
             ComponentState::Running
         );
+        Trader::stop_with_callbacks(&trader).unwrap();
+        Trader::dispose_with_callbacks(&trader).unwrap();
+    }
+
+    #[derive(Debug)]
+    struct StateObserverActor {
+        core: DataActorCore,
+        target: ComponentId,
+        events: Rc<RefCell<Vec<ComponentState>>>,
+    }
+
+    impl StateObserverActor {
+        fn new(
+            actor_id: ActorId,
+            target: ComponentId,
+            events: Rc<RefCell<Vec<ComponentState>>>,
+        ) -> Self {
+            Self {
+                core: DataActorCore::new(DataActorConfig {
+                    actor_id: Some(actor_id),
+                    ..Default::default()
+                }),
+                target,
+                events,
+            }
+        }
+    }
+
+    impl DataActor for StateObserverActor {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.subscribe_component_state(Some(self.target), None);
+            Ok(())
+        }
+
+        fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+            self.events.borrow_mut().push(event.state);
+            Ok(())
+        }
+    }
+
+    nautilus_actor!(StateObserverActor);
+
+    #[derive(Debug)]
+    struct ResumeProbeActor {
+        core: DataActorCore,
+        start_count: usize,
+        stop_count: usize,
+        degrade_count: usize,
+        resume_count: usize,
+        preserved_value: u64,
+        fail_resume: bool,
+        stop_on_resume: bool,
+        reentrant_command: Option<ControllerCommand>,
+        reentrant_self_resume_controller: Option<ActorId>,
+        reentrant_self_resume_error: Option<String>,
+    }
+
+    impl ResumeProbeActor {
+        fn new(config: DataActorConfig, preserved_value: u64) -> Self {
+            Self {
+                core: DataActorCore::new(config),
+                start_count: 0,
+                stop_count: 0,
+                degrade_count: 0,
+                resume_count: 0,
+                preserved_value,
+                fail_resume: false,
+                stop_on_resume: false,
+                reentrant_command: None,
+                reentrant_self_resume_controller: None,
+                reentrant_self_resume_error: None,
+            }
+        }
+    }
+
+    impl DataActor for ResumeProbeActor {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.start_count += 1;
+            Ok(())
+        }
+
+        fn on_stop(&mut self) -> anyhow::Result<()> {
+            self.stop_count += 1;
+            Ok(())
+        }
+
+        fn on_degrade(&mut self) -> anyhow::Result<()> {
+            self.degrade_count += 1;
+            Ok(())
+        }
+
+        fn on_resume(&mut self) -> anyhow::Result<()> {
+            self.resume_count += 1;
+
+            if let Some(command) = self.reentrant_command.take() {
+                Controller::send(&command)?;
+            }
+
+            if let Some(controller_id) = self.reentrant_self_resume_controller {
+                let self_id = ActorId::from(self.component_id().as_str());
+                let controller =
+                    try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+                let err = controller.resume_actor(&self_id).unwrap_err();
+                self.reentrant_self_resume_error = Some(err.to_string());
+            }
+
+            if self.stop_on_resume {
+                Component::stop(self)?;
+            }
+
+            if self.fail_resume {
+                anyhow::bail!("Simulated actor resume failure");
+            }
+
+            Ok(())
+        }
+    }
+
+    nautilus_actor!(ResumeProbeActor);
+
+    #[rstest]
+    #[case::command_stopped(true, false)]
+    #[case::direct_stopped(false, false)]
+    #[case::command_degraded(true, true)]
+    #[case::direct_degraded(false, true)]
+    fn test_controller_resume_actor_from_stopped_and_degraded(
+        #[case] via_command: bool,
+        #[case] degrade: bool,
+    ) {
+        let (trader, controller_id) = create_running_controller();
+        let actor_id = ActorId::from("ResumeProbeActor-001");
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observer_id = ActorId::from("ResumeActorObserver-001");
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_actor(
+                    StateObserverActor::new(
+                        observer_id,
+                        ComponentId::from(actor_id),
+                        observed.clone(),
+                    ),
+                    true,
+                )
+                .unwrap();
+
+            controller
+                .create_actor(
+                    ResumeProbeActor::new(
+                        DataActorConfig {
+                            actor_id: Some(actor_id),
+                            ..Default::default()
+                        },
+                        42,
+                    ),
+                    true,
+                )
+                .unwrap();
+        }
+
+        if degrade {
+            let mut actor = try_get_actor_unchecked::<ResumeProbeActor>(&actor_id.inner()).unwrap();
+            Component::degrade(&mut *actor).unwrap();
+        } else {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.stop_actor(&actor_id).unwrap();
+        }
+
+        if via_command {
+            Controller::send(&resume_actor_command(actor_id)).unwrap();
+        } else {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_actor(&actor_id).unwrap();
+        }
+
+        {
+            let actor = try_get_actor_unchecked::<ResumeProbeActor>(&actor_id.inner()).unwrap();
+            assert_eq!(actor.state(), ComponentState::Running);
+            assert_eq!(actor.start_count, 1);
+            assert_eq!(actor.resume_count, 1);
+            assert_eq!(actor.preserved_value, 42);
+
+            if degrade {
+                assert_eq!(actor.degrade_count, 1);
+                assert_eq!(actor.stop_count, 0);
+            } else {
+                assert_eq!(actor.stop_count, 1);
+                assert_eq!(actor.degrade_count, 0);
+            }
+        }
+
+        let expected = if degrade {
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+                ComponentState::Degrading,
+                ComponentState::Degraded,
+                ComponentState::Resuming,
+                ComponentState::Running,
+            ]
+        } else {
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+                ComponentState::Stopping,
+                ComponentState::Stopped,
+                ComponentState::Resuming,
+                ComponentState::Running,
+            ]
+        };
+
+        assert_eq!(*observed.borrow(), expected);
+
+        let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+        controller.remove_actor(&observer_id).unwrap();
+        drop(controller);
+        Trader::stop_with_callbacks(&trader).unwrap();
+        Trader::dispose_with_callbacks(&trader).unwrap();
+    }
+
+    #[rstest]
+    fn test_controller_resume_actor_rejects_invalid_unknown_removed_and_failed_hook() {
+        let (trader, controller_id) = create_running_controller();
+        let actor_id = ActorId::from("ResumeErrActor-001");
+        let removed_id = ActorId::from("ResumeRemovedActor-002");
+        let unknown_id = ActorId::from("UnknownActor-999");
+
+        {
+            let mut controller =
+                try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            let err = controller.resume_actor(&unknown_id).unwrap_err();
+            assert!(err.to_string().contains("Cannot resume actor"));
+
+            let exec_err = controller
+                .execute(resume_actor_command(unknown_id))
+                .unwrap_err();
+            assert!(exec_err.to_string().contains("Cannot resume actor"));
+
+            controller
+                .create_actor(
+                    ResumeProbeActor::new(
+                        DataActorConfig {
+                            actor_id: Some(removed_id),
+                            ..Default::default()
+                        },
+                        7,
+                    ),
+                    false,
+                )
+                .unwrap();
+
+            // Ready cannot resume
+            let ready_err = controller.resume_actor(&removed_id).unwrap_err();
+            assert!(ready_err.to_string().contains("READY -> RESUME"));
+
+            controller.start_actor(&removed_id).unwrap();
+
+            // Running cannot resume
+            let running_err = controller.resume_actor(&removed_id).unwrap_err();
+            assert!(running_err.to_string().contains("RUNNING -> RESUME"));
+
+            controller.remove_actor(&removed_id).unwrap();
+
+            // Removed cannot resume
+            let removed_err = controller.resume_actor(&removed_id).unwrap_err();
+            assert!(removed_err.to_string().contains("Cannot resume actor"));
+        }
+
+        // Failed on_resume leaves actor in Resuming and prevents a second resume
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observer_id = ActorId::from("FailResumeActorObserver-001");
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_actor(
+                    StateObserverActor::new(
+                        observer_id,
+                        ComponentId::from(actor_id),
+                        observed.clone(),
+                    ),
+                    true,
+                )
+                .unwrap();
+
+            let mut failing = ResumeProbeActor::new(
+                DataActorConfig {
+                    actor_id: Some(actor_id),
+                    ..Default::default()
+                },
+                9,
+            );
+
+            failing.fail_resume = true;
+            controller.create_actor(failing, true).unwrap();
+            controller.stop_actor(&actor_id).unwrap();
+
+            let err = controller.resume_actor(&actor_id).unwrap_err();
+            assert!(err.to_string().contains("Simulated actor resume failure"));
+            assert_eq!(
+                component_state(&actor_id.inner()).unwrap(),
+                ComponentState::Resuming
+            );
+
+            let repeat_err = controller.resume_actor(&actor_id).unwrap_err();
+            assert!(repeat_err.to_string().contains("RESUMING -> RESUME"));
+        }
+
+        assert_eq!(
+            *observed.borrow(),
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+                ComponentState::Stopping,
+                ComponentState::Stopped,
+                ComponentState::Resuming,
+            ]
+        );
+
+        // Stopping the trader cleanly stops an actor left in Resuming
+        Trader::stop_with_callbacks(&trader).unwrap();
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+
+        let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+        controller.remove_actor(&observer_id).unwrap();
+        drop(controller);
+        Trader::dispose_with_callbacks(&trader).unwrap();
+    }
+
+    #[rstest]
+    fn test_controller_resume_actor_reentrant_callbacks_and_shared_trader_borrow() {
+        let (trader, controller_id) = create_running_controller();
+        let peer_actor_id = ActorId::from("ResumePeerActor-001");
+        let removable_actor_id = ActorId::from("ResumeRemovablePeerActor-001");
+        let reentrant_cmd_id = ActorId::from("ReentrantCmdActor-001");
+        let reentrant_remove_id = ActorId::from("ReentrantRemoveActor-003");
+        let stop_in_resume_id = ActorId::from("StopInResumeActor-002");
+        let stop_in_resume_events = Rc::new(RefCell::new(Vec::new()));
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_actor(
+                    TestDataActor::new(DataActorConfig {
+                        actor_id: Some(peer_actor_id),
+                        ..Default::default()
+                    }),
+                    true,
+                )
+                .unwrap();
+
+            controller
+                .create_actor(
+                    TestDataActor::new(DataActorConfig {
+                        actor_id: Some(removable_actor_id),
+                        ..Default::default()
+                    }),
+                    true,
+                )
+                .unwrap();
+
+            controller
+                .create_actor(
+                    StateObserverActor::new(
+                        ActorId::from("StopInResumeActorObserver-001"),
+                        ComponentId::from(stop_in_resume_id),
+                        stop_in_resume_events.clone(),
+                    ),
+                    true,
+                )
+                .unwrap();
+
+            let mut cmd_actor = ResumeProbeActor::new(
+                DataActorConfig {
+                    actor_id: Some(reentrant_cmd_id),
+                    ..Default::default()
+                },
+                11,
+            );
+
+            cmd_actor.reentrant_command = Some(stop_actor_command(peer_actor_id));
+            cmd_actor.reentrant_self_resume_controller = Some(controller_id);
+            controller.create_actor(cmd_actor, true).unwrap();
+            controller.stop_actor(&reentrant_cmd_id).unwrap();
+
+            let mut remove_actor = ResumeProbeActor::new(
+                DataActorConfig {
+                    actor_id: Some(reentrant_remove_id),
+                    ..Default::default()
+                },
+                33,
+            );
+
+            remove_actor.reentrant_command = Some(remove_actor_command(removable_actor_id));
+            controller.create_actor(remove_actor, true).unwrap();
+            controller.stop_actor(&reentrant_remove_id).unwrap();
+
+            let mut stop_actor = ResumeProbeActor::new(
+                DataActorConfig {
+                    actor_id: Some(stop_in_resume_id),
+                    ..Default::default()
+                },
+                22,
+            );
+
+            stop_actor.stop_on_resume = true;
+            controller.create_actor(stop_actor, true).unwrap();
+            controller.stop_actor(&stop_in_resume_id).unwrap();
+        }
+
+        {
+            let _mut_outer = trader.borrow_mut();
+            let mut controller =
+                try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            let busy_exec_err = controller
+                .execute(resume_actor_command(reentrant_cmd_id))
+                .unwrap_err();
+            assert_eq!(busy_exec_err.to_string(), "Trader is busy");
+
+            let busy_direct_err = controller.resume_actor(&reentrant_cmd_id).unwrap_err();
+            assert_eq!(busy_direct_err.to_string(), "Trader is busy");
+        }
+
+        assert_eq!(
+            component_state(&reentrant_cmd_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+
+        // ResumeActor shares an outer read borrow on Trader and releases its borrow before hooks run
+        {
+            let _outer = trader.borrow();
+            Controller::send(&resume_actor_command(reentrant_cmd_id)).unwrap();
+        }
+
+        assert_eq!(
+            component_state(&peer_actor_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+
+        // RemoveActor requires a mutable Trader borrow, proving resume releases it before on_resume
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_actor(&reentrant_remove_id).unwrap();
+        }
+
+        assert!(!trader.borrow().actor_ids().contains(&removable_actor_id));
+        assert_eq!(
+            component_state(&reentrant_remove_id.inner()).unwrap(),
+            ComponentState::Running
+        );
+
+        {
+            let actor =
+                try_get_actor_unchecked::<ResumeProbeActor>(&reentrant_cmd_id.inner()).unwrap();
+            assert_eq!(actor.state(), ComponentState::Running);
+            assert_eq!(actor.start_count, 1);
+            assert_eq!(actor.resume_count, 1);
+            let err = actor
+                .reentrant_self_resume_error
+                .as_deref()
+                .expect("reentrant self-resume should report a borrow error");
+            assert!(
+                err.contains("already mutably borrowed"),
+                "unexpected: {err}"
+            );
+        }
+
+        // Calling self.stop() inside on_resume fails completion without publishing a false Running
+        let stop_err = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_actor(&stop_in_resume_id).unwrap_err()
+        };
+
+        assert!(stop_err.to_string().contains("STOPPED -> RESUME_COMPLETED"));
+        assert_eq!(
+            component_state(&stop_in_resume_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            *stop_in_resume_events.borrow(),
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+                ComponentState::Stopping,
+                ComponentState::Stopped,
+                ComponentState::Resuming,
+                ComponentState::Stopping,
+                ComponentState::Stopped,
+            ]
+        );
+
+        Trader::stop_with_callbacks(&trader).unwrap();
+        Trader::dispose_with_callbacks(&trader).unwrap();
+    }
+
+    #[derive(Debug)]
+    struct ResumeProbeStrategy {
+        core: StrategyCore,
+        start_count: usize,
+        stop_count: usize,
+        degrade_count: usize,
+        resume_count: usize,
+        preserved_value: u64,
+        fail_resume: bool,
+        stop_on_resume: bool,
+        reentrant_command: Option<ControllerCommand>,
+        reentrant_self_resume_controller: Option<ActorId>,
+        reentrant_self_resume_error: Option<String>,
+    }
+
+    impl ResumeProbeStrategy {
+        fn new(config: StrategyConfig, preserved_value: u64) -> Self {
+            Self {
+                core: StrategyCore::new(config),
+                start_count: 0,
+                stop_count: 0,
+                degrade_count: 0,
+                resume_count: 0,
+                preserved_value,
+                fail_resume: false,
+                stop_on_resume: false,
+                reentrant_command: None,
+                reentrant_self_resume_controller: None,
+                reentrant_self_resume_error: None,
+            }
+        }
+    }
+
+    impl DataActor for ResumeProbeStrategy {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.start_count += 1;
+            Ok(())
+        }
+
+        fn on_stop(&mut self) -> anyhow::Result<()> {
+            self.stop_count += 1;
+            Ok(())
+        }
+
+        fn on_degrade(&mut self) -> anyhow::Result<()> {
+            self.degrade_count += 1;
+            Ok(())
+        }
+
+        fn on_resume(&mut self) -> anyhow::Result<()> {
+            self.resume_count += 1;
+
+            if let Some(command) = self.reentrant_command.take() {
+                Controller::send(&command)?;
+            }
+
+            if let Some(controller_id) = self.reentrant_self_resume_controller {
+                let self_id = StrategyId::from(self.component_id().as_str());
+                let controller =
+                    try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+                let err = controller.resume_strategy(&self_id).unwrap_err();
+                self.reentrant_self_resume_error = Some(err.to_string());
+            }
+
+            if self.stop_on_resume {
+                Component::stop(self)?;
+            }
+
+            if self.fail_resume {
+                anyhow::bail!("Simulated strategy resume failure");
+            }
+
+            Ok(())
+        }
+    }
+
+    nautilus_strategy!(ResumeProbeStrategy);
+
+    #[rstest]
+    #[case::command_stopped(true, false)]
+    #[case::direct_stopped(false, false)]
+    #[case::command_degraded(true, true)]
+    #[case::direct_degraded(false, true)]
+    fn test_controller_resume_strategy_from_stopped_and_degraded(
+        #[case] via_command: bool,
+        #[case] degrade: bool,
+    ) {
+        let (trader, controller_id) = create_running_controller();
+        let strategy_id = StrategyId::from("ResumeStrat-001");
+        let observed = Rc::new(RefCell::new(Vec::new()));
+
+        let observer_id = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_actor(
+                    StateObserverActor::new(
+                        ActorId::from("StateObserver-001"),
+                        ComponentId::from(strategy_id),
+                        observed.clone(),
+                    ),
+                    true,
+                )
+                .unwrap()
+        };
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+
+            let strategy = ResumeProbeStrategy::new(
+                StrategyConfig {
+                    strategy_id: Some(strategy_id),
+                    ..Default::default()
+                },
+                42,
+            );
+
+            controller.create_strategy(strategy, true).unwrap();
+        }
+
+        if degrade {
+            let entry = ActorEntry::<ResumeProbeStrategy>::find(&strategy_id.inner()).unwrap();
+            entry.step(|strategy| strategy.degrade()).unwrap().unwrap();
+            assert_eq!(
+                component_state(&strategy_id.inner()).unwrap(),
+                ComponentState::Degraded
+            );
+        } else {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.stop_strategy(&strategy_id).unwrap();
+            assert_eq!(
+                component_state(&strategy_id.inner()).unwrap(),
+                ComponentState::Stopped
+            );
+        }
+
+        if via_command {
+            Controller::send(&resume_strategy_command(strategy_id)).unwrap();
+        } else {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_strategy(&strategy_id).unwrap();
+        }
+
+        {
+            let strategy =
+                try_get_actor_unchecked::<ResumeProbeStrategy>(&strategy_id.inner()).unwrap();
+            assert_eq!(strategy.state(), ComponentState::Running);
+            assert_eq!(strategy.id(), strategy_id.inner());
+            assert_eq!(strategy.preserved_value, 42);
+            assert_eq!(strategy.start_count, 1);
+            assert_eq!(strategy.resume_count, 1);
+            assert_eq!(strategy.stop_count, usize::from(!degrade));
+            assert_eq!(strategy.degrade_count, usize::from(degrade));
+        }
+
+        let expected_events = if degrade {
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+                ComponentState::Degrading,
+                ComponentState::Degraded,
+                ComponentState::Resuming,
+                ComponentState::Running,
+            ]
+        } else {
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+                ComponentState::Stopping,
+                ComponentState::Stopped,
+                ComponentState::Resuming,
+                ComponentState::Running,
+            ]
+        };
+
+        assert_eq!(*observed.borrow(), expected_events);
+
+        // Repeated resume while already Running fails directly, while command delivery stays Ok
+        let repeated_err = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_strategy(&strategy_id).unwrap_err()
+        };
+
+        assert!(repeated_err.to_string().contains("RUNNING -> RESUME"));
+        Controller::send(&resume_strategy_command(strategy_id)).unwrap();
+
+        {
+            let strategy =
+                try_get_actor_unchecked::<ResumeProbeStrategy>(&strategy_id.inner()).unwrap();
+            assert_eq!(strategy.state(), ComponentState::Running);
+            assert_eq!(strategy.start_count, 1);
+            assert_eq!(strategy.resume_count, 1);
+        }
+
+        assert_eq!(*observed.borrow(), expected_events);
+
+        let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+        controller.remove_strategy(&strategy_id).unwrap();
+        controller.remove_actor(&observer_id).unwrap();
+        drop(controller);
+
+        Trader::stop_with_callbacks(&trader).unwrap();
+        Trader::dispose_with_callbacks(&trader).unwrap();
+    }
+
+    #[rstest]
+    fn test_controller_resume_strategy_rejects_unknown_removed_and_invalid_states() {
+        let (trader, controller_id) = create_running_controller();
+        let unknown_id = StrategyId::from("UnknownStrat-001");
+        let strategy_id = StrategyId::from("InvalidStateStrat-001");
+        let observed = Rc::new(RefCell::new(Vec::new()));
+
+        let observer_id = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_actor(
+                    StateObserverActor::new(
+                        ActorId::from("InvalidStateObserver-001"),
+                        ComponentId::from(strategy_id),
+                        observed.clone(),
+                    ),
+                    true,
+                )
+                .unwrap()
+        };
+
+        let unknown_direct_err = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_strategy(&unknown_id).unwrap_err()
+        };
+
+        assert_eq!(
+            unknown_direct_err.to_string(),
+            format!("Cannot resume strategy, {unknown_id} not found")
+        );
+
+        let unknown_exec_err = {
+            let mut controller =
+                try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .execute(resume_strategy_command(unknown_id))
+                .unwrap_err()
+        };
+
+        assert_eq!(
+            unknown_exec_err.to_string(),
+            format!("Cannot resume strategy, {unknown_id} not found")
+        );
+        Controller::send(&resume_strategy_command(unknown_id)).unwrap();
+        assert!(observed.borrow().is_empty());
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_strategy(
+                    ResumeProbeStrategy::new(
+                        StrategyConfig {
+                            strategy_id: Some(strategy_id),
+                            ..Default::default()
+                        },
+                        7,
+                    ),
+                    false,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(*observed.borrow(), vec![ComponentState::Ready]);
+
+        let ready_err = {
+            let mut controller =
+                try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .execute(resume_strategy_command(strategy_id))
+                .unwrap_err()
+        };
+
+        assert!(ready_err.to_string().contains("READY -> RESUME"));
+        Controller::send(&resume_strategy_command(strategy_id)).unwrap();
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Ready
+        );
+        assert_eq!(*observed.borrow(), vec![ComponentState::Ready]);
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.start_strategy(&strategy_id).unwrap();
+        }
+
+        let running_err = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_strategy(&strategy_id).unwrap_err()
+        };
+
+        assert!(running_err.to_string().contains("RUNNING -> RESUME"));
+        assert_eq!(
+            *observed.borrow(),
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+            ]
+        );
+
+        let entry = ActorEntry::<ResumeProbeStrategy>::find(&strategy_id.inner()).unwrap();
+        entry.step(|strategy| strategy.fault()).unwrap().unwrap();
+
+        let faulted_err = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_strategy(&strategy_id).unwrap_err()
+        };
+
+        assert!(faulted_err.to_string().contains("FAULTED -> RESUME"));
+        let events_after_fault = observed.borrow().clone();
+        assert_eq!(
+            events_after_fault,
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+                ComponentState::Faulting,
+                ComponentState::Faulted,
+            ]
+        );
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.remove_strategy(&strategy_id).unwrap();
+        }
+
+        let events_after_remove = observed.borrow().clone();
+
+        let removed_err = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_strategy(&strategy_id).unwrap_err()
+        };
+
+        assert_eq!(
+            removed_err.to_string(),
+            format!("Cannot resume strategy, {strategy_id} not found")
+        );
+        Controller::send(&resume_strategy_command(strategy_id)).unwrap();
+        assert_eq!(*observed.borrow(), events_after_remove);
+
+        let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+        controller.remove_actor(&observer_id).unwrap();
+        drop(controller);
+
+        Trader::stop_with_callbacks(&trader).unwrap();
+        Trader::dispose_with_callbacks(&trader).unwrap();
+    }
+
+    #[rstest]
+    #[case::command(true)]
+    #[case::direct(false)]
+    fn test_controller_resume_strategy_hook_failure_emits_no_running_event(
+        #[case] via_command: bool,
+    ) {
+        let (trader, controller_id) = create_running_controller();
+        let strategy_id = StrategyId::from("FailResumeStrat-001");
+        let observed = Rc::new(RefCell::new(Vec::new()));
+
+        let observer_id = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_actor(
+                    StateObserverActor::new(
+                        ActorId::from("FailResumeObserver-001"),
+                        ComponentId::from(strategy_id),
+                        observed.clone(),
+                    ),
+                    true,
+                )
+                .unwrap()
+        };
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+
+            let mut strategy = ResumeProbeStrategy::new(
+                StrategyConfig {
+                    strategy_id: Some(strategy_id),
+                    ..Default::default()
+                },
+                99,
+            );
+
+            strategy.fail_resume = true;
+            controller.create_strategy(strategy, true).unwrap();
+            controller.stop_strategy(&strategy_id).unwrap();
+        }
+
+        if via_command {
+            // Delivery succeeds even when the resume hook fails
+            Controller::send(&resume_strategy_command(strategy_id)).unwrap();
+        } else {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            let err = controller.resume_strategy(&strategy_id).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Simulated strategy resume failure")
+            );
+        }
+
+        {
+            let strategy =
+                try_get_actor_unchecked::<ResumeProbeStrategy>(&strategy_id.inner()).unwrap();
+            assert_eq!(strategy.state(), ComponentState::Resuming);
+            assert_eq!(strategy.start_count, 1);
+            assert_eq!(strategy.resume_count, 1);
+            assert_eq!(strategy.preserved_value, 99);
+        }
+
+        assert_eq!(
+            *observed.borrow(),
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+                ComponentState::Stopping,
+                ComponentState::Stopped,
+                ComponentState::Resuming,
+            ]
+        );
+
+        // Stopping the trader cleanly stops a strategy left in Resuming
+        Trader::stop_with_callbacks(&trader).unwrap();
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+
+        let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+        controller.remove_actor(&observer_id).unwrap();
+        drop(controller);
+        Trader::dispose_with_callbacks(&trader).unwrap();
+    }
+
+    #[rstest]
+    fn test_controller_resume_strategy_reentrant_callbacks_and_shared_trader_borrow() {
+        let (trader, controller_id) = create_running_controller();
+        let peer_actor_id = ActorId::from("PeerActor-001");
+        let removable_actor_id = ActorId::from("RemovablePeerActor-001");
+        let reentrant_cmd_id = StrategyId::from("ReentrantCmdStrat-001");
+        let reentrant_remove_id = StrategyId::from("ReentrantRemoveStrat-003");
+        let stop_in_resume_id = StrategyId::from("StopInResumeStrat-002");
+        let stop_in_resume_events = Rc::new(RefCell::new(Vec::new()));
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_actor(
+                    TestDataActor::new(DataActorConfig {
+                        actor_id: Some(peer_actor_id),
+                        ..Default::default()
+                    }),
+                    true,
+                )
+                .unwrap();
+
+            controller
+                .create_actor(
+                    TestDataActor::new(DataActorConfig {
+                        actor_id: Some(removable_actor_id),
+                        ..Default::default()
+                    }),
+                    true,
+                )
+                .unwrap();
+
+            controller
+                .create_actor(
+                    StateObserverActor::new(
+                        ActorId::from("StopInResumeObserver-001"),
+                        ComponentId::from(stop_in_resume_id),
+                        stop_in_resume_events.clone(),
+                    ),
+                    true,
+                )
+                .unwrap();
+
+            let mut cmd_strategy = ResumeProbeStrategy::new(
+                StrategyConfig {
+                    strategy_id: Some(reentrant_cmd_id),
+                    ..Default::default()
+                },
+                11,
+            );
+
+            cmd_strategy.reentrant_command = Some(stop_actor_command(peer_actor_id));
+            cmd_strategy.reentrant_self_resume_controller = Some(controller_id);
+            controller.create_strategy(cmd_strategy, true).unwrap();
+            controller.stop_strategy(&reentrant_cmd_id).unwrap();
+
+            let mut remove_strategy = ResumeProbeStrategy::new(
+                StrategyConfig {
+                    strategy_id: Some(reentrant_remove_id),
+                    ..Default::default()
+                },
+                33,
+            );
+
+            remove_strategy.reentrant_command = Some(remove_actor_command(removable_actor_id));
+            controller.create_strategy(remove_strategy, true).unwrap();
+            controller.stop_strategy(&reentrant_remove_id).unwrap();
+
+            let mut stop_strategy = ResumeProbeStrategy::new(
+                StrategyConfig {
+                    strategy_id: Some(stop_in_resume_id),
+                    ..Default::default()
+                },
+                22,
+            );
+
+            stop_strategy.stop_on_resume = true;
+            controller.create_strategy(stop_strategy, true).unwrap();
+            controller.stop_strategy(&stop_in_resume_id).unwrap();
+        }
+
+        {
+            let _mut_outer = trader.borrow_mut();
+            let mut controller =
+                try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            let busy_exec_err = controller
+                .execute(resume_strategy_command(reentrant_cmd_id))
+                .unwrap_err();
+            assert_eq!(busy_exec_err.to_string(), "Trader is busy");
+
+            let busy_direct_err = controller.resume_strategy(&reentrant_cmd_id).unwrap_err();
+            assert_eq!(busy_direct_err.to_string(), "Trader is busy");
+        }
+
+        assert_eq!(
+            component_state(&reentrant_cmd_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+
+        // ResumeStrategy shares an outer read borrow on Trader and releases its borrow before hooks run
+        {
+            let _outer = trader.borrow();
+            Controller::send(&resume_strategy_command(reentrant_cmd_id)).unwrap();
+        }
+
+        assert_eq!(
+            component_state(&peer_actor_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+
+        // RemoveActor requires a mutable Trader borrow, proving resume releases it before on_resume
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_strategy(&reentrant_remove_id).unwrap();
+        }
+
+        assert!(!trader.borrow().actor_ids().contains(&removable_actor_id));
+        assert_eq!(
+            component_state(&reentrant_remove_id.inner()).unwrap(),
+            ComponentState::Running
+        );
+
+        {
+            let strategy =
+                try_get_actor_unchecked::<ResumeProbeStrategy>(&reentrant_cmd_id.inner()).unwrap();
+            assert_eq!(strategy.state(), ComponentState::Running);
+            assert_eq!(strategy.start_count, 1);
+            assert_eq!(strategy.resume_count, 1);
+            let err = strategy
+                .reentrant_self_resume_error
+                .as_deref()
+                .expect("reentrant self-resume should report a borrow error");
+            assert!(
+                err.contains("already mutably borrowed"),
+                "unexpected: {err}"
+            );
+        }
+
+        // Calling self.stop() inside on_resume fails completion without publishing a false Running
+        let stop_err = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller.resume_strategy(&stop_in_resume_id).unwrap_err()
+        };
+
+        assert!(stop_err.to_string().contains("STOPPED -> RESUME_COMPLETED"));
+        assert_eq!(
+            component_state(&stop_in_resume_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            *stop_in_resume_events.borrow(),
+            vec![
+                ComponentState::Ready,
+                ComponentState::Starting,
+                ComponentState::Running,
+                ComponentState::Stopping,
+                ComponentState::Stopped,
+                ComponentState::Resuming,
+                ComponentState::Stopping,
+                ComponentState::Stopped,
+            ]
+        );
+
         Trader::stop_with_callbacks(&trader).unwrap();
         Trader::dispose_with_callbacks(&trader).unwrap();
     }

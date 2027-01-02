@@ -3857,8 +3857,26 @@ fn commission_parts(commission: Money, closing_raw: i128) -> CorrectnessResult<(
 ///
 /// Zero-quantity legs are skipped. Sort is stable on `ts_opened`; the caller
 /// orders ties (e.g. by `position_id`).
+///
+/// # Panics
+///
+/// Panics if intermediate decimal arithmetic overflows.
 #[must_use]
 pub fn fold_net_position(legs: &[(Decimal, Decimal, u64)]) -> (Decimal, Decimal) {
+    fold_net_position_checked(legs).expect("Decimal overflow in fold_net_position")
+}
+
+/// Folds position legs into a single `(net_signed_qty, net_avg_px)` pair with overflow checks.
+///
+/// Zero-quantity legs are skipped. Sort is stable on `ts_opened`; the caller
+/// orders ties (e.g. by `position_id`).
+///
+/// # Errors
+///
+/// Returns an error if intermediate decimal arithmetic overflows.
+pub fn fold_net_position_checked(
+    legs: &[(Decimal, Decimal, u64)],
+) -> anyhow::Result<(Decimal, Decimal)> {
     let mut sorted: Vec<&(Decimal, Decimal, u64)> =
         legs.iter().filter(|(qty, _, _)| !qty.is_zero()).collect();
     sorted.sort_by_key(|(_, _, ts_opened)| *ts_opened);
@@ -3874,10 +3892,29 @@ pub fn fold_net_position(legs: &[(Decimal, Decimal, u64)]) -> (Decimal, Decimal)
         }
 
         let same_side = net_signed_qty.is_sign_negative() == p_qty.is_sign_negative();
-        let new_net = net_signed_qty + p_qty;
+
+        let new_net = net_signed_qty.checked_add(p_qty).ok_or_else(|| {
+            anyhow::anyhow!("Decimal overflow when summing net position quantity")
+        })?;
+
         if same_side {
-            let total_abs = net_signed_qty.abs() + p_qty.abs();
-            net_avg_px = (net_signed_qty.abs() * net_avg_px + p_qty.abs() * p_px) / total_abs;
+            let abs_net = net_signed_qty.abs();
+            let abs_leg = p_qty.abs();
+            let total_abs = abs_net
+                .checked_add(abs_leg)
+                .ok_or_else(|| anyhow::anyhow!("Decimal overflow when summing leg quantities"))?;
+            let weighted_net = abs_net
+                .checked_mul(net_avg_px)
+                .ok_or_else(|| anyhow::anyhow!("Decimal overflow when weighting net price"))?;
+            let weighted_leg = abs_leg
+                .checked_mul(p_px)
+                .ok_or_else(|| anyhow::anyhow!("Decimal overflow when weighting leg price"))?;
+            let weighted_sum = weighted_net
+                .checked_add(weighted_leg)
+                .ok_or_else(|| anyhow::anyhow!("Decimal overflow when summing weighted prices"))?;
+            net_avg_px = weighted_sum
+                .checked_div(total_abs)
+                .ok_or_else(|| anyhow::anyhow!("Decimal overflow when dividing average price"))?;
         } else if new_net.is_zero() {
             net_avg_px = Decimal::ZERO;
         } else if new_net.is_sign_negative() != net_signed_qty.is_sign_negative() {
@@ -3887,7 +3924,7 @@ pub fn fold_net_position(legs: &[(Decimal, Decimal, u64)]) -> (Decimal, Decimal)
         net_signed_qty = new_net;
     }
 
-    (net_signed_qty, net_avg_px)
+    Ok((net_signed_qty, net_avg_px))
 }
 
 #[cfg(test)]
@@ -13537,5 +13574,21 @@ mod tests {
         assert_eq!(actual_closing.as_decimal(), closing);
         assert_eq!(actual_opening.as_decimal(), opening);
         assert_eq!(actual_closing.checked_add(actual_opening), Some(fee));
+    }
+
+    #[rstest]
+    fn test_fold_net_position_checked_overflow_returns_err() {
+        let (net_qty, avg_px) =
+            fold_net_position_checked(&[(dec!(2), dec!(100), 1), (dec!(2), dec!(110), 2)]).unwrap();
+        assert_eq!(net_qty, dec!(4));
+        assert_eq!(avg_px, dec!(105));
+
+        let mul_overflow =
+            fold_net_position_checked(&[(dec!(1e28), dec!(1e28), 1), (dec!(1e28), dec!(1e28), 2)]);
+        assert!(mul_overflow.is_err());
+
+        let qty_overflow =
+            fold_net_position_checked(&[(Decimal::MAX, dec!(1), 1), (Decimal::MAX, dec!(1), 2)]);
+        assert!(qty_overflow.is_err());
     }
 }

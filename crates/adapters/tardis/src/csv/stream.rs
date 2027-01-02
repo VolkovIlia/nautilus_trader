@@ -24,7 +24,7 @@ use nautilus_model::{
     data::{DEPTH10_LEN, Data, NULL_ORDER, OrderBookDelta, OrderBookDepth, QuoteTick, TradeTick},
     enums::{OrderSide, RecordFlag},
     identifiers::InstrumentId,
-    types::Quantity,
+    types::{Quantity, fixed::FIXED_PRECISION},
 };
 #[cfg(feature = "python")]
 use pyo3::{Py, PyAny, PyResult, Python};
@@ -41,6 +41,7 @@ use crate::{
             TardisBookUpdateRecord, TardisOptionsChainRecord, TardisOrderBookSnapshot5Record,
             TardisOrderBookSnapshot25Record, TardisQuoteRecord, TardisTradeRecord,
         },
+        validate_csv_precisions,
     },
 };
 
@@ -153,7 +154,10 @@ impl DeltaStreamIterator {
             }
         }
 
-        (max_price_precision, max_size_precision)
+        (
+            max_price_precision.min(FIXED_PRECISION),
+            max_size_precision.min(FIXED_PRECISION),
+        )
     }
 }
 
@@ -373,6 +377,8 @@ pub fn stream_deltas<P: AsRef<Path>>(
     limit: Option<usize>,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Vec<OrderBookDelta>>>> {
     validate_stream_chunk_size(chunk_size)?;
+    validate_csv_precisions(price_precision, size_precision)?;
+
     DeltaStreamIterator::new(
         filepath,
         chunk_size,
@@ -486,7 +492,10 @@ impl BatchedDeltasStreamIterator {
             }
         }
 
-        (max_price_precision, max_size_precision)
+        (
+            max_price_precision.min(FIXED_PRECISION),
+            max_size_precision.min(FIXED_PRECISION),
+        )
     }
 
     fn fill_pending_batches(&mut self) -> Option<anyhow::Result<()>> {
@@ -676,6 +685,8 @@ pub fn stream_batched_deltas<P: AsRef<Path>>(
     limit: Option<usize>,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Vec<Py<PyAny>>>>> {
     validate_stream_chunk_size(chunk_size)?;
+    validate_csv_precisions(price_precision, size_precision)?;
+
     BatchedDeltasStreamIterator::new(
         filepath,
         chunk_size,
@@ -788,7 +799,10 @@ impl QuoteStreamIterator {
             }
         }
 
-        (max_price_precision, max_size_precision)
+        (
+            max_price_precision.min(FIXED_PRECISION),
+            max_size_precision.min(FIXED_PRECISION),
+        )
     }
 }
 
@@ -872,6 +886,8 @@ pub fn stream_quotes<P: AsRef<Path>>(
     limit: Option<usize>,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Vec<QuoteTick>>>> {
     validate_stream_chunk_size(chunk_size)?;
+    validate_csv_precisions(price_precision, size_precision)?;
+
     QuoteStreamIterator::new(
         filepath,
         chunk_size,
@@ -1086,6 +1102,7 @@ pub fn stream_options_chain<P: AsRef<Path>>(
     size_precision: Option<u8>,
     limit: Option<usize>,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Vec<Data>>>> {
+    validate_csv_precisions(price_precision, size_precision)?;
     validate_stream_chunk_size(chunk_size)?;
     OptionsChainStreamIterator::new(
         filepath,
@@ -1182,7 +1199,10 @@ impl TradeStreamIterator {
             }
         }
 
-        (max_price_precision, max_size_precision)
+        (
+            max_price_precision.min(FIXED_PRECISION),
+            max_size_precision.min(FIXED_PRECISION),
+        )
     }
 }
 
@@ -1272,6 +1292,8 @@ pub fn stream_trades<P: AsRef<Path>>(
     limit: Option<usize>,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Vec<TradeTick>>>> {
     validate_stream_chunk_size(chunk_size)?;
+    validate_csv_precisions(price_precision, size_precision)?;
+
     TradeStreamIterator::new(
         filepath,
         chunk_size,
@@ -1539,7 +1561,10 @@ impl DepthStreamIterator {
             }
         }
 
-        (max_price_precision, max_size_precision)
+        (
+            max_price_precision.min(FIXED_PRECISION),
+            max_size_precision.min(FIXED_PRECISION),
+        )
     }
 }
 
@@ -1637,6 +1662,8 @@ pub fn stream_depth_from_snapshot5<P: AsRef<Path>>(
     limit: Option<usize>,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Vec<OrderBookDepth>>>> {
     validate_stream_chunk_size(chunk_size)?;
+    validate_csv_precisions(price_precision, size_precision)?;
+
     DepthStreamIterator::new(
         filepath,
         chunk_size,
@@ -1672,6 +1699,8 @@ pub fn stream_depth_from_snapshot25<P: AsRef<Path>>(
     limit: Option<usize>,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Vec<OrderBookDepth>>>> {
     validate_stream_chunk_size(chunk_size)?;
+    validate_csv_precisions(price_precision, size_precision)?;
+
     DepthStreamIterator::new(
         filepath,
         chunk_size,

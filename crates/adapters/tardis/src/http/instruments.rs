@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_core::{DurationNanos, Params, UnixNanos};
+use nautilus_core::{DurationNanos, Params, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol},
     instruments::{CryptoFuture, CryptoOption, CryptoPerpetual, CurrencyPair, InstrumentAny},
@@ -278,6 +278,65 @@ pub fn create_crypto_option(
 }
 
 /// Checks if an instrument is available and valid based on time constraints.
+///
+/// # Errors
+///
+/// Returns an error if adding `available_offset` overflows `UnixNanos`.
+pub fn is_available_checked(
+    info: &TardisInstrumentInfo,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+    available_offset: Option<DurationNanos>,
+    effective: Option<UnixNanos>,
+) -> crate::http::error::Result<bool> {
+    let Ok(available_since) = try_datetime_to_unix_nanos(info.available_since) else {
+        return Ok(false);
+    };
+
+    let offset = available_offset.unwrap_or_default();
+
+    let available_since = available_since
+        .as_u64()
+        .checked_add(offset.as_u64())
+        .map(UnixNanos::from)
+        .ok_or_else(|| {
+            crate::http::error::Error::InvalidInput(format!(
+                "`available_offset` ({offset}) overflows `available_since` ({available_since})"
+            ))
+        })?;
+
+    let available_to = match info.available_to {
+        Some(ts) => {
+            let Ok(ns) = try_datetime_to_unix_nanos(ts) else {
+                return Ok(false);
+            };
+
+            ns
+        }
+        None => UnixNanos::max(),
+    };
+
+    if let Some(effective_date) = effective {
+        // Effective date must be within availability period
+        if available_since > effective_date || available_to <= effective_date {
+            return Ok(false);
+        }
+
+        // Effective date must be within requested [start, end] if provided
+        if start.is_some_and(|s| effective_date < s) || end.is_some_and(|e| effective_date > e) {
+            return Ok(false);
+        }
+    } else {
+        // Otherwise check for overlap between [available_since, available_to] and [start, end]
+        if start.is_some_and(|s| available_to < s) || end.is_some_and(|e| available_since > e) {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+/// Checks if an instrument is available and valid based on time constraints.
 pub fn is_available(
     info: &TardisInstrumentInfo,
     start: Option<UnixNanos>,
@@ -285,28 +344,7 @@ pub fn is_available(
     available_offset: Option<DurationNanos>,
     effective: Option<UnixNanos>,
 ) -> bool {
-    let available_since =
-        UnixNanos::from(info.available_since) + available_offset.unwrap_or_default();
-    let available_to = info.available_to.map_or(UnixNanos::max(), UnixNanos::from);
-
-    if let Some(effective_date) = effective {
-        // Effective date must be within availability period
-        if available_since > effective_date || available_to <= effective_date {
-            return false;
-        }
-
-        // Effective date must be within requested [start, end] if provided
-        if start.is_some_and(|s| effective_date < s) || end.is_some_and(|e| effective_date > e) {
-            return false;
-        }
-    } else {
-        // Otherwise check for overlap between [available_since, available_to] and [start, end]
-        if start.is_some_and(|s| available_to < s) || end.is_some_and(|e| available_since > e) {
-            return false;
-        }
-    }
-
-    true
+    is_available_checked(info, start, end, available_offset, effective).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -630,6 +668,47 @@ mod tests {
             None,
             Some(zero_offset),
             Some(UnixNanos::from(101))
+        ));
+
+        // Overflowing available_offset must not panic: checked returns Err, predicate returns false
+        let overflowing_offset = DurationNanos::new(u64::MAX);
+        assert!(
+            is_available_checked(
+                &info,
+                None,
+                None,
+                Some(overflowing_offset),
+                Some(UnixNanos::from(150))
+            )
+            .is_err()
+        );
+        assert!(!is_available(
+            &info,
+            None,
+            None,
+            Some(overflowing_offset),
+            Some(UnixNanos::from(150))
+        ));
+
+        // Pre-epoch timestamps must not panic and return false
+        let mut pre_epoch_info = create_test_instrument(100, Some(200));
+        pre_epoch_info.available_since = jiff::Timestamp::from_second(-10).unwrap();
+        assert!(!is_available(
+            &pre_epoch_info,
+            None,
+            None,
+            None,
+            Some(UnixNanos::from(150))
+        ));
+
+        let mut pre_epoch_end = create_test_instrument(100, Some(200));
+        pre_epoch_end.available_to = Some(jiff::Timestamp::from_second(-1).unwrap());
+        assert!(!is_available(
+            &pre_epoch_end,
+            None,
+            None,
+            None,
+            Some(UnixNanos::from(150))
         ));
     }
 }

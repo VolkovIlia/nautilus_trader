@@ -1658,9 +1658,9 @@ def test_signal_subscription_from_python_start_hook(operation: str) -> None:
 
 
 @pytest.mark.parametrize("operation", ["subscribe_signal", "unsubscribe_signal"])
-def test_signal_subscription_shared_borrow_conflict_names_operation(operation: str) -> None:
+def test_nested_signal_publication_allows_signal_subscription_changes(operation: str) -> None:
     """
-    Report nested publication conflicts and allow the same operation after publication.
+    Test nested signal publication allows signal subscription changes.
     """
     trace: list[str] = []
 
@@ -1673,10 +1673,7 @@ def test_signal_subscription_shared_borrow_conflict_names_operation(operation: s
             if signal.value == "outer":
                 self.publish_signal("reentry", "inner", ts_event=2)
             else:
-                try:
-                    getattr(self, operation)("reentry")
-                except RuntimeError as e:
-                    trace.append(str(e))
+                getattr(self, operation)("reentry")
             trace.append(f"{signal.value}:exit")
 
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
@@ -1689,9 +1686,6 @@ def test_signal_subscription_shared_borrow_conflict_names_operation(operation: s
         assert trace == [
             "outer:enter",
             "inner:enter",
-            f"Cannot modify Python actor during {operation}: it is already borrowed. "
-            "Release existing borrows before accessing it mutably; "
-            "callback reentry can cause this conflict",
             "inner:exit",
             "outer:exit",
         ]
@@ -1807,5 +1801,53 @@ def test_custom_data_and_signal_wildcard_topics_raise_value_error(
 
             with pytest.raises(ValueError, match="invalid characters"):
                 component.unsubscribe_data(wildcard_type)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("component_type", [DataActor, Strategy, ExecutionAlgorithm])
+def test_publish_data_and_signal_allow_reentrant_mutable_calls(component_type: type) -> None:
+    """
+    Test publish_data and publish_signal release the PyO3 borrow.
+    """
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    component = component_type()
+    observed: list[str] = []
+
+    class ReentrantSignalValue:
+        def __str__(self) -> str:
+            component.unsubscribe_queue_state()
+            observed.append("str")
+            return "42"
+
+    class ListenerActor(DataActor):
+        def on_data(self, _data: object) -> None:
+            component.unsubscribe_queue_state()
+            observed.append("on_data")
+
+        def on_signal(self, signal: object) -> None:
+            component.unsubscribe_queue_state()
+            observed.append(f"on_signal:{signal.value}")
+
+    listener = ListenerActor()
+    engine.add_actor(listener)
+    if component_type is Strategy:
+        engine.add_strategy(component)
+    elif component_type is ExecutionAlgorithm:
+        engine.add_exec_algorithm(component)
+    else:
+        engine.add_actor(component)
+
+    data_type = DataType("ReentrantCustomData")
+    custom_data = nautilus_trader.model.CustomData(data_type, Signal("sig", "1", 1, 1))
+    try:
+        engine.run(streaming=True)
+        listener.subscribe_data(data_type)
+        listener.subscribe_signal("reentrant")
+
+        component.publish_data(data_type, custom_data)
+        component.publish_signal("reentrant", ReentrantSignalValue())
+
+        assert observed == ["on_data", "str", "on_signal:42"]
     finally:
         engine.dispose()

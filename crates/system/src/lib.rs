@@ -93,8 +93,8 @@ pub use controller::Controller;
 pub use event_store::{EventStoreFactory, KernelEventStore, RegisteredComponents};
 pub use kernel::NautilusKernel;
 pub use messages::{
-    ControllerCommand, CreateActor, CreateStrategy, RemoveActor, RemoveStrategy, StartActor,
-    StartStrategy, StopActor, StopStrategy,
+    ControllerCommand, CreateActor, CreateStrategy, RemoveActor, RemoveStrategy, ResumeActor,
+    ResumeStrategy, StartActor, StartStrategy, StopActor, StopStrategy,
 };
 #[cfg(feature = "python")]
 pub use python::{FactoryRegistry, get_global_pyo3_registry};

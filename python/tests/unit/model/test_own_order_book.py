@@ -301,3 +301,34 @@ def test_pprint(book: OrderBook) -> None:
     assert "bid_levels: 1" in result
     assert "ask_levels: 1" in result
     assert "1.00010" in result
+
+
+def test_own_order_book_grouping_and_pprint_overflow_raise_value_error(book: OwnOrderBook) -> None:
+    """
+    Test own order book grouping and pprint raise ValueError on Decimal overflow.
+    """
+    book.add(make_own_order(client_order_id="O-001", price="100.00"))
+    book.add(
+        make_own_order(side=OrderSide.SELL, price="101.00", client_order_id="O-002"),
+    )
+
+    tiny_group = Decimal("1e-28")
+    with pytest.raises(ValueError, match="overflow"):
+        book.bid_quantity(group_size=tiny_group)
+
+    with pytest.raises(ValueError, match="overflow"):
+        book.ask_quantity(group_size=tiny_group)
+
+    with pytest.raises(ValueError, match="overflow"):
+        book.pprint(3, tiny_group)
+
+    high_price_book = OwnOrderBook(book.instrument_id)
+    high_price_book.add(make_own_order(client_order_id="O-003", price="50000.00"))
+    high_price_book.add(
+        make_own_order(side=OrderSide.SELL, price="50001.00", client_order_id="O-004"),
+    )
+
+    for group_size in (Decimal(1) / Decimal(3), Decimal("0.1000000000000000055511151231")):
+        rendered = high_price_book.pprint(3, group_size)
+        assert "bid_levels: 1" in rendered
+        assert "ask_levels: 1" in rendered

@@ -40,6 +40,7 @@ use crate::{
             TardisOrderBookSnapshot5Record, TardisOrderBookSnapshot25Record, TardisQuoteRecord,
             TardisTradeRecord,
         },
+        validate_csv_precisions,
     },
 };
 
@@ -173,6 +174,7 @@ pub fn load_deltas<P: AsRef<Path>>(
     instrument_id: Option<InstrumentId>,
     limit: Option<usize>,
 ) -> Result<Vec<OrderBookDelta>, Box<dyn Error>> {
+    validate_csv_precisions(price_precision, size_precision)?;
     // Estimate capacity for Vec pre-allocation
     let estimated_capacity = limit.unwrap_or(1_000_000).min(10_000_000);
     let mut deltas: Vec<OrderBookDelta> = Vec::with_capacity(estimated_capacity);
@@ -319,6 +321,7 @@ pub fn load_depth_from_snapshot5<P: AsRef<Path>>(
     instrument_id: Option<InstrumentId>,
     limit: Option<usize>,
 ) -> Result<Vec<OrderBookDepth>, Box<dyn Error>> {
+    validate_csv_precisions(price_precision, size_precision)?;
     // Estimate capacity for Vec pre-allocation
     let estimated_capacity = limit.unwrap_or(1_000_000).min(10_000_000);
     let mut depths: Vec<OrderBookDepth> = Vec::with_capacity(estimated_capacity);
@@ -476,6 +479,7 @@ pub fn load_depth_from_snapshot25<P: AsRef<Path>>(
     instrument_id: Option<InstrumentId>,
     limit: Option<usize>,
 ) -> Result<Vec<OrderBookDepth>, Box<dyn Error>> {
+    validate_csv_precisions(price_precision, size_precision)?;
     // Estimate capacity for Vec pre-allocation
     let estimated_capacity = limit.unwrap_or(1_000_000).min(10_000_000);
     let mut depths: Vec<OrderBookDepth> = Vec::with_capacity(estimated_capacity);
@@ -607,6 +611,7 @@ pub fn load_quotes<P: AsRef<Path>>(
     instrument_id: Option<InstrumentId>,
     limit: Option<usize>,
 ) -> Result<Vec<QuoteTick>, Box<dyn Error>> {
+    validate_csv_precisions(price_precision, size_precision)?;
     // Estimate capacity for Vec pre-allocation
     let estimated_capacity = limit.unwrap_or(1_000_000).min(10_000_000);
     let mut quotes: Vec<QuoteTick> = Vec::with_capacity(estimated_capacity);
@@ -680,6 +685,7 @@ pub fn load_trades<P: AsRef<Path>>(
     instrument_id: Option<InstrumentId>,
     limit: Option<usize>,
 ) -> Result<Vec<TradeTick>, Box<dyn Error>> {
+    validate_csv_precisions(price_precision, size_precision)?;
     // Estimate capacity for Vec pre-allocation
     let estimated_capacity = limit.unwrap_or(1_000_000).min(10_000_000);
     let mut trades: Vec<TradeTick> = Vec::with_capacity(estimated_capacity);
@@ -791,6 +797,7 @@ pub fn load_options_chain<P: AsRef<Path>>(
     size_precision: Option<u8>,
     limit: Option<usize>,
 ) -> Result<Vec<Data>, Box<dyn Error>> {
+    validate_csv_precisions(price_precision, size_precision)?;
     let underlyings = normalize_underlying_filters(underlyings);
     let estimated_capacity = limit.unwrap_or(1_000_000).min(10_000_000);
     let mut records: Vec<TardisOptionsChainRecord> = Vec::with_capacity(estimated_capacity);

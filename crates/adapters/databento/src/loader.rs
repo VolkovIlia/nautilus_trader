@@ -42,7 +42,7 @@ use super::{
     types::{DatabentoImbalance, DatabentoPublisher, DatabentoStatistics, Dataset, PublisherId},
 };
 use crate::{
-    common::{build_publisher_venue_map, load_publishers},
+    common::load_publishers,
     decode::{
         DatabentoDecodeConfig, decode_instrument_def_msg, skip_glbx_outright_without_multiplier,
     },
@@ -155,18 +155,20 @@ impl DatabentoDataLoader {
         let publishers = load_publishers(filepath)?;
 
         let mut venue_dataset_map = IndexMap::new();
+        let mut publisher_venue_map = IndexMap::with_capacity(publishers.len());
 
         // Only insert a dataset if the venue key is not already in the map
         for publisher in &publishers {
-            let venue = Venue::from(publisher.venue.as_str());
+            let venue = Venue::new_checked(publisher.venue.as_str())?;
             let dataset = Dataset::from(publisher.dataset.as_str());
             venue_dataset_map.entry(venue).or_insert(dataset);
+            publisher_venue_map.insert(publisher.publisher_id, venue);
         }
 
         self.venue_dataset_map = venue_dataset_map;
         apply_default_venue_dataset_mappings(&mut self.venue_dataset_map);
 
-        self.publisher_venue_map = build_publisher_venue_map(&publishers);
+        self.publisher_venue_map = publisher_venue_map;
         self.publishers_map = publishers
             .into_iter()
             .map(|p| (p.publisher_id, p))

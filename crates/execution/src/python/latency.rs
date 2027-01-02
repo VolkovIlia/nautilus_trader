@@ -18,7 +18,7 @@
 use nautilus_common::messages::execution::TradingCommand;
 use nautilus_core::{
     DurationNanos, UnixNanos,
-    python::{clone_py_object, to_pynotimplemented_err, to_pytype_err},
+    python::{clone_py_object, to_pynotimplemented_err, to_pytype_err, to_pyvalue_err},
 };
 use pyo3::{
     IntoPyObjectExt,
@@ -167,13 +167,14 @@ impl StaticLatencyModel {
         insert_latency_nanos: u64,
         update_latency_nanos: u64,
         cancel_latency_nanos: u64,
-    ) -> Self {
-        Self::new(
+    ) -> PyResult<Self> {
+        Self::try_new(
             DurationNanos::new(base_latency_nanos),
             DurationNanos::new(insert_latency_nanos),
             DurationNanos::new(update_latency_nanos),
             DurationNanos::new(cancel_latency_nanos),
         )
+        .map_err(to_pyvalue_err)
     }
 
     fn __repr__(&self) -> String {

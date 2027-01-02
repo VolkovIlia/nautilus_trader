@@ -17,10 +17,11 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap, btree_map::IntoValues, hash_map::Entry},
+    collections::{BTreeMap, btree_map::IntoValues, hash_map::Entry},
     fmt::{Debug, Display},
 };
 
+use ahash::AHashMap;
 use nautilus_core::correctness::{CorrectnessError, CorrectnessResult};
 
 use crate::{
@@ -114,14 +115,13 @@ enum L1BatchState {
 
 /// Represents a ladder of price levels for one side of an order book.
 ///
-/// The standard hasher was faster than ahash for the L1 cache's clear-and-insert workload
-/// measured on 2026-11-02. See `crates/backtest/benches/BENCHMARKS.md`.
+/// The iteration order of `cache` varies between processes, so no result may depend on it.
 #[derive(Clone, Debug)]
 pub(crate) struct BookLadder {
     pub side: OrderSide,
     pub book_type: BookType,
     pub levels: BTreeMap<BookPrice, BookLevel>,
-    pub cache: HashMap<u64, BookPrice>,
+    pub cache: AHashMap<u64, BookPrice>,
     batch_state: L1BatchState,
 }
 
@@ -133,7 +133,7 @@ impl BookLadder {
             side,
             book_type,
             levels: BTreeMap::new(),
-            cache: HashMap::new(),
+            cache: AHashMap::new(),
             batch_state: L1BatchState::None,
         }
     }

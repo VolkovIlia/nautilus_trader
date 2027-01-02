@@ -244,6 +244,29 @@ Keep `[workspace.package].version` and the versions of all local dependencies in
 The release preflight on `master` and the crates.io publish script reject `-dev` in crate versions
 and local dependency requirements.
 
+### Update versions
+
+The script updates lockfiles offline, so populate the Cargo and uv caches first.
+
+On `develop`, run `update` with `--rust`, `--python`, or both. Review the diff before committing.
+Edit `RELEASES.md` separately.
+
+To prepare a release, remove the Rust `-dev` suffix and set the Python release version.
+
+```bash
+python3 scripts/ci/release-version.py update --rust 0.72.0 --python 2.0.0
+```
+
+After publication, set the next Rust development version and Python release version.
+
+```bash
+python3 scripts/ci/release-version.py update --rust 0.73.0-dev --python 2.1.0
+```
+
+- **Rust** updates the workspace and both Cargo lockfiles. Update the guide's `Cargo.toml` snippets
+  separately so they only reference published crates.
+- **Python** updates `python/pyproject.toml`, `python/uv.lock`, `NAUTILUS_VERSION`, and `version.json`.
+
 ## Crates.io publishing
 
 The `build` workflow publishes Cargo crates from the `publish-cargo-crates` job. The job uses
@@ -294,7 +317,7 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
 - [ ] Finalize `RELEASES.md`: review all items, remove empty sections
 - [ ] Check [Versioning](../getting_started/versioning.md) for notice periods, trading behavior changes,
   and data migrations
-- [ ] Remove `-dev` from the Rust crate [versions](#versioning) and refresh both lockfiles
+- [ ] [Update versions](#update-versions) to remove Rust `-dev` and refresh all three lockfiles
 - [ ] Check the release publish plan with `GITHUB_REF=refs/heads/master bash scripts/ci/publish-cargo-crates.sh --check`
 - [ ] Check the Python package and workspace crate [versions](#versioning) and run `make check-package-version`
 - [ ] Ensure crates.io Trusted Publishing is configured for every crate that CI publishes:
@@ -333,10 +356,9 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
 - [ ] Update the release date in `RELEASES.md` for the published version
 - [ ] Add horizontal separator `---` below the completed release
 - [ ] Add the next version template at the top of `RELEASES.md` (see below)
-- [ ] Set the next release version in `python/pyproject.toml` and `NAUTILUS_VERSION` in `crates/core/build.rs`
-- [ ] Set the next Rust crate [versions](#versioning) with `-dev` and refresh both lockfiles
+- [ ] [Update versions](#update-versions) for the next Python release and Rust development cycle (`-dev`)
 - [ ] Run `make check-package-version`
-- [ ] Bump crate versions in tutorial and how-to `Cargo.toml` snippets
+- [ ] Bump the published crate versions in tutorial and how-to `Cargo.toml` snippets
   (`docs/concepts/rust.md`, `docs/how_to/run_rust_backtest.md`,
   `docs/how_to/run_rust_live_trading.md`)
 

@@ -24,7 +24,8 @@ use rust_decimal::Decimal;
 use super::{BookLevel, BookPrice, OrderBook};
 #[cfg(feature = "defi")]
 pub use crate::defi::orderbook::{
-    get_avg_px_for_quantity, get_avg_px_qty_for_exposure, get_worst_px_for_quantity,
+    get_avg_px_for_quantity, get_avg_px_for_quantity_checked, get_avg_px_qty_for_exposure,
+    get_worst_px_for_quantity,
 };
 #[cfg(not(feature = "defi"))]
 use crate::types::{fixed::FIXED_SCALAR, quantity::QuantityRaw};
@@ -117,20 +118,55 @@ fn is_level_within_price(order_side: OrderSide, level_price: Price, limit_price:
 ///
 /// # Panics
 ///
-/// Panics if the calculated average price cannot be parsed as an `f64`.
+/// Panics if:
+/// - `qty` is undefined.
+/// - Summing raw level sizes or intermediate decimal arithmetic overflows.
+/// - The calculated average price cannot be represented as a finite `f64`.
 #[cfg(not(feature = "defi"))]
 #[must_use]
 pub fn get_avg_px_for_quantity(qty: Quantity, levels: &BTreeMap<BookPrice, BookLevel>) -> f64 {
+    get_avg_px_for_quantity_checked(qty, levels)
+        .expect("Failed to calculate average price for quantity")
+}
+
+/// Calculates the estimated average price for a specified quantity from a set of
+/// order book levels.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - `qty` is undefined.
+/// - Summing raw level sizes or intermediate decimal arithmetic overflows.
+/// - The calculated average price cannot be represented as a finite `f64`.
+#[cfg(not(feature = "defi"))]
+pub fn get_avg_px_for_quantity_checked(
+    qty: Quantity,
+    levels: &BTreeMap<BookPrice, BookLevel>,
+) -> anyhow::Result<f64> {
+    if qty.is_undefined() {
+        anyhow::bail!("Cannot calculate average price for undefined quantity");
+    }
+
     let mut cumulative_size_raw: QuantityRaw = 0;
     let mut cumulative_size = Decimal::ZERO;
     let mut cumulative_value = Decimal::ZERO;
 
     for (book_price, level) in levels {
-        let size_this_level = level.size_raw().min(qty.raw() - cumulative_size_raw);
+        let level_size_raw = level.size_raw_checked()?;
+        let size_this_level = level_size_raw.min(qty.raw() - cumulative_size_raw);
         let size_this_level_decimal = Quantity::raw_as_decimal(size_this_level);
         cumulative_size_raw += size_this_level;
-        cumulative_size += size_this_level_decimal;
-        cumulative_value += book_price.value.as_decimal() * size_this_level_decimal;
+        cumulative_size = cumulative_size
+            .checked_add(size_this_level_decimal)
+            .ok_or_else(|| anyhow::anyhow!("Decimal overflow when summing order book quantity"))?;
+        let level_value = book_price
+            .value
+            .as_decimal()
+            .checked_mul(size_this_level_decimal)
+            .ok_or_else(|| anyhow::anyhow!("Decimal overflow when multiplying level value"))?;
+        cumulative_value = cumulative_value
+            .checked_add(level_value)
+            .ok_or_else(|| anyhow::anyhow!("Decimal overflow when summing order book value"))?;
 
         if cumulative_size_raw >= qty.raw() {
             break;
@@ -138,12 +174,21 @@ pub fn get_avg_px_for_quantity(qty: Quantity, levels: &BTreeMap<BookPrice, BookL
     }
 
     if cumulative_size_raw == 0 {
-        0.0
+        Ok(0.0)
     } else {
-        (cumulative_value / cumulative_size)
+        let avg = cumulative_value
+            .checked_div(cumulative_size)
+            .ok_or_else(|| anyhow::anyhow!("Decimal overflow when dividing average price"))?;
+        let avg_f64 = avg
             .to_string()
             .parse::<f64>()
-            .expect("Decimal average price must parse as f64")
+            .map_err(|e| anyhow::anyhow!("Failed to parse Decimal average price as f64: {e}"))?;
+
+        if !avg_f64.is_finite() {
+            anyhow::bail!("Average price is not finite, was {avg_f64}");
+        }
+
+        Ok(avg_f64)
     }
 }
 

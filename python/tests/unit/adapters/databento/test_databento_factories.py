@@ -16,6 +16,7 @@
 Test databento factories behavior.
 """
 
+import json
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from unit.adapters.example_modules import load_example_module
 
 from nautilus_trader.adapters.databento import DatabentoDataClientConfig
 from nautilus_trader.adapters.databento import DatabentoDataClientFactory
+from nautilus_trader.adapters.databento import DatabentoDataLoader
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import TraderId
@@ -108,3 +110,37 @@ def publishers_filepath() -> Path:
     Return the publishers filepath.
     """
     return Path(__file__).resolve().parents[5] / "crates/adapters/databento/publishers.json"
+
+
+@pytest.mark.parametrize("bad_venue", ["", "GLBXé"])
+def test_databento_rejects_invalid_venue_in_config_and_publishers(
+    tmp_path: Path,
+    bad_venue: str,
+) -> None:
+    """
+    Test Databento rejects invalid venue strings in config and publishers JSON.
+    """
+    with pytest.raises(ValueError, match=r"invalid string|non-ASCII|empty"):
+        DatabentoDataClientConfig(
+            api_key=SMOKE_API_KEY,
+            publishers_filepath=publishers_filepath(),
+            venue_dataset_map={bad_venue: "GLBX.MDP3"},
+        )
+
+    bad_publishers = tmp_path / "bad_publishers.json"
+    bad_publishers.write_text(
+        json.dumps(
+            [
+                {
+                    "publisher_id": 1,
+                    "dataset": "GLBX.MDP3",
+                    "venue": bad_venue,
+                    "description": "invalid",
+                },
+            ],
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"error loading publishers\.json"):
+        DatabentoDataLoader(publishers_filepath=bad_publishers)

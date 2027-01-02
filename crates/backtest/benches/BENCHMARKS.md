@@ -210,6 +210,7 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-12-28 | Simulated L1 queue updates              |    95% CIs, <5% slowdown | 2.92% less typed passive run time      | Retained               |
 | 2027-01-02 | L2 depth level reuse                    |    95% CIs, <5% slowdown | 45.47% less 10-level refresh time      | Retained               |
 | 2027-01-02 | First-order replacement without hashing |    95% CIs, <5% slowdown | 15.17% less Deribit L2 replay time     | Retained               |
+| 2027-01-02 | Order ID cache ahash swap               |    95% CIs, <5% slowdown | 12.28% less Deribit L2 replay time     | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -911,6 +912,8 @@ and the canonical workload regressed. Reconsider only after a material hasher or
 dependency change, a toolchain change that alters standard-hash code generation, or a
 representative-workload change that grows the cache-insert share.
 
+The [January 2 comparison](#2027-01-02-order-id-cache-ahash-swap) retains the swap after timing L2 and L3 books.
+
 ### 2026-11-02: Empty command-queue fast path revaluation
 
 The 2026-08-30 command-queue profile left the empty fast path unimplemented because its
@@ -1557,6 +1560,89 @@ varied by more than the gain in single blocks. The first run gave -2.59%, -4.08%
   baseline includes that change. Each result uses six link layouts and averages the log ratios across
   them. Each layout has three blocks of fresh executable copies, or four in the repeat.
 - **Verification**: Book state matches the baseline every 997 deltas on both replays in each build.
+
+### 2027-01-02: Order ID cache ahash swap
+
+Replaying Deribit L2 deltas and NASDAQ L3 deltas takes 9% to 12% less time. Standard precision falls from 55 ns to
+48 ns per Deribit delta, and from 104 ns to 92 ns per NASDAQ delta.
+
+Each side of an `OrderBook` maps its order IDs to prices. This map now uses `ahash::AHashMap` instead of the standard
+`HashMap`.
+
+The [November 2 trial](#2026-11-02-rejected-l1-cache-map-ahash-swap) rejected the same swap after timing only L1 books,
+which then cleared and refilled the map on each update. These conditions have changed:
+
+- **Workload**: This comparison adds L2 and L3 books, which look up order IDs in the map as they apply deltas. L1 quotes
+  and trades have updated a matching entry without hashing
+  [since November 29](#2026-11-29-idle-matching-l1-order-cache-and-batch-registration).
+- **Versions**: Rust moved from 1.99.1 to 1.101.0, and `ahash` from 0.8.12 to 0.8.17. This comparison does not isolate
+  the effect of either.
+
+Changes in elapsed time, with 95% t intervals across link layouts:
+
+| Workload                          |                 Standard |           High precision | High precision and `defi` |
+| --------------------------------- | -----------------------: | -----------------------: | ------------------------: |
+| L2 deltas, Deribit replay         | -12.28% [-12.87, -11.69] |  -10.40% [-11.04, -9.76] |    -9.22% [-10.56, -7.86] |
+| L2 deltas, mixed actions          | -18.27% [-20.21, -16.28] | -13.09% [-13.81, -12.36] |   -10.33% [-11.07, -9.58] |
+| L3 deltas, NASDAQ replay          |  -11.59% [-13.56, -9.57] |   -9.48% [-11.81, -7.10] |    -9.21% [-11.45, -6.91] |
+| L3 cancel and add, 10-order queue | -29.40% [-30.57, -28.21] | -28.17% [-29.14, -27.18] |  -26.32% [-27.15, -25.49] |
+| 10-level refresh                  | -12.00% [-13.83, -10.12] |  -11.08% [-14.36, -7.67] |    -9.45% [-11.11, -7.75] |
+| First snapshot                    |    -8.46% [-9.78, -7.12] |    -8.22% [-9.08, -7.35] |     -7.77% [-8.69, -6.84] |
+| L1 refresh                        |    -7.77% [-9.63, -5.86] |    -5.38% [-6.71, -4.04] |     -3.40% [-4.58, -2.20] |
+| L1 deltas, price changes          | -17.84% [-20.69, -14.88] | -16.60% [-17.63, -15.57] |  -14.05% [-14.96, -13.13] |
+| L1 deltas, size changes           | -42.31% [-43.05, -41.56] | -36.47% [-37.85, -35.06] |  -32.39% [-34.91, -29.78] |
+| L1 quote                          |    +1.36% [-1.09, +3.87] |    -0.50% [-2.86, +1.92] |     -1.70% [-2.82, -0.56] |
+| L1 trade                          |    +0.78% [-1.90, +3.54] |    +1.36% [-0.21, +2.96] |     -0.68% [-1.70, +0.34] |
+
+**L1 repeat**: The L1 quote and trade rows show a repeat with 72 blocks per build. In the first run, the upper bounds
+for L1 trades were 5.73% in standard precision and 9.46% with `defi`, which did not rule out a 5% slowdown. The
+first-run estimates for both rows ranged from -1.56% to +1.17%. Every upper bound in the repeat is below 4%.
+
+**Canonical backtest**: Neither case shows a confirmed change. The replay-only case regressed by 4.27% in the November
+trial.
+
+| Canonical backtest, standard precision |                Change |            A/A change |     Third copy change |
+| -------------------------------------- | --------------------: | --------------------: | --------------------: |
+| Replay only                            | -0.28% [-2.09, +1.57] | -0.11% [-1.24, +1.02] | +0.10% [-0.90, +1.11] |
+| Passive limit orders                   | +0.60% [-1.78, +3.03] | -0.58% [-2.14, +1.00] | +0.75% [-0.52, +2.04] |
+
+**Baseline controls**: A/A compares the second baseline copy with the first. The third copy is also an unchanged
+baseline. It and the candidate are each compared with the mean of the first two copies.
+
+| Comparison of identical baseline copies |              Standard |        High precision | High precision and `defi` |
+| --------------------------------------- | --------------------: | --------------------: | ------------------------: |
+| Deribit replay, A/A change              | -0.50% [-1.30, +0.31] | +0.27% [-0.61, +1.15] |     +0.05% [-0.53, +0.64] |
+| Deribit replay, A/A range               |      -5.83% to +1.50% |      -2.52% to +4.41% |          -2.70% to +4.16% |
+| Deribit replay, third copy change       | -0.23% [-0.64, +0.19] | +0.00% [-0.79, +0.79] |     -0.19% [-0.80, +0.43] |
+| Deribit replay, third copy range        |      -3.30% to +3.40% |      -2.27% to +3.95% |          -1.30% to +3.47% |
+| NASDAQ replay, A/A change               | -1.16% [-3.98, +1.75] | -0.32% [-1.99, +1.37] |     -0.15% [-3.07, +2.85] |
+| NASDAQ replay, A/A range                |     -17.61% to +9.25% |     -8.70% to +18.16% |         -13.82% to +6.56% |
+| NASDAQ replay, third copy change        | -2.31% [-3.92, -0.67] | -1.03% [-2.38, +0.35] |     +0.10% [-1.73, +1.97] |
+| NASDAQ replay, third copy range         |      -8.69% to +4.03% |     -14.00% to +6.86% |         -9.29% to +12.88% |
+
+Range rows cover single blocks. Every A/A interval includes zero, for all workloads and the canonical cases. The
+third-copy interval excludes zero for three results:
+
+- NASDAQ replay, standard precision: -2.31% [-3.92%, -0.67%]
+- L2 mixed actions, standard precision: -0.69% [-1.22%, -0.16%]
+- L3 cancel and add, high precision: -0.55% [-1.01%, -0.09%]
+
+The comparison used these conditions:
+
+- **Ordering**: The map's iteration order varies between processes, as it did with the standard hasher. Price levels and
+  the orders within them keep their order in separate structures, so neither depends on the map.
+- **Inputs**: The replays use the same deltas as
+  [first-order replacement without hashing](#2027-01-02-first-order-replacement-without-hashing).
+- **Method**: A standalone program, kept outside the repository, replays the inputs through the public `OrderBook`
+  methods. The build profile and host match the [L2 depth level reuse](#2027-01-02-l2-depth-level-reuse) entry. The
+  baseline is revision `ac03a2d22e1f542bda9f5dece7b24b8fe32196f0`.
+- **Timing**: Each result averages the log ratios across six link layouts. Each layout has four blocks of fresh
+  executable copies, or six for L1 deltas and 12 in the L1 repeat.
+- **L1 deltas**: Each quote arrives as one `Update` delta per side, with the same order ID each time. Either both prices
+  change on every quote, or only the sizes do.
+- **Canonical cases**: These are the `run_preloaded` cases `replay_only` and `passive_limit_orders`, with ASLR disabled.
+- **Verification**: Book state matches the baseline every 997 deltas on both replays in each build, in six separate
+  processes per replay and build. Each process seeds its hasher differently.
 
 ## v1.231.0 and v2 comparison
 

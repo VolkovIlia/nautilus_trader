@@ -38,6 +38,7 @@ from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import SimulationModule
 from nautilus_trader.backtest import SimulationModuleContext
+from nautilus_trader.common import ComponentState
 from nautilus_trader.common import ImportableActorConfig
 from nautilus_trader.execution import BestPriceFillModel
 from nautilus_trader.execution import MakerTakerFeeModel
@@ -106,13 +107,18 @@ from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import TwapAlgorithm
 from tests.providers import TestInstrumentProvider
 from tests.unit.common.actor import ActorLifecycleController
+from tests.unit.common.actor import ActorResumeController
+from tests.unit.common.actor import ComponentStateObserverActor
 from tests.unit.common.actor import ConfiguredIdProbeStrategy
 from tests.unit.common.actor import ControllerCreatedActor
 from tests.unit.common.actor import ControllerCreatedStrategy
 from tests.unit.common.actor import CustomFieldStrategyCreatingController
 from tests.unit.common.actor import NonStartingStrategyCreatingController
+from tests.unit.common.actor import ResumableControllerActor
+from tests.unit.common.actor import ResumableControllerStrategy
 from tests.unit.common.actor import StrategyCreatingController
 from tests.unit.common.actor import StrategyLifecycleController
+from tests.unit.common.actor import StrategyResumeController
 from tests.unit.common.actor import TestControllerConfig
 
 
@@ -945,6 +951,226 @@ def test_importable_controller_drives_strategy_lifecycle() -> None:
     engine.dispose()
 
 
+def test_importable_controller_resumes_actors_and_emits_ordered_events() -> None:
+    """
+    Test importable controller resumes stopped and degraded actors and handles errors.
+    """
+    ActorResumeController.reset()
+    ResumableControllerActor.reset()
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            controller=ImportableControllerConfig(
+                controller_path="tests.unit.common.actor:ActorResumeController",
+                config_path="tests.unit.common.actor:TestControllerConfig",
+                config={"actor_id": "Controller-001"},
+            ),
+        ),
+    )
+
+    engine.run()
+
+    stopped_name = "ResumeActorStopped-001"
+    degraded_name = "ResumeActorDegraded-002"
+    failing_name = "ResumeActorFailing-003"
+    reentrant_name = "ResumeActorReentrantStop-004"
+
+    assert ResumableControllerActor.counts[stopped_name] == {
+        "start": 1,
+        "stop": 2,
+        "degrade": 0,
+        "resume": 1,
+    }
+    assert ResumableControllerActor.counts[degraded_name] == {
+        "start": 1,
+        "stop": 1,
+        "degrade": 1,
+        "resume": 1,
+    }
+    assert ResumableControllerActor.counts[failing_name] == {
+        "start": 1,
+        "stop": 2,
+        "degrade": 0,
+        "resume": 1,
+    }
+    assert ResumableControllerActor.counts[reentrant_name] == {
+        "start": 1,
+        "stop": 2,
+        "degrade": 0,
+        "resume": 1,
+    }
+
+    assert ResumableControllerActor.resumed_tokens == {
+        stopped_name: f"token:{stopped_name}",
+        degraded_name: f"token:{degraded_name}",
+        failing_name: f"token:{failing_name}",
+        reentrant_name: f"token:{reentrant_name}",
+    }
+
+    errors = ActorResumeController.errors
+    assert "Cannot resume actor, UnknownActor-999 not found" in errors["unknown"]
+    assert "READY -> RESUME" in errors["ready"]
+    assert "RUNNING -> RESUME" in errors["running"]
+    assert "RUNNING -> RESUME" in errors["repeated"]
+    assert f"Cannot resume actor, {stopped_name} not found" in errors["removed"]
+    assert "simulated python actor on_resume failure" in errors["hook_failure"]
+    assert "STOPPED -> RESUME_COMPLETED" in errors["reentrant_stop"]
+
+    assert ComponentStateObserverActor.events[stopped_name] == [
+        ComponentState.READY,
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+        ComponentState.RESUMING,
+        ComponentState.RUNNING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+        ComponentState.DISPOSING,
+        ComponentState.DISPOSED,
+    ]
+    assert ComponentStateObserverActor.events[degraded_name] == [
+        ComponentState.READY,
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+        ComponentState.DEGRADING,
+        ComponentState.DEGRADED,
+        ComponentState.RESUMING,
+        ComponentState.RUNNING,
+    ]
+    assert ComponentStateObserverActor.events[failing_name] == [
+        ComponentState.READY,
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+        ComponentState.RESUMING,
+    ]
+    assert ComponentStateObserverActor.events[reentrant_name] == [
+        ComponentState.READY,
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+        ComponentState.RESUMING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+    ]
+    engine.dispose()
+
+
+def test_importable_controller_resumes_strategies_and_emits_ordered_events() -> None:
+    """
+    Test importable controller resumes stopped and degraded strategies.
+    """
+    StrategyResumeController.reset()
+    ResumableControllerStrategy.reset()
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            controller=ImportableControllerConfig(
+                controller_path="tests.unit.common.actor:StrategyResumeController",
+                config_path="tests.unit.common.actor:TestControllerConfig",
+                config={"actor_id": "Controller-001"},
+            ),
+        ),
+    )
+
+    engine.run()
+
+    stopped_name = "ResumeStopped-001"
+    degraded_name = "ResumeDegraded-002"
+    failing_name = "ResumeFailing-003"
+    reentrant_name = "ResumeReentrantStop-004"
+
+    assert ResumableControllerStrategy.counts[stopped_name] == {
+        "start": 1,
+        "stop": 2,
+        "degrade": 0,
+        "resume": 1,
+    }
+    assert ResumableControllerStrategy.counts[degraded_name] == {
+        "start": 1,
+        "stop": 1,
+        "degrade": 1,
+        "resume": 1,
+    }
+    assert ResumableControllerStrategy.counts[failing_name] == {
+        "start": 1,
+        "stop": 2,
+        "degrade": 0,
+        "resume": 1,
+    }
+    assert ResumableControllerStrategy.counts[reentrant_name] == {
+        "start": 1,
+        "stop": 2,
+        "degrade": 0,
+        "resume": 1,
+    }
+
+    assert ResumableControllerStrategy.resumed_tokens == {
+        stopped_name: f"token:{stopped_name}",
+        degraded_name: f"token:{degraded_name}",
+        failing_name: f"token:{failing_name}",
+        reentrant_name: f"token:{reentrant_name}",
+    }
+
+    errors = StrategyResumeController.errors
+    assert "Cannot resume strategy, UnknownStrategy-999 not found" in errors["unknown"]
+    assert "READY -> RESUME" in errors["ready"]
+    assert "RUNNING -> RESUME" in errors["running"]
+    assert "RUNNING -> RESUME" in errors["repeated"]
+    assert f"Cannot resume strategy, {stopped_name} not found" in errors["removed"]
+    assert "simulated python on_resume failure" in errors["hook_failure"]
+    assert "STOPPED -> RESUME_COMPLETED" in errors["reentrant_stop"]
+
+    assert ComponentStateObserverActor.events[stopped_name] == [
+        ComponentState.READY,
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+        ComponentState.RESUMING,
+        ComponentState.RUNNING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+        ComponentState.DISPOSING,
+        ComponentState.DISPOSED,
+    ]
+    assert ComponentStateObserverActor.events[degraded_name] == [
+        ComponentState.READY,
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+        ComponentState.DEGRADING,
+        ComponentState.DEGRADED,
+        ComponentState.RESUMING,
+        ComponentState.RUNNING,
+    ]
+    assert ComponentStateObserverActor.events[failing_name] == [
+        ComponentState.READY,
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+        ComponentState.RESUMING,
+    ]
+    assert ComponentStateObserverActor.events[reentrant_name] == [
+        ComponentState.READY,
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+        ComponentState.RESUMING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+    ]
+    engine.dispose()
+
+
 def test_importable_controller_rejects_non_controller_class() -> None:
     """
     Test importable controller rejects non controller class.
@@ -970,12 +1196,16 @@ def test_importable_controller_rejects_non_controller_class() -> None:
         ("start_actor_from_id", ActorId("Actor-001")),
         ("stop_actor", ActorId("Actor-001")),
         ("stop_actor_from_id", ActorId("Actor-001")),
+        ("resume_actor", ActorId("Actor-001")),
+        ("resume_actor_from_id", ActorId("Actor-001")),
         ("remove_actor", ActorId("Actor-001")),
         ("remove_actor_from_id", ActorId("Actor-001")),
         ("start_strategy", StrategyId("Strategy-001")),
         ("start_strategy_from_id", StrategyId("Strategy-001")),
         ("stop_strategy", StrategyId("Strategy-001")),
         ("stop_strategy_from_id", StrategyId("Strategy-001")),
+        ("resume_strategy", StrategyId("Strategy-001")),
+        ("resume_strategy_from_id", StrategyId("Strategy-001")),
         ("market_exit_strategy", StrategyId("Strategy-001")),
         ("market_exit_strategy_from_id", StrategyId("Strategy-001")),
         ("remove_strategy", StrategyId("Strategy-001")),

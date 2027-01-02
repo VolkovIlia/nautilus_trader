@@ -370,25 +370,25 @@ impl OrderBook {
     /// Groups bid quantities by price into buckets, limited by depth.
     #[pyo3(name = "group_bids")]
     #[pyo3(signature = (group_size, depth=None))]
-    #[must_use]
     pub fn py_group_bids(
         &self,
         group_size: Decimal,
         depth: Option<usize>,
-    ) -> IndexMap<Decimal, Decimal> {
-        self.group_bids(group_size, depth)
+    ) -> PyResult<IndexMap<Decimal, Decimal>> {
+        self.group_bids_checked(group_size, depth)
+            .map_err(to_pyvalue_err)
     }
 
     /// Groups ask quantities by price into buckets, limited by depth.
     #[pyo3(name = "group_asks")]
     #[pyo3(signature = (group_size, depth=None))]
-    #[must_use]
     pub fn py_group_asks(
         &self,
         group_size: Decimal,
         depth: Option<usize>,
-    ) -> IndexMap<Decimal, Decimal> {
-        self.group_asks(group_size, depth)
+    ) -> PyResult<IndexMap<Decimal, Decimal>> {
+        self.group_asks_checked(group_size, depth)
+            .map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "bids_filtered_to_dict")]
@@ -452,14 +452,15 @@ impl OrderBook {
     ) -> PyResult<IndexMap<Decimal, Decimal>> {
         validate_accepted_buffer(accepted_buffer_ns, ts_now).map_err(to_pyvalue_err)?;
         let status_set: Option<AHashSet<OrderStatus>> = status.map(|s| s.into_iter().collect());
-        Ok(self.group_bids_filtered(
+        self.group_bids_filtered_checked(
             group_size,
             depth,
             own_book,
             status_set.as_ref(),
             accepted_buffer_ns,
             ts_now,
-        ))
+        )
+        .map_err(to_pyvalue_err)
     }
 
     /// Groups ask quantities into price buckets, truncating to a maximum depth, excluding own orders.
@@ -481,14 +482,15 @@ impl OrderBook {
     ) -> PyResult<IndexMap<Decimal, Decimal>> {
         validate_accepted_buffer(accepted_buffer_ns, ts_now).map_err(to_pyvalue_err)?;
         let status_set: Option<AHashSet<OrderStatus>> = status.map(|s| s.into_iter().collect());
-        Ok(self.group_asks_filtered(
+        self.group_asks_filtered_checked(
             group_size,
             depth,
             own_book,
             status_set.as_ref(),
             accepted_buffer_ns,
             ts_now,
-        ))
+        )
+        .map_err(to_pyvalue_err)
     }
 
     /// Returns a filtered `OrderBook` view with own sizes subtracted from public levels.
@@ -560,8 +562,9 @@ impl OrderBook {
 
     /// Calculates the average price to fill the specified quantity.
     #[pyo3(name = "get_avg_px_for_quantity")]
-    fn py_get_avg_px_for_quantity(&self, qty: Quantity, order_side: OrderSide) -> f64 {
-        self.get_avg_px_for_quantity(qty, order_side)
+    fn py_get_avg_px_for_quantity(&self, qty: Quantity, order_side: OrderSide) -> PyResult<f64> {
+        self.get_avg_px_for_quantity_checked(qty, order_side)
+            .map_err(to_pyvalue_err)
     }
 
     /// Calculates the worst (last-touched) price to fill the specified quantity.
@@ -667,8 +670,9 @@ impl OrderBook {
     /// Return a formatted string representation of the order book.
     #[pyo3(name = "pprint")]
     #[pyo3(signature = (num_levels=3, group_size=None))]
-    fn py_pprint(&self, num_levels: usize, group_size: Option<Decimal>) -> String {
-        self.pprint(num_levels, group_size)
+    fn py_pprint(&self, num_levels: usize, group_size: Option<Decimal>) -> PyResult<String> {
+        self.pprint_checked(num_levels, group_size)
+            .map_err(to_pyvalue_err)
     }
 }
 

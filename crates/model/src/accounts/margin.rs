@@ -61,7 +61,7 @@ use crate::{
     position::{Position, amount, decimal_quotient, rounded_quotient},
     types::{
         AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
-        fixed::FIXED_PRECISION,
+        fixed::{FIXED_PRECISION, raw_scales_match},
         money::{MONEY_RAW_MAX, MONEY_RAW_MIN, MoneyRaw},
     },
 };
@@ -473,6 +473,98 @@ impl MarginAccount {
         self.clear_margin_component(instrument_id, MarginComponent::Maintenance);
     }
 
+    /// Updates the initial margin for the specified instrument.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `margin_initial` is negative, its currency does not match
+    /// an existing margin balance for `instrument_id`, or its currency raw scale is
+    /// incompatible with existing margins or balances in that currency.
+    pub fn update_initial_margin_checked(
+        &mut self,
+        instrument_id: InstrumentId,
+        margin_initial: Money,
+    ) -> anyhow::Result<()> {
+        self.update_margin_component_checked(
+            instrument_id,
+            margin_initial,
+            MarginComponent::Initial,
+        )
+    }
+
+    /// Updates the maintenance margin for the specified instrument.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `margin_maintenance` is negative, its currency does not match
+    /// an existing margin balance for `instrument_id`, or its currency raw scale is
+    /// incompatible with existing margins or balances in that currency.
+    pub fn update_maintenance_margin_checked(
+        &mut self,
+        instrument_id: InstrumentId,
+        margin_maintenance: Money,
+    ) -> anyhow::Result<()> {
+        self.update_margin_component_checked(
+            instrument_id,
+            margin_maintenance,
+            MarginComponent::Maintenance,
+        )
+    }
+
+    fn update_margin_component_checked(
+        &mut self,
+        instrument_id: InstrumentId,
+        amount: Money,
+        component: MarginComponent,
+    ) -> anyhow::Result<()> {
+        if amount.raw < 0 {
+            anyhow::bail!("Margin amount cannot be negative, was {amount}");
+        }
+
+        if let Some(existing) = self.margins.get(&instrument_id)
+            && existing.currency != amount.currency
+        {
+            anyhow::bail!(
+                "Margin currency {} does not match existing currency {} for {instrument_id}",
+                amount.currency,
+                existing.currency
+            );
+        }
+
+        if let Some(balance) = self.balances.get(&amount.currency)
+            && !raw_scales_match(balance.currency.precision, amount.currency.precision)
+        {
+            anyhow::bail!(
+                "Margin currency precision {} does not match account balance raw scale precision {} for {}",
+                amount.currency.precision,
+                balance.currency.precision,
+                amount.currency
+            );
+        }
+
+        if let Some(existing_scale) = self
+            .margins_in(amount.currency)
+            .flat_map(|m| {
+                [
+                    m.currency.precision,
+                    m.initial.currency.precision,
+                    m.maintenance.currency.precision,
+                ]
+            })
+            .find(|precision| !raw_scales_match(*precision, amount.currency.precision))
+        {
+            anyhow::bail!(
+                "Margin currency precision {} does not match existing margin raw scale precision {} for {}",
+                amount.currency.precision,
+                existing_scale,
+                amount.currency
+            );
+        }
+
+        self.update_margin_component(instrument_id, amount, component);
+        Ok(())
+    }
+
     fn update_margin_component(
         &mut self,
         instrument_id: InstrumentId,
@@ -728,12 +820,12 @@ impl MarginAccount {
             clamp_money_raw,
         );
 
-        // Clamp margin to total balance if it would result in negative free balance.
-        // This can occur transiently when venue and client state are out of sync.
-        // Locked margin must never be negative (even if total balance is negative).
-        let mut total_margin = Money::from_raw(total_margin, currency);
+        // Clamp margin to [0, max(total, 0)] so locked margin is never negative and cannot
+        // exceed total balance when venue and client state are transiently out of sync.
+        let zero = Money::zero(currency);
+        let mut total_margin = Money::from_raw(total_margin, currency).max(zero);
         if total_margin > total {
-            total_margin = total.max(Money::zero(currency));
+            total_margin = total.max(zero);
         }
 
         let total_free = total - total_margin;
@@ -2735,5 +2827,98 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after, Money::from("200 USDT"));
+    }
+
+    #[rstest]
+    fn test_update_margins_checked_rejects_negative_and_currency_mismatch(
+        mut margin_account: MarginAccount,
+        currency_pair_btcusdt: CurrencyPair,
+    ) {
+        let instrument_id = currency_pair_btcusdt.id;
+        assert!(
+            margin_account
+                .update_initial_margin_checked(instrument_id, Money::from("-10 USD"))
+                .is_err()
+        );
+        assert!(
+            margin_account
+                .update_maintenance_margin_checked(instrument_id, Money::from("-10 USD"))
+                .is_err()
+        );
+
+        margin_account
+            .update_initial_margin_checked(instrument_id, Money::from("100 USD"))
+            .unwrap();
+        assert!(
+            margin_account
+                .update_initial_margin_checked(instrument_id, Money::from("100 EUR"))
+                .is_err()
+        );
+        assert!(
+            margin_account
+                .update_maintenance_margin_checked(instrument_id, Money::from("50 EUR"))
+                .is_err()
+        );
+        assert_eq!(
+            margin_account.initial_margin(instrument_id),
+            Money::from("100 USD")
+        );
+
+        // Negative margin in internal state must clamp locked balance to zero rather than panic
+        let eur_instrument = InstrumentId::from("EUR/USD.SIM");
+        margin_account.update_initial_margin(eur_instrument, Money::from("-10 EUR"));
+        let balance = margin_account.balance_locking_margins(Money::from("1000 EUR"));
+        assert_eq!(balance.locked, Money::from("0 EUR"));
+        assert_eq!(balance.free, Money::from("1000 EUR"));
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_update_margins_checked_rejects_mixed_component_scales_without_mutating() {
+        let usd_standard = Currency::USD();
+        let usd_high_scale = Currency::new("USD", 17, 840, "USD", crate::enums::CurrencyType::Fiat);
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+
+        let mixed_margin = MarginBalance::new(
+            Money::from("1.00 USD"),
+            Money::from_raw(10_i128.pow(17), usd_high_scale),
+            Some(instrument_id),
+        );
+
+        let initial_balance = AccountBalance::new(
+            Money::from("1000.00 USD"),
+            Money::from("2.00 USD"),
+            Money::from("998.00 USD"),
+        );
+
+        let state = AccountState::new(
+            AccountId::from("SIM-003"),
+            AccountType::Margin,
+            vec![initial_balance],
+            vec![mixed_margin],
+            true,
+            nautilus_core::UUID4::new(),
+            0.into(),
+            0.into(),
+            Some(usd_standard),
+        );
+
+        let mut account = MarginAccount::new(state, true);
+
+        assert!(
+            account
+                .update_initial_margin_checked(instrument_id, Money::from("1.00 USD"))
+                .is_err()
+        );
+        assert!(
+            account
+                .update_maintenance_margin_checked(
+                    instrument_id,
+                    Money::from_raw(10_i128.pow(17), usd_high_scale),
+                )
+                .is_err()
+        );
+        assert_eq!(account.balance(Some(usd_standard)), Some(&initial_balance));
+        assert_eq!(account.margin(&instrument_id), Some(mixed_margin));
     }
 }

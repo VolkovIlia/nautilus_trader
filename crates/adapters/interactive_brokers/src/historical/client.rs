@@ -323,31 +323,15 @@ impl HistoricalInteractiveBrokersClient {
             TradingHours::Extended
         };
 
+        let parsed_bar_specs: Vec<BarSpecification> = bar_specifications
+            .iter()
+            .map(|spec| parse_bar_specification(spec))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
         let mut all_bars = Vec::new();
 
         for contract in all_contracts {
-            for bar_spec_str in &bar_specifications {
-                // Parse bar spec (e.g., "1-HOUR-LAST")
-                let parts: Vec<&str> = bar_spec_str.split('-').collect();
-                if parts.len() != 3 {
-                    anyhow::bail!("Invalid bar specification format: {bar_spec_str}");
-                }
-
-                let step = parts[0].parse::<usize>()?;
-                let aggregation = parts[1].to_lowercase();
-                let price_type = parts[2].to_uppercase();
-                let price_type = PriceType::from_str(&price_type)
-                    .with_context(|| format!("Invalid bar price type: {}", parts[2]))?;
-
-                let bar_spec = match aggregation.as_str() {
-                    "second" => BarSpecification::new(step, BarAggregation::Second, price_type),
-                    "minute" => BarSpecification::new(step, BarAggregation::Minute, price_type),
-                    "hour" => BarSpecification::new(step, BarAggregation::Hour, price_type),
-                    "day" => BarSpecification::new(step, BarAggregation::Day, price_type),
-                    "week" => BarSpecification::new(step, BarAggregation::Week, price_type),
-                    _ => anyhow::bail!("Unsupported aggregation: {aggregation}"),
-                };
-
+            for &bar_spec in &parsed_bar_specs {
                 let instrument_id = self.resolve_instrument_id(&contract).await?;
                 let bar_type_with_id =
                     BarType::new(instrument_id, bar_spec, AggregationSource::External);
@@ -841,10 +825,14 @@ impl HistoricalInteractiveBrokersClient {
             } else {
                 // Convert contract to instrument ID using provider's venue determination
                 // This matches Python's logic: venue = instrument_provider.determine_venue_from_contract(contract)
-                let venue = self.instrument_provider.determine_venue(&contract, None);
                 self.instrument_provider
-                    .instrument_id_from_contract(&contract, venue)
+                    .determine_venue_checked(&contract, None)
                     .ok()
+                    .and_then(|venue| {
+                        self.instrument_provider
+                            .instrument_id_from_contract(&contract, venue)
+                            .ok()
+                    })
             };
 
             if let Some(instrument_id) = instrument_id {
@@ -900,11 +888,15 @@ impl HistoricalInteractiveBrokersClient {
             return Ok(instrument_id);
         }
 
-        let venue = self.instrument_provider.determine_venue(contract, None);
         let parsed = self
             .instrument_provider
-            .instrument_id_from_contract(contract, venue)
-            .ok();
+            .determine_venue_checked(contract, None)
+            .ok()
+            .and_then(|venue| {
+                self.instrument_provider
+                    .instrument_id_from_contract(contract, venue)
+                    .ok()
+            });
 
         if let Some(instrument_id) = parsed {
             return Ok(instrument_id);
@@ -924,6 +916,48 @@ impl HistoricalInteractiveBrokersClient {
             contract.security_type,
             contract.exchange
         );
+    }
+}
+
+pub(crate) fn parse_bar_specification(bar_spec_str: &str) -> anyhow::Result<BarSpecification> {
+    let parts: Vec<&str> = bar_spec_str.split('-').collect();
+    if parts.len() != 3 {
+        anyhow::bail!("Invalid bar specification format: {bar_spec_str}");
+    }
+
+    let step = parts[0].parse::<usize>()?;
+    let aggregation = parts[1].to_lowercase();
+    let price_type = parts[2].to_uppercase();
+    let price_type = PriceType::from_str(&price_type)
+        .with_context(|| format!("Invalid bar price type: {}", parts[2]))?;
+
+    match aggregation.as_str() {
+        "second" => Ok(BarSpecification::new_checked(
+            step,
+            BarAggregation::Second,
+            price_type,
+        )?),
+        "minute" => Ok(BarSpecification::new_checked(
+            step,
+            BarAggregation::Minute,
+            price_type,
+        )?),
+        "hour" => Ok(BarSpecification::new_checked(
+            step,
+            BarAggregation::Hour,
+            price_type,
+        )?),
+        "day" => Ok(BarSpecification::new_checked(
+            step,
+            BarAggregation::Day,
+            price_type,
+        )?),
+        "week" => Ok(BarSpecification::new_checked(
+            step,
+            BarAggregation::Week,
+            price_type,
+        )?),
+        _ => anyhow::bail!("Unsupported aggregation: {aggregation}"),
     }
 }
 
@@ -1030,5 +1064,49 @@ mod tests {
             error.downcast_ref::<ConfigError>(),
             Some(&ConfigError::duplicate("load_contracts", None))
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_request_bars_rejects_zero_step_bar_spec() {
+        let mut exchanges: Vec<_> = serde_json::from_str(include_str!(
+            "../../test_data/historical_bar_responses.json"
+        ))
+        .unwrap();
+        // Keep only the Start API handshake exchange; no bar request should be sent
+        exchanges.truncate(1);
+
+        let result = with_ib_replay(exchanges, async |ib| {
+            let provider = Arc::new(
+                InteractiveBrokersInstrumentProvider::new(
+                    InteractiveBrokersInstrumentProviderConfig::default(),
+                )
+                .unwrap(),
+            );
+
+            provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
+            let client = HistoricalInteractiveBrokersClient::new(ib, provider);
+
+            let contract = Contract {
+                contract_id: 265_598,
+                ..Contract::stock("AAPL").build()
+            };
+
+            client
+                .request_bars(
+                    vec!["0-SECOND-LAST"],
+                    "2026-09-24T12:40:00Z".parse().unwrap(),
+                    Some("2026-09-24T12:00:01Z".parse().unwrap()),
+                    None,
+                    Some(vec![contract]),
+                    None,
+                    false,
+                    3,
+                )
+                .await
+        })
+        .await;
+
+        assert!(result.is_err());
     }
 }

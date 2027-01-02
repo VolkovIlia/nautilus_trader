@@ -15,7 +15,9 @@
 
 use nautilus_common::python::config_error_to_pyvalue_err;
 use nautilus_core::{python::to_pyvalue_err, string::secret::SecretString};
-use nautilus_model::{data::BarSpecification, identifiers::InstrumentId};
+use nautilus_model::{
+    data::BarSpecification, identifiers::InstrumentId, types::fixed::check_fixed_precision,
+};
 use pyo3::prelude::*;
 use ustr::Ustr;
 
@@ -39,6 +41,8 @@ impl TardisInstrumentMiniInfo {
         price_precision: u8,
         size_precision: u8,
     ) -> PyResult<Self> {
+        check_fixed_precision(price_precision).map_err(to_pyvalue_err)?;
+        check_fixed_precision(size_precision).map_err(to_pyvalue_err)?;
         let exchange: TardisExchange = exchange.parse().map_err(to_pyvalue_err)?;
         Ok(Self::new(
             instrument_id,

@@ -97,49 +97,121 @@ pub fn fx_local_from_utc(session: ForexSession, time_now: Timestamp) -> Zoned {
 }
 
 /// Returns the next session start time in UTC.
+///
+/// # Panics
+///
+/// Panics if the resulting session boundary falls outside the representable timestamp range.
 #[must_use]
 pub fn fx_next_start(session: ForexSession, time_now: Timestamp) -> Timestamp {
+    fx_next_start_checked(session, time_now).expect("FX session boundary must be representable")
+}
+
+/// Returns the next session start time in UTC, or `time_now` when it already matches a weekday
+/// session start.
+///
+/// # Errors
+///
+/// Returns an error if advancing to the next session boundary exceeds the representable
+/// date or timestamp range.
+pub fn fx_next_start_checked(
+    session: ForexSession,
+    time_now: Timestamp,
+) -> anyhow::Result<Timestamp> {
     let local_now = fx_local_from_utc(session, time_now);
     let (start_time, _) = session.session_times();
 
-    fx_next_boundary(&local_now, start_time)
+    fx_next_boundary_checked(&local_now, start_time)
 }
 
 /// Returns the previous session start time in UTC.
+///
+/// # Panics
+///
+/// Panics if the resulting session boundary falls outside the representable timestamp range.
 #[must_use]
 pub fn fx_prev_start(session: ForexSession, time_now: Timestamp) -> Timestamp {
+    fx_prev_start_checked(session, time_now).expect("FX session boundary must be representable")
+}
+
+/// Returns the previous session start time in UTC, or `time_now` when it already matches a weekday
+/// session start.
+///
+/// # Errors
+///
+/// Returns an error if stepping back to the previous session boundary falls outside the
+/// representable date or timestamp range.
+pub fn fx_prev_start_checked(
+    session: ForexSession,
+    time_now: Timestamp,
+) -> anyhow::Result<Timestamp> {
     let local_now = fx_local_from_utc(session, time_now);
     let (start_time, _) = session.session_times();
 
-    fx_prev_boundary(&local_now, start_time)
+    fx_prev_boundary_checked(&local_now, start_time)
 }
 
 /// Returns the next session end time in UTC.
+///
+/// # Panics
+///
+/// Panics if the resulting session boundary falls outside the representable timestamp range.
 #[must_use]
 pub fn fx_next_end(session: ForexSession, time_now: Timestamp) -> Timestamp {
+    fx_next_end_checked(session, time_now).expect("FX session boundary must be representable")
+}
+
+/// Returns the next session end time in UTC, or `time_now` when it already matches a weekday
+/// session end.
+///
+/// # Errors
+///
+/// Returns an error if advancing to the next session boundary exceeds the representable
+/// date or timestamp range.
+pub fn fx_next_end_checked(
+    session: ForexSession,
+    time_now: Timestamp,
+) -> anyhow::Result<Timestamp> {
     let local_now = fx_local_from_utc(session, time_now);
     let (_, end_time) = session.session_times();
 
-    fx_next_boundary(&local_now, end_time)
+    fx_next_boundary_checked(&local_now, end_time)
 }
 
 /// Returns the previous session end time in UTC.
+///
+/// # Panics
+///
+/// Panics if the resulting session boundary falls outside the representable timestamp range.
 #[must_use]
 pub fn fx_prev_end(session: ForexSession, time_now: Timestamp) -> Timestamp {
+    fx_prev_end_checked(session, time_now).expect("FX session boundary must be representable")
+}
+
+/// Returns the previous session end time in UTC, or `time_now` when it already matches a weekday
+/// session end.
+///
+/// # Errors
+///
+/// Returns an error if stepping back to the previous session boundary falls outside the
+/// representable date or timestamp range.
+pub fn fx_prev_end_checked(
+    session: ForexSession,
+    time_now: Timestamp,
+) -> anyhow::Result<Timestamp> {
     let local_now = fx_local_from_utc(session, time_now);
     let (_, end_time) = session.session_times();
 
-    fx_prev_boundary(&local_now, end_time)
+    fx_prev_boundary_checked(&local_now, end_time)
 }
 
-fn fx_next_boundary(local_now: &Zoned, session_time: Time) -> Timestamp {
+fn fx_next_boundary_checked(local_now: &Zoned, session_time: Time) -> anyhow::Result<Timestamp> {
     let timezone = local_now.time_zone().clone();
     let mut date = local_now.date();
 
     if local_now.time() > session_time {
         date = date
             .checked_add(Span::new().days(1))
-            .expect("FX session date must be representable");
+            .map_err(|e| anyhow::anyhow!("FX session date out of range: {e}"))?;
     }
 
     let weekend_days = match date.weekday() {
@@ -147,24 +219,25 @@ fn fx_next_boundary(local_now: &Zoned, session_time: Time) -> Timestamp {
         Weekday::Sunday => 1,
         _ => 0,
     };
+
     date = date
         .checked_add(Span::new().days(weekend_days))
-        .expect("FX session date must be representable");
+        .map_err(|e| anyhow::anyhow!("FX session date out of range: {e}"))?;
 
     timezone
         .to_ambiguous_timestamp(date.to_datetime(session_time))
         .unambiguous()
-        .expect("FX session boundary must be a unique local time")
+        .map_err(|e| anyhow::anyhow!("FX session boundary out of range: {e}"))
 }
 
-fn fx_prev_boundary(local_now: &Zoned, session_time: Time) -> Timestamp {
+fn fx_prev_boundary_checked(local_now: &Zoned, session_time: Time) -> anyhow::Result<Timestamp> {
     let timezone = local_now.time_zone().clone();
     let mut date = local_now.date();
 
     if local_now.time() < session_time {
         date = date
             .checked_sub(Span::new().days(1))
-            .expect("FX session date must be representable");
+            .map_err(|e| anyhow::anyhow!("FX session date out of range: {e}"))?;
     }
 
     let weekend_days = match date.weekday() {
@@ -172,14 +245,15 @@ fn fx_prev_boundary(local_now: &Zoned, session_time: Time) -> Timestamp {
         Weekday::Sunday => 2,
         _ => 0,
     };
+
     date = date
         .checked_sub(Span::new().days(weekend_days))
-        .expect("FX session date must be representable");
+        .map_err(|e| anyhow::anyhow!("FX session date out of range: {e}"))?;
 
     timezone
         .to_ambiguous_timestamp(date.to_datetime(session_time))
         .unambiguous()
-        .expect("FX session boundary must be a unique local time")
+        .map_err(|e| anyhow::anyhow!("FX session boundary out of range: {e}"))
 }
 
 #[cfg(test)]
@@ -434,5 +508,26 @@ mod tests {
         let expected = utc_timestamp(2020, 7, 10, 21, 0); // Previous NY session end
 
         assert_eq!(result, expected);
+    }
+
+    #[rstest]
+    fn test_fx_session_checked_overflow_returns_err() {
+        let near_max = utc_timestamp(9999, 12, 30, 21, 0);
+        assert!(fx_next_start_checked(ForexSession::London, near_max).is_err());
+        assert!(fx_next_end_checked(ForexSession::London, near_max).is_err());
+
+        let near_min = Timestamp::MIN;
+        assert!(fx_prev_start_checked(ForexSession::Sydney, near_min).is_err());
+        assert!(fx_prev_end_checked(ForexSession::Sydney, near_min).is_err());
+
+        let normal = utc_timestamp(2020, 7, 13, 10, 0);
+        assert_eq!(
+            fx_next_start_checked(ForexSession::Sydney, normal).unwrap(),
+            fx_next_start(ForexSession::Sydney, normal)
+        );
+        assert_eq!(
+            fx_prev_end_checked(ForexSession::NewYork, normal).unwrap(),
+            fx_prev_end(ForexSession::NewYork, normal)
+        );
     }
 }

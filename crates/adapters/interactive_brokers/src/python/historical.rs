@@ -28,8 +28,9 @@ use nautilus_model::{
 use pyo3::{prelude::*, types::PyList};
 
 use crate::{
-    common::enums::IbHistoricalTickType, config::InteractiveBrokersDataClientConfig,
-    historical::HistoricalInteractiveBrokersClient,
+    common::enums::IbHistoricalTickType,
+    config::InteractiveBrokersDataClientConfig,
+    historical::{HistoricalInteractiveBrokersClient, client::parse_bar_specification},
     providers::instruments::InteractiveBrokersInstrumentProvider,
     python::conversion::py_list_to_contracts,
 };
@@ -79,6 +80,10 @@ impl HistoricalInteractiveBrokersClient {
         let client = self.clone();
         let bar_specs = bar_specifications;
         let duration_str = duration;
+
+        for spec in &bar_specs {
+            parse_bar_specification(spec).map_err(to_pyvalue_err)?;
+        }
 
         // Convert Python contracts list to Rust Contracts
         let contracts_vec: Option<Vec<Contract>> = if let Some(py_contracts) = contracts {
@@ -211,5 +216,60 @@ impl HistoricalInteractiveBrokersClient {
                 Ok(py_list.into())
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pyo3::exceptions::PyValueError;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::{config::InteractiveBrokersInstrumentProviderConfig, stubs::with_ib_replay};
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_py_request_bars_zero_step_raises_value_error() {
+        Python::initialize();
+
+        let mut exchanges: Vec<_> = serde_json::from_str(include_str!(
+            "../../test_data/historical_bar_responses.json"
+        ))
+        .unwrap();
+        exchanges.truncate(1);
+
+        let is_value_error = with_ib_replay(exchanges, async |ib| {
+            let provider = Arc::new(
+                InteractiveBrokersInstrumentProvider::new(
+                    InteractiveBrokersInstrumentProviderConfig::default(),
+                )
+                .unwrap(),
+            );
+
+            let client = HistoricalInteractiveBrokersClient::new(ib, provider);
+            let end_dt: Timestamp = "2026-09-24T12:40:00Z".parse().unwrap();
+
+            Python::attach(|py| {
+                let err = client
+                    .py_request_bars(
+                        py,
+                        vec!["0-SECOND-LAST".to_string()],
+                        end_dt,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        3,
+                    )
+                    .unwrap_err();
+                err.is_instance_of::<PyValueError>(py)
+            })
+        })
+        .await;
+
+        assert!(is_value_error);
     }
 }

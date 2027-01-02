@@ -48,4 +48,8 @@ pub enum Error {
     /// Failed to parse the response into a Tardis domain type.
     #[error("Failed to parse response as Tardis type: {0}")]
     ResponseParse(String),
+
+    /// Invalid caller-provided input.
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
 }

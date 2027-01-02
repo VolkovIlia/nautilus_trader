@@ -42,7 +42,10 @@ use nautilus_model::{
     },
     enums::{BookAction, GreeksConvention, OrderSide},
     identifiers::{InstrumentId, TradeId},
-    types::{Price, Quantity},
+    types::{
+        Price, Quantity,
+        fixed::{check_fixed_precision, check_float_precision},
+    },
 };
 use rust_decimal::Decimal;
 pub use stream::{
@@ -67,6 +70,23 @@ fn infer_precision(value: f64) -> u8 {
         Some((_, frac)) if frac != "0" => frac.len() as u8,
         _ => 0,
     }
+}
+
+pub(crate) fn validate_csv_precisions(
+    price_precision: Option<u8>,
+    size_precision: Option<u8>,
+) -> anyhow::Result<()> {
+    if let Some(precision) = price_precision {
+        check_fixed_precision(precision)?;
+        check_float_precision(precision)?;
+    }
+
+    if let Some(precision) = size_precision {
+        check_fixed_precision(precision)?;
+        check_float_precision(precision)?;
+    }
+
+    Ok(())
 }
 
 fn create_csv_reader<P: AsRef<Path>>(
@@ -407,4 +427,20 @@ fn normalize_underlying_filters(underlyings: Option<Vec<String>>) -> Option<Vec<
                 .collect::<Vec<_>>()
         })
         .filter(|values| !values.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::types::fixed::FIXED_PRECISION;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn test_validate_csv_precisions() {
+        assert!(validate_csv_precisions(None, None).is_ok());
+        assert!(validate_csv_precisions(Some(FIXED_PRECISION), Some(FIXED_PRECISION)).is_ok());
+        assert!(validate_csv_precisions(Some(FIXED_PRECISION + 1), None).is_err());
+        assert!(validate_csv_precisions(None, Some(FIXED_PRECISION + 1)).is_err());
+    }
 }

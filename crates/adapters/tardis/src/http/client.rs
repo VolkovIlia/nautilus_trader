@@ -29,7 +29,7 @@ use nautilus_network::{
 
 use super::{
     error::{Error, TardisErrorResponse},
-    instruments::is_available,
+    instruments::is_available_checked,
     models::TardisInstrumentInfo,
     parse::parse_instrument_any,
     query::InstrumentFilter,
@@ -233,13 +233,20 @@ impl TardisHttpClient {
     ) -> Result<Vec<InstrumentAny>> {
         let response = self.instruments_info(exchange, symbol, filter).await?;
 
-        Ok(response
-            .into_iter()
-            .filter(|info| is_available(info, start, end, available_offset, effective))
-            .flat_map(|info| {
-                parse_instrument_any(&info, effective, ts_init, self.normalize_symbols)
-            })
-            .collect())
+        let mut instruments = Vec::new();
+
+        for info in response {
+            if is_available_checked(&info, start, end, available_offset, effective)? {
+                instruments.extend(parse_instrument_any(
+                    &info,
+                    effective,
+                    ts_init,
+                    self.normalize_symbols,
+                ));
+            }
+        }
+
+        Ok(instruments)
     }
 
     /// Fetches instruments for the given exchanges, builds the mini-info map

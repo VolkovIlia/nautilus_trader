@@ -665,52 +665,72 @@ impl PyMessageBus {
 
     /// Sends a message to the given endpoint address.
     #[pyo3(name = "send")]
-    fn py_send(&mut self, endpoint: &str, msg: Py<PyAny>) -> PyResult<()> {
+    fn py_send(slf: &Bound<'_, Self>, endpoint: &str, msg: Py<PyAny>) -> PyResult<()> {
+        // Reject an enclosing facade borrow before dispatch runs synchronous handlers
+        drop(slf.try_borrow_mut()?);
         let endpoint = parse_endpoint(endpoint)?;
         let py_msg = PyMessage(msg);
         msgbus_api::send_any(endpoint, &py_msg);
-        self.sent_count += 1;
+        slf.try_borrow_mut()?.sent_count += 1;
         Ok(())
     }
 
     /// Sends a request to the given endpoint with correlation tracking.
     #[pyo3(name = "request")]
-    fn py_request(&mut self, py: Python<'_>, endpoint: &str, request: Py<PyAny>) -> PyResult<()> {
+    fn py_request(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        endpoint: &str,
+        request: Py<PyAny>,
+    ) -> PyResult<()> {
+        // Reject an enclosing facade borrow before touching Python request properties
+        drop(slf.try_borrow_mut()?);
         let endpoint = parse_endpoint(endpoint)?;
         let request_ref = request.bind(py);
 
         let request_id: UUID4 = request_ref.getattr("id")?.extract()?;
         let callback = request_ref.getattr("callback")?;
 
-        if self.correlation_index.contains_key(&request_id) {
-            log::error!(
-                "Cannot handle request: duplicate ID {request_id} found in correlation index"
-            );
-            return Ok(());
-        }
+        {
+            let mut this = slf.try_borrow_mut()?;
+            if this.correlation_index.contains_key(&request_id) {
+                log::error!(
+                    "Cannot handle request: duplicate ID {request_id} found in correlation index"
+                );
+                return Ok(());
+            }
 
-        if !callback.is_none() {
-            self.correlation_index.insert(request_id, callback.unbind());
+            if !callback.is_none() {
+                this.correlation_index.insert(request_id, callback.unbind());
+            }
         }
 
         let py_msg = PyMessage(request);
         msgbus_api::send_any(endpoint, &py_msg);
-        self.req_count += 1;
+        slf.try_borrow_mut()?.req_count += 1;
         Ok(())
     }
 
     /// Handles a response by invoking the correlated callback.
     #[pyo3(name = "response")]
     #[expect(clippy::needless_pass_by_value)]
-    fn py_response(&mut self, py: Python<'_>, response: Py<PyAny>) -> PyResult<()> {
+    fn py_response(slf: &Bound<'_, Self>, py: Python<'_>, response: Py<PyAny>) -> PyResult<()> {
+        // Reject an enclosing facade borrow before touching Python response properties
+        drop(slf.try_borrow_mut()?);
         let correlation_id: UUID4 = response.getattr(py, "correlation_id")?.extract(py)?;
-        if let Some(callback) = self.correlation_index.remove(&correlation_id) {
+
+        let callback = {
+            let mut this = slf.try_borrow_mut()?;
+            this.correlation_index.remove(&correlation_id)
+        };
+
+        if let Some(callback) = callback {
             callback.call1(py, (&response,))?;
         } else {
             log::debug!("No callback for correlation_id {correlation_id}");
         }
 
-        self.res_count += 1;
+        slf.try_borrow_mut()?.res_count += 1;
         Ok(())
     }
 
@@ -1773,5 +1793,99 @@ class Actor(DataActor):
         }
 
         actor
+    }
+
+    #[rstest]
+    fn test_dispatch_methods_reject_conflicting_facade_borrow_before_delivery() {
+        *get_message_bus().borrow_mut() = MessageBus::default();
+        Python::initialize();
+        Python::attach(|py| {
+            let bus = PyMessageBus::py_new(
+                py,
+                TraderId::from("TRADER-001"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let bound_bus = Bound::new(py, bus).unwrap();
+            let delivered = Rc::new(RefCell::new(0_usize));
+            let delivered_sub = Rc::clone(&delivered);
+            let delivered_ep = Rc::clone(&delivered);
+
+            msgbus_api::subscribe_any(
+                "topic".into(),
+                ShareableMessageHandler::from_typed(move |_: &PyMessage| {
+                    *delivered_sub.borrow_mut() += 1;
+                }),
+                None,
+            );
+
+            msgbus_api::register_any(
+                "endpoint".into(),
+                ShareableMessageHandler::from_typed(move |_: &PyMessage| {
+                    *delivered_ep.borrow_mut() += 1;
+                }),
+            );
+
+            let locals = PyDict::new(py);
+            locals.set_item("correlation_id", UUID4::new()).unwrap();
+            py.run(
+                c_str!(
+                    r#"
+getter_calls = []
+
+class FakeRequest:
+    def __init__(self, cid):
+        self._id = cid
+        self.callback = lambda resp: None
+
+    @property
+    def id(self):
+        getter_calls.append("request.id")
+        return self._id
+
+class FakeResponse:
+    def __init__(self, cid):
+        self._cid = cid
+
+    @property
+    def correlation_id(self):
+        getter_calls.append("response.correlation_id")
+        return self._cid
+
+req = FakeRequest(correlation_id)
+resp = FakeResponse(correlation_id)
+"#
+                ),
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+            let req = locals.get_item("req").unwrap().unwrap().unbind();
+            let resp = locals.get_item("resp").unwrap().unwrap().unbind();
+            let payload = py.None();
+
+            let _shared_borrow = bound_bus.borrow();
+
+            assert!(
+                PyMessageBus::py_publish(&bound_bus, py, "topic", payload.clone_ref(py), false)
+                    .is_err()
+            );
+            assert!(PyMessageBus::py_send(&bound_bus, "endpoint", payload).is_err());
+            assert!(PyMessageBus::py_request(&bound_bus, py, "endpoint", req).is_err());
+            assert!(PyMessageBus::py_response(&bound_bus, py, resp).is_err());
+            assert_eq!(*delivered.borrow(), 0);
+            let getter_calls: Vec<String> = locals
+                .get_item("getter_calls")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(getter_calls.is_empty());
+        });
     }
 }

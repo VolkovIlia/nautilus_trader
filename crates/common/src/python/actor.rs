@@ -1322,12 +1322,20 @@ impl PyDataActor {
     }
 
     #[pyo3(name = "publish_data")]
-    fn py_publish_data(&self, data_type: &DataType, data: &CustomData) -> PyResult<()> {
-        self.ensure_registered_for_data()?;
+    fn py_publish_data(
+        slf: &Bound<'_, Self>,
+        data_type: &DataType,
+        data: &CustomData,
+    ) -> PyResult<()> {
+        {
+            let this = slf.try_borrow()?;
+            this.ensure_registered_for_data()?;
+        }
+
         validate_custom_topic(data_type).map_err(to_pyvalue_err)?;
 
-        // The publication runs with access released, so a synchronous subscriber can use this
-        // component
+        // Both the PyO3 receiver borrow and inner access are released so synchronous subscribers
+        // can invoke mutable methods on this component.
         publish_custom_data(data_type, data);
         Ok(())
     }
@@ -1339,20 +1347,31 @@ impl PyDataActor {
         reason = "PyO3 accepts an owned PyAny handle for Python signal values"
     )]
     fn py_publish_signal(
-        &self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         name: &str,
         value: Py<PyAny>,
         ts_event: u64,
     ) -> PyResult<()> {
-        self.ensure_registered_for_data()?;
+        {
+            let this = slf.try_borrow()?;
+            this.ensure_registered_for_data()?;
+        }
+
         let value_str: String = value.bind(py).str()?.extract()?;
         let ts_event = UnixNanos::from(ts_event);
-        let data = self.inner()?.core.signal_data(name, value_str, ts_event);
+
+        let data = {
+            let this = slf.try_borrow()?;
+            this.ensure_registered_for_data()?;
+            let inner = this.inner()?;
+            inner.core.signal_data(name, value_str, ts_event)
+        };
+
         validate_custom_topic(&data.data_type).map_err(to_pyvalue_err)?;
 
-        // The publication runs with access released, so a synchronous subscriber can use this
-        // component
+        // Both the PyO3 receiver borrow and inner access are released so synchronous subscribers
+        // can invoke mutable methods on this component.
         publish_custom_data(&data.data_type, &data);
         Ok(())
     }
@@ -4504,7 +4523,11 @@ class PreparedActor(DataActor):
 
         msgbus::subscribe_any(topic.into(), handler, None);
 
-        actor.py_publish_data(&data.data_type, &data).unwrap();
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let bound_actor = Bound::new(py, actor).unwrap();
+            PyDataActor::py_publish_data(&bound_actor, &data.data_type, &data).unwrap();
+        });
 
         let received = received.borrow();
         assert_eq!(received.len(), 1);
@@ -4545,12 +4568,18 @@ class PreparedActor(DataActor):
         pyo3::Python::initialize();
 
         Python::attach(|py| {
+            let bound_actor = Bound::new(py, actor).unwrap();
             let val1: Py<PyAny> = 1.0_f64.into_py_any_unwrap(py);
             let val2: Py<PyAny> = "HIGH".into_py_any_unwrap(py);
-            actor.py_publish_signal(py, "example", val1, 0).unwrap();
-            actor
-                .py_publish_signal(py, "risk", val2, 1_700_000_000_000_000_000)
-                .unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "example", val1, 0).unwrap();
+            PyDataActor::py_publish_signal(
+                &bound_actor,
+                py,
+                "risk",
+                val2,
+                1_700_000_000_000_000_000,
+            )
+            .unwrap();
         });
 
         let received = received.borrow();
@@ -4597,16 +4626,13 @@ class PreparedActor(DataActor):
         pyo3::Python::initialize();
 
         Python::attach(|py| {
+            let bound_actor = Bound::new(py, actor).unwrap();
             let int_value: Py<PyAny> = 42_i64.into_py_any_unwrap(py);
             let float_value: Py<PyAny> = 3.5_f64.into_py_any_unwrap(py);
             let bool_value: Py<PyAny> = true.into_py_any_unwrap(py);
-            actor.py_publish_signal(py, "count", int_value, 0).unwrap();
-            actor
-                .py_publish_signal(py, "ratio", float_value, 0)
-                .unwrap();
-            actor
-                .py_publish_signal(py, "active", bool_value, 0)
-                .unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "count", int_value, 0).unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "ratio", float_value, 0).unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "active", bool_value, 0).unwrap();
         });
 
         let received = received.borrow();
@@ -4744,8 +4770,9 @@ class PreparedActor(DataActor):
                 .py_subscribe_data(py, data.data_type.clone(), None, None)
                 .unwrap();
 
-            rust_actor.py_publish_data(&data.data_type, &data).unwrap();
-            rust_actor.py_publish_data(&data.data_type, &data).unwrap();
+            let bound_actor = Bound::new(py, rust_actor).unwrap();
+            PyDataActor::py_publish_data(&bound_actor, &data.data_type, &data).unwrap();
+            PyDataActor::py_publish_data(&bound_actor, &data.data_type, &data).unwrap();
 
             assert!(python_method_was_called(&py_actor, py, "on_data"));
             assert_eq!(python_method_call_count(&py_actor, py, "on_data"), 2);
@@ -4775,15 +4802,17 @@ class PreparedActor(DataActor):
 
             let bound_actor = Bound::new(py, rust_actor).unwrap();
             PyDataActor::py_subscribe_signal(&bound_actor, "example", None).unwrap();
-            let rust_actor = bound_actor.borrow_mut();
             let val1: Py<PyAny> = "1.5".into_py_any_unwrap(py);
             let val2: Py<PyAny> = 2.0_f64.into_py_any_unwrap(py);
-            rust_actor
-                .py_publish_signal(py, "example", val1, 0)
-                .unwrap();
-            rust_actor
-                .py_publish_signal(py, "example", val2, 1_700_000_000_000_000_000)
-                .unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "example", val1, 0).unwrap();
+            PyDataActor::py_publish_signal(
+                &bound_actor,
+                py,
+                "example",
+                val2,
+                1_700_000_000_000_000_000,
+            )
+            .unwrap();
 
             assert!(python_method_was_called(&py_actor, py, "on_signal"));
             assert_eq!(python_method_call_count(&py_actor, py, "on_signal"), 2);
@@ -4813,19 +4842,12 @@ class PreparedActor(DataActor):
 
             let bound_actor = Bound::new(py, rust_actor).unwrap();
             PyDataActor::py_subscribe_signal(&bound_actor, "example", None).unwrap();
-            let rust_actor = bound_actor.borrow_mut();
             let val1: Py<PyAny> = "1".into_py_any_unwrap(py);
             let val2: Py<PyAny> = "2".into_py_any_unwrap(py);
-            rust_actor
-                .py_publish_signal(py, "example", val1, 0)
-                .unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "example", val1, 0).unwrap();
 
-            drop(rust_actor);
             PyDataActor::py_unsubscribe_signal(&bound_actor, "example").unwrap();
-            let rust_actor = bound_actor.borrow_mut();
-            rust_actor
-                .py_publish_signal(py, "example", val2, 0)
-                .unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "example", val2, 0).unwrap();
 
             assert_eq!(python_method_call_count(&py_actor, py, "on_signal"), 1);
         });
@@ -5445,13 +5467,12 @@ class SignalPublishingObserver:
 
             let bound_actor = Bound::new(py, rust_actor).unwrap();
             PyDataActor::py_subscribe_signal(&bound_actor, "", None).unwrap();
-            let rust_actor = bound_actor.borrow_mut();
             let val1: Py<PyAny> = "1".into_py_any_unwrap(py);
             let val2: Py<PyAny> = "2".into_py_any_unwrap(py);
             let val3: Py<PyAny> = "3".into_py_any_unwrap(py);
-            rust_actor.py_publish_signal(py, "alpha", val1, 0).unwrap();
-            rust_actor.py_publish_signal(py, "beta", val2, 0).unwrap();
-            rust_actor.py_publish_signal(py, "gamma", val3, 0).unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "alpha", val1, 0).unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "beta", val2, 0).unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "gamma", val3, 0).unwrap();
 
             assert_eq!(python_method_call_count(&py_actor, py, "on_signal"), 3);
         });
@@ -5514,8 +5535,9 @@ class CapturingActor:
                 .py_subscribe_data(py, data_type, None, None)
                 .unwrap();
 
+            let bound_actor = Bound::new(py, rust_actor).unwrap();
             let val: Py<PyAny> = "1.5".into_py_any_unwrap(py);
-            rust_actor.py_publish_signal(py, "example", val, 0).unwrap();
+            PyDataActor::py_publish_signal(&bound_actor, py, "example", val, 0).unwrap();
 
             let captured = py_actor
                 .bind(py)
@@ -10020,8 +10042,8 @@ class OwnerIndicator:
             msgbus::subscribe_any("data.*".into(), handler, None);
 
             let queued_delivery = QueuedCallbackScope::enter();
-            let facade = instance.cast::<PyDataActor>().unwrap().borrow();
-            let published = facade.py_publish_data(&data.data_type, &data);
+            let bound = instance.cast::<PyDataActor>().unwrap();
+            let published = PyDataActor::py_publish_data(bound, &data.data_type, &data);
             let signalled = instance.call_method1("publish_signal", ("alpha", 1));
             drop(queued_delivery);
 
@@ -11623,6 +11645,36 @@ def released(first, last):
                 .call1((2, HOLD_LIMIT))
                 .unwrap();
             assert!(rest.eq(expected).unwrap());
+        });
+    }
+
+    #[rstest]
+    #[case::subscribe("subscribe_signal")]
+    #[case::unsubscribe("unsubscribe_signal")]
+    fn test_signal_subscription_shared_borrow_conflict_names_operation(#[case] operation: &str) {
+        Python::initialize();
+        Python::attach(|py| {
+            let actor = PyDataActor::new(None);
+            let bound_actor = Bound::new(py, actor).unwrap();
+            let _shared_borrow = bound_actor.borrow();
+
+            let err = match operation {
+                "subscribe_signal" => {
+                    PyDataActor::py_subscribe_signal(&bound_actor, "reentry", None)
+                }
+                "unsubscribe_signal" => PyDataActor::py_unsubscribe_signal(&bound_actor, "reentry"),
+                _ => unreachable!(),
+            }
+            .unwrap_err();
+
+            assert_eq!(
+                err.value(py).to_string(),
+                format!(
+                    "Cannot modify Python actor during {operation}: it is already borrowed. \
+                     Release existing borrows before accessing it mutably; \
+                     callback reentry can cause this conflict"
+                )
+            );
         });
     }
 }

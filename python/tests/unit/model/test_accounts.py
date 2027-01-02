@@ -35,6 +35,7 @@ from nautilus_trader.model import CashAccount
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import CryptoFuture
 from nautilus_trader.model import Currency
+from nautilus_trader.model import CurrencyType
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import LeveragedMarginModel
 from nautilus_trader.model import LiquiditySide
@@ -1948,3 +1949,119 @@ def test_account_precondition_errors_do_not_abort_subprocess() -> None:
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "account preconditions passed"
     assert result.stderr == ""
+
+
+def test_margin_account_update_margins_rejects_negative_and_currency_mismatch() -> None:
+    """
+    Test margin account margin updates reject negative values and currency mismatches.
+    """
+    balance = AccountBalance(
+        total=Money.from_str("1000.00 USD"),
+        locked=Money.from_str("0.00 USD"),
+        free=Money.from_str("1000.00 USD"),
+    )
+
+    state = AccountState(
+        account_id=AccountId("SIM-001"),
+        account_type=AccountType.MARGIN,
+        balances=[balance],
+        margins=[],
+        is_reported=True,
+        event_id=UUID4(),
+        ts_event=0,
+        ts_init=0,
+        base_currency=Currency.from_str("USD"),
+    )
+
+    account = MarginAccount(state, calculate_account_state=True)
+    instrument_id = InstrumentId.from_str("AUD/USD.SIM")
+
+    with pytest.raises(ValueError, match="negative"):
+        account.update_initial_margin(instrument_id, Money.from_str("-10.00 USD"))
+
+    with pytest.raises(ValueError, match="negative"):
+        account.update_maintenance_margin(instrument_id, Money.from_str("-10.00 USD"))
+
+    account.update_initial_margin(instrument_id, Money.from_str("100.00 USD"))
+
+    with pytest.raises(ValueError, match="currency"):
+        account.update_initial_margin(instrument_id, Money.from_str("50.00 EUR"))
+
+    with pytest.raises(ValueError, match="currency"):
+        account.update_maintenance_margin(instrument_id, Money.from_str("50.00 EUR"))
+
+    high_scale_usd = Currency("USD", 17, 840, "USD", CurrencyType.FIAT)
+    with pytest.raises(ValueError, match="raw scale"):
+        account.update_initial_margin(instrument_id, Money.from_raw(10**17, high_scale_usd))
+
+    with pytest.raises(ValueError, match="raw scale"):
+        account.update_maintenance_margin(instrument_id, Money.from_raw(10**17, high_scale_usd))
+
+    # Cross-instrument scale mismatch when no account balance exists for the currency yet
+    other_instrument = InstrumentId.from_str("GBP/CHF.SIM")
+    chf_instrument = InstrumentId.from_str("USD/CHF.SIM")
+    account.update_initial_margin(chf_instrument, Money.from_str("10.00 CHF"))
+    high_scale_chf = Currency("CHF", 17, 756, "CHF", CurrencyType.FIAT)
+    with pytest.raises(ValueError, match="raw scale"):
+        account.update_initial_margin(other_instrument, Money.from_raw(10**17, high_scale_chf))
+
+    # Existing high-scale margin is still checked even when a standard balance exists
+    mixed_state = AccountState(
+        account_id=AccountId("SIM-002"),
+        account_type=AccountType.MARGIN,
+        balances=[balance],
+        margins=[
+            MarginBalance(
+                initial=Money.from_raw(0, high_scale_usd),
+                maintenance=Money.from_raw(10**17, high_scale_usd),
+                instrument_id=instrument_id,
+            ),
+        ],
+        is_reported=True,
+        event_id=UUID4(),
+        ts_event=0,
+        ts_init=0,
+        base_currency=Currency.from_str("USD"),
+    )
+
+    mixed_account = MarginAccount(mixed_state, calculate_account_state=True)
+    with pytest.raises(ValueError, match="raw scale"):
+        mixed_account.update_initial_margin(instrument_id, Money.from_str("1.00 USD"))
+
+    # Existing margin with standard initial and high-scale maintenance must also reject
+    # updates without mutating account balances or margins
+    mixed_component_margin = MarginBalance(
+        initial=Money.from_str("1.00 USD"),
+        maintenance=Money.from_raw(10**17, high_scale_usd),
+        instrument_id=instrument_id,
+    )
+
+    mixed_component_state = AccountState(
+        account_id=AccountId("SIM-003"),
+        account_type=AccountType.MARGIN,
+        balances=[balance],
+        margins=[mixed_component_margin],
+        is_reported=True,
+        event_id=UUID4(),
+        ts_event=0,
+        ts_init=0,
+        base_currency=Currency.from_str("USD"),
+    )
+
+    mixed_component_account = MarginAccount(mixed_component_state, calculate_account_state=True)
+    balance_before = mixed_component_account.balance(Currency.from_str("USD"))
+    margin_before = mixed_component_account.margin(instrument_id)
+
+    with pytest.raises(ValueError, match="raw scale"):
+        mixed_component_account.update_initial_margin(instrument_id, Money.from_str("1.00 USD"))
+
+    with pytest.raises(ValueError, match="raw scale"):
+        mixed_component_account.update_maintenance_margin(
+            instrument_id,
+            Money.from_raw(10**17, high_scale_usd),
+        )
+
+    assert mixed_component_account.balance(Currency.from_str("USD")) == balance_before
+    assert mixed_component_account.margin(instrument_id) == margin_before
+
+    assert account.initial_margin(instrument_id) == Money.from_str("100.00 USD")
