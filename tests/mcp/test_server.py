@@ -136,7 +136,7 @@ async def test_stdio(capture: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_http_authorization(capture: Path, account_config: Path) -> None:
+async def test_http_authorization(capture: Path, account_config: Path, event_catalog: Path) -> None:
     """
     Check issuer, audience, expiration, scope and reader restrictions.
     """
@@ -156,7 +156,14 @@ async def test_http_authorization(capture: Path, account_config: Path) -> None:
     snapshot = capture.with_suffix(".snapshot")
     _finish(Queue(snapshot, "previous"), "one", 0, _outcome("1"))
 
+    revision = "c" * 64
+    published = capture.parent / "catalog-revisions" / revision
+    await asyncio.to_thread(published.parent.mkdir)
+    await asyncio.to_thread(event_catalog.rename, published)
+    await asyncio.to_thread(event_catalog.mkdir)
+
     settings = Settings(
+        parquet=event_catalog,
         issuer="https://issuer.example",
         resource="https://api.example/mcp",
         public_key=public,
@@ -275,6 +282,20 @@ async def test_http_authorization(capture: Path, account_config: Path) -> None:
                 assert cfg["research_access"] == "permission_required"
                 assert cfg["research"] == "disabled"
                 assert not cfg["research_worker_last_poll_ns"]
+
+        replay = {
+            "streams": [{"kind": "status", "instrument_id": "ABC-A.MOEX"}],
+            "start_ns": "1700000000000000001",
+            "end_ns": "1700000000000000002",
+        }
+
+        ordinary = await research_call("market.replay", replay)
+        assert ordinary["structuredContent"]["counts"] == [0]
+        replay["catalog_revision"] = revision
+        assert (await research_call("market.replay", replay, sub="analyst"))["isError"]
+        assert (await research_call("market.replay", replay, scope="read research"))["isError"]
+        visible = await research_call("market.replay", replay, **granted)
+        assert visible["structuredContent"]["counts"] == [1]
 
         trial = await research_call("backtest.create", args, **granted)
         job_id = trial["structuredContent"]["job_id"]
@@ -774,6 +795,98 @@ async def test_events(capture: Path, event_catalog: Path) -> None:
             {"offset": -1},
         ]:
             assert (await client.call_tool("market.quotes", query | override)).isError
+
+
+@pytest.mark.asyncio
+async def test_replay_revision(tmp_path: Path, event_catalog: Path) -> None:
+    """
+    Replay pinned channels without mixing in the default catalog or inventing events.
+    """
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.history import register_history
+
+    from nautilus_trader.model import InstrumentId
+    from nautilus_trader.model import Price
+    from nautilus_trader.model import Quantity
+    from nautilus_trader.model import QuoteTick
+    from nautilus_trader.persistence import ParquetDataCatalog
+
+    directory = tmp_path / "default"
+    directory.mkdir()
+    revision = "f" * 64
+    target = tmp_path / "catalog-revisions" / revision
+    await asyncio.to_thread(target.parent.mkdir)
+    await asyncio.to_thread(event_catalog.rename, target)
+    symbol = "ABC-A.MOEX"
+    other = "XYZ-B.MOEX"
+    start = 1_700_000_000_000_000_001
+    price = Price.from_str("103.00")
+    ask = Price.from_str("104.00")
+    size = Quantity.from_str("10")
+    catalog = ParquetDataCatalog(str(target))
+    catalog.write_quotes(
+        [
+            QuoteTick(InstrumentId.from_str(other), price, ask, size, size, start - 1, start + i)
+            for i in range(102)
+        ],
+    )
+    server = FastMCP("test")
+    register_history(server, directory, {symbol, other}, jobs=tmp_path / "jobs.db")
+    query = {"instrument_id": symbol, "start_ns": str(start), "end_ns": str(start + 101)}
+    streams = [
+        {"instrument_id": symbol, "kind": kind} for kind in ("status", "trades", "depth", "quotes")
+    ] + [{"instrument_id": other, "kind": kind} for kind in ("quotes", "depth")]
+
+    params = {
+        "streams": streams,
+        "start_ns": str(start),
+        "end_ns": str(start + 101),
+        "catalog_revision": revision,
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        for tool in (
+            "market.status",
+            "market.trades",
+            "market.depth",
+            "market.quotes",
+            "derivatives.greeks",
+            "derivatives.funding",
+        ):
+            assert not _content(await client.call_tool(tool, query))["result"]
+            assert _content(await client.call_tool(tool, query | {"catalog_revision": revision}))[
+                "result"
+            ]
+        coverage = await client.call_tool(
+            "catalog.coverage",
+            streams[0] | {"catalog_revision": revision},
+        )
+        assert _content(coverage)["result"] == [[str(start), str(start)]]
+        page = _content(await client.call_tool("market.replay", params))
+        assert page["counts"] == [1, 2, 1, 1, 101, 0]
+        assert page["catalog_revision"] == revision
+        assert page["next_offset"] == 100
+        assert len(page["events"]) == 100
+        assert [x["stream"] for x in page["events"][:6]] == [0, 1, 1, 2, 3, 4]
+        assert page["events"][0]["event"]["is_trading"] is False
+        assert {x["event"]["trade_id"] for x in page["events"][1:3]} == {"1", "2"}
+        assert page["events"][3]["event"]["sequence"] == str(2**53 + 1)
+        second = _content(await client.call_tool("market.replay", params | {"offset": 100}))
+        assert second["next_offset"] is None
+        assert [int(r["event"]["ts_init"]) for r in second["events"]] == list(
+            range(start + 95, start + 101),
+        )
+
+        for override in [
+            {"streams": streams[:1] * 2},
+            {"streams": []},
+            {"streams": [{"instrument_id": "OTHER.MOEX", "kind": "quotes"}]},
+            {"catalog_revision": "../escape"},
+            {"catalog_revision": "a" * 64},
+            {"end_ns": str(start + 60_000_000_001)},
+        ]:
+            assert (await client.call_tool("market.replay", params | override)).isError
 
 
 TRIAL = {
@@ -1787,3 +1900,56 @@ async def test_decimal_option_history(tmp_path: Path) -> None:
         for name in invalid | {excluded}:
             result = await client.call_tool("catalog.coverage", query | {"instrument_id": name})
             assert result.isError
+
+
+@pytest.mark.asyncio
+async def test_revision_bars(tmp_path: Path) -> None:
+    """
+    Keep receipt cutoffs and export provenance when reading a pinned bar.
+    """
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.history import register_history
+
+    from nautilus_trader.model import Bar
+    from nautilus_trader.model import BarType
+    from nautilus_trader.model import Price
+    from nautilus_trader.model import Quantity
+    from nautilus_trader.persistence import ParquetDataCatalog
+
+    directory = tmp_path / "default"
+    directory.mkdir()
+    revision = "b" * 64
+    target = tmp_path / "catalog-revisions" / revision
+    target.mkdir(parents=True)
+    catalog = ParquetDataCatalog(str(target))
+    price = Price.from_str("103.27")
+    bar_type = BarType.from_str("ABC-A.MOEX-1-MINUTE-LAST-EXTERNAL")
+    start = 1_700_000_000_000_000_001
+    catalog.write_bars(
+        [
+            Bar(bar_type, price, price, price, price, Quantity.from_str("10"), start - 1, start),
+        ],
+    )
+    server = FastMCP("test")
+    register_history(server, directory, {"ABC-A.MOEX"}, jobs=tmp_path / "jobs.db")
+
+    args = {
+        "instrument_id": "ABC-A.MOEX",
+        "interval": "1-MINUTE",
+        "start_ns": str(start),
+        "end_ns": str(start + 1),
+    }
+
+    async with create_connected_server_and_client_session(server) as client:
+        assert _content(await client.call_tool("market.bars", args))["result"] == []
+        args["catalog_revision"] = revision
+        rows = _content(await client.call_tool("market.bars", args))["result"]
+        assert rows[0]["close"] == "103.27"
+        exported = _content(await client.call_tool("catalog.export", args))
+        header, candle = map(json.loads, exported["jsonl"].splitlines())
+        assert header["catalog_revision"] == revision
+        assert candle == rows[0]
+        dataset = await client.call_tool("research.data", args | {"as_of_ns": str(start + 1)})
+        assert _content(dataset)["rows"] == rows
+        assert (await client.call_tool("research.data", args | {"as_of_ns": str(start)})).isError

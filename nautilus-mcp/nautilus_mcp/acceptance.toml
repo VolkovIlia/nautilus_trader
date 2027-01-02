@@ -573,6 +573,7 @@ parquet = [
   "market.trades",
   "market.depth",
   "market.status",
+  "market.replay",
   "derivatives.greeks",
   "derivatives.funding",
 ]

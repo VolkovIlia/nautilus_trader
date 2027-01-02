@@ -374,6 +374,40 @@ with the same paging rules for up to 31 days per request. Rates and the
 optional next funding timestamp come directly from archived updates.
 An empty series provides no evidence of a zero rate.
 
+### Read published revisions and replay multiple streams
+
+Pass the same `catalog_revision` to `catalog.series`, `catalog.coverage`,
+`market.bars`, `catalog.export`, `research.data` and the archived event
+tools above. Remote access to published revisions requires research access.
+Omitting the revision selects the configured default catalog. Obtain the
+revision from the desired stream in `market.record_status` or from
+`catalog.publish`. For a recording, keep exchange and REST revisions
+separate. Check `data_source` before using the panel.
+
+Use `market.replay` to inspect up to eight channels in one 60-second
+receipt window. For example, pass the following fields together with
+the relevant revision when reading a publication.
+
+```json
+{
+  "streams": [
+    {"instrument_id": "SBER-TQBR.MOEX", "kind": "status"},
+    {"instrument_id": "SBER-TQBR.MOEX", "kind": "quotes"},
+    {"instrument_id": "AFLT-TQBR.MOEX", "kind": "depth"},
+    {"instrument_id": "AFLT-TQBR.MOEX", "kind": "trades"}
+  ],
+  "start_ns": "1700000000000000000",
+  "end_ns": "1700000060000000000"
+}
+```
+
+Each event references the zero-based stream index. Counts cover the full
+window and include silent streams. Pass `next_offset` as `offset` with
+the same selection until it is null. Events are ordered by `ts_init`.
+Ties follow request order and native order within a channel. This tie
+break cannot establish exchange causality. No stale prices are carried
+forward. Use native backtests for execution.
+
 ### Import historical MOEX equity trades
 
 An operator can load a single TQBR symbol and Moscow trading day from a

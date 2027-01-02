@@ -17,10 +17,13 @@ Expose bounded, read-only native Parquet market data queries.
 """
 
 import hashlib
+import heapq
 import json
 import re
 from collections.abc import Callable
+from itertools import islice
 from itertools import pairwise
+from itertools import repeat
 from pathlib import Path
 from typing import Annotated
 from typing import Literal
@@ -61,6 +64,7 @@ PERIOD_NS: dict[Interval, int] = {
     key: BarSpecification.from_str(f"{key}-LAST").get_interval_ns() for key in get_args(Interval)
 }
 ISS_INTERVALS = {"1-MINUTE", "10-MINUTE", "1-HOUR"}
+Revision = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 TimeBasis = Literal["receipt", "close"]
 Nanos = Annotated[str, Field(pattern=r"^[0-9]{1,19}$")]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -198,7 +202,10 @@ def _series_root(
 
         if jobs is None:
             raise ValueError("No research revisions")
-        selected = jobs.parent / "catalog-revisions" / catalog_revision
+        revisions = jobs.parent / "catalog-revisions"
+        if revisions.is_symlink():
+            raise ValueError("Invalid catalog directory")
+        selected = revisions / catalog_revision
         if selected.is_symlink() or not selected.is_dir():
             raise ValueError("Unknown catalog revision")
     return selected
@@ -216,7 +223,7 @@ def _register_series(
         offset: Annotated[int, Field(ge=0)] = 0,
         *,
         include_coverage: bool = False,
-        catalog_revision: Annotated[str, Field(pattern="^[a-f0-9]{64}$")] | None = None,
+        catalog_revision: Revision | None = None,
     ) -> list[Series]:
         """
         List up to 100 archived market series in identifier order.
@@ -278,7 +285,7 @@ def register_history(
     if not directory.is_dir():
         raise ValueError("Missing Parquet directory")
 
-    _register_events(server, EventReader(directory, identifiers))
+    _register_events(server, directory, identifiers, jobs)
 
     _register_series(server, directory, identifiers, jobs)
 
@@ -287,6 +294,7 @@ def register_history(
         instrument_id: str,
         interval: Interval | None = None,
         kind: Kind = "bars",
+        catalog_revision: Revision | None = None,
     ) -> list[tuple[str, str]]:
         """
         Return file intervals as UTC nanoseconds.
@@ -299,8 +307,9 @@ def register_history(
         _check_instrument(identifiers, instrument_id)
         identifier = _series(identifiers, instrument_id, interval) if interval else instrument_id
         data_type = DATA_TYPES[kind]
+        selected = _series_root(server, directory, jobs, catalog_revision)
         try:
-            catalog = ParquetDataCatalog(str(directory))
+            catalog = ParquetDataCatalog(str(selected))
             intervals = catalog.get_intervals(data_type, identifier)
         except (OSError, RuntimeError, ValueError):
             raise ValueError("Catalog metadata unavailable") from None
@@ -315,6 +324,7 @@ def register_history(
         *,
         time_basis: TimeBasis = "receipt",
         as_of_ns: Nanos | None = None,
+        catalog_revision: Revision | None = None,
     ) -> list[Candle]:
         """
         Read one day by receipt [start,end) or close (start,end] in UTC ns.
@@ -325,9 +335,10 @@ def register_history(
         identifier = _series(identifiers, instrument_id, interval)
         start, end = int(start_ns), int(end_ns)
         cutoff = _receipt_cutoff(start, end, time_basis, as_of_ns)
-        return _read_bars(directory, identifier, (start, end), time_basis, cutoff)
+        selected = _series_root(server, directory, jobs, catalog_revision)
+        return _read_bars(selected, identifier, (start, end), time_basis, cutoff)
 
-    _register_extracts(server, identifiers, directory)
+    _register_extracts(server, identifiers, directory, jobs)
 
 
 def _read_bars(
@@ -384,6 +395,7 @@ def _register_extracts(
     server: FastMCP,
     identifiers: set[str],
     directory: Path,
+    jobs: Path | None,
 ) -> None:
     @server.tool(name="catalog.export", annotations=READ)
     def export_bars(  # noqa: PLR0913 - Preserve the flat MCP tool schema.
@@ -394,6 +406,7 @@ def _register_extracts(
         *,
         time_basis: TimeBasis = "receipt",
         as_of_ns: Nanos | None = None,
+        catalog_revision: Revision | None = None,
     ) -> Export:
         """
         Export by receipt [start,end) or close (start,end].
@@ -404,7 +417,8 @@ def _register_extracts(
         identifier = _series(identifiers, instrument_id, interval)
         window = (int(start_ns), int(end_ns))
         cutoff = _receipt_cutoff(*window, time_basis, as_of_ns)
-        rows = _read_bars(directory, identifier, window, time_basis, cutoff)
+        selected = _series_root(server, directory, jobs, catalog_revision)
+        rows = _read_bars(selected, identifier, window, time_basis, cutoff)
 
         header = {
             "schema": "nautilus-moex-bars/v1",
@@ -419,6 +433,9 @@ def _register_extracts(
                 time_basis=time_basis,
                 as_of_ns=str(int(as_of_ns)),
             )
+
+        if catalog_revision:
+            header["catalog_revision"] = catalog_revision
 
         records = [header, *(row.model_dump() for row in rows)]
         payload = "".join(
@@ -440,6 +457,7 @@ def _register_extracts(
         as_of_ns: Nanos,
         *,
         time_basis: TimeBasis = "receipt",
+        catalog_revision: Revision | None = None,
     ) -> Dataset:
         """
         Measure gaps by receipt [start,end) or close (start,end].
@@ -450,7 +468,8 @@ def _register_extracts(
         identifier = _series(identifiers, instrument_id, interval)
         window = (int(start_ns), int(end_ns))
         cutoff = _receipt_cutoff(*window, time_basis, as_of_ns)
-        rows = _read_bars(directory, identifier, window, time_basis, cutoff)
+        selected = _series_root(server, directory, jobs, catalog_revision)
+        rows = _read_bars(selected, identifier, window, time_basis, cutoff)
         if not rows:
             raise ValueError("No observations before cutoff")
 
@@ -595,6 +614,11 @@ MAX_WINDOW_NS = 60 * 10**9
 PAGE_SIZE = 100
 
 
+_Event = (
+    QuoteTick | TradeTick | OrderBookDepth | InstrumentStatus | OptionGreeks | FundingRateUpdate
+)
+
+
 class EventReader:
     """
     Read bounded pages using only native typed queries.
@@ -607,16 +631,7 @@ class EventReader:
         self.directory = directory
         self.identifiers = identifiers
 
-    def page[
-        T: (
-            QuoteTick,
-            TradeTick,
-            OrderBookDepth,
-            InstrumentStatus,
-            OptionGreeks,
-            FundingRateUpdate,
-        ),
-    ](
+    def page[T: _Event](
         self,
         query: Callable[..., list[T]],
         instrument_id: str,
@@ -626,7 +641,21 @@ class EventReader:
         max_window_ns: int = MAX_WINDOW_NS,
     ) -> list[T]:
         """
-        Check storage boundaries and return up to 100 observations.
+        Return up to 100 observations from one channel.
+        """
+        rows = self.read(query, instrument_id, window, max_window_ns=max_window_ns)
+        return rows[offset : offset + PAGE_SIZE]
+
+    def read[T: _Event](
+        self,
+        query: Callable[..., list[T]],
+        instrument_id: str,
+        window: tuple[str, str],
+        *,
+        max_window_ns: int = MAX_WINDOW_NS,
+    ) -> list[T]:
+        """
+        Validate all observations before paginating or merging streams.
         """
         _check_instrument(self.identifiers, instrument_id)
         start, end = map(int, window)
@@ -643,7 +672,7 @@ class EventReader:
             for row in records
         ):
             raise ValueError("Unexpected event query result")
-        return records[offset : offset + PAGE_SIZE]
+        return records
 
 
 def quote_row(row: QuoteTick) -> Quote:
@@ -685,20 +714,154 @@ def depth_row(row: OrderBookDepth) -> Depth:
     )
 
 
-def _register_events(server: FastMCP, reader: EventReader) -> None:
+def _status_row(row: InstrumentStatus) -> Status:
+    return Status(
+        **_timestamps(row),
+        action=row.action.name,
+        reason=row.reason,
+        trading_event=row.trading_event,
+        is_trading=row.is_trading,
+        is_quoting=row.is_quoting,
+        is_short_sell_restricted=row.is_short_sell_restricted,
+    )
+
+
+class ReplayStream(BaseModel, extra="forbid", frozen=True):
+    """
+    Select a native instrument and channel within one catalog revision.
+    """
+
+    instrument_id: str
+    kind: Literal["quotes", "trades", "depth", "status"]
+
+
+class ReplayEvent(BaseModel):
+    """
+    Reference a requested stream by its zero-based index.
+    """
+
+    stream: int
+    event: Quote | Trade | Depth | Status
+
+
+class ReplayPage(BaseModel):
+    """
+    Include full-window counts in request order, including empty streams.
+    """
+
+    catalog_revision: str | None
+    streams: list[ReplayStream]
+    counts: list[int]
+    events: list[ReplayEvent]
+    next_offset: int | None
+
+
+def _replay_row(
+    row: QuoteTick | TradeTick | OrderBookDepth | InstrumentStatus,
+) -> Quote | Trade | Depth | Status:
+    if isinstance(row, QuoteTick):
+        return quote_row(row)
+
+    if isinstance(row, TradeTick):
+        return trade_row(row)
+
+    if isinstance(row, OrderBookDepth):
+        return depth_row(row)
+    return _status_row(row)
+
+
+def _replay(
+    reader: EventReader,
+    streams: list[ReplayStream],
+    window: tuple[str, str],
+    offset: int,
+    revision: str | None,
+) -> ReplayPage:
+    if len(set(streams)) != len(streams):
+        raise ValueError("Duplicate replay stream")
+
+    queries = {
+        "quotes": ParquetDataCatalog.query_quotes,
+        "trades": ParquetDataCatalog.query_trades,
+        "depth": ParquetDataCatalog.query_order_book_depths,
+        "status": ParquetDataCatalog.query_instrument_statuses,
+    }
+
+    channels = []
+    counts = []
+
+    for index, stream in enumerate(streams):
+        rows = reader.read(queries[stream.kind], stream.instrument_id, window)
+        if any(a.ts_init > b.ts_init for a, b in pairwise(rows)):
+            raise ValueError("Out-of-order replay receipts")
+        counts.append(len(rows))
+        channels.append(zip(repeat(index), rows[: offset + PAGE_SIZE], strict=False))
+
+    # merge is stable across equal keys, preserving request order and the
+    # native order within each stream. Only materialize the requested page.
+    merged = heapq.merge(*channels, key=lambda item: item[1].ts_init)
+    total = sum(counts)
+    start = min(offset, total)
+    end = start + PAGE_SIZE
+
+    return ReplayPage(
+        catalog_revision=revision,
+        streams=streams,
+        counts=counts,
+        events=[
+            ReplayEvent(stream=i, event=_replay_row(row)) for i, row in islice(merged, start, end)
+        ],
+        next_offset=end if end < total else None,
+    )
+
+
+def _register_events(
+    server: FastMCP,
+    directory: Path,
+    identifiers: set[str],
+    jobs: Path | None,
+) -> None:
+    def reader(revision: Revision | None) -> EventReader:
+        return EventReader(_series_root(server, directory, jobs, revision), identifiers)
+
+    @server.tool(name="market.replay", annotations=READ)
+    def replay(
+        streams: Annotated[list[ReplayStream], Field(min_length=1, max_length=8)],
+        start_ns: Nanos,
+        end_ns: Nanos,
+        offset: Offset = 0,
+        catalog_revision: Revision | None = None,
+    ) -> ReplayPage:
+        """
+        Merge up to eight channels in one UTC receipt window [start,end), up to 60s.
+
+        Return 100 events by ts_init. Equal times follow input stream order, then
+        catalog order. Counts cover the full window. No interpolation or fills. For
+        recordings, check data_source and use only one source revision per call.
+
+        """
+        return _replay(
+            reader(catalog_revision),
+            streams,
+            (start_ns, end_ns),
+            offset,
+            catalog_revision,
+        )
+
     @server.tool(name="market.quotes", annotations=READ)
     def quotes(
         instrument_id: str,
         start_ns: Nanos,
         end_ns: Nanos,
         offset: Offset = 0,
+        catalog_revision: Revision | None = None,
     ) -> list[Quote]:
         """
         Read 100 archived quotes by ts_init in [start,end), UTC ns, up to 60 seconds.
         """
         return [
             quote_row(row)
-            for row in reader.page(
+            for row in reader(catalog_revision).page(
                 ParquetDataCatalog.query_quotes,
                 instrument_id,
                 (start_ns, end_ns),
@@ -712,13 +875,14 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
         start_ns: Nanos,
         end_ns: Nanos,
         offset: Offset = 0,
+        catalog_revision: Revision | None = None,
     ) -> list[Trade]:
         """
         Read 100 archived trades by ts_init in [start,end), UTC ns, up to 60 seconds.
         """
         return [
             trade_row(row)
-            for row in reader.page(
+            for row in reader(catalog_revision).page(
                 ParquetDataCatalog.query_trades,
                 instrument_id,
                 (start_ns, end_ns),
@@ -732,13 +896,14 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
         start_ns: Nanos,
         end_ns: Nanos,
         offset: Offset = 0,
+        catalog_revision: Revision | None = None,
     ) -> list[Depth]:
         """
         Read 100 archived books by ts_init in [start,end), UTC ns, up to 60 seconds.
         """
         return [
             depth_row(row)
-            for row in reader.page(
+            for row in reader(catalog_revision).page(
                 ParquetDataCatalog.query_order_book_depths,
                 instrument_id,
                 (start_ns, end_ns),
@@ -752,21 +917,14 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
         start_ns: Nanos,
         end_ns: Nanos,
         offset: Offset = 0,
+        catalog_revision: Revision | None = None,
     ) -> list[Status]:
         """
         Read 100 archived statuses by ts_init in [start,end), UTC ns, up to 60 seconds.
         """
         return [
-            Status(
-                **_timestamps(row),
-                action=row.action.name,
-                reason=row.reason,
-                trading_event=row.trading_event,
-                is_trading=row.is_trading,
-                is_quoting=row.is_quoting,
-                is_short_sell_restricted=row.is_short_sell_restricted,
-            )
-            for row in reader.page(
+            _status_row(row)
+            for row in reader(catalog_revision).page(
                 ParquetDataCatalog.query_instrument_statuses,
                 instrument_id,
                 (start_ns, end_ns),
@@ -780,6 +938,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
         start_ns: Nanos,
         end_ns: Nanos,
         offset: Offset = 0,
+        catalog_revision: Revision | None = None,
     ) -> list[Funding]:
         """
         Read 100 archived funding updates by UTC ts_init in [start,end), up to 31 days.
@@ -793,7 +952,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
                 if row.next_funding_ns is not None
                 else None,
             )
-            for row in reader.page(
+            for row in reader(catalog_revision).page(
                 ParquetDataCatalog.query_funding_rate_updates,
                 instrument_id,
                 (start_ns, end_ns),
@@ -808,6 +967,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
         start_ns: Nanos,
         end_ns: Nanos,
         offset: Offset = 0,
+        catalog_revision: Revision | None = None,
     ) -> list[Greeks]:
         """
         Read 100 archived Greeks by ts_init in [start,end), UTC ns, up to 60 seconds.
@@ -827,7 +987,7 @@ def _register_events(server: FastMCP, reader: EventReader) -> None:
                 underlying_price=row.underlying_price,
                 open_interest=row.open_interest,
             )
-            for row in reader.page(
+            for row in reader(catalog_revision).page(
                 ParquetDataCatalog.query_option_greeks,
                 instrument_id,
                 (start_ns, end_ns),
