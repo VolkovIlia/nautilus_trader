@@ -116,6 +116,7 @@ market = [
   "depth",
   "trades",
   "status",
+  "replay",
   "batch_status",
   "subscriptions",
   "record_start",
