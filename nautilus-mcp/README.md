@@ -948,7 +948,13 @@ the node started successfully. None of these calls submit orders.
    with `job_id`, `artifact`, `offset` and `limit` (up to 1,000 JSON rows).
    The checksum covers the full compact Python JSON array with ASCII escapes.
    Repeat completed runs with `backtest.repeat`. Compare native runs on
-   identical data, settings and runtime using `backtest.compare`. Inspect
+   identical data, settings and runtime using `backtest.compare`. Check
+   `same_strategy_sources` and `same_strategy_configs` in strategy order.
+   Source equality is unknown for older jobs without pinned checksums.
+   New validation, backtest and Python paper jobs pin each registered
+   `source_sha256` automatically. Supply it with the strategy reference to
+   require a specific digest. Use `backtest.batch_result` with `view="metrics"`
+   for ordered `strategy_sources` without fetching full jobs. Inspect
    metrics by currency in each result. The weekly RUB difference is null.
    Python jobs cannot be used for paper registration or live orders.
 

@@ -69,7 +69,7 @@ from nautilus_mcp.paper_bonds import Expiry
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import ExitUnits
 from nautilus_mcp.paper_limits import PaperSeconds
-from nautilus_mcp.sources import load_source
+from nautilus_mcp.sources import pin_strategy
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import InstrumentId
@@ -765,6 +765,10 @@ def register_paper(
 def _register_python(server: FastMCP, queue: Queue, principal: Callable[[], str]) -> None:
     remote = server.settings.auth is not None
 
+    image, runner = queue.native_image, queue.paper_sha256
+    if not image or not runner:
+        raise ValueError("Missing paper worker image")
+
     @server.tool(name="paper.run_python", annotations=WRITE)
     def forward(
         strategy: StrategyRef,
@@ -792,7 +796,7 @@ def _register_python(server: FastMCP, queue: Queue, principal: Callable[[], str]
         owner = research_principal(remote=remote)
         if catalog_principal(remote=remote) != owner:
             raise ValueError("Recording access required")
-        load_source(queue, owner, strategy.strategy_id, strategy.version)
+        strategy = pin_strategy(queue, owner, strategy)
         session = PaperSession(record_id=record_id, seconds=seconds, cash_rub=cash_rub)
 
         trial = Experiment(
@@ -800,8 +804,8 @@ def _register_python(server: FastMCP, queue: Queue, principal: Callable[[], str]
             paper=session,
             data=None,
             settings=RunSettings(),
-            image=queue.native_image,
-            runner_sha256=queue.paper_sha256,
+            image=image,
+            runner_sha256=runner,
         )
 
         max_bytes = 65536

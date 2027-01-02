@@ -60,7 +60,7 @@ from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import ResolvedData
 from nautilus_mcp.research_data import resolve_data
 from nautilus_mcp.research_data import revision_root
-from nautilus_mcp.sources import load_source
+from nautilus_mcp.sources import pin_strategy
 from nautilus_mcp.sources import register_sources
 from nautilus_trader.adapters.russian import MoexHistoryClient
 
@@ -494,11 +494,8 @@ def register_experiments(
         if data and data.moex_calendar and len(strategies) != 1:
             raise ValueError("One strategy owns the mixed MOEX account")
 
-        for ref in strategies:
-            load_source(queue, owner, ref.strategy_id, ref.version)
-
         trial = Experiment(
-            strategies=strategies,
+            strategies=[pin_strategy(queue, owner, ref) for ref in strategies],
             data=_resolve(revision_root(parquet, queue.path, data), instruments, data, settings)
             if data
             else None,

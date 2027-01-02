@@ -71,6 +71,9 @@ async def test_workflow_guides_cover_enabled_tools_and_match_prompts() -> None:
         start = await client.call_tool(tool.name, {})
         overview = Guide.model_validate(start.structuredContent)
         assert overview.topic == "start"
+        assert "iss_hourly" in overview.steps["research.run_python"]
+        assert "windows=" in overview.steps["derivatives.iss_summary"]
+        assert "report the mismatch once" in overview.markdown()
         assert set(overview.topics) == {"start", "market", "research", "accounts", "execution"}
         assert {p.name for p in (await client.list_prompts()).prompts} == {
             f"plan_{topic}" for topic in overview.topics
@@ -108,6 +111,8 @@ async def test_workflow_guides_cover_enabled_tools_and_match_prompts() -> None:
 @pytest.mark.parametrize(
     ("topic", "group", "action"),
     [
+        ("start", "research", "research.run_python"),
+        ("start", "read", "derivatives.iss_summary"),
         ("execution", "paper", "strategy.start"),
         ("research", "research", "backtest.run"),
         ("research", "read", "catalog.coverage"),

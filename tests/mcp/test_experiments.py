@@ -38,6 +38,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from nautilus_mcp import iss_analysis
 from nautilus_mcp import jobs
+from nautilus_mcp import native_child
 from nautilus_mcp import research_worker
 from nautilus_mcp.experiments import register_experiments
 from nautilus_mcp.jobs import NativeResult
@@ -392,7 +393,11 @@ async def test_worker_stages_only_approved_files(
 
         for filename, source in FILES.items():
             assert (root / "project" / filename).read_text() == source
-        assert json.loads((root / "request.json").read_bytes())["data"] is None
+        params = json.loads((root / "request.json").read_bytes())
+        assert params["data"] is None
+        assert params["module_hashes"] == {
+            name: hashlib.sha256(code.encode()).hexdigest() for name, code in FILES.items()
+        }
         raise RuntimeError("Container unavailable")
 
     monkeypatch.setattr(research_worker, "_run", unavailable)
@@ -587,6 +592,7 @@ async def test_forward_session(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
         (directory / "status.json").write_text(json.dumps(state))
 
         job = await _call(client, "paper.run_python", args)
+        assert len(job["trial"]["strategies"][0]["source_sha256"]) == 64
         assert job["status"] == "queued"
         assert queue.claim() is None
 
@@ -1045,3 +1051,131 @@ async def test_analysis_reuses_legacy_window(queue: Queue, monkeypatch: pytest.M
         assert research_data.LEGACY_WINDOW_WARNING in old["warnings"]
         assert research_data.WINDOW_WARNING in new["warnings"]
         assert research_data.LEGACY_WINDOW_WARNING not in new["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_source_pins(queue: Queue) -> None:
+    """
+    Distinguish source revisions from config changes without fetching full trials.
+    """
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        first = await _call(client, "research.strategy_register", PROJECT)
+        second = await _call(
+            client,
+            "research.strategy_register",
+            PROJECT
+            | {
+                "files": FILES | {"models.py": "# revision"},
+                "idempotency_key": "arb-2",
+            },
+        )
+        ids = []
+
+        for i, source in enumerate((first, second, second)):
+            ref = {
+                "strategy_id": source["strategy_id"],
+                "version": source["version"],
+                "config": {"value": True if i == 2 else 1},
+            }
+
+            args = {
+                "strategies": [ref],
+                "data": DATA,
+                "settings": {"mode": "engine"},
+                "idempotency_key": f"create-{i}",
+            }
+
+            method = "backtest.create_v2"
+            created = await _call(client, method, args)
+            ref["source_sha256"] = source["source_sha256"]
+            assert await _call(client, method, args) == created
+            ids.append(created["job_id"])
+            await _call(client, "backtest.run", {"job_id": ids[-1], "idempotency_key": f"run-{i}"})
+            claim = queue.claim(native=True)
+            assert claim
+            job, lease = claim
+            assert queue.finish_native(
+                job.job_id,
+                lease,
+                NativeResult(
+                    metrics={
+                        "execution_valid": True,
+                        "final_equity": {"RUB": "1000.00"},
+                    },
+                ),
+                {},
+            )
+        compact = await _call(client, "backtest.batch_result", {"job_ids": ids, "view": "metrics"})
+        assert [row["strategy_sources"] for row in compact["result"]] == [
+            [source["source_sha256"]] for source in (first, second, second)
+        ]
+
+        for i in range(2):
+            pair = await _call(client, "backtest.compare", {"left": ids[i], "right": ids[i + 1]})
+            assert pair["same_strategy_sources"] == (i == 1)
+            assert pair["same_strategy_configs"] == (i == 0)
+            assert pair["pnl_difference_rub"] == "0"
+            pair["left"]["trial"]["strategies"][0].pop("source_sha256")
+            legacy = jobs.Job.model_validate(pair["left"])
+            assert (
+                jobs._compare_native(
+                    legacy,
+                    jobs.Job.model_validate(pair["right"]),
+                ).same_strategy_sources
+                is None
+            )
+
+
+@pytest.mark.asyncio
+async def test_replaced_source(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Reject a consistent replacement of both registry bytes and digest after submission.
+    """
+    monkeypatch.setattr(research_worker, "_run", lambda *_: pytest.fail("Started worker"))
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        ref = await _strategy(client)
+        files = FILES | {"models.py": "# revision"}
+        new = await _call(
+            client,
+            "research.strategy_register",
+            PROJECT
+            | {
+                "files": files,
+                "idempotency_key": "arb-2",
+            },
+        )
+        method = "research.strategy_validate"
+        wrong = ref | {"source_sha256": new["source_sha256"]}
+        assert (
+            await client.call_tool(method, {"strategy": wrong, "idempotency_key": "bad"})
+        ).isError
+        job = await _call(client, method, {"strategy": ref, "idempotency_key": "check"})
+        with closing(sqlite3.connect(queue.path)) as db, db:
+            db.execute(
+                "UPDATE research_sources SET files=?,source_sha256=? WHERE version=1",
+                (json.dumps(files), new["source_sha256"]),
+            )
+        assert research_worker.work_once(queue, queue.path.parent)
+        result = await _call(client, "backtest.result", {"job_id": job["job_id"]})
+        assert result["result"]["error"] == "Strategy source changed after submission"
+
+
+@pytest.mark.parametrize("change", ["add", "remove", "modify"])
+def test_child_checks_project(tmp_path: Path, change: str) -> None:
+    """
+    Reject unexpected staged files or content before imports.
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    module = project / "entry_pin_probe.py"
+    module.write_bytes(b"# original")
+    expected = {module.name: hashlib.sha256(module.read_bytes()).hexdigest()}
+
+    if change == "add":
+        (project / "unregistered.py").touch()
+    elif change == "remove":
+        module.unlink()
+    else:
+        module.write_bytes(b"# modified")
+    with pytest.raises(ValueError, match="module"):
+        native_child._add_project(tmp_path, expected)

@@ -16,6 +16,7 @@
 Private entrypoint for the disposable, networkless container.
 """
 
+import hashlib
 import json
 import os
 import runpy
@@ -25,11 +26,24 @@ from importlib.util import find_spec
 from pathlib import Path
 
 
-def _add_project(root: Path) -> None:
-    for module in (root / "project").glob("*.py"):
+def _add_project(root: Path, expected: dict[str, str]) -> None:
+    project = root / "project"
+    modules = list(project.iterdir())
+    if {module.name for module in modules} != set(expected):
+        raise ValueError("Unexpected strategy module set")
+
+    for module in modules:
+        if (
+            module.is_symlink()
+            or not module.is_file()
+            or module.suffix != ".py"
+            or hashlib.sha256(module.read_bytes()).hexdigest() != expected[module.name]
+        ):
+            raise ValueError(f"Strategy module checksum mismatch: {module.name}")
+
         if find_spec(module.stem) is not None:
             raise ValueError(f"Module conflicts with runtime: {module.name}")
-    sys.path.append(str(root / "project"))
+    sys.path.append(str(project))
 
 
 def main() -> None:
@@ -43,8 +57,8 @@ def main() -> None:
     try:
         from nautilus_mcp.native_run import execute  # noqa: PLC0415 - Container path only
 
-        _add_project(root)
         params = json.loads((root / "request.json").read_bytes())
+        _add_project(root, params.pop("module_hashes"))
         script = root / "analysis.py"
         if script.is_file():
             from nautilus_trader.persistence import ParquetDataCatalog  # noqa: PLC0415 - Container only

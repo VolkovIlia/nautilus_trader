@@ -180,6 +180,12 @@ class StrategyRef(BaseModel, extra="forbid"):
     version: int = Field(strict=True, ge=1)
     config: dict[str, JsonValue] = Field(default_factory=dict)
 
+    source_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[a-f0-9]{64}$",
+        exclude_if=lambda value: value is None,
+    )
+
 
 _COMMON_RUNNER_FILES = (
     "moex_archive.py",
@@ -270,6 +276,19 @@ class Experiment(BaseModel, extra="forbid"):
     image: str
     runner_sha256: str
 
+    @property
+    def strategy_sources(self) -> list[str] | None:
+        """
+        Return ordered checksums only when every strategy has a pinned source.
+        """
+        digests = []
+
+        for ref in self.strategies:
+            if ref.source_sha256 is None:
+                return None
+            digests.append(ref.source_sha256)
+        return digests or None
+
     @model_validator(mode="after")
     def check_mode(self) -> Self:
         """
@@ -331,12 +350,14 @@ AnalysisReply = _Record[Experiment | AnalysisDigest, NativeResult]
 
 class Comparison(BaseModel):
     """
-    Compare completed returns on the same instrument and week.
+    Compare cash returns or native runs with ordered strategy identities.
     """
 
     pnl_difference_rub: str | None
     left: Job
     right: Job
+    same_strategy_sources: bool | None = None
+    same_strategy_configs: bool | None = None
 
 
 class Tickets(BaseModel):
@@ -362,6 +383,7 @@ class JobMetrics(JobProgress):
     """
 
     data_sha256: str | None
+    strategy_sources: list[str] | None = Field(default=None, exclude_if=lambda v: v is None)
     result: Outcome | NativeResult | None
 
 
@@ -1208,14 +1230,34 @@ def _compare_native(a: Job, b: Job) -> Comparison:
             left, right = _rub_equity(a.result), _rub_equity(b.result)
             if left is not None and right is not None:
                 difference = format((left - right).normalize(), "f") if left != right else "0"
-    return Comparison(left=a, right=b, pnl_difference_rub=difference)
+    left_refs, right_refs = a.trial.strategies, b.trial.strategies
+    sources_a, sources_b = a.trial.strategy_sources, b.trial.strategy_sources
+    configs_a = [ref.config for ref in left_refs]
+    configs_b = [ref.config for ref in right_refs]
+
+    return Comparison(
+        left=a,
+        right=b,
+        pnl_difference_rub=difference,
+        same_strategy_sources=(sources_a == sources_b if sources_a and sources_b else None),
+        same_strategy_configs=json.dumps(configs_a, sort_keys=True)
+        == json.dumps(configs_b, sort_keys=True),
+    )
 
 
 def _metrics(job: Job) -> JobMetrics:
     digest = job.input_sha256
     if isinstance(job.trial, Experiment) and job.trial.data:
         digest = job.trial.data.sha256
-    return JobMetrics(job_id=job.job_id, status=job.status, data_sha256=digest, result=job.result)
+    sources = job.trial.strategy_sources if isinstance(job.trial, Experiment) else None
+
+    return JobMetrics(
+        job_id=job.job_id,
+        status=job.status,
+        data_sha256=digest,
+        strategy_sources=sources,
+        result=job.result,
+    )
 
 
 def _register_results(server: FastMCP, queue: Queue, *, remote: bool) -> None:
@@ -1305,7 +1347,8 @@ def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remot
         Subtract right from left for cash trials or comparable RUB native runs.
 
         Native runs use terminal equity on identical inputs. Missing or invalid
-        valuations return null.
+        valuations return null. Check same_strategy_sources and same_strategy_configs
+        separately. Strategy order matters. Older jobs may lack source checksums.
 
         """
         owner = research_principal(remote=remote)

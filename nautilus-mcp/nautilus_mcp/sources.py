@@ -36,6 +36,7 @@ from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Key
 from nautilus_mcp.jobs import Queue
+from nautilus_mcp.jobs import StrategyRef
 from nautilus_mcp.jobs import research_principal
 
 
@@ -106,6 +107,16 @@ def _digest(files: Files, strategy_path: str, config_path: str) -> str:
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def pin_strategy(queue: Queue, principal: str, ref: StrategyRef) -> StrategyRef:
+    """
+    Pin the verified files and entrypoints after checking any caller digest.
+    """
+    source = load_source(queue, principal, ref.strategy_id, ref.version)
+    if ref.source_sha256 is not None and ref.source_sha256 != source.source_sha256:
+        raise ValueError("Strategy source differs from requested checksum")
+    return ref.model_copy(update={"source_sha256": source.source_sha256})
 
 
 def load_source(queue: Queue, principal: str, strategy_id: JobId, version: Version) -> Source:

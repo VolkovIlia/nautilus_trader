@@ -17,6 +17,7 @@ Lease Python experiments and supervise one disposable container per job.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -84,14 +85,20 @@ def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: P
     if runner_digest(package, files) != trial.runner_sha256:
         raise ValueError("Worker source changed after submission")
     projects = []
+    module_hashes = {}
 
     for ref in trial.strategies:
         source = load_source(queue, owner, ref.strategy_id, ref.version)
+        if source.source_sha256 != ref.source_sha256:
+            raise ValueError("Strategy source changed after submission")
+
         for name, code in source.files.items():
             path = project / name
             if path.exists() and path.read_bytes() != code.encode():
                 raise ValueError("Conflicting module names across strategies")
-            path.write_bytes(code.encode())
+            content = code.encode()
+            path.write_bytes(content)
+            module_hashes[name] = hashlib.sha256(content).hexdigest()
         projects.append(
             {
                 "strategy_path": source.strategy_path,
@@ -105,7 +112,7 @@ def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: P
 
     _snapshot_inputs(root / "catalog", queue, trial, parquet)
 
-    params = {
+    params: dict[str, object] = {
         "projects": projects,
         "data": trial.data.model_dump() if trial.data else None,
         "settings": trial.settings.model_dump(),
@@ -117,6 +124,7 @@ def _prepare(root: Path, queue: Queue, owner: str, trial: Experiment, parquet: P
         (root / "catalog").mkdir()
         (package / "paper_session.py").rename(root / "analysis.py")
         params = {"data": {"projects": projects, "paper": trial.paper.model_dump()}}
+    params["module_hashes"] = module_hashes
     (root / "request.json").write_bytes(json.dumps(params, allow_nan=False).encode())
     for entry in root.rglob("*"):
         entry.chmod(0o755 if entry.is_dir() else 0o444)
