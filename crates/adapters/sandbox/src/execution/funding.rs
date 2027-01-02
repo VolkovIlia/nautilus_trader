@@ -48,6 +48,15 @@ impl FundingSession {
             .map_err(|_| anyhow::anyhow!("funding factory already bound"))
     }
 
+    pub(crate) fn check_margin(&self, max_age_ns: u64) -> anyhow::Result<FuturesMarginCheck> {
+        let runtime = self
+            .0
+            .get()
+            .and_then(Weak::upgrade)
+            .context("unbound clearing session")?;
+        runtime.check_margin(max_age_ns)
+    }
+
     pub(crate) fn apply(&self, row: &PerpetualSettlement) -> anyhow::Result<Option<Money>> {
         let runtime = self
             .0

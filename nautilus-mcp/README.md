@@ -2319,8 +2319,33 @@ resets the basis for future fills. Inspect `variation_margin` and
 no panel was posted. The operator authenticates prices and source digests.
 REST quotes and provisional RFUD values cannot authorize cash changes.
 
-These paper sessions do not model dividend carry, liquidation
-or rollover. Use the dated historical simulations for those operations.
+The paper worker calls the native sandbox `process_futures_liquidations_json`
+between futures updates. The simulation compares RUB balance plus unrealized
+PnL at executable bids and asks to the sum of the current broker initial
+collateral for held lots on their opening sides. This conservative policy
+does not reproduce a broker maintenance threshold, spread credits or offsets.
+A missing fresh quote, trading permission or collateral publication defers
+the decision. Inspect `collateral_check` for unpriced legs and null amounts.
+
+On a breach the virtual wallet locks submissions and modifications, cancels
+resting venue orders, then issues IOC closes through the native matching
+engines. An unfilled remainder needs a fresh quote. The session stops once
+positions and outstanding venue orders are gone. A liquidation invalidates
+the run for promotion even when the close succeeds. Inspect the
+`liquidations` artifact for the trigger, generated order IDs and remaining
+exposure. Check `liquidation_pending` at timeout. Restarting a paper job
+creates a fresh wallet. Dividend carry still requires dated historical data.
+
+For a scheduled roll within one paper session, register the current
+[calendar spread example](../examples/live/russian/calendar_spread.py)
+with the same configuration schema as the dated backtest. The recorder
+must cover the perpetual and all dated legs. Supply future boundaries
+inside the recording window, allowing time for queue startup and final
+fills. The example uses native netting IDs and subscribes to every leg.
+The paper feed supplies L1 quotes only. Omit `roll_min_volume`, which
+requires completed hourly trade bars. The session does not migrate open
+positions across jobs or guarantee fills for either leg.
+
 The prepared DirectedFuture node below is available for operator-directed
 orders without uploading code.
 

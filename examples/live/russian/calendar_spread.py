@@ -19,13 +19,13 @@ Research example for a long perpetual and a rolling short futures hedge.
 from decimal import Decimal
 
 from nautilus_trader.common import TimeEvent
+from nautilus_trader.common import netting_position_id
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderSide
-from nautilus_trader.model import PositionId
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
@@ -135,6 +135,9 @@ class CalendarSpread(Strategy):
         self.volumes.clear()
         self.volume_time = 0
 
+        for instrument in [cfg.perpetual, *cfg.chain]:
+            self.subscribe_quotes(instrument)
+
         if cfg.roll_min_volume is not None:
             for instrument in cfg.chain:
                 self.subscribe_bars(BarType.from_str(f"{instrument}-1-HOUR-LAST-EXTERNAL"))
@@ -214,7 +217,7 @@ class CalendarSpread(Strategy):
             expire_time=expires,
         )
         self.pending = (order.client_order_id, expires)
-        self.submit_order(order, position_id=PositionId(f"LEG-{instrument.symbol}"))
+        self.submit_order(order, position_id=netting_position_id(instrument, self.strategy_id))
 
     def on_order_filled(self, event: OrderFilled) -> None:
         """

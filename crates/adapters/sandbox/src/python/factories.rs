@@ -54,6 +54,16 @@ impl SandboxExecutionClientFactory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl ConfiguredSandboxExecutionClientFactory {
+    /// Check virtual SPBFUT collateral and advance any pending forced exits.
+    #[pyo3(name = "process_futures_liquidations_json")]
+    fn py_process_futures_liquidations_json(&self, max_quote_age_ns: u64) -> PyResult<String> {
+        use nautilus_core::python::to_pyvalue_err;
+        let result = self
+            .process_futures_liquidations(max_quote_age_ns)
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&result).map_err(to_pyvalue_err)
+    }
+
     /// Post variation on a complete linear futures panel, or return None on replay.
     #[pyo3(name = "apply_futures_clearing_json")]
     fn py_apply_futures_clearing_json(

@@ -2573,6 +2573,23 @@ impl OrderMatchingEngine {
         }
     }
 
+    /// Cancel resting orders before liquidation, even if a fresh exit price is pending.
+    pub fn cancel_orders_for_liquidation(&mut self, account: Option<AccountId>) {
+        let open_orders: Vec<RestingOrder> = self.get_open_orders();
+        for order_info in &open_orders {
+            let order = {
+                let cache = self.cache.borrow();
+                cache.order_owned(&order_info.client_order_id)
+            };
+
+            if let Some(order) =
+                order.filter(|order| account.is_none() || order.account_id() == account)
+            {
+                self.cancel_order(&order, None);
+            }
+        }
+    }
+
     /// Liquidates all open positions for this instrument.
     ///
     /// Cancels open orders if `cancel_open_orders` is true, then closes every open
@@ -2599,22 +2616,38 @@ impl OrderMatchingEngine {
         }
 
         if cancel_open_orders {
-            let open_orders: Vec<RestingOrder> = self.get_open_orders();
-            for order_info in &open_orders {
-                let order = {
-                    let cache = self.cache.borrow();
-                    cache.order_owned(&order_info.client_order_id)
-                };
-
-                if let Some(order) = order {
-                    self.cancel_order(&order, None);
-                }
-            }
+            self.cancel_orders_for_liquidation(None);
         }
 
-        let instrument_id = self.instrument.id();
+        self.liquidate_positions(ts_now, None);
+    }
 
-        for position in self.positions_to_close() {
+    /// Issue IOC exits on this instrument for one account and return the generated order IDs.
+    /// The caller checks market availability and cancels resting orders first.
+    ///
+    /// # Panics
+    /// Panics if the venue cannot generate a liquidation order ID.
+    pub fn liquidate_account_positions(
+        &mut self,
+        ts_now: UnixNanos,
+        account: AccountId,
+    ) -> Vec<ClientOrderId> {
+        self.liquidate_positions(ts_now, Some(account))
+    }
+
+    fn liquidate_positions(
+        &mut self,
+        ts_now: UnixNanos,
+        account: Option<AccountId>,
+    ) -> Vec<ClientOrderId> {
+        let instrument_id = self.instrument.id();
+        let mut submitted = Vec::new();
+
+        for position in self
+            .positions_to_close()
+            .into_iter()
+            .filter(|p| account.is_none_or(|id| id == p.account_id))
+        {
             let position_id = position.position_id;
 
             // Pre-check: ensure a price source is available before emitting events.
@@ -2657,10 +2690,12 @@ impl OrderMatchingEngine {
             // book depth consumption, slippage) instead of apply_fills directly.
             self.account_ids
                 .insert(position.trader_id, position.account_id);
+            submitted.push(client_order_id);
             self.generate_order_submitted(&order, position.account_id);
             self.generate_order_accepted(&order, venue_order_id);
             let _ = self.fill_market_order_with_acknowledgement(client_order_id, None);
         }
+        submitted
     }
 
     fn positions_to_close(&self) -> Vec<PositionToClose> {

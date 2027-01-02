@@ -16,6 +16,7 @@ __all__ = [
 
 @typing.final
 class ConfiguredSandboxExecutionClientFactory:
+    def process_futures_liquidations_json(self, max_quote_age_ns: int) -> str: ...
     def apply_futures_clearing_json(
         self, session_json: str, terms_json: str
     ) -> dict[str, model.Money] | None: ...

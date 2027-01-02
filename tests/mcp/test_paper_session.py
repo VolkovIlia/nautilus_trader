@@ -181,9 +181,159 @@ def test_invalid_clearing(
     gc.collect()
 
 
+EXIT_SOURCE = """
+from nautilus_trader.trading import Strategy, StrategyConfig
+from nautilus_trader.model import InstrumentId, OrderSide, Price, Quantity
+
+class ExitConfig(StrategyConfig):
+    pass
+
+class Exit(Strategy):
+    def on_start(self):
+        self.subscribe_quotes(InstrumentId.from_str("GLDRUBF-SPBFUT.MOEX"))
+
+    def on_quote(self, tick):
+        if tick.bid_price.as_decimal() != 99:
+            return
+        key = tick.instrument_id
+        self.submit_order(self.order_factory.market(key, OrderSide.BUY, Quantity.from_int(2)))
+        self.submit_order(self.order_factory.limit(
+            key, OrderSide.BUY, Quantity.from_int(1), Price.from_str("90.00"),
+        ))
+"""
+
+
+def _breach(cause: str, start: int, emit: Callable[[dict], None]) -> None:
+    at = time.time_ns()
+
+    if cause == "funding":
+        row = {
+            "instrument": str(GOLD),
+            "source_sha256": "a" * 64,
+            "at": at,
+            "available_at": at,
+            "funding_kopecks": 500000,
+            "dividend_kopecks": 0,
+        }
+
+        emit({"funding": row, "rfud_sha256": "b" * 64})
+        return
+
+    if cause == "market_blocked":
+        status = InstrumentStatus(
+            GOLD,
+            MarketStatusAction.TRADING,
+            at,
+            at,
+            is_trading=True,
+            trading_event=InstrumentStatus.order_entry_event(limit=True, market=False),
+        )
+
+        emit({"status": status.to_dict()})
+    emit({"future": _definition(GOLD, start, time.time_ns(), "160000.00")})
+
+
+@pytest.mark.parametrize(
+    ("cause", "resume"),
+    [("collateral", False), ("collateral", True), ("funding", True), ("market_blocked", False)],
+)
+def test_partial_liquidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+    *,
+    resume: bool,
+) -> None:
+    """
+    Cancel a resting order and never reuse a single displayed bid for two contracts.
+    """
+    (tmp_path / "forward_exit.py").write_text(EXIT_SOURCE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = tmp_path / "feed"
+    start = time.time_ns()
+
+    project = {
+        "strategy_path": "forward_exit:Exit",
+        "config_path": "forward_exit:ExitConfig",
+        "config": {},
+    }
+
+    with path.open("w") as stream, ThreadPoolExecutor(max_workers=1) as pool:
+
+        def emit(frame: dict) -> None:
+            stream.write(json.dumps(frame) + "\n")
+            stream.flush()
+
+        def quote(bid: str) -> None:
+            now = time.time_ns()
+
+            tick = QuoteTick(
+                GOLD,
+                Price.from_str(bid),
+                Price.from_str("100.00"),
+                Quantity.from_int(1),
+                Quantity.from_int(5),
+                now,
+                now,
+            )
+
+            emit({"quote": tick.to_dict()})
+
+        def send() -> None:
+            time.sleep(1)
+            now = time.time_ns()
+
+            status = InstrumentStatus(
+                GOLD,
+                MarketStatusAction.TRADING,
+                now,
+                now,
+                is_trading=True,
+                trading_event=InstrumentStatus.order_entry_event(limit=True, market=True),
+            )
+
+            emit({"status": status.to_dict()})
+            quote("99.00")
+            time.sleep(0.35)
+            _breach(cause, start, emit)
+
+            if resume:
+                time.sleep(0.55)
+                quote("98.00")
+
+        emit({"listings": [_definition(GOLD, start, start)]})
+        sender = pool.submit(send)
+        cash = "12000" if cause == "funding" else "300000"
+        result = execute_paper(path, [project], {"cash_rub": cash, "seconds": 4})
+        sender.result()
+
+    metrics = result["metrics"]
+    if cause == "market_blocked":
+        assert metrics["liquidations"] == 0
+        assert metrics["collateral_check"]["unpriced"] == [str(GOLD)]
+        assert metrics["collateral_check"]["equity_rub"] is None
+        assert not metrics["execution_valid"]
+        assert metrics["fills"] == 1
+        return
+
+    if cause == "funding":
+        assert Decimal(metrics["funding_cash_rub"]) == -10000
+    assert metrics["liquidations"] == 1, metrics
+    assert not metrics["execution_valid"]
+    assert metrics["liquidation_pending"] is not resume
+    assert metrics["liquidation_fills"] == (2 if resume else 1)
+    events = result["artifacts"]["order_events"]
+    cancelled = next(e for e in events if e["type"] == "OrderCanceled")
+    fills = result["artifacts"]["fills"]
+    assert cancelled["ts_init"] <= fills[1]["ts_init"]
+    assert [Decimal(row["last_px"]) for row in fills] == ([100, 99, 98] if resume else [100, 99])
+    assert [Decimal(row["last_qty"]) for row in fills] == ([2, 1, 1] if resume else [2, 1])
+    assert metrics["collateral_check"]["open_positions"] == (0 if resume else 1)
+
+
 @pytest.mark.parametrize(
     "scenario",
-    ["refresh", "funding", "stale", "missing_status", "insufficient", "silent_leg"],
+    ["refresh", "funding", "liquidation", "stale", "missing_status", "insufficient", "silent_leg"],
 )
 def test_forward_futures_account(
     tmp_path: Path,
@@ -256,18 +406,32 @@ def test_forward_futures_account(
 
                     emit({"quote": tick.to_dict()})
 
-                if price == 99 and scenario in {"refresh", "funding"}:
-                    time.sleep(0.35)
-                    emit({"future": _definition(GOLD, start, time.time_ns(), "1200.00")})
-                    emit({"future": listings[0]})
-                    _emit_fixings(scenario, emit)
-                    time.sleep(0.35)
+                _after_quotes(scenario, price, start, listings, emit)
 
         sender = pool.submit(send)
         result = execute_paper(path, [project], session)
         sender.result()
 
     _check_forward(result, scenario, keys)
+
+
+def _after_quotes(
+    scenario: str,
+    price: int,
+    start: int,
+    listings: list,
+    emit: Callable[[dict], None],
+) -> None:
+    if scenario == "liquidation":
+        time.sleep(0.35)
+        emit({"future": _definition(GOLD, start, time.time_ns(), "300000.00")})
+
+    if price == 99 and scenario in {"refresh", "funding"}:
+        time.sleep(0.35)
+        emit({"future": _definition(GOLD, start, time.time_ns(), "1200.00")})
+        emit({"future": listings[0]})
+        _emit_fixings(scenario, emit)
+        time.sleep(0.35)
 
 
 def _emit_fixings(scenario: str, emit: Callable[[dict], None]) -> None:
@@ -332,6 +496,19 @@ def _variation(at: int) -> dict:
 def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> None:
     metrics = result["metrics"]
     assert metrics["account_type"] == "MARGIN"
+    if scenario == "liquidation":
+        assert metrics["liquidations"] == 1, metrics["collateral_check"]
+        assert not metrics["window_complete"]
+        assert not metrics["liquidation_pending"]
+        assert metrics["liquidation_fills"] == 2
+        assert metrics["fills"] == 4
+        assert not metrics["execution_valid"]
+        trigger = result["artifacts"]["liquidations"][0]["check"]
+        assert Decimal(trigger["held_margin_rub"]) == 302500
+        assert Decimal(trigger["equity_rub"]) == 299894
+        assert Decimal(metrics["margin"]["initial_rub"]) == 0
+        assert Decimal(metrics["margin"]["free_rub"]) == Decimal("299888.95")
+        return
     assert metrics["window_complete"]
     assert metrics["requested_seconds"] == 4
     assert metrics["elapsed_ms"] >= 4000
@@ -348,6 +525,7 @@ def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> Non
         str(k): 2 if scenario in {"refresh", "funding"} else 1 for k in keys
     }
 
+    assert not metrics["liquidations"]
     if scenario in {"refresh", "funding"}:
         assert metrics["execution_valid"]
         assert metrics["fills"] == 4
@@ -406,3 +584,65 @@ def test_quote_coverage() -> None:
         "invalid_or_stale": 1,
         "out_of_order": 2,
     }
+
+
+def test_calendar_roll(tmp_path: Path) -> None:
+    """
+    Run the same scheduled spread as the dated backtest on the live virtual wallet.
+    """
+    keys = [
+        SHARE,
+        InstrumentId.from_str("SRH7-SPBFUT.MOEX"),
+        InstrumentId.from_str("SRM7-SPBFUT.MOEX"),
+    ]
+
+    start = time.time_ns()
+    frames = [{"listings": [_definition(k, start, start) for k in keys]}]
+    for key in keys:
+        now = time.time_ns()
+
+        status = InstrumentStatus(
+            key,
+            MarketStatusAction.TRADING,
+            now,
+            now,
+            is_trading=True,
+            trading_event=InstrumentStatus.order_entry_event(limit=True, market=True),
+        )
+
+        tick = QuoteTick(
+            key,
+            Price.from_str("99.00"),
+            Price.from_str("100.00"),
+            Quantity.from_int(20),
+            Quantity.from_int(20),
+            now,
+            now,
+        )
+
+        frames.extend([{"status": status.to_dict()}, {"quote": tick.to_dict()}])
+    path = tmp_path / "feed"
+    path.write_text("".join(json.dumps(frame) + "\n" for frame in frames))
+
+    project = {
+        "strategy_path": "examples.live.russian.calendar_spread:CalendarSpread",
+        "config_path": "examples.live.russian.calendar_spread:SpreadConfig",
+        "config": {
+            "order_id_tag": "001",
+            "perpetual": str(SHARE),
+            "chain": list(map(str, keys[1:])),
+            "boundaries": [str(start + n * 100_000_000) for n in (15, 27, 39)],
+            "limits": {str(k): ["99.00", "100.00"] for k in keys},
+            "ttl_ns": "1000000000",
+        },
+    }
+
+    result = execute_paper(path, [project], {"cash_rub": "300000", "seconds": 5})
+    metrics = result["metrics"]
+    assert metrics["execution_valid"], metrics
+    assert metrics["fills"] == 6
+    fills = result["artifacts"]["fills"]
+    assert [row["instrument_id"] for row in fills] == [str(keys[i]) for i in (0, 1, 1, 2, 2, 0)]
+    assert metrics["collateral_check"]["open_positions"] == 0
+    assert Decimal(metrics["margin"]["initial_rub"]) == 0
+    assert Decimal(metrics["margin"]["free_rub"]) == Decimal("299670.15")

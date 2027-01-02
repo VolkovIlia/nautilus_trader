@@ -179,7 +179,8 @@ class _Client(MarketDataClient):
         """
         Forward statuses and fresh subscribed L1 events in recording order.
         """
-        for _ in range(256):
+        # Let the virtual wallet process every futures update before evaluating the next.
+        for _ in range(1 if self.futures else 256):
             frame = _read(feed)
             if frame is None:
                 break
@@ -198,6 +199,19 @@ class _Client(MarketDataClient):
             else:
                 raise ValueError("Recording ended before the paper session")
         return last
+
+    def check_margin(self) -> bool:
+        """
+        Advance the native collateral stop until resting orders and positions are gone.
+        """
+        check = json.loads(self.config.funding.process_futures_liquidations_json(MAX_AGE_NS))
+        self.margin_check = check
+        if check["trigger_ns"] is None:
+            return False
+        check["trigger_ns"] = str(check["trigger_ns"])
+        if not self.liquidations or self.liquidations[-1]["check"] != check:
+            self.liquidations.append({"ts_init": str(time.time_ns()), "check": check})
+        return not check["pending_orders"] and not check["open_positions"]
 
     def _settlement(self, frame: dict) -> bool:
         if "clearing_error" in frame:
@@ -349,6 +363,8 @@ class _Factory(DataClientFactory):
         client.counts = {}
         client.postings = []
         client.variations = []
+        client.margin_check = None
+        client.liquidations = []
         client.coverage = {}
         client.skipped = 0
         _Factory.client = client
@@ -441,6 +457,18 @@ def _margin(cache: Cache, client: _Client) -> dict:
     }
 
 
+def _capture_margin(
+    cache: Cache,
+    client: _Client,
+    margins: list[dict],
+    previous: dict | None,
+) -> dict:
+    current = _margin(cache, client)
+    if current != previous:
+        margins.append({"ts_init": str(time.time_ns()), **current})
+    return current
+
+
 async def _pump(node: LiveNode, feed: BinaryIO, seconds: int, errors: list) -> dict:
     handle = node.handle()
     cache = node.cache
@@ -453,6 +481,8 @@ async def _pump(node: LiveNode, feed: BinaryIO, seconds: int, errors: list) -> d
     previous = None
     try:
         while not task.done() and time.monotonic() < deadline:
+            delay = 0.01
+
             if errors:
                 raise errors[0]
 
@@ -469,12 +499,14 @@ async def _pump(node: LiveNode, feed: BinaryIO, seconds: int, errors: list) -> d
                 and cache.account_for_venue(_VENUE) is not None
             ):
                 if client.futures:
-                    current = _margin(cache, client)
-                    if current != previous:
-                        margins.append({"ts_init": str(time.time_ns()), **current})
-                        previous = current
+                    previous = _capture_margin(cache, client, margins, previous)
+                    if client.check_margin():
+                        break
+                before = feed.tell()
                 last = client.consume(feed, last)
-            await asyncio.wait([task], timeout=0.01)
+                if client.futures and feed.tell() != before:
+                    delay = 0
+            await asyncio.wait([task], timeout=delay)
     finally:
         finished = time.monotonic()
         handle.stop()
@@ -502,15 +534,20 @@ def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict |
     denied = [e for e in events if e["type"] == "OrderDenied"]
     rejected = [e for e in events if e["type"] == "OrderRejected"]
 
+    exit_orders = {key for row in client.liquidations for key in row["check"]["exit_orders"]}
+    valued = not client.futures or (
+        client.margin_check is not None
+        and client.margin_check["equity_rub"] is not None
+        and client.margin_check["held_margin_rub"] is not None
+    )
     artifacts = {"order_events": events, "fills": fills}
 
     if client.futures:
-        current = _margin(cache, client)
-        if current != previous:
-            margins.append({"ts_init": str(time.time_ns()), **current})
+        _capture_margin(cache, client, margins, previous)
         artifacts["margin"] = margins
         artifacts["funding"] = client.postings
         artifacts["variation_margin"] = client.variations
+        artifacts["liquidations"] = client.liquidations
     variation = sum((Decimal(row["cash_change_rub"]) for row in client.variations), Decimal(0))
     funding = sum((Decimal(row["cash_change_rub"]) for row in client.postings), Decimal(0))
 
@@ -518,6 +555,13 @@ def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict |
         "metrics": {
             "account_type": "MARGIN" if client.futures else "CASH",
             "margin": margins[-1] if margins else None,
+            "collateral_check": client.margin_check,
+            "liquidations": int(bool(client.liquidations)),
+            "liquidation_fills": sum(fill["client_order_id"] in exit_orders for fill in fills),
+            "liquidation_pending": bool(client.liquidations)
+            and bool(
+                client.margin_check["pending_orders"] or client.margin_check["open_positions"],
+            ),
             "variation_cash_rub": format(variation, "f") if client.variations else None,
             "funding_cash_rub": format(funding, "f") if client.postings else None,
             "mode": "paper",
@@ -531,7 +575,12 @@ def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict |
             "denied_orders": len(denied),
             "rejected_orders": len(rejected),
             "denial_reasons": [e["reason"] for e in denied],
-            "execution_valid": bool(counts) and not missing and not denied and not rejected,
+            "execution_valid": bool(counts)
+            and not missing
+            and not denied
+            and not rejected
+            and valued
+            and not client.liquidations,
         },
         "artifacts": artifacts,
     }

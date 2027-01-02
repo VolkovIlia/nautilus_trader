@@ -7481,6 +7481,58 @@ fn test_market_status_ignores_foreign_trading_permission() {
 }
 
 #[rstest]
+fn test_liquidation_scoped_to_account() {
+    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, true, false);
+    engine
+        .process_order_book_delta(&OrderBookDelta::new(
+            engine.instrument.id(),
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Buy,
+                Price::from("123.45"),
+                Quantity::from("5.000"),
+                1,
+            ),
+            RecordFlag::F_LAST as u8,
+            1,
+            1.into(),
+            1.into(),
+        ))
+        .unwrap();
+    let (_, fill) = pending_position_fill(
+        &engine.instrument,
+        PositionId::from("LIQ-POS"),
+        "LIQ-OPEN",
+        OrderSide::Buy,
+        "2.000",
+    );
+    let account_id = fill.account_id;
+    let position = Position::new(&engine.instrument, fill);
+    engine
+        .cache
+        .borrow_mut()
+        .add_position(&position, OmsType::Netting)
+        .unwrap();
+    let other = AccountId::from("OTHER-001");
+    assert_ne!(other, account_id);
+    assert!(
+        engine
+            .liquidate_account_positions(2.into(), other)
+            .is_empty()
+    );
+    assert!(events.borrow().is_empty());
+
+    let ids = engine.liquidate_account_positions(3.into(), account_id);
+    let events = events.borrow();
+    let OrderEventAny::Filled(fill) = events.last().unwrap() else {
+        panic!("Expected forced close")
+    };
+    assert_eq!(ids, vec![fill.client_order_id]);
+    assert_eq!(fill.account_id, account_id);
+    assert_eq!(fill.last_qty, position.quantity);
+}
+
+#[rstest]
 #[case::long_bid(OrderSide::Buy, Some(OrderSide::Buy), true)]
 #[case::long_ask(OrderSide::Buy, Some(OrderSide::Sell), false)]
 #[case::short_ask(OrderSide::Sell, Some(OrderSide::Sell), true)]

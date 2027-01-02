@@ -781,9 +781,11 @@ def _register_python(server: FastMCP, queue: Queue, principal: Callable[[], str]
         research.strategy_register. Subscribe to quotes in on_start. Exchange L1 only,
         simulated RUB cash or futures margin, 0.05% per fill. Futures require broker
         per-lot collateral. Daily funding and linear variation require separate verified
-        evidence. No broker orders. Inspect quote_coverage and missing_quotes in
-        backtest.result. Each requested symbol needs fresh quotes. Results are
-        untrusted. A live session cannot be replayed via backtest.repeat.
+        evidence. Equity below held initial collateral triggers simulated liquidation.
+        Inspect collateral_check and liquidation_pending. No broker orders. Inspect
+        quote_coverage and missing_quotes in backtest.result. Each requested symbol
+        needs fresh quotes. Results are untrusted. A live session cannot be replayed via
+        backtest.repeat.
 
         """
         principal()

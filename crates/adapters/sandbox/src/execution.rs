@@ -87,6 +87,10 @@ use crate::config::SandboxExecutionClientConfig;
 
 pub(crate) mod funding;
 
+mod liquidation;
+
+pub use liquidation::FuturesMarginCheck;
+
 mod bond;
 use bond::BondSession;
 
@@ -223,6 +227,7 @@ impl SandboxExecutionClient {
                 fill_model,
                 fee_model,
                 matching_engines: AHashMap::new(),
+                liquidation: None,
                 awaiting_market_data: AHashSet::new(),
                 next_engine_raw_id: 0,
                 balances,
@@ -887,6 +892,7 @@ impl SandboxExecutionClient {
             engine.reset();
         }
 
+        inner.liquidation = None;
         inner.awaiting_market_data.clear();
 
         inner.balances.clear();
@@ -1555,6 +1561,7 @@ struct SandboxInner {
     fill_model: FillModelHandle,
     fee_model: FeeModelHandle,
     matching_engines: AHashMap<InstrumentId, OrderMatchingEngine>,
+    liquidation: Option<liquidation::Liquidation>,
     awaiting_market_data: AHashSet<InstrumentId>,
     next_engine_raw_id: u32,
     balances: AHashMap<String, Money>,
@@ -2130,7 +2137,7 @@ impl SandboxInner {
             TradingCommand::SubmitOrderList(cmd) => {
                 // Only a deferred leg has an `OrderSubmitted` out that nothing else would resolve
                 for order in self.apply_submit_order_list(cmd, pending) {
-                    self.reject_submit_leg(cmd, &order, "No instrument for order");
+                    self.reject_submission(cmd.command_id, &order, "No instrument for order");
                 }
             }
             TradingCommand::ModifyOrder(cmd) => self.apply_modify_order(cmd),
@@ -2305,6 +2312,11 @@ impl SandboxInner {
         let mut order = self.cache.borrow().try_order_owned(&cmd.client_order_id)?;
         apply_pending_submission(&mut order, pending)?;
 
+        if self.liquidation.is_some() {
+            self.reject_submission(cmd.command_id, &order, liquidation::REASON);
+            return Ok(());
+        }
+
         let instrument_id = order.instrument_id();
         let instrument = self.cache.borrow().try_instrument(&instrument_id)?.clone();
 
@@ -2342,6 +2354,11 @@ impl SandboxInner {
                 continue;
             }
 
+            if self.liquidation.is_some() {
+                self.reject_submission(cmd.command_id, order, liquidation::REASON);
+                continue;
+            }
+
             let instrument_id = order.instrument_id();
             if !cleanup_instrument_ids.contains(&instrument_id) {
                 cleanup_instrument_ids.push(instrument_id);
@@ -2362,7 +2379,7 @@ impl SandboxInner {
             if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
                 let mut order_clone = order.clone();
                 if let Err(e) = apply_pending_submission(&mut order_clone, pending) {
-                    self.reject_submit_leg(cmd, order, &e.to_string());
+                    self.reject_submission(cmd.command_id, order, &e.to_string());
                     continue;
                 }
                 engine.process_order_with_causation(
@@ -2409,13 +2426,13 @@ impl SandboxInner {
         }
     }
 
-    /// Rejects a single leg of `cmd` the venue could not accept, leaving its siblings untouched.
-    fn reject_submit_leg(&self, cmd: &SubmitOrderList, order: &OrderAny, reason: &str) {
+    /// Rejects a single submission the venue could not accept, leaving its siblings untouched.
+    fn reject_submission(&self, command_id: UUID4, order: &OrderAny, reason: &str) {
         let ts_now = self.clock.borrow().timestamp_ns();
 
         let event = OrderRejected::new(
-            cmd.trader_id,
-            cmd.strategy_id,
+            order.trader_id(),
+            order.strategy_id(),
             order.instrument_id(),
             order.client_order_id(),
             self.account_id,
@@ -2425,7 +2442,7 @@ impl SandboxInner {
             ts_now,
             false,
             false,
-            Some(cmd.command_id),
+            Some(command_id),
         );
 
         self.dispatch_order_event(OrderEventAny::Rejected(event));
@@ -2475,6 +2492,12 @@ impl SandboxInner {
     }
 
     fn apply_modify_order(&mut self, cmd: &ModifyOrder) {
+        if self.liquidation.is_some() {
+            let ts_now = self.clock.borrow().timestamp_ns();
+            self.deny_modify(cmd, liquidation::REASON.into(), ts_now);
+            return;
+        }
+
         let account_id = self.account_id;
         if let Some(engine) = self.matching_engines.get_mut(&cmd.instrument_id) {
             engine.process_modify(cmd, account_id);
@@ -2487,6 +2510,14 @@ impl SandboxInner {
     }
 
     fn apply_batch_modify_orders(&mut self, cmd: &BatchModifyOrders) {
+        if self.liquidation.is_some() {
+            let ts_now = self.clock.borrow().timestamp_ns();
+            for command in &cmd.modifies {
+                self.deny_modify(command, liquidation::REASON.into(), ts_now);
+            }
+            return;
+        }
+
         let account_id = self.account_id;
         if let Some(engine) = self.matching_engines.get_mut(&cmd.instrument_id) {
             engine.process_batch_modify(cmd, account_id);

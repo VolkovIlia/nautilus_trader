@@ -34,7 +34,7 @@ use nautilus_model::{
 
 use crate::{
     config::SandboxExecutionClientConfig,
-    execution::{SandboxExecutionClient, funding::FundingSession},
+    execution::{FuturesMarginCheck, SandboxExecutionClient, funding::FundingSession},
 };
 
 impl ClientConfig for SandboxExecutionClientConfig {
@@ -148,6 +148,22 @@ pub struct ConfiguredSandboxExecutionClientFactory {
 }
 
 impl ConfiguredSandboxExecutionClientFactory {
+    /// Check equity against held SPBFUT collateral in an isolated simulated wallet.
+    /// Call after market and account updates and until pending liquidation completes.
+    /// A breach locks submissions until the sandbox is reset.
+    ///
+    /// # Errors
+    /// Returns an error if the session, wallet or valuation inputs are unsupported.
+    pub fn process_futures_liquidations(
+        &self,
+        max_quote_age_ns: u64,
+    ) -> anyhow::Result<FuturesMarginCheck> {
+        self.funding
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing settlement session"))?
+            .check_margin(max_quote_age_ns)
+    }
+
     /// Apply a complete linear SPBFUT variation panel to one virtual RUB account.
     /// Returns signed changes by contract, or None for an identical replay.
     ///
