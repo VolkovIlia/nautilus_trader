@@ -1744,11 +1744,14 @@ def test_margin_observation_integrity(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("mode", "chunk"), [("node", None), ("node", 2), ("engine", None)])
+@pytest.mark.parametrize(("before", "after"), [(10, 30), (19, 20)])
 def test_recording_margin_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
     chunk: int | None,
+    before: int,
+    after: int,
 ) -> None:
     """
     Replay broker receipts through the native cache and reject increases in a gap.
@@ -1777,11 +1780,11 @@ def test_recording_margin_replay(
     )
     actor.on_book_depth(_snapshot(GOLD, stamp + 30, 1, one_sided=False))
     change = stamp + 130_000_000_000
-    actor.on_book_depth(_snapshot(GOLD, change + 10, 2, one_sided=False))
+    actor.on_book_depth(_snapshot(GOLD, change + before, 2, one_sided=False))
     clock.time_ns.return_value = change + 20
     update = FuturesContract.from_dict(_definition(GOLD, stamp, change, "1450.00"))
     recorded_margin.record_margin(tmp_path, state, update)
-    actor.on_book_depth(_snapshot(GOLD, change + 30, 3, one_sided=False))
+    actor.on_book_depth(_snapshot(GOLD, change + after, 3, one_sided=False))
     actor.publish(tmp_path / "jobs.db")
     replay = DataSelection.model_validate(state["replay_data"])
     root = tmp_path / "catalog-revisions" / replay.catalog_revision
@@ -1790,18 +1793,18 @@ def test_recording_margin_replay(
     worker = tmp_path / "worker"
     worker.mkdir()
     snapshot_data(root, resolved, worker)
-    early = replay.model_copy(update={"end_ns": str(change + 10)})
+    early = replay.model_copy(update={"end_ns": str(change + before)})
     limited = tmp_path / "early"
     limited.mkdir()
     snapshot_window(root, resolve_data(root, early, {str(GOLD)}), limited)
     cut = ParquetDataCatalog(str(limited))
     assert [row.ts_init for row in cut.instruments()] == [stamp + 10]
-    assert [row.ts_init for row in cut.query_order_book_depths()] == [stamp + 30, change + 10]
+    assert [row.ts_init for row in cut.query_order_book_depths()] == [stamp + 30, change + before]
 
     late = DataSelection(
         series=[item for item in replay.series if item.kind == "depth"],
-        start_ns=str(change + 30),
-        end_ns=str(change + 30),
+        start_ns=str(change + after),
+        end_ns=str(change + after),
         catalog_revision=replay.catalog_revision,
     )
 
@@ -1822,7 +1825,7 @@ def test_recording_margin_replay(
             change + 50,
             [],
         )
-    assert [row.ts_init for row in tail.query_order_book_depths()] == [change + 30]
+    assert [row.ts_init for row in tail.query_order_book_depths()] == [change + after]
     assert resolve_data(root, replay, {str(GOLD)}) == resolved
 
     clipped = tmp_path / "clipped"

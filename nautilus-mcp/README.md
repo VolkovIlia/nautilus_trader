@@ -810,6 +810,8 @@ recorder shortens a provider deadline, it preserves the original bound for
 verification. Republish from the recording if an older revision lost that bound.
 Both BacktestNode and BacktestEngine seed the latest
 definition available at the start and replay changes at recorder capture time.
+When timestamps coincide, both modes apply the new definition before market
+data. A quote one nanosecond earlier still uses the previous definition.
 The admission deadline still runs from the original broker receipt. The risk
 engine can deny increases during a gap while allowing reductions. Use a MARGIN
 account and `replay_data` to include initial trading permissions.

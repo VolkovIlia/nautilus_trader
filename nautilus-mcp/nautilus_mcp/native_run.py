@@ -301,7 +301,9 @@ def configure_series(path: Path, data: dict, cfg: RunSettings) -> list[BacktestD
 
     if not data.get("moex_calendar"):
         source = ParquetDataCatalog(str(path))
-        series.extend(
+        # BacktestNode breaks timestamp ties by feed order. Match _load so a
+        # quote at the capture time sees the new per-lot requirements.
+        revisions = [
             BacktestDataConfig(
                 data_type=NautilusDataType.Instrument,
                 catalog=catalog,
@@ -311,7 +313,8 @@ def configure_series(path: Path, data: dict, cfg: RunSettings) -> list[BacktestD
             )
             for symbol in sorted(kinds)
             if symbol.endswith("-SPBFUT.MOEX") and len(source.instruments([symbol])) > 1
-        )
+        ]
+        return revisions + series
     return series
 
 
