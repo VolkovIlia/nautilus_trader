@@ -250,13 +250,38 @@ impl DataEngine {
         }
 
         let topic = switchboard::get_book_depth_topic(depth.instrument_id);
-        msgbus::publish_depth(topic, depth);
-
-        if self.config.emit_quotes_from_book_depths
-            && let Some(quote) = derive_quote_from_depth(depth)
-        {
-            book::publish_quote_if_changed(&self.cache, quote);
+        if !self.config.emit_quotes_from_book_depths {
+            msgbus::publish_depth(topic, depth);
+            return;
         }
+        let Some(quote) = derive_quote_from_depth(depth) else {
+            msgbus::publish_depth(topic, depth);
+            return;
+        };
+
+        if depth.instrument_id.venue.as_str() == "MOEX" {
+            // Risk checks can run synchronously inside a depth callback. Cache this
+            // observation first, but let the matching engine see the depth before
+            // notifying quote subscribers. Unchanged prices still renew freshness.
+            let mut cache = self.cache.borrow_mut();
+            let publish = cache.quote(&depth.instrument_id).is_none_or(|last| {
+                last.ts_init <= quote.ts_init && last.ts_event <= quote.ts_event && last != &quote
+            });
+
+            if publish && let Err(e) = cache.add_quote(quote) {
+                log_error_on_cache_insert(&e);
+                return;
+            }
+            drop(cache);
+            msgbus::publish_depth(topic, depth);
+            if publish {
+                msgbus::publish_quote(switchboard::get_quotes_topic(depth.instrument_id), &quote);
+            }
+            return;
+        }
+
+        msgbus::publish_depth(topic, depth);
+        book::publish_quote_if_changed(&self.cache, quote);
     }
 
     pub(super) fn handle_quote(&mut self, quote: QuoteTick) {

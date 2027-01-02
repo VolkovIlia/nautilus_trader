@@ -21,6 +21,9 @@ from typing import Annotated
 
 from pydantic import Field
 
+from nautilus_trader.model import OrderBookDepth
+from nautilus_trader.model import QuoteTick
+
 
 # A single fixed line on the existing bounded response pipe. No path or command
 # is taken from the child. The worker owns both endpoints of the input link.
@@ -48,3 +51,29 @@ def matches_exit_lot(units: int | None, lot: str | None, available: Decimal) -> 
 
     step = Decimal(lot)
     return 0 < units <= available and step > 0 and units % step == 0
+
+
+def best_quote(row: OrderBookDepth) -> QuoteTick | None:
+    """
+    Return a two-sided, uncrossed quote at the exact snapshot timestamps.
+    """
+    bids, asks = row.bids, row.asks
+    if not bids or not asks or bids[0].side is None or asks[0].side is None:
+        return None
+    bid, ask = bids[0], asks[0]
+
+    if (
+        bid.price.as_decimal() < ask.price.as_decimal()
+        and bid.size.as_decimal() > 0
+        and ask.size.as_decimal() > 0
+    ):
+        return QuoteTick(
+            row.instrument_id,
+            bid.price,
+            ask.price,
+            bid.size,
+            ask.size,
+            row.ts_event,
+            row.ts_init,
+        )
+    return None

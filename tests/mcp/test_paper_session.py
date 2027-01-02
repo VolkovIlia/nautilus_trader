@@ -26,17 +26,22 @@ from pathlib import Path
 
 import pytest
 from nautilus_mcp.paper_limits import MARGIN_KEY
+from nautilus_mcp.paper_limits import best_quote
 from nautilus_mcp.paper_session import _Coverage
+from nautilus_mcp.paper_session import _exchange_quote
 from nautilus_mcp.paper_session import _future
 from nautilus_mcp.paper_session import _listings
 from nautilus_mcp.paper_session import execute_paper
 
 from nautilus_trader.model import AssetClass
+from nautilus_trader.model import BookOrder
 from nautilus_trader.model import Currency
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import MarketStatusAction
+from nautilus_trader.model import OrderBookDepth
+from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
@@ -709,3 +714,146 @@ def test_calendar_roll(tmp_path: Path) -> None:
     assert metrics["collateral_check"]["open_positions"] == 0
     assert Decimal(metrics["margin"]["initial_rub"]) == 0
     assert Decimal(metrics["margin"]["free_rub"]) == Decimal("299670.15")
+
+
+DEPTH_SOURCE = """
+from nautilus_trader.trading import Strategy, StrategyConfig
+from nautilus_trader.model import InstrumentId, OrderSide, BookType, Quantity
+
+class DepthConfig(StrategyConfig):
+    def __init__(self, *, depth_only: bool):
+        super().__init__()
+        self.depth_only = depth_only
+
+class Depth(Strategy):
+    def on_start(self):
+        key = InstrumentId.from_str("GLDRUBF-SPBFUT.MOEX")
+        self.subscribe_book_depth(key, BookType.L2_MBP, depth=10)
+        if not self.config.depth_only:
+            self.subscribe_quotes(key)
+        self.ready = False
+
+    def on_book_depth(self, book):
+        self.ready = book.asks[1].size == Quantity.from_int(1)
+        if self.config.depth_only:
+            self.buy(book.instrument_id)
+
+    def on_quote(self, quote):
+        self.buy(quote.instrument_id)
+
+    def buy(self, key):
+        if self.ready:
+            self.submit_order(self.order_factory.market(key, OrderSide.BUY, Quantity.from_int(3)))
+"""
+
+
+@pytest.mark.parametrize("depth_only", [True, False])
+def test_paper_depth_and_collateral_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    depth_only: bool,
+) -> None:
+    """
+    Limit a three-contract sweep to two lots, then liquidate at two actual bid levels.
+    """
+    (tmp_path / "forward_depth.py").write_text(DEPTH_SOURCE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = tmp_path / "feed"
+    start = time.time_ns()
+
+    project = {
+        "strategy_path": "forward_depth:Depth",
+        "config_path": "forward_depth:DepthConfig",
+        "config": {"depth_only": depth_only},
+    }
+
+    with path.open("w") as stream, ThreadPoolExecutor(max_workers=1) as pool:
+
+        def emit(frame: dict) -> None:
+            stream.write(json.dumps(frame) + "\n")
+            stream.flush()
+
+        def send() -> None:
+            time.sleep(1)
+            now = time.time_ns()
+
+            status = InstrumentStatus(
+                GOLD,
+                MarketStatusAction.TRADING,
+                now,
+                now,
+                is_trading=True,
+                trading_event=InstrumentStatus.order_entry_event(limit=True, market=True),
+            )
+
+            emit({"status": status.to_dict()})
+            time.sleep(0.1)
+            now = time.time_ns()
+
+            def level(side: OrderSide, price: int) -> BookOrder:
+                return BookOrder(side, Price.from_str(f"{price}.00"), Quantity.from_int(1), price)
+
+            depth = OrderBookDepth(
+                GOLD,
+                [level(OrderSide.BUY, 99), level(OrderSide.BUY, 98)],
+                [level(OrderSide.SELL, 100), level(OrderSide.SELL, 101)],
+                [1, 1],
+                [1, 1],
+                128,
+                1,
+                now,
+                now,
+            )
+
+            quote = best_quote(depth)
+            assert quote is not None
+            emit({"quote": quote.to_dict(), "depth": depth.to_dict()})
+            time.sleep(0.45)
+            _breach("collateral", start, emit)
+
+        emit({"listings": [_definition(GOLD, start, start)], "book_type": "L2_MBP"})
+        sender = pool.submit(send)
+        result = execute_paper(path, [project], {"cash_rub": "300000", "seconds": 4})
+        sender.result()
+
+    metrics = result["metrics"]
+    assert metrics["book_type"] == "L2_MBP"
+    assert metrics["depths"] == metrics["quotes"] == {str(GOLD): 1}
+    fills = result["artifacts"]["fills"]
+    assert [Decimal(r["last_px"]) for r in fills] == [100, 101, 99, 98]
+    assert [Decimal(r["last_qty"]) for r in fills] == [1, 1, 1, 1]
+    cancellations = [
+        event for event in result["artifacts"]["order_events"] if event["type"] == "OrderCanceled"
+    ]
+    assert len(cancellations) == 1
+    assert cancellations[0]["client_order_id"] == fills[0]["client_order_id"]
+    assert fills[1]["ts_init"] <= cancellations[0]["ts_init"] <= fills[2]["ts_init"]
+    assert metrics["liquidation_fills"] == 2
+    assert metrics["collateral_check"]["open_positions"] == 0
+    assert not metrics["execution_valid"]
+
+
+def test_paper_depth_requires_matching_ordered_levels() -> None:
+    """
+    Reject malformed or inconsistent frames before publishing any liquidity.
+    """
+    depth = OrderBookDepth.get_stub()
+    quote = best_quote(depth)
+    assert quote is not None
+    frame = {"quote": quote.to_dict()}
+    assert _exchange_quote(depth, frame) == quote
+    with pytest.raises(ValueError, match="Quote differs"):
+        _exchange_quote(depth, {})
+    row = depth.to_dict()
+    row["asks"][1]["price"] = row["asks"][0]["price"]
+    with pytest.raises(ValueError, match="Invalid paper depth"):
+        _exchange_quote(OrderBookDepth.from_dict(row), frame)
+    row = depth.to_dict()
+    row["asks"][0]["price"] = row["bids"][0]["price"]
+    with pytest.raises(ValueError, match="Crossed paper snapshot"):
+        _exchange_quote(OrderBookDepth.from_dict(row), {})
+    row = depth.to_dict()
+    row["asks"] = []
+    row["ask_counts"] = []
+    assert _exchange_quote(OrderBookDepth.from_dict(row), {}) is None

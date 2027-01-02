@@ -32041,6 +32041,83 @@ fn test_modify_moex_contract_lifetime_on_arrival(
 }
 
 #[rstest]
+fn test_moex_exhausted_market_cancels_but_limit_rests(
+    #[values(BookType::L1_MBP, BookType::L2_MBP)] book_type: BookType,
+    #[values(OrderType::Market, OrderType::Limit)] kind: OrderType,
+    account_id: AccountId,
+    test_clock: Rc<RefCell<VirtualClock>>,
+) {
+    let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
+    contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");
+    let id = contract.id;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let handler = order_event_handler_with_cache(cache.clone());
+    let mut engine = build_caching_engine(
+        InstrumentAny::FuturesContract(contract),
+        book_type,
+        Some(Rc::clone(&test_clock)),
+        Some(Rc::clone(&cache)),
+        Some(AccountType::Margin),
+        Some(OrderMatchingEngineConfig {
+            liquidity_consumption: true,
+            ..Default::default()
+        }),
+    );
+    test_clock.borrow().set_time(12.into());
+    let ask = Price::from("100.00");
+    let bid = BookOrder::new(OrderSide::Buy, Price::from("99.00"), Quantity::from(1), 1);
+    let offer = BookOrder::new(OrderSide::Sell, ask, Quantity::from(1), 2);
+    engine
+        .process_order_book_depth(&OrderBookDepth::new(
+            id,
+            [bid],
+            [offer],
+            [1],
+            [1],
+            0,
+            1,
+            11.into(),
+            11.into(),
+        ))
+        .unwrap();
+    let mut builder = OrderTestBuilder::new(kind);
+    if kind == OrderType::Limit {
+        builder.price(ask);
+    }
+    let mut order = builder
+        .ts_init(12.into())
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(2))
+        .time_in_force(TimeInForce::Gtc)
+        .submit(true)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    engine.process_order(&mut order, account_id);
+    let events = get_order_event_handler_messages(&handler);
+    let fills: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((fill.last_px, fill.last_qty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills, vec![(ask, Quantity::from(1))], "{events:?}");
+    assert_eq!(
+        engine.order_exists(order.client_order_id()),
+        kind == OrderType::Limit
+    );
+    assert_eq!(
+        matches!(events.last(), Some(OrderEventAny::Canceled(_))),
+        kind == OrderType::Market,
+        "{events:?}"
+    );
+}
+
+#[rstest]
 fn test_moex_contract_book_rejects_mixed_batch_and_stale_depth() {
     let mut contract = futures_contract_es(Some(10.into()), Some(20.into()));
     contract.id = InstrumentId::from("SiM8-SPBFUT.MOEX");

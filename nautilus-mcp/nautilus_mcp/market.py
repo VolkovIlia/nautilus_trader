@@ -26,6 +26,7 @@ from datetime import UTC
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Annotated
@@ -80,6 +81,7 @@ Selection = Annotated[list[Uid], Field(min_length=1, max_length=8)]
 MaxAge = Annotated[int, Field(strict=True, ge=1, le=60)]
 SECOND = 1_000_000_000
 MAX_CANDLES = 240
+MAX_SUMMARY_CANDLES = 31 * 24
 MAX_HISTORY_NS = 10 * DAY_NS
 # Allow one more 12-hour partition when the first boundary is off the UTC grid.
 MAX_HISTORY_REQUESTS = MAX_HISTORY_NS // (DAY_NS // 2) + 1
@@ -422,7 +424,7 @@ def _exchange_bars(
     start, end = window
     period = PERIOD_NS[interval]
     records = history.replay()
-    if len(records) > MAX_CANDLES:
+    if len(records) > (end - start) // period:
         raise ValueError("Unexpected candle count")
 
     earliest = start + 1
@@ -448,7 +450,12 @@ def _exchange_bars(
     )
 
 
-def _candle_window(start_ns: str, end_ns: str, interval: Interval) -> tuple[int, int, int]:
+def _candle_window(
+    start_ns: str,
+    end_ns: str,
+    interval: Interval,
+    max_span: int | None = None,
+) -> tuple[int, int, int]:
     start, end = int(start_ns), int(end_ns)
     period = PERIOD_NS[interval]
 
@@ -456,12 +463,113 @@ def _candle_window(start_ns: str, end_ns: str, interval: Interval) -> tuple[int,
         start <= 0
         or start % MINUTE
         or (end - start) % period
-        or not 0 < end - start <= min(MAX_HISTORY_NS, MAX_CANDLES * period)
+        or not 0
+        < end - start
+        <= (max_span if max_span is not None else min(MAX_HISTORY_NS, MAX_CANDLES * period))
         or end > time.time_ns()
     ):
         raise ValueError("Invalid completed candle window")
 
     return start, end, period
+
+
+class IssueWindow(BaseModel, extra="forbid", frozen=True):
+    """
+    Request completed candles within one exchange issue.
+    """
+
+    secid: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+    start_ns: Nanos
+    end_ns: Nanos
+
+
+class BarSummary(BaseModel):
+    """
+    Aggregate observed candles only, in exchange price and contract units.
+    """
+
+    secid: str
+    status: Literal["ok", "empty", "outside_listing", "unavailable", "timeout"]
+    bars: int | None = None
+    first_ns: str | None = None
+    last_ns: str | None = None
+    open: str | None = None
+    high: str | None = None
+    low: str | None = None
+    close: str | None = None
+    volume: str | None = None
+    archive_sha256: str | None = None
+
+
+class IssueSummaries(BaseModel):
+    """
+    Return exactly one short result per window in request order.
+    """
+
+    board: Literal["RFUD", "ROPD"]
+    interval: Interval
+    source: Literal["moex_iss"] = "moex_iss"
+    broker_verified: Literal[False] = False
+    results: list[BarSummary]
+
+
+def _summarize(page: ExchangeBars) -> BarSummary:
+    rows = page.rows
+
+    result = BarSummary(
+        secid=page.listing.secid,
+        status="ok" if rows else "empty",
+        bars=len(rows),
+        archive_sha256=page.archive_sha256,
+    )
+
+    if rows:
+        result.first_ns = rows[0].ts_event
+        result.last_ns = rows[-1].ts_event
+        result.open = rows[0].open
+        result.high = max(rows, key=lambda row: Decimal(row.high)).high
+        result.low = min(rows, key=lambda row: Decimal(row.low)).low
+        result.close = rows[-1].close
+        result.volume = str(sum(int(row.volume) for row in rows))
+    return result
+
+
+async def _issue_bars(
+    client: MoexHistoryClient,
+    listing: ExchangeListing,
+    kind: BarType,
+    window: tuple[int, int],
+    interval: Interval,
+) -> ExchangeBars:
+    market = "forts" if listing.board == "RFUD" else "options"
+    history = await client.history(
+        MoexSecurity("futures", market, listing.board, listing.secid),
+        RussianBarMapping(kind, 9, 0, "1"),
+        datetime.fromtimestamp(window[0] // SECOND, UTC),
+        datetime.fromtimestamp(window[1] // SECOND, UTC),
+        max_pages=8,
+    )
+    return _exchange_bars(history, listing, kind, window, interval)
+
+
+async def _issue_summary(
+    client: MoexHistoryClient,
+    board: Literal["RFUD", "ROPD"],
+    interval: Interval,
+    request: IssueWindow,
+) -> BarSummary:
+    start, end = int(request.start_ns), int(request.end_ns)
+    try:
+        card, listing = await _describe(client, board, request.secid)
+        try:
+            card.check_bar_window(start, end, time.time_ns())
+        except ValueError:
+            return BarSummary(secid=request.secid, status="outside_listing")
+        kind = BarType.from_str(f"{card.instrument_id}-{interval}-LAST-EXTERNAL")
+        page = await _issue_bars(client, listing, kind, (start, end), interval)
+        return _summarize(page)
+    except (OSError, ValueError, RuntimeError, TypeError, OverflowError):
+        return BarSummary(secid=request.secid, status="unavailable")
 
 
 class HistoricalBars(BaseModel):
@@ -600,6 +708,7 @@ def register_market(
     server.add_tool(reader.indicative_rates, name="derivatives.indicative_rates", annotations=READ)
     server.add_tool(reader.iss_contract, name="derivatives.iss_contract", annotations=READ)
     server.add_tool(reader.iss_bars, name="derivatives.iss_bars", annotations=READ)
+    server.add_tool(reader.iss_summary, name="derivatives.iss_summary", annotations=READ)
     server.add_tool(reader.iss_listing, name="derivatives.iss_listing", annotations=READ)
     server.add_tool(reader.iss_history, name="derivatives.iss_history", annotations=READ)
     server.add_tool(reader.option_model, name="derivatives.option_model", annotations=READ)
@@ -636,6 +745,7 @@ class _MarketReader:
         lock: asyncio.Lock,
         trade_cache: Path | None = None,
     ) -> None:
+        self._summary_lock = asyncio.Lock()
         self.trade_cache = trade_cache
         self.catalog = catalog
         self.client = client
@@ -877,6 +987,52 @@ class _MarketReader:
             except (OSError, ValueError, RuntimeError, TypeError):
                 raise ValueError("Invalid or unavailable MOEX listing or history") from None
 
+    async def iss_summary(
+        self,
+        board: Literal["RFUD", "ROPD"],
+        interval: Literal["1-MINUTE", "10-MINUTE", "1-HOUR"],
+        windows: Annotated[list[IssueWindow], Field(min_length=1, max_length=12)],
+    ) -> IssueSummaries:
+        """
+        Compare up to 12 MOEX issue windows in one call without returning candle rows.
+
+        Prefer this for contract scans, hourly coverage and OHLCV. Each (start_ns,
+        end_ns] covers up to 744 intervals (31 days hourly) within that listing. Results
+        follow input order. Missing intervals may include market breaks. Volumes count
+        contracts. Prices use exchange units. Retry only failed windows.
+
+        """
+        if len(set(windows)) != len(windows):
+            raise ValueError("Duplicate issue window")
+
+        for item in windows:
+            _candle_window(
+                item.start_ns,
+                item.end_ns,
+                interval,
+                MAX_SUMMARY_CANDLES * PERIOD_NS[interval],
+            )
+
+        if self._summary_lock.locked():
+            raise ValueError("MOEX summary in progress")
+
+        async with self._summary_lock:
+            client = MoexHistoryClient(timeout_secs=8)
+            slots = asyncio.Semaphore(2)
+            results = [BarSummary(secid=item.secid, status="timeout") for item in windows]
+
+            async def collect(index: int, item: IssueWindow) -> None:
+                async with slots:
+                    results[index] = await _issue_summary(client, board, interval, item)
+
+            try:
+                async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+                    for index, item in enumerate(windows):
+                        group.create_task(collect(index, item))
+            except TimeoutError:
+                pass
+            return IssueSummaries(board=board, interval=interval, results=results)
+
     async def iss_bars(
         self,
         board: Literal["RFUD", "ROPD"],
@@ -886,7 +1042,7 @@ class _MarketReader:
         end_ns: Nanos,
     ) -> ExchangeBars:
         """
-        Pull up to 240 MOEX candles by issue without a broker UID.
+        Pull up to 240 raw MOEX candles. For scans use derivatives.iss_summary instead.
 
         Use UTC closes in (start, end] within the visible contract dates. Prices use
         exchange units and volume counts contracts. No historical tick grid is inferred.
@@ -902,16 +1058,8 @@ class _MarketReader:
                 client = MoexHistoryClient(timeout_secs=12)
                 card, listing = await _describe(client, board, secid)
                 card.check_bar_window(start, end, time.time_ns())
-                market = "forts" if board == "RFUD" else "options"
                 kind = BarType.from_str(f"{card.instrument_id}-{interval}-LAST-EXTERNAL")
-                history = await client.history(
-                    MoexSecurity("futures", market, board, secid),
-                    RussianBarMapping(kind, 9, 0, "1"),
-                    datetime.fromtimestamp(start // SECOND, UTC),
-                    datetime.fromtimestamp(end // SECOND, UTC),
-                    max_pages=8,
-                )
-                return _exchange_bars(history, listing, kind, (start, end), interval)
+                return await _issue_bars(client, listing, kind, (start, end), interval)
             except (OSError, ValueError, RuntimeError, TypeError, OverflowError):
                 raise ValueError("Invalid or unavailable MOEX issue or candles") from None
 

@@ -212,6 +212,7 @@ derivatives = [
   "iss_contract",
   "iss_history",
   "iss_bars",
+  "iss_summary",
   "iss_listing",
   "option_history",
   "option_model",
@@ -400,6 +401,7 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.indicative_rates" = ["MoexHistoryClient.indicative_rates"]
 "derivatives.iss_contract" = ["MoexHistoryClient.contract_snapshot"]
 "derivatives.iss_bars" = ["MoexHistoryClient.history"]
+"derivatives.iss_summary" = ["MoexHistoryClient.history"]
 "derivatives.iss_listing" = ["MoexHistoryClient.option_description"]
 "derivatives.iss_history" = ["MoexHistoryClient"]
 "derivatives.option_history" = ["MoexHistoryClient.option_history"]
@@ -530,6 +532,7 @@ snapshots = [
   "derivatives.iss_contract",
   "derivatives.iss_history",
   "derivatives.iss_bars",
+  "derivatives.iss_summary",
   "derivatives.iss_listing",
   "derivatives.option_history",
   "derivatives.option_model",

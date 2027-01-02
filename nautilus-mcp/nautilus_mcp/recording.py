@@ -55,6 +55,7 @@ from nautilus_mcp.moex_archive import read_archive
 from nautilus_mcp.moex_archive import verify_perpetual_archive
 from nautilus_mcp.moex_calendar import _payment
 from nautilus_mcp.paper_clearing import confirmed_panel
+from nautilus_mcp.paper_limits import best_quote
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import SeriesSpec
 from nautilus_mcp.research_data import _validate_files
@@ -71,7 +72,6 @@ from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import OrderBookDepth
-from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import TradeTick
 from nautilus_trader.persistence import ParquetDataCatalog
 
@@ -270,29 +270,6 @@ def _empty_series() -> dict:
     }
 
 
-def _best_quote(row: OrderBookDepth) -> QuoteTick | None:
-    bids, asks = row.bids, row.asks
-    if not bids or not asks or bids[0].side is None or asks[0].side is None:
-        return None
-    bid, ask = bids[0], asks[0]
-
-    if (
-        bid.price.as_decimal() < ask.price.as_decimal()
-        and bid.size.as_decimal() > 0
-        and ask.size.as_decimal() > 0
-    ):
-        return QuoteTick(
-            row.instrument_id,
-            bid.price,
-            ask.price,
-            bid.size,
-            ask.size,
-            row.ts_event,
-            row.ts_init,
-        )
-    return None
-
-
 class _Capture:
     def __init__(self, keys: list[InstrumentId], root: Path, state: dict) -> None:
         super().__init__()
@@ -388,7 +365,7 @@ class _Capture:
             quotes = []
 
             for row in rows:
-                quote = _best_quote(row)
+                quote = best_quote(row)
                 if quote is not None:
                     quotes.append(quote)
 
@@ -797,6 +774,7 @@ class _PaperFeeds:
         self.active: dict[Path, int] = {}
         self.attached = 0
         self.deliveries = 0
+        self.depth_writes = 0
         self.last_quote: int | None = None
         self.last_error: str | None = None
         self.directory: Path | None = None
@@ -818,6 +796,7 @@ class _PaperFeeds:
             "attached": self.attached,
             "active": len(self.active),
             "quote_writes": self.deliveries,
+            "depth_writes": self.depth_writes,
             "last_quote_write_ns": str(self.last_quote) if self.last_quote else None,
             "last_error": self.last_error,
         }
@@ -853,9 +832,12 @@ class _PaperFeeds:
 
             if not self._write(path, payload):
                 self.active.pop(path)
-            elif "quote" in frame:
-                self.deliveries += 1
-                self.last_quote = time.time_ns()
+            elif "depth" in frame:
+                self.depth_writes += 1
+
+                if "quote" in frame:
+                    self.deliveries += 1
+                    self.last_quote = time.time_ns()
             elif "listings" in frame:
                 self.attached += 1
 
@@ -1111,7 +1093,7 @@ class _PaperFeeds:
                 self.subscribed = True
             listings = self._listings(actor)
             self.active[path] = time.time_ns()
-            self.send({"listings": listings}, path)
+            self.send({"listings": listings, "book_type": "L2_MBP"}, path)
 
             for key in actor.keys:
                 status = actor.cache.instrument_status(key)
@@ -1176,9 +1158,10 @@ class _DepthRecorder(_Capture, DataActor):
         before = self.count
         super().on_book_depth(depth)
         if self.feeds.active and self.count > before:
-            quote = _best_quote(depth)
-            if quote is not None:
-                self.feeds.send({"quote": quote.to_dict()})
+            quote = best_quote(depth)
+            frame = {"quote": quote.to_dict()} if quote is not None else {}
+            frame["depth"] = depth.to_dict()
+            self.feeds.send(frame)
 
     def at_limit(self) -> bool:
         rest = self.fallback.capture.count if self.fallback else 0

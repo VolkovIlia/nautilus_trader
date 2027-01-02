@@ -166,7 +166,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
 
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 16
+        assert len(tools) == 17
         assert {tool.name for tool in tools} == {
             "market.history_bars",
             "market.history_trades",
@@ -181,6 +181,7 @@ async def test_market_observations(feed: tuple[FastMCP, Mock]) -> None:
             "derivatives.iss_contract",
             "derivatives.iss_history",
             "derivatives.iss_bars",
+            "derivatives.iss_summary",
             "derivatives.iss_listing",
             "derivatives.option_history",
             "derivatives.option_model",
@@ -1319,6 +1320,39 @@ async def test_issue_candles_without_broker(
         assert data["listing"]["broker_verified"] is False
         assert data["rows"][0]["close"] == str(ASK)
         assert data["rows"][0]["ts_init"] == str(NOW)
+
+        window = {"secid": secid, "start_ns": str(end - 2 * hour), "end_ns": str(end)}
+
+        batch = {
+            "board": board,
+            "interval": "1-HOUR",
+            "windows": [window, window | {"secid": "OTHER"}],
+        }
+
+        method_batch = "derivatives.iss_summary"
+        for invalid in [[window, window], [window | {"start_ns": str(end - 745 * hour)}]]:
+            assert (await session.call_tool(method_batch, batch | {"windows": invalid})).isError
+        client.history.assert_awaited_once()
+        first = Bar(kind, BID, ASK, BID, BID, SIZE, end - hour, NOW)
+        history.replay.return_value = [first, bar]
+        summary = await session.call_tool(method_batch, batch)
+        assert not summary.isError, summary.content
+        assert summary.structuredContent is not None
+        good, bad = summary.structuredContent["results"]
+        assert good["bars"] == 2
+        assert good["first_ns"] == str(end - hour)
+        assert good["last_ns"] == str(end)
+        assert good["volume"] == "20"
+        assert good["open"] == good["low"] == str(BID)
+        assert good["high"] == good["close"] == str(ASK)
+        assert good["archive_sha256"] == data["archive_sha256"]
+        assert "rows" not in good
+        assert bad["status"] == "unavailable"
+        assert bad["secid"] == "OTHER"
+        history.replay.return_value = []
+        empty_batch = await session.call_tool(method_batch, batch)
+        assert empty_batch.structuredContent is not None
+        assert empty_batch.structuredContent["results"][0]["status"] == "empty"
 
         for records in [
             [bar, bar],

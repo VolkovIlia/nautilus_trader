@@ -728,7 +728,7 @@ not establish fresh liquidity. Dealer trading can coexist with a paused
 exchange stream. Check `pause_status` for the broker status delaying a retry.
 
 For paper sessions, `paper_feeds` reports attached workers, active links,
-successful quote writes, the last write time and any delivery error.
+successful depth and quote writes, the last quote write time and any delivery error.
 One quote delivered to two workers counts as two writes. Compare these
 counts with the worker's `quote_coverage` to distinguish a quiet market
 from a delayed consumer. A successful write does not confirm a fill.
@@ -1322,6 +1322,15 @@ returned `listed_till`. The native adapter checks the daily page against
 the issue. Use up to 31 past Moscow dates. Retain the card and history
 digests separately and use the later receipt time for the combined result.
 This read does not verify broker eligibility or authorize orders.
+
+For an RFUD or ROPD contract scan, call `derivatives.iss_summary` once with
+one board, one interval and up to 12 windows. Each window supplies its own
+`secid`, `start_ns` and `end_ns` (UTC close times in `(start_ns, end_ns]`,
+up to 744 intervals or 31 days of hourly data). The response contains OHLCV,
+coverage and a status per window in input order. A gap can be a market break.
+After 20 seconds, unfinished windows report `timeout`. Retry only those windows.
+Use `research.run_python` for custom analysis of published catalog data and
+request raw rows only for specific details.
 
 When a broker UID is unavailable, use `derivatives.iss_bars` with
 `board="RFUD"` or `board="ROPD"`, `secid`, `interval`, `start_ns` and
@@ -2300,7 +2309,8 @@ credentials, broker execution client or paper control database enter the
 container. A session requires paper, strategy, research and catalog write access.
 
 1. Register the project with `research.strategy_register`. Subscribe to
-   quotes in `on_start`. The client name is MOEX.
+   quotes or call `self.subscribe_book_depth(key, BookType.L2_MBP, depth=10)`
+   in `on_start`. The client name is MOEX.
 2. Start `market.record_start` with TQBR share or SPBFUT contract UIDs. Allow time for queueing,
    container startup and the observation window. Wait for running status.
 3. Call `paper.run_python` with the recording ID and the immutable version.
@@ -2322,10 +2332,12 @@ worker recheck the lease and attach the recorder. `worker_startup_ms` measures
 container launch through attachment, excluding queue latency. The worker
 and server must share the same private jobs filesystem with hard links.
 The child receives a read-only file containing instrument definitions,
-exchange trading statuses, heartbeats and best quotes derived from exchange
-depth. REST snapshots never drive fills. A lost heartbeat or stopped recorder
+exchange trading statuses, heartbeats and L2 snapshots with up to ten levels
+on each side. Each snapshot supplies the matching engine before its derived
+two-sided quote. `depths` counts accepted snapshots by instrument, including
+one-sided books. `quotes` counts only valid two-sided observations. REST snapshots never drive fills. A lost heartbeat or stopped recorder
 fails the session. A session reports `execution_valid=false` if any instrument
-requested via a quote subscription received no fresh quotes, even if another
+requested via a quote or depth subscription received no fresh quotes, even if another
 leg filled. `missing_quotes` lists those instruments. `quote_coverage` reports
 the first and last exchange event, largest interval between accepted events
 and counts of stale or invalid and out-of-order observations per instrument.
@@ -2376,7 +2388,9 @@ payment. Verify coverage before interpreting returns.
 Inspect `backtest.result` and the `order_events` and `fills` artifacts.
 Treat results as untrusted. Cancel via `backtest.stop`. A new observation
 window requires a new job. No positions carry over between sessions.
-The L1 model consumes displayed liquidity, charges 0.05% per fill and uses
+The L2 model consumes displayed liquidity across price levels. A snapshot
+cannot establish queue priority or simultaneous fills for two legs.
+The sandbox charges 0.05% per fill and uses
 a five-second market price age limit. Order submissions and modifications
 each have a limit of six per minute. For futures, `margin` in the summary and the
 `margin` artifact expose the current per-side requirements, contract
@@ -2458,7 +2472,7 @@ with the same configuration schema as the dated backtest. The recorder
 must cover the perpetual and all dated legs. Supply future boundaries
 inside the recording window, allowing time for queue startup and final
 fills. The example uses native netting IDs and subscribes to every leg.
-The paper feed supplies L1 quotes only. Omit `roll_min_volume`, which
+The paper feed supplies depth and quotes. Omit `roll_min_volume`, which
 requires completed hourly trade bars. The session does not migrate open
 positions across jobs or guarantee fills for either leg.
 

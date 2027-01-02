@@ -188,6 +188,52 @@ fn test_book_depth_releases_after_final_route_owner(
 }
 
 #[rstest]
+fn test_moex_depth_callback_sees_current_quote_before_quote_delivery(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+) {
+    let _ = stub_msgbus;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut instrument = equity_aapl();
+    instrument.id = InstrumentId::from("SBER-TQBR.MOEX");
+    let id = instrument.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+    let mut engine = DataEngine::new(
+        clock,
+        Rc::clone(&cache),
+        Some(DataEngineConfig {
+            emit_quotes_from_book_depths: true,
+            ..DataEngineConfig::default()
+        }),
+    );
+    let (handler, saver) = get_typed_message_saving_handler::<QuoteTick>(None);
+    msgbus::subscribe_quotes(switchboard::get_quotes_topic(id).into(), handler, None);
+    let observations = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&observations);
+    let listener = TypedHandler::from(move |_: &OrderBookDepth| {
+        let quote = cache.borrow().quote(&id).copied().unwrap();
+        sink.borrow_mut()
+            .push((quote.ts_event.as_u64(), quote.ts_init.as_u64()));
+    });
+    msgbus::subscribe_book_depth(switchboard::get_book_depth_topic(id).into(), listener, None);
+
+    let mut depth = stub_depth10();
+    depth.instrument_id = id;
+    for at in [10_u64, 20, 20] {
+        depth.ts_event = at.into();
+        depth.ts_init = (at + 1).into();
+        engine.process_data(Data::BookDepth(Box::new(depth.clone())));
+    }
+    assert_eq!(*observations.borrow(), [(10, 11), (20, 21), (20, 21)]);
+    let quotes = saver.get_messages();
+    assert_eq!(quotes.len(), 2);
+    assert_eq!(quotes[1].ts_init, UnixNanos::from(21));
+}
+
+#[rstest]
 fn test_emit_quotes_from_book_depths_publishes_top_of_book(stub_msgbus: Rc<RefCell<MessageBus>>) {
     let _ = stub_msgbus;
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));

@@ -24,6 +24,7 @@ import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import BinaryIO
@@ -34,12 +35,14 @@ from nautilus_mcp.paper_limits import MARGIN_AGE_NS
 from nautilus_mcp.paper_limits import MARGIN_KEY
 from nautilus_mcp.paper_limits import MAX_AGE_NS
 from nautilus_mcp.paper_limits import PAPER_FEE
+from nautilus_mcp.paper_limits import best_quote
 from nautilus_trader.adapters.sandbox import ConfiguredSandboxExecutionClientFactory
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
 from nautilus_trader.common import Environment
 from nautilus_trader.config import DataClientConfig
 from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.live import LiveDataEngineConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.live.clients import DataClientFactory
@@ -56,6 +59,7 @@ from nautilus_trader.model import MarginAccount
 from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import TraderId
@@ -68,14 +72,17 @@ if TYPE_CHECKING:
     from nautilus_trader.common import Cache
     from nautilus_trader.common import Clock
     from nautilus_trader.live import ClientCache
+    from nautilus_trader.live import SubscribeBookDepth
     from nautilus_trader.live import SubscribeInstrument
     from nautilus_trader.live import SubscribeInstrumentStatus
     from nautilus_trader.live import SubscribeQuotes
+    from nautilus_trader.live import UnsubscribeBookDepth
     from nautilus_trader.live import UnsubscribeInstrument
     from nautilus_trader.live import UnsubscribeInstrumentStatus
     from nautilus_trader.live import UnsubscribeQuotes
 
 _HEARTBEAT_TIMEOUT = 5
+_BOOK_DEPTH = 10
 _FRAME_LIMIT = 1048576
 
 
@@ -130,9 +137,17 @@ def _listings(rows: list[dict]) -> list:
 
 
 class _Config(DataClientConfig):
-    def __init__(self, *, listings: list, funding: object, **_kwargs: object) -> None:
+    def __init__(
+        self,
+        *,
+        listings: list,
+        funding: object,
+        book_type: BookType,
+        **_kwargs: object,
+    ) -> None:
         self.listings = listings
         self.funding = funding
+        self.book_type = book_type
 
 
 @dataclass
@@ -147,7 +162,7 @@ class _Coverage:
     stale: int = 0
     reordered: int = 0
 
-    def accept(self, quote: QuoteTick, now: int) -> bool:
+    def accept(self, quote: QuoteTick | OrderBookDepth, now: int) -> bool:
         """
         Keep exchange time monotone while allowing successive equal-time updates.
         """
@@ -193,9 +208,32 @@ class _Coverage:
         }
 
 
+def _exchange_quote(depth: OrderBookDepth, frame: dict) -> QuoteTick | None:
+    # Depth construction enforces side and size but does not sort or reject repeated prices.
+    bids, asks = depth.bids, depth.asks
+
+    if (
+        max(len(bids), len(asks)) > _BOOK_DEPTH
+        or any(level.price.raw <= 0 for level in (*bids, *asks))
+        or any(a.price.raw <= b.price.raw for a, b in pairwise(bids))
+        or any(a.price.raw >= b.price.raw for a, b in pairwise(asks))
+    ):
+        raise ValueError("Invalid paper depth levels")
+    quote = best_quote(depth)
+    if bids and asks and quote is None:
+        raise ValueError("Crossed paper snapshot")
+
+    if frame.get("quote") != (quote.to_dict() if quote else None):
+        raise ValueError("Quote differs from the exchange snapshot")
+    return quote
+
+
 class _Client(MarketDataClient):
     futures: dict[InstrumentId, FuturesContract]
     keys: set[InstrumentId]
+    book_type: BookType
+    depth_keys: set[InstrumentId]
+    depths: dict[str, int]
     counts: dict[str, int]
     postings: list[dict]
     variations: list[dict]
@@ -214,7 +252,7 @@ class _Client(MarketDataClient):
 
     def consume(self, feed: BinaryIO, last: float) -> float:
         """
-        Forward statuses and fresh subscribed L1 events in recording order.
+        Forward statuses and fresh subscribed market events in recording order.
         """
         # Let the virtual wallet process every futures update before evaluating the next.
         for _ in range(1 if self.futures else 256):
@@ -231,8 +269,8 @@ class _Client(MarketDataClient):
                 self.refresh(_future(frame["future"]))
             elif "status" in frame:
                 self._handle_data(InstrumentStatus.from_dict(frame["status"]))
-            elif "quote" in frame:
-                self._accept_quote(QuoteTick.from_dict(frame["quote"]))
+            elif "depth" in frame or "quote" in frame:
+                self._accept_market(frame)
             else:
                 raise ValueError("Recording ended before the paper session")
         return last
@@ -265,13 +303,34 @@ class _Client(MarketDataClient):
             return False
         return True
 
-    def _accept_quote(self, quote: QuoteTick) -> None:
-        key = quote.instrument_id
-        if key not in self.keys or not self.coverage[key].accept(quote, time.time_ns()):
+    def _accept_market(self, frame: dict) -> None:
+        depth = OrderBookDepth.from_dict(frame["depth"]) if "depth" in frame else None
+        if (depth is not None) != (self.book_type == BookType.L2_MBP):
+            raise ValueError("Paper market data does not match the execution book")
+
+        if depth is None:
+            quote = QuoteTick.from_dict(frame["quote"])
+            observation = quote
+        else:
+            quote = _exchange_quote(depth, frame)
+            observation = depth
+
+        key = observation.instrument_id
+        if (key not in self.keys and key not in self.depth_keys) or not self.coverage[key].accept(
+            observation,
+            time.time_ns(),
+        ):
             self.skipped += 1
             return
-        self._handle_data(quote)
-        self.counts[str(key)] = self.counts.get(str(key), 0) + 1
+
+        if depth is not None:
+            self._handle_data(depth)
+            self.depths[str(key)] = self.depths.get(str(key), 0) + 1
+
+        if quote is not None:
+            if depth is None:
+                self._handle_data(quote)
+            self.counts[str(key)] = self.counts.get(str(key), 0) + 1
 
     def _confirmed_payments(self, proof: dict, received: int) -> dict:
         cutoff = int(proof["cutoff_ns"])
@@ -402,6 +461,21 @@ class _Client(MarketDataClient):
     async def _disconnect(self) -> None:
         pass
 
+    async def _subscribe_book_depth(self, command: SubscribeBookDepth) -> None:
+        if (
+            self.book_type != BookType.L2_MBP
+            or command.book_type != BookType.L2_MBP
+            or command.depth not in (None, _BOOK_DEPTH)
+        ):
+            raise ValueError("Paper requires recorded L2 depth 10")
+
+        for key in command.instrument_ids:
+            self.depth_keys.add(key)
+            self.coverage.setdefault(key, _Coverage())
+
+    async def _unsubscribe_book_depth(self, command: UnsubscribeBookDepth) -> None:
+        self.depth_keys.difference_update(command.instrument_ids)
+
     async def _subscribe_quotes(self, command: SubscribeQuotes) -> None:
         for key in command.instrument_ids:
             self.keys.add(key)
@@ -431,6 +505,9 @@ class _Factory(DataClientFactory):
         client = _Client(name=name, config=config, cache=cache, clock=clock, venue=Venue("MOEX"))
         client.futures = {x.id: x for x in config.listings if isinstance(x, FuturesContract)}
         client.keys = set()
+        client.book_type = config.book_type
+        client.depth_keys = set()
+        client.depths = {}
         client.counts = {}
         client.postings = []
         client.variations = []
@@ -442,7 +519,7 @@ class _Factory(DataClientFactory):
         return client
 
 
-def _node(listings: list, cash: str) -> LiveNode:
+def _node(listings: list, cash: str, book_type: BookType) -> LiveNode:
     execution = SandboxExecutionClientConfig(
         venue=Venue("MOEX"),
         account_id=AccountId("MOEX-001"),
@@ -452,7 +529,7 @@ def _node(listings: list, cash: str) -> LiveNode:
         account_type=AccountType.MARGIN
         if isinstance(listings[0], FuturesContract)
         else AccountType.CASH,
-        book_type=BookType.L1_MBP,
+        book_type=book_type,
         fee_model=MakerTakerFeeModel(maker_rate=PAPER_FEE, taker_rate=PAPER_FEE),
         support_gtd_orders=True,
         bar_execution=False,
@@ -477,7 +554,14 @@ def _node(listings: list, cash: str) -> LiveNode:
         .with_reconciliation(reconciliation=False)
         .with_delay_post_stop_secs(1)
         .with_risk_engine_config(risk)
-        .add_data_client("MOEX", _Factory, _Config(listings=listings, funding=factory))
+        .with_data_engine_config(
+            LiveDataEngineConfig(emit_quotes_from_book_depths=book_type == BookType.L2_MBP),
+        )
+        .add_data_client(
+            "MOEX",
+            _Factory,
+            _Config(listings=listings, funding=factory, book_type=book_type),
+        )
         .add_simulated_exec_client("MOEX", factory, execution)
         .build()
     )
@@ -641,6 +725,8 @@ def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict |
             "mode": "paper",
             "source": "tbank_exchange_stream",
             "quotes": counts,
+            "depths": client.depths,
+            "book_type": client.book_type.name,
             "skipped_quotes": client.skipped,
             "quote_coverage": coverage,
             "missing_quotes": missing,
@@ -683,7 +769,10 @@ def execute_paper(
             time.sleep(0.05)
         listings = _listings(header["listings"])
         _Factory.client = None
-        node = _node(listings, session["cash_rub"])
+        book = header.get("book_type", "L1_MBP")
+        if book not in {"L1_MBP", "L2_MBP"}:
+            raise ValueError("Unknown paper book type")
+        node = _node(listings, session["cash_rub"], BookType.from_str(book))
         try:
             for strategy in strategies:
                 node.add_strategy_from_config(strategy)

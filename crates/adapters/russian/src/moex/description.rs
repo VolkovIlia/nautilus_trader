@@ -29,6 +29,8 @@ const ISS_EUROPEAN: &str =
     "\u{415}\u{432}\u{440}\u{43e}\u{43f}\u{435}\u{439}\u{441}\u{43a}\u{438}\u{439}";
 const ISS_CASH_SETTLED: &str = "\u{420}\u{430}\u{441}\u{447}\u{435}\u{442}\u{43d}\u{44b}\u{439}";
 
+const ISS_USD_PER_BARREL: &str = "\u{432} \u{434}\u{43e}\u{43b}\u{43b}\u{430}\u{440}\u{430}\u{445} \u{421}\u{428}\u{410} \u{437}\u{430} 1 \u{431}\u{430}\u{440}\u{440}\u{435}\u{43b}\u{44c}";
+
 const DESCRIPTION: &[&str] = &[
     "name",
     "title",
@@ -270,7 +272,18 @@ impl MoexFuturesDescription {
                 && field("TYPE")? == "futures",
             "expected RFUD security"
         );
-        let face = field("FACEUNIT")?;
+        let quotation = field("UNIT")?;
+        let asset = field("ASSETCODE")?;
+        // Historical Brent cards can state the quote currency only in UNIT.
+        // This does not establish a settlement currency or tick value.
+        let face = if asset == "BR" && quotation == ISS_USD_PER_BARREL {
+            if fields.contains_key("FACEUNIT") {
+                anyhow::ensure!(field("FACEUNIT")? == "USD", "conflicting Brent currency");
+            }
+            "USD"
+        } else {
+            field("FACEUNIT")?
+        };
         let lot = Decimal::from_str_exact(field("LOTSIZE")?)?;
         let first = field("FRSTTRADE")?.parse::<Date>()?;
         let last = field("LSTTRADE")?.parse::<Date>()?;
@@ -285,9 +298,9 @@ impl MoexFuturesDescription {
         );
         Ok(Self {
             instrument_id: format!("{secid}-SPBFUT.MOEX").parse()?,
-            asset_code: field("ASSETCODE")?.to_owned(),
+            asset_code: asset.to_owned(),
             face_unit: face.to_owned(),
-            quotation: field("UNIT")?.to_owned(),
+            quotation: quotation.to_owned(),
             contract_lot: lot,
             listed_from: listed_from.context("missing RFUD board")?.to_string(),
             first_trade_date: first.to_string(),
@@ -680,6 +693,24 @@ mod tests {
             card.settlement_request("2026-12-13".parse().unwrap(), day, at)
                 .is_err()
         );
+    }
+
+    #[rstest]
+    fn brent_card_requires_unambiguous_quote_currency() {
+        let mut body = page();
+        let data = &mut body["description"]["data"];
+        data[3][2] = json!("BR");
+        data[5][2] = json!(ISS_USD_PER_BARREL);
+        data[4][2] = json!("RUB");
+        assert!(decode(&body).is_err());
+
+        body["description"]["data"]
+            .as_array_mut()
+            .unwrap()
+            .remove(4);
+        assert_eq!(decode(&body).unwrap().face_unit, "USD");
+        body["description"]["data"][4][2] = json!("per barrel");
+        assert!(decode(&body).is_err());
     }
 
     #[rstest]

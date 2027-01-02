@@ -60,10 +60,10 @@ impl BondSession {
         let mut inner = self.inner.try_borrow_mut()?;
         anyhow::ensure!(
             max_age > 0
-                && inner.config.book_type == BookType::L1_MBP
+                && matches!(inner.config.book_type, BookType::L1_MBP | BookType::L2_MBP)
                 && inner.config.liquidity_consumption
                 && inner.config.latency_model.is_none(),
-            "expected L1 liquidity consumption without delayed commands"
+            "expected L1 or L2 liquidity consumption without delayed commands"
         );
         let (mut report, quotes) = {
             let cache = self.cache.try_borrow()?;
@@ -235,6 +235,10 @@ fn executable_quote(
         && engine.get_book().ts_last == quote.ts_event
         && engine.best_bid_price() == Some(quote.bid_price)
         && engine.best_ask_price() == Some(quote.ask_price)
+        && (inner.config.book_type != BookType::L2_MBP
+            || (engine.get_book().min_event_time() == quote.ts_event
+                && engine.get_book().best_bid_size() == Some(quote.bid_size)
+                && engine.get_book().best_ask_size() == Some(quote.ask_size)))
         && quote.bid_price < quote.ask_price
         && quote.bid_price.is_positive()
         && quote.bid_size.non_zero()

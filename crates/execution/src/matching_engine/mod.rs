@@ -6169,24 +6169,32 @@ impl OrderMatchingEngine {
         }
 
         let leaves_remaining = total_filled < order.quantity();
-        if order.time_in_force() == TimeInForce::Ioc && leaves_remaining {
-            self.cancel_order(order, None);
-            return Ok(None);
-        }
-
-        // `filled_in_loop` covers the just-partially-filled case where the
-        // local clone's status has not seen the fill events yet.
-        if leaves_remaining
+        let market_remainder = leaves_remaining
             && !from_synthetic
-            && (order.is_open() || filled_in_loop)
-            && self.book_type == BookType::L1_MBP
             && matches!(
                 order.order_type(),
                 OrderType::Market
                     | OrderType::MarketIfTouched
                     | OrderType::StopMarket
                     | OrderType::TrailingStopMarket
-            )
+            );
+        // A partially executed market order cannot rest on a MOEX book.
+        // Cancel before the L1 slippage fallback or a collateral stop could
+        // wait indefinitely for a remainder absent from the matching core.
+        let exhausted_market = market_remainder
+            && filled_in_loop
+            && self.config.liquidity_consumption
+            && order.instrument_id().venue.as_str() == "MOEX";
+        if exhausted_market || (leaves_remaining && order.time_in_force() == TimeInForce::Ioc) {
+            self.cancel_order(order, None);
+            return Ok(None);
+        }
+
+        // `filled_in_loop` covers the just-partially-filled case where the
+        // local clone's status has not seen the fill events yet.
+        if market_remainder
+            && (order.is_open() || filled_in_loop)
+            && self.book_type == BookType::L1_MBP
         {
             // Exhausted L1 volume: slip remainder by a single price increment
             let Some(last_fill_px) = last_fill_px else {

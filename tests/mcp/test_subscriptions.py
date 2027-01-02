@@ -827,6 +827,10 @@ def test_direct_exchange_feed(tmp_path: Path, share_definition: dict) -> None:
     assert reads["attached"] == 2
     assert reads["active"] == 1
     assert reads["quote_writes"] == 2
+    assert reads["depth_writes"] == 2
+    header, _, update, _ = (json.loads(line) for line in feed.read_bytes().splitlines())
+    assert header["book_type"] == "L2_MBP"
+    assert update["depth"] == _depth(key, first).to_dict()
     assert int(reads["last_quote_write_ns"]) >= first
     assert reads["last_error"] is None
     with other.open("r+b") as output:

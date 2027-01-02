@@ -1594,3 +1594,26 @@ def test_order_book_pickle_event_range(audusd_id: InstrumentId) -> None:
     with pytest.raises(ValueError, match="minimum event time"):
         restored.__setstate__((*legacy, 16))
     assert_order_book_state(restored, book)
+
+
+def test_book_order_and_order_book_reject_unspecified_side(audusd_id: InstrumentId) -> None:
+    """
+    Reject BookOrder instances without a side instead of panicking.
+    """
+    book = OrderBook(instrument_id=audusd_id, book_type=BookType.L2_MBP)
+    order = BookOrder(None, Price.from_str("1.00000"), Quantity.from_int(100_000), 1)
+
+    with pytest.raises(ValueError, match=r"NoOrderSide|NO_ORDER_SIDE|order side"):
+        order.signed_size()
+
+    with pytest.raises(ValueError, match=r"NoOrderSide|NO_ORDER_SIDE|order side"):
+        book.add(order, flags=0, sequence=1, ts_event=1)
+
+    with pytest.raises(ValueError, match=r"NoOrderSide|NO_ORDER_SIDE|order side"):
+        book.update(order, flags=0, sequence=2, ts_event=2)
+
+    with pytest.raises(ValueError, match=r"NoOrderSide|NO_ORDER_SIDE|order side"):
+        book.delete(order, flags=0, sequence=3, ts_event=3)
+
+    with pytest.raises(ValueError, match=r"NoOrderSide|NO_ORDER_SIDE|order side"):
+        book.simulate_fills(order)
