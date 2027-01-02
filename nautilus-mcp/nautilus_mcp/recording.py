@@ -26,6 +26,9 @@ import threading
 import time
 from collections.abc import Awaitable
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
@@ -44,7 +47,9 @@ from nautilus_mcp.history import trade_row
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Key
+from nautilus_mcp.market import MOSCOW
 from nautilus_mcp.market import Selection
+from nautilus_mcp.moex_archive import MAX_ARCHIVE
 from nautilus_mcp.moex_archive import read_archive
 from nautilus_mcp.moex_archive import verify_perpetual_archive
 from nautilus_mcp.moex_calendar import _payment
@@ -53,6 +58,7 @@ from nautilus_mcp.research_data import SeriesSpec
 from nautilus_mcp.research_data import _validate_files
 from nautilus_mcp.research_data import resolve_data
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
@@ -472,12 +478,128 @@ class _Fallback:
         row["last_event_ns"] = str(depth.ts_event)
 
 
+def _save_observation(directory: Path, digest: str, raw: bytes) -> None:
+    if directory.is_symlink() or len(raw) > 64 * 1024:
+        raise ValueError("Invalid RFUD capture")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    target = directory / f"{digest}.issobs"
+    with TemporaryDirectory(dir=directory) as tmp:
+        candidate = Path(tmp) / "capture"
+        candidate.write_bytes(raw)
+        try:
+            target.hardlink_to(candidate)
+        except FileExistsError:
+            if read_archive(target, MAX_ARCHIVE) != raw:
+                raise ValueError("Conflicting RFUD observation") from None
+
+
+async def _sample_rfud(directory: Path, key: InstrumentId, progress: dict) -> None:
+    # Preserve the last successful observation independently of the most recent attempt.
+    symbol = str(key.symbol).removesuffix("-SPBFUT")
+    day = datetime.now(tz=MOSCOW).date().isoformat()
+    row = progress.setdefault(str(key), {"attempts": 0, "observations": 0})
+    row["attempts"] += 1
+    row["last_attempt_ns"] = str(time.time_ns())
+    try:
+        client = MoexHistoryClient(timeout_secs=4)
+        digest, raw = await client.futures_observation_archive(symbol, day)
+        received, price, swap = MoexHistoryClient.read_futures_observation(raw, digest, symbol, day)
+        await asyncio.to_thread(_save_observation, directory, digest, raw)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        row["last_error"] = "rfud_unavailable"
+        return
+    row["last_error"] = None
+    row["observations"] += 1
+
+    row["latest"] = {
+        "trade_date": day,
+        "received_ns": str(received),
+        "archive_sha256": digest,
+        "settle_price": price,
+        "swap_rate_rub": swap,
+        "provisional": True,
+    }
+
+
+async def _poll_rfud(actor: "_DepthRecorder", stop: threading.Event) -> None:
+    keys = [key for key in actor.keys if str(key).endswith("-SPBFUT.MOEX")]
+    if not keys:
+        return
+    progress = actor.progress.setdefault("rfud_observations", {})
+    while not stop.is_set() and not actor.at_limit():
+        for key in keys:
+            if stop.is_set() or actor.at_limit():
+                return
+            await _sample_rfud(actor.root / "rfud", key, progress)
+            await asyncio.sleep(1)
+        await asyncio.sleep(300)
+
+
+class _MissingObservationError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class _Observation:
+    symbol: str
+    day: str
+    at: int
+    price: Decimal
+    swap: Decimal
+    row: dict
+
+    @classmethod
+    def from_mark(cls, symbol: str, at: int, mark: dict, row: dict, now: int) -> Self | None:
+        if not isinstance(mark["price"], str) or not Decimal(mark["price"]).is_finite():
+            raise ValueError("Expected exact RFUD mark")
+
+        if now < max(mark["available_at"], row["available_at"]):
+            return None
+        fixing = mark["perpetual"]["fixing"]
+        return cls(
+            symbol,
+            fixing["trade_date"],
+            at,
+            Decimal(mark["price"]),
+            Decimal(fixing["funding_rub"]),
+            row,
+        )
+
+    def verify(self, digest: str, raw: bytes) -> int:
+        received, price, swap = MoexHistoryClient.read_futures_observation(
+            raw,
+            digest,
+            self.symbol,
+            self.day,
+        )
+
+        if received > self.at:
+            raise ValueError("Late RFUD observation")
+
+        if price is None or swap is None:
+            raise _MissingObservationError("RFUD price or swap unavailable")
+
+        if Decimal(price) != self.price or Decimal(swap) != self.swap:
+            raise ValueError("RFUD observation differs from the final fixing")
+        return received
+
+    def save(self, directory: Path, digest: str, raw: bytes) -> None:
+        self.verify(digest, raw)
+        _save_observation(directory, digest, raw)
+
+    def frame(self, directory: Path, digest: str) -> dict:
+        raw = read_archive(directory / f"{digest}.issobs", MAX_ARCHIVE)
+        received = self.verify(digest, raw)
+        row = dict(self.row, available_at=max(received, self.row["available_at"]))
+        return {"funding": row, "rfud_sha256": digest, "rfud_received_ns": str(received)}
+
+
 def _live_fixing(
     directory: Path,
     key: InstrumentId,
     start: int,
     now: int,
-) -> tuple[str, dict] | None:
+) -> tuple[str, dict] | _Observation | None:
     symbol = str(key.symbol).removesuffix("-SPBFUT")
     if not re.fullmatch(r"[A-Z0-9_]{1,32}", symbol):
         return None
@@ -488,26 +610,31 @@ def _live_fixing(
     if directory.is_symlink():
         raise ValueError("Invalid paper fixing directory")
     data = json.loads(read_archive(path, 64 * 1024))
-    if set(data) != {"at", "mark", "archive"} or type(data["at"]) is not int:
+    if set(data) not in ({"at", "mark", "archive"}, {"at", "mark"}) or type(data["at"]) is not int:
         raise ValueError("Invalid paper fixing")
     at = data["at"]
-    if not start <= at <= now:
+    if at < start or (now < at and "archive" in data):
         return None
     mark = data["mark"]
     if mark["instrument"] != str(key) or not 0 < mark["available_at"] <= at:
         raise ValueError("Inconsistent paper fixing")
+    row = _payment(mark["perpetual"], at, str(key))
+    if row["dividend_kopecks"]:
+        raise ValueError("Dividend adjustment requires daily carry")
+
+    if "archive" not in data:
+        return _Observation.from_mark(symbol, at, mark, row, now)
+
     verified = verify_perpetual_archive(
         directory,
         [data["archive"]],
         [{"at": at, "marks": [mark]}],
     )[0]
-    row = _payment(mark["perpetual"], at, str(key))
-    if row["dividend_kopecks"]:
-        raise ValueError("Dividend adjustment requires daily carry")
 
     return verified["trade_date"], {
         "funding": row,
         "rfud_sha256": verified["archive_sha256"],
+        "rfud_received_ns": verified["received_ns"],
     }
 
 
@@ -521,6 +648,9 @@ class _PaperFeeds:
         self.root = root
         self.active: dict[Path, int] = {}
         self.directory: Path | None = None
+        self.captures: dict[tuple[InstrumentId, str], str] = {}
+        self.retry: dict[InstrumentId, float] = {}
+        self.scheduled: dict[InstrumentId, _Observation] = {}
         self.posted: dict[tuple[InstrumentId, str], dict] = {}
         self.checked = 0.0
         self.subscribed = False
@@ -554,34 +684,90 @@ class _PaperFeeds:
         """
         Forward only verified operator fixings to sessions open at the cutoff.
         """
+        if self.active and self.directory:
+            await asyncio.gather(*(self._check(key, state) for key in self.futures))
+
+    async def _check(self, key: InstrumentId, state: dict) -> None:
         if not self.active or not self.directory:
             return
+        try:
+            result = await asyncio.to_thread(
+                _live_fixing,
+                self.directory,
+                key,
+                min(self.active.values()),
+                time.time_ns(),
+            )
+            self._check_schedule(key, result)
+            if isinstance(result, _Observation):
+                await self._observe(self.directory, key, result, state)
+            elif result:
+                day, frame = result
+                self._post(key, day, frame)
+        except (OSError, LookupError, ValueError, TypeError, RuntimeError, ArithmeticError):
+            state["last_error"] = "invalid_paper_funding"
+            self.send({"funding_error": str(key)})
 
-        for key in self.futures:
-            if not self.active:
-                break
+    def _check_schedule(
+        self,
+        key: InstrumentId,
+        result: tuple[str, dict] | _Observation | None,
+    ) -> None:
+        previous = self.scheduled.get(key)
+
+        if (
+            previous
+            and previous != result
+            and min(self.active.values(), default=previous.at + 1) <= previous.at
+        ):
+            raise ValueError("Scheduled RFUD fixing changed")
+
+    async def _observe(
+        self,
+        directory: Path,
+        key: InstrumentId,
+        request: _Observation,
+        state: dict,
+    ) -> None:
+        pair = key, request.day
+        if pair not in self.posted:
+            self.scheduled[key] = request
+        progress = state.setdefault("paper_funding", {}).setdefault(str(key), {})
+        if pair not in self.captures and time.time_ns() < request.at:
+            if time.monotonic() < self.retry.get(key, 0):
+                return
+            self.retry[key] = time.monotonic() + 10
+            progress["attempts"] = progress.get("attempts", 0) + 1
             try:
-                result = await asyncio.to_thread(
-                    _live_fixing,
-                    self.directory,
-                    key,
-                    min(self.active.values()),
-                    time.time_ns(),
-                )
+                client = MoexHistoryClient(timeout_secs=4)
+                digest, raw = await client.futures_observation_archive(request.symbol, request.day)
+                await asyncio.to_thread(request.save, directory, digest, raw)
+            except _MissingObservationError:
+                progress["status"] = "missing_price_or_swap"
+                return
+            except (OSError, RuntimeError, ValueError):
+                progress["status"] = "awaiting_matching_rfud"
+                return
+            self.captures[pair] = digest
+            progress.update(status="verified", rfud_sha256=digest)
+            # Re-read the operator record after the network round trip.
+            return
 
-                if result:
-                    day, frame = result
-                    self._post(key, day, frame)
-            except (
-                OSError,
-                LookupError,
-                ValueError,
-                TypeError,
-                RuntimeError,
-                ArithmeticError,
-            ):
-                state["last_error"] = "invalid_paper_funding"
-                self.send({"funding_error": str(key)})
+        if time.time_ns() < request.at:
+            return
+
+        if pair not in self.captures:
+            progress["status"] = "missing_at_cutoff"
+            raise ValueError("Missing RFUD confirmation at cutoff")
+
+        if pair in self.posted:
+            if self.posted[pair]["funding"]["source_sha256"] != request.row["source_sha256"]:
+                raise ValueError("Conflicting daily funding")
+            return
+        frame = await asyncio.to_thread(request.frame, directory, self.captures[pair])
+        self._post(key, request.day, frame)
+        self.scheduled.pop(key, None)
+        progress["status"] = "forwarded"
 
     def _post(self, key: InstrumentId, day: str, frame: dict) -> None:
         previous = self.posted.get((key, day))
@@ -717,6 +903,9 @@ async def _poll_sources(actor: _DepthRecorder, stop: threading.Event) -> None:
     async with asyncio.TaskGroup() as group:
         if actor.fallback:
             group.create_task(actor.fallback.poll(actor, stop))
+
+        if actor.stream_config is not None:
+            group.create_task(_poll_rfud(actor, stop))
 
         while not stop.is_set() and not actor.at_limit():
             await actor.feeds.funding(actor.progress)
@@ -912,9 +1101,10 @@ class _Recording:
         Read broker acknowledgements, raw book frames, errors and capture counts.
 
         book_streams counts gRPC messages before validation. acknowledgements counts
-        verified subscriptions. pause_status explains a pending resubscription. series
-        covers exchange streams only. fallback holds separate REST observations. Check
-        data_source before replay.
+        verified subscriptions. pause_status explains a pending resubscription.
+        rfud_observations are provisional ISS values, never payments. paper_funding
+        reports scheduled RFUD verification. series covers exchange streams only.
+        fallback holds separate REST observations. Check data_source before replay.
 
         """
         return self.read(self.directory(record_id))

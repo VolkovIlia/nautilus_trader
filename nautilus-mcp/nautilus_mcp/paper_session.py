@@ -190,7 +190,7 @@ class _Client(MarketDataClient):
             elif "funding_error" in frame:
                 raise ValueError("Invalid paper funding evidence")
             elif "funding" in frame:
-                self.settle(frame["funding"], frame["rfud_sha256"])
+                self.settle(frame)
                 break
             elif "future" in frame:
                 self.refresh(_future(frame["future"]))
@@ -210,10 +210,13 @@ class _Client(MarketDataClient):
         self._handle_data(quote)
         self.counts[str(key)] = self.counts.get(str(key), 0) + 1
 
-    def settle(self, row: dict, archive: str) -> None:
+    def settle(self, frame: dict) -> None:
         """
         Apply an operator-verified per-contract fixing once to the virtual wallet.
         """
+        row = frame["funding"]
+        archive = frame["rfud_sha256"]
+
         if not any(str(k) == row["instrument"] for k in self.futures):
             raise ValueError("Funding outside the paper panel")
         change = self.config.funding.apply_perpetual_funding_json(json.dumps(row))
@@ -224,6 +227,7 @@ class _Client(MarketDataClient):
                     "at_ns": str(row["at"]),
                     "source_sha256": row["source_sha256"],
                     "rfud_sha256": archive,
+                    "rfud_received_ns": frame.get("rfud_received_ns"),
                     "cash_change_rub": format(change.as_decimal(), "f"),
                 },
             )

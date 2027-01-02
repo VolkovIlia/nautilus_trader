@@ -587,6 +587,135 @@ def _rfud_fixture(tmp_path: Path, case: str) -> dict:
     return cal
 
 
+def _observation_bytes(tmp_path: Path, page: dict, received: int, case: str) -> tuple[str, bytes]:
+    history = (tmp_path / (page["archive_sha256"] + ".issday")).read_bytes()
+    end = 12 + int.from_bytes(history[8:12], "little")
+    scope = json.loads(history[12:end])
+    scope[0] = "RFUD-OBSERVATION"
+    metadata = json.dumps(scope, separators=(",", ":")).encode()
+    response = json.loads(history[end + 12 :])
+    if case == "missing":
+        response["history"]["data"][0][4] = None
+
+    if case == "different":
+        response["history"]["data"][0][3] = 101
+    body = json.dumps(response).encode()
+    raw = b"ISSDAY01" + len(metadata).to_bytes(4, "little") + metadata
+    raw += received.to_bytes(8, "little") + len(body).to_bytes(4, "little") + body
+    return hashlib.sha256(raw).hexdigest(), raw
+
+
+@pytest.mark.asyncio
+async def test_provisional_rfud_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Archive an incomplete page without inventing a swap or losing it on retry.
+    """
+    from unittest.mock import AsyncMock
+    from unittest.mock import Mock
+
+    from nautilus_mcp import recording
+
+    cal = _rfud_fixture(tmp_path, "match")
+    page = cal["rfud"][0]
+    received = cal["clearing"][0]["at"] - 12 * 3600 * 10**9
+    digest, raw = _observation_bytes(tmp_path, page, received, "missing")
+    fetch = AsyncMock(side_effect=[(digest, raw), RuntimeError("offline")])
+    client = Mock(return_value=Mock(futures_observation_archive=fetch))
+    client.read_futures_observation = recording.MoexHistoryClient.read_futures_observation
+    monkeypatch.setattr(recording, "MoexHistoryClient", client)
+    clock = Mock()
+    clock.now.return_value = datetime.fromisoformat(page["start"] + "T12:00:00+03:00")
+    monkeypatch.setattr(recording, "datetime", clock)
+    progress = {}
+    directory = tmp_path / "rfud"
+    await recording._sample_rfud(directory, ids[0], progress)
+    row = progress[str(ids[0])]
+    assert row["latest"] == {
+        "trade_date": page["start"],
+        "received_ns": str(received),
+        "archive_sha256": digest,
+        "settle_price": "102",
+        "swap_rate_rub": None,
+        "provisional": True,
+    }
+    assert (directory / (digest + ".issobs")).read_bytes() == raw
+    await recording._sample_rfud(directory, ids[0], progress)
+    assert row["observations"] == 1
+    assert row["attempts"] == 2
+    assert row["latest"]["archive_sha256"] == digest
+    assert row["last_error"] == "rfud_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["match", "corrupt", "different", "missing", "late", "removed"])
+async def test_observe_paper_fixing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """
+    Verify the original same-day receipt again at the actual posting boundary.
+    """
+    from unittest.mock import AsyncMock
+    from unittest.mock import Mock
+
+    from nautilus_mcp import recording
+
+    cal = _rfud_fixture(tmp_path, "match")
+    session = cal["clearing"][0]
+    at = session["at"] - 12 * 3600 * 10**9  # Same Moscow day as the RFUD observation.
+    mark = session["marks"][0]
+    mark["available_at"] = at - 5
+    mark["perpetual"]["fixing"]["available_at"] = at - 5
+    (tmp_path / "SBERF.json").write_text(json.dumps({"at": at, "mark": mark}))
+    key = ids[0]
+    feeds = recording._PaperFeeds(tmp_path)
+    feeds.futures = [key]
+    feeds.directory = tmp_path
+    feed = tmp_path / "feed"
+    feed.touch()
+    (tmp_path / "reader").hardlink_to(feed)
+    feeds.active[feed] = at - 10
+    page = cal["rfud"][0]
+    digest, raw = _observation_bytes(tmp_path, page, at + 1 if case == "late" else at - 2, case)
+    fetch = AsyncMock(return_value=(digest, raw))
+    client = Mock(return_value=Mock(futures_observation_archive=fetch))
+    client.read_futures_observation = recording.MoexHistoryClient.read_futures_observation
+    monkeypatch.setattr(recording, "MoexHistoryClient", client)
+    clock = Mock()
+    clock.monotonic.return_value = 100
+    clock.time_ns.return_value = at - 1
+    monkeypatch.setattr(recording, "time", clock)
+    state = {}
+    await feeds.funding(state)
+    await feeds.funding(state)
+    fetch.assert_awaited_once_with("SBERF", page["start"])
+    assert not feed.read_bytes()
+    progress = state["paper_funding"][str(key)]
+    if case == "missing":
+        assert progress["status"] == "missing_price_or_swap"
+
+    if case == "corrupt":
+        (tmp_path / (digest + ".issobs")).write_bytes(b"bad")
+
+    if case == "removed":
+        (tmp_path / "SBERF.json").unlink()
+    clock.time_ns.return_value = at
+    await feeds.funding(state)
+
+    if case != "match":
+        assert json.loads(feed.read_bytes()) == {"funding_error": str(key)}
+        assert state["last_error"] == "invalid_paper_funding"
+        return
+    await feeds.funding(state)
+    frame = json.loads(feed.read_bytes())
+    assert frame["funding"]["available_at"] == at - 2
+    assert frame["funding"]["funding_kopecks"] == 300
+    assert frame["rfud_received_ns"] == str(at - 2)
+    assert frame["rfud_sha256"] == digest
+    assert progress["status"] == "forwarded"
+
+
 @pytest.mark.parametrize("case", ["match", "late", "corrupt", "different"])
 def test_paper_fixing(tmp_path: Path, case: str) -> None:
     """

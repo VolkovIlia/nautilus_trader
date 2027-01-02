@@ -475,6 +475,13 @@ class MoexHistoryClient:
         end: str,
         directory: str | os.PathLike | pathlib.Path,
     ) -> str: ...
+    def futures_observation_archive(
+        self, secid: str, date: str
+    ) -> typing.Awaitable[tuple[str, bytes]]: ...
+    @staticmethod
+    def read_futures_observation(
+        archive: bytes, expected: str, secid: str, date: str
+    ) -> tuple[int, str | None, str | None]: ...
     def futures_archive(
         self, secid: str, start: str, end: str
     ) -> typing.Awaitable[tuple[str, bytes]]: ...

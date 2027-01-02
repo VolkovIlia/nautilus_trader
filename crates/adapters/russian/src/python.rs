@@ -627,6 +627,49 @@ impl PyMoexHistoryClient {
         }
     }
 
+    /// Capture provisional RFUD values for the current Moscow date with a receipt clock.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
+    fn futures_observation_archive<'py>(
+        &self,
+        py: Python<'py>,
+        secid: String,
+        date: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let day = derivative_date(date)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (digest, bytes) = client
+                .futures_observation_archive(&secid, day)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Python::attach(|py| (digest, PyBytes::new(py, &bytes)).into_py_any(py))
+        })
+    }
+
+    /// Return the original receipt ns, settlement price and RUB swap. Neither value implies finality.
+    #[staticmethod]
+    fn read_futures_observation(
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        expected: &str,
+        secid: &str,
+        date: &str,
+    ) -> PyResult<(u64, Option<String>, Option<String>)> {
+        let (at, row) = crate::moex::FuturesSettlement::from_observation_archive(
+            archive,
+            expected,
+            secid,
+            derivative_date(date)?,
+        )
+        .map_err(to_pyvalue_err)?;
+        let price = row.as_ref().and_then(|item| item.settle_price);
+        let swap = row.and_then(|item| item.swap_rate_rub);
+        Ok((
+            at.as_u64(),
+            price.map(|v| v.to_string()),
+            swap.map(|v| v.to_string()),
+        ))
+    }
+
     /// Download verified RFUD archive bytes and their SHA-256 digest.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
     fn futures_archive<'py>(

@@ -97,6 +97,37 @@ fn interest(value: &Value) -> anyhow::Result<Option<u64>> {
         .transpose()
 }
 
+// A same-day observation must never be accepted as a completed daily archive.
+const OBSERVATION: &str = "RFUD-OBSERVATION";
+
+impl FuturesSettlement {
+    fn parse(trade_date: Date, row: &[Value]) -> anyhow::Result<Self> {
+        Ok(Self {
+            trade_date,
+            settle_price: amount(&row[3])?,
+            swap_rate_rub: amount(&row[4])?,
+            swap_rate_curr: amount(&row[5])?,
+            open_position: interest(&row[6])?,
+        })
+    }
+
+    /// Restore a provisional RFUD observation and its Moscow-day receipt clock.
+    /// The issuer of a final fixing must independently confirm both amounts.
+    ///
+    /// # Errors
+    /// Returns an error if scope, digest, listing, date or payload validation fails.
+    pub fn from_observation_archive(
+        bytes: &[u8],
+        expected: &str,
+        secid: &str,
+        day: Date,
+    ) -> anyhow::Result<(UnixNanos, Option<Self>)> {
+        let (body, received) = daily::unpack(OBSERVATION, bytes, expected, secid, day, day)?;
+        let row = FUTURES.decode_observation(body, received, secid, day, Self::parse)?;
+        Ok((received, row))
+    }
+}
+
 impl IssFuturesHistory {
     /// Verify an RFUD archive against a separately retained digest and inclusive request.
     ///
@@ -124,15 +155,14 @@ impl IssFuturesHistory {
         from: Date,
         till: Date,
     ) -> anyhow::Result<Self> {
-        let rows = FUTURES.decode(bytes, received_at, secid, from, till, |trade_date, row| {
-            Ok(FuturesSettlement {
-                trade_date,
-                settle_price: amount(&row[3])?,
-                swap_rate_rub: amount(&row[4])?,
-                swap_rate_curr: amount(&row[5])?,
-                open_position: interest(&row[6])?,
-            })
-        })?;
+        let rows = FUTURES.decode(
+            bytes,
+            received_at,
+            secid,
+            from,
+            till,
+            FuturesSettlement::parse,
+        )?;
         Ok(Self {
             secid: secid.to_owned(),
             rows,
@@ -284,6 +314,27 @@ impl MoexIssClient {
             }
         })
         .await
+    }
+
+    /// Capture today's provisional RFUD page without treating it as final history.
+    ///
+    /// # Errors
+    /// Returns an error if the Moscow date changes during retrieval or the page is invalid.
+    pub async fn futures_observation_archive(
+        &self,
+        secid: &str,
+        day: Date,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let response = FUTURES.fetch_observation(self, secid, day).await?;
+        let received = get_atomic_clock_realtime().get_time_ns();
+        FUTURES.decode_observation(
+            &response.body,
+            received,
+            secid,
+            day,
+            FuturesSettlement::parse,
+        )?;
+        daily::archive(OBSERVATION, &response.body, received, secid, day, day)
     }
 
     /// Download and validate one RFUD page, retaining the request, receipt clock and original bytes.
@@ -466,6 +517,40 @@ mod tests {
         let mut data = page();
         *data.pointer_mut(path).unwrap() = value;
         assert!(decode(&data).is_err());
+    }
+
+    #[rstest]
+    fn same_day_observation_cannot_replace_history() {
+        let mut data = page();
+        data["history"]["data"].as_array_mut().unwrap().pop();
+        data["history.cursor"]["data"][0][1] = json!(1);
+        let body = serde_json::to_vec(&data).unwrap();
+        let day = "2026-12-28".parse().unwrap();
+        let secid = "USDRUBF";
+        let stamp = |s: &str| {
+            UnixNanos::from(
+                u64::try_from(s.parse::<jiff::Timestamp>().unwrap().as_nanosecond()).unwrap(),
+            )
+        };
+        let received = stamp("2026-12-27T21:00:00Z");
+        let archive = |at| daily::archive(OBSERVATION, &body, at, secid, day, day).unwrap();
+        let (hash, bytes) = archive(received);
+        let (at, row) =
+            FuturesSettlement::from_observation_archive(&bytes, &hash, secid, day).unwrap();
+        assert_eq!(at, received);
+        assert_eq!(row.unwrap().swap_rate_rub, Some(Decimal::new(-12285, 5)));
+        assert!(IssFuturesHistory::from_archive(&bytes, &hash, secid, day, day).is_err());
+        assert!(IssFuturesHistory::from_response(&body, received, secid, day, day).is_err());
+        assert!(
+            FuturesSettlement::from_observation_archive(&bytes, &hash, "EURRUBF", day).is_err()
+        );
+
+        for at in [stamp("2026-12-27T20:59:59Z"), stamp("2026-12-28T21:00:00Z")] {
+            let (digest, bad) = archive(at);
+            assert!(
+                FuturesSettlement::from_observation_archive(&bad, &digest, secid, day).is_err()
+            );
+        }
     }
 
     #[rstest]

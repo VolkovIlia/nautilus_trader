@@ -690,7 +690,15 @@ In `book_streams`, check each instrument's `attempts`, `acknowledgements`,
 received frames before validation. Only matching exchange acknowledgements
 count. The latest status describes the last observed session. A ping does
 not establish fresh liquidity. Dealer trading can coexist with a paused
-exchange stream.
+exchange stream. Check `pause_status` for the broker status delaying a retry.
+
+For SPBFUT, `rfud_observations` shows the latest same-day ISS response for
+each contract, including its receipt time and capture digest. The recorder
+checks once at startup and again five minutes after each sweep. Each
+successful page is saved under the recording's `rfud/` directory. Missing
+price or swap is null. Treat the signed RUB swap as provisional, not as a
+percentage, a forecast or authority to debit the account. These observations
+are separate from both the exchange order book and verified paper payments.
 
 After five seconds without depth on a listing, the recorder requests a
 ten-level REST snapshot at most once per five seconds per listing, with
@@ -2267,8 +2275,20 @@ the payment invalidates the run because the position may have changed.
 The native sandbox applies the signed cash change once to the virtual RUB
 balance and position. Inspect the `funding` artifact for receipts and
 `funding_cash_rub` for their sum. A null sum means no verified receipt.
-These files are not fetched automatically. Missing files leave the session
-without that payment. Verify coverage before interpreting returns.
+An operator can omit `archive` for a current Moscow day. In that case the
+recorder retrieves a provisional RFUD observation directly from ISS once the
+supplied mark and fixing are available. Supply the record **before** the
+cutoff and allow time for retrieval. The recorder retries at most once every
+ten seconds per contract, stores matching evidence as `<sha256>.issobs` and
+rechecks the digest and values before forwarding. Inspect `paper_funding`
+in `market.record_status` and `rfud_received_ns` in the funding artifact.
+A missing or mismatched observation at the cutoff fails the paper trial.
+Current-day observations cannot be used as completed historical archives.
+
+The operator still supplies finality, the specification, price, signed swap,
+dividend evidence and actual cutoff. The provisional page alone never
+authorizes a payment. Without an operator record there is no scheduled
+payment. Verify coverage before interpreting returns.
 
 Inspect `backtest.result` and the `order_events` and `fills` artifacts.
 Treat results as untrusted. Cancel via `backtest.stop`. A new observation

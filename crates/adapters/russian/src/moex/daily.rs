@@ -73,6 +73,22 @@ where
         .collect()
 }
 
+pub(super) fn validate_observation(
+    secid: &str,
+    day: Date,
+    received: UnixNanos,
+) -> anyhow::Result<()> {
+    segment(secid)?;
+    let today = Timestamp::from_nanosecond(i128::from(received.as_u64()))?
+        .to_zoned(TimeZone::get("Europe/Moscow")?)
+        .date();
+    anyhow::ensure!(
+        day.year() >= 2015 && day == today,
+        "expected current Moscow date"
+    );
+    Ok(())
+}
+
 pub(super) fn validate(
     secid: &str,
     from: Date,
@@ -124,6 +140,29 @@ impl DailyBoard {
         parse: impl Fn(Date, &[Value]) -> anyhow::Result<T>,
     ) -> anyhow::Result<Vec<T>> {
         validate(secid, from, till, received_at)?;
+        self.decode_rows(bytes, secid, from, till, parse)
+    }
+
+    pub(super) fn decode_observation<T>(
+        &self,
+        bytes: &[u8],
+        received_at: UnixNanos,
+        secid: &str,
+        day: Date,
+        parse: impl Fn(Date, &[Value]) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        validate_observation(secid, day, received_at)?;
+        Ok(self.decode_rows(bytes, secid, day, day, parse)?.pop())
+    }
+
+    fn decode_rows<T>(
+        &self,
+        bytes: &[u8],
+        secid: &str,
+        from: Date,
+        till: Date,
+        parse: impl Fn(Date, &[Value]) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Vec<T>> {
         anyhow::ensure!(
             bytes.len() <= MAX_PAGE_BYTES,
             "oversized ISS daily response"
@@ -183,6 +222,26 @@ impl DailyBoard {
         till: Date,
     ) -> anyhow::Result<HttpResponse> {
         validate(secid, from, till, get_atomic_clock_realtime().get_time_ns())?;
+        self.request(client, secid, from, till).await
+    }
+
+    pub(super) async fn fetch_observation(
+        &self,
+        client: &MoexIssClient,
+        secid: &str,
+        day: Date,
+    ) -> anyhow::Result<HttpResponse> {
+        validate_observation(secid, day, get_atomic_clock_realtime().get_time_ns())?;
+        self.request(client, secid, day, day).await
+    }
+
+    async fn request(
+        &self,
+        client: &MoexIssClient,
+        secid: &str,
+        from: Date,
+        till: Date,
+    ) -> anyhow::Result<HttpResponse> {
         let mut url = Url::parse(&format!(
             "{BASE}history/engines/{}/markets/{}/boards/{}/securities/{secid}.json",
             self.engine, self.market, self.board
