@@ -29,6 +29,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from nautilus_mcp import recording
 from nautilus_mcp import subscriptions
+from nautilus_mcp.native_run import execute
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import resolve_data
 from nautilus_mcp.research_data import snapshot_data
@@ -47,6 +48,8 @@ from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BookOrder
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import InstrumentStatus
+from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
@@ -56,6 +59,8 @@ from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TradeTick
 from nautilus_trader.persistence import ParquetDataCatalog
+from nautilus_trader.trading import Strategy
+from nautilus_trader.trading import StrategyConfig
 
 
 KEY = InstrumentId.from_str("SBER-TQBR.MOEX")
@@ -795,7 +800,7 @@ def test_direct_exchange_feed(tmp_path: Path, share_definition: dict) -> None:
     link = tmp_path / "paper-a.ndjson"
     link.hardlink_to(feed)
     actor.feeds.update(10, client)
-    client.subscribe_instrument_status.assert_called_once()
+    client.subscribe_instrument_status.assert_not_called()
     first = time.time_ns()
     actor.on_book_depth(_depth(key, first))
     other = tmp_path / "other"
@@ -928,3 +933,161 @@ async def test_clearing_panel_at_recording_boundary(tmp_path: Path) -> None:
     await feeds.funding(state)
     assert state["last_error"] == "invalid_paper_clearing"
     assert json.loads(early.read_text().splitlines()[-1]) == {"clearing_error": True}
+
+
+def test_recorder_status_subscription() -> None:
+    """
+    Start and stop statuses with the books, including recordings without paper workers.
+    """
+    from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+
+    client = Mock(keys=[KEY], fallback=None, progress={})
+    client.feeds.futures = []
+    recording._DepthRecorder.on_start(client)
+    client.subscribe_instrument_status.assert_called_once_with([KEY], client_id=TBANK_CLIENT_ID)
+    recording._DepthRecorder.on_stop(client)
+    client.unsubscribe_instrument_status.assert_called_once_with([KEY], client_id=TBANK_CLIENT_ID)
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_sparse_recorded_status(tmp_path: Path, share_definition: dict, offset: int) -> None:
+    """
+    Keep a lone broker status separate from panel intersection and reject lookahead.
+    """
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    key = shares[0].id
+    state = {"series": {str(key): recording._empty_series()}, "limit": 2}
+    actor = recording._DepthRecorder([key], tmp_path, state)
+    actor.catalog.write_instruments(shares)
+    start = time.time_ns() - 1000
+
+    status = InstrumentStatus(
+        key,
+        MarketStatusAction.HALT,
+        start - 10,
+        start + offset,
+        reason="broker",
+        is_trading=False,
+    )
+
+    if offset >= 0:
+        actor.on_book_depth(_depth(key, start))
+    actor.on_instrument_status(status)
+    actor.flush()
+    if offset < 0:
+        actor.on_book_depth(_depth(key, start))
+    actor.on_book_depth(_depth(key, start + 100))
+    actor.publish(tmp_path / "jobs.db")
+    assert state["status"] == "published"
+    assert state["data"]["start_ns"] == str(start)
+    assert state["data"]["end_ns"] == str(start + 100)
+    assert state["checkpoint_statuses"] == 1
+    assert len(state["streams"]) == 3
+    root = tmp_path / "catalog-revisions" / state["data"]["catalog_revision"]
+    catalog = ParquetDataCatalog(str(root))
+    assert catalog.query_instrument_statuses([str(key)])[0].to_dict() == status.to_dict()
+
+    if offset >= 0:
+        assert "replay_data" not in state
+        return
+    replay = DataSelection.model_validate(state["replay_data"])
+    resolved = resolve_data(root, replay, {str(key)})
+    assert resolved.start_ns == str(start - 1)
+    assert resolved.end_ns == str(start + 100)
+    assert {item.kind for item in resolved.series} == {"status", "quotes", "depth"}
+
+
+class ObserveConfig(StrategyConfig):
+    """
+    Use native default strategy settings.
+    """
+
+
+class Observe(Strategy):
+    """
+    Observe the status actually available to a strategy at each receipt.
+    """
+
+    def on_start(self) -> None:
+        """
+        Subscribe to the recorded broker channels.
+        """
+        self.states = []
+        self.subscribe_instrument_status(KEY)
+        self.subscribe_quotes(KEY)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        """
+        Read the status visible at quote delivery.
+        """
+        self.states.append(self.cache.instrument_status(quote.instrument_id).is_trading)
+
+    def on_stop(self) -> None:
+        """
+        Require both observations in receipt order.
+        """
+        assert self.states == [False, True]
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_status_snapshot_replay(tmp_path: Path, share_definition: dict, mode: str) -> None:
+    """
+    Replay broker permissions at receipt time through native strategy callbacks.
+    """
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
+    assert shares[0].id == KEY
+    state = {"series": {str(KEY): recording._empty_series()}, "limit": 10}
+    actor = recording._DepthRecorder([KEY], tmp_path, state)
+    actor.catalog.write_instruments(shares)
+    start = time.time_ns() - 1000
+    for i, action in enumerate([MarketStatusAction.HALT, MarketStatusAction.TRADING]):
+        received = start + i * 100
+        actor.on_instrument_status(
+            InstrumentStatus(KEY, action, start - 100 + i, received, is_trading=bool(i)),
+        )
+        actor.on_book_depth(
+            OrderBookDepth(
+                KEY,
+                [BookOrder(OrderSide.BUY, Price.from_str("99.00"), Quantity.from_str("10"), 0)],
+                [BookOrder(OrderSide.SELL, Price.from_str("99.01"), Quantity.from_str("10"), 0)],
+                [1],
+                [1],
+                0,
+                i + 1,
+                received + 49,
+                received + 50,
+            ),
+        )
+        actor.flush()
+    actor.publish(tmp_path / "jobs.db")
+    replay = DataSelection.model_validate(state["replay_data"])
+    root = tmp_path / "catalog-revisions" / replay.catalog_revision
+    resolved = resolve_data(root, replay, {str(KEY)})
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    snapshot_data(root, resolved, worker)
+
+    project = {
+        "strategy_path": f"{__name__}:Observe",
+        "config_path": f"{__name__}:ObserveConfig",
+        "config": {},
+    }
+
+    result = execute(
+        [project],
+        worker,
+        resolved.model_dump(),
+        {"mode": mode, "book_type": "L2_MBP"},
+    )
+    assert result["metrics"]["iterations"] == 6
+    path = next(
+        path for path in root.rglob("*.parquet") if "status" in str(path.parent.parent.name)
+    )
+    hidden = path.with_suffix(".hidden")
+    path.rename(hidden)
+    with pytest.raises(ValueError, match="Invalid recording manifest"):
+        resolve_data(root, DataSelection.model_validate(state["data"]), {str(KEY)})
+    hidden.rename(path)
+    (root / "recording.json").write_text("{}")
+    with pytest.raises(ValueError, match="pinned revision"):
+        resolve_data(root, replay, {str(KEY)})

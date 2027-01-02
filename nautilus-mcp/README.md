@@ -679,9 +679,10 @@ when SQL is preferable. No scripts run in the broker process.
 With a stream token, native research and catalog write access, pass
 `uids` (one to eight distinct catalog UIDs), `duration_seconds`, `limit`
 and an `idempotency_key` to `market.record_start`. One data-only node records
-ten-level depth and public trades in parallel. Recording stops at 24 hours
+ten-level depth, public trades and native instrument statuses in parallel. Recording stops at 24 hours
 or earlier when either depth updates or trades across the panel reach
-`limit` (maximum 250,000 per channel).
+`limit` (maximum 250,000 per channel). Status receipts have an independent
+ceiling of 250,000 across all instruments.
 Use `market.record_status` with the returned `record_id` for current books,
 counts, longest observed receipt intervals and skew between last receipts.
 In `book_streams`, check each instrument's `attempts`, `acknowledgements`,
@@ -727,6 +728,15 @@ Each entry of `streams` is a complete individual series selection for
 `research.run_python`, even when the panel is incomplete. A published
 `data` selection covers the common depth and derived quote interval.
 `joint_data` adds trades when all symbols have overlapping file coverage.
+A broker status subscription starts with recording, even without paper workers.
+Each listing in `series` reports its status count and last observed permissions.
+Use `replay_data` in `research.preflight_v2` and `backtest.create_v2` for L2
+replay with the initial statuses and subsequent changes at receipt time.
+This selection is available only if every listing has a status strictly
+before its first exchange depth and a common depth panel exists. It begins
+at the earliest initial status and ends with the common panel. A late or
+missing status leaves individual streams available. REST never contributes
+to this selection. Status receipts do not certify uninterrupted coverage.
 Check actual receipt times before pairing observations. Neither a shared
 file interval nor identical exchange timestamps guarantee simultaneity.
 Public trade IDs identify feed observations within a subscription. They

@@ -74,6 +74,7 @@ from nautilus_trader.model import TradeTick
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
+_STATUS_LIMIT = 250_000
 _FLUSH_COUNT = 2048
 _FLUSH_SECONDS = 30
 _SAVE_SECONDS = 2
@@ -127,18 +128,22 @@ def _publish_capture(source: Path, jobs: Path, state: dict, files: dict[Path, st
     # Address the entire verified capture, including files outside the common
     # window. Each worker still pins and verifies its specific selection.
     manifest = {key.as_posix(): digest for key, digest in files.items()}
-    revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    payload = json.dumps(manifest, sort_keys=True).encode()
+    revision = hashlib.sha256(payload).hexdigest()
+    (source / "recording.json").write_bytes(payload)
     series = state["series"]
     depth = []
     trades = []
+    statuses = []
+    groups = {"depth": depth, "quotes": depth, "trades": trades, "status": statuses}
     streams = []
 
     for key, row in series.items():
-        for kind in ("depth", "quotes", "trades"):
+        for kind in ("depth", "quotes", "trades", "status"):
             if not row.get(kind):
                 continue
             spec = SeriesSpec(kind=kind, instrument_id=key)
-            (trades if kind == "trades" else depth).append(spec)
+            groups[kind].append(spec)
             stream = _panel(source, revision, [spec])
             if stream is None:
                 raise ValueError("Missing recording series")
@@ -152,6 +157,23 @@ def _publish_capture(source: Path, jobs: Path, state: dict, files: dict[Path, st
         if data:
             state["data"] = data
             state["status"] = "published"
+
+            if len(statuses) == len(series) and all(
+                int(row["first_status_ns"]) < int(row["first_depth_ns"]) for row in series.values()
+            ):
+                # Keep the initial status for each leg, including sparse status
+                # channels with no further changes during the recording.
+                replay = DataSelection(
+                    series=[*statuses, *depth],
+                    catalog_revision=revision,
+                    start_ns=str(min(int(row["first_status_ns"]) for row in series.values())),
+                    end_ns=data["end_ns"],
+                )
+
+                state["replay_data"] = resolve_data(source, replay, set(series)).model_dump(
+                    exclude={"warnings", "sha256"},
+                )
+
             if len(trades) == len(series):
                 state["joint_data"] = _panel(source, revision, depth + trades)
 
@@ -167,6 +189,9 @@ def _install_revision(source: Path, jobs: Path, revision: str, files: dict[Path,
     except OSError:
         if target.is_symlink() or not target.is_dir():
             raise
+
+        if (target / "recording.json").is_file() and _hash(target / "recording.json") != revision:
+            raise ValueError("Recording manifest differs from checkpoint") from None
         _validate_files(target, set(files))
         if {path.relative_to(target) for path in target.rglob("*.parquet")} != set(files) or any(
             _hash(target / path) != digest for path, digest in files.items()
@@ -268,6 +293,8 @@ class _Capture:
         self.catalog = ParquetDataCatalog(str(root / "capture"))
         self.pending: dict[InstrumentId, list[OrderBookDepth]] = {key: [] for key in keys}
         self.trades: dict[InstrumentId, list[TradeTick]] = {key: [] for key in keys}
+        self.statuses: dict[InstrumentId, list[InstrumentStatus]] = {key: [] for key in keys}
+        self.status_count = 0
         self.trade_count = 0
         self.started = False
         self.failed = False
@@ -318,6 +345,7 @@ class _Capture:
 
         if last:
             series["max_gap_ns"] = str(max(int(series["max_gap_ns"]), depth.ts_init - last))
+        series.setdefault("first_depth_ns", str(depth.ts_init))
         series["last_ns"] = str(depth.ts_init)
         series["depth"] += 1
         series["latest"] = depth_row(depth).model_dump()
@@ -326,7 +354,7 @@ class _Capture:
         self.failed = False
 
     def checkpoint(self, now: float) -> None:
-        total = self.count + self.trade_count
+        total = self.count + self.trade_count + self.status_count
         if total - self.flushed >= _FLUSH_COUNT or (
             total > self.flushed and now - self.last_flush >= _FLUSH_SECONDS
         ):
@@ -358,6 +386,8 @@ class _Capture:
                 self.progress["series"][str(key)]["quotes"] += len(quotes)
             rows.clear()
 
+        changed.extend(self._flush_statuses())
+
         for ticks in self.trades.values():
             if ticks:
                 changed.append(Path(self.catalog.write_trades(ticks)))
@@ -365,6 +395,15 @@ class _Capture:
 
         if changed:
             self._commit(changed)
+
+    def _flush_statuses(self) -> list[Path]:
+        changed = []
+
+        for events in self.statuses.values():
+            if events:
+                changed.append(Path(self.catalog.write_instrument_statuses(events)))
+                events.clear()
+        return changed
 
     def _commit(self, changed: list[Path]) -> None:
         source = (self.root / "capture").resolve()
@@ -374,7 +413,8 @@ class _Capture:
         _validate_files(source, set(changed))
         for relative in changed:
             self.files[relative.as_posix()] = _hash(source / relative)
-        self.flushed = self.count + self.trade_count
+        self.flushed = self.count + self.trade_count + self.status_count
+        self.progress["checkpoint_statuses"] = self.status_count
         self.progress["checkpoint_depth"] = self.count
         self.progress["checkpoint_trades"] = self.trade_count
         _save(self.root, {"progress": self.progress, "files": self.files}, "checkpoint")
@@ -384,7 +424,7 @@ class _Capture:
 
         if self.flushed:
             published = _publish_checkpoint(self.root, jobs)
-            for name in ("data", "streams", "status", "joint_data"):
+            for name in ("data", "streams", "status", "joint_data", "replay_data"):
                 if name in published:
                     self.progress[name] = published[name]
         else:
@@ -879,7 +919,6 @@ class _PaperFeeds:
                 continue
 
             if not self.subscribed:
-                actor.subscribe_instrument_status(actor.keys, client_id=TBANK_CLIENT_ID)
                 self.futures = [key for key in actor.keys if str(key).endswith("-SPBFUT.MOEX")]
                 if self.futures:
                     actor.subscribe_instrument(self.futures, client_id=TBANK_CLIENT_ID)
@@ -916,7 +955,33 @@ class _DepthRecorder(_Capture, DataActor):
             self.feeds.send({"future": instrument.to_dict()})
 
     def on_instrument_status(self, status: InstrumentStatus) -> None:
-        if self.feeds.active and status.instrument_id in self.pending:
+        if self.failed or self.at_limit():
+            return
+        self.failed = True
+        key = status.instrument_id
+        if key not in self.statuses or not 0 < status.ts_event <= status.ts_init <= time.time_ns():
+            return
+        row = self.progress["series"][str(key)]
+        if status.ts_init <= int(row.get("last_status_ns", 0)):
+            return
+        row.setdefault("first_status_ns", str(status.ts_init))
+        row["last_status_ns"] = str(status.ts_init)
+        row["status"] = row.get("status", 0) + 1
+
+        row["latest_status"] = {
+            "action": status.action.name,
+            "reason": status.reason,
+            "is_trading": status.is_trading,
+            "trading_event": status.trading_event,
+            "ts_event": str(status.ts_event),
+            "ts_init": str(status.ts_init),
+        }
+
+        self.statuses[key].append(status)
+        self.status_count += 1
+        self.failed = False
+
+        if self.feeds.active:
             self.feeds.send({"status": status.to_dict()})
 
     def quiet(self, key: InstrumentId, now: float) -> bool:
@@ -933,7 +998,11 @@ class _DepthRecorder(_Capture, DataActor):
 
     def at_limit(self) -> bool:
         rest = self.fallback.capture.count if self.fallback else 0
-        return super().at_limit() or self.count + rest >= self.progress["limit"]
+        return (
+            super().at_limit()
+            or self.count + rest >= self.progress["limit"]
+            or self.status_count >= _STATUS_LIMIT
+        )
 
     def diagnostics(self) -> None:
         self.progress["paper_feeds"] = self.feeds.report()
@@ -963,6 +1032,7 @@ class _DepthRecorder(_Capture, DataActor):
         self.catalog.write_instruments(definitions)
         if self.fallback:
             self.fallback.capture.catalog.write_instruments(definitions)
+        self.subscribe_instrument_status(self.keys, client_id=TBANK_CLIENT_ID)
         self.subscribe_book_depth(self.keys, BookType.L2_MBP, depth=10, client_id=TBANK_CLIENT_ID)
         self.subscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
         self.last_stream = dict.fromkeys(self.keys, time.monotonic())
@@ -977,8 +1047,7 @@ class _DepthRecorder(_Capture, DataActor):
             if self.feeds.futures:
                 self.unsubscribe_instrument(self.feeds.futures, client_id=TBANK_CLIENT_ID)
 
-            if self.feeds.subscribed:
-                self.unsubscribe_instrument_status(self.keys, client_id=TBANK_CLIENT_ID)
+            self.unsubscribe_instrument_status(self.keys, client_id=TBANK_CLIENT_ID)
             self.unsubscribe_book_depth(self.keys, client_id=TBANK_CLIENT_ID)
             self.unsubscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
 
@@ -1136,10 +1205,10 @@ class _Recording:
         limit: Annotated[int, Field(ge=1, le=250000, strict=True)] = 100000,
     ) -> dict[str, JsonValue]:
         """
-        Record L2, two-sided quotes and trades for 1-8 sandbox UIDs.
+        Record L2, two-sided quotes, trades and statuses for 1-8 sandbox UIDs.
 
         After five seconds without depth, poll REST into a separate revision. Stop when
-        either combined depth updates or total trades reaches limit. Poll
+        combined depth or trades reach limit or after 250,000 status receipts. Poll
         market.record_status for independent streams, depth data and joint_data when
         both feeds overlap on all instruments. Use with research.run_python. Silence
         does not establish a healthy feed. Recording ends on server restart.
@@ -1192,7 +1261,8 @@ class _Recording:
         book_streams counts gRPC messages before validation. acknowledgements counts
         verified subscriptions. pause_status explains a pending resubscription.
         rfud_observations are provisional ISS values, never payments. paper_funding
-        reports scheduled RFUD verification. paper_feeds counts attached workers and
+        reports scheduled RFUD verification. replay_data includes initial statuses when
+        observed before depth on every leg. paper_feeds counts attached workers and
         successful quote writes. series covers exchange streams only. fallback.series
         reports separate REST depth, last_outcome and counts by outcome. last_error
         retains the last failure even after recovery. Check data_source before replay.

@@ -34,6 +34,7 @@ from nautilus_mcp.history import Kind
 from nautilus_mcp.history import Nanos
 from nautilus_mcp.history import _check_instrument
 from nautilus_mcp.moex_archive import Page
+from nautilus_mcp.moex_archive import read_archive
 from nautilus_mcp.moex_archive import verify_perpetual_archive
 from nautilus_mcp.moex_calendar import load_calendar
 from nautilus_mcp.moex_status import SCHEDULE
@@ -178,6 +179,35 @@ def _bounds(
 
     first = max(min(lo for lo, _ in spans) for spans in coverage)
     last = min(max(hi for _, hi in spans) for spans in coverage)
+
+    # Explicit L2 replay can start with one initial status per listing.
+    # A status stays in effect until changed. Its last receipt does not
+    # shorten the book interval. Keep default intersection semantics otherwise.
+    if (
+        not selection.moex_calendar
+        and selection.start_ns != "earliest"
+        and {row.kind for row in selection.series}
+        in ({"status", "depth"}, {"status", "depth", "quotes"})
+    ):
+        spans_by_series = dict(zip(selection.series, coverage, strict=True))
+        initial = {
+            row.instrument_id: min(lo for lo, _ in spans)
+            for row, spans in spans_by_series.items()
+            if row.kind == "status"
+        }
+        books = {row: spans for row, spans in spans_by_series.items() if row.kind != "status"}
+
+        if (
+            set(initial) == {row.instrument_id for row in books}
+            and int(selection.start_ns) == min(initial.values())
+            and all(
+                initial[row.instrument_id] < min(lo for lo, _ in spans)
+                for row, spans in books.items()
+            )
+        ):
+            first = min(initial.values())
+            last = min(max(hi for _, hi in spans) for spans in books.values())
+
     if selection.moex_calendar:
         first = min(lo for spans in coverage for lo, _ in spans)
         last = max(hi for spans in coverage for _, hi in spans)
@@ -320,12 +350,22 @@ def _validate_files(root: Path, files: set[Path]) -> None:
         raise ValueError("Research snapshot exceeds 2 GiB")
 
 
-def _digest(root: Path, selection: DataSelection, files: set[Path]) -> str:
+def _digest(
+    root: Path,
+    selection: DataSelection,
+    files: set[Path],
+    recording: dict[str, str] | None = None,
+) -> str:
     hashes = {}
 
     for path in files:
         with (root / path).open("rb") as stream:
             hashes[path.as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+
+    if recording is not None and any(
+        recording.get(path) != digest for path, digest in hashes.items()
+    ):
+        raise ValueError("Recording files differ from pinned manifest")
     # Preserve pre-calendar snapshot identities for ordinary research jobs.
     selected = selection.model_dump()
     del selected["catalog_revision"]
@@ -353,7 +393,21 @@ def resolve_data(catalog: Path, selection: DataSelection, instruments: set[str])
         catalog_revision=selection.catalog_revision,
     )
 
-    digest = _digest(root, resolved, files)
+    # Recordings allow independent series selections within a content-addressed
+    # manifest. Calendar and scheduled-status publications pin a single selection.
+    recording = None
+
+    if selection.catalog_revision and (root / "recording.json").exists():
+        raw = read_archive(root / "recording.json", 32 * 1024**2)
+        if hashlib.sha256(raw).hexdigest() != selection.catalog_revision:
+            raise ValueError("Recording manifest differs from pinned revision")
+        recording = json.loads(raw)
+        if not isinstance(recording, dict) or set(recording) != {
+            path.relative_to(root).as_posix() for path in root.rglob("*.parquet")
+        }:
+            raise ValueError("Invalid recording manifest")
+
+    digest = _digest(root, resolved, files, recording)
 
     if (
         selection.catalog_revision
@@ -361,7 +415,7 @@ def resolve_data(catalog: Path, selection: DataSelection, instruments: set[str])
         and (
             selection.moex_calendar
             or (root / "moex").exists()
-            or source.list_instruments(NautilusDataType.InstrumentStatus)
+            or (recording is None and source.list_instruments(NautilusDataType.InstrumentStatus))
         )
     ):
         raise ValueError("MOEX revision differs from pinned selection")
