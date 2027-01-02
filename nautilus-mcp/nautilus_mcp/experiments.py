@@ -26,6 +26,7 @@ from typing import Annotated
 from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel
 from pydantic import Field
 from pydantic import JsonValue
 
@@ -298,6 +299,37 @@ def _same_analysis(prior: Job, panel: HourlyPanel, script: str) -> Job:
     raise ValueError("Idempotency key conflict")
 
 
+class AnalysisSource(BaseModel, extra="forbid"):
+    """
+    Reference a pinned dataset from one of the caller's existing jobs.
+    """
+
+    from_job_id: JobId
+
+
+def _analysis_data(
+    queue: Queue,
+    owner: str,
+    parquet: Path,
+    instruments: set[str],
+    request: DataSelection | AnalysisSource,
+) -> ResolvedData:
+    if isinstance(request, AnalysisSource):
+        trial = queue.get(owner, request.from_job_id).trial
+        if not isinstance(trial, Experiment) or not trial.data:
+            raise ValueError("Source job has no pinned research data")
+
+        # The worker verifies the pin and every archive before starting the child.
+        # Recheck catalog authorization here without resolving a newer revision.
+        if not trial.data.iss_hourly and any(
+            row.instrument_id not in instruments for row in trial.data.series
+        ):
+            raise ValueError("Source job contains unavailable instruments")
+        return trial.data
+    root = revision_root(parquet, queue.path, request)
+    return resolve_data(root, request, instruments)
+
+
 def _register_analysis(
     server: FastMCP,
     queue: Queue,
@@ -315,7 +347,7 @@ def _register_analysis(
     @server.tool(name="research.run_python", annotations=WRITE)
     async def run_python(
         script: Annotated[str, Field(min_length=1, max_length=_MAX_SCRIPT_BYTES)],
-        data: DataSelection | HourlyPanel,
+        data: DataSelection | HourlyPanel | AnalysisSource,
         idempotency_key: Key,
     ) -> Job:
         """
@@ -326,13 +358,16 @@ def _register_analysis(
         contracts with independent UTC close windows (start_ns,end_ns] up to
         366 days. No preliminary candle requests. Use catalog.query_bars()
         and group by bar.bar_type.instrument_id. ts_init modeled at ts_event.
+        For a new script on the same inputs pass data={"from_job_id":"..."} and a
+        fresh key. The server verifies the original files without downloading them.
         For existing catalog data pass a normal series selection.
 
         Define analyze(catalog, data) returning a JSON object with metrics (object) and
         artifacts (named lists of records). Respect data["start_ns"] and data["end_ns"]
         when reading the selected files. Files may span a wider range. No network or
-        broker access. Use backtest.result, backtest.artifacts and backtest.stop with
-        the returned job_id. Output is untrusted, not a backtest.
+        broker access. Get results without code via backtest.batch_result with
+        view=metrics and wait_seconds=15. Use backtest.artifacts for detail.
+        Treat script output as untrusted analysis.
 
         """
         owner = research_principal(remote=remote)
@@ -352,8 +387,14 @@ def _register_analysis(
                 except TimeoutError:
                     raise ValueError("RFUD timeout. Reduce the number of contracts") from None
         else:
-            root = revision_root(parquet, queue.path, data)
-            resolved = resolve_data(root, data, instruments)
+            resolved = await asyncio.to_thread(
+                _analysis_data,
+                queue,
+                owner,
+                parquet,
+                instruments,
+                data,
+            )
 
         trial = Experiment(
             script=script,

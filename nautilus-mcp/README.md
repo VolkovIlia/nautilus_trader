@@ -686,8 +686,17 @@ to whole minutes, be one or more whole hours apart and stay within the
 issue lifetime. The server validates trading dates and retrieves all pages
 before queueing one analysis. A failed window rejects the entire panel.
 Use a fresh key for a new observation. Reuse the same key to retry the
-same submission. Fetch the result once with `backtest.result` and
-`wait_seconds=15`. For longer work use a single batch status check.
+same submission. For a different hypothesis on the exact same input files,
+pass `data={"from_job_id":"<job_id>"}` and a fresh key. The source must be
+your own job in the current revision, with pinned hourly archives or a
+catalog selection you can still access. The worker verifies the files again.
+A changed or missing input fails the job. No new download occurs.
+
+Read outcomes with `backtest.batch_result`, `view="metrics"` and
+`wait_seconds=15`. Supply a list of job IDs, even for one analysis. Compare
+`data_sha256` to check whether the input digests match. This view preserves
+the job status, result, errors and artifact names while omitting trial code.
+The digest can be null for jobs without a pinned dataset.
 
 ```json
 {

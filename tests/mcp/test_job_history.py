@@ -140,6 +140,13 @@ async def test_archive_reads_are_scoped_and_immutable(tmp_path: Path) -> None:
         assert progress.structuredContent == {
             "result": [{"job_id": key, "status": "completed"} for key in [second, first]],
         }
+        outcomes = await client.call_tool(
+            "backtest.batch_result",
+            compact | {"job_ids": [second, first], "view": "metrics"},
+        )
+        assert outcomes.structuredContent is not None
+        assert [row["job_id"] for row in outcomes.structuredContent["result"]] == [second, first]
+        assert all("trial" not in row for row in outcomes.structuredContent["result"])
         page = await client.call_tool("backtest.list", revision | {"limit": 1})
         assert page.structuredContent is not None
         assert [row["job_id"] for row in page.structuredContent["result"]] == [second]

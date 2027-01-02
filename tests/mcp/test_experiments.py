@@ -819,5 +819,78 @@ async def test_hourly_analysis(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
         assert result["status"] == "failed"
         assert result["result"]["error"]
         fetch.side_effect = ValueError("unavailable")
+
+        reuse = {
+            "script": "raise RuntimeError('another script')",
+            "data": {"from_job_id": job["job_id"]},
+            "idempotency_key": "retry",
+        }
+
+        next_job = await _call(client, method, reuse)
+        assert next_job["trial"]["data"] == job["trial"]["data"]
+        assert fetch.await_count == 2
+        assert research_worker.work_once(queue, queue.path.parent)
+        report = await _call(
+            client,
+            "backtest.batch_result",
+            {"job_ids": [next_job["job_id"]], "view": "metrics"},
+        )
+        assert report["result"][0]["status"] == "failed"
+        assert report["result"][0]["result"]["error"]
         assert (await client.call_tool(method, args | {"idempotency_key": "other"})).isError
         assert queue.claim(native=True) is None
+
+
+@pytest.mark.asyncio
+async def test_analysis_reuses_pinned_inputs(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Run different scripts on the original receipts after the source has grown.
+    """
+    scripts = ["raise ValueError('first')", "raise ValueError('second')"]
+    observed = []
+
+    def isolated(root: Path, *_args: object) -> research_worker._Reply:
+        catalog = ParquetDataCatalog(str(root / "catalog"))
+        assert [row.ts_init for row in catalog.query_bars()] == [10, 20, 30]
+        observed.append((root / "analysis.py").read_text())
+        return research_worker._decode(b'{"metrics":{"n":3},"artifacts":{"table":[{"n":3}]}}')
+
+    monkeypatch.setattr(research_worker, "_run", isolated)
+    method = "research.run_python"
+    source = {"script": scripts[0], "data": DATA, "idempotency_key": "first"}
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        original = await _call(client, method, source)
+        assert research_worker.work_once(queue, queue.path.parent)
+        _write(ParquetDataCatalog(str(queue.path.parent)), HOUR, 40, 50)
+        pin = {"from_job_id": original["job_id"]}
+        args = {"script": scripts[1], "data": pin, "idempotency_key": "second"}
+        for invalid in [pin | DATA, {"from_job_id": "0" * 32}]:
+            assert (await client.call_tool(method, args | {"data": invalid})).isError
+        next_job = await _call(client, method, args)
+        assert next_job == await _call(client, method, args)
+        assert original["trial"]["data"] == next_job["trial"]["data"]
+        assert research_worker.work_once(queue, queue.path.parent)
+        assert observed == scripts
+        ids = [next_job["job_id"], original["job_id"]]
+        compact = await _call(client, "backtest.batch_result", {"job_ids": ids, "view": "metrics"})
+        full = await _call(client, "backtest.batch_result", {"job_ids": ids})
+        assert compact["result"] == [
+            {
+                "job_id": job["job_id"],
+                "status": "completed",
+                "result": job["result"],
+                "data_sha256": original["trial"]["data"]["sha256"],
+            }
+            for job in full["result"]
+        ]
+        assert all(row["result"]["artifact_names"] == ["table"] for row in compact["result"])
+        assert all(script not in json.dumps(compact) for script in scripts)
+        trial = queue.get("stdio", original["job_id"]).trial
+        foreign = queue.command("other", "private", "create", trial)
+        denied = args | {"data": {"from_job_id": foreign.job_id}, "idempotency_key": "foreign"}
+        assert (await client.call_tool(method, denied)).isError
+
+    restricted = FastMCP()
+    register_experiments(restricted, queue, queue.path.parent, set(), remote=False)
+    async with create_connected_server_and_client_session(restricted) as client:
+        assert (await client.call_tool(method, args | {"idempotency_key": "revoked"})).isError
