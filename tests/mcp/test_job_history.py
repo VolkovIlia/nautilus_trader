@@ -16,6 +16,7 @@
 Check durable experiment discovery and immutable replay across clients.
 """
 
+import asyncio
 import time
 from pathlib import Path
 
@@ -131,6 +132,14 @@ async def test_archive_reads_are_scoped_and_immutable(tmp_path: Path) -> None:
     revision = {"dataset": "previous"}
 
     async with create_connected_server_and_client_session(_server(queue)) as client:
+        compact = revision | {"view": "status", "wait_seconds": 20}
+        progress = await client.call_tool(
+            "backtest.batch_result",
+            compact | {"job_ids": [second, first]},
+        )
+        assert progress.structuredContent == {
+            "result": [{"job_id": key, "status": "completed"} for key in [second, first]],
+        }
         page = await client.call_tool("backtest.list", revision | {"limit": 1})
         assert page.structuredContent is not None
         assert [row["job_id"] for row in page.structuredContent["result"]] == [second]
@@ -145,6 +154,12 @@ async def test_archive_reads_are_scoped_and_immutable(tmp_path: Path) -> None:
         assert comparison.structuredContent["pnl_difference_rub"] == "1"
 
         for job_id in (current, hidden):
+            assert (
+                await client.call_tool(
+                    "backtest.batch_result",
+                    compact | {"job_ids": [first, job_id]},
+                )
+            ).isError
             assert (
                 await client.call_tool("backtest.result", revision | {"job_id": job_id})
             ).isError
@@ -186,3 +201,48 @@ def test_reject_unsafe_queue_snapshots(tmp_path: Path) -> None:
     Path(f"{snapshot}-wal").touch()
     with pytest.raises(ValueError, match="frozen"):
         queue.revision("old").history("stdio", None, None, 1)
+
+
+@pytest.mark.asyncio
+async def test_compact_progress_and_wait(tmp_path: Path) -> None:
+    """
+    Return ordered states without trials and allow a worker to finish during a wait.
+    """
+    queue = Queue(tmp_path / "jobs.db", "v1")
+    done = _finish(queue, "done", 0, _outcome("1"))
+    hidden = _finish(queue, "hidden", 0, _outcome("1"), owner="other")
+    (pending,) = queue.enqueue("stdio", "pending", [Trial.model_validate(CANDIDATE)]).job_ids
+    method = "backtest.batch_result"
+    args = {"job_ids": [pending, done], "view": "status"}
+
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        for bad in [
+            {"job_ids": [done, hidden]},
+            {"job_ids": [pending, pending]},
+            {"wait_seconds": 21},
+            {"wait_seconds": -1},
+            {"view": "invalid"},
+        ]:
+            assert (await client.call_tool(method, args | bad)).isError
+
+        first = await client.call_tool(method, args)
+        assert first.structuredContent == {
+            "result": [
+                {"job_id": pending, "status": "queued"},
+                {"job_id": done, "status": "completed"},
+            ],
+        }
+        claimed = queue.claim()
+        assert claimed is not None
+        job, lease = claimed
+        assert job.job_id == pending
+        waiting = asyncio.create_task(client.call_tool(method, args | {"wait_seconds": 3}))
+        await asyncio.sleep(0.1)
+        assert not waiting.done()
+        assert queue.finish(pending, lease, _outcome("2"))
+        finished = await waiting
+        assert finished.structuredContent == {
+            "result": [{"job_id": key, "status": "completed"} for key in [pending, done]],
+        }
+        full = await client.call_tool("backtest.result", {"job_id": pending, "wait_seconds": 3})
+        assert full.structuredContent == queue.get("stdio", pending).model_dump(mode="json")

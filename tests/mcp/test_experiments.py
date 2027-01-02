@@ -103,6 +103,12 @@ async def test_validation_cancellation(queue: Queue) -> None:
         claimed, lease = claim
         assert claimed.job_id == job["job_id"]
         assert queue.heartbeat(claimed.job_id, lease) == "stdio"
+        status = await _call(
+            client,
+            "backtest.batch_result",
+            {"job_ids": [claimed.job_id], "view": "status"},
+        )
+        assert status["result"] == [{"job_id": claimed.job_id, "status": "running"}]
         assert queue.heartbeat(claimed.job_id, "stale") is None
         command = {"job_id": claimed.job_id, "idempotency_key": "cancel"}
         stopped = await _call(client, "backtest.stop", command)

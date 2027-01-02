@@ -16,6 +16,7 @@
 Persist principal-scoped research commands and fence late worker results.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -331,6 +332,18 @@ class Tickets(BaseModel):
     job_ids: list[JobId]
 
 
+class JobProgress(BaseModel, extra="forbid"):
+    """
+    Return only owner-scoped identifiers and states without trial code or results.
+    """
+
+    job_id: JobId
+    status: JobStatus
+
+
+WaitSeconds = Annotated[int, Field(ge=0, le=20, strict=True)]
+
+
 class JobHistory:
     """
     Read one immutable offline SQLite snapshot scoped to a dataset and principal.
@@ -407,12 +420,50 @@ class JobHistory:
         """
         Read one ordered snapshot and reject the batch if any job is missing.
         """
-        if not 1 <= len(job_ids) <= MAX_TRIALS or len(set(job_ids)) != len(job_ids):
-            raise ValueError("Expected 1 to 64 distinct job IDs")
-
+        self._check_ids(job_ids)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN")
             return [self._get(db, principal, job_id) for job_id in job_ids]
+
+    @staticmethod
+    def _check_ids(job_ids: list[str]) -> None:
+        if not 1 <= len(job_ids) <= MAX_TRIALS or len(set(job_ids)) != len(job_ids):
+            raise ValueError("Expected 1 to 64 distinct job IDs")
+
+    def _progress(self, principal: str, job_ids: list[str]) -> list[JobProgress]:
+        self._check_ids(job_ids)
+        with closing(self._connect()) as db:
+            rows = dict(
+                db.execute(
+                    "SELECT id,status FROM jobs WHERE principal=? AND dataset=? "
+                    "AND id IN (SELECT value FROM json_each(?))",
+                    (principal, self.dataset, json.dumps(job_ids)),
+                ),
+            )
+
+        if len(rows) != len(job_ids):
+            raise ValueError("Unknown job")
+        return [
+            JobProgress(job_id=key, status=rows[key].removeprefix("native_")) for key in job_ids
+        ]
+
+    async def progress(
+        self,
+        principal: str,
+        job_ids: list[str],
+        wait_seconds: int,
+    ) -> list[JobProgress]:
+        """
+        Wait for active jobs without keeping a transaction open between snapshots.
+        """
+        deadline = time.monotonic() + wait_seconds
+
+        while True:
+            rows = await asyncio.to_thread(self._progress, principal, job_ids)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not any(row.status in {"running", "queued"} for row in rows):
+                return rows
+            await asyncio.sleep(min(0.5, remaining))
 
     def weekly_batch(self, principal: str, job_ids: list[str]) -> list[WeeklyJob]:
         """
@@ -1119,6 +1170,50 @@ def _compare_native(a: Job, b: Job) -> Comparison:
     return Comparison(left=a, right=b, pnl_difference_rub=difference)
 
 
+def _register_results(server: FastMCP, queue: Queue, *, remote: bool) -> None:
+    @server.tool(name="backtest.result", annotations=READ)
+    async def result(
+        job_id: JobId,
+        dataset: str | None = None,
+        wait_seconds: WaitSeconds = 0,
+    ) -> Job:
+        """
+        Read a full trial and result, optionally waiting up to 20 seconds.
+
+        Use backtest.batch_result with view=status for progress without code.
+
+        """
+        owner = research_principal(remote=remote)
+        history = queue.revision(dataset)
+        if wait_seconds and history is queue:
+            await history.progress(owner, [job_id], wait_seconds)
+        return await asyncio.to_thread(history.get, owner, job_id)
+
+    @server.tool(name="backtest.batch_result", annotations=READ)
+    async def batch_result(
+        job_ids: Annotated[list[JobId], Field(min_length=1, max_length=MAX_TRIALS)],
+        dataset: str | None = None,
+        view: Literal["full", "status"] = "full",
+        wait_seconds: WaitSeconds = 0,
+    ) -> list[Job | JobProgress]:
+        """
+        Read up to 64 distinct owned jobs in input order.
+
+        Prefer view=status and wait_seconds=15 for progress in one call. Only IDs and
+        states are returned in this view. Wait up to 20 seconds for queued or running
+        jobs. Frozen revisions return immediately. Full includes trial code.
+
+        """
+        owner = research_principal(remote=remote)
+        history = queue.revision(dataset)
+        wait = wait_seconds if history is queue else 0
+        if wait or view == "status":
+            rows = await history.progress(owner, job_ids, wait)
+            if view == "status":
+                return [*rows]
+        return [*await asyncio.to_thread(history.batch, owner, job_ids)]
+
+
 def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remote: bool) -> None:
     """
     Expose only the installed weekly cash strategy and operator-owned dataset.
@@ -1150,24 +1245,7 @@ def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remot
         """
         return queue.command(research_principal(remote=remote), idempotency_key, "stop", job_id)
 
-    @server.tool(name="backtest.result", annotations=READ)
-    def result(job_id: JobId, dataset: str | None = None) -> Job:
-        """
-        Read current status and exact cash results for an owned trial.
-        """
-        owner = research_principal(remote=remote)
-        return queue.revision(dataset).get(owner, job_id)
-
-    @server.tool(name="backtest.batch_result", annotations=READ)
-    def batch_result(
-        job_ids: Annotated[list[JobId], Field(min_length=1, max_length=MAX_TRIALS)],
-        dataset: str | None = None,
-    ) -> list[Job]:
-        """
-        Return one status snapshot for up to 64 distinct owned jobs in request order.
-        """
-        owner = research_principal(remote=remote)
-        return queue.revision(dataset).batch(owner, job_ids)
+    _register_results(server, queue, remote=remote)
 
     @server.tool(name="backtest.compare", annotations=READ)
     def compare(left: JobId, right: JobId, dataset: str | None = None) -> Comparison:

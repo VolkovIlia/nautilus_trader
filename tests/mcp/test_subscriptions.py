@@ -467,7 +467,17 @@ async def test_record_stop_empty_stream(
         assert (
             await session.call_tool("market.record_start", args | {"idempotency_key": "two"})
         ).isError
+        assert (await session.call_tool("market.record_status", pin | {"wait_seconds": 21})).isError
+        waiting = asyncio.create_task(
+            session.call_tool("market.record_status", pin | {"wait_seconds": 3}),
+        )
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
         await session.call_tool("market.record_stop", pin)
+        stopped = await waiting
+        assert stopped.structuredContent is not None
+        assert stopped.structuredContent["status"] == "empty"
+
         for _ in range(100):
             out = (await session.call_tool("market.record_status", pin)).structuredContent
             if out["status"] == "empty":

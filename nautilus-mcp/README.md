@@ -1215,6 +1215,15 @@ Supply the returned `job_id` and another key to `backtest.run`. Poll
 returns its original reply. A conflicting command fails. Use `backtest.stop`
 with a new key to cancel. A cancelled job cannot publish late results.
 Compare completed jobs from one instrument and week via `backtest.compare`.
+For progress checks, send up to 64 distinct IDs to `backtest.batch_result`
+with `view="status"` and `wait_seconds=15`. The response contains only job
+IDs and states in input order. The server waits for queued and running jobs
+until they settle or the time expires. A timeout returns the latest snapshot
+and leaves jobs running. Frozen revisions return immediately. Request full
+results only for selected jobs. The default view still includes trial inputs.
+`backtest.result` and `market.record_status` also accept `wait_seconds`
+from 0 (immediate, the default) through 20.
+
 To keep earlier experiments readable after a dataset or engine upgrade, drain
 the old queue and stop writers. Use SQLite's backup API to create a private
 standalone snapshot. Keep the file immutable for the server lifetime, without

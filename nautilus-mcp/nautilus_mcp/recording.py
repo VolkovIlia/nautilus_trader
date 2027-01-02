@@ -48,6 +48,7 @@ from nautilus_mcp.history import trade_row
 from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Key
+from nautilus_mcp.jobs import WaitSeconds
 from nautilus_mcp.market import MOSCOW
 from nautilus_mcp.market import Selection
 from nautilus_mcp.moex_archive import MAX_ARCHIVE
@@ -1572,10 +1573,15 @@ class _Recording:
         self.worker.start()
         return self.read(root)
 
-    async def record_status(self, record_id: JobId) -> dict[str, JsonValue]:
+    async def record_status(
+        self,
+        record_id: JobId,
+        wait_seconds: WaitSeconds = 0,
+    ) -> dict[str, JsonValue]:
         """
         Read broker acknowledgements, raw book frames, errors and capture counts.
 
+        Set wait_seconds up to 20 to wait for publication instead of repeated polling.
         book_streams counts gRPC messages before validation. acknowledgements counts
         verified subscriptions. pause_status explains a pending resubscription.
         rfud_observations are provisional ISS values, never payments. paper_funding
@@ -1589,7 +1595,15 @@ class _Recording:
         per stream. Missing endpoints yield null. Check data_source before replay.
 
         """
-        return self.read(self.directory(record_id))
+        root = self.directory(record_id)
+        worker = self.worker
+        deadline = time.monotonic() + wait_seconds
+        while worker and self.active == root and worker.is_alive():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.5, remaining))
+        return self.read(root)
 
     async def record_stop(self, record_id: JobId) -> dict[str, JsonValue]:
         """
