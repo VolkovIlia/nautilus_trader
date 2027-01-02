@@ -108,7 +108,11 @@ def feed(tmp_path: Path, provider: TBankInstrumentProvider) -> Feed:
         "exact_native_grid": True,
     }
 
-    invalid = row | {"uid": "invalid", "native_id": "OTHER.MOEX", "exact_native_grid": False}
+    invalid = row | {
+        "uid": "invalid",
+        "native_id": "OTHER.MOEX",
+        "exact_native_grid": False,
+    }
     path = tmp_path / "catalog.jsonl"
     path.write_text("\n".join(map(json.dumps, [row, invalid])), encoding="utf-8")
     secret = tmp_path / "credentials"
@@ -179,7 +183,11 @@ async def test_exact_sample_and_restart(feed: Feed, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(subscriptions, "_node", _offline_node)
     monkeypatch.setattr(_Collector, "on_start", emit)
     async with create_connected_server_and_client_session(server) as session:
-        for channel, field in [("bars", "open"), ("trades", "price"), ("quotes", "bid_price")]:
+        for channel, field in [
+            ("bars", "open"),
+            ("trades", "price"),
+            ("quotes", "bid_price"),
+        ]:
             result = await session.call_tool(TOOL, REQUEST | {"channel": channel})
             assert result.structuredContent is not None, result
             data = result.structuredContent
@@ -593,6 +601,35 @@ def test_record_joint_trades(tmp_path: Path, share_definition: dict, offset: int
     ] == [(f"print-{i}", event, start + offset + i) for i in range(2)]
 
 
+def test_sparse_pair_publishes_separate_streams(tmp_path: Path, share_definition: dict) -> None:
+    """
+    Overlapping file bounds do not imply overlapping receipts.
+    """
+    other = {
+        **share_definition,
+        "ticker": "AFLT",
+        "uid": "aflt",
+        "positionUid": "aflt-pos",
+        "isin": "RU0009062285",
+    }
+
+    _, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition, other]), 1)
+    keys = [share.id for share in shares]
+    state = {"series": {str(k): recording._empty_series() for k in keys}, "limit": 10}
+    actor = recording._DepthRecorder(keys, tmp_path, state)
+    actor.catalog.write_instruments(shares)
+    start = time.time_ns() - 100
+    for leg, offset in [(0, 0), (0, 10), (1, 20), (1, 30), (0, 40)]:
+        actor.on_book_depth(_depth(keys[leg], start + offset))
+    actor.publish(tmp_path / "jobs.db")
+    assert state["status"] == "incomplete"
+    assert "data" not in state
+    assert len(state["streams"]) == 4
+    for stream in state["streams"]:
+        root = tmp_path / "catalog-revisions" / stream["catalog_revision"]
+        resolve_data(root, DataSelection.model_validate(stream), set(map(str, keys)))
+
+
 def test_record_trade_only_recovery(tmp_path: Path, share_definition: dict) -> None:
     """
     Recover a trade-only checkpoint without claiming complete book coverage.
@@ -645,7 +682,13 @@ async def test_record_rest_isolation(
     provider, shares = TBankInstrumentProvider.from_shares(json.dumps([share_definition]), 1)
     key = shares[0].id
     jobs = tmp_path / "jobs.db"
-    state = {"series": {str(key): recording._empty_series()}, "status": "running", "limit": 10}
+
+    state = {
+        "series": {str(key): recording._empty_series()},
+        "status": "running",
+        "limit": 10,
+    }
+
     actor = recording._DepthRecorder([key], tmp_path, state)
     client = Mock(spec=TBankHistoryClient)
     fallback = recording._Fallback(actor, provider, client)
@@ -798,3 +841,38 @@ def test_forward_future_definitions(tmp_path: Path) -> None:
     assert rows[0]["listings"] == [first.to_dict()]
     assert rows[-1] == {"future": updated.to_dict()}
     assert state["series"][str(GOLD)]["depth"] == 0
+
+
+@pytest.mark.asyncio
+async def test_bad_funding_does_not_block_rest(tmp_path: Path) -> None:
+    """
+    Fail the paper trial on invalid evidence while the recorder keeps sampling.
+    """
+    from test_paper_session import GOLD
+
+    key = GOLD
+    state = {"series": {str(key): recording._empty_series()}, "limit": 5}
+    actor = recording._DepthRecorder([key], tmp_path, state)
+    actor.feeds.directory = tmp_path
+    actor.feeds.futures = [key]
+    (tmp_path / "GLDRUBF.json").write_text("bad")
+    feed = tmp_path / "feed"
+    feed.touch()
+    (tmp_path / "paper-a.ndjson").hardlink_to(feed)
+    actor.feeds.active[feed] = 1
+    actor.last_stream[key] = time.monotonic() - 10
+    client = Mock(spec=TBankHistoryClient)
+    client.order_book_depth = AsyncMock(return_value=_depth(key, time.time_ns()))
+    actor.fallback = recording._Fallback(actor, Mock(), client)
+    task = asyncio.create_task(recording._poll_sources(actor, threading.Event()))
+    try:
+        async with asyncio.timeout(3):
+            while not feed.stat().st_size or not actor.fallback.capture.count:
+                await asyncio.sleep(0.01)
+        assert not task.done()
+        assert state["last_error"] == "invalid_paper_funding"
+        assert json.loads(feed.read_bytes()) == {"funding_error": str(key)}
+        assert actor.count == 0
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

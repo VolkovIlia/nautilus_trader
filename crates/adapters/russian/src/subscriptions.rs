@@ -1647,9 +1647,7 @@ async fn wait_for_exchange(
         if policy == PausePolicy::Book
             && let Some(diag) = &client.book_diagnostics
         {
-            diag.update(&mapping.instrument.to_string(), |row| {
-                row.waiting_for_exchange = true;
-            });
+            diag.paused(&mapping.instrument.to_string(), &status.source_status);
         }
 
         if !paused {

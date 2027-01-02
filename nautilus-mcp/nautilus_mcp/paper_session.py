@@ -23,6 +23,7 @@ import json
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import BinaryIO
@@ -125,8 +126,9 @@ def _listings(rows: list[dict]) -> list:
 
 
 class _Config(DataClientConfig):
-    def __init__(self, *, listings: list, **_kwargs: object) -> None:
+    def __init__(self, *, listings: list, funding: object, **_kwargs: object) -> None:
         self.listings = listings
+        self.funding = funding
 
 
 @dataclass
@@ -185,21 +187,46 @@ class _Client(MarketDataClient):
             if "beat" in frame:
                 if 0 <= time.time_ns() - frame["beat"] <= MAX_AGE_NS:
                     last = time.monotonic()
+            elif "funding_error" in frame:
+                raise ValueError("Invalid paper funding evidence")
+            elif "funding" in frame:
+                self.settle(frame["funding"], frame["rfud_sha256"])
+                break
             elif "future" in frame:
                 self.refresh(_future(frame["future"]))
             elif "status" in frame:
                 self._handle_data(InstrumentStatus.from_dict(frame["status"]))
             elif "quote" in frame:
-                quote = QuoteTick.from_dict(frame["quote"])
-                key = quote.instrument_id
-                if key not in self.keys or not self.coverage[key].accept(quote, time.time_ns()):
-                    self.skipped += 1
-                    continue
-                self._handle_data(quote)
-                self.counts[str(key)] = self.counts.get(str(key), 0) + 1
+                self._accept_quote(QuoteTick.from_dict(frame["quote"]))
             else:
                 raise ValueError("Recording ended before the paper session")
         return last
+
+    def _accept_quote(self, quote: QuoteTick) -> None:
+        key = quote.instrument_id
+        if key not in self.keys or not self.coverage[key].accept(quote, time.time_ns()):
+            self.skipped += 1
+            return
+        self._handle_data(quote)
+        self.counts[str(key)] = self.counts.get(str(key), 0) + 1
+
+    def settle(self, row: dict, archive: str) -> None:
+        """
+        Apply an operator-verified per-contract fixing once to the virtual wallet.
+        """
+        if not any(str(k) == row["instrument"] for k in self.futures):
+            raise ValueError("Funding outside the paper panel")
+        change = self.config.funding.apply_perpetual_funding_json(json.dumps(row))
+        if change is not None:
+            self.postings.append(
+                {
+                    "instrument_id": row["instrument"],
+                    "at_ns": str(row["at"]),
+                    "source_sha256": row["source_sha256"],
+                    "rfud_sha256": archive,
+                    "cash_change_rub": format(change.as_decimal(), "f"),
+                },
+            )
 
     def refresh(self, item: FuturesContract) -> None:
         """
@@ -276,6 +303,7 @@ class _Factory(DataClientFactory):
         client.futures = {x.id: x for x in config.listings if isinstance(x, FuturesContract)}
         client.keys = set()
         client.counts = {}
+        client.postings = []
         client.coverage = {}
         client.skipped = 0
         _Factory.client = client
@@ -308,13 +336,17 @@ def _node(listings: list, cash: str) -> LiveNode:
         max_notional_per_order={str(item.id): cash for item in listings},
     )
 
+    factory = SandboxExecutionClientFactory()
+    if isinstance(listings[0], FuturesContract):
+        factory = factory.with_perpetual_funding()
+
     return (
         LiveNode.builder("MOEX-PAPER", TraderId("PAPER-001"), Environment.SANDBOX)
         .with_reconciliation(reconciliation=False)
         .with_delay_post_stop_secs(1)
         .with_risk_engine_config(risk)
-        .add_data_client("MOEX", _Factory, _Config(listings=listings))
-        .add_simulated_exec_client("MOEX", SandboxExecutionClientFactory(), execution)
+        .add_data_client("MOEX", _Factory, _Config(listings=listings, funding=factory))
+        .add_simulated_exec_client("MOEX", factory, execution)
         .build()
     )
 
@@ -424,11 +456,14 @@ def _report(cache: Cache, client: _Client, margins: list[dict], previous: dict |
         if current != previous:
             margins.append({"ts_init": str(time.time_ns()), **current})
         artifacts["margin"] = margins
+        artifacts["funding"] = client.postings
+    funding = sum((Decimal(row["cash_change_rub"]) for row in client.postings), Decimal(0))
 
     return {
         "metrics": {
             "account_type": "MARGIN" if client.futures else "CASH",
             "margin": margins[-1] if margins else None,
+            "funding_cash_rub": format(funding, "f") if client.postings else None,
             "mode": "paper",
             "source": "tbank_exchange_stream",
             "quotes": counts,

@@ -583,7 +583,7 @@ impl FinancialPosition {
         } else {
             self.prepare_revaluation(terms, at, price)?
         };
-        let funding = scaled(&[self.quantity, Decimal::from(row.funding_kopecks)], &[], 7)?;
+        let funding = row.funding_debit_nanos(self.quantity)?;
         let dividend = scaled(&[previous, Decimal::from(row.dividend_kopecks)], &[], 7)?;
         let amounts = ClearingAmounts {
             variation: effects.consideration,

@@ -64,6 +64,16 @@ pub struct PerpetualSettlement {
 }
 
 impl PerpetualSettlement {
+    /// Signed RUB debit in billionths for the native contracts held at fixing.
+    ///
+    /// # Errors
+    /// Returns an error if evidence is invalid, contracts are fractional or the debit overflows.
+    pub fn funding_debit_nanos(&self, quantity: Decimal) -> anyhow::Result<i128> {
+        self.validate()?;
+        anyhow::ensure!(quantity.fract().is_zero(), "fractional perpetual contract");
+        super::arithmetic::scaled(&[quantity, Decimal::from(self.funding_kopecks)], &[], 7)
+    }
+
     pub(super) fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.instrument.venue.as_str() == "MOEX"

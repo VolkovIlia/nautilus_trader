@@ -257,6 +257,8 @@ pub struct BookStatus {
     pub books: u64,
     pub pings: u64,
     pub waiting_for_exchange: bool,
+    /// Broker trading status that is currently delaying resubscription.
+    pub pause_status: Option<String>,
     pub last_error: Option<&'static str>,
 }
 
@@ -277,10 +279,18 @@ impl BookDiagnostics {
         }
     }
 
+    pub(crate) fn paused(&self, key: &str, status: &str) {
+        self.update(key, |row| {
+            row.waiting_for_exchange = true;
+            row.pause_status = Some(status.to_owned());
+        });
+    }
+
     pub(crate) fn opening(&self, key: &str) {
         self.update(key, |row| {
             row.attempts += 1;
             row.waiting_for_exchange = false;
+            row.pause_status = None;
             row.acknowledged = false;
         });
     }
@@ -826,8 +836,15 @@ mod tests {
         bad.book.as_mut().unwrap().source = 2;
         gate.received(&bad);
         assert!(gate.accept(bad, received).is_err());
+        let status = "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING";
+        diag.paused(key, status);
+        let paused = &diag.snapshot()[key];
+        assert!(paused.waiting_for_exchange);
+        assert_eq!(paused.pause_status.as_deref(), Some(status));
         diag.opening(key);
         let row = &diag.snapshot()[key];
+        assert!(!row.waiting_for_exchange);
+        assert!(row.pause_status.is_none());
         assert!(!row.acknowledged);
         assert_eq!(
             (row.attempts, row.acknowledgements, row.messages, row.books),

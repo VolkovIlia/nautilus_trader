@@ -18,7 +18,9 @@ Exercise broker collateral through the isolated forward-session protocol.
 
 import json
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -113,7 +115,7 @@ def test_futures_panel_validation() -> None:
 
 @pytest.mark.parametrize(
     "scenario",
-    ["refresh", "stale", "missing_status", "insufficient", "silent_leg"],
+    ["refresh", "funding", "stale", "missing_status", "insufficient", "silent_leg"],
 )
 def test_forward_futures_account(
     tmp_path: Path,
@@ -166,7 +168,7 @@ def test_forward_futures_account(
 
                     emit({"status": status.to_dict()})
 
-            for price in [99, 105] if scenario == "refresh" else [99]:
+            for price in [99, 105] if scenario in {"refresh", "funding"} else [99]:
                 for key in keys:
                     if scenario == "silent_leg" and key == SHARE:
                         continue
@@ -186,10 +188,11 @@ def test_forward_futures_account(
 
                     emit({"quote": tick.to_dict()})
 
-                if price == 99 and scenario == "refresh":
+                if price == 99 and scenario in {"refresh", "funding"}:
                     time.sleep(0.35)
                     emit({"future": _definition(GOLD, start, time.time_ns(), "1200.00")})
                     emit({"future": listings[0]})
+                    _emit_fixings(scenario, emit)
                     time.sleep(0.35)
 
         sender = pool.submit(send)
@@ -197,6 +200,24 @@ def test_forward_futures_account(
         sender.result()
 
     _check_forward(result, scenario, keys)
+
+
+def _emit_fixings(scenario: str, emit: Callable[[dict], None]) -> None:
+    if scenario == "funding":
+        at = time.time_ns()
+
+        for k, amount, evidence in [(GOLD, 300, "a"), (SHARE, 500, "b")]:
+            fixing = {
+                "instrument": str(k),
+                "source_sha256": evidence * 64,
+                "at": at,
+                "available_at": at,
+                "funding_kopecks": amount,
+                "dividend_kopecks": 0,
+            }
+
+            emit({"funding": fixing, "rfud_sha256": "c" * 64})
+            emit({"funding": fixing, "rfud_sha256": "c" * 64})
 
 
 def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> None:
@@ -214,10 +235,21 @@ def _check_forward(result: dict, scenario: str, keys: list[InstrumentId]) -> Non
         assert metrics["quote_coverage"][str(GOLD)]["first_event_ns"]
         return
     assert metrics["missing_quotes"] == []
-    assert metrics["quotes"] == {str(k): 2 if scenario == "refresh" else 1 for k in keys}
-    if scenario == "refresh":
+    assert metrics["quotes"] == {
+        str(k): 2 if scenario in {"refresh", "funding"} else 1 for k in keys
+    }
+
+    if scenario in {"refresh", "funding"}:
         assert metrics["execution_valid"]
         assert metrics["fills"] == 4
+
+        if scenario == "funding":
+            postings = result["artifacts"]["funding"]
+            assert [Decimal(row["cash_change_rub"]) for row in postings] == [-3, 5]
+            assert Decimal(metrics["funding_cash_rub"]) == 2
+            assert Decimal(metrics["margin"]["free_rub"]) == Decimal("299296.65")
+        else:
+            assert metrics["funding_cash_rub"] is None
         amounts = [row["initial_rub"] for row in result["artifacts"]["margin"]]
         assert "3500.00" in amounts
         assert "3700.00" in amounts

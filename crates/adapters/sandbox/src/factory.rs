@@ -26,9 +26,16 @@ use nautilus_common::{
     messages::execution::bond::SandboxBondRoute,
 };
 use nautilus_execution::{client::core::ExecutionClientCore, models::fee::FeeModelHandle};
-use nautilus_model::identifiers::{ClientId, TraderId};
+use nautilus_model::{
+    financial::PerpetualSettlement,
+    identifiers::{ClientId, TraderId},
+    types::Money,
+};
 
-use crate::{config::SandboxExecutionClientConfig, execution::SandboxExecutionClient};
+use crate::{
+    config::SandboxExecutionClientConfig,
+    execution::{SandboxExecutionClient, funding::FundingSession},
+};
 
 impl ClientConfig for SandboxExecutionClientConfig {
     fn as_any(&self) -> &dyn Any {
@@ -59,6 +66,16 @@ impl SandboxExecutionClientFactory {
         Self
     }
 
+    /// Bind one virtual RUB netting account to explicit perpetual funding events.
+    #[must_use]
+    pub fn with_perpetual_funding(self) -> ConfiguredSandboxExecutionClientFactory {
+        ConfiguredSandboxExecutionClientFactory {
+            fee_model_factory: None,
+            bond_routes: Vec::new(),
+            funding: Some(FundingSession::default()),
+        }
+    }
+
     /// Configure an isolated simulated bond wallet for native strategy commands.
     #[must_use]
     pub fn with_bond_routes(
@@ -80,6 +97,7 @@ impl SandboxExecutionClientFactory {
         ConfiguredSandboxExecutionClientFactory {
             fee_model_factory: Some(factory),
             bond_routes: Vec::new(),
+            funding: None,
         }
     }
 }
@@ -95,6 +113,7 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
         ConfiguredSandboxExecutionClientFactory {
             fee_model_factory: None,
             bond_routes: Vec::new(),
+            funding: None,
         }
         .create(trader_id, name, config, cache)
     }
@@ -121,16 +140,35 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.sandbox")
 )]
-pub(crate) struct ConfiguredSandboxExecutionClientFactory {
+/// Single-wallet sandbox factory with optional financial services.
+pub struct ConfiguredSandboxExecutionClientFactory {
     fee_model_factory: Option<fn() -> FeeModelHandle>,
     bond_routes: Vec<SandboxBondRoute>,
+    funding: Option<FundingSession>,
 }
 
 impl ConfiguredSandboxExecutionClientFactory {
+    /// Post a sourced daily payment once. Returns the signed cash change or
+    /// `None` if the identical fixing has already been applied.
+    ///
+    /// # Errors
+    /// Returns an error if the session is inactive or persistent, the position changed
+    /// after fixing, or the payment is invalid, premature or includes a dividend.
+    pub fn apply_perpetual_funding(
+        &self,
+        row: &PerpetualSettlement,
+    ) -> anyhow::Result<Option<Money>> {
+        self.funding
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("funding not configured"))?
+            .apply(row)
+    }
+
     pub(crate) fn for_bonds(routes: Vec<SandboxBondRoute>) -> Self {
         Self {
             fee_model_factory: None,
             bond_routes: routes,
+            funding: None,
         }
     }
 }
@@ -178,6 +216,9 @@ impl SimulatedExecutionClientFactory for ConfiguredSandboxExecutionClientFactory
             None => SandboxExecutionClient::new(core, sandbox_config, clock, cache)?,
         };
         client.configure_bond_routes(&self.bond_routes)?;
+        if let Some(funding) = &self.funding {
+            funding.bind(&client)?;
+        }
         Ok(Box::new(client))
     }
 

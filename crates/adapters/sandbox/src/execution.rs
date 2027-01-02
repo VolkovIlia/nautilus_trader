@@ -85,6 +85,8 @@ use ustr::Ustr;
 
 use crate::config::SandboxExecutionClientConfig;
 
+pub(crate) mod funding;
+
 mod bond;
 use bond::BondSession;
 

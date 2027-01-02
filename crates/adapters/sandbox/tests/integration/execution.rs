@@ -15088,3 +15088,81 @@ fn test_moex_sandbox_restart_checks_entire_account(
         2
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn test_virtual_funding_requires_unique_due_fixing(trader_id: TraderId) {
+    use nautilus_model::financial::PerpetualSettlement;
+
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    replace_time_event_sender(Arc::new(NoopTimeEventSender));
+    let mut contract = futures_contract_es(Some(1_u64.into()), Some(u64::MAX.into()));
+    contract.id = "SBERF-SPBFUT.MOEX".into();
+    contract.currency = Currency::RUB();
+    let instrument = contract.id;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::FuturesContract(contract))
+        .unwrap();
+    let account_id = AccountId::from("MOEX-001");
+    let mut config = create_config(trader_id, account_id, instrument.venue);
+    let factory = SandboxExecutionClientFactory.with_perpetual_funding();
+    assert!(
+        factory
+            .create(trader_id, "MOEX", &config, cache.clone())
+            .is_err()
+    );
+    config.base_currency = Some(Currency::RUB());
+    config.starting_balances = vec![Money::from("1000 RUB")];
+    setup_account_state_handler(cache.clone());
+    let mut client = factory
+        .create(trader_id, "MOEX", &config, cache.clone())
+        .unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let row = PerpetualSettlement {
+        instrument,
+        at: 5_u64.into(),
+        available_at: 4_u64.into(),
+        source_sha256: "a".repeat(64),
+        funding_kopecks: 500,
+        dividend_kopecks: 0,
+        variation_only: false,
+    };
+    msgbus::register_account_state_endpoint(
+        MessagingSwitchboard::portfolio_update_account(),
+        TypedHandler::from(move |_: &AccountState| {}),
+    );
+    assert_eq!(
+        factory.apply_perpetual_funding(&row).unwrap(),
+        Some(Money::from("0 RUB"))
+    );
+    assert_eq!(factory.apply_perpetual_funding(&row).unwrap(), None);
+    for invalid in [
+        PerpetualSettlement {
+            funding_kopecks: 501,
+            ..row.clone()
+        },
+        PerpetualSettlement {
+            at: u64::MAX.into(),
+            ..row.clone()
+        },
+        PerpetualSettlement {
+            dividend_kopecks: 1,
+            ..row.clone()
+        },
+        PerpetualSettlement {
+            available_at: 6_u64.into(),
+            ..row
+        },
+    ] {
+        assert!(factory.apply_perpetual_funding(&invalid).is_err());
+    }
+    assert!(
+        factory
+            .clone()
+            .create(trader_id, "MOEX", &config, cache)
+            .is_err()
+    );
+}

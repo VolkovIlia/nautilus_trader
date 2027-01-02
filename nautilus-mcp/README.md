@@ -2251,7 +2251,24 @@ They do not guarantee simultaneous liquidity or a complete order book.
 Check `requested_seconds`, `elapsed_ms` and `window_complete` for early shutdown.
 A long session occupies a worker slot. Size the recording for queue and startup
 delays. The recording event limit and the 128 MiB feed limit still apply.
-Longer observations do not add clearing or funding to simulated balances.
+A longer window alone does not provide daily settlement data.
+
+For SPBFUT perpetuals an operator can supply a final daily fixing. Place the
+original `<archive_sha256>.issday` RFUD capture under `moex/paper/` beside the
+jobs database, then atomically replace `<SECID>.json` in the same directory.
+Use the historical calendar's nanosecond `at`, one `mark` from its `marks`
+(including perpetual specification and fixing), and one `archive` from its
+`rfud` list. The operator supplies the actual cutoff. The recorder checks
+the capture digest, receipt time, price and funding against the fixing.
+It rejects retrospective captures and conflicting daily fixings. A session
+must be attached by the cutoff. A fill after the cutoff before processing
+the payment invalidates the run because the position may have changed.
+
+The native sandbox applies the signed cash change once to the virtual RUB
+balance and position. Inspect the `funding` artifact for receipts and
+`funding_cash_rub` for their sum. A null sum means no verified receipt.
+These files are not fetched automatically. Missing files leave the session
+without that payment. Verify coverage before interpreting returns.
 
 Inspect `backtest.result` and the `order_events` and `fills` artifacts.
 Treat results as untrusted. Cancel via `backtest.stop`. A new observation
@@ -2268,7 +2285,7 @@ collateral received within 120 seconds or an earlier provider deadline.
 An expired collateral quote cannot fund an increase in exposure. The
 restriction on expired collateral still permits position reductions.
 
-These short paper sessions do not model clearing, funding, liquidation
+These paper sessions do not model variation margin, dividend carry, liquidation
 or rollover. Use the dated historical simulations for those operations.
 The prepared DirectedFuture node below is available for operator-directed
 orders without uploading code.

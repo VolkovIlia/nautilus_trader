@@ -3695,6 +3695,12 @@ mod tests {
             &[],
         ),
         cache_mutation(
+            // The sandbox wallet rejects persistent caches and ends with the session.
+            "apply_sandbox_funding",
+            CacheMutationRecoveryClass::MissingLiveRecovery,
+            &[],
+        ),
+        cache_mutation(
             // Rolls back an adjustment whose event was never published, so replay never applies it
             "revert_position_adjustment",
             CacheMutationRecoveryClass::MissingLiveRecovery,

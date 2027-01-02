@@ -16,6 +16,7 @@
 //! Python bindings for sandbox factories.
 
 use nautilus_common::python::PySandboxBondRoutes;
+use nautilus_model::types::Money;
 use pyo3::prelude::*;
 
 use crate::factory::{ConfiguredSandboxExecutionClientFactory, SandboxExecutionClientFactory};
@@ -27,6 +28,12 @@ impl SandboxExecutionClientFactory {
     #[new]
     fn py_new() -> Self {
         Self
+    }
+
+    /// Bind one virtual RUB netting account to explicit perpetual funding events.
+    #[pyo3(name = "with_perpetual_funding")]
+    fn py_with_perpetual_funding(&self) -> ConfiguredSandboxExecutionClientFactory {
+        self.clone().with_perpetual_funding()
     }
 
     /// Configure an isolated simulated bond wallet for native strategy commands.
@@ -47,6 +54,15 @@ impl SandboxExecutionClientFactory {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl ConfiguredSandboxExecutionClientFactory {
+    /// Apply a daily MOEX settlement and return the cash change, or None on replay.
+    #[pyo3(name = "apply_perpetual_funding_json")]
+    fn py_apply_perpetual_funding_json(&self, settlement_json: &str) -> PyResult<Option<Money>> {
+        let row =
+            serde_json::from_str(settlement_json).map_err(nautilus_core::python::to_pyvalue_err)?;
+        self.apply_perpetual_funding(&row)
+            .map_err(nautilus_core::python::to_pyvalue_err)
+    }
+
     #[pyo3(name = "name")]
     fn py_name(&self) -> &'static str {
         "SANDBOX"

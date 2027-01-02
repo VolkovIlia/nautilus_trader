@@ -6380,6 +6380,83 @@ impl Cache {
         Ok(())
     }
 
+    /// Commit a calculated sandbox funding event without exposing a half-applied balance.
+    ///
+    /// # Errors
+    /// Returns an error if the cache is persistent, ownership or amounts differ,
+    /// or the account or position is borrowed. No callbacks run during the commit.
+    pub fn apply_sandbox_funding(
+        &mut self,
+        event: &AccountState,
+        adjustment: Option<PositionAdjusted>,
+    ) -> anyhow::Result<()> {
+        use nautilus_model::enums::PositionAdjustmentType;
+
+        anyhow::ensure!(
+            self.database.is_none() && !event.is_reported,
+            "expected in-memory simulated funding"
+        );
+        let mut account = self
+            .accounts
+            .get(&event.account_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown sandbox account"))?
+            .try_borrow_mut()?;
+        let AccountAny::Margin(margin) = &*account else {
+            anyhow::bail!("funding requires a margin account");
+        };
+        anyhow::ensure!(
+            margin.base.calculate_account_state
+                && event.balances.len() == 1
+                && margin.base.balances.len() == 1,
+            "expected calculated single-currency account"
+        );
+        let balance = event.balances[0];
+        let prior = margin
+            .base
+            .balances
+            .get(&balance.currency)
+            .ok_or_else(|| anyhow::anyhow!("funding currency mismatch"))?;
+        let mut next = account.clone();
+        next.apply(event.clone())?;
+        anyhow::ensure!(
+            balance == margin.balance_locking_margins(balance.total)
+                && matches!(&next, AccountAny::Margin(updated)
+                    if updated.margins == margin.margins
+                    && updated.account_margins == margin.account_margins),
+            "funding cannot change margin requirements"
+        );
+
+        if let Some(change) = adjustment {
+            let mut position = self
+                .positions
+                .get(&change.position_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown funding position"))?
+                .try_borrow_mut()?;
+            anyhow::ensure!(
+                position.is_open()
+                    && position.account_id == event.account_id
+                    && position.account_id == change.account_id
+                    && position.instrument_id == change.instrument_id
+                    && position.strategy_id == change.strategy_id
+                    && position.trader_id == change.trader_id
+                    && position.ts_last <= change.ts_event
+                    && change.ts_event == event.ts_event
+                    && change.adjustment_type == PositionAdjustmentType::Funding
+                    && change.quantity_change.is_none()
+                    && change
+                        .pnl_change
+                        .is_some_and(|pnl| pnl.currency == balance.currency
+                            && prior.total.checked_add(pnl) == Some(balance.total)),
+                "inconsistent sandbox funding posting"
+            );
+            position.apply_adjustment(change)?;
+        } else {
+            anyhow::ensure!(prior.total == balance.total, "funding requires a position");
+        }
+        *account = next;
+        Ok(())
+    }
+
     /// Reverts the last adjustment applied to a cached position in place.
     ///
     /// Restores the position state from `prior`, the snapshot taken before the adjustment was

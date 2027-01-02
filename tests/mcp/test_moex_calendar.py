@@ -540,14 +540,7 @@ def test_roll_requires_confirmed_close(tmp_path: Path) -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["match", "corrupt", "late", "different", "retrospective", "revised"],
-)
-def test_archive_cross_check(tmp_path: Path, case: str) -> None:
-    """
-    Compare both funding and price before using a day in a backtest.
-    """
+def _rfud_fixture(tmp_path: Path, case: str) -> dict:
     cal = _calendar(tmp_path)
     cal["rfud"] = []
     if case in {"retrospective", "revised"}:
@@ -591,6 +584,59 @@ def test_archive_cross_check(tmp_path: Path, case: str) -> None:
         (tmp_path / f"{digest}.issday").write_bytes(raw if case != "corrupt" else b"bad")
         if case in {"different", "revised"}:
             fixing["funding_rub"] = "0"
+    return cal
+
+
+@pytest.mark.parametrize("case", ["match", "late", "corrupt", "different"])
+def test_paper_fixing(tmp_path: Path, case: str) -> None:
+    """
+    Reject late or invalid RFUD evidence and post only to eligible readers.
+    """
+    from nautilus_mcp.recording import _live_fixing
+    from nautilus_mcp.recording import _PaperFeeds
+
+    cal = _rfud_fixture(tmp_path, case)
+    session = cal["clearing"][0]
+    at = session["at"]
+    data = {"mark": session["marks"][0], "at": at, "archive": cal["rfud"][0]}
+    (tmp_path / "SBERF.json").write_text(json.dumps(data))
+    key = ids[0]
+    assert _live_fixing(tmp_path, key, at + 1, at + 2) is None
+    assert _live_fixing(tmp_path, key, at - 2, at - 1) is None
+
+    if case != "match":
+        with pytest.raises(ValueError, match=r"RFUD|archive|checksum|digest"):
+            _live_fixing(tmp_path, key, at - 1, at)
+        return
+    result = _live_fixing(tmp_path, key, at - 1, at)
+    assert result
+    day, frame = result
+    assert day == data["archive"]["start"]
+    assert frame["funding"]["funding_kopecks"] == 300
+    assert frame["rfud_sha256"] == data["archive"]["archive_sha256"]
+    feeds = _PaperFeeds(tmp_path)
+    for name, since in (("open", at - 1), ("late", at + 1)):
+        path = tmp_path / name
+        path.touch()
+        (tmp_path / (name + ".reader")).hardlink_to(path)
+        feeds.active[path] = since
+    feeds._post(key, day, frame)
+    feeds._post(key, day, frame)
+    with pytest.raises(ValueError, match="Conflicting"):
+        feeds._post(key, day, {**frame, "rfud_sha256": "0" * 64})
+    assert json.loads((tmp_path / "open").read_bytes()) == frame
+    assert not (tmp_path / "late").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["match", "corrupt", "late", "different", "retrospective", "revised"],
+)
+def test_archive_cross_check(tmp_path: Path, case: str) -> None:
+    """
+    Compare both funding and price before using a day in a backtest.
+    """
+    cal = _rfud_fixture(tmp_path, case)
     selection = _selection(tmp_path, cal)
     for archive in tmp_path.glob("*.issday"):
         archive.rename(tmp_path / "moex" / archive.name)

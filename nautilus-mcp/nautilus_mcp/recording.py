@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -44,6 +45,9 @@ from nautilus_mcp.jobs import WRITE
 from nautilus_mcp.jobs import JobId
 from nautilus_mcp.jobs import Key
 from nautilus_mcp.market import Selection
+from nautilus_mcp.moex_archive import read_archive
+from nautilus_mcp.moex_archive import verify_perpetual_archive
+from nautilus_mcp.moex_calendar import _payment
 from nautilus_mcp.research_data import DataSelection
 from nautilus_mcp.research_data import SeriesSpec
 from nautilus_mcp.research_data import _validate_files
@@ -95,9 +99,14 @@ def _panel(source: Path, revision: str, specs: list[SeriesSpec]) -> dict | None:
     coverage = [catalog.get_intervals(DATA_TYPES[item.kind], item.identifier) for item in specs]
     start = max(min(lo for lo, _ in spans) for spans in coverage)
     end = min(max(hi for _, hi in spans) for spans in coverage)
-    if start > end or any(
-        not catalog.query_files(DATA_TYPES[item.kind], [item.identifier], start, end)
-        for item in specs
+    # A sparse file may span the common window without a single receipt in it.
+    # Preserve each verified stream even when the joint panel cannot be built.
+    if start > end or (
+        len(specs) > 1
+        and any(
+            not catalog.query_metadata(DATA_TYPES[item.kind], [item.identifier], start, end)
+            for item in specs
+        )
     ):
         return None
     data = resolve_data(
@@ -463,6 +472,45 @@ class _Fallback:
         row["last_event_ns"] = str(depth.ts_event)
 
 
+def _live_fixing(
+    directory: Path,
+    key: InstrumentId,
+    start: int,
+    now: int,
+) -> tuple[str, dict] | None:
+    symbol = str(key.symbol).removesuffix("-SPBFUT")
+    if not re.fullmatch(r"[A-Z0-9_]{1,32}", symbol):
+        return None
+    path = directory / f"{symbol}.json"
+    if not path.exists():
+        return None
+
+    if directory.is_symlink():
+        raise ValueError("Invalid paper fixing directory")
+    data = json.loads(read_archive(path, 64 * 1024))
+    if set(data) != {"at", "mark", "archive"} or type(data["at"]) is not int:
+        raise ValueError("Invalid paper fixing")
+    at = data["at"]
+    if not start <= at <= now:
+        return None
+    mark = data["mark"]
+    if mark["instrument"] != str(key) or not 0 < mark["available_at"] <= at:
+        raise ValueError("Inconsistent paper fixing")
+    verified = verify_perpetual_archive(
+        directory,
+        [data["archive"]],
+        [{"at": at, "marks": [mark]}],
+    )[0]
+    row = _payment(mark["perpetual"], at, str(key))
+    if row["dividend_kopecks"]:
+        raise ValueError("Dividend adjustment requires daily carry")
+
+    return verified["trade_date"], {
+        "funding": row,
+        "rfud_sha256": verified["archive_sha256"],
+    }
+
+
 _FEED_LINKS = 2
 
 
@@ -471,7 +519,9 @@ class _PaperFeeds:
     # from it, and the worker removes the link when the lease ends.
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.active: set[Path] = set()
+        self.active: dict[Path, int] = {}
+        self.directory: Path | None = None
+        self.posted: dict[tuple[InstrumentId, str], dict] = {}
         self.checked = 0.0
         self.subscribed = False
         self.futures: list[InstrumentId] = []
@@ -492,13 +542,57 @@ class _PaperFeeds:
                         os.fstat(stream.fileno()).st_nlink != _FEED_LINKS
                         or stream.seek(0, 2) >= 128 * 1024**2
                     ):
-                        self.active.remove(path)
+                        self.active.pop(path)
                         continue
 
                     if stream.write(payload) != len(payload):
-                        self.active.remove(path)
+                        self.active.pop(path)
             except OSError:
-                self.active.remove(path)
+                self.active.pop(path)
+
+    async def funding(self, state: dict) -> None:
+        """
+        Forward only verified operator fixings to sessions open at the cutoff.
+        """
+        if not self.active or not self.directory:
+            return
+
+        for key in self.futures:
+            if not self.active:
+                break
+            try:
+                result = await asyncio.to_thread(
+                    _live_fixing,
+                    self.directory,
+                    key,
+                    min(self.active.values()),
+                    time.time_ns(),
+                )
+
+                if result:
+                    day, frame = result
+                    self._post(key, day, frame)
+            except (
+                OSError,
+                LookupError,
+                ValueError,
+                TypeError,
+                RuntimeError,
+                ArithmeticError,
+            ):
+                state["last_error"] = "invalid_paper_funding"
+                self.send({"funding_error": str(key)})
+
+    def _post(self, key: InstrumentId, day: str, frame: dict) -> None:
+        previous = self.posted.get((key, day))
+        if previous is not None:
+            if previous != frame:
+                raise ValueError("Conflicting daily funding")
+            return
+        self.posted[key, day] = frame
+        for path, since in self.active.copy().items():
+            if since <= frame["funding"]["at"]:
+                self.send(frame, path)
 
     def update(self, now: float, actor: "_DepthRecorder") -> None:
         if now - self.checked < 1:
@@ -520,8 +614,12 @@ class _PaperFeeds:
                 if self.futures:
                     actor.subscribe_instrument(self.futures, client_id=TBANK_CLIENT_ID)
                 self.subscribed = True
-            self.active.add(path)
-            self.send({"listings": [actor.cache.instrument(k).to_dict() for k in actor.keys]}, path)
+            self.active[path] = time.time_ns()
+            self.send(
+                {"listings": [actor.cache.instrument(k).to_dict() for k in actor.keys]},
+                path,
+            )
+
             for key in actor.keys:
                 status = actor.cache.instrument_status(key)
                 if status:
@@ -613,10 +711,16 @@ class _DepthRecorder(_Capture, DataActor):
             self.unsubscribe_trades(self.keys, client_id=TBANK_CLIENT_ID)
 
 
-def _start_polling(actor: _DepthRecorder, stop: threading.Event) -> asyncio.Task[None] | None:
-    if actor.fallback:
-        return asyncio.create_task(actor.fallback.poll(actor, stop))
-    return None
+async def _poll_sources(actor: _DepthRecorder, stop: threading.Event) -> None:
+    # Slow REST calls must not hold up the settlement clock, and archive
+    # validation must not delay snapshots, heartbeats or incoming quotes.
+    async with asyncio.TaskGroup() as group:
+        if actor.fallback:
+            group.create_task(actor.fallback.poll(actor, stop))
+
+        while not stop.is_set() and not actor.at_limit():
+            await actor.feeds.funding(actor.progress)
+            await asyncio.sleep(1)
 
 
 async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event) -> None:
@@ -639,7 +743,7 @@ async def _observe(node: LiveNode, actor: _DepthRecorder, stop: threading.Event)
                 if deadline is None:
                     deadline = now + actor.progress["duration_seconds"]
                     actor.progress["status"] = "running"
-                    polling = _start_polling(actor, stop)
+                    polling = asyncio.create_task(_poll_sources(actor, stop))
 
                 if polling and polling.done():
                     polling.result()
@@ -696,6 +800,8 @@ class _Recording:
             provider = TBankInstrumentProvider.from_snapshot_json(snapshot)
             actor = _DepthRecorder([provider.id_by_uid(uid) for uid in state["uids"]], root, state)
 
+            actor.feeds.directory = self.jobs.parent / "moex" / "paper"
+
             actor.fallback = _Fallback(
                 actor,
                 provider,
@@ -729,9 +835,10 @@ class _Recording:
             root != self.active or not self.worker or not self.worker.is_alive()
         ):
             state["status"] = "interrupted"
-        state["checkpoint_available"] = state["status"] in {"interrupted", "failed"} and any(
-            (folder / "checkpoint.json").is_file() for folder in (root, root / "rest")
-        )
+        state["checkpoint_available"] = state["status"] in {
+            "interrupted",
+            "failed",
+        } and any((folder / "checkpoint.json").is_file() for folder in (root, root / "rest"))
 
         if "fallback" in state:
             fallback = state["fallback"]
@@ -805,8 +912,9 @@ class _Recording:
         Read broker acknowledgements, raw book frames, errors and capture counts.
 
         book_streams counts gRPC messages before validation. acknowledgements counts
-        verified subscriptions. series covers exchange streams only. fallback holds
-        separate REST observations. Check data_source before replay.
+        verified subscriptions. pause_status explains a pending resubscription. series
+        covers exchange streams only. fallback holds separate REST observations. Check
+        data_source before replay.
 
         """
         return self.read(self.directory(record_id))
