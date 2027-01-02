@@ -1298,3 +1298,28 @@ def test_plaza_paper_panel(tmp_path: Path, case: str) -> None:
     assert progress["paper_clearing"]["last_posting_ns"] == str(at)
     assert json.loads(eligible.read_bytes())["clearing"] == result
     assert not late.read_bytes()
+
+
+@pytest.mark.parametrize("mode", ["node", "engine"])
+def test_exit_before_daily_fixing(
+    tmp_path: Path,
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Intraday variation alone creates no dividend entitlement.
+    """
+    cal = _intraday(tmp_path)
+    config = _config()
+    config["boundaries"] = [str(T + n * D) for n in (10, 18)]
+    config["chain"] = [str(ids[1])]
+    del config["limits"][str(ids[2])]
+    monkeypatch.setattr(f"{__name__}._config", lambda: config)
+    report = _run(tmp_path, cal, mode)
+    metrics = report["metrics"]
+    assert metrics["total_fills"] == 4
+    assert metrics["open_positions"] == 0
+    assert metrics["funding_debit_nanos"] == "0"
+    assert metrics["dividend_credit_nanos"] == "0"
+    assert any(int(row["variation_nanos"]) for row in report["artifacts"]["clearing_postings"])
+    assert metrics["pending_perpetual_carry"] is False

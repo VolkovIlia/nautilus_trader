@@ -16,6 +16,7 @@
 Exercise registered research projects and the shared worker queue through MCP.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -818,6 +819,12 @@ async def test_hourly_analysis(queue: Queue, monkeypatch: pytest.MonkeyPatch) ->
         result = await _call(client, "backtest.result", {"job_id": job["job_id"]})
         assert result["status"] == "failed"
         assert result["result"]["error"]
+        retry = await _call(client, method, args | {"wait_seconds": 15})
+        assert retry["job_id"] == job["job_id"]
+        assert retry["status"] == "failed"
+        assert retry["result"] == result["result"]
+        assert retry["trial"] == {"data_sha256": job["trial"]["data"]["sha256"]}
+        assert fetch.await_count == 2
         fetch.side_effect = ValueError("unavailable")
 
         reuse = {
@@ -894,3 +901,43 @@ async def test_analysis_reuses_pinned_inputs(queue: Queue, monkeypatch: pytest.M
     register_experiments(restricted, queue, queue.path.parent, set(), remote=False)
     async with create_connected_server_and_client_session(restricted) as client:
         assert (await client.call_tool(method, args | {"idempotency_key": "revoked"})).isError
+
+
+@pytest.mark.asyncio
+async def test_analysis_inline_outcome(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Return results directly and resume waiting without duplicate jobs.
+    """
+    method = "research.run_python"
+    args = {"script": "raise RuntimeError('child only')", "data": DATA, "idempotency_key": "one"}
+    reply = research_worker._decode(b'{"metrics":{"n":3},"artifacts":{}}')
+    monkeypatch.setattr(research_worker, "_run", lambda *_: reply)
+    async with create_connected_server_and_client_session(_server(queue)) as client:
+        for bad in [-1, 21, True]:
+            assert (await client.call_tool(method, args | {"wait_seconds": bad})).isError
+        assert queue.prior_analysis("stdio", "one") is None
+        pending = await _call(client, method, args | {"wait_seconds": 1})
+        assert pending["status"] == "queued"
+        assert pending["result"] is None
+        assert set(pending["trial"]) == {"data_sha256"}
+        assert research_worker.work_once(queue, queue.path.parent)
+        done = await _call(client, method, args | {"wait_seconds": 15})
+        assert done["job_id"] == pending["job_id"]
+        assert done["result"]["metrics"]["n"] == 3
+        assert done["status"] == "completed"
+        receipt = await _call(client, method, args)
+        assert receipt["status"] == "queued"
+        assert receipt["trial"]["script"] == args["script"]
+
+        fresh = args | {"idempotency_key": "two", "wait_seconds": 5}
+        task = asyncio.create_task(_call(client, method, fresh))
+        async with asyncio.timeout(4):
+            while not queue.prior_analysis("stdio", "two"):
+                await asyncio.sleep(0.01)
+            assert research_worker.work_once(queue, queue.path.parent)
+            direct = await task
+        assert direct["job_id"] != done["job_id"]
+        assert direct["trial"] == done["trial"]
+        assert direct["result"] == done["result"]
+        assert args["script"] not in json.dumps(direct)
+        assert queue.claim(native=True) is None

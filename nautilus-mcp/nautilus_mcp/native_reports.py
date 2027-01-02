@@ -419,18 +419,21 @@ def _scheduled(
     artifacts["moex_samples"] = samples
     artifacts["margin_calls"] = report["margin_calls"]
     artifacts["clearing"] = context["calendar"]["historical"]["clearing"]
+    interim = {int(at) for at in context.get("variation_only_ns", [])}
     artifacts["perpetual_fixings"] = [
         m["perpetual"]
         for session in artifacts["clearing"]
-        if session["at"] not in context.get("variation_only_ns", [])
+        if int(session["at"]) not in interim
         for m in session["marks"]
         if "perpetual" in m
     ]
     perpetuals = {row["instrument"] for row in artifacts["perpetual_fixings"]}
+    # Only daily fixings update the native dividend snapshot. A position
+    # closed after intraday variation may have no further clearing posting.
     carry = {
         (row["instrument_id"], row["position_id"]): row["quantity"]
         for row in postings
-        if row["instrument_id"] in perpetuals
+        if row["instrument_id"] in perpetuals and int(row["at_ns"]) not in interim
     }
     metrics["pending_perpetual_carry"] = any(Decimal(qty) for qty in carry.values())
     if metrics["pending_perpetual_carry"]:

@@ -692,7 +692,13 @@ your own job in the current revision, with pinned hourly archives or a
 catalog selection you can still access. The worker verifies the files again.
 A changed or missing input fails the job. No new download occurs.
 
-Read outcomes with `backtest.batch_result`, `view="metrics"` and
+Set `wait_seconds=15` on `research.run_python` to receive short analyses in
+one call. A positive wait (maximum 20 seconds) returns current state and
+`trial.data_sha256` in place of the script and file list. Preparation time
+reduces the remaining wait. Input retrieval keeps its own timeout. Zero
+preserves the original full submission receipt, including on retries.
+
+For pending jobs read outcomes with `backtest.batch_result`, `view="metrics"` and
 `wait_seconds=15`. Supply a list of job IDs, even for one analysis. Compare
 `data_sha256` to check whether the input digests match. This view preserves
 the job status, result, errors and artifact names while omitting trial code.
@@ -707,6 +713,7 @@ The digest can be null for jobs without a pinned dataset.
     ]
   },
   "idempotency_key":"hourly-counts-01",
+  "wait_seconds":15,
   "script":"def analyze(catalog, data):\n    from collections import Counter\n    counts = Counter(str(b.bar_type.instrument_id) for b in catalog.query_bars())\n    return {'metrics': dict(counts), 'artifacts': {}}"
 }
 ```
@@ -1081,7 +1088,9 @@ in the margin calls. Use `moex_performance` for the shared ledger. Peak
 sampled collateral may miss intraday highs between observations.
 The portfolio reports open dated positions, with lifetime position counts
 unavailable. Check `pending_perpetual_carry` even after closing the spread.
-Include the next daily fixing to settle any remaining dividend entitlement.
+Only daily fixings update dividend entitlement. Intraday variation alone
+does not create it. Include the next daily fixing to settle any remaining
+entitlement.
 
 ## Weekly cash research
 

@@ -317,6 +317,17 @@ Job = _Record[Trial | Experiment, Outcome | NativeResult]
 WeeklyJob = _Record[Trial, Outcome]
 
 
+class AnalysisDigest(BaseModel, extra="forbid"):
+    """
+    Identify the pinned analysis inputs without returning the program.
+    """
+
+    data_sha256: str
+
+
+AnalysisReply = _Record[Experiment | AnalysisDigest, NativeResult]
+
+
 class Comparison(BaseModel):
     """
     Compare completed returns on the same instrument and week.
@@ -463,7 +474,7 @@ class JobHistory:
         self,
         principal: str,
         job_ids: list[str],
-        wait_seconds: int,
+        wait_seconds: float,
     ) -> list[JobProgress]:
         """
         Wait for active jobs without keeping a transaction open between snapshots.
