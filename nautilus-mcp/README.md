@@ -703,7 +703,7 @@ A changed or missing input fails the job. No new download occurs.
 Set `wait_seconds=15` on `research.run_python` to receive short analyses in
 one call. A positive wait (maximum 20 seconds) returns current state and
 `trial.data_sha256` in place of the script and file list. Preparation time
-reduces the remaining wait. Input retrieval keeps its own timeout. Zero
+reduces the remaining wait. ISS retrieval has its own 30-second timeout. Zero
 preserves the original full submission receipt, including on retries.
 
 For pending jobs read outcomes with `backtest.batch_result`, `view="metrics"` and
@@ -1468,7 +1468,7 @@ up to 366 days for hourly data or 744 intervals at finer resolutions).
 The response contains OHLCV,
 coverage and a status per window in input order. A gap can be a market break.
 Up to six requests for contract histories run concurrently within one scan.
-After 20 seconds, unfinished windows report `timeout`. Retry only those windows.
+After 30 seconds, unfinished windows report `timeout`. Retry only those windows.
 Use `research.run_python` for custom analysis of published catalog data and
 request raw rows only for specific details.
 

@@ -85,6 +85,7 @@ MAX_CANDLES = 240
 MAX_SUMMARY_CANDLES = 31 * 24
 MAX_HOURLY_SPAN = 366 * DAY_NS
 ISS_WINDOW_CONCURRENCY = 6
+ISS_BATCH_TIMEOUT_SECS = 30
 MAX_HISTORY_NS = 10 * DAY_NS
 # Allow one more 12-hour partition when the first boundary is off the UTC grid.
 MAX_HISTORY_REQUESTS = MAX_HISTORY_NS // (DAY_NS // 2) + 1
@@ -1077,7 +1078,7 @@ class _MarketReader:
                     results[index] = await _issue_summary(client, board, interval, item, cutoff)
 
             try:
-                async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+                async with asyncio.timeout(ISS_BATCH_TIMEOUT_SECS), asyncio.TaskGroup() as group:
                     for index, item in enumerate(windows):
                         group.create_task(collect(index, item))
             except TimeoutError:
